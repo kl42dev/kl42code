@@ -1059,16 +1059,10 @@ export const drag = async (
   if (failure) throw failure.error;
 };
 
-export interface VerifiedUploadFilePayload {
-  readonly name: string;
-  readonly mimeType: string;
-  readonly buffer: Buffer;
-}
-
 export const setInputFiles = async (
   page: Page,
   input: PreviewAutomationUploadInput,
-  files: ReadonlyArray<VerifiedUploadFilePayload>,
+  files: ReadonlyArray<string>,
 ) => {
   const locator = targetLocator(page, input);
   if (locator === null) return false;

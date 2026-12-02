@@ -82,7 +82,7 @@ import type {
   Page,
 } from "playwright-core";
 
-import { openMediaFile, readMediaFileBytes } from "../assets/MediaFile.ts";
+import { openMediaFile } from "../assets/MediaFile.ts";
 import { PENDING_ATTACHMENT_THREAD_SEGMENT } from "../attachmentStore.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
@@ -91,7 +91,6 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ModelGateway from "../gateway/ModelGateway.ts";
 import { previewPortRefusal } from "../gateway/ModelGatewayPreviewPort.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
-import { fileHeaderMimeType } from "../workspace/fileHeaderMimeType.ts";
 import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import * as PreviewManager from "./Manager.ts";
@@ -177,7 +176,7 @@ const UNATTACHED_FILL_VIEWPORT = { width: 1280, height: 800 } as const;
 const NAVIGATION_TIMEOUT_MS = 15_000;
 // Status reads run in the renderer; a busy page must not hold a status past the broker's grace.
 const STATUS_READ_MS = 250;
-const UPLOAD_MAX_FILE_BYTES = 100 * 1024 * 1024;
+const UPLOAD_STREAM_CHUNK_BYTES = 64 * 1024;
 const VIEWER_NAVIGATION_OPTIONS = { waitUntil: "commit", timeout: NAVIGATION_TIMEOUT_MS } as const;
 const ACTION_TIMELINE_LIMIT = 50;
 
@@ -1615,22 +1614,19 @@ const make = Effect.gen(function* () {
     if (tab.fileChooser === open) closeFileChooser(tab);
     return true;
   };
-  const readVerifiedUploadFiles = Effect.fn("ServerBrowser.readVerifiedUploadFiles")(function* (
+  const uploadStageRoot = NodePath.join(config.stateDir, "server-browser", "upload-stage");
+  const stageVerifiedUploadFiles = Effect.fn("ServerBrowser.stageVerifiedUploadFiles")(function* (
     paths: ReadonlyArray<string>,
+    batchStageDir: string,
   ) {
-    const verified: Array<ServerBrowserPage.VerifiedUploadFilePayload> = [];
-    let totalBytes = 0;
-    for (const filePath of paths) {
+    const stagedPaths: Array<string> = [];
+    const chunk = Buffer.allocUnsafe(UPLOAD_STREAM_CHUNK_BYTES);
+    for (let index = 0; index < paths.length; index += 1) {
+      const filePath = paths[index]!;
       if (!NodePath.isAbsolute(filePath)) {
         return yield* new ServerBrowserPage.ServerBrowserOperationError({
           tag: "PreviewAutomationExecutionError",
           message: `Upload paths must be absolute: ${filePath}`,
-        });
-      }
-      if (yield* internalPathGuard.isProtectedPath(filePath)) {
-        return yield* new ServerBrowserPage.ServerBrowserOperationError({
-          tag: "PreviewAutomationExecutionError",
-          message: "Upload path is managed by T3 Code.",
         });
       }
       const canonicalPath = yield* Effect.tryPromise({
@@ -1641,13 +1637,13 @@ const make = Effect.gen(function* () {
             message: `Upload file could not be read: ${filePath}`,
           }),
       });
-      if (yield* internalPathGuard.isProtectedPath(canonicalPath)) {
+      if (internalPathGuard.isProtectedCanonicalPath(canonicalPath)) {
         return yield* new ServerBrowserPage.ServerBrowserOperationError({
           tag: "PreviewAutomationExecutionError",
-          message: "Upload path is managed by T3 Code.",
+          message: `Upload file could not be read: ${filePath}`,
         });
       }
-      const payload = yield* Effect.scoped(
+      const stagedPath = yield* Effect.scoped(
         Effect.gen(function* () {
           const opened = yield* openMediaFile(canonicalPath, { guard: internalPathGuard }).pipe(
             Effect.mapError(
@@ -1659,44 +1655,56 @@ const make = Effect.gen(function* () {
             ),
           );
           if (opened === null) {
+            const stat = yield* Effect.promise(() =>
+              NodeFSP.lstat(canonicalPath).catch(() => null),
+            );
+            if (stat?.isDirectory()) {
+              return yield* new ServerBrowserPage.ServerBrowserOperationError({
+                tag: "PreviewAutomationExecutionError",
+                message: `Directories cannot be uploaded; pass regular file paths: ${filePath}`,
+              });
+            }
             return yield* new ServerBrowserPage.ServerBrowserOperationError({
               tag: "PreviewAutomationExecutionError",
-              message: "Upload path is managed by T3 Code.",
+              message: `Upload file could not be read: ${filePath}`,
             });
           }
-          if (opened.info.size < 0n || opened.info.size > BigInt(UPLOAD_MAX_FILE_BYTES)) {
-            return yield* new ServerBrowserPage.ServerBrowserOperationError({
-              tag: "PreviewAutomationExecutionError",
-              message: `Upload file exceeds the ${UPLOAD_MAX_FILE_BYTES}-byte limit.`,
-            });
-          }
-          const sizeBytes = Number(opened.info.size);
-          if (totalBytes + sizeBytes > UPLOAD_MAX_FILE_BYTES) {
-            return yield* new ServerBrowserPage.ServerBrowserOperationError({
-              tag: "PreviewAutomationExecutionError",
-              message: `Uploaded files exceed the ${UPLOAD_MAX_FILE_BYTES}-byte total limit.`,
-            });
-          }
-          const bytes = yield* readMediaFileBytes(canonicalPath, opened, sizeBytes).pipe(
-            Effect.mapError(
-              () =>
-                new ServerBrowserPage.ServerBrowserOperationError({
-                  tag: "PreviewAutomationExecutionError",
-                  message: `Upload file could not be read: ${filePath}`,
-                }),
-            ),
-          );
-          totalBytes += bytes.byteLength;
-          return {
-            name: NodePath.basename(filePath),
-            mimeType: fileHeaderMimeType(bytes) ?? "application/octet-stream",
-            buffer: Buffer.from(bytes),
-          };
+          const entryDir = NodePath.join(batchStageDir, String(index));
+          const targetPath = NodePath.join(entryDir, NodePath.basename(filePath));
+          yield* Effect.tryPromise({
+            try: async () => {
+              await NodeFSP.mkdir(entryDir, { recursive: true, mode: 0o700 });
+              const destination = await NodeFSP.open(targetPath, "wx", 0o600);
+              try {
+                while (true) {
+                  const { bytesRead } = await opened.handle.read(chunk, 0, chunk.length, null);
+                  if (bytesRead === 0) break;
+                  let offset = 0;
+                  while (offset < bytesRead) {
+                    const { bytesWritten } = await destination.write(
+                      chunk,
+                      offset,
+                      bytesRead - offset,
+                    );
+                    offset += bytesWritten;
+                  }
+                }
+              } finally {
+                await destination.close();
+              }
+            },
+            catch: () =>
+              new ServerBrowserPage.ServerBrowserOperationError({
+                tag: "PreviewAutomationExecutionError",
+                message: `Upload file could not be read: ${filePath}`,
+              }),
+          });
+          return targetPath;
         }),
       );
-      verified.push(payload);
+      stagedPaths.push(stagedPath);
     }
-    return verified;
+    return stagedPaths;
   });
 
   const uploadFiles = async (tab: ServerTab, input: PreviewAutomationUploadInput) => {
@@ -1706,30 +1714,48 @@ const make = Effect.gen(function* () {
         tag: "PreviewAutomationExecutionError",
         message: `Upload paths must be absolute: ${relative}`,
       });
-    const verifiedResult = await runPromise(Effect.result(readVerifiedUploadFiles(input.paths)));
-    if (verifiedResult._tag === "Failure") {
-      throw verifiedResult.failure;
+    if (input.paths.length === 0) {
+      if (await ServerBrowserPage.setInputFiles(tab.page, input, [])) return undefined;
+      const open = tab.fileChooser;
+      if (!open)
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message:
+            "No file picker is open. Click the page's upload control first, or pass the file input's locator.",
+        });
+      if (tab.fileChooser === open) closeFileChooser(tab);
+      return undefined;
     }
-    const verifiedFiles = verifiedResult.success;
-    if (await ServerBrowserPage.setInputFiles(tab.page, input, verifiedFiles)) return undefined;
-    const open = tab.fileChooser;
-    if (!open)
-      throw new ServerBrowserPage.ServerBrowserOperationError({
-        tag: "PreviewAutomationExecutionError",
-        message:
-          "No file picker is open. Click the page's upload control first, or pass the file input's locator.",
-      });
-    if (verifiedFiles.length > 1 && !open.chooser.isMultiple())
-      throw new ServerBrowserPage.ServerBrowserOperationError({
-        tag: "PreviewAutomationExecutionError",
-        message: "This file picker accepts one file.",
-      });
-    if (verifiedFiles.length > 0)
-      await open.chooser.setFiles([...verifiedFiles], {
+    const batchStageDir = NodePath.join(uploadStageRoot, NodeCrypto.randomUUID());
+    try {
+      const stagedResult = await runPromise(
+        Effect.result(stageVerifiedUploadFiles(input.paths, batchStageDir)),
+      );
+      if (stagedResult._tag === "Failure") {
+        throw stagedResult.failure;
+      }
+      const stagedPaths = stagedResult.success;
+      if (await ServerBrowserPage.setInputFiles(tab.page, input, stagedPaths)) return undefined;
+      const open = tab.fileChooser;
+      if (!open)
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message:
+            "No file picker is open. Click the page's upload control first, or pass the file input's locator.",
+        });
+      if (stagedPaths.length > 1 && !open.chooser.isMultiple())
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: "This file picker accepts one file.",
+        });
+      await open.chooser.setFiles([...stagedPaths], {
         timeout: input.timeoutMs ?? NAVIGATION_TIMEOUT_MS,
       });
-    if (tab.fileChooser === open) closeFileChooser(tab);
-    return undefined;
+      if (tab.fileChooser === open) closeFileChooser(tab);
+      return undefined;
+    } finally {
+      await NodeFSP.rm(batchStageDir, { recursive: true, force: true }).catch(constVoid);
+    }
   };
 
   const answerFileChooser: ServerBrowser["Service"]["answerFileChooser"] = (input) =>

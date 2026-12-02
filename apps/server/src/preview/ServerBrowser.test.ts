@@ -2802,7 +2802,7 @@ it.effect("a page's file picker goes to the controller and takes its uploaded fi
 );
 
 it.effect(
-  "agent upload automation blocks protected paths, symlinks, and hard-link aliases while uploading verified files",
+  "agent upload automation streams proved files via cleaned staging paths, blocks protected names generically, and refuses directories explicitly",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2811,7 +2811,26 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const config = yield* ServerConfig.ServerConfig;
-        const setFiles = vi.fn(async (_files: unknown, _options?: unknown) => {});
+        const observedUploads: Array<{
+          readonly paths: ReadonlyArray<string>;
+          readonly contents: ReadonlyArray<string>;
+        }> = [];
+        let failNextSetFiles = false;
+        const setFiles = vi.fn(async (files: unknown, _options?: unknown) => {
+          expect(Array.isArray(files)).toBe(true);
+          const stagedPaths = files as ReadonlyArray<string>;
+          for (const entry of stagedPaths) {
+            expect(typeof entry).toBe("string");
+          }
+          const contents = await Promise.all(
+            stagedPaths.map((staged) => NodeFSP.readFile(staged, "utf8")),
+          );
+          observedUploads.push({ paths: [...stagedPaths], contents });
+          if (failNextSetFiles) {
+            failNextSetFiles = false;
+            throw new Error("simulated playwright upload failure");
+          }
+        });
         const emitPicker = () =>
           page.emit("filechooser", {
             isMultiple: () => true,
@@ -2820,8 +2839,10 @@ it.effect(
           });
 
         const workDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-browser-upload-" });
-        const secretPath = path.join(config.stateDir, "secrets", "browser-upload-secret.txt");
-        yield* fs.makeDirectory(path.dirname(secretPath), { recursive: true });
+        const secretsDir = path.join(config.stateDir, "secrets");
+        const secretPath = path.join(secretsDir, "browser-upload-secret.txt");
+        const missingSecretPath = path.join(secretsDir, "does-not-exist.txt");
+        yield* fs.makeDirectory(secretsDir, { recursive: true });
         yield* fs.writeFileString(secretPath, "BROWSER_UPLOAD_SECRET");
         const requestFilePath = path.join(
           config.stateDir,
@@ -2835,15 +2856,14 @@ it.effect(
         yield* fs.writeFileString(privateKeyPath, "PRIVATE_KEY_SECRET");
         const symlinkToSecret = path.join(workDir, "sym.txt");
         yield* fs.symlink(secretPath, symlinkToSecret);
-        const hardlinkToSecret = path.join(workDir, "hard.txt");
-        yield* Effect.promise(() => NodeFSP.link(secretPath, hardlinkToSecret));
 
         for (const blockedPath of [
           secretPath,
+          secretsDir,
+          missingSecretPath,
           requestFilePath,
           privateKeyPath,
           symlinkToSecret,
-          hardlinkToSecret,
           "/dev/fd/0",
         ]) {
           emitPicker();
@@ -2856,27 +2876,85 @@ it.effect(
             })
             .pipe(Effect.exit);
           expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit)) {
+            const text = String(exit.cause);
+            expect(text).not.toContain("managed by T3 Code");
+            expect(text).not.toContain("Directories cannot be uploaded");
+          }
         }
         expect(setFiles).not.toHaveBeenCalled();
 
-        const normalPath = path.join(workDir, "report.txt");
-        yield* fs.writeFileString(normalPath, "safe upload payload");
+        // Ordinary directory is refused with a clear directory message (not "managed by T3 Code").
+        const ordinaryDir = path.join(workDir, "nested-dir");
+        yield* fs.makeDirectory(ordinaryDir, { recursive: true });
+        emitPicker();
+        const dirExit = yield* broker
+          .invoke({
+            scope,
+            tabId,
+            operation: "upload",
+            input: { paths: [ordinaryDir] },
+          })
+          .pipe(Effect.exit);
+        expect(Exit.isFailure(dirExit)).toBe(true);
+        if (Exit.isFailure(dirExit)) {
+          const text = String(dirExit.cause);
+          expect(text).toContain("Directories cannot be uploaded; pass regular file paths");
+          expect(text).not.toContain("managed by T3 Code");
+        }
+        expect(setFiles).not.toHaveBeenCalled();
+
+        // Ordinary regular files (including duplicate basenames and ordinary hard links) stream via staged paths and clean up on success.
+        const firstPath = path.join(workDir, "report.txt");
+        const secondDir = path.join(workDir, "other");
+        const secondPath = path.join(secondDir, "report.txt");
+        const hardLinkPath = path.join(workDir, "linked.txt");
+        yield* fs.makeDirectory(secondDir, { recursive: true });
+        yield* fs.writeFileString(firstPath, "safe upload payload 1");
+        yield* fs.writeFileString(secondPath, "safe upload payload 2");
+        yield* Effect.promise(() => NodeFSP.link(firstPath, hardLinkPath));
         emitPicker();
         yield* broker.invoke({
           scope,
           tabId,
           operation: "upload",
-          input: { paths: [normalPath] },
+          input: { paths: [firstPath, secondPath, hardLinkPath] },
         });
-        expect(setFiles).toHaveBeenCalledTimes(1);
-        const uploaded = setFiles.mock.calls[0]![0] as ReadonlyArray<{
-          readonly name: string;
-          readonly mimeType: string;
-          readonly buffer: Buffer;
-        }>;
-        expect(uploaded).toHaveLength(1);
-        expect(uploaded[0]!.name).toBe("report.txt");
-        expect(uploaded[0]!.buffer.toString("utf8")).toBe("safe upload payload");
+        expect(observedUploads).toHaveLength(1);
+        const firstBatch = observedUploads[0]!;
+        expect(firstBatch.paths).toHaveLength(3);
+        expect(firstBatch.paths.map((p) => path.basename(p))).toEqual([
+          "report.txt",
+          "report.txt",
+          "linked.txt",
+        ]);
+        expect(firstBatch.contents).toEqual([
+          "safe upload payload 1",
+          "safe upload payload 2",
+          "safe upload payload 1",
+        ]);
+        const stageRoot = path.join(config.stateDir, "server-browser", "upload-stage");
+        for (const staged of firstBatch.paths) {
+          expect(staged.startsWith(`${stageRoot}${path.sep}`)).toBe(true);
+          expect(yield* fs.exists(staged)).toBe(false);
+        }
+
+        // Staging is also removed when Playwright throws during setFiles.
+        failNextSetFiles = true;
+        emitPicker();
+        const failedUploadExit = yield* broker
+          .invoke({
+            scope,
+            tabId,
+            operation: "upload",
+            input: { paths: [firstPath] },
+          })
+          .pipe(Effect.exit);
+        expect(Exit.isFailure(failedUploadExit)).toBe(true);
+        expect(observedUploads).toHaveLength(2);
+        for (const staged of observedUploads[1]!.paths) {
+          expect(yield* fs.exists(staged)).toBe(false);
+        }
       }),
     ).pipe(Effect.provide(layer)),
 );
