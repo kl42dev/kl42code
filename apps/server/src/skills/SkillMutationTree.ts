@@ -352,7 +352,7 @@ function inspectSetupLeafDirectory(
   };
 }
 
-function inspectSetupParentAndChild<Child>(
+function inspectSetupParentAndChild<Child extends { readonly kind: string }>(
   native: SkillTreeNative,
   root: number,
   name: string,
@@ -379,19 +379,15 @@ function inspectSetupParentAndChild<Child>(
   if (native.statAt(fd, ".git") !== null) {
     return { parent: { kind: "unexpected", entryKind: "nested-repository" }, child: absentChild };
   }
+  const child = inspectChild(fd);
+  const childPresent = child.kind !== "absent";
   let hasOtherEntries = false;
-  let childPresent = false;
   for (const entryName of native.names(fd)) {
-    if (entryName === childName) {
-      childPresent = true;
-    } else {
+    if (entryName !== childName) {
       hasOtherEntries = true;
-    }
-    if (hasOtherEntries && childPresent) {
       break;
     }
   }
-  const child = inspectChild(fd);
   return {
     parent: {
       kind: "directory",

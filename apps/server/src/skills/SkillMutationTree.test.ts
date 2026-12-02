@@ -1682,4 +1682,85 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         expect(diskImage(unreadableLeafFixture.parent)).toBeNull();
       }),
   );
+
+  it.effect(
+    "observeSetup stops enumerating parent directory entries on the first sibling when the fixed child is absent",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture("missing");
+        const claudePath = fx.path.join(fx.root, ".claude");
+        NodeFS.mkdirSync(fx.agents);
+        NodeFS.mkdirSync(claudePath);
+        for (let index = 0; index < 50; index += 1) {
+          const fileName = `sibling-${String(index).padStart(2, "0")}.txt`;
+          NodeFS.writeFileSync(fx.path.join(fx.agents, fileName), "x");
+          NodeFS.writeFileSync(fx.path.join(claudePath, fileName), "x");
+        }
+
+        const countsByDir = new Map<string, number>();
+        const load: typeof openSkillTreeNative = (...args) => {
+          const library = openSkillTreeNative(...args);
+          const fdNames = new Map<number, string>();
+          return {
+            ...library,
+            native: {
+              ...library.native,
+              openDirectory(parentFd, name) {
+                const opened = library.native.openDirectory(parentFd, name);
+                fdNames.set(opened, name);
+                return opened;
+              },
+              close(fd) {
+                fdNames.delete(fd);
+                library.native.close(fd);
+              },
+              *names(fd) {
+                const dirName = fdNames.get(fd) ?? "unknown";
+                for (const entry of library.native.names(fd)) {
+                  countsByDir.set(dirName, (countsByDir.get(dirName) ?? 0) + 1);
+                  yield entry;
+                }
+              },
+            },
+          };
+        };
+
+        const observed = yield* onTree((tree) =>
+          tree.observeSetup(fx.setupProof(), { includeClaude: true }),
+        ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.LoadSkillTreeNative, load));
+
+        expect(observed.agents).toMatchObject({
+          kind: "directory",
+          empty: false,
+          hasOtherEntries: true,
+        });
+        expect(observed.agentsSkills).toEqual({ kind: "absent" });
+        expect(observed.claude).toMatchObject({
+          kind: "directory",
+          empty: false,
+          hasOtherEntries: true,
+        });
+        expect(observed.claudeSkills).toEqual({ kind: "absent" });
+        expect(countsByDir.get(".agents")).toBe(1);
+        expect(countsByDir.get(".claude")).toBe(1);
+
+        // When skills IS present alongside siblings, enumeration still stops at the first other entry.
+        countsByDir.clear();
+        NodeFS.symlinkSync("../.agents/skills", fx.path.join(claudePath, "skills"));
+        const withAlias = yield* onTree((tree) =>
+          tree.observeSetup(fx.setupProof(), { includeClaude: true }),
+        ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.LoadSkillTreeNative, load));
+        expect(withAlias.claude).toMatchObject({
+          kind: "directory",
+          empty: false,
+          hasOtherEntries: true,
+        });
+        expect(withAlias.claudeSkills).toMatchObject({
+          kind: "link",
+          target: "../.agents/skills",
+        });
+        expect(countsByDir.get(".claude") ?? 0).toBeLessThanOrEqual(2);
+      }),
+  );
 });
