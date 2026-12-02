@@ -16,6 +16,12 @@ import { sha256Digest } from "../library/libraryRevision.ts";
 import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
 import { skillLeafKey } from "./skillOperationClaims.ts";
 import {
+  decodeSkillTreeArchive,
+  maskSkillTreeArchiveMode,
+  type DecodedSkillTreeArchive,
+  type SkillTreeArchiveEntry,
+} from "./skillTreeArchive.ts";
+import {
   isSkillTreeNativeError,
   openSkillTreeNative,
   SkillTreeNativeError,
@@ -160,6 +166,12 @@ export class SkillMutationTree extends Context.Service<
       expected: Absent,
       operationId: SkillOperationId,
       plan: CopyPlan,
+    ) => Mutation<SkillTreeImage>;
+    readonly publishArchive: (
+      proof: ProvedTarget,
+      expected: Absent,
+      operationId: SkillOperationId,
+      archiveBytes: Uint8Array,
     ) => Mutation<SkillTreeImage>;
     readonly quarantine: (
       proof: ProvedTarget,
@@ -606,6 +618,124 @@ function writeCopy(held: Held, parent: number, copy: CopyDirectory, device: bigi
         offset += written;
       }
       native.sync(fd);
+    }
+  }
+}
+
+type ArchiveFileNode = {
+  readonly kind: "file";
+  readonly mode: number;
+  readonly bytes: Uint8Array;
+};
+type ArchiveDirectoryNode = {
+  readonly kind: "directory";
+  readonly mode: number;
+  readonly children: Map<string, ArchiveDirectoryNode | ArchiveFileNode>;
+};
+
+function prepareArchiveTree(archive: DecodedSkillTreeArchive): {
+  readonly root: ArchiveDirectoryNode;
+  readonly rootMode: number;
+  readonly entriesByPath: ReadonlyMap<string, SkillTreeArchiveEntry>;
+  readonly fileDigests: ReadonlyMap<string, LibraryContentDigest>;
+} {
+  const rootEntry = archive.entries[0];
+  if (rootEntry === undefined || rootEntry.kind !== "directory" || rootEntry.path !== "") {
+    conflict();
+  }
+  const rootMode = maskSkillTreeArchiveMode(rootEntry.mode);
+  const root: ArchiveDirectoryNode = { kind: "directory", mode: rootMode, children: new Map() };
+  const directories = new Map<string, ArchiveDirectoryNode>([["", root]]);
+  const entriesByPath = new Map<string, SkillTreeArchiveEntry>([["", rootEntry]]);
+  const fileDigests = new Map<string, LibraryContentDigest>();
+
+  for (const entry of archive.entries.slice(1)) {
+    const slash = entry.path.lastIndexOf("/");
+    const parentPath = slash < 0 ? "" : entry.path.slice(0, slash);
+    const name = slash < 0 ? entry.path : entry.path.slice(slash + 1);
+    const parentNode = directories.get(parentPath);
+    if (parentNode === undefined || parentNode.children.has(name)) {
+      conflict();
+    }
+    const mode = maskSkillTreeArchiveMode(entry.mode);
+    if (entry.kind === "directory") {
+      const node: ArchiveDirectoryNode = { kind: "directory", mode, children: new Map() };
+      parentNode.children.set(name, node);
+      directories.set(entry.path, node);
+    } else {
+      parentNode.children.set(name, { kind: "file", mode, bytes: entry.bytes });
+      fileDigests.set(entry.path, sha256Digest(entry.bytes));
+    }
+    entriesByPath.set(entry.path, entry);
+  }
+  return { root, rootMode, entriesByPath, fileDigests };
+}
+
+function writeArchiveTree(
+  held: Held,
+  parent: number,
+  directory: ArchiveDirectoryNode,
+  device: bigint,
+) {
+  const { native } = held;
+  for (const [name, node] of directory.children) {
+    using scope = new DisposableStack();
+    if (node.kind === "directory") {
+      const child = newDirectory(held, parent, name, device, scope);
+      writeArchiveTree(held, child.fd, node, device);
+      const inheritedSgid = native.stat(child.fd).mode & 0o2000;
+      native.chmod(child.fd, inheritedSgid | (node.mode & 0o777));
+      native.sync(child.fd);
+    } else {
+      const mode = node.mode & 0o777;
+      const fd = holdDescriptor(native, native.create(parent, name, 0o600), scope);
+      const opened = native.stat(fd);
+      if (opened.dev !== device || opened.kind !== "file" || opened.nlink !== 1) {
+        conflict();
+      }
+      const bytes = Buffer.from(node.bytes.buffer, node.bytes.byteOffset, node.bytes.byteLength);
+      for (let offset = 0; offset < bytes.length;) {
+        const written = native.write(fd, bytes.subarray(offset));
+        if (written === 0) {
+          throw new SkillTreeNativeError({ call: "write", reason: "io" });
+        }
+        offset += written;
+      }
+      native.chmod(fd, mode);
+      native.sync(fd);
+    }
+  }
+}
+
+function verifyStagedArchive(
+  staged: SkillTreeImage,
+  entriesByPath: ReadonlyMap<string, SkillTreeArchiveEntry>,
+  fileDigests: ReadonlyMap<string, LibraryContentDigest>,
+) {
+  if (
+    staged.entries.length !== entriesByPath.size ||
+    (staged.entries[0]!.mode & ~0o2000) !== 0o700
+  ) {
+    conflict();
+  }
+  for (const item of staged.entries.slice(1)) {
+    const expected = entriesByPath.get(item.path);
+    if (expected === undefined || expected.kind !== item.kind) {
+      conflict();
+    }
+    const expectedMode = maskSkillTreeArchiveMode(expected.mode);
+    if (item.kind === "directory") {
+      if ((item.mode & ~0o2000) !== expectedMode) {
+        conflict();
+      }
+    } else {
+      if (
+        item.mode !== expectedMode ||
+        item.size !== BigInt(expected.bytes.byteLength) ||
+        item.sha256 !== fileDigests.get(item.path)
+      ) {
+        conflict();
+      }
     }
   }
 }
@@ -1187,6 +1317,58 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const publishArchive = Effect.fn("SkillMutationTree.publishArchive")(function* (
+    proof: ProvedTarget,
+    expected: Absent,
+    operationId: SkillOperationId,
+    archiveBytes: Uint8Array,
+  ) {
+    return yield* atRoot(proof, (held, root, parent) => {
+      const { native } = held;
+      const staging = slotName("stage", operationId);
+      const device = proof.boundary.identity.dev;
+      if (
+        !sameEntry(readTarget(native, parent, proof), expected) ||
+        hasFoldedLeafCollision(native, parent, proof.leaf)
+      ) {
+        conflict();
+      }
+      const decoded = decodeSkillTreeArchive(archiveBytes);
+      if (!decoded.ok) {
+        conflict();
+      }
+      const prepared = prepareArchiveTree(decoded.archive);
+      const stage = newDirectory(held, root, staging, device);
+      writeArchiveTree(held, stage.fd, prepared.root, device);
+      const staged = observeSkillTree(native, root, staging, device, undefined, stage.identity);
+      verifyStagedArchive(staged, prepared.entriesByPath, prepared.fileDigests);
+      native.sync(root);
+      const finalMode = (staged.entries[0]!.mode & 0o2000) | (prepared.rootMode & 0o777);
+      const expectedTree = {
+        identity: staged.identity,
+        digest: digestSkillTreeEntries(staged.entries, finalMode),
+      };
+      native.chmod(stage.fd, finalMode);
+      native.sync(stage.fd);
+      if (hasFoldedLeafCollision(native, parent, proof.leaf)) {
+        conflict();
+      }
+      const namedStage = native.statAt(root, staging);
+      if (
+        namedStage?.kind !== "directory" ||
+        !sameIdentity(namedStage, stage.identity) ||
+        namedStage.mode !== finalMode
+      ) {
+        conflict();
+      }
+      native.rename(root, staging, parent, proof.leaf, "exclusive");
+      native.sync(parent);
+      native.sync(root);
+      expectAbsent(native, root, staging);
+      return expectTree(observeSkillTree(native, parent, proof.leaf, device), expectedTree);
+    });
+  });
+
   const quarantine = Effect.fn("SkillMutationTree.quarantine")(function* (
     proof: ProvedTarget,
     expected: TreePreimage,
@@ -1282,6 +1464,7 @@ const make = Effect.gen(function* () {
     observe,
     captureTree,
     publishCopy,
+    publishArchive,
     quarantine,
     restore,
     discard,

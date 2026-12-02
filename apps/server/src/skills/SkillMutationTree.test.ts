@@ -26,8 +26,10 @@ import * as ServerConfig from "../config.ts";
 import * as Tree from "./SkillMutationTree.ts";
 import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
+import { SKILL_MATERIALIZATION_LIMITS as limits } from "../library/librarySkillMaterializationPlan.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as Journal from "./SkillOperationJournal.ts";
+import { SKILL_TREE_ARCHIVE_MAX_ENTRIES, encodeSkillTreeArchive } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
 
 const absent = { kind: "absent" } as const;
@@ -137,6 +139,17 @@ const copy = {
     ]),
   ),
 };
+const sampleArchive = (() => {
+  const encoded = encodeSkillTreeArchive([
+    { kind: "directory", path: "", mode: 0o750 },
+    { kind: "file", path: "SKILL.md", mode: 0o640, bytes: new TextEncoder().encode("skill") },
+    { kind: "directory", path: "bin", mode: 0o755 },
+    { kind: "file", path: "bin/run", mode: 0o755, bytes: new TextEncoder().encode("tool") },
+    { kind: "directory", path: "empty", mode: 0o700 },
+  ]);
+  if (!encoded.ok) throw new Error(`Failed to build sample archive: ${encoded.detail}`);
+  return encoded.archive;
+})();
 const stage = `.t3-skill-stage-${opId}`;
 const quarantine = `.t3-skill-quarantine-${opId}`;
 const swap = `.t3-skill-swap-${opId}`;
@@ -173,6 +186,7 @@ const actions = [
   "observe",
   "capture",
   "publish",
+  "publish-archive",
   "quarantine",
   "restore",
   "discard",
@@ -220,6 +234,10 @@ const scenario = Effect.fn("SkillMutationTree.testScenario")(function* (action: 
     case "publish": {
       const proof = fx.proof();
       return invoke((tree) => tree.publishCopy(proof, absent, opId, copy));
+    }
+    case "publish-archive": {
+      const proof = fx.proof();
+      return invoke((tree) => tree.publishArchive(proof, absent, opId, sampleArchive.bytes));
     }
     case "restore":
     case "discard": {
@@ -303,6 +321,15 @@ function checkHeldAction(action: Action, fx: Fixture, result: unknown) {
       break;
     case "publish":
       expect(NodeFS.lstatSync(fx.path.join(leaf, "bin/run")).mode & 0o100).toBe(0o100);
+      expect(diskImage(fx.path.join(fx.root, stage))).toBeNull();
+      assertTree(fx, leaf);
+      break;
+    case "publish-archive":
+      expect(NodeFS.lstatSync(leaf).mode & 0o777).toBe(0o750);
+      expect(NodeFS.lstatSync(fx.path.join(leaf, "SKILL.md")).mode & 0o777).toBe(0o640);
+      expect(NodeFS.lstatSync(fx.path.join(leaf, "bin/run")).mode & 0o777).toBe(0o755);
+      expect(NodeFS.lstatSync(fx.path.join(leaf, "empty")).isDirectory()).toBe(true);
+      expect(NodeFS.lstatSync(fx.path.join(leaf, "empty")).mode & 0o777).toBe(0o700);
       expect(diskImage(fx.path.join(fx.root, stage))).toBeNull();
       assertTree(fx, leaf);
       break;
@@ -2082,6 +2109,479 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       Effect.andThen(
         verifyActionFaultPrefix("capture", { splitFaultDirectoryBatches: true }),
         verifyActionFaultPrefix("capture", { splitMonitorDirectoryBatches: true }),
+      ),
+  );
+
+  it.effect(
+    "publishArchive round-trips captured trees with empty directories, read-only entries, exact masked modes, and stable archive digest",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        const tree = yield* Tree.SkillMutationTree;
+
+        const sourceDir = fx.path.join(fx.parent, "original");
+        const readonlyDir = fx.path.join(sourceDir, "readonly");
+        const restoredReadonlyDir = fx.path.join(fx.parent, "restored", "readonly");
+        NodeFS.mkdirSync(sourceDir, { mode: 0o755 });
+        NodeFS.writeFileSync(fx.path.join(sourceDir, "SKILL.md"), "# Original\n");
+        NodeFS.chmodSync(fx.path.join(sourceDir, "SKILL.md"), 0o640);
+        NodeFS.mkdirSync(fx.path.join(sourceDir, "bin"), { mode: 0o755 });
+        NodeFS.writeFileSync(fx.path.join(sourceDir, "bin", "tool"), "#!/bin/sh\n");
+        NodeFS.chmodSync(fx.path.join(sourceDir, "bin", "tool"), 0o755);
+        NodeFS.chmodSync(fx.path.join(sourceDir, "bin"), 0o755);
+        NodeFS.mkdirSync(fx.path.join(sourceDir, "empty"), { mode: 0o700 });
+        NodeFS.chmodSync(fx.path.join(sourceDir, "empty"), 0o700);
+        NodeFS.mkdirSync(fx.path.join(sourceDir, "notes"), { mode: 0o755 });
+        NodeFS.writeFileSync(fx.path.join(sourceDir, "notes", "café.txt"), "");
+        NodeFS.chmodSync(fx.path.join(sourceDir, "notes", "café.txt"), 0o600);
+        NodeFS.mkdirSync(readonlyDir, { mode: 0o755 });
+        NodeFS.writeFileSync(fx.path.join(readonlyDir, "locked.bin"), Buffer.from([0, 1, 255]));
+        NodeFS.chmodSync(fx.path.join(readonlyDir, "locked.bin"), 0o400);
+        NodeFS.chmodSync(readonlyDir, 0o500);
+        NodeFS.chmodSync(sourceDir, 0o750);
+
+        const emptyOrigin = fx.path.join(fx.parent, "empty-origin");
+        NodeFS.mkdirSync(emptyOrigin, { mode: 0o755 });
+        NodeFS.chmodSync(emptyOrigin, 0o700);
+
+        try {
+          const captured = yield* tree.captureTree(fx.proof("original"));
+          expect(captured.kind).toBe("captured");
+          if (captured.kind !== "captured") return;
+
+          const published = yield* tree.publishArchive(
+            fx.proof("restored"),
+            absent,
+            opId,
+            captured.archive.bytes,
+          );
+          expect(published.descriptorDigest).toBe(captured.image.descriptorDigest);
+          expect(
+            published.entries.map((entry) => [
+              entry.path,
+              entry.kind,
+              entry.mode & 0o777,
+              entry.size,
+              entry.sha256,
+            ]),
+          ).toEqual(
+            captured.image.entries.map((entry) => [
+              entry.path,
+              entry.kind,
+              entry.mode & 0o777,
+              entry.size,
+              entry.sha256,
+            ]),
+          );
+          // Files carry zero special bits after archive publication.
+          for (const entry of published.entries) {
+            if (entry.kind === "file") {
+              expect(entry.mode & ~0o777).toBe(0);
+            }
+          }
+
+          // Capturing the published tree again produces a byte-identical archive and identical digest.
+          const recaptured = yield* tree.captureTree(fx.proof("restored"));
+          expect(recaptured.kind).toBe("captured");
+          if (recaptured.kind !== "captured") return;
+          expect(recaptured.archive.sha256).toBe(captured.archive.sha256);
+          expect(recaptured.archive.bytes).toEqual(captured.archive.bytes);
+
+          // Empty root directory round-trips cleanly.
+          const emptyCaptured = yield* tree.captureTree(fx.proof("empty-origin"));
+          expect(emptyCaptured.kind).toBe("captured");
+          if (emptyCaptured.kind !== "captured") return;
+          const emptyPublished = yield* tree.publishArchive(
+            fx.proof("empty-restored"),
+            absent,
+            opId,
+            emptyCaptured.archive.bytes,
+          );
+          expect(emptyPublished.entries).toHaveLength(1);
+          expect(emptyPublished.entries[0]!.mode & 0o777).toBe(0o700);
+        } finally {
+          for (const dir of [readonlyDir, restoredReadonlyDir]) {
+            if (NodeFS.existsSync(dir)) NodeFS.chmodSync(dir, 0o700);
+          }
+        }
+      }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect(
+    "publishArchive round-trips deep (depth 16) and wide (8705 entries) trees at existing bounds",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        const tree = yield* Tree.SkillMutationTree;
+
+        const deepOrigin = fx.path.join(fx.parent, "deep-origin");
+        const deepest = fx.path.join(
+          deepOrigin,
+          ...Array.from({ length: limits.maxDepth }, () => "d"),
+        );
+        NodeFS.mkdirSync(deepest, { recursive: true });
+        NodeFS.writeFileSync(fx.path.join(deepest, "leaf.txt"), "deep-bytes");
+        const deepCaptured = yield* tree.captureTree(fx.proof("deep-origin"));
+        expect(deepCaptured.kind).toBe("captured");
+        if (deepCaptured.kind !== "captured") return;
+        const deepPublished = yield* tree.publishArchive(
+          fx.proof("deep-restored"),
+          absent,
+          opId,
+          deepCaptured.archive.bytes,
+        );
+        expect(deepPublished.descriptorDigest).toBe(deepCaptured.image.descriptorDigest);
+        expect(deepPublished.entries).toHaveLength(limits.maxDepth + 2);
+
+        const wideOrigin = fx.path.join(fx.parent, "wide-origin");
+        NodeFS.mkdirSync(wideOrigin);
+        for (let index = 0; index < SKILL_TREE_ARCHIVE_MAX_ENTRIES - 1; index += 1) {
+          NodeFS.mkdirSync(fx.path.join(wideOrigin, `d${index}`));
+        }
+        const wideCaptured = yield* tree.captureTree(fx.proof("wide-origin"));
+        expect(wideCaptured.kind).toBe("captured");
+        if (wideCaptured.kind !== "captured") return;
+        const widePublished = yield* tree.publishArchive(
+          fx.proof("wide-restored"),
+          absent,
+          opId,
+          wideCaptured.archive.bytes,
+        );
+        expect(widePublished.entries).toHaveLength(SKILL_TREE_ARCHIVE_MAX_ENTRIES);
+      }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect(
+    "publishArchive strips captured special mode bits and preserves only inherited Linux directory SGID",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const platform = yield* HostProcess.Platform;
+        const fx = yield* fixture();
+
+        // Capture a tree whose observed stats report setuid/setgid/sticky bits.
+        const origin = fx.path.join(fx.parent, "special-origin");
+        NodeFS.mkdirSync(origin, { mode: 0o755 });
+        NodeFS.chmodSync(origin, 0o1750);
+        NodeFS.mkdirSync(fx.path.join(origin, "sub"), { mode: 0o755 });
+        NodeFS.chmodSync(fx.path.join(origin, "sub"), 0o1755);
+        NodeFS.writeFileSync(fx.path.join(origin, "SKILL.md"), "body");
+        NodeFS.chmodSync(fx.path.join(origin, "SKILL.md"), 0o1640);
+        NodeFS.writeFileSync(fx.path.join(origin, "sub", "tool"), "run");
+        NodeFS.chmodSync(fx.path.join(origin, "sub", "tool"), 0o1755);
+
+        const specialBitCaptureLoad: typeof openSkillTreeNative = (...args) => {
+          const library = openSkillTreeNative(...args);
+          const injectBits = <T extends { readonly kind: string; readonly mode: number }>(
+            s: T,
+          ): T =>
+            s.kind === "file"
+              ? { ...s, mode: s.mode | 0o7000 }
+              : s.kind === "directory"
+                ? { ...s, mode: s.mode | 0o3000 }
+                : s;
+          return {
+            ...library,
+            native: {
+              ...library.native,
+              stat(fd) {
+                return injectBits(library.native.stat(fd));
+              },
+              statAt(fd, name) {
+                const stat = library.native.statAt(fd, name);
+                return stat === null ? null : injectBits(stat);
+              },
+            },
+          };
+        };
+
+        const captured = yield* onTree((tree) => tree.captureTree(fx.proof("special-origin"))).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, specialBitCaptureLoad),
+        );
+        expect(captured.kind).toBe("captured");
+        if (captured.kind !== "captured") return;
+
+        // Publish into a normal (non-SGID) checkout: zero setuid, setgid, or sticky bits remain.
+        const normalPublished = yield* onTree((tree) =>
+          tree.publishArchive(fx.proof("normal-restored"), absent, opId, captured.archive.bytes),
+        ).pipe(Effect.provide(Tree.layer));
+        for (const entry of normalPublished.entries) {
+          expect(entry.mode & 0o7000).toBe(0);
+        }
+        expect(normalPublished.entries.map((entry) => [entry.path, entry.mode & 0o777])).toEqual([
+          ["", 0o750],
+          ["SKILL.md", 0o640],
+          ["sub", 0o755],
+          ["sub/tool", 0o755],
+        ]);
+
+        // Publish into an SGID checkout: directories inherit 0o2000; files NEVER get setuid/setgid/sticky.
+        if (platform === "linux") {
+          const sgidFx = yield* fixture("missing");
+          NodeFS.chmodSync(sgidFx.root, 0o2775);
+          const sgidPublished = yield* onTree((tree) =>
+            Effect.gen(function* () {
+              const first = yield* tree.createSetupParent(sgidFx.setupProof(), [null, null]);
+              yield* tree.createSetupParent(sgidFx.setupProof(), first);
+              return yield* tree.publishArchive(
+                sgidFx.proof("sgid-restored"),
+                absent,
+                opId,
+                captured.archive.bytes,
+              );
+            }),
+          ).pipe(Effect.provide(Tree.layer));
+          expect(
+            sgidPublished.entries.map((entry) => [entry.path, entry.kind, entry.mode & 0o7777]),
+          ).toEqual([
+            ["", "directory", 0o2750],
+            ["SKILL.md", "file", 0o640],
+            ["sub", "directory", 0o2755],
+            ["sub/tool", "file", 0o755],
+          ]);
+        } else {
+          // On Darwin, simulate Linux directory SGID inheritance through native stat/chmod interception.
+          const chmodModes: Array<number> = [];
+          const sgidLoad: typeof openSkillTreeNative = (...args) => {
+            const library = openSkillTreeNative(...args);
+            const sgidDirInos = new Set<bigint>();
+            return {
+              ...library,
+              native: {
+                ...library.native,
+                mkdir(fd, name) {
+                  library.native.mkdir(fd, name);
+                  const created = library.native.statAt(fd, name);
+                  if (created !== null) {
+                    sgidDirInos.add(created.ino);
+                  }
+                },
+                stat(fd) {
+                  const stat = library.native.stat(fd);
+                  return stat.kind === "directory" && sgidDirInos.has(stat.ino)
+                    ? { ...stat, mode: stat.mode | 0o2000 }
+                    : stat;
+                },
+                statAt(fd, name) {
+                  const stat = library.native.statAt(fd, name);
+                  return stat !== null && stat.kind === "directory" && sgidDirInos.has(stat.ino)
+                    ? { ...stat, mode: stat.mode | 0o2000 }
+                    : stat;
+                },
+                chmod(fd, mode) {
+                  chmodModes.push(mode);
+                  library.native.chmod(fd, mode & 0o777);
+                },
+              },
+            };
+          };
+          const sgidPublished = yield* onTree((tree) =>
+            tree.publishArchive(fx.proof("sgid-restored"), absent, opId, captured.archive.bytes),
+          ).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, sgidLoad),
+          );
+          expect(
+            sgidPublished.entries.map((entry) => [entry.path, entry.kind, entry.mode & 0o7777]),
+          ).toEqual([
+            ["", "directory", 0o2750],
+            ["SKILL.md", "file", 0o640],
+            ["sub", "directory", 0o2755],
+            ["sub/tool", "file", 0o755],
+          ]);
+          // Directories received inherited 0o2000 | maskedMode; files received maskedMode only.
+          expect(chmodModes).toContain(0o2750);
+          expect(chmodModes).toContain(0o2755);
+          expect(chmodModes).toContain(0o640);
+          expect(chmodModes).toContain(0o755);
+          expect(chmodModes.every((mode) => (mode & 0o5000) === 0)).toBe(true);
+        }
+      }),
+  );
+
+  it.effect(
+    "publishArchive refuses malformed archives, occupied leaves, folded siblings, and swapped stage names",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+
+        // 1. Malformed archives (bad magic, trailing bytes, patched setuid bit) are refused BEFORE staging.
+        const trailingBytes = new Uint8Array(sampleArchive.bytes.byteLength + 1);
+        trailingBytes.set(sampleArchive.bytes, 0);
+        const setuidPatched = new Uint8Array(sampleArchive.bytes);
+        // First record (root) mode sits at header(20) + offset 2..3 (uint16 BE).
+        setuidPatched[22] = (0o4750 >> 8) & 0xff;
+        setuidPatched[23] = 0o4750 & 0xff;
+        for (const badArchive of [new Uint8Array([0, 1, 2, 3]), trailingBytes, setuidPatched]) {
+          const err = yield* Effect.flip(
+            onTree((tree) => tree.publishArchive(fx.proof(), absent, opId, badArchive)).pipe(
+              Effect.provide(Tree.layer),
+            ),
+          );
+          expect(err.reason).toBe("conflict");
+          expect(NodeFS.readdirSync(fx.root)).toEqual([".agents"]);
+          expect(NodeFS.readdirSync(fx.parent)).toEqual([]);
+        }
+
+        // 2. Occupied leaf (file, directory, symlink) is refused before staging and preserved.
+        for (const kind of ["file", "directory", "link"] as const) {
+          const occupiedFx = yield* fixture();
+          if (kind === "file") NodeFS.writeFileSync(occupiedFx.location, "person");
+          else if (kind === "directory") NodeFS.mkdirSync(occupiedFx.location);
+          else NodeFS.symlinkSync(occupiedFx.materialized, occupiedFx.location);
+          const before = diskImage(occupiedFx.root);
+          const err = yield* Effect.flip(
+            onTree((tree) =>
+              tree.publishArchive(occupiedFx.proof(), absent, opId, sampleArchive.bytes),
+            ).pipe(Effect.provide(Tree.layer)),
+          );
+          expect(err.reason).toBe("conflict");
+          expect(diskImage(occupiedFx.root)).toEqual(before);
+        }
+
+        // 3. Folded sibling (R-70): pre-stage refuses with conflict; racing in before rename refuses with repair-required and 0 renames.
+        const foldedFx = yield* fixture();
+        const foldedProof = foldedFx.proof("example");
+        const parentId = foldedProof.parent.identity;
+        for (const [injectOnCall, expectedReason] of [
+          [1, "conflict"],
+          [2, "repair-required"],
+        ] as const) {
+          let parentNamesCalls = 0;
+          let renameCalls = 0;
+          const load: typeof openSkillTreeNative = (...args) => {
+            const library = openSkillTreeNative(...args);
+            return {
+              ...library,
+              native: {
+                ...library.native,
+                *names(fd) {
+                  const stat = library.native.stat(fd);
+                  if (stat.dev === parentId.dev && stat.ino === parentId.ino) {
+                    parentNamesCalls += 1;
+                    if (parentNamesCalls >= injectOnCall) {
+                      yield "Example";
+                    }
+                  }
+                  yield* library.native.names(fd);
+                },
+                rename(...renameArgs) {
+                  renameCalls += 1;
+                  return library.native.rename(...renameArgs);
+                },
+              },
+            };
+          };
+          const err = yield* Effect.flip(
+            onTree((t) => t.publishArchive(foldedProof, absent, opId, sampleArchive.bytes)).pipe(
+              Effect.provide(Tree.layer),
+              Effect.provideService(Tree.LoadSkillTreeNative, load),
+            ),
+          );
+          expect(err.reason).toBe(expectedReason);
+          expect(renameCalls).toBe(0);
+          const stagePath = foldedFx.path.join(foldedFx.root, stage);
+          if (NodeFS.existsSync(stagePath)) {
+            NodeFS.rmSync(stagePath, { recursive: true, force: true });
+          }
+        }
+
+        // 4. R-78: folded scan precedes final stage identity/mode check immediately before rename,
+        // and swapping the stage name before rename refuses with repair-required and 0 renames.
+        const orderFx = yield* fixture();
+        let afterFinalChmod = false;
+        const postChmodCalls: Array<string> = [];
+        const orderLoad: typeof openSkillTreeNative = (...args) => {
+          const library = openSkillTreeNative(...args);
+          return {
+            ...library,
+            native: {
+              ...library.native,
+              chmod(fd, mode) {
+                if ((mode & 0o777) === 0o750) {
+                  afterFinalChmod = true;
+                  postChmodCalls.length = 0;
+                }
+                library.native.chmod(fd, mode);
+              },
+              names(fd, options) {
+                if (afterFinalChmod) postChmodCalls.push("scan");
+                return library.native.names(fd, options);
+              },
+              statAt(fd, name) {
+                if (afterFinalChmod && name === stage) postChmodCalls.push("stat-stage");
+                return library.native.statAt(fd, name);
+              },
+              rename(sourceFd, sourceName, destinationFd, destinationName, mode) {
+                if (afterFinalChmod && sourceName === stage) postChmodCalls.push("rename");
+                return library.native.rename(
+                  sourceFd,
+                  sourceName,
+                  destinationFd,
+                  destinationName,
+                  mode,
+                );
+              },
+            },
+          };
+        };
+        yield* onTree((t) =>
+          t.publishArchive(orderFx.proof(), absent, opId, sampleArchive.bytes),
+        ).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, orderLoad),
+        );
+        expect(postChmodCalls.slice(0, 3)).toEqual(["scan", "stat-stage", "rename"]);
+
+        const swapFx = yield* fixture();
+        let swappedStage = false;
+        let swapRenameCalls = 0;
+        const swapLoad: typeof openSkillTreeNative = (...args) => {
+          const library = openSkillTreeNative(...args);
+          return {
+            ...library,
+            native: {
+              ...library.native,
+              chmod(fd, mode) {
+                library.native.chmod(fd, mode);
+                if (!swappedStage && (mode & 0o777) === 0o750) {
+                  swappedStage = true;
+                  const stagePath = swapFx.path.join(swapFx.root, stage);
+                  NodeFS.renameSync(stagePath, swapFx.path.join(swapFx.temp, "real-stage"));
+                  NodeFS.mkdirSync(stagePath, { mode: 0o750 });
+                  NodeFS.chmodSync(stagePath, 0o750);
+                }
+              },
+              rename(...renameArgs) {
+                swapRenameCalls += 1;
+                return library.native.rename(...renameArgs);
+              },
+            },
+          };
+        };
+        const swapErr = yield* Effect.flip(
+          onTree((t) => t.publishArchive(swapFx.proof(), absent, opId, sampleArchive.bytes)).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, swapLoad),
+          ),
+        );
+        expect(swappedStage).toBe(true);
+        expect(swapErr.reason).toBe("repair-required");
+        expect(swapRenameCalls).toBe(0);
+        expect(diskImage(swapFx.location)).toBeNull();
+      }),
+  );
+
+  it.effect(
+    "publish-archive preserves fault alignment and closes descriptors across short directory-read batches",
+    () =>
+      Effect.andThen(
+        verifyActionFaultPrefix("publish-archive", { splitFaultDirectoryBatches: true }),
+        verifyActionFaultPrefix("publish-archive", { splitMonitorDirectoryBatches: true }),
       ),
   );
 });
