@@ -40,6 +40,7 @@ import {
 } from "./skillTreeNative.ts";
 import {
   holdDescriptor,
+  sameIdentity,
   SkillTreeObservationError,
   summarizeSkillTreeImage,
   type SkillTreeSummary,
@@ -182,11 +183,11 @@ const ArchiveFileNameS = Str.check(
   }),
 );
 const ArchiveFileDestinationS = Struct({
-  directory: Str.check(Schema.isPattern(/^\/[^\0]*$/u)),
+  directory: DirS,
   fileName: ArchiveFileNameS,
 });
 const ArchiveFileSourceS = Struct({
-  directory: Str.check(Schema.isPattern(/^\/[^\0]*$/u)),
+  directory: DirS,
   fileName: ArchiveFileNameS,
   sha256: Digest,
   byteLength: NonNeg,
@@ -263,6 +264,7 @@ const SerializedErrorS = Struct({
   reason: Lits(WORKER_CHILD_ERROR_REASONS),
   native: opt(Struct({ call: Str, reason: SkillTreeNativeError.fields.reason, code: opt(Str) })),
   observation: opt(Struct({ reason: SkillTreeObservationError.fields.reason })),
+  fileMayRemain: opt(Lit(true)),
 }).check(Schema.makeFilter((e) => !(e.native !== undefined && e.observation !== undefined)));
 const StatA = { path: Str, dev: Big, ino: Big, mode: Int };
 const StatB = { nlink: Int, size: Big, mtime: Big, ctime: Big };
@@ -656,7 +658,7 @@ export function decodeWorkerJob(
     return TOO_LARGE;
   if (job.op === "captureTree") {
     if (
-      tooLong(job.destination.directory) ||
+      tooLong(job.destination.directory.path) ||
       (job.maxArchiveBytes !== undefined && job.maxArchiveBytes > SKILL_TREE_ARCHIVE_MAX_BYTES)
     ) {
       return TOO_LARGE;
@@ -664,7 +666,10 @@ export function decodeWorkerJob(
     return { ok: true, job };
   }
   if (job.op === "publishArchive") {
-    if (tooLong(job.archive.directory) || job.archive.byteLength > SKILL_TREE_ARCHIVE_MAX_BYTES) {
+    if (
+      tooLong(job.archive.directory.path) ||
+      job.archive.byteLength > SKILL_TREE_ARCHIVE_MAX_BYTES
+    ) {
       return TOO_LARGE;
     }
     return { ok: true, job };
@@ -715,12 +720,23 @@ const toS = (p: SetupProof): ProvedSetupParents => ({
   targetIdentity: PLACEHOLDER,
 });
 const toP = (p: TargetProof | SetupProof) => (isTarget(p) ? toT(p) : toS(p));
-const serErr = (reason: TreeErr["reason"] | "result-undeliverable", cause: unknown): SerErr => {
+const serErr = (
+  reason: TreeErr["reason"] | "result-undeliverable",
+  cause: unknown,
+  fileMayRemain?: true,
+): SerErr => {
+  const remainder = fileMayRemain ? { fileMayRemain: true as const } : {};
   if (isSkillTreeNativeError(cause)) {
     const { call, reason: r, code } = cause;
-    return { reason, native: code === undefined ? { call, reason: r } : { call, reason: r, code } };
+    return {
+      reason,
+      native: code === undefined ? { call, reason: r } : { call, reason: r, code },
+      ...remainder,
+    };
   }
-  return isObsError(cause) ? { reason, observation: { reason: cause.reason } } : { reason };
+  return isObsError(cause)
+    ? { reason, observation: { reason: cause.reason }, ...remainder }
+    : { reason, ...remainder };
 };
 const send = (message: SkillMutationWorkerMessage, onSent?: () => void) => {
   if (typeof process.send !== "function") process.exit(1);
@@ -733,6 +749,7 @@ const send = (message: SkillMutationWorkerMessage, onSent?: () => void) => {
 type ChildJobError = {
   readonly reason: TreeErr["reason"] | "result-undeliverable";
   readonly cause?: unknown;
+  readonly fileMayRemain?: true;
 };
 
 const ZERO_SUMMARY_DIGEST = sha256Digest("");
@@ -769,9 +786,9 @@ function readVerifiedArchiveFile(
   try {
     using scope = new DisposableStack();
     const { native } = scope.use(loadNative(process.platform, process.arch));
-    const dirFd = holdDescriptor(native, native.openRoot(source.directory), scope);
+    const dirFd = holdDescriptor(native, native.openRoot(source.directory.path), scope);
     const dirStat = native.stat(dirFd);
-    if (dirStat.kind !== "directory") {
+    if (dirStat.kind !== "directory" || !sameIdentity(dirStat, source.directory.identity)) {
       return { ok: false, error: { reason: "conflict" } };
     }
     const fileFd = holdDescriptor(native, native.openFile(dirFd, source.fileName), scope);
@@ -813,16 +830,18 @@ function writeExclusiveArchiveFile(
   fileName: string,
   bytes: Uint8Array,
 ): { readonly ok: true } | { readonly ok: false; readonly error: ChildJobError } {
+  let created = false;
   let createdIdentity: { readonly dev: bigint; readonly ino: bigint } | null = null;
   try {
     {
       using fileScope = new DisposableStack();
       const fileFd = holdDescriptor(native, native.create(dirFd, fileName, 0o600), fileScope);
+      created = true;
       const opened = native.stat(fileFd);
-      createdIdentity = { dev: opened.dev, ino: opened.ino };
       if (opened.kind !== "file" || opened.nlink !== 1 || opened.dev !== dirDev) {
         throw new SkillTreeNativeError({ call: "fstat", reason: "changed" });
       }
+      createdIdentity = { dev: opened.dev, ino: opened.ino };
       const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       for (let offset = 0; offset < buffer.byteLength;) {
         const written = native.write(fileFd, buffer.subarray(offset));
@@ -837,6 +856,7 @@ function writeExclusiveArchiveFile(
     native.sync(dirFd);
     return { ok: true };
   } catch (caught) {
+    let fileMayRemain = created;
     if (createdIdentity !== null) {
       try {
         const current = native.statAt(dirFd, fileName);
@@ -847,12 +867,19 @@ function writeExclusiveArchiveFile(
         ) {
           native.unlink(dirFd, fileName, "file");
           native.sync(dirFd);
+          fileMayRemain = false;
+        } else if (current === null) {
+          fileMayRemain = false;
         }
       } catch {
-        // Preserve the primary write error if cleanup also fails.
+        // Preserve the primary write error; fileMayRemain stays true because removal was not proved.
       }
     }
-    return { ok: false, error: mapArchiveFileNativeError(caught) };
+    const mapped = mapArchiveFileNativeError(caught);
+    return {
+      ok: false,
+      error: fileMayRemain ? { ...mapped, fileMayRemain: true } : mapped,
+    };
   }
 }
 
@@ -886,9 +913,16 @@ const runJobInChild = (
           const scope = new DisposableStack();
           try {
             const { native } = scope.use(loadNative(process.platform, process.arch));
-            const dirFd = holdDescriptor(native, native.openRoot(j.destination.directory), scope);
+            const dirFd = holdDescriptor(
+              native,
+              native.openRoot(j.destination.directory.path),
+              scope,
+            );
             const dirStat = native.stat(dirFd);
-            if (dirStat.kind !== "directory") {
+            if (
+              dirStat.kind !== "directory" ||
+              !sameIdentity(dirStat, j.destination.directory.identity)
+            ) {
               throw new SkillTreeNativeError({ call: "fstat", reason: "changed" });
             }
             if (native.statAt(dirFd, j.destination.fileName) !== null) {
@@ -1049,7 +1083,7 @@ export async function runSkillMutationWorker(options?: {
           inFlight = false;
           if (Exit.isFailure(exit)) {
             const f = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-            return replyErr(id, f ? serErr(f.reason, f.cause) : { reason: "io" });
+            return replyErr(id, f ? serErr(f.reason, f.cause, f.fileMayRemain) : { reason: "io" });
           }
           if (measureBytes(exit.value, maxReplyBytes) > maxReplyBytes)
             return replyErr(id, { reason: "result-undeliverable" });

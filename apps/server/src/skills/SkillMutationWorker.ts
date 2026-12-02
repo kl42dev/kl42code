@@ -40,6 +40,8 @@ export class SkillMutationWorkerError extends Schema.TaggedError<
   cause: Schema.optional(Schema.Union([SkillTreeNativeError, SkillTreeObservationError])),
   /** True only when the parent refused before sending the job to the child. */
   unsent: Schema.optional(Schema.Literal(true)),
+  /** True when capture created the named handoff file and could not prove its removal on failure (R-82). */
+  fileMayRemain: Schema.optional(Schema.Literal(true)),
 }) {
   override get message() {
     return `The skill mutation worker step failed (${this.reason}).`;
@@ -162,13 +164,14 @@ const tryRun = (fn: () => void, onErr?: () => void) => {
   }
 };
 const toError = (e: WorkerMain.SkillMutationWorkerSerializedError) =>
-  new SkillMutationWorkerError(
-    e.native
+  new SkillMutationWorkerError({
+    ...(e.native
       ? { reason: e.reason, cause: new SkillTreeNativeError(e.native) }
       : e.observation
         ? { reason: e.reason, cause: new SkillTreeObservationError(e.observation) }
-        : { reason: e.reason },
-  );
+        : { reason: e.reason }),
+    ...(e.fileMayRemain ? { fileMayRemain: true as const } : {}),
+  });
 
 const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
