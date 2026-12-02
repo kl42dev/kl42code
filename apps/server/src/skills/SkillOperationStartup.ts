@@ -188,12 +188,12 @@ const make = Effect.gen(function* () {
   const classifyOnStart = Effect.fn("SkillOperationExecutor.classifyOnStart")(() =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        if (startupState.kind !== "idle") {
-          return yield* restore(Deferred.await(startupState.done));
-        }
         if (stopping) {
           settleReady("unavailable");
           return UNAVAILABLE_START_REPORT;
+        }
+        if (startupState.kind !== "idle") {
+          return yield* restore(Deferred.await(startupState.done));
         }
 
         const startupDone = Deferred.makeUnsafe<SkillOperationStartReport>();

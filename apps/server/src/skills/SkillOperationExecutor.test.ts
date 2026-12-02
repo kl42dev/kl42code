@@ -100,14 +100,12 @@ const makeGate = () => {
   );
 };
 
-// Schedule one normal Effect yield in a chosen fiber, or hold a specific fiber's next dispatched
-// task.
+// Schedule one normal Effect yield in a chosen fiber.
 const makeProbeScheduler = () => {
   const base = new Scheduler.MixedScheduler();
   const paused = Deferred.makeUnsafe<void>();
   let watchedId: number | undefined;
   let lastRunningId: number | undefined;
-  let holdDispatchFromId: number | undefined;
   let armYield = false;
   let holdNextTask = false;
   let held: (() => void) | undefined;
@@ -134,12 +132,6 @@ const makeProbeScheduler = () => {
             Deferred.doneUnsafe(paused, Exit.void);
             return;
           }
-          if (holdDispatchFromId !== undefined && lastRunningId === holdDispatchFromId) {
-            holdDispatchFromId = undefined;
-            held = () => delegate.scheduleTask(task, priority);
-            Deferred.doneUnsafe(paused, Exit.void);
-            return;
-          }
           delegate.scheduleTask(task, priority);
         },
       };
@@ -153,9 +145,6 @@ const makeProbeScheduler = () => {
     armNextYield: (fiberId?: number) => {
       watchedId = fiberId;
       armYield = true;
-    },
-    holdNextDispatchFrom: (fiberId: number) => {
-      holdDispatchFromId = fiberId;
     },
     release: Effect.sync(() => {
       const task = held;

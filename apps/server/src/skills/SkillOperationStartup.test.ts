@@ -564,13 +564,15 @@ describe("SkillOperationStartup", () => {
         yield* h1.startup.stop();
         const ready = yield* h1.startup.awaitReady;
 
-        // After `stop()`, a second classification call must resolve immediately and never hang.
+        // After `stop()`, a second classification call must resolve immediately with
+        // `unavailable` and never hang (R-53), while `awaitReady` stays settled.
         const f2 = yield* Effect.forkScoped(h1.startup.classifyOnStart(), {
           startImmediately: true,
         });
         assert.isDefined(f2.pollUnsafe());
         const second = yield* Fiber.join(f2);
-        assert.strictEqual(second.readiness, ready);
+        assert.isTrue(ready === "ready" || ready === "unavailable");
+        assert.strictEqual(second.readiness, "unavailable");
 
         // Without `stop()`, interrupting the starter at the same handoff still lets the
         // server-scoped classification finish once and settle readiness to `ready`.
@@ -789,6 +791,41 @@ describe("SkillOperationStartup", () => {
       assert.isTrue(spanNames.includes("SkillOperationExecutor.classifyOnStart"));
       assert.isFalse(spanNames.includes("SkillOperationStartup.classifyOnStart"));
     }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "reports unavailable to a classification caller that arrives after stop while keeping historical awaitReady (R-53)",
+    () =>
+      Effect.gen(function* () {
+        let classifications = 0;
+        const harness = yield* makeStartupHarness({
+          wrapJournal: (journal) => ({
+            ...journal,
+            classifyOnStart: (observe) => {
+              classifications += 1;
+              return journal.classifyOnStart(observe);
+            },
+          }),
+        });
+        const before = yield* harness.startup.classifyOnStart();
+        yield* harness.startup.stop();
+        const after = yield* harness.startup.classifyOnStart();
+        const historicalReadiness = yield* harness.startup.awaitReady;
+        assert.deepStrictEqual(
+          {
+            before: before.readiness,
+            after: after.readiness,
+            historicalReadiness,
+            classifications,
+          },
+          {
+            before: "ready",
+            after: "unavailable",
+            historicalReadiness: "ready",
+            classifications: 1,
+          },
+        );
+      }).pipe(Effect.provide(runLayer)),
   );
 
   it.live(
