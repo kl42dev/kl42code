@@ -2,6 +2,8 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { parseUnambiguousJson } from "@t3tools/contracts/unambiguousJson";
+
 const RESTORE_JOURNAL_FILENAME = "environment-restore-journal.json";
 const SECRET_STORE_LAYOUT_FILENAME = "secret-store-layout.json";
 const SECRET_STORE_LAYOUT_NEXT_FILENAME = "secret-store-layout.json.next";
@@ -10,7 +12,7 @@ const LEGACY_SECRETS_DIRNAME = "secrets";
 const V2_SECRETS_DIRNAME = "secrets-v2";
 
 const MAX_LAYOUT_MARKER_BYTES = 4096;
-const MAX_JSON_DEPTH = 16;
+const MARKER_TEXT_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const TRANSITIONAL_PHASES: ReadonlySet<string> = new Set([
   "upgrade_prepare",
@@ -109,190 +111,29 @@ export function probeStateDirectoryStatus(stateDir: string): StateDirectoryProbe
   return resolveStateDirectory(stateDir).status;
 }
 
-type StrictJsonResult = { readonly ok: true; readonly value: unknown } | { readonly ok: false };
-
-/** Strict RFC 8259 parser rejecting duplicate object keys, depth overflow, and trailing garbage. */
-function parseStrictJsonObject(text: string): Record<string, unknown> | null {
-  let index = 0;
-  const length = text.length;
-
-  const skipWhitespace = () => {
-    while (index < length) {
-      const code = text.charCodeAt(index);
-      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
-        index += 1;
-      } else {
-        break;
-      }
-    }
-  };
-
-  const parseString = (): string | null => {
-    if (text.charCodeAt(index) !== 0x22) return null;
-    const start = index;
-    index += 1;
-    while (index < length) {
-      const code = text.charCodeAt(index);
-      if (code === 0x22) {
-        index += 1;
-        try {
-          return JSON.parse(text.slice(start, index)) as string;
-        } catch {
-          return null;
-        }
-      }
-      if (code === 0x5c) {
-        index += 2;
-        if (index > length) return null;
-        continue;
-      }
-      if (code < 0x20) return null;
-      index += 1;
-    }
-    return null;
-  };
-
-  const parseNumber = (): StrictJsonResult => {
-    const start = index;
-    if (text.charCodeAt(index) === 0x2d) index += 1;
-    if (index >= length) return { ok: false };
-    const firstDigit = text.charCodeAt(index);
-    if (firstDigit === 0x30) {
-      index += 1;
-    } else if (firstDigit >= 0x31 && firstDigit <= 0x39) {
-      index += 1;
-      while (index < length) {
-        const c = text.charCodeAt(index);
-        if (c >= 0x30 && c <= 0x39) index += 1;
-        else break;
-      }
-    } else {
-      return { ok: false };
-    }
-    if (index < length && text.charCodeAt(index) === 0x2e) {
-      index += 1;
-      const fracStart = index;
-      while (index < length) {
-        const c = text.charCodeAt(index);
-        if (c >= 0x30 && c <= 0x39) index += 1;
-        else break;
-      }
-      if (index === fracStart) return { ok: false };
-    }
-    if (index < length && (text.charCodeAt(index) === 0x65 || text.charCodeAt(index) === 0x45)) {
-      index += 1;
-      if (index < length && (text.charCodeAt(index) === 0x2b || text.charCodeAt(index) === 0x2d)) {
-        index += 1;
-      }
-      const expStart = index;
-      while (index < length) {
-        const c = text.charCodeAt(index);
-        if (c >= 0x30 && c <= 0x39) index += 1;
-        else break;
-      }
-      if (index === expStart) return { ok: false };
-    }
-    const parsed = Number(text.slice(start, index));
-    return Number.isFinite(parsed) ? { ok: true, value: parsed } : { ok: false };
-  };
-
-  const parseValue = (depth: number): StrictJsonResult => {
-    if (depth > MAX_JSON_DEPTH) return { ok: false };
-    skipWhitespace();
-    if (index >= length) return { ok: false };
-    const code = text.charCodeAt(index);
-    if (code === 0x22) {
-      const value = parseString();
-      return value === null ? { ok: false } : { ok: true, value };
-    }
-    if (code === 0x7b) {
-      index += 1;
-      skipWhitespace();
-      const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-      const seen = new Set<string>();
-      if (index < length && text.charCodeAt(index) === 0x7d) {
-        index += 1;
-        return { ok: true, value: result };
-      }
-      while (index < length) {
-        skipWhitespace();
-        const key = parseString();
-        if (key === null || seen.has(key)) return { ok: false };
-        seen.add(key);
-        skipWhitespace();
-        if (index >= length || text.charCodeAt(index) !== 0x3a) return { ok: false };
-        index += 1;
-        const entry = parseValue(depth + 1);
-        if (!entry.ok) return { ok: false };
-        Object.defineProperty(result, key, {
-          value: entry.value,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-        skipWhitespace();
-        if (index >= length) return { ok: false };
-        const next = text.charCodeAt(index);
-        if (next === 0x7d) {
-          index += 1;
-          return { ok: true, value: result };
-        }
-        if (next !== 0x2c) return { ok: false };
-        index += 1;
-      }
-      return { ok: false };
-    }
-    if (code === 0x5b) {
-      index += 1;
-      skipWhitespace();
-      const result: unknown[] = [];
-      if (index < length && text.charCodeAt(index) === 0x5d) {
-        index += 1;
-        return { ok: true, value: result };
-      }
-      while (index < length) {
-        const entry = parseValue(depth + 1);
-        if (!entry.ok) return { ok: false };
-        result.push(entry.value);
-        skipWhitespace();
-        if (index >= length) return { ok: false };
-        const next = text.charCodeAt(index);
-        if (next === 0x5d) {
-          index += 1;
-          return { ok: true, value: result };
-        }
-        if (next !== 0x2c) return { ok: false };
-        index += 1;
-      }
-      return { ok: false };
-    }
-    if (text.startsWith("true", index)) {
-      index += 4;
-      return { ok: true, value: true };
-    }
-    if (text.startsWith("false", index)) {
-      index += 5;
-      return { ok: true, value: false };
-    }
-    if (text.startsWith("null", index)) {
-      index += 4;
-      return { ok: true, value: null };
-    }
-    if (code === 0x2d || (code >= 0x30 && code <= 0x39)) {
-      return parseNumber();
-    }
-    return { ok: false };
-  };
-
-  const root = parseValue(0);
-  if (!root.ok) return null;
-  skipWhitespace();
-  if (index !== length) return null;
-  if (typeof root.value !== "object" || root.value === null || Array.isArray(root.value)) {
+/**
+ * Permitted layout marker input: regular non-symlink file <= 4096 bytes, valid UTF-8 with no
+ * leading BOM, containing a single RFC 8259 JSON object decoded by `parseUnambiguousJson`
+ * (distinct object keys, <= 32 nesting levels, no trailing non-whitespace).
+ */
+const parseLayoutMarkerObject = (rawBytes: Buffer): Record<string, unknown> | null => {
+  let text: string;
+  try {
+    text = MARKER_TEXT_DECODER.decode(rawBytes);
+  } catch {
     return null;
   }
-  return root.value as Record<string, unknown>;
-}
+  const decoded = parseUnambiguousJson(text);
+  if (
+    !decoded.ok ||
+    typeof decoded.value !== "object" ||
+    decoded.value === null ||
+    Array.isArray(decoded.value)
+  ) {
+    return null;
+  }
+  return decoded.value as Record<string, unknown>;
+};
 
 const readVerifiedMarkerBytes = (
   markerPath: string,
@@ -387,35 +228,29 @@ export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutCl
   const rawBytes = readVerifiedMarkerBytes(markerPath, markerProbe.stat);
   if (rawBytes === null) return { status: "unsafe_layout" };
 
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
-  } catch {
-    return { status: "unsafe_layout" };
-  }
-
-  const parsed = parseStrictJsonObject(text);
+  const parsed = parseLayoutMarkerObject(rawBytes);
   if (parsed === null) return { status: "unsafe_layout" };
 
   if (parsed.version !== 1 || typeof parsed.phase !== "string") {
     return { status: "unsafe_layout" };
   }
 
+  // Precedence for v1 markers: transitional phases or any legacy/v2 marker with `cleanupOperationId`
+  // yield `layout_recovery` (without decoding L4 fields); settled legacy requires exact `{version,phase}`
+  // plus legacy paths; settled v2 requires coherent v2 paths (`unsupported_layout`); else `unsafe_layout`.
   const phase = parsed.phase;
   if (TRANSITIONAL_PHASES.has(phase)) {
     return { status: "layout_recovery" };
   }
 
-  const keys = Object.keys(parsed);
-  if (phase === "legacy") {
+  if (phase === "legacy" || phase === "v2") {
     if (hasOwn(parsed, "cleanupOperationId")) {
-      return keys.every(
-        (key) => key === "version" || key === "phase" || key === "cleanupOperationId",
-      )
-        ? { status: "layout_recovery" }
-        : { status: "unsafe_layout" };
+      return { status: "layout_recovery" };
     }
-    if (keys.length !== 2) {
+  }
+
+  if (phase === "legacy") {
+    if (Object.keys(parsed).length !== 2) {
       return { status: "unsafe_layout" };
     }
     const legacyShape =
@@ -425,9 +260,6 @@ export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutCl
   }
 
   if (phase === "v2") {
-    if (hasOwn(parsed, "cleanupOperationId")) {
-      return { status: "layout_recovery" };
-    }
     const coherentV2Shape = secretsProbe.kind === "file" && secretsV2Probe.kind === "directory";
     return { status: coherentV2Shape ? "unsupported_layout" : "unsafe_layout" };
   }

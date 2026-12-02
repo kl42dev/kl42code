@@ -1432,3 +1432,64 @@ it.effect(
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer)),
     ),
 );
+
+it.effect(
+  "rejects leading UTF-8 BOM, applies symmetric cleanupOperationId precedence across legacy and V2, and shares the 32-level unambiguous JSON decoder",
+  () =>
+    Effect.gen(function* () {
+      const classifyMarker = (bytes: Buffer | string) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fixture = yield* acquireIsolatedHomeFixture("t3-layout-json-", {
+              createStateDir: true,
+            });
+            NodeFS.writeFileSync(
+              NodePath.join(fixture.stateDir, "secret-store-layout.json"),
+              bytes,
+            );
+            return classifySecretStoreLayout(fixture.stateDir).status;
+          }),
+        );
+
+      // Leading UTF-8 BOM (EF BB BF) is NOT valid RFC 8259 JSON whitespace and must be rejected.
+      const bomMarker = Buffer.concat([
+        Buffer.from([0xef, 0xbb, 0xbf]),
+        Buffer.from('{"version":1,"phase":"legacy"}\n', "utf8"),
+      ]);
+      assert.equal(yield* classifyMarker(bomMarker), "unsafe_layout");
+
+      // Stable legacy and V2 markers carrying cleanupOperationId both take layout_recovery precedence,
+      // even when future transition metadata fields are present.
+      const legacyCleanupWithMeta = JSON.stringify({
+        version: 1,
+        phase: "legacy",
+        cleanupOperationId: "op-legacy-1",
+        updatedAt: "2026-12-01T00:00:00Z",
+      });
+      const v2CleanupWithMeta = JSON.stringify({
+        version: 1,
+        phase: "v2",
+        cleanupOperationId: "op-v2-1",
+        updatedAt: "2026-12-01T00:00:00Z",
+      });
+      assert.equal(yield* classifyMarker(legacyCleanupWithMeta), "layout_recovery");
+      assert.equal(yield* classifyMarker(v2CleanupWithMeta), "layout_recovery");
+
+      // Valid JSON nested beyond 16 levels (up to the shared 32-level cap) within 4 KiB is accepted,
+      // while nesting past 32 levels fails as unsafe_layout.
+      const nested20 = `${"[".repeat(20)}1${"]".repeat(20)}`;
+      const nested35 = `${"[".repeat(35)}1${"]".repeat(35)}`;
+      assert.equal(
+        yield* classifyMarker(
+          `{"version":1,"phase":"v2","cleanupOperationId":"op-deep","meta":${nested20}}`,
+        ),
+        "layout_recovery",
+      );
+      assert.equal(
+        yield* classifyMarker(
+          `{"version":1,"phase":"v2","cleanupOperationId":"op-too-deep","meta":${nested35}}`,
+        ),
+        "unsafe_layout",
+      );
+    }),
+);
