@@ -7,6 +7,7 @@ import * as NodeUtil from "node:util";
 
 import {
   assertDistinctVaultFiles,
+  assertVaultStagingTarget,
   assertVaultFileTarget,
   captureVaultFileTarget,
   isVaultKeyId,
@@ -344,6 +345,11 @@ function openArchive(action: "verify" | "restore", args: string[]) {
   if (!identity.file) throw new EscrowError("Supply the custodian's private age identity file.");
   const target = targetPath ? captureVaultFileTarget(targetPath) : undefined;
   if (target) {
+    assertVaultStagingTarget(
+      target,
+      process.env["WS_CONNECT_VAULT_KEY_FILE"],
+      process.env["WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE"],
+    );
     assertDistinctVaultFiles(target, identity);
     if (vaultPathsOverlap(target.path, archivePath))
       throw new EscrowError("Choose a separate Vault keyring target.");

@@ -241,14 +241,14 @@ export function sameVaultFileIdentity(left: VaultFileIdentity, right: VaultFileI
 }
 
 function vaultComparisonPath(path: string): string {
-  const resolved = NodePath.resolve(path);
+  const parent = NodePath.dirname(path);
+  const absoluteParent = NodePath.isAbsolute(parent) ? parent : `${process.cwd()}/${parent}`;
   try {
-    return NodePath.join(
-      NodeFS.realpathSync(NodePath.dirname(resolved)),
-      NodePath.basename(resolved),
-    );
+    return NodePath.join(NodeFS.realpathSync.native(absoluteParent), NodePath.basename(path));
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return resolved;
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      return NodePath.resolve(path);
+    }
     throw error;
   }
 }
@@ -263,6 +263,29 @@ export function vaultPathsOverlap(left: string, right: string): boolean {
   return (
     leftFile !== undefined && rightFile !== undefined && sameVaultFileIdentity(leftFile, rightFile)
   );
+}
+
+export function assertVaultStagingTarget(
+  target: VaultFileTarget,
+  liveFile: string | undefined,
+  signerFile: string | undefined,
+): void {
+  if (liveFile) canonicalPath(liveFile);
+  for (const reserved of [liveFile, signerFile]) {
+    if (!reserved) continue;
+    const directory = NodeFS.statSync(NodePath.dirname(vaultComparisonPath(reserved)), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+    if (
+      (directory && sameVaultFileIdentity(target.parent, directory)) ||
+      vaultPathsOverlap(target.path, reserved)
+    ) {
+      throw new VaultKeyFileError(
+        "Keep the staged Vault files, live keyring and Team Host signer at separate paths in separate directories.",
+      );
+    }
+  }
 }
 
 export function assertDistinctVaultFiles(left: VaultFileTarget, right: VaultFileTarget): void {
@@ -366,7 +389,7 @@ export function publishVaultFile(
   target: VaultFileTarget,
   bytes: Uint8Array,
   replace = false,
-): void {
+): VaultFileIdentity {
   if (target.file && !replace) {
     throw new VaultKeyFileError("The Vault file already exists.");
   }
@@ -387,11 +410,12 @@ export function publishVaultFile(
             NodeFS.constants.O_NOFOLLOW,
           0o600,
         );
+        let written: NodeFS.BigIntStats;
         try {
           NodeFS.fchmodSync(descriptor, 0o600);
           NodeFS.writeFileSync(descriptor, bytes);
           NodeFS.fsyncSync(descriptor);
-          const written = NodeFS.fstatSync(descriptor, { bigint: true });
+          written = NodeFS.fstatSync(descriptor, { bigint: true });
           if (
             !hasSameFile(written, privateFile(temporary)!) ||
             !hasSameIdentity(stage, privateDirectory(staging))
@@ -405,6 +429,7 @@ export function publishVaultFile(
         if (target.file) NodeFS.renameSync(temporary, target.path);
         else NodeFS.linkSync(temporary, target.path);
         NodeFS.fsyncSync(parent);
+        return written;
       } finally {
         if (hasSameIdentity(stage, privateDirectory(staging))) {
           if (privateFile(temporary)) NodeFS.unlinkSync(temporary);
@@ -419,4 +444,29 @@ export function publishVaultFile(
     if (error instanceof VaultKeyFileError) throw error;
     throw new VaultKeyFileError("The Vault file could not be published safely.");
   }
+}
+
+export function publishVaultStagingPair(
+  ring: VaultFileTarget,
+  ringBytes: Uint8Array,
+  canary: VaultFileTarget,
+  canaryBytes: Uint8Array,
+): void {
+  const published = publishVaultFile(ring, ringBytes);
+  const canaryFile = NodeFS.lstatSync(canary.path, { bigint: true, throwIfNoEntry: false });
+  if (canaryFile && sameVaultFileIdentity(canaryFile, published)) {
+    // The filesystem, rather than a Unicode approximation, resolves vacant-name aliases.
+    const parent = openCheckedParent(ring);
+    try {
+      const current = captureVaultFileTarget(ring.path);
+      if (current.file && sameVaultFileIdentity(current.file, published)) {
+        NodeFS.unlinkSync(ring.path);
+        NodeFS.fsyncSync(parent);
+      }
+    } finally {
+      NodeFS.closeSync(parent);
+    }
+    throw new VaultKeyFileError("Use separate paths for the Vault keyring and canary files.");
+  }
+  publishVaultFile(canary, canaryBytes);
 }

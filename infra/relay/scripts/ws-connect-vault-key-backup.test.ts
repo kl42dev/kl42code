@@ -134,13 +134,17 @@ process.exit(result.status ?? 92);
 `,
       { mode: 0o700 },
     );
-    function run(...args: string[]) {
+    function runWith(config: NodeJS.ProcessEnv, ...args: string[]) {
       return NodeChildProcess.spawnSync("sh", [backupScript, ...args], {
         cwd: root,
-        env: { ...env, PATH: bin + NodePath.delimiter + env.PATH },
+        env: { ...env, ...config, PATH: bin + NodePath.delimiter + env.PATH },
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       });
+    }
+
+    function run(...args: string[]) {
+      return runWith({}, ...args);
     }
 
     const backup = [
@@ -245,6 +249,13 @@ process.exit(result.status ?? 92);
       "--target-file",
       target,
     ];
+    for (const config of [
+      { WS_CONNECT_VAULT_KEY_FILE: NodePath.join(restore, "live.json") },
+      { WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: NodePath.join(restore, "signer.pem") },
+    ]) {
+      expect(runWith(config, ...restoreArgs).status).toBe(1);
+      expect(NodeFS.existsSync(target)).toBe(false);
+    }
     const restored = run(...restoreArgs);
     expect(restored.stderr).toBe("");
     expect(restored.status).toBe(0);

@@ -135,6 +135,94 @@ describe("first Vault key", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.each([
+    ["ß", "ss"],
+    ["Σ", "ς"],
+    ["σ", "ς"],
+    ["µ", "μ"],
+    ["ſ", "s"],
+    ["ϑ", "θ"],
+    ["ϕ", "φ"],
+    ["ﬁ", "fi"],
+  ])("separates the %s staged name from the live %s directory entry", (staged, live) =>
+    Effect.gen(function* () {
+      const fixture = yield* fixturePaths();
+      const ringFile = NodePath.join(NodePath.dirname(fixture.live), staged + ".json");
+      const liveFile = NodePath.join(NodePath.dirname(fixture.live), live + ".json");
+      const result = yield* Effect.result(
+        VaultKeyring.prepare({
+          ringFile,
+          liveFile,
+          canaryFile: fixture.canary,
+          signerFile: undefined,
+        }),
+      );
+      expect(result._tag).toBe("Failure");
+      expect(NodeFS.existsSync(ringFile)).toBe(false);
+      expect(NodeFS.existsSync(fixture.canary)).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "separates staging from live parent aliases and signer paths containing symlink/..",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* fixturePaths();
+        const parent = NodePath.join(fixture.root, "ss-dir");
+        const subdirectory = NodePath.join(parent, "sub");
+        NodeFS.mkdirSync(parent, { mode: 0o700 });
+        NodeFS.mkdirSync(subdirectory, { mode: 0o700 });
+        NodeFS.symlinkSync(subdirectory, NodePath.join(fixture.root, "link"));
+        NodeFS.symlinkSync(parent, NodePath.join(fixture.root, "parent-alias"));
+        const ringFile = NodePath.join(parent, "ring.json");
+        const foldedParent = NodePath.join(fixture.root, "ß-dir");
+        const paths: Array<[string, string | undefined]> = [
+          [NodePath.join(fixture.root, "parent-alias", "live.json"), undefined],
+          [fixture.live, fixture.root + "/link/../signer.pem"],
+          [fixture.root + "/link/../live.json", undefined],
+        ];
+        if (NodeFS.existsSync(foldedParent)) {
+          paths.push([NodePath.join(foldedParent, "live.json"), undefined]);
+        }
+        for (const [liveFile, signerFile] of paths) {
+          const result = yield* Effect.result(
+            VaultKeyring.prepare({
+              ringFile,
+              liveFile,
+              signerFile,
+              canaryFile: fixture.canary,
+            }),
+          );
+          expect(result._tag).toBe("Failure");
+          expect(NodeFS.existsSync(ringFile)).toBe(false);
+          expect(NodeFS.existsSync(fixture.canary)).toBe(false);
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refuses aliased output names without leaving a partial pair", () =>
+    Effect.gen(function* () {
+      const fixture = yield* fixturePaths();
+      const parent = NodePath.dirname(fixture.ring);
+      const probe = NodePath.join(fixture.root, "entry-probe");
+      NodeFS.mkdirSync(probe, { mode: 0o700 });
+      NodeFS.writeFileSync(NodePath.join(probe, "ß.json"), "");
+      const folded = NodeFS.existsSync(NodePath.join(probe, "ss.json"));
+      const ringFile = NodePath.join(parent, "ß.json");
+      const canaryFile = folded ? NodePath.join(parent, "ss.json") : ringFile;
+      const result = yield* Effect.result(
+        VaultKeyring.prepare({
+          ringFile,
+          canaryFile,
+          liveFile: fixture.live,
+          signerFile: undefined,
+        }),
+      );
+      expect(result._tag).toBe("Failure");
+      expect(NodeFS.readdirSync(parent)).toEqual([]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("refuses to stage the Vault ring over the configured Team Host signer", () =>
     Effect.gen(function* () {
       const fixture = yield* fixturePaths();

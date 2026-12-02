@@ -15,6 +15,7 @@ import {
 import {
   assertDistinctVaultFiles,
   assertVaultFileTarget,
+  assertVaultStagingTarget,
   captureVaultFileTarget,
   decodeVaultRing,
   encodeVaultCanary,
@@ -22,6 +23,7 @@ import {
   maximumCanaryBytes,
   maximumRingBytes,
   publishVaultFile,
+  publishVaultStagingPair,
   readVaultFile,
   syncVaultFile,
   verifyVaultPair,
@@ -96,12 +98,10 @@ export const prepare = Effect.fn("wsConnect.vaultKeyring.prepare")(function* (in
 }) {
   return yield* Effect.try({
     try: () => {
-      for (const path of [input.ringFile, input.canaryFile]) {
-        requireDistinctPath(path, input.liveFile);
-        requireDistinctPath(path, input.signerFile);
-      }
       const ringTarget = captureVaultFileTarget(input.ringFile);
       const canaryTarget = captureVaultFileTarget(input.canaryFile);
+      assertVaultStagingTarget(ringTarget, input.liveFile, input.signerFile);
+      assertVaultStagingTarget(canaryTarget, input.liveFile, input.signerFile);
       assertDistinctVaultFiles(ringTarget, canaryTarget);
       if (ringTarget.file || canaryTarget.file) {
         throw new VaultKeyFileError(
@@ -114,8 +114,7 @@ export const prepare = Effect.fn("wsConnect.vaultKeyring.prepare")(function* (in
       const canary = sealVaultCanary(activeKeyId, key);
       const bytes = encodeVaultRing(ring);
       try {
-        publishVaultFile(ringTarget, bytes);
-        publishVaultFile(canaryTarget, encodeVaultCanary(canary));
+        publishVaultStagingPair(ringTarget, bytes, canaryTarget, encodeVaultCanary(canary));
       } finally {
         bytes.fill(0);
       }
