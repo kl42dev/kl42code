@@ -2079,6 +2079,84 @@ it.effect.each(["fails", "is interrupted"] as const)(
     }),
 );
 
+it.effect("attaches an existing worktree when claiming an empty thread before recovery", () =>
+  Effect.gen(function* () {
+    const beforePreparationAttachment = yield* Deferred.make<void>();
+    const launchCommandId = "launch:reuse-existing-worktree";
+    const worktreePath = "/repo-worktrees/existing";
+    const harness = makeHarness({
+      dispatch: (command, dispatch) =>
+        command.commandId === `${launchCommandId}:workspace`
+          ? Deferred.succeed(beforePreparationAttachment, undefined).pipe(
+              Effect.andThen(Effect.never),
+            )
+          : dispatch(command),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      const threadId = ThreadId.make("thread:launch:reuse-existing-worktree");
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${launchCommandId}:create`),
+        threadId,
+        projectId,
+        title: "Empty thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const { projection } = yield* launches.launch({
+        ...launchInput({
+          command: launchCommandId,
+          thread: threadId,
+          message: "Launch",
+          workspace: { type: "existing_worktree", worktreePath, branch: "feature" },
+        }),
+        reuseExistingThread: true,
+      });
+      yield* Deferred.await(beforePreparationAttachment);
+      assert.deepInclude(projection.thread, { branch: "feature", worktreePath });
+      assert.equal(projection.runs[0]?.status, "preparing");
+      const followUp = yield* threads.sendToThread({
+        commandId: CommandId.make(`${launchCommandId}:queue`),
+        projectId,
+        threadId,
+        messageId: MessageId.make(`${launchCommandId}:queue`),
+        text: "Follow-up",
+        attachments: [],
+        mode: "queue",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* recovery.reconcile("startup");
+      yield* threads.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`${launchCommandId}:resume`),
+        threadId,
+      });
+      const resumed = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(
+        resumed.runs.map(({ status }) => status),
+        ["failed", "starting"],
+      );
+      assert.equal(
+        resumed.turnItems.find((item) => item.type === "error")?.failure.code,
+        ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+      );
+      assert.equal(
+        resumed.checkpointScopes.find(({ runId }) => runId === followUp.run.id)?.cwd,
+        worktreePath,
+      );
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
 it.effect("retries a launch interrupted after checkout and before attachment", () =>
   Effect.gen(function* () {
     const checkoutReturned = yield* Deferred.make<void>();

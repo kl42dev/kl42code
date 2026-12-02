@@ -1575,8 +1575,7 @@ function worktreeSetupPending(
     projection.runs.some(
       (run) =>
         (run.status === "failed" || run.status === "interrupted") &&
-        run.workspacePreparation !== undefined &&
-        run.workspacePreparation.type !== "root",
+        run.workspacePreparation?.type === "worktree",
     )
   );
 }
@@ -10154,8 +10153,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       activeRun === undefined &&
       (dispatchMode.type === "queue_after_active" || dispatchMode.type === "start_immediately") &&
       (latestRun?.status === "failed" || latestRun?.status === "interrupted") &&
-      latestRun.workspacePreparation !== undefined &&
-      latestRun.workspacePreparation.type !== "root" &&
+      latestRun.workspacePreparation?.type === "worktree" &&
       projection.thread.worktreePath === null
         ? latestRun
         : undefined;

@@ -1451,6 +1451,9 @@ const make = Effect.gen(function* () {
                 commandId: input.commandId,
                 threadId: candidateThreadId,
                 expectedEmpty: true,
+                ...(workspaceStrategy.type === "existing_worktree"
+                  ? { branch: initialBranch, worktreePath: initialWorktreePath }
+                  : {}),
               })
             : threads.dispatch({
                 type: "thread.create",

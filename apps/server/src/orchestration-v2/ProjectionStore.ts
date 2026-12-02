@@ -9109,7 +9109,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE thread_id = ${threadId}
             AND status IN ('failed', 'interrupted')
             AND json_valid(payload_json)
-            AND json_extract(payload_json, '$.workspacePreparation.type') IN ('worktree', 'existing_worktree')
+            AND json_extract(payload_json, '$.workspacePreparation.type') = 'worktree'
           LIMIT 1`;
         return rows.length > 0;
       },
