@@ -1838,13 +1838,15 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               () => client.session.get({ sessionID: childSessionId }),
             );
             const nativeChildSession = unwrapData("session.get", childSessionResponse);
+            const previousInherited = threads.get(childSessionId)?.inheritedPermission ?? [];
             const childPermission = withGitMetadataEditRules(
               openCodeChildPermissionRules(
                 turn.runtimePolicy,
                 withoutInheritedGitMetadataEditRules(
                   nativeChildSession.permission ?? [],
-                  threads.get(childSessionId)?.inheritedPermission ?? [],
+                  previousInherited,
                 ),
+                previousInherited,
               ),
               openCodePermissionRules(turn.runtimePolicy),
             );
@@ -4036,6 +4038,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             return existing;
           }
           const parentSubagent = subagentsByChildSessionId.get(nativeSession.id) ?? null;
+          const parentPermission = parentSubagent?.parentState.permission ?? [];
           const state: OpenCodeThreadState = {
             nativeSessionId: nativeSession.id,
             providerThread: sanitizedThread,
@@ -4051,7 +4054,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             wake: null,
             lifecyclePermit: Semaphore.makeUnsafe(1),
             permission: nativeSession.permission ?? [],
-            inheritedPermission: parentSubagent?.parentState.permission ?? [],
+            inheritedPermission: withoutInheritedGitMetadataEditRules(
+              parentPermission,
+              parentPermission,
+            ),
           };
           threads.set(nativeSession.id, state);
           return state;

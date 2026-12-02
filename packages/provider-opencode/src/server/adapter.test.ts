@@ -134,6 +134,18 @@ function permissionAction(rules: ReturnType<typeof openCodePermissionRules>, per
     ?.action;
 }
 
+const editPermissionForPath = (written: ReturnType<typeof openCodePermissionRules>, path: string) =>
+  written.findLast(
+    (rule) =>
+      (rule.permission === "*" || rule.permission === "edit") &&
+      new RegExp(
+        `^${rule.pattern
+          .split("*")
+          .map((part) => RegExp.escape(part))
+          .join(".*")}$`,
+      ).test(path),
+  )?.action;
+
 function providerTurn(input: {
   readonly id: string;
   readonly ordinal: number;
@@ -733,19 +745,8 @@ describe("OpenCodeAdapterV2", () => {
         runtimePolicy: autoAcceptEdits,
       });
       const written = updates[1]?.permission as ReturnType<typeof openCodePermissionRules>;
-      const actionFor = (path: string) =>
-        written.findLast(
-          (rule) =>
-            (rule.permission === "*" || rule.permission === "edit") &&
-            new RegExp(
-              `^${rule.pattern
-                .split("*")
-                .map((part) => RegExp.escape(part))
-                .join(".*")}$`,
-            ).test(path),
-        )?.action;
       for (const path of [".gitignore", ".git.txt", ".github", "GIT~1.txt", "scripts//check.sh"]) {
-        assert.equal(actionFor(path), "allow", path);
+        assert.equal(editPermissionForPath(written, path), "allow", path);
       }
       for (const path of [
         ".git",
@@ -754,7 +755,7 @@ describe("OpenCodeAdapterV2", () => {
         "sub/.git/hooks/create",
         ".GIT/config",
       ]) {
-        assert.equal(actionFor(path), "ask", path);
+        assert.equal(editPermissionForPath(written, path), "ask", path);
       }
       assert.deepEqual(
         written.filter((rule) => rule.permission !== "edit" || rule.pattern === "*"),
@@ -5314,14 +5315,34 @@ describe("OpenCodeAdapterV2", () => {
       const root = "ses_root";
       const child = "ses_child";
       let promptId = "";
+      const childGitRule = { permission: "edit", pattern: ".git", action: "ask" as const };
+      let childRules: ReturnType<typeof openCodePermissionRules> = [childGitRule];
+      const installedChildRules: Array<typeof childRules> = [];
       const harness = yield* makeOpenCodeRuntimeHarness("resumed-child", root, {
         event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
         session: {
           create: async () => ({ data: { id: root, time: { created: 1, updated: 1 } } }),
           get: async () => ({
-            data: { id: child, parentID: root, permission: [], time: { created: 2, updated: 2 } },
+            data: {
+              id: child,
+              parentID: root,
+              permission: childRules,
+              time: { created: 2, updated: 2 },
+            },
           }),
-          update: async () => ({ data: { id: child, parentID: root } }),
+          update: async ({
+            sessionID,
+            permission,
+          }: {
+            sessionID: string;
+            permission: typeof childRules;
+          }) => {
+            if (sessionID === child) {
+              childRules = permission;
+              installedChildRules.push(permission);
+            }
+            return { data: { id: sessionID, parentID: root } };
+          },
           promptAsync: async (input: { messageID: string }) => {
             promptId = input.messageID;
             return { data: true };
@@ -5337,7 +5358,7 @@ describe("OpenCodeAdapterV2", () => {
           }),
         },
       });
-      yield* harness.startTurn();
+      yield* harness.startTurn("hello", harness.providerThread, runtimePolicy("auto-accept-edits"));
       const childTurns = yield* harness.runtime.events.pipe(
         Stream.filter(
           (event) =>
@@ -5412,6 +5433,16 @@ describe("OpenCodeAdapterV2", () => {
       const turns = Array.from(yield* Fiber.join(childTurns)).flatMap((event) =>
         event.type === "provider_turn.updated" ? [event.providerTurn] : [],
       );
+      assert.lengthOf(installedChildRules, restarted ? 1 : 2);
+      for (const rules of installedChildRules) {
+        const allows = rules.filter(
+          (rule) => rule.permission === "edit" && rule.pattern === "*" && rule.action === "allow",
+        );
+        assert.lengthOf(allows, 1);
+        assert.deepEqual(rules[rules.indexOf(allows[0]!) + 1], childGitRule);
+        assert.deepEqual(rules.at(-1), childGitRule);
+        assert.equal(editPermissionForPath(rules, ".git/config"), "ask");
+      }
       assert.equal(new Set(turns.map((turn) => turn.providerThreadId)).size, 1);
       assert.deepEqual(
         turns.map((turn) => turn.ordinal),
