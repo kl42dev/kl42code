@@ -20,9 +20,11 @@ import * as NetService from "@t3tools/shared/Net";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as References from "effect/References";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -31,10 +33,15 @@ import { Command } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 
-import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
-import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
+import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
+import {
+  acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
+} from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { cli } from "../binCli.ts";
+import { makeProjectCliRuntimeLayer } from "./project.ts";
 import * as ServerConfig from "../config.ts";
 import { migrationManifest, runMigrations } from "../persistence/Migrations.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -739,6 +746,109 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           ]).pipe(Effect.provide(fencedFixture.hostLayer), Effect.flip);
           assert.isTrue(Predicate.isTagged(fencedErr, "SecretStoreAdmissionError"));
           assert.isFalse(yield* fs.exists(NodePath.join(fencedFixture.stateDir, "statev2.sqlite")));
+        }),
+    );
+
+    it.effect(
+      "assembles local project storage once through Sqlite.layerOwnedCliStorage requiring an inherited layout lease",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+
+          // 1. Without an inherited SecretStoreLayoutLease, the project runtime layer MUST fail
+          //    via Sqlite.layerOwnedCliStorage instead of privately building ServerSecretStore.layer
+          //    and acquiring a standalone layout lock.
+          const unleasedFixture = yield* acquireIsolatedHomeFixture("t3-project-unleased-", {
+            createStateDir: true,
+          });
+          const unleasedConfig = yield* makeIsolatedServerConfig(unleasedFixture);
+          const unleasedLayer = makeProjectCliRuntimeLayer(RuntimeLayer.layerProjectService).pipe(
+            Layer.provide(ServerConfig.layer(unleasedConfig)),
+            Layer.provide(Layer.succeed(References.MinimumLogLevel, unleasedConfig.logLevel)),
+          ) as unknown as Layer.Layer<
+            ProjectService.ProjectService,
+            Error,
+            FileSystem.FileSystem | NodeServices.NodeServices
+          >;
+          const unleasedExit = yield* Effect.scoped(
+            Effect.void.pipe(Effect.provide(unleasedLayer)),
+          ).pipe(Effect.exit);
+          assert.isTrue(
+            Exit.isFailure(unleasedExit),
+            "project CLI runtime layer must require an inherited SecretStoreLayoutLease through Sqlite.layerOwnedCliStorage",
+          );
+          assert.isFalse(yield* fs.exists(secretStoreLockPath(unleasedFixture.stateDir)));
+          assert.isFalse(yield* fs.exists(unleasedConfig.secretsDir));
+
+          // 2. With an inherited SecretStoreLayoutLease, a corrupt DB fails BEFORE userdata/secrets
+          //    is created (DB-then-store order owned by Sqlite.layerOwnedCliStorage).
+          const corruptFixture = yield* acquireIsolatedHomeFixture("t3-project-corrupt-db-", {
+            createStateDir: true,
+          });
+          const corruptConfig = yield* makeIsolatedServerConfig(corruptFixture);
+          yield* fs.writeFileString(corruptConfig.dbPath, "not a sqlite database");
+          const corruptExit = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+                baseDir: corruptConfig.baseDir,
+                stateDir: corruptConfig.stateDir,
+                mode: "shared",
+                busyTimeoutMs: 0,
+                createIfMissing: true,
+              });
+              return yield* Effect.void.pipe(
+                Effect.provide(
+                  makeProjectCliRuntimeLayer(RuntimeLayer.layerProjectService).pipe(
+                    Layer.provide(
+                      Layer.succeed(SecretStoreAdmission.SecretStoreLayoutLease, lease),
+                    ),
+                    Layer.provide(ServerConfig.layer(corruptConfig)),
+                    Layer.provide(
+                      Layer.succeed(References.MinimumLogLevel, corruptConfig.logLevel),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          ).pipe(Effect.exit);
+          assert.isTrue(Exit.isFailure(corruptExit));
+          assert.isFalse(yield* fs.exists(corruptConfig.secretsDir));
+
+          // 3. On a healthy home with an inherited lease, the project graph receives ProjectService,
+          //    ServerSettings, SqlClient, and ServerSecretStore from the single owned CLI storage layer.
+          const healthyFixture = yield* acquireIsolatedHomeFixture("t3-project-owned-storage-", {
+            createStateDir: true,
+          });
+          const healthyConfig = yield* makeIsolatedServerConfig(healthyFixture);
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+                baseDir: healthyConfig.baseDir,
+                stateDir: healthyConfig.stateDir,
+                mode: "shared",
+                busyTimeoutMs: 0,
+                createIfMissing: true,
+              });
+              return yield* Effect.gen(function* () {
+                const projects = yield* ProjectService.ProjectService;
+                const store = yield* ServerSecretStore.ServerSecretStore;
+                assert.deepEqual((yield* projects.snapshot).projects, []);
+                assert.isTrue(Option.isNone(yield* store.get("absent-key")));
+              }).pipe(
+                Effect.provide(
+                  makeProjectCliRuntimeLayer(RuntimeLayer.layerProjectService).pipe(
+                    Layer.provide(
+                      Layer.succeed(SecretStoreAdmission.SecretStoreLayoutLease, lease),
+                    ),
+                    Layer.provide(ServerConfig.layer(healthyConfig)),
+                    Layer.provide(
+                      Layer.succeed(References.MinimumLogLevel, healthyConfig.logLevel),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          );
         }),
     );
   },
