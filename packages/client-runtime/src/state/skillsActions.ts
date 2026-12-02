@@ -402,7 +402,8 @@ export function createSkillsActions(
       authorization?.socket !== recall.socket ||
       authorization.route !== recall.route ||
       localToolsReason() ||
-      !auth.allows("readRevision", revisionInput(recall.ref))
+      !auth.allows("readRevision", revisionInput(recall.ref)) ||
+      sources.localRevisionRemoved(recall.ref)
     ) {
       localToolsRecall = null;
       return null;

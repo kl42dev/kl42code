@@ -676,6 +676,7 @@ export function createSkillsSources(
     surfaceReason() ?? (ref.kind !== "connect" && lanes.get(ref.kind)?.stale ? "stale" : null);
   const hasTarget = () => read().launch.inventoryTarget !== null;
   const retryTeamsReason = () => surfaceReason() ?? connectReason();
+  let localRemovalCheck: { rows: readonly Row[]; ref: LocalRef; removed: boolean } | undefined;
   return {
     ...laneRows,
     exact,
@@ -705,6 +706,32 @@ export function createSkillsSources(
       );
     },
     retryTeamsReason,
+    localRevisionRemoved(ref: LocalRef) {
+      const local = lanes.get("local");
+      if (
+        !local ||
+        local.stale ||
+        local.job ||
+        local.state !== "ready" ||
+        hasMore(local) ||
+        local.shifted !== 0 ||
+        ref.environmentId !== read().context.environmentId
+      )
+        return false;
+      const exactRevision = local.progress.mode === "skills";
+      if (filter !== null && (!exactRevision || filter !== ref.packageId)) return false;
+      if (localRemovalCheck?.rows === local.rows && localRemovalCheck.ref === ref)
+        return localRemovalCheck.removed;
+      const removed = !local.rows.some(
+        ({ view: { ref: row } }) =>
+          row.kind === "local" &&
+          row.environmentId === ref.environmentId &&
+          row.packageId === ref.packageId &&
+          (!exactRevision || row.revisionId === ref.revisionId),
+      );
+      localRemovalCheck = { rows: local.rows, ref, removed };
+      return removed;
+    },
     localRevisionName(ref: LocalRef) {
       const local = lanes.get("local");
       return local && !local.stale

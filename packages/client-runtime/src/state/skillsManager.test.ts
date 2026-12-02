@@ -1967,6 +1967,56 @@ it("shows the configured fallback at each pins scope, even under a driver overri
 });
 
 describe("Skills Local revision details", () => {
+  it.each(["skills", "packages"] as const)(
+    "clears a closed Local shortcut when a complete %s refresh proves removal",
+    async (mode) => {
+      const replacement = {
+        ...localSummary,
+        revisionId: `sha256:${"b".repeat(64)}` as LibraryRevisionId,
+      };
+      let summaries = [localSummary];
+      using h = setupSuspend({
+        old: mode === "packages",
+        replies: {
+          listLibrarySkillSummaries: () =>
+            Effect.succeed({
+              status: "ready",
+              items: summaries.map((summary) => ({
+                ...summary,
+                kind: "skill",
+                skillName: "Review",
+              })),
+              nextCursor: null,
+            }),
+          list: () => Effect.succeed(summaries.map((summary) => ({ revisions: [summary] }))),
+        },
+      });
+      const { adapter } = h;
+      adapter.setTab("library");
+      h.open();
+      const ready = () =>
+        h.when(({ sources }) =>
+          sources.some(({ id, status }) => id === "local" && status === "ready"),
+        );
+      adapter.openPackageTools((await ready()).rows[0]!.ref);
+      adapter.closePackageTools();
+      expect(adapter.getSnapshot().reopenLocalTools?.revisionId).toBe(revisionId);
+      summaries = [replacement];
+      adapter.retry("local");
+      expect(adapter.getSnapshot().reopenLocalTools?.revisionId).toBe(revisionId);
+      await ready();
+      if (mode === "packages") {
+        expect(adapter.getSnapshot().reopenLocalTools?.revisionId).toBe(revisionId);
+        summaries = [];
+        adapter.retry("local");
+        await ready();
+      }
+      expect(adapter.getSnapshot().reopenLocalTools).toBeNull();
+      expect(adapter.reopenLocalTools()).toEqual({ ok: false, error: "not-applicable" });
+      expect(h.names()).not.toContain("readRevision");
+    },
+  );
+
   it("clears the saved selection through its own review and leaves the worktree lock alone", async () => {
     const saved = [{ packageId, revisionId }];
     const locked = [{ packageId, revisionId: `sha256:${"b".repeat(64)}` as LibraryRevisionId }];
