@@ -4106,8 +4106,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         >();
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
       const openedQueries: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions[] = [];
-      const offeredToQueries: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions[] = [];
-      const closedQueries: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions[] = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         ...(options?.driver === undefined ? {} : { driver: options.driver }),
@@ -4184,7 +4182,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   offer: (message: SDKUserMessage) =>
                     Effect.sync(() => {
                       offeredMessages.push(message);
-                      offeredToQueries.push(input.options);
                     }).pipe(
                       Effect.andThen(changes.notify),
                       Effect.andThen(options?.offer?.(message) ?? Effect.void),
@@ -4211,13 +4208,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   listPermissionRules: Effect.die("unexpected permission rules read"),
                   stopTask: options?.stopTask ?? (() => Effect.void),
                   interrupt: Effect.void,
-                  close: Effect.sync(() => {
-                    closedQueries.push(input.options);
-                  }).pipe(
-                    Effect.andThen(
-                      options?.close?.(processMessages) ?? Queue.shutdown(processMessages),
-                    ),
-                  ),
+                  close: options?.close?.(processMessages) ?? Queue.shutdown(processMessages),
                 };
               }
               processQueues.push(sdkMessages);
@@ -4227,7 +4218,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 offer: (message) =>
                   Effect.sync(() => {
                     offeredMessages.push(message);
-                    offeredToQueries.push(input.options);
                   }).pipe(
                     Effect.andThen(changes.notify),
                     Effect.andThen(options?.offer?.(message) ?? Effect.void),
@@ -4265,9 +4255,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 listPermissionRules: options?.mcp?.listPermissionRules ?? Effect.succeed([]),
                 stopTask: options?.stopTask ?? (() => Effect.void),
                 interrupt: options?.interrupt ?? Effect.void,
-                close: Effect.sync(() => {
-                  closedQueries.push(input.options);
-                }).pipe(Effect.andThen(options?.close?.(sdkMessages) ?? Effect.void)),
+                close: options?.close?.(sdkMessages) ?? Effect.void,
               };
             }),
           forkSession: options?.forkSession ?? (() => Effect.die("unused forkSession")),
@@ -4353,8 +4341,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         processQueues,
         offerAndWait,
         offeredMessages,
-        offeredToQueries,
-        closedQueries,
         promptUuid: (index: number) => {
           const uuid = offeredMessages[index]?.uuid;
           if (uuid === undefined) throw new Error(`No prompt offered at index ${index}.`);
@@ -4676,16 +4662,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         reportedModel: "old-model",
         reason: "bindingFailed" as const,
       },
-      {
-        name: "missing readback",
-        readbackMissing: true,
-        reason: "bindingFailed" as const,
-      },
-      {
-        name: "readback reports compaction disabled",
-        reportedDisabled: true,
-        reason: "providerDisabled" as const,
-      },
     ])("keeps a blocked or unconfirmed binding ineffective ($name)", (row) =>
       Effect.gen(function* () {
         const managed = row.managed;
@@ -4700,11 +4676,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 ...qualification,
                 models: new Map([...qualification.models, [row.selectedModel, new Set([200_000])]]),
               };
-        const confirmationFailure = row.reason === "bindingFailed" || row.reportedDisabled === true;
         const harness = yield* makeWakeHarnessWithOptions({
           contextPolicyQualification: Effect.succeed(rowQualification),
-          freshQueueOnReopen: true,
-          close: Queue.shutdown,
           settings: {
             ...DEFAULT_CLAUDE_SETTINGS,
             autoCompactWindow: "150000",
@@ -4721,17 +4694,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   sources: [{ source: "managed", settings: managed }],
                 }),
               }),
-          ...(row.readbackMissing === true
-            ? {}
-            : {
-                readContextPolicy: () =>
-                  Effect.succeed({
-                    ...enabled(selected.model, 133_000, row.reportedAt ?? 100_000),
-                    cliVersion: row.reportedVersion ?? version,
-                    model: row.reportedModel ?? selected.model,
-                    ...(row.reportedDisabled === true ? { isAutoCompactEnabled: false } : {}),
-                  }),
-              }),
+          readContextPolicy: () =>
+            Effect.succeed({
+              ...enabled(selected.model, 133_000, row.reportedAt ?? 100_000),
+              cliVersion: row.reportedVersion ?? version,
+              model: row.reportedModel ?? selected.model,
+            }),
         });
         if (row.project !== undefined) {
           const fs = yield* FileSystem.FileSystem;
@@ -4757,16 +4725,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         );
         yield* result(harness, 1);
-        assert.lengthOf(harness.offeredToQueries, 1);
-        assert.equal(launchWindow(harness.offeredToQueries[0]), "150000");
-        assert.equal(launchWindow(harness.getOpenedOptions()), "150000");
-        if (confirmationFailure) {
-          assert.deepEqual(
-            harness.openedQueries.map((entry) => launchWindow(entry)),
-            ["133000", "150000"],
-          );
-          assert.equal(launchWindow(harness.closedQueries[0]), "133000");
-        }
+        assert.equal(
+          launchWindow(harness.getOpenedOptions()),
+          status === "failed" ? "133000" : "150000",
+        );
         const actual = binding(harness)?.result;
         assert.equal(actual?.status, status);
         assert.equal(
@@ -6897,13 +6859,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             target: { mode: "threshold", atTokens: 100_000 },
           });
 
-          // 2d. Non-first-party apiProvider reported by live readback discards the overridden
-          // process, reopens with ordinary provider settings, and parks instead of claiming applied.
+          // 2d. Non-first-party apiProvider reported by live readback parks instead of claiming applied.
           const liveVertexHarness = yield* makeWakeHarnessWithOptions({
             settings: leafSettings,
             environment: { HOME: homeDir },
-            freshQueueOnReopen: true,
-            close: Queue.shutdown,
             contextPolicyQualification: Effect.succeed({
               ...qualification,
               route: {
@@ -6920,21 +6879,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             turn(liveVertexHarness, now, 1, desired, leafPolicy),
           );
           yield* result(liveVertexHarness, 1);
-          assert.deepEqual(
-            liveVertexHarness.openedQueries.map((entry) => launchWindow(entry)),
-            ["133000", undefined],
-          );
-          assert.lengthOf(liveVertexHarness.offeredToQueries, 1);
-          assert.isUndefined(launchWindow(liveVertexHarness.offeredToQueries[0]));
-          assert.isUndefined(pinnedBaseUrl(liveVertexHarness.offeredToQueries[0]));
           assert.deepEqual(binding(liveVertexHarness)?.result, {
             status: "parked",
             reason: "unsupportedThreshold",
           });
 
           // 2e. Custom endpoint with matching route evidence applies with apiProvider: "firstParty"
-          // readback, and discards the overridden process before offering the prompt if live
-          // readback omits apiProvider (undefined) or reports gateway.
+          // readback, and parks if live readback omits apiProvider (undefined) or reports gateway.
           const proxyEndpoint = "https://proxy.example.test";
           yield* fileSystem.writeFileString(
             path.join(repoRoot, ".claude", "settings.local.json"),
@@ -6969,7 +6920,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* result(proxyLiveAppliedHarness, 1);
           assert.equal(proxyRechecks, 0);
           assert.equal(launchWindow(proxyLiveAppliedHarness.getOpenedOptions()), "133000");
-          assert.equal(pinnedBaseUrl(proxyLiveAppliedHarness.getOpenedOptions()), proxyEndpoint);
           assert.deepEqual(binding(proxyLiveAppliedHarness)?.result, {
             status: "applied",
             target: { mode: "threshold", atTokens: 100_000 },
@@ -6978,8 +6928,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           const proxyMissingReadbackProviderHarness = yield* makeWakeHarnessWithOptions({
             settings: leafSettings,
             environment: { HOME: homeDir },
-            freshQueueOnReopen: true,
-            close: Queue.shutdown,
             contextPolicyQualification: Effect.succeed(proxyQualification),
             readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
           });
@@ -6987,16 +6935,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             turn(proxyMissingReadbackProviderHarness, now, 1, desired, leafPolicy),
           );
           yield* result(proxyMissingReadbackProviderHarness, 1);
-          assert.deepEqual(
-            proxyMissingReadbackProviderHarness.openedQueries.map((entry) => launchWindow(entry)),
-            ["133000", undefined],
-          );
-          assert.lengthOf(proxyMissingReadbackProviderHarness.offeredToQueries, 1);
-          assert.isUndefined(launchWindow(proxyMissingReadbackProviderHarness.offeredToQueries[0]));
-          assert.isUndefined(
-            pinnedBaseUrl(proxyMissingReadbackProviderHarness.offeredToQueries[0]),
-          );
-          assert.equal(proxyMissingReadbackProviderHarness.offeredToQueries[0]?.resume, undefined);
           assert.deepEqual(binding(proxyMissingReadbackProviderHarness)?.result, {
             status: "parked",
             reason: "unsupportedThreshold",
@@ -7005,8 +6943,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           const proxyGatewayReadbackHarness = yield* makeWakeHarnessWithOptions({
             settings: leafSettings,
             environment: { HOME: homeDir },
-            freshQueueOnReopen: true,
-            close: Queue.shutdown,
             contextPolicyQualification: Effect.succeed(proxyQualification),
             readContextPolicy: () =>
               Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "gateway" }),
@@ -7015,13 +6951,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             turn(proxyGatewayReadbackHarness, now, 1, desired, leafPolicy),
           );
           yield* result(proxyGatewayReadbackHarness, 1);
-          assert.deepEqual(
-            proxyGatewayReadbackHarness.openedQueries.map((entry) => launchWindow(entry)),
-            ["133000", undefined],
-          );
-          assert.lengthOf(proxyGatewayReadbackHarness.offeredToQueries, 1);
-          assert.isUndefined(launchWindow(proxyGatewayReadbackHarness.offeredToQueries[0]));
-          assert.isUndefined(pinnedBaseUrl(proxyGatewayReadbackHarness.offeredToQueries[0]));
           assert.deepEqual(binding(proxyGatewayReadbackHarness)?.result, {
             status: "parked",
             reason: "unsupportedThreshold",
@@ -8142,294 +8071,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             status: "parked",
             reason: "unsupportedThreshold",
           });
-        }).pipe(Effect.provide(services)),
-    );
-
-    it.effect(
-      "replaces an unconfirmed overridden query on reuse when idle and defers the prompt when held background work blocks replacement",
-      () =>
-        Effect.gen(function* () {
-          const now = yield* DateTime.now;
-          const desired = policy(1, fixed(100_000), {
-            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-            windowTokens: 200_000,
-          });
-
-          // 1. Idle reuse: Turn 1 confirms applied, Turn 2 fails readback -> Turn 1 query is
-          // discarded and Turn 2 is offered only to a reopened ordinary-settings query.
-          let idleReads = 0;
-          const idleHarness = yield* makeWakeHarnessWithOptions({
-            freshQueueOnReopen: true,
-            close: Queue.shutdown,
-            contextPolicyQualification: Effect.succeed(qualification),
-            readContextPolicy: () =>
-              Effect.sync(() => {
-                idleReads += 1;
-                return idleReads === 1
-                  ? enabled(model, 133_000, 100_000)
-                  : enabled(model, 133_000, 117_000);
-              }),
-          });
-          yield* idleHarness.runtime.startTurn(turn(idleHarness, now, 1, desired));
-          yield* result(idleHarness, 1);
-          assert.lengthOf(idleHarness.offeredToQueries, 1);
-          assert.equal(launchWindow(idleHarness.offeredToQueries[0]), "133000");
-
-          yield* idleHarness.runtime.startTurn(turn(idleHarness, now, 2, desired));
-          yield* result(idleHarness, 2);
-          assert.deepEqual(
-            idleHarness.openedQueries.map((entry) => launchWindow(entry)),
-            ["133000", undefined],
-          );
-          assert.lengthOf(idleHarness.offeredToQueries, 2);
-          assert.isUndefined(launchWindow(idleHarness.offeredToQueries[1]));
-          assert.equal(idleHarness.offeredToQueries[1]?.resume, WAKE_NATIVE_SESSION);
-          assert.deepEqual(binding(idleHarness)?.result, {
-            status: "failed",
-            reason: "bindingFailed",
-          });
-
-          // 2. Busy reuse with held background work: Turn 1 confirms applied and starts a
-          // background task; Turn 2 fails readback -> prompt is deferred instead of sent with
-          // the unconfirmed override still active.
-          let busyReads = 0;
-          const busyHarness = yield* makeWakeHarnessWithOptions({
-            freshQueueOnReopen: true,
-            close: Queue.shutdown,
-            contextPolicyQualification: Effect.succeed(qualification),
-            readContextPolicy: () =>
-              Effect.sync(() => {
-                busyReads += 1;
-                return busyReads === 1
-                  ? enabled(model, 133_000, 100_000)
-                  : { ...enabled(model, 133_000, 100_000), apiProvider: "vertex" };
-              }),
-          });
-          yield* busyHarness.runtime.startTurn(turn(busyHarness, now, 1, desired));
-          yield* busyHarness.offerAndWait(wakeTaskStarted);
-          yield* result(busyHarness, 1);
-          assert.lengthOf(busyHarness.offeredToQueries, 1);
-
-          const deferred = yield* busyHarness.runtime
-            .startTurn(turn(busyHarness, now, 2, desired))
-            .pipe(Effect.result);
-          assert.equal(deferred._tag, "Failure");
-          if (deferred._tag === "Failure") {
-            assert.instanceOf(
-              deferred.failure.cause,
-              ClaudeAdapterV2.ClaudeBackgroundWorkBlocksQueryReplacementError,
-            );
-          }
-          assert.lengthOf(busyHarness.openedQueries, 1);
-          assert.lengthOf(busyHarness.offeredToQueries, 1);
-        }).pipe(Effect.provide(services)),
-    );
-
-    it.effect(
-      "defers live steer and busy follow-up model or window changes absent from the matched row while keeping listed-model steers live",
-      () =>
-        Effect.gen(function* () {
-          const now = yield* DateTime.now;
-          const rowQualification = {
-            ...qualification,
-            models: new Map([
-              [model, new Set([200_000])],
-              ["claude-opus-4-6[1m]", new Set([1_000_000])],
-            ]),
-          };
-          const listedPeerSelection = {
-            ...CLAUDE_TEST_MODEL_SELECTION,
-            model: "claude-opus-4-6",
-            options: [{ id: "contextWindow", value: "1m" }],
-          };
-          const unlistedModelSelection = {
-            ...CLAUDE_TEST_MODEL_SELECTION,
-            model: "claude-unlisted-model",
-            options: [{ id: "effort", value: "high" }],
-          };
-          const unlistedWindowModelSelection = {
-            ...CLAUDE_TEST_MODEL_SELECTION,
-            model,
-            options: [{ id: "contextWindow", value: "1m" }],
-          };
-          const desired = policy(1, fixed(100_000), {
-            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-            windowTokens: 200_000,
-          });
-
-          // 1. Steer: unlisted model and unlisted [1m] window do NOT call setModel on an overridden
-          // process; a model listed by the row steers live as today.
-          const steerHarness = yield* makeWakeHarnessWithOptions({
-            contextPolicyQualification: Effect.succeed(rowQualification),
-            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
-          });
-          const idAllocator = yield* IdAllocator.IdAllocatorV2;
-          const turn1 = turn(steerHarness, now, 1, desired);
-          yield* steerHarness.runtime.startTurn(turn1);
-          yield* steerHarness.offerAndWait(
-            claudeSdkFrame({
-              ...wakeTurnInit,
-              permissionMode: "bypassPermissions",
-              model,
-            }),
-          );
-          const turn1ProviderTurnId = idAllocator.derive.providerTurn({
-            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
-            nativeTurnId: `turn:${turn1.attemptId}`,
-          });
-          yield* steerHarness.runtime.steerTurn({
-            threadId: steerHarness.threadId,
-            runId: turn1.runId,
-            providerThread: steerHarness.providerThread,
-            providerTurnId: turn1ProviderTurnId,
-            modelSelection: unlistedModelSelection,
-            message: {
-              createdBy: "user",
-              creationSource: "web",
-              messageId: MessageId.make("steer-unlisted-model"),
-              text: "Switch to unlisted model.",
-              attachments: [],
-            },
-          });
-          yield* steerHarness.runtime.steerTurn({
-            threadId: steerHarness.threadId,
-            runId: turn1.runId,
-            providerThread: steerHarness.providerThread,
-            providerTurnId: turn1ProviderTurnId,
-            modelSelection: unlistedWindowModelSelection,
-            message: {
-              createdBy: "user",
-              creationSource: "web",
-              messageId: MessageId.make("steer-unlisted-window"),
-              text: "Switch to unlisted 1m window.",
-              attachments: [],
-            },
-          });
-          const hasModelChange = (changes: ReadonlyArray<unknown>, expectedModel: string) =>
-            changes.some(
-              (change) =>
-                typeof change === "object" &&
-                change !== null &&
-                "model" in change &&
-                change.model === expectedModel,
-            );
-          assert.isFalse(
-            hasModelChange(steerHarness.liveSelectionChanges, "claude-unlisted-model"),
-            "steer must not call setModel for a model absent from the matched row",
-          );
-          assert.isFalse(
-            hasModelChange(steerHarness.liveSelectionChanges, `${model}[1m]`),
-            "steer must not call setModel for a model/window absent from the matched row",
-          );
-
-          yield* steerHarness.runtime.steerTurn({
-            threadId: steerHarness.threadId,
-            runId: turn1.runId,
-            providerThread: steerHarness.providerThread,
-            providerTurnId: turn1ProviderTurnId,
-            modelSelection: listedPeerSelection,
-            message: {
-              createdBy: "user",
-              creationSource: "web",
-              messageId: MessageId.make("steer-listed-peer"),
-              text: "Switch to listed opus 1m.",
-              attachments: [],
-            },
-          });
-          assert.deepInclude(steerHarness.liveSelectionChanges, { model: "claude-opus-4-6[1m]" });
-          yield* result(steerHarness, 1);
-
-          // 2. Follow-up while background work holds the overridden process: unlisted model and
-          // unlisted window are both deferred (ClaudeBackgroundWorkBlocksQueryReplacementError)
-          // instead of calling setModel or sending a prompt with the native override still active.
-          const busyHarness = yield* makeWakeHarnessWithOptions({
-            freshQueueOnReopen: true,
-            close: Queue.shutdown,
-            contextPolicyQualification: Effect.succeed(rowQualification),
-            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
-          });
-          yield* busyHarness.runtime.startTurn(turn(busyHarness, now, 1, desired));
-          yield* busyHarness.offerAndWait(wakeTaskStarted);
-          yield* result(busyHarness, 1);
-          assert.lengthOf(busyHarness.offeredToQueries, 1);
-
-          const deferredModel = yield* busyHarness.runtime
-            .startTurn(
-              turn(
-                busyHarness,
-                now,
-                2,
-                policy(2, fixed(100_000), {
-                  modelSelection: unlistedModelSelection,
-                  windowTokens: 200_000,
-                }),
-              ),
-            )
-            .pipe(Effect.result);
-          assert.equal(deferredModel._tag, "Failure");
-          if (deferredModel._tag === "Failure") {
-            assert.instanceOf(
-              deferredModel.failure.cause,
-              ClaudeAdapterV2.ClaudeBackgroundWorkBlocksQueryReplacementError,
-            );
-          }
-
-          const deferredWindow = yield* busyHarness.runtime
-            .startTurn(
-              turn(
-                busyHarness,
-                now,
-                3,
-                policy(3, fixed(100_000), {
-                  modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-                  windowTokens: 500_000,
-                }),
-              ),
-            )
-            .pipe(Effect.result);
-          assert.equal(deferredWindow._tag, "Failure");
-          if (deferredWindow._tag === "Failure") {
-            assert.instanceOf(
-              deferredWindow.failure.cause,
-              ClaudeAdapterV2.ClaudeBackgroundWorkBlocksQueryReplacementError,
-            );
-          }
-          assert.lengthOf(busyHarness.openedQueries, 1);
-          assert.lengthOf(busyHarness.offeredToQueries, 1);
-          assert.isFalse(hasModelChange(busyHarness.liveSelectionChanges, "claude-unlisted-model"));
-
-          // 3. Once background work completes, the follow-up clears the override by reopening
-          // with ordinary settings and sends the prompt to the unlisted model without launchWindow.
-          yield* busyHarness.runtime.startTurn(turn(busyHarness, now, 4, desired));
-          yield* busyHarness.offerAndWait(wakeNotification);
-          yield* result(busyHarness, 4);
-          assert.isFalse(yield* busyHarness.hasPendingBackgroundWork);
-
-          yield* busyHarness.runtime.startTurn(
-            turn(
-              busyHarness,
-              now,
-              5,
-              policy(5, fixed(100_000), {
-                modelSelection: unlistedModelSelection,
-                windowTokens: 200_000,
-              }),
-            ),
-          );
-          yield* result(busyHarness, 5);
-          assert.deepEqual(
-            busyHarness.openedQueries.map((entry) => ({
-              model: entry.model,
-              window: launchWindow(entry),
-            })),
-            [
-              { model, window: "133000" },
-              { model: "claude-unlisted-model", window: undefined },
-            ],
-          );
-          assert.lengthOf(busyHarness.offeredToQueries, 3);
-          assert.equal(busyHarness.offeredToQueries[2]?.model, "claude-unlisted-model");
-          assert.isUndefined(launchWindow(busyHarness.offeredToQueries[2]));
         }).pipe(Effect.provide(services)),
     );
 
