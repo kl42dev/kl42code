@@ -11,7 +11,7 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129];
+const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -139,15 +139,18 @@ describe("runMigrations", () => {
               [128, "RescueHistoryIndexes"],
               [129, "SkillOperationJournal"],
               [130, "SkillOperationClaims"],
+              [131, "SkillPlacements"],
             ],
           );
-          if (from === 128 || from === 129) {
+          if (from === 128 || from === 129 || from === 130) {
             assert.deepStrictEqual(
               yield* sql`SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'skill_%' ORDER BY name`,
               [
                 { name: "skill_operation_claims" },
                 { name: "skill_operation_steps" },
                 { name: "skill_operations" },
+                { name: "skill_placements" },
+                { name: "skill_realizations" },
               ],
             );
             if (!restart) {
@@ -755,6 +758,205 @@ describe("runMigrations", () => {
         yield* sql`DELETE FROM skill_operations WHERE op_id = ${pendingId}`;
         assert.deepStrictEqual(
           yield* sql<{ count: number }>`SELECT COUNT(*) AS count FROM skill_operation_claims`,
+          [{ count: 0 }],
+        );
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "upgrades from 130 to 131 with placement and realization constraints, partial unique indexes, and FK retention",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql.unsafe("PRAGMA foreign_keys = ON").unprepared;
+        yield* runMigrations({ toMigrationInclusive: 130 });
+
+        const opId = "1".repeat(32);
+        const digestA = `sha256:${"a".repeat(64)}`;
+        const digestB = `sha256:${"b".repeat(64)}`;
+        const digestC = `sha256:${"c".repeat(64)}`;
+        const envCopyId = "a".repeat(32);
+        const projectCopyId = "b".repeat(32);
+        const projectLinkId = "c".repeat(32);
+        const unlinkedLinkId = "d".repeat(32);
+        const replacementCopyId = "e".repeat(32);
+        const aliasProjectCopyId = "f".repeat(32);
+
+        yield* sql`
+          INSERT INTO skill_operations (
+            op_id, issuer_session_id, request_id, target_identity, operation_kind,
+            schema_version, status, precondition_digest, plan_json, reserved_bytes,
+            created_at, finished_at, project_id
+          ) VALUES (
+            ${opId}, 'sess', 'req-copy', 'target:copy', 'install-copy', 1, 'applied',
+            ${"a".repeat(64)}, '{}', 0, 100, 101, 'project-1'
+          )
+        `;
+
+        assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 131 }), [
+          [131, "SkillPlacements"],
+        ]);
+        assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 131 }), []);
+
+        const indexes = yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (
+            'skill_placements_active_target_idx',
+            'skill_placements_project_idx',
+            'skill_realizations_present_leaf_idx'
+          ) ORDER BY name
+        `;
+        assert.deepStrictEqual(
+          indexes.map((row) => row.name),
+          [
+            "skill_placements_active_target_idx",
+            "skill_placements_project_idx",
+            "skill_realizations_present_leaf_idx",
+          ],
+        );
+
+        // Valid environment Copy, project Copy, and project Link placements.
+        yield* sql`
+          INSERT INTO skill_placements (
+            placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key,
+            mode, package_id, revision_id, component_id, intent, installed_fingerprint,
+            materialized_tree_digest, requires_claude_alias, row_version, created_at,
+            updated_at, last_operation_id
+          ) VALUES
+            (${envCopyId}, 'environment', NULL, NULL, '.agents/skills', 'Alpha', 'alpha',
+              'copy', 'pkg-a', ${digestA}, 'comp-a', 'active', ${digestB}, NULL, 0, 1, 10, 10, ${opId}),
+            (${projectCopyId}, 'project', 'project-1', 'registered', '.agents/skills', 'Beta', 'beta',
+              'copy', 'pkg-a', ${digestA}, 'comp-a', 'active', ${digestB}, NULL, 0, 1, 10, 10, ${opId}),
+            (${projectLinkId}, 'project', 'project-1', NULL, '.agents/skills', 'Gamma', 'gamma',
+              'link', 'pkg-a', ${digestA}, 'comp-a', 'active', NULL, ${digestC}, 1, 1, 10, 10, NULL),
+            (${unlinkedLinkId}, 'project', 'project-1', NULL, '.agents/skills', 'Delta', 'delta',
+              'link', 'pkg-a', ${digestA}, 'comp-a', 'unlinked', NULL, ${digestC}, 0, 2, 10, 11, NULL)
+        `;
+
+        yield* sql`
+          INSERT INTO skill_realizations (
+            placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id,
+            leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id,
+            observed_state
+          ) VALUES
+            (${envCopyId}, 'environment', 'neutral', '{}', 'physical:v1:neutral:dev:1:ino:10',
+              'Alpha', 'alpha', 'dev:1:ino:100', NULL, ${digestC}, ${digestA}, 'present'),
+            (${projectCopyId}, 'registered', 'neutral', '{}', 'physical:v1:neutral:dev:1:ino:20',
+              'Beta', 'beta', 'dev:1:ino:200', NULL, ${digestC}, ${digestA}, 'present'),
+            (${unlinkedLinkId}, 'registered', 'neutral', '{}', 'physical:v1:neutral:dev:1:ino:20',
+              'Delta', 'delta', 'dev:1:ino:201', '/store/rev/delta', NULL, ${digestA}, 'missing')
+        `;
+
+        // Unlinked Link with missing realization does not block a fresh active Copy at the same name.
+        yield* sql`
+          INSERT INTO skill_placements (
+            placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key,
+            mode, package_id, revision_id, component_id, intent, installed_fingerprint,
+            materialized_tree_digest, requires_claude_alias, row_version, created_at,
+            updated_at, last_operation_id
+          ) VALUES (
+            ${replacementCopyId}, 'project', 'project-1', 'registered', '.agents/skills',
+            'Delta', 'delta', 'copy', 'pkg-a', ${digestA}, 'comp-a', 'active', ${digestB},
+            NULL, 0, 1, 12, 12, ${opId}
+          )
+        `;
+        yield* sql`
+          INSERT INTO skill_realizations (
+            placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id,
+            leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id,
+            observed_state
+          ) VALUES (
+            ${replacementCopyId}, 'registered', 'neutral', '{}', 'physical:v1:neutral:dev:1:ino:20',
+            'Delta', 'delta', 'dev:1:ino:202', NULL, ${digestC}, ${digestA}, 'present'
+          )
+        `;
+
+        // Duplicate semantic active placement fails; physical present leaf collision across aliased projects fails.
+        const duplicateSemantic = yield* Effect.exit(sql`
+          INSERT INTO skill_placements (
+            placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key,
+            mode, package_id, revision_id, component_id, intent, installed_fingerprint,
+            materialized_tree_digest, requires_claude_alias, row_version, created_at, updated_at
+          ) VALUES (
+            '0123456789abcdef0123456789abcdef', 'project', 'project-1', 'registered',
+            '.agents/skills', 'BETA', 'beta', 'copy', 'pkg-a', ${digestA}, 'comp-a',
+            'active', ${digestB}, NULL, 0, 1, 13, 13
+          )
+        `);
+        assert.isTrue(Exit.isFailure(duplicateSemantic));
+
+        yield* sql`
+          INSERT INTO skill_placements (
+            placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key,
+            mode, package_id, revision_id, component_id, intent, installed_fingerprint,
+            materialized_tree_digest, requires_claude_alias, row_version, created_at, updated_at
+          ) VALUES (
+            ${aliasProjectCopyId}, 'project', 'project-alias', 'registered',
+            '.agents/skills', 'Beta', 'beta', 'copy', 'pkg-a', ${digestA}, 'comp-a',
+            'active', ${digestB}, NULL, 0, 1, 13, 13
+          )
+        `;
+        const duplicatePhysical = yield* Effect.exit(sql`
+          INSERT INTO skill_realizations (
+            placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id,
+            leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id,
+            observed_state
+          ) VALUES (
+            ${aliasProjectCopyId}, 'registered', 'neutral', '{}', 'physical:v1:neutral:dev:1:ino:20',
+            'Beta', 'beta', 'dev:1:ino:203', NULL, ${digestC}, ${digestA}, 'present'
+          )
+        `);
+        assert.isTrue(Exit.isFailure(duplicatePhysical));
+
+        // Constraint rejections across placement and realization invariants.
+        const oversizeLocator = JSON.stringify({ pad: "é".repeat(4096) });
+        assert.isAbove(Buffer.byteLength(oversizeLocator, "utf8"), 8192);
+        for (const badWrite of [
+          sql`INSERT INTO skill_placements (placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key, mode, package_id, revision_id, component_id, intent, installed_fingerprint, materialized_tree_digest, requires_claude_alias, row_version, created_at, updated_at)
+            VALUES ('not-32-hex', 'environment', NULL, NULL, '.agents/skills', 'x', 'x', 'copy', 'pkg-a', ${digestA}, 'comp-a', 'active', ${digestB}, NULL, 0, 1, 1, 1)`,
+          sql`INSERT INTO skill_placements (placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key, mode, package_id, revision_id, component_id, intent, installed_fingerprint, materialized_tree_digest, requires_claude_alias, row_version, created_at, updated_at)
+            VALUES ('11111111111111111111111111111111', 'environment', 'project-1', NULL, '.agents/skills', 'x', 'x', 'copy', 'pkg-a', ${digestA}, 'comp-a', 'active', ${digestB}, NULL, 0, 1, 1, 1)`,
+          sql`INSERT INTO skill_placements (placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key, mode, package_id, revision_id, component_id, intent, installed_fingerprint, materialized_tree_digest, requires_claude_alias, row_version, created_at, updated_at)
+            VALUES ('22222222222222222222222222222222', 'project', 'project-1', NULL, '.agents/skills', 'x', 'x', 'copy', 'pkg-a', ${digestA}, 'comp-a', 'active', ${digestB}, NULL, 0, 1, 1, 1)`,
+          sql`INSERT INTO skill_placements (placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key, mode, package_id, revision_id, component_id, intent, installed_fingerprint, materialized_tree_digest, requires_claude_alias, row_version, created_at, updated_at)
+            VALUES ('33333333333333333333333333333333', 'project', 'project-1', 'registered', '.agents/skills', 'x', 'x', 'link', 'pkg-a', ${digestA}, 'comp-a', 'active', NULL, ${digestC}, 0, 1, 1, 1)`,
+          sql`INSERT INTO skill_placements (placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key, mode, package_id, revision_id, component_id, intent, installed_fingerprint, materialized_tree_digest, requires_claude_alias, row_version, created_at, updated_at)
+            VALUES ('44444444444444444444444444444444', 'environment', NULL, NULL, '.agents/skills', 'x', 'x', 'copy', 'pkg-a', ${digestA}, 'comp-a', 'unlinked', ${digestB}, NULL, 0, 1, 1, 1)`,
+          sql`INSERT INTO skill_placements (placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key, mode, package_id, revision_id, component_id, intent, installed_fingerprint, materialized_tree_digest, requires_claude_alias, row_version, created_at, updated_at)
+            VALUES ('55555555555555555555555555555555', 'environment', NULL, NULL, '.agents/skills', 'x', 'x', 'copy', 'pkg-a', ${digestA}, 'comp-a', 'active', ${digestB}, NULL, 1, 1, 1, 1)`,
+          sql`INSERT INTO skill_placements (placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key, mode, package_id, revision_id, component_id, intent, installed_fingerprint, materialized_tree_digest, requires_claude_alias, row_version, created_at, updated_at)
+            VALUES ('66666666666666666666666666666666', 'environment', NULL, NULL, '.claude/skills', 'x', 'x', 'copy', 'pkg-a', ${digestA}, 'comp-a', 'active', ${digestB}, NULL, 0, 1, 1, 1)`,
+          sql`INSERT INTO skill_realizations (placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id, leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id, observed_state)
+            VALUES (${projectLinkId}, 'registered', 'neutral', 'not-json', 'physical:v1:neutral:dev:1:ino:30', 'Gamma', 'gamma', 'dev:1:ino:300', '/store/g', NULL, ${digestA}, 'present')`,
+          sql`INSERT INTO skill_realizations (placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id, leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id, observed_state)
+            VALUES (${projectLinkId}, 'registered', 'neutral', ${oversizeLocator}, 'physical:v1:neutral:dev:1:ino:30', 'Gamma', 'gamma', 'dev:1:ino:300', '/store/g', NULL, ${digestA}, 'present')`,
+          sql`INSERT INTO skill_realizations (placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id, leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id, observed_state)
+            VALUES (${projectLinkId}, 'registered', 'neutral', '{}', 'physical:v1:neutral:dev:1:ino:30', 'Gamma', 'gamma', 'dev:1:ino:300', '/store/g', ${digestC}, ${digestA}, 'present')`,
+          sql`INSERT INTO skill_realizations (placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id, leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id, observed_state)
+            VALUES (${projectLinkId}, 'registered', 'neutral', '{}', 'physical:v1:neutral:dev:1:ino:30', 'Gamma', 'gamma', NULL, '/store/g', NULL, ${digestA}, 'present')`,
+        ]) {
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(badWrite)));
+        }
+
+        // Deleting the operation sets last_operation_id = NULL without deleting placements or realizations.
+        yield* sql`DELETE FROM skill_operations WHERE op_id = ${opId}`;
+        assert.deepStrictEqual(
+          yield* sql<{ placement_id: string; last_operation_id: string | null }>`
+            SELECT placement_id, last_operation_id FROM skill_placements
+            WHERE placement_id IN (${envCopyId}, ${projectCopyId})
+            ORDER BY placement_id
+          `,
+          [
+            { placement_id: envCopyId, last_operation_id: null },
+            { placement_id: projectCopyId, last_operation_id: null },
+          ],
+        );
+
+        // Deleting a placement cascades its realizations.
+        yield* sql`DELETE FROM skill_placements WHERE placement_id = ${envCopyId}`;
+        assert.deepStrictEqual(
+          yield* sql<{ count: number }>`
+            SELECT COUNT(*) AS count FROM skill_realizations WHERE placement_id = ${envCopyId}
+          `,
           [{ count: 0 }],
         );
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
