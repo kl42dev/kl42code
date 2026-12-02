@@ -37,6 +37,11 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import type { LayoutLockLease } from "../auth/SecretStoreLock.ts";
+import {
+  ensureProtectedDirectoryAsync,
+  isProtectedDirectoryError,
+  verifyProtectedDirectoryNameAsync,
+} from "../auth/protectedDirectory.ts";
 import { SECRET_REQUEST_FILES_DIRNAME } from "../auth/serverInternalPaths.ts";
 import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import * as ServerConfig from "../config.ts";
@@ -276,6 +281,11 @@ const verifyManagedDirectoryAsync = async (
     return "unsafe";
   }
   if (before.isSymbolicLink() || !before.isDirectory()) return "unsafe";
+  try {
+    if (!(await verifyProtectedDirectoryNameAsync(directoryPath)).ok) return "unsafe";
+  } catch {
+    return "unsafe";
+  }
   const uid = currentPosixUid(platform);
   if (uid !== undefined && before.uid !== uid) return "unsafe";
   if (platform === "win32") return "ok";
@@ -338,31 +348,17 @@ const ensureOwnerOnlyDirectoryAsync = async (
   directoryPath: string,
   platform: NodeJS.Platform,
 ): Promise<void> => {
-  const probe = await probeDirectoryNotSymlink(directoryPath);
-  if (probe === "symlink" || probe === "special_file" || probe === "unreadable") {
-    throw new SecretRequestError({ reason: "store_failed", unsafeDirectory: directoryPath });
-  }
-  const created = probe === "absent";
-  if (created) {
-    await NodeFSP.mkdir(directoryPath, { recursive: true, mode: 0o700 });
-  }
-  const verified = await NodeFSP.lstat(directoryPath, { bigint: true });
-  if (verified.isSymbolicLink() || !verified.isDirectory()) {
-    throw new SecretRequestError({ reason: "store_failed", unsafeDirectory: directoryPath });
-  }
-  const uid = currentPosixUid(platform);
-  if (uid !== undefined && verified.uid !== uid) {
-    throw new SecretRequestError({ reason: "store_failed", unsafeDirectory: directoryPath });
-  }
-  if (!created && platform !== "win32" && Number(verified.mode & 0o022n) !== 0) {
-    // Keep the refusal; never silently tighten a directory another user or group could write.
-    throw new SecretRequestError({ reason: "store_failed", unsafeDirectory: directoryPath });
-  }
-  if (platform !== "win32") {
-    await NodeFSP.chmod(directoryPath, 0o700);
-  }
-  if (created) {
-    await fsyncDirectoryAsync(NodePath.dirname(directoryPath), platform);
+  try {
+    await ensureProtectedDirectoryAsync(directoryPath, platform, { syncParentOnCreate: true });
+  } catch (cause) {
+    if (isProtectedDirectoryError(cause)) {
+      throw new SecretRequestError({
+        reason: "store_failed",
+        unsafeDirectory: cause.directoryPath,
+        cause,
+      });
+    }
+    throw cause;
   }
 };
 

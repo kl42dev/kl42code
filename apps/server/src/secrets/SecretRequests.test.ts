@@ -780,6 +780,52 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "refuses to adopt a look-alike delivery directory whose on-disk name differs from secret-request-files (R-L2-K)",
+  () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-lookalike-");
+      const directory = serverConfig.secretsDir;
+      const lookalikeDir = path.join(fixture.stateDir, "\u017fecret-request-files");
+      const expectedDir = path.join(fixture.stateDir, "secret-request-files");
+      NodeFS.mkdirSync(lookalikeDir, { recursive: true, mode: 0o700 });
+      // Only case/Unicode-folding filesystems (such as Darwin APFS) alias the look-alike to the expected name.
+      if (!NodeFS.existsSync(expectedDir)) {
+        return;
+      }
+
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            yield* service.answer({
+              threadId,
+              turnItemId,
+              answer: { type: "save", secret: "DELIVERED_SECRET" },
+            });
+            const saveError = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
+            assert.equal(saveError.reason, "store_failed");
+            assert.include(saveError.message, expectedDir);
+
+            const pastedError = yield* service
+              .savePasted({
+                threadId,
+                requestNamespace: "mcp",
+                requestKey: "req-lookalike",
+                value: "DELIVERED_SECRET",
+              })
+              .pipe(Effect.flip);
+            assert.equal(pastedError.reason, "store_failed");
+            assert.include(pastedError.message, expectedDir);
+          }),
+        { delivery: "file", directory, serverConfig },
+      );
+
+      // Nothing was delivered into the look-alike directory.
+      assert.deepEqual(NodeFS.readdirSync(lookalikeDir), []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("a file is not delivered while its stored copy cannot be removed", () =>
   Effect.gen(function* () {
     const { serverConfig } = yield* acquireSecretFixture("secret-files-test-");

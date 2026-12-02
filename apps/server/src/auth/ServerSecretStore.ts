@@ -12,6 +12,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import { ensureProtectedDirectory, isProtectedDirectoryError } from "./protectedDirectory.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 
 const secretStoreErrorContext = {
@@ -26,7 +27,9 @@ export class SecretStoreSecureError extends Schema.TaggedError<SecretStoreSecure
   },
 ) {
   override get message(): string {
-    return `Failed to secure ${this.resource}.`;
+    return isProtectedDirectoryError(this.cause)
+      ? this.cause.message
+      : `Failed to secure ${this.resource}.`;
   }
 }
 
@@ -169,9 +172,7 @@ export class ServerSecretStore extends Context.Service<
 
 const ensureLegacySecretsDirectory = Effect.fn("ServerSecretStore.ensureLegacySecretsDirectory")(
   function* (directory: string) {
-    const fileSystem = yield* FileSystem.FileSystem;
-    yield* fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 });
-    yield* fileSystem.chmod(directory, 0o700).pipe(
+    yield* ensureProtectedDirectory(directory).pipe(
       Effect.mapError(
         (cause) =>
           new SecretStoreSecureError({

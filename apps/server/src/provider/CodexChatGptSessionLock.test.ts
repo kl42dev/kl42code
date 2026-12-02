@@ -94,6 +94,24 @@ it.live(
         if (platform !== "win32") {
           assert.strictEqual(NodeFS.lstatSync(freshLocksDir).mode & 0o777, 0o700);
         }
+
+        // Refuses to adopt a look-alike locks directory on case/Unicode-folding filesystems (R-L2-K).
+        const lookalikeFixture = yield* acquireIsolatedHomeFixture("codex-lock-lookalike-", {
+          createStateDir: true,
+        });
+        const lookalikeLocksDir = NodePath.join(lookalikeFixture.stateDir, "loc\u212as");
+        const expectedLocksDir = NodePath.join(lookalikeFixture.stateDir, "locks");
+        NodeFS.mkdirSync(lookalikeLocksDir, { recursive: true, mode: 0o700 });
+        if (NodeFS.existsSync(expectedLocksDir)) {
+          const error = yield* withChatGptSessionLock(
+            expectedLocksDir,
+            "session",
+            instanceId,
+            Effect.void,
+          ).pipe(Effect.flip);
+          assert.include(error.detail, expectedLocksDir);
+          assert.deepEqual(NodeFS.readdirSync(lookalikeLocksDir), []);
+        }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -24,6 +24,7 @@ import {
   readMediaFileBytes,
 } from "../assets/MediaFile.ts";
 import * as ServerConfig from "../config.ts";
+import { ensureProtectedDirectory } from "./protectedDirectory.ts";
 import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
@@ -69,34 +70,41 @@ it.effect.each(["darwin", "win32"] as const)(
           path.join(nfcStateDir, "CUSTOM-SECRETS", "key.json"),
           path.join(nfdSecretsDir, "key.json"),
         ],
-        // Protected state subdirectories
+        // Protected state subdirectories (including APFS-folded long-s U+017F, st ligature U+FB06, Kelvin U+212A)
         [
           path.join(nfcStateDir, "SECRETS", "cred.bin"),
           path.join(nfdStateDir, "secrets", "cred.bin"),
+          path.join(nfcStateDir, "\u017fecrets", "cred.bin"),
         ],
         [
           path.join(nfcStateDir, "SECRETS-V2", "store.bin"),
           path.join(nfdStateDir, "secrets-v2", "store.bin"),
+          path.join(nfcStateDir, "\u017fecrets-v2", "store.bin"),
         ],
         [
           path.join(nfcStateDir, ".SECRET-STORE-TRANSITION", "plan.json"),
           path.join(nfdStateDir, ".secret-store-transition", "plan.json"),
+          path.join(nfcStateDir, ".\u017fecret-\ufb06ore-transition", "plan.json"),
         ],
         [
           path.join(nfcStateDir, ".SECRET-MIGRATE", "staging.bin"),
           path.join(nfdStateDir, ".secret-migrate", "staging.bin"),
+          path.join(nfcStateDir, ".\u017fecret-migrate", "staging.bin"),
         ],
         [
           path.join(nfcStateDir, "SECRET-REQUEST-FILES", "req.txt"),
           path.join(nfdStateDir, "secret-request-files", "req.txt"),
+          path.join(nfcStateDir, "\u017fecret-request-files", "req.txt"),
         ],
         [
           path.join(nfcStateDir, "LOCKS", "server.lock"),
           path.join(nfdStateDir, "locks", "server.lock"),
+          path.join(nfcStateDir, "loc\u212as", "server.lock"),
         ],
         [
           path.join(nfcStateDir, ".BACKUP-RESTORE", "snap.tar"),
           path.join(nfdStateDir, ".backup-restore", "snap.tar"),
+          path.join(nfcStateDir, ".backup-re\ufb06ore", "snap.tar"),
         ],
         // Skill undo store
         [
@@ -104,14 +112,21 @@ it.effect.each(["darwin", "win32"] as const)(
           path.join(nfdStateDir, "library", "undo", "payload"),
         ],
         // State files (SQLite, locks, lock temps, journals)
-        [path.join(nfcStateDir, "STATEV2.SQLITE"), path.join(nfdStateDir, "statev2.sqlite")],
+        [
+          path.join(nfcStateDir, "STATEV2.SQLITE"),
+          path.join(nfdStateDir, "statev2.sqlite"),
+          path.join(nfcStateDir, "\ufb06atev2.sqlite"),
+          path.join(nfcStateDir, "statev2.\u017fqlite"),
+        ],
         [
           path.join(nfcStateDir, "STATEV2.SQLITE-WAL"),
           path.join(nfdStateDir, "statev2.sqlite-wal"),
+          path.join(nfcStateDir, "\ufb06atev2.sqlite-wal"),
         ],
         [
           path.join(nfcStateDir, "SECRET-STORE.LOCK-WAL"),
           path.join(nfdStateDir, "secret-store.lock-wal"),
+          path.join(nfcStateDir, "\u017fecret-\ufb06ore.lock-wal"),
         ],
         [
           path.join(nfcStateDir, ".SECRET-STORE.LOCK.12345678-1234-1234-1234-1234567890AB.TMP"),
@@ -158,15 +173,13 @@ it.effect.each(["darwin", "win32"] as const)(
         ],
       ] as const;
 
-      for (const [caseVariant, nfdVariant] of protectedFamilies) {
-        assert.isTrue(
-          guard.isProtectedCanonicalPath(caseVariant),
-          `expected case variant to be protected on ${platform}: ${caseVariant}`,
-        );
-        assert.isTrue(
-          guard.isProtectedCanonicalPath(nfdVariant),
-          `expected NFD variant to be protected on ${platform}: ${nfdVariant}`,
-        );
+      for (const family of protectedFamilies) {
+        for (const variant of family) {
+          assert.isTrue(
+            guard.isProtectedCanonicalPath(variant),
+            `expected variant to be protected on ${platform}: ${variant}`,
+          );
+        }
       }
 
       // Case-variant and NFD-variant worktree roots still compute protected subpaths and excludes.
@@ -777,6 +790,69 @@ it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "
       assert.equal(refusedUnlink.status, "refused");
       assert.equal(yield* fs.readFileString(outsideKeep), "do-not-delete");
       assert.equal(yield* fs.readFileString(path.join(parkedVictim, "keep.txt")), "local");
+
+      // 5. R-L2-K Part 1: held-parent create, rename, and unlink directly inside stateDir or baseDir are refused,
+      // while mutations one level deeper inside an existing ordinary subdirectory of stateDir succeed.
+      const homeBase = yield* fs.makeTempDirectoryScoped({ prefix: "t3-l2-home-parent-" });
+      const canonicalBase = yield* Effect.promise(() => NodeFSP.realpath(homeBase));
+      const canonicalState = path.join(canonicalBase, "userdata");
+      const ordinaryChildDir = path.join(canonicalState, "notes");
+      yield* fs.makeDirectory(ordinaryChildDir, { recursive: true });
+      const existingDirectInState = path.join(canonicalState, "ordinary-existing.txt");
+      yield* fs.writeFileString(existingDirectInState, "keep");
+      const homeGuard = yield* makeServerInternalPathGuardForDirs({
+        baseDir: canonicalBase,
+        stateDir: canonicalState,
+      });
+
+      assert.equal(
+        (yield* createExclusiveFileInCheckedDirectory(
+          path.join(canonicalState, "new-direct.txt"),
+          new TextEncoder().encode("blocked"),
+          { guard: homeGuard },
+        )).status,
+        "refused",
+      );
+      assert.equal(
+        (yield* createExclusiveFileInCheckedDirectory(
+          path.join(canonicalState, "new-subdir", "squat.txt"),
+          new TextEncoder().encode("blocked"),
+          { guard: homeGuard },
+        )).status,
+        "refused",
+      );
+      assert.equal(
+        (yield* createExclusiveFileInCheckedDirectory(
+          path.join(canonicalBase, "new-in-base.txt"),
+          new TextEncoder().encode("blocked"),
+          { guard: homeGuard },
+        )).status,
+        "refused",
+      );
+      assert.equal(
+        (yield* unlinkInCheckedDirectory(existingDirectInState, {
+          guard: homeGuard,
+          kind: "file",
+        })).status,
+        "refused",
+      );
+      assert.equal(yield* fs.readFileString(existingDirectInState), "keep");
+
+      const allowedDeepFile = path.join(ordinaryChildDir, "sub", "allowed.txt");
+      assert.equal(
+        (yield* createExclusiveFileInCheckedDirectory(
+          allowedDeepFile,
+          new TextEncoder().encode("ok"),
+          { guard: homeGuard },
+        )).status,
+        "created",
+      );
+      assert.equal(yield* fs.readFileString(allowedDeepFile), "ok");
+      assert.equal(
+        (yield* unlinkInCheckedDirectory(allowedDeepFile, { guard: homeGuard, kind: "file" }))
+          .status,
+        "removed",
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -839,5 +915,47 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       } finally {
         readlinkSpy.mockRestore();
       }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "ensureProtectedDirectory rejects look-alike on-disk names and group-writable dirs without tightening (R-L2-K)",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-l2-protected-dir-" });
+      const canonicalRoot = yield* Effect.promise(() => NodeFSP.realpath(root));
+
+      // 1. Fresh creation succeeds with mode 0700.
+      const freshDir = path.join(canonicalRoot, "secret-request-files");
+      const created = yield* ensureProtectedDirectory(freshDir);
+      assert.isTrue(created.created);
+      assert.equal(NodeFS.lstatSync(freshDir).mode & 0o777, 0o700);
+
+      // 2. Existing directory with simulated on-disk name mismatch is refused cleanly on any OS.
+      const nativeRealpath = (yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      )).realpath;
+      using _realpathSpy = vi.spyOn(NodeFSP, "realpath").mockImplementation(async (target) => {
+        if (String(target) === freshDir) {
+          return path.join(canonicalRoot, "\u017fecret-request-files");
+        }
+        return nativeRealpath(target);
+      });
+      const mismatch = yield* ensureProtectedDirectory(freshDir).pipe(Effect.flip);
+      _realpathSpy[Symbol.dispose]();
+      assert.equal(mismatch.reason, "name_mismatch");
+      assert.include(mismatch.message, freshDir);
+      assert.include(mismatch.message, "\u017fecret-request-files");
+
+      // 3. Existing group-writable directory is refused without tightening.
+      const writableDir = path.join(canonicalRoot, "locks");
+      NodeFS.mkdirSync(writableDir, { mode: 0o775 });
+      NodeFS.chmodSync(writableDir, 0o775);
+      const writableErr = yield* ensureProtectedDirectory(writableDir).pipe(Effect.flip);
+      assert.equal(writableErr.reason, "group_or_other_writable");
+      assert.include(writableErr.message, writableDir);
+      assert.equal(NodeFS.lstatSync(writableDir).mode & 0o777, 0o775);
     }).pipe(Effect.provide(NodeServices.layer)),
 );

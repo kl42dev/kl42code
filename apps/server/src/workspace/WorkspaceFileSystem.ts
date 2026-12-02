@@ -666,11 +666,10 @@ export const make = Effect.gen(function* () {
         for (let depth = segments.length; depth > 0; depth--) {
           const candidate = path.join(realWorkspaceRoot, ...segments.slice(0, depth));
           try {
+            const realCandidate = await NodeFSP.realpath(candidate);
             return {
-              realTargetPath: path.join(
-                await NodeFSP.realpath(candidate),
-                ...segments.slice(depth),
-              ),
+              realTargetPath: path.join(realCandidate, ...segments.slice(depth)),
+              existingParentPath: realCandidate,
               missing: segments.length - depth,
             };
           } catch (error) {
@@ -684,6 +683,7 @@ export const make = Effect.gen(function* () {
         }
         return {
           realTargetPath: path.join(realWorkspaceRoot, ...segments),
+          existingParentPath: realWorkspaceRoot,
           missing: segments.length,
         };
       },
@@ -714,10 +714,21 @@ export const make = Effect.gen(function* () {
           }),
       }),
     );
+    const createsDirectlyInProtectedParent =
+      resolvedWrite.missing > 0 &&
+      (guard.isProtectedMutationParentPath(resolvedWrite.existingParentPath) ||
+        guard.isProtectedMutationParentPath(path.dirname(realTargetPath)) ||
+        guard.isProtectedMutationParentPath(
+          path.join(
+            realWorkspaceRoot,
+            ...segments.slice(0, segments.length - resolvedWrite.missing),
+          ),
+        ));
     if (
       !isInsideRealRoot(realWorkspaceRoot, realTargetPath) ||
       (yield* inGitFolder(realTargetPath)) ||
       (yield* inGitFolder(namedTargetPath)) ||
+      createsDirectlyInProtectedParent ||
       guard.isProtectedResolvedPath({ path: realTargetPath, missing: resolvedWrite.missing }) ||
       guard.isProtectedResolvedPath({ path: namedTargetPath, missing: resolvedWrite.missing })
     ) {
@@ -804,17 +815,27 @@ export const make = Effect.gen(function* () {
       if (created.status === "refused") return yield* escapeError();
 
       // Fallback on Windows or when the native addon is unavailable.
+      const fallbackParent = path.dirname(realTargetPath);
+      if (guard.isProtectedMutationParentPath(fallbackParent)) {
+        return yield* escapeError();
+      }
       yield* fileSystem
-        .makeDirectory(path.dirname(realTargetPath), { recursive: true })
-        .pipe(Effect.mapError(writeError("make-directory", path.dirname(realTargetPath))));
+        .makeDirectory(fallbackParent, { recursive: true })
+        .pipe(Effect.mapError(writeError("make-directory", fallbackParent)));
       const realParent = yield* Effect.tryPromise({
-        try: () => NodeFSP.realpath(path.dirname(realTargetPath)),
-        catch: writeError("make-directory", path.dirname(realTargetPath)),
+        try: () => NodeFSP.realpath(fallbackParent),
+        catch: writeError("make-directory", fallbackParent),
+      });
+      const realParentStat = yield* Effect.tryPromise({
+        try: () => NodeFSP.lstat(realParent, { bigint: true }),
+        catch: writeError("make-directory", realParent),
       });
       if (
-        realParent !== path.dirname(realTargetPath) ||
+        realParent !== fallbackParent ||
         !isInsideRealRoot(target.realWorkspaceRoot, realTargetPath) ||
-        guard.isProtectedCanonicalPath(realTargetPath)
+        guard.isProtectedCanonicalPath(realTargetPath) ||
+        guard.isProtectedMutationParentPath(realParent) ||
+        guard.isProtectedMutationParentIdentity(realParentStat)
       ) {
         return yield* escapeError();
       }

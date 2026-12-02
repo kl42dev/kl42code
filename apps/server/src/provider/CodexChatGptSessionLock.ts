@@ -1,12 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off - Credential leases coordinate Node server processes.
-import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { ProviderSetupError, type ProviderInstanceId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { lock } from "proper-lockfile";
+
+import {
+  ensureProtectedDirectoryAsync,
+  isProtectedDirectoryError,
+} from "../auth/protectedDirectory.ts";
 
 const LOCK_STALE_MS = 120_000;
 const LOCK_UPDATE_MS = 10_000;
@@ -17,38 +20,6 @@ const errnoCodeOf = (cause: unknown): string | undefined =>
   cause instanceof Error && "code" in cause && typeof cause.code === "string"
     ? cause.code
     : undefined;
-
-const ensureOwnerOnlyLocksDirectoryAsync = async (
-  directory: string,
-  platform: NodeJS.Platform,
-): Promise<void> => {
-  let stat: NodeFS.BigIntStats | undefined;
-  try {
-    stat = await NodeFSP.lstat(directory, { bigint: true });
-  } catch (cause) {
-    if (errnoCodeOf(cause) !== "ENOENT") {
-      throw cause;
-    }
-  }
-  if (stat !== undefined) {
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      throw new Error(`Refusing unsafe Codex locks directory: ${directory}`);
-    }
-  } else {
-    await NodeFSP.mkdir(directory, { recursive: true, mode: 0o700 });
-  }
-
-  const verified = await NodeFSP.lstat(directory, { bigint: true });
-  if (verified.isSymbolicLink() || !verified.isDirectory()) {
-    throw new Error(`Codex locks path is not a genuine directory: ${directory}`);
-  }
-  if (platform !== "win32") {
-    if (typeof process.getuid === "function" && verified.uid !== BigInt(process.getuid())) {
-      throw new Error(`Codex locks directory is not owned by the current user: ${directory}`);
-    }
-    await NodeFSP.chmod(directory, 0o700);
-  }
-};
 
 type SingleAcquireResult =
   | { readonly _tag: "acquired"; readonly release: () => Promise<void> }
@@ -62,11 +33,13 @@ export const withChatGptSessionLock = <A, E, R>(
   task: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E | ProviderSetupError, R> => {
   if (!locksDirectory) return task;
-  const failure = () =>
+  const failure = (cause?: unknown) =>
     new ProviderSetupError({
       instanceId,
       operation: "credential-lock",
-      detail: "Could not lock the ChatGPT connection for an update. Try again.",
+      detail: isProtectedDirectoryError(cause)
+        ? cause.message
+        : "Could not lock the ChatGPT connection for an update. Try again.",
     });
   const lockTarget = NodePath.join(locksDirectory, `codex-chatgpt-${key}`);
 
@@ -74,7 +47,7 @@ export const withChatGptSessionLock = <A, E, R>(
     Effect.gen(function* () {
       const platform = yield* HostProcess.Platform;
       yield* Effect.tryPromise({
-        try: () => ensureOwnerOnlyLocksDirectoryAsync(locksDirectory, platform),
+        try: () => ensureProtectedDirectoryAsync(locksDirectory, platform),
         catch: failure,
       });
 

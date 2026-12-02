@@ -84,7 +84,7 @@ export class SecretRequestError extends Schema.TaggedError<SecretRequestError>()
       return `Could not read the secret from the secret provider "${this.provider}". Unlock it and try again, or enter the value.`;
     }
     if (this.reason === "store_failed" && this.unsafeDirectory !== undefined) {
-      return `Refusing to use secret delivery directory "${this.unsafeDirectory}": it must be a directory owned by the current user and not writable by group or others.`;
+      return `Refusing to use secret delivery directory "${this.unsafeDirectory}": it must be a directory owned by the current user, not writable by group or others, with the exact expected name.`;
     }
     return SECRET_REQUEST_FAILURE_MESSAGES[this.reason];
   }

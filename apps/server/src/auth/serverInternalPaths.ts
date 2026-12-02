@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Guard construction stats stateDir and baseDir once for parent identity checks.
+import * as NodeFSP from "node:fs/promises";
+
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
@@ -59,6 +62,13 @@ export interface ServerInternalPathGuard {
   readonly isProtectedCanonicalPath: (canonicalPath: string) => boolean;
   /** True when a pre-resolved path (with missing-tail count) lies in any protected root (zero I/O). */
   readonly isProtectedResolvedPath: (candidate: ResolvedPath) => boolean;
+  /** True when a directory path is `stateDir` or `baseDir` itself, where guarded surfaces must not create, rename, or remove entries (zero I/O). */
+  readonly isProtectedMutationParentPath: (canonicalDirectory: string) => boolean;
+  /** True when a proved parent directory's `(dev, ino)` is `stateDir` or `baseDir` itself (zero I/O). */
+  readonly isProtectedMutationParentIdentity: (stat: {
+    readonly dev: bigint;
+    readonly ino: bigint;
+  }) => boolean;
   /** True when `filePath` (lexically or canonically) falls in any protected root or artifact. */
   readonly isProtectedPath: (filePath: string) => Effect.Effect<boolean>;
   /** POSIX relative paths of static protected roots strictly beneath `canonicalRoot` (zero I/O). */
@@ -86,7 +96,11 @@ const isAscii = (value: string): boolean => {
 };
 
 const normalizeForComparison = (value: string, foldCaseAndNfc: boolean): string =>
-  foldCaseAndNfc ? (isAscii(value) ? value : value.normalize("NFC")).toLowerCase() : value;
+  foldCaseAndNfc
+    ? isAscii(value)
+      ? value.toLowerCase()
+      : value.normalize("NFC").toUpperCase().toLowerCase()
+    : value;
 
 const isProtectedStateFileBasename = (name: string, foldCaseAndNfc: boolean): boolean => {
   const candidate = normalizeForComparison(name, foldCaseAndNfc);
@@ -244,14 +258,40 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
     ...protectedDirectoryRoots.map((root) => root.path),
     ...fileDescriptorRoots.map((root) => root.path),
   ]);
-  const normalizedStateDirPrefixes = deduplicateNormalizedPrefixes([
-    lexicalStateDir,
-    stateDir.path,
-  ]).map((entry) => entry.prefix);
-  const normalizedBaseDirPrefixes = deduplicateNormalizedPrefixes([
-    lexicalBaseDir,
-    baseDir.path,
-  ]).map((entry) => entry.prefix);
+  const normalizedStateDirEntries = deduplicateNormalizedPrefixes([lexicalStateDir, stateDir.path]);
+  const normalizedBaseDirEntries = deduplicateNormalizedPrefixes([lexicalBaseDir, baseDir.path]);
+  const normalizedStateDirPrefixes = normalizedStateDirEntries.map((entry) => entry.prefix);
+  const normalizedBaseDirPrefixes = normalizedBaseDirEntries.map((entry) => entry.prefix);
+  const normalizedMutationParentExacts = new Set<string>([
+    ...normalizedStateDirEntries.map((entry) => entry.exact),
+    ...normalizedBaseDirEntries.map((entry) => entry.exact),
+  ]);
+
+  const rawParentIdentities = yield* Effect.promise(async () => {
+    const seen = new Set<string>();
+    const identities: Array<{ readonly dev: bigint; readonly ino: bigint }> = [];
+    for (const dirPath of new Set([stateDir.path, baseDir.path])) {
+      const stat = await NodeFSP.stat(dirPath, { bigint: true }).catch(() => null);
+      if (stat === null || !stat.isDirectory() || stat.ino === 0n) continue;
+      const key = `${stat.dev}:${stat.ino}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      identities.push({ dev: stat.dev, ino: stat.ino });
+    }
+    return identities;
+  });
+
+  const isProtectedMutationParentPath = (canonicalDirectory: string): boolean =>
+    normalizedMutationParentExacts.has(
+      normalizeForComparison(path.resolve(canonicalDirectory), foldCaseAndNfc),
+    );
+
+  const isProtectedMutationParentIdentity = (stat: {
+    readonly dev: bigint;
+    readonly ino: bigint;
+  }): boolean =>
+    stat.ino !== 0n &&
+    rawParentIdentities.some((entry) => entry.dev === stat.dev && entry.ino === stat.ino);
 
   const isProtectedNormalizedPath = (normalized: string): boolean => {
     for (const root of normalizedStaticRoots) {
@@ -366,6 +406,8 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
   return {
     isProtectedCanonicalPath,
     isProtectedResolvedPath,
+    isProtectedMutationParentPath,
+    isProtectedMutationParentIdentity,
     isProtectedPath,
     protectedSubpathsWithin,
     gitExcludePathspecsWithin,

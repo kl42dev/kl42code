@@ -53,7 +53,7 @@ const isAscii = (value: string): boolean => {
 };
 
 const foldPathCaseAndNfc = (value: string): string =>
-  (isAscii(value) ? value : value.normalize("NFC")).toLowerCase();
+  isAscii(value) ? value.toLowerCase() : value.normalize("NFC").toUpperCase().toLowerCase();
 
 export function isWithinExactRoot(
   path: Path.Path,

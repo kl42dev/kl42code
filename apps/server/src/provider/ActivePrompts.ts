@@ -2194,6 +2194,13 @@ export const layer = Layer.effect(
         if (created.status === "refused") return yield* refuseLocation;
 
         // Fallback on Windows or when the native addon is unavailable.
+        if (
+          internalPathGuard !== undefined &&
+          (internalPathGuard.isProtectedMutationParentPath(targetDirectory) ||
+            internalPathGuard.isProtectedMutationParentPath(path.dirname(targetDirectory)))
+        ) {
+          return yield* refuseLocation;
+        }
         yield* fileSystem
           .makeDirectory(targetDirectory, { recursive: true })
           .pipe(Effect.mapError(ioError(`Failed to create '${targetDirectory}'`)));
@@ -2320,7 +2327,14 @@ export const layer = Layer.effect(
 
         // Fallback on Windows or when the native addon is unavailable.
         const real = yield* realPath(target.file).pipe(Effect.mapError(entryError));
-        if (real !== target.real || (yield* isInternalPath(real))) return yield* conflict;
+        if (
+          real !== target.real ||
+          (yield* isInternalPath(real)) ||
+          (internalPathGuard !== undefined &&
+            internalPathGuard.isProtectedMutationParentPath(parentDirectory))
+        ) {
+          return yield* conflict;
+        }
         const entry = yield* fileSystem.lstat(target.real).pipe(Effect.mapError(entryError));
         const nativeLstat = yield* Effect.tryPromise({
           try: () => NodeFSP.lstat(target.real, { bigint: true }),

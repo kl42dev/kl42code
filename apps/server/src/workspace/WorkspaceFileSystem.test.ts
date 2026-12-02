@@ -68,18 +68,17 @@ const layerProject = WorkspaceFileSystem.layer.pipe(
   Layer.provide(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
 );
 
-const layerTest = Layer.empty.pipe(
-  Layer.provideMerge(layerProject),
-  Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
-  Layer.provideMerge(WorkspacePaths.layer),
-  Layer.provideMerge(VcsDriverRegistry.layer.pipe(Layer.provide(VcsProcess.layer))),
-  Layer.provideMerge(
-    ServerConfig.ServerConfig.layerTest(process.cwd(), {
-      prefix: "t3-workspace-files-test-",
-    }),
-  ),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-);
+const makeLayerTest = (prefix: string) =>
+  Layer.empty.pipe(
+    Layer.provideMerge(layerProject),
+    Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
+    Layer.provideMerge(WorkspacePaths.layer),
+    Layer.provideMerge(VcsDriverRegistry.layer.pipe(Layer.provide(VcsProcess.layer))),
+    Layer.provideMerge(ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix })),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
+const layerTest = makeLayerTest("t3-workspace-files-test-");
 
 const makeTempDir = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -1433,3 +1432,91 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
     );
   });
 });
+
+it.layer(makeLayerTest("t3-workspace-files-r-l2-k-"), { excludeTestServices: true })(
+  "WorkspaceFileSystemLive (R-L2-K isolated home)",
+  (it) => {
+    it.effect(
+      "refuses look-alike and direct new entries in stateDir/baseDir while allowing writes deeper inside ordinary subdirectories (R-L2-K)",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+
+          // 1. probe-fold-workspace.json sequence: look-alike long-s squat in stateDir is refused.
+          const longSError = yield* workspaceFileSystem
+            .writeFile({
+              cwd: config.stateDir,
+              relativePath: "\u017fecret-request-files/squat.txt",
+              contents: "squat\n",
+            })
+            .pipe(Effect.flip);
+          expect(longSError).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(
+            yield* fileSystem.exists(path.join(config.stateDir, "\u017fecret-request-files")),
+          ).toBe(false);
+
+          // 2. Ordinary new file or new directory directly inside stateDir or baseDir is refused.
+          const directStateError = yield* workspaceFileSystem
+            .writeFile({
+              cwd: config.stateDir,
+              relativePath: "ordinary-new.txt",
+              contents: "blocked\n",
+            })
+            .pipe(Effect.flip);
+          expect(directStateError).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(yield* fileSystem.exists(path.join(config.stateDir, "ordinary-new.txt"))).toBe(
+            false,
+          );
+
+          const directStateSubdirError = yield* workspaceFileSystem
+            .writeFile({
+              cwd: config.stateDir,
+              relativePath: "ordinary-new-dir/child.txt",
+              contents: "blocked\n",
+            })
+            .pipe(Effect.flip);
+          expect(directStateSubdirError).toBeInstanceOf(
+            WorkspaceFileSystem.WorkspaceFilePathEscapeError,
+          );
+          expect(yield* fileSystem.exists(path.join(config.stateDir, "ordinary-new-dir"))).toBe(
+            false,
+          );
+
+          const directBaseError = yield* workspaceFileSystem
+            .writeFile({
+              cwd: config.baseDir,
+              relativePath: "ordinary-in-base.txt",
+              contents: "blocked\n",
+            })
+            .pipe(Effect.flip);
+          expect(directBaseError).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(yield* fileSystem.exists(path.join(config.baseDir, "ordinary-in-base.txt"))).toBe(
+            false,
+          );
+
+          // 3. One level deeper inside an existing ordinary subdirectory of stateDir works as before.
+          const ordinarySubdir = path.join(config.stateDir, "ordinary-sub");
+          yield* fileSystem.makeDirectory(ordinarySubdir, { recursive: true });
+          yield* workspaceFileSystem.writeFile({
+            cwd: config.stateDir,
+            relativePath: "ordinary-sub/hello.txt",
+            contents: "allowed\n",
+          });
+          yield* workspaceFileSystem.writeFile({
+            cwd: config.stateDir,
+            relativePath: "ordinary-sub/nested/deep.txt",
+            contents: "deep-allowed\n",
+          });
+          expect(yield* fileSystem.readFileString(path.join(ordinarySubdir, "hello.txt"))).toBe(
+            "allowed\n",
+          );
+          expect(
+            yield* fileSystem.readFileString(path.join(ordinarySubdir, "nested", "deep.txt")),
+          ).toBe("deep-allowed\n");
+        }),
+    );
+  },
+);

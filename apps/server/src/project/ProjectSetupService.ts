@@ -31,7 +31,7 @@ import {
 import * as ProjectService from "./ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ServerConfig from "../config.ts";
-import { makeServerInternalPathGuardForDirs } from "../auth/serverInternalPaths.ts";
+import { makeServerInternalPathGuardForConfig } from "../auth/serverInternalPaths.ts";
 import {
   readAllNativeFd,
   withCheckedDirectoryTail,
@@ -111,11 +111,7 @@ const make = Effect.gen(function* () {
   const generators = yield* TextGeneration.TextGeneration;
   const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const internalPathGuard = Option.isSome(serverConfigOption)
-    ? yield* makeServerInternalPathGuardForDirs({
-        baseDir: serverConfigOption.value.baseDir,
-        stateDir: serverConfigOption.value.stateDir,
-        secretsDir: serverConfigOption.value.secretsDir,
-      })
+    ? yield* makeServerInternalPathGuardForConfig(serverConfigOption.value)
     : undefined;
   const locks = yield* KeyedLock.make<string>();
   const previews = new Map<
@@ -522,7 +518,8 @@ const make = Effect.gen(function* () {
               if (
                 !isWithinExactRoot(path, target, saved.root) ||
                 (internalPathGuard !== undefined &&
-                  internalPathGuard.isProtectedCanonicalPath(target))
+                  (internalPathGuard.isProtectedCanonicalPath(target) ||
+                    internalPathGuard.isProtectedMutationParentPath(targetDir)))
               ) {
                 return yield* new ProjectSetupError({
                   reason: "unsafe",

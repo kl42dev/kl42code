@@ -112,7 +112,27 @@ export const withCheckedDirectoryTail = Effect.fn("withCheckedDirectoryTail")(fu
   const { canonicalDirectory, guard, validatePath, directoryMode = 0o700 } = options;
   const platform = HostProcess.Platform.defaultValue();
   const architecture = HostProcess.Architecture.defaultValue();
-  if (platform === "win32") return { status: "unsupported" } as const;
+  if (platform === "win32") {
+    if (guard?.isProtectedMutationParentPath !== undefined) {
+      let cursor = canonicalDirectory;
+      while (true) {
+        if (guard.isProtectedMutationParentPath(cursor)) {
+          return { status: "refused" } as const;
+        }
+        const exists = yield* Effect.promise(() =>
+          NodeFSP.lstat(cursor).then(
+            () => true,
+            () => false,
+          ),
+        );
+        if (exists) break;
+        const parent = NodePath.dirname(cursor);
+        if (parent === cursor) break;
+        cursor = parent;
+      }
+    }
+    return { status: "unsupported" } as const;
+  }
 
   const discovered = yield* Effect.tryPromise({
     try: async () => {
@@ -142,20 +162,30 @@ export const withCheckedDirectoryTail = Effect.fn("withCheckedDirectoryTail")(fu
   if (
     discovered === null ||
     discovered.existingRoot !== discovered.cursor ||
-    !allowed(discovered.existingRoot)
+    !allowed(discovered.existingRoot) ||
+    guard?.isProtectedMutationParentPath?.(discovered.existingRoot) === true ||
+    guard?.isProtectedMutationParentPath?.(canonicalDirectory) === true
   ) {
     return { status: "refused" } as const;
   }
   let plannedPath = discovered.existingRoot;
   for (const segment of discovered.missingTail) {
     plannedPath = NodePath.join(plannedPath, segment);
-    if (!isSafeLeafName(segment) || !allowed(plannedPath)) return { status: "refused" } as const;
+    if (
+      !isSafeLeafName(segment) ||
+      !allowed(plannedPath) ||
+      guard?.isProtectedMutationParentPath?.(plannedPath) === true
+    ) {
+      return { status: "refused" } as const;
+    }
   }
 
   return yield* Effect.scoped(
     Effect.gen(function* () {
       const baseDir = yield* openCheckedDirectory(discovered.existingRoot, { guard });
-      if (baseDir === null) return { status: "refused" } as const;
+      if (baseDir === null || guard?.isProtectedMutationParentIdentity?.(baseDir.info) === true) {
+        return { status: "refused" } as const;
+      }
 
       return yield* Effect.try({
         try: () => {
@@ -318,9 +348,12 @@ export const unlinkInCheckedDirectory = Effect.fn("unlinkInCheckedDirectory")(fu
 ) {
   const kind = options.kind ?? "file";
   const leafName = NodePath.basename(canonicalPath);
+  const parentPath = NodePath.dirname(canonicalPath);
   if (
     !isSafeLeafName(leafName) ||
-    (options.guard !== undefined && options.guard.isProtectedCanonicalPath(canonicalPath))
+    (options.guard !== undefined &&
+      (options.guard.isProtectedCanonicalPath(canonicalPath) ||
+        options.guard.isProtectedMutationParentPath?.(parentPath) === true))
   ) {
     return { status: "refused" } as const;
   }
@@ -330,10 +363,15 @@ export const unlinkInCheckedDirectory = Effect.fn("unlinkInCheckedDirectory")(fu
 
   return yield* Effect.scoped(
     Effect.gen(function* () {
-      const parent = yield* openCheckedDirectory(NodePath.dirname(canonicalPath), {
+      const parent = yield* openCheckedDirectory(parentPath, {
         guard: options.guard,
       });
-      if (parent === null) return { status: "refused" } as const;
+      if (
+        parent === null ||
+        options.guard?.isProtectedMutationParentIdentity?.(parent.info) === true
+      ) {
+        return { status: "refused" } as const;
+      }
       return yield* Effect.try({
         try: () => {
           const ran = runWithSkillTreeNative(platform, architecture, (native) => {

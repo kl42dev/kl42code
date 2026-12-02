@@ -55,6 +55,11 @@ export interface MediaFileIdentity {
 
 export interface OpenMediaFileGuard {
   readonly isProtectedCanonicalPath: (canonicalPath: string) => boolean;
+  readonly isProtectedMutationParentPath?: (canonicalDirectory: string) => boolean;
+  readonly isProtectedMutationParentIdentity?: (stat: {
+    readonly dev: bigint;
+    readonly ino: bigint;
+  }) => boolean;
 }
 
 export interface OpenMediaFileOptions {
