@@ -5229,4 +5229,108 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         assert.strictEqual(downErr.opId, pendingDown?.opId);
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "rejects mismatched opId or unreadable receipts after settlement without writing from a local snapshot (R-77)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Mismatched opId (terminal or pending) returned by findByRequest after failed final
+        // settlement tx is rejected with storage-error(reservedOpId) and ZERO recovery finishes.
+        for (const fakeStatus of ["applied", "pending"] as const) {
+          let recoveryFinishes = 0;
+          let tamperRead = false;
+          let reservedOpId: SkillOperationId | undefined;
+          const h = yield* makeHarness({
+            wrapJournal: (real) => ({
+              ...real,
+              finish: (opId, status, details) => {
+                if (status !== "applied") {
+                  recoveryFinishes += 1;
+                }
+                return real.finish(opId, status, details);
+              },
+              findByRequest: (sessionId, requestId) =>
+                Effect.map(real.findByRequest(sessionId, requestId), (row) => {
+                  if (tamperRead && row !== undefined) {
+                    tamperRead = false;
+                    return {
+                      ...row,
+                      opId: "f".repeat(32) as SkillOperationId,
+                      status: fakeStatus,
+                    };
+                  }
+                  return row;
+                }),
+            }),
+          });
+          yield* h.executor.classifyOnStart();
+          const rev = yield* issueReview(h.reviews);
+          const reqId = SkillOperationRequestId.make(`req-r77-mismatch-${fakeStatus}`);
+          const err = yield* Effect.flip(
+            h.executor.execute({
+              session: ordinarySession(),
+              environmentId: ENV_ID,
+              reviewId: rev.reviewId,
+              requestId: reqId,
+              operationClass: "filesystem",
+              direction: "forward",
+              seal: () =>
+                Effect.succeed(
+                  makeSimplePlan({
+                    commitApplied: (opId) =>
+                      Effect.sync(() => {
+                        reservedOpId = opId;
+                        tamperRead = true;
+                      }).pipe(Effect.andThen(Effect.fail(sqlFailure("commit boom")))),
+                  }),
+                ),
+            }),
+          );
+          assert.isDefined(reservedOpId);
+          assert.strictEqual(err.reason, "storage-error");
+          assert.strictEqual(err.opId, reservedOpId);
+          assert.strictEqual(recoveryFinishes, 0);
+        }
+
+        // 2. Missing row returned by findByRequest after successful finish returns storage-error(opId),
+        // never falling back to the stale local pending currentOperation snapshot.
+        let dropPostFinishRead = false;
+        let finishedOpId: SkillOperationId | undefined;
+        const hDrop = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            finish: (opId, status, details) =>
+              Effect.tap(real.finish(opId, status, details), () =>
+                Effect.sync(() => {
+                  finishedOpId = opId;
+                  dropPostFinishRead = true;
+                }),
+              ),
+            findByRequest: (sessionId, requestId) =>
+              dropPostFinishRead
+                ? Effect.sync(() => {
+                    dropPostFinishRead = false;
+                    return undefined;
+                  })
+                : real.findByRequest(sessionId, requestId),
+          }),
+        });
+        yield* hDrop.executor.classifyOnStart();
+        const revDrop = yield* issueReview(hDrop.reviews);
+        const dropErr = yield* Effect.flip(
+          hDrop.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revDrop.reviewId,
+            requestId: SkillOperationRequestId.make("req-r77-missing-post-finish"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          }),
+        );
+        assert.isDefined(finishedOpId);
+        assert.strictEqual(dropErr.reason, "storage-error");
+        assert.strictEqual(dropErr.opId, finishedOpId);
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

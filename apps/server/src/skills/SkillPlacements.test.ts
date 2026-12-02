@@ -1299,6 +1299,295 @@ describe("SkillPlacements (C3 Copy install)", () => {
   );
 
   it.live(
+    "binds post-reserve settlement receipt reads to opId, refuses local-snapshot writes on unreadable evidence, and preserves pending receipt when refresh fails (R-77)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+
+          // 1. read-after-recovery: final SQL fails, recovery finish succeeds, then post-recovery
+          // findByRequest fails -> caller receives storage-error naming the reserved opId.
+          {
+            const fx = yield* createFixture();
+            let recoveryFinishes = 0;
+            let failNextRead = false;
+            const layer = fx.buildRuntimeLayer({
+              wrapStore: (real) => ({
+                ...real,
+                insertCopyPlacement: (draft, receipt) =>
+                  Effect.andThen(
+                    real.insertCopyPlacement(draft, receipt),
+                    Effect.fail(
+                      new SqlError.SqlError({
+                        reason: new SqlError.UnknownError({
+                          cause: new Error("injected final settlement SQL error"),
+                        }),
+                      }),
+                    ),
+                  ),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finish: (opId, status, details) =>
+                  Effect.tap(real.finish(opId, status, details), () =>
+                    Effect.sync(() => {
+                      if (status === "repair-required") {
+                        recoveryFinishes += 1;
+                        failNextRead = true;
+                      }
+                    }),
+                  ),
+                findByRequest: (sessionId, requestId) =>
+                  Effect.suspend(() => {
+                    if (failNextRead) {
+                      failNextRead = false;
+                      return Effect.fail(
+                        new SqlError.SqlError({
+                          reason: new SqlError.UnknownError({
+                            cause: new Error("injected post-recovery read failure"),
+                          }),
+                        }),
+                      );
+                    }
+                    return real.findByRequest(sessionId, requestId);
+                  }),
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              const journal = yield* Journal.SkillOperationJournal;
+              yield* executor.classifyOnStart();
+
+              const ref = yield* fx.importPackage(library, {
+                packageId: "ws-r77-read-after-recovery",
+                componentId: "r77a",
+                skillMd: "---\nname: r77a\ndescription: R-77 post-recovery read\n---\nBody\n",
+              });
+              const preview = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "R77-Post-Recovery",
+                ref,
+              });
+              assert.strictEqual(preview.status, "ready");
+              if (preview.status !== "ready") return;
+
+              const reqId = SkillOperationRequestId.make("req-r77-read-after-recovery");
+              const err = yield* Effect.flip(
+                placements.applyCopyInstall({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: preview.reviewId,
+                  requestId: reqId,
+                }),
+              );
+              const persisted = yield* journal.findByRequest(SESSION.sessionId, reqId);
+              assert.isDefined(persisted);
+              assert.strictEqual(persisted?.status, "repair-required");
+              assert.strictEqual(recoveryFinishes, 1);
+              assert.strictEqual(err.reason, "storage-error");
+              assert.strictEqual(err.opId, persisted?.opId);
+
+              const replay = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: reqId,
+              });
+              assert.strictEqual(replay.receipt, "existing");
+              assert.strictEqual(replay.operation.opId, persisted?.opId);
+              assert.strictEqual(replay.operation.status, "repair-required");
+            }).pipe(Effect.provide(layer));
+          }
+
+          // 2. read-before-recovery-fails: final SQL fails and the subsequent evidence read fails ->
+          // storage-error naming opId with ZERO recovery finishes written from local snapshot.
+          {
+            const fx = yield* createFixture();
+            let recoveryFinishes = 0;
+            let failNextRead = false;
+            const layer = fx.buildRuntimeLayer({
+              wrapStore: (real) => ({
+                ...real,
+                insertCopyPlacement: (draft, receipt) =>
+                  Effect.andThen(
+                    real.insertCopyPlacement(draft, receipt),
+                    Effect.sync(() => {
+                      failNextRead = true;
+                    }).pipe(
+                      Effect.andThen(
+                        Effect.fail(
+                          new SqlError.SqlError({
+                            reason: new SqlError.UnknownError({
+                              cause: new Error("injected final settlement SQL error"),
+                            }),
+                          }),
+                        ),
+                      ),
+                    ),
+                  ),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finish: (opId, status, details) => {
+                  if (status === "repair-required") {
+                    recoveryFinishes += 1;
+                  }
+                  return real.finish(opId, status, details);
+                },
+                findByRequest: (sessionId, requestId) =>
+                  Effect.suspend(() => {
+                    if (failNextRead) {
+                      failNextRead = false;
+                      return Effect.fail(
+                        new SqlError.SqlError({
+                          reason: new SqlError.UnknownError({
+                            cause: new Error("injected evidence read failure"),
+                          }),
+                        }),
+                      );
+                    }
+                    return real.findByRequest(sessionId, requestId);
+                  }),
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              const journal = yield* Journal.SkillOperationJournal;
+              yield* executor.classifyOnStart();
+
+              const ref = yield* fx.importPackage(library, {
+                packageId: "ws-r77-unreadable-evidence",
+                componentId: "r77b",
+                skillMd: "---\nname: r77b\ndescription: R-77 unreadable evidence\n---\nBody\n",
+              });
+              const preview = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "R77-Unreadable-Evidence",
+                ref,
+              });
+              assert.strictEqual(preview.status, "ready");
+              if (preview.status !== "ready") return;
+
+              const reqId = SkillOperationRequestId.make("req-r77-unreadable-evidence");
+              const err = yield* Effect.flip(
+                placements.applyCopyInstall({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: preview.reviewId,
+                  requestId: reqId,
+                }),
+              );
+              const persisted = yield* journal.findByRequest(SESSION.sessionId, reqId);
+              assert.isDefined(persisted);
+              assert.strictEqual(persisted?.status, "pending");
+              assert.strictEqual(recoveryFinishes, 0);
+              assert.strictEqual(err.reason, "storage-error");
+              assert.strictEqual(err.opId, persisted?.opId);
+            }).pipe(Effect.provide(layer));
+          }
+
+          // 3. receipt-refresh-read: persistent finish outage leaves op pending; exact replay reads
+          // pending receipt, then best-effort refresh fails -> caller keeps already-read pending receipt (R-59).
+          {
+            const fx = yield* createFixture();
+            let failRefreshRead = false;
+            let readsDuringReplay = 0;
+            const layer = fx.buildRuntimeLayer({
+              wrapJournal: (real) => ({
+                ...real,
+                finish: () =>
+                  Effect.fail(
+                    new SqlError.SqlError({
+                      reason: new SqlError.UnknownError({
+                        cause: new Error("persistent settlement outage"),
+                      }),
+                    }),
+                  ),
+                findByRequest: (sessionId, requestId) =>
+                  Effect.suspend(() => {
+                    if (failRefreshRead) {
+                      readsDuringReplay += 1;
+                      if (readsDuringReplay === 2) {
+                        return Effect.fail(
+                          new SqlError.SqlError({
+                            reason: new SqlError.UnknownError({
+                              cause: new Error("injected refresh read error"),
+                            }),
+                          }),
+                        );
+                      }
+                    }
+                    return real.findByRequest(sessionId, requestId);
+                  }),
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              const journal = yield* Journal.SkillOperationJournal;
+              yield* executor.classifyOnStart();
+
+              const ref = yield* fx.importPackage(library, {
+                packageId: "ws-r77-refresh-read",
+                componentId: "r77c",
+                skillMd: "---\nname: r77c\ndescription: R-77 refresh read\n---\nBody\n",
+              });
+              const preview = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "R77-Refresh-Read",
+                ref,
+              });
+              assert.strictEqual(preview.status, "ready");
+              if (preview.status !== "ready") return;
+
+              const reqId = SkillOperationRequestId.make("req-r77-refresh-read");
+              const firstErr = yield* Effect.flip(
+                placements.applyCopyInstall({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: preview.reviewId,
+                  requestId: reqId,
+                }),
+              );
+              assert.strictEqual(firstErr.reason, "storage-error");
+              assert.isDefined(firstErr.opId);
+
+              failRefreshRead = true;
+              const replay = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: reqId,
+              });
+              failRefreshRead = false;
+              assert.strictEqual(readsDuringReplay, 2);
+              assert.strictEqual(replay.receipt, "existing");
+              assert.strictEqual(replay.operation.opId, firstErr.opId);
+              assert.strictEqual(replay.operation.status, "pending");
+
+              const persisted = yield* journal.findByRequest(SESSION.sessionId, reqId);
+              assert.strictEqual(persisted?.status, "pending");
+            }).pipe(Effect.provide(layer));
+          }
+        }),
+      ),
+  );
+
+  it.live(
     "settles worker-lost, result-undeliverable, and typed worker io on step 1 publishCopy after exclude step completes by observation without resending (P2-8 / R-72 / R-76)",
     () =>
       withNode(

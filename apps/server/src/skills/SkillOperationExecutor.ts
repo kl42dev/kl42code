@@ -390,9 +390,10 @@ const make = Effect.gen(function* () {
 
   const findOperationByRequest = (
     request: SkillOperationExecuteRequest,
+    opId?: SkillOps.SkillOperationId,
   ): Effect.Effect<SkillJournalOperation | undefined, SkillOperationExecutorError> =>
     Effect.mapError(journal.findByRequest(request.session.sessionId, request.requestId), (error) =>
-      toJournalRefusal(error),
+      toJournalRefusal(error, undefined, opId),
     );
 
   const claimReview = (
@@ -470,18 +471,32 @@ const make = Effect.gen(function* () {
         ),
       );
 
-    const asReservedResult = (persisted?: SkillJournalOperation): SkillOperationExecuteResult => ({
-      receipt: "reserved",
-      operation: persisted ?? currentOperation,
-    });
+    const readReservedReceipt = (): Effect.Effect<
+      SkillJournalOperation,
+      SkillOperationExecutorError
+    > =>
+      findOperationByRequest(context.request, opId).pipe(
+        Effect.filterOrFail(
+          (persisted): persisted is SkillJournalOperation =>
+            persisted !== undefined && persisted.opId === opId,
+          () => executorError("storage-error", undefined, opId),
+        ),
+      );
+
+    const readReservedResult = (): Effect.Effect<
+      SkillOperationExecuteResult,
+      SkillOperationExecutorError
+    > => Effect.map(readReservedReceipt(), (operation) => ({ receipt: "reserved", operation }));
 
     const finishOperation = (
       status: SkillOps.SkillOperationFinishedStatus,
       reason?: string,
-    ): Effect.Effect<SkillOperationExecuteResult, SkillOperationExecutorError> =>
-      prepareFinishDetails(
+      operation: SkillJournalOperation = currentOperation,
+    ): Effect.Effect<SkillOperationExecuteResult, SkillOperationExecutorError> => {
+      const doneSteps = operation.steps.filter((step) => step.state === "done").length;
+      return prepareFinishDetails(
         journal,
-        buildFinishDetails?.(currentOperation, status, completedSteps, reason),
+        buildFinishDetails?.(operation, status, doneSteps, reason),
       ).pipe(
         Effect.tap(() =>
           Effect.sync(() => {
@@ -491,8 +506,9 @@ const make = Effect.gen(function* () {
         Effect.flatMap((preparedDetails) =>
           Effect.catch(journal.finish(opId, status, preparedDetails), handleTransactionFailure),
         ),
-        Effect.andThen(Effect.map(findOperationByRequest(context.request), asReservedResult)),
+        Effect.andThen(() => readReservedResult()),
       );
+    };
 
     for (let ordinal = 0; ordinal < sealedPlan.steps.length; ordinal += 1) {
       if (stopping) {
@@ -613,15 +629,11 @@ const make = Effect.gen(function* () {
         if (txError !== undefined && isSqlError(txError)) {
           yield* logSettlementWarning("Settlement SQL failed", txError, opId);
         }
-        const persisted = yield* Effect.orElseSucceed(
-          findOperationByRequest(context.request),
-          () => undefined,
-        );
-        if (persisted !== undefined && persisted.status !== "pending") {
-          return asReservedResult(persisted);
+        const persisted = yield* readReservedReceipt();
+        if (persisted.status !== "pending") {
+          return { receipt: "reserved" as const, operation: persisted };
         }
-        const observedBase = persisted ?? currentOperation;
-        const observedStatus = yield* classifyObservedLivePrefix(worker, observedBase, observer);
+        const observedStatus = yield* classifyObservedLivePrefix(worker, persisted, observer);
         const failureReason =
           txError?._tag === "SkillOperationSettlementError"
             ? txError.reason
@@ -630,29 +642,12 @@ const make = Effect.gen(function* () {
                 ? "settlement-interrupted"
                 : "settlement-defect"
               : "settlement-failed";
-        const settledDetails = yield* prepareFinishDetails(
-          journal,
-          buildFinishDetails?.(observedBase, observedStatus, completedSteps, failureReason),
-        );
-        const finishResult = yield* Effect.result(
-          journal.finish(opId, observedStatus, settledDetails),
-        );
-        if (Result.isFailure(finishResult)) {
-          if (isSqlError(finishResult.failure)) {
-            yield* logSettlementWarning(
-              "Failed-settlement recovery SQL failed",
-              finishResult.failure,
-              opId,
-            );
-          }
-          return yield* executorError("storage-error", finishResult.failure, opId);
-        }
-        return asReservedResult(yield* findOperationByRequest(context.request));
+        return yield* finishOperation(observedStatus, failureReason, persisted);
       }
       currentOperation = candidateOperation;
       completedSteps = nextCompletedSteps;
       if (terminalStatus !== null) {
-        return asReservedResult(yield* findOperationByRequest(context.request));
+        return yield* readReservedResult();
       }
     }
 
@@ -682,12 +677,12 @@ const make = Effect.gen(function* () {
       observer?.buildFinishDetails?.(found, status, 0, reasonTag),
     );
     const settled = yield* journal.finish(found.opId, status, preparedDetails).pipe(
-      Effect.andThen(findOperationByRequest(context.request)),
+      Effect.andThen(() => findOperationByRequest(context.request, found.opId)),
       Effect.catch((error) =>
         Effect.as(logSettlementWarning("COMMIT-cut settlement failed", error, found.opId), found),
       ),
     );
-    return settled ?? found;
+    return settled !== undefined && settled.opId === found.opId ? settled : found;
   });
 
   const awaitOwner = (
@@ -730,7 +725,10 @@ const make = Effect.gen(function* () {
         return yield* awaitOwner(liveMatch.owner, false);
       }
       // A receipt this call has read is its answer; only a fresher row of the same operation replaces it (R-59).
-      const refreshed = yield* findOperationByRequest(context.request);
+      const refreshed = yield* Effect.orElseSucceed(
+        findOperationByRequest(context.request),
+        () => undefined,
+      );
       if (refreshed !== undefined && refreshed.opId === existing.opId) {
         return asExistingResult(refreshed);
       }
