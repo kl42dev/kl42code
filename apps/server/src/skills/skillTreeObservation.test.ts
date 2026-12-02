@@ -48,7 +48,24 @@ it.effect("records exact files and refuses symlinks inside a skill", () =>
       NodeFS.chmodSync(path.join(skill, "SKILL.md"), 0o640);
       const permissions = observeSkillTree(native, parent, "skill", native.stat(parent).dev);
       expect(permissions.digest).not.toBe(observed.digest);
+      expect(permissions.rawFingerprint).not.toBe(observed.rawFingerprint);
       expect(permissions.descriptorDigest).toBe(observed.descriptorDigest);
+
+      // An identical copy at different inodes produces the same rawFingerprint while digest differs.
+      const clone = path.join(root, "skill-clone");
+      yield* fs.makeDirectory(clone);
+      yield* fs.writeFileString(path.join(clone, "SKILL.md"), "skill", { mode: 0o640 });
+      yield* fs.makeDirectory(path.join(clone, "empty"));
+      NodeFS.chmodSync(clone, observed.entries[0]!.mode & 0o7777);
+      NodeFS.chmodSync(path.join(clone, "empty"), observed.entries[2]!.mode & 0o7777);
+      const cloned = observeSkillTree(native, parent, "skill-clone", native.stat(parent).dev);
+      expect(cloned.digest).not.toBe(permissions.digest);
+      expect(cloned.rawFingerprint).toBe(permissions.rawFingerprint);
+
+      yield* fs.writeFileString(path.join(clone, "SKILL.md"), "other", { mode: 0o640 });
+      const modified = observeSkillTree(native, parent, "skill-clone", native.stat(parent).dev);
+      expect(modified.rawFingerprint).not.toBe(cloned.rawFingerprint);
+
       yield* fs.symlink("missing", path.join(skill, "link"));
       expect(() => observeSkillTree(native, parent, "skill", native.stat(parent).dev)).toThrow(
         expect.objectContaining({ reason: "unsupported-entry" }),

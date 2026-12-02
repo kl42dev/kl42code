@@ -172,6 +172,7 @@ const sampleTreeImage: SkillTreeImage = {
   identity: { dev: 1n, ino: 99n },
   digest: TREE_DIGEST,
   descriptorDigest: DESC_DIGEST,
+  rawFingerprint: `sha256:${"a".repeat(64)}` as LibraryContentDigest,
   entries: [],
 };
 

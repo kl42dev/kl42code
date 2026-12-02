@@ -1,22 +1,17 @@
 import { assert, describe, it } from "@effect/vitest";
 import type {
   LibraryComponentId,
-  LibraryContentDigest,
   LibraryPackageId,
   LibraryRevisionId,
 } from "@t3tools/contracts/library";
 
 import {
-  COPY_UNDO_ARCHIVE_LIMIT_BYTES,
-  computeRawCopyFingerprint,
-  estimateCopyUndoArchiveBytes,
   prepareCopyProvenance,
   verifyCopyProvenance,
   type CopyProvenanceFileInput,
 } from "./skillCopyProvenance.ts";
 import { digestSkillFileDescriptors } from "../library/librarySkillMaterializationPlan.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
-import type { SkillTreeImage } from "./skillTreeObservation.ts";
 
 const packageId = "ws-tools" as LibraryPackageId;
 const revisionId = `sha256:${"1".repeat(64)}` as LibraryRevisionId;
@@ -248,85 +243,5 @@ describe("skillCopyProvenance", () => {
       { path: "SKILL.md", bytes: dupFile, executable: false },
     ]);
     assert.strictEqual(verifiedDup.kind, "unverified");
-  });
-
-  it("computes raw local fingerprint sensitive to bytes, modes, and entry types but invariant across dev/ino", () => {
-    const fileDigest = `sha256:${"d".repeat(64)}` as LibraryContentDigest;
-    const makeImage = (overrides: {
-      readonly dev: bigint;
-      readonly inoBase: bigint;
-      readonly fileMode: number;
-      readonly fileSha256?: LibraryContentDigest;
-    }): SkillTreeImage => ({
-      kind: "tree",
-      identity: { dev: overrides.dev, ino: overrides.inoBase },
-      digest: `sha256:${"e".repeat(64)}` as LibraryContentDigest,
-      descriptorDigest: `sha256:${"f".repeat(64)}` as LibraryContentDigest,
-      entries: [
-        {
-          path: "",
-          kind: "directory",
-          dev: overrides.dev,
-          ino: overrides.inoBase,
-          mode: 0o40755,
-          size: 64n,
-          nlink: 2,
-          mtime: 1n,
-          ctime: 1n,
-          sha256: null,
-        },
-        {
-          path: "SKILL.md",
-          kind: "file",
-          dev: overrides.dev,
-          ino: overrides.inoBase + 1n,
-          mode: overrides.fileMode,
-          size: 120n,
-          nlink: 1,
-          mtime: 1n,
-          ctime: 1n,
-          sha256: overrides.fileSha256 ?? fileDigest,
-        },
-      ],
-    });
-
-    const first = computeRawCopyFingerprint(
-      makeImage({ dev: 1n, inoBase: 10n, fileMode: 0o100644 }),
-    );
-    const relocated = computeRawCopyFingerprint(
-      makeImage({ dev: 99n, inoBase: 5000n, fileMode: 0o100644 }),
-    );
-    const modeChanged = computeRawCopyFingerprint(
-      makeImage({ dev: 1n, inoBase: 10n, fileMode: 0o100755 }),
-    );
-    const bytesChanged = computeRawCopyFingerprint(
-      makeImage({
-        dev: 1n,
-        inoBase: 10n,
-        fileMode: 0o100644,
-        fileSha256: `sha256:${"9".repeat(64)}` as LibraryContentDigest,
-      }),
-    );
-
-    assert.strictEqual(first, relocated);
-    assert.notStrictEqual(first, modeChanged);
-    assert.notStrictEqual(first, bytesChanged);
-  });
-
-  it("estimates Copy undo archive availability against the 16 MiB inverse bound", () => {
-    const small = estimateCopyUndoArchiveBytes([
-      { path: "SKILL.md", size: 1024 },
-      { path: "scripts/run.sh", size: 2048 },
-    ]);
-    assert.strictEqual(small.undoAvailable, true);
-    assert.isBelow(small.estimatedBytes, COPY_UNDO_ARCHIVE_LIMIT_BYTES);
-
-    const large = estimateCopyUndoArchiveBytes([
-      { path: "SKILL.md", size: 1024 },
-      { path: "assets/blob-1.bin", size: 8 * 1024 * 1024 },
-      { path: "assets/blob-2.bin", size: 8 * 1024 * 1024 },
-    ]);
-    assert.strictEqual(large.undoAvailable, false);
-    assert.isAbove(large.estimatedBytes, COPY_UNDO_ARCHIVE_LIMIT_BYTES);
   });
 });

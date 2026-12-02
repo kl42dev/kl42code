@@ -53,11 +53,7 @@ import * as Reviews from "./SkillOperationReviews.ts";
 import * as Startup from "./SkillOperationStartup.ts";
 import { SkillPlacementStore } from "./SkillPlacementStore.ts";
 import { SkillPlacements } from "./SkillPlacements.ts";
-import {
-  COPY_UNDO_ARCHIVE_LIMIT_BYTES,
-  verifyCopyProvenance,
-  type CopyProvenanceFileInput,
-} from "./skillCopyProvenance.ts";
+import { verifyCopyProvenance, type CopyProvenanceFileInput } from "./skillCopyProvenance.ts";
 import { makeCopyStartupObserver } from "./skillCopyRecovery.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 
@@ -468,7 +464,6 @@ describe("SkillPlacements (C3 Copy install)", () => {
             assert.deepStrictEqual(regPreview.steps, ["ensure-git-exclude", "publish-copy"]);
             assert.strictEqual(regPreview.gitEffect.kind, "write-exclude-block");
             assert.strictEqual(regPreview.provenance.kind, "frontmatter");
-            assert.strictEqual(regPreview.undo.available, true);
 
             const regApplied = yield* placements.applyCopyInstall({
               session: SESSION,
@@ -1119,7 +1114,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
   );
 
   it.live(
-    "refuses alternate, protected, cleaned-up, structural-refusal, and missing-parent targets, and marks >16 MiB Copies undo-unavailable",
+    "refuses alternate, protected, cleaned-up, structural-refusal, and missing-parent targets, and installs >16 MiB Copies",
     () =>
       withNode(
         Effect.gen(function* () {
@@ -1275,7 +1270,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
               { status: "refused", reason: "subdirectory-worktree" },
             );
 
-            // > 16 MiB Copy fits native 32 MiB bound, previews undo-unavailable, and still installs!
+            // > 16 MiB Copy fits native 32 MiB bound and still installs cleanly.
             const bigRef = yield* fx.importPackage(library, {
               packageId: "ws-big",
               componentId: "big",
@@ -1295,11 +1290,6 @@ describe("SkillPlacements (C3 Copy install)", () => {
             });
             assert.strictEqual(bigPreview.status, "ready");
             if (bigPreview.status !== "ready") return;
-            assert.strictEqual(bigPreview.undo.available, false);
-            if (!bigPreview.undo.available) {
-              assert.strictEqual(bigPreview.undo.reason, "undo-unavailable");
-              assert.isAbove(bigPreview.undo.estimatedBytes, COPY_UNDO_ARCHIVE_LIMIT_BYTES);
-            }
             const bigApplied = yield* placements.applyCopyInstall({
               session: SESSION,
               environmentId: ENV_ID,
@@ -1440,7 +1430,6 @@ describe("SkillPlacements (C3 Copy install)", () => {
             assert.strictEqual(preview.status, "ready");
             if (preview.status !== "ready") return;
             assert.strictEqual(preview.files.fileCount, SKILL_MATERIALIZATION_LIMITS.maxFiles);
-            assert.strictEqual(preview.undo.available, false);
 
             // Reset counters before Apply to measure exact live Apply observation cost (2-step: exclude + publish).
             observeCalls = 0;

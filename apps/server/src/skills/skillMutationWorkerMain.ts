@@ -205,6 +205,7 @@ const TreeImageS = Struct({
   identity: IdS,
   digest: Digest,
   descriptorDigest: Digest,
+  rawFingerprint: Digest,
   entries: Arr(TreeEntryS),
 });
 const ObserveResultS = Union([

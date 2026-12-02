@@ -17,10 +17,8 @@ import {
   SKILL_MATERIALIZATION_LIMITS,
   digestSkillFileDescriptors,
 } from "../library/librarySkillMaterializationPlan.ts";
-import type { SkillTreeImage } from "./skillTreeObservation.ts";
 
 const COPY_ORIGIN_VERSION = "1";
-export const COPY_UNDO_ARCHIVE_LIMIT_BYTES = 16 * 1024 * 1024;
 
 const FRONTMATTER_PATTERN = /^---(\r?\n)([\s\S]*?)(\r?\n)---(\r?\n|$)/;
 const PORTABLE_DIGEST_PATTERN = /^[0-9a-f]{64}$/u;
@@ -641,51 +639,5 @@ export function verifyCopyProvenance(
     provenance,
     portableDigest: actualDigest,
     authority: "match-candidate-only",
-  };
-}
-
-/**
- * Local raw Copy fingerprint over observed file bytes, entry types, and mode bits (excluding dev/ino).
- */
-export function computeRawCopyFingerprint(image: SkillTreeImage): LibraryContentDigest {
-  const entries = image.entries
-    .map((entry) =>
-      entry.kind === "directory"
-        ? ([entry.path, "directory", entry.mode & 0o7777] as const)
-        : ([entry.path, "file", entry.mode & 0o7777, Number(entry.size), entry.sha256] as const),
-    )
-    .toSorted((left, right) => compareUtf8Bytes(left[0], right[0]));
-  return sha256Digest(JSON.stringify(["t3-skill-copy-raw:v1", entries]));
-}
-
-export interface CopyUndoArchiveEstimate {
-  readonly estimatedBytes: number;
-  readonly limitBytes: number;
-  readonly undoAvailable: boolean;
-}
-
-/**
- * Conservative archive size estimate used by Copy install preview to surface undo-unavailable
- * when a 16-32 MiB Copy fits native publication bounds but exceeds the 16 MiB journal inverse bound.
- */
-export function estimateCopyUndoArchiveBytes(
-  files: ReadonlyArray<{ readonly path: string; readonly size: number }>,
-): CopyUndoArchiveEstimate {
-  const directories = new Set<string>([""]);
-  let estimatedBytes = 64;
-  for (const file of files) {
-    const segments = file.path.split("/");
-    for (let depth = 1; depth < segments.length; depth += 1) {
-      directories.add(segments.slice(0, depth).join("/"));
-    }
-    estimatedBytes += 96 + Buffer.byteLength(file.path, "utf8") + file.size;
-  }
-  for (const directory of directories) {
-    estimatedBytes += 64 + Buffer.byteLength(directory, "utf8");
-  }
-  return {
-    estimatedBytes,
-    limitBytes: COPY_UNDO_ARCHIVE_LIMIT_BYTES,
-    undoAvailable: estimatedBytes <= COPY_UNDO_ARCHIVE_LIMIT_BYTES,
   };
 }

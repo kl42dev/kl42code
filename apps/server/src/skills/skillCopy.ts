@@ -40,7 +40,7 @@ import {
   type CopyPacketFailureReason,
   type PreparedCopyPacket,
 } from "./skillCopyPacket.ts";
-import { computeRawCopyFingerprint, type CopyProvenanceKind } from "./skillCopyProvenance.ts";
+import type { CopyProvenanceKind } from "./skillCopyProvenance.ts";
 import {
   COPY_STRICT_SCHEMA,
   CopyInstallGitPlanSchema,
@@ -84,7 +84,6 @@ const CopyInstallReviewMetadataSchema = Schema.Struct({
   descriptorDigest: LibraryContentDigest,
   fileCount: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 512 })),
   totalBytes: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 32 * 1024 * 1024 })),
-  undoAvailable: Schema.Boolean,
   git: CopyInstallGitPlanSchema,
   steps: Schema.Array(CopyInstallStepKindSchema).check(
     Schema.isMinLength(1),
@@ -154,18 +153,6 @@ export type CopyInstallPreviewResult =
         | {
             readonly kind: "write-exclude-block" | "exclude-block-present";
             readonly expectedBlockDigest: LibraryContentDigest;
-          };
-      readonly undo:
-        | {
-            readonly available: true;
-            readonly estimatedBytes: number;
-            readonly limitBytes: number;
-          }
-        | {
-            readonly available: false;
-            readonly reason: "undo-unavailable";
-            readonly estimatedBytes: number;
-            readonly limitBytes: number;
           };
       readonly steps: ReadonlyArray<CopyInstallStepKind>;
       readonly preconditionDigest: string;
@@ -396,7 +383,6 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
     descriptorDigest: packet.descriptorDigest,
     fileCount: packet.fileCount,
     totalBytes: packet.totalBytes,
-    undoAvailable: packet.undoAvailable,
     git: gitPlan,
     steps,
     preconditionDigest,
@@ -448,18 +434,6 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
             kind: needsExcludeWrite ? "write-exclude-block" : "exclude-block-present",
             expectedBlockDigest: gitPlan.expectedBlockDigest,
           },
-    undo: packet.undoAvailable
-      ? {
-          available: true,
-          estimatedBytes: packet.undoEstimatedBytes,
-          limitBytes: packet.undoLimitBytes,
-        }
-      : {
-          available: false,
-          reason: "undo-unavailable",
-          estimatedBytes: packet.undoEstimatedBytes,
-          limitBytes: packet.undoLimitBytes,
-        },
     steps,
     preconditionDigest,
   };
@@ -614,7 +588,6 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
       if (publishedImage === null) {
         return yield* toExecutorError("storage-error");
       }
-      const installedFingerprint = computeRawCopyFingerprint(publishedImage);
       yield* deps.placementStore
         .insertCopyPlacement({
           scopeKind,
@@ -627,7 +600,7 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
           packageId: meta.packageId,
           revisionId: meta.revisionId,
           componentId: meta.componentId,
-          installedFingerprint,
+          installedFingerprint: publishedImage.rawFingerprint,
           treeFingerprint: publishedImage.digest,
           entryIdentity: publishedImage.identity,
           ownedRootId,

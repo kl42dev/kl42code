@@ -10,11 +10,7 @@ import {
 import type { SkillMutationTree } from "./SkillMutationTree.ts";
 import type * as Worker from "./SkillMutationWorker.ts";
 import { SkillOperationExecutorError } from "./SkillOperationObservation.ts";
-import {
-  estimateCopyUndoArchiveBytes,
-  type CopyProvenanceFileInput,
-  type CopyProvenanceKind,
-} from "./skillCopyProvenance.ts";
+import type { CopyProvenanceFileInput, CopyProvenanceKind } from "./skillCopyProvenance.ts";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -41,9 +37,6 @@ export interface PreparedCopyPacket {
   readonly fileCount: number;
   readonly totalBytes: number;
   readonly executableCount: number;
-  readonly undoEstimatedBytes: number;
-  readonly undoLimitBytes: number;
-  readonly undoAvailable: boolean;
 }
 
 export interface CopyPacketDependencies {
@@ -156,9 +149,6 @@ export const buildCopyPacket = Effect.fn("skillCopyPacket.buildCopyPacket")(func
     file.path === "SKILL.md" ? { ...file, bytes: prepared.skillMdBytes } : file,
   );
   const executableCount = finalFiles.filter((file) => file.executable).length;
-  const undoEstimate = estimateCopyUndoArchiveBytes(
-    finalFiles.map((file) => ({ path: file.path, size: file.bytes.byteLength })),
-  );
 
   return {
     copyPlan: {
@@ -171,9 +161,6 @@ export const buildCopyPacket = Effect.fn("skillCopyPacket.buildCopyPacket")(func
     fileCount: prepared.fileCount,
     totalBytes: prepared.totalBytes,
     executableCount,
-    undoEstimatedBytes: undoEstimate.estimatedBytes,
-    undoLimitBytes: undoEstimate.limitBytes,
-    undoAvailable: undoEstimate.undoAvailable,
   };
 });
 

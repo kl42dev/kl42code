@@ -33,6 +33,7 @@ export type SkillTreeImage = {
   readonly identity: SkillTreeIdentity;
   readonly digest: LibraryContentDigest;
   readonly descriptorDigest: LibraryContentDigest;
+  readonly rawFingerprint: LibraryContentDigest;
   readonly entries: ReadonlyArray<TreeEntry>;
 };
 
@@ -148,8 +149,24 @@ export function observeSkillTree(
           : [],
       ),
     ),
+    rawFingerprint: computeRawCopyFingerprint(entries),
     entries,
   };
+}
+
+function compareUtf8Bytes(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
+}
+
+function computeRawCopyFingerprint(entries: ReadonlyArray<TreeEntry>): LibraryContentDigest {
+  const normalized = entries
+    .map((entry) =>
+      entry.kind === "directory"
+        ? ([entry.path, "directory", entry.mode & 0o7777] as const)
+        : ([entry.path, "file", entry.mode & 0o7777, Number(entry.size), entry.sha256] as const),
+    )
+    .toSorted((left, right) => compareUtf8Bytes(left[0], right[0]));
+  return sha256Digest(JSON.stringify(["t3-skill-copy-raw:v1", normalized]));
 }
 
 export function digestSkillTreeEntries(entries: ReadonlyArray<TreeEntry>, rootMode: number) {
