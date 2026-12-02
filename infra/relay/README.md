@@ -80,8 +80,29 @@ The Node runtime serves local accounts and the Connect registry against a dedica
 database. Set `WS_CONNECT_DATABASE_URL` in the process environment to an explicit PostgreSQL URL
 with a host, database and username. Run commands from `infra/relay`.
 
-Stop the relay and hold ingress before upgrading. Run the migration using the non-superuser
-maintenance role that owns the database and relay objects.
+### Upgrading an existing installation
+
+Plan a maintenance window before replacing a running relay. Existing installations must
+complete migration and first-key provisioning before the new relay can accept traffic.
+
+1. Back up the current relay, stop it, and hold ingress. Run the explicit migration below
+   before starting the new relay. The old Teams/Audit ledger is too early for this build.
+2. Run any needed administrator bootstrap or password reset after migration. Both commands
+   require the complete ledger and leave DDL to the migration command.
+3. For migration, set `WS_CONNECT_DATABASE_URL` to the non-superuser maintenance owner of
+   the database and its relay objects. Transfer ownership first if the old login is a
+   superuser or the relay objects belong to another role.
+4. Create a separate serving login with the grants below, then point the service's
+   `WS_CONNECT_DATABASE_URL` at that login. The maintenance owner will be refused at startup.
+5. Set `WS_CONNECT_VAULT_KEY_FILE`. Prepare the first key, get the custodian's independent
+   escrow verification, and activate it. Run `self-hosted:vault-verify` before restarting
+   the relay and reopening ingress. Startup refuses an unprovisioned Vault.
+6. Run a scheduled backup with the new serving login and verify the resulting archive.
+   Include the read-only migration sequence grant below so `pg_dump` can read its position.
+
+### Database roles and startup
+
+Run the migration using the non-superuser maintenance role that owns the database and relay objects.
 
 ```sh
 vp run self-hosted:migrate
@@ -102,7 +123,10 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ws_connec
 GRANT USAGE, SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq TO ws_connect_runtime;
 ```
 
-Check grants inherited from group roles as well. Use `WS_CONNECT_DATABASE_URL` for the serving
+Check grants inherited from group roles as well. The serving login needs read-only access to
+the migration sequence. It must lack sequence `USAGE` and `UPDATE`, table `MAINTAIN`,
+and membership in PostgreSQL's `pg_maintain`, `pg_execute_server_program`,
+`pg_read_server_files`, or `pg_write_server_files` roles. Use `WS_CONNECT_DATABASE_URL` for the serving
 login when bootstrapping or resetting an administrator, provisioning Vault, verifying the key,
 or serving. The administrator commands require a fully migrated database.
 
