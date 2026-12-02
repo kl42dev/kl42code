@@ -1,3 +1,9 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Use real loopback requests to inspect socket header provenance.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeHttp from "node:http";
+import * as NodeHttps from "node:https";
+
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { describe, expect, it } from "@effect/vitest";
 import { CONNECT_REGISTRY_SPACE_HEADER } from "@t3tools/contracts/connectRegistry";
 import {
@@ -15,12 +21,22 @@ import {
   WsConnectTeamResponse,
   WsConnectUserResponse,
 } from "@t3tools/contracts/wsConnectAuth";
+import {
+  WS_CONNECT_VAULT_PATHS,
+  WS_CONNECT_VAULT_PREFIX,
+  WS_CONNECT_VAULT_LIMITS,
+} from "@t3tools/contracts/wsConnectVault";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
@@ -31,12 +47,15 @@ import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as RelayDb from "../db.ts";
+import { LocalAuthSystemError } from "./AuthErrors.ts";
 import * as Database from "./Database.ts";
-import { makeSelfHostedRoutes } from "./http.ts";
+import { makeSelfHostedRoutes, startSelfHostedServer } from "./http.ts";
 import { withSelfHostedPrincipal } from "./httpAuth.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import { activateTestUser } from "./testAccounts.ts";
 import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
+import { generateVaultKey, sealVaultCanary } from "./vaultCrypto.ts";
+import * as VaultState from "./VaultState.ts";
 
 const credentials = { username: "test-admin", password: "test admin passphrase" };
 
@@ -1336,5 +1355,718 @@ describe("self-hosted HTTP routes", () => {
         expect((yield* Fiber.join(request)).status).toBe(400);
       }
     }).pipe(withDatabase),
+  );
+});
+
+const vaultPaths = WS_CONNECT_VAULT_PATHS;
+const fixtureToolPath = process.env.PATH;
+const vaultKeyId = "00000000-0000-4000-8000-000000000020";
+const vaultItemId = "00000000-0000-4000-8000-000000000021";
+const vaultSpaceId = "00000000-0000-4000-8000-000000000022";
+const vaultOrigin = "https://vault.example.test";
+const otherVaultOrigin = "https://foreign.example.test";
+const trustedProxy = NetAddress.ipFromStringUnsafe("127.0.0.1");
+const vaultValue = "  fixture-only clear value\t  ";
+const diagnostic = "fixture-only diagnostic";
+const legacyCapabilities =
+  '{"teamsV1":true,"teamAccountsV1":true,"teamMemberAddOnlyV1":true,"accountAdminV2":true,"accountDisplayNameV1":true,"auditV1":true}';
+
+const vaultCreate = {
+  space: { kind: "private" },
+  itemId: vaultItemId,
+  kind: "note",
+  title: "Test note",
+  fields: [{ label: "Test field", type: "password", value: vaultValue }],
+};
+const vaultItemPath = (path: string, spaceId = vaultSpaceId) =>
+  path.replace(":spaceId", spaceId).replace(":itemId", vaultItemId);
+
+const startLoopback = Effect.fn("VaultHttpTest.startLoopback")(function* (
+  options?: Parameters<typeof startSelfHostedServer<never, never, never>>[1],
+) {
+  const built = yield* startSelfHostedServer(
+    NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
+    options,
+  );
+  const { address } = Context.get(built, HttpServer.HttpServer);
+  if (!("port" in address)) return yield* Effect.die("Expected a loopback TCP port");
+  return address.port;
+});
+
+type LoopbackOptions = {
+  readonly method?: string;
+  readonly headers?: NodeHttp.OutgoingHttpHeaders | ReadonlyArray<string>;
+  readonly body?: string | Uint8Array;
+  readonly tlsCertificate?: string;
+};
+
+const sendLoopback = Effect.fn("VaultHttpTest.sendLoopback")(function* (
+  port: number,
+  path: string,
+  options?: LoopbackOptions,
+) {
+  const transport = options?.tlsCertificate === undefined ? NodeHttp : NodeHttps;
+  return yield* Effect.callback<
+    {
+      readonly status: number;
+      readonly body: string;
+      readonly headers: NodeHttp.IncomingHttpHeaders;
+    },
+    Error
+  >((resume) => {
+    const headers = Array.isArray(options?.headers) ? [...options.headers] : options?.headers;
+    const request = transport.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path,
+        method: options?.method ?? "GET",
+        headers,
+        agent: false,
+        ...(options?.tlsCertificate === undefined ? {} : { ca: options.tlsCertificate }),
+      },
+      (response) => {
+        const chunks: Array<Buffer> = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.once("error", (error) => resume(Effect.fail(error)));
+        response.once("end", () =>
+          resume(
+            Effect.succeed({
+              status: response.statusCode!,
+              headers: response.headers,
+              body: Buffer.concat(chunks).toString("utf8"),
+            }),
+          ),
+        );
+      },
+    );
+    request.once("error", (error) => resume(Effect.fail(error)));
+    request.end(options?.body);
+    return Effect.sync(() => request.destroy());
+  });
+});
+
+const makeVaultHttpFixture = Effect.fn("VaultHttpTest.fixture")(function* () {
+  const db = yield* RelayDb.RelayDb;
+  const auth = yield* LocalAuth.LocalAuth;
+  yield* Database.migrate;
+  const key = generateVaultKey();
+  yield* VaultState.withLockedState("update", () =>
+    VaultState.activateFirstKey(sealVaultCanary(vaultKeyId, key)),
+  );
+  const login = { ...credentials, password: Redacted.make(credentials.password) };
+  yield* auth.bootstrapAdmin(login);
+  const grant = yield* auth.login(login);
+  yield* db.$client`
+    INSERT INTO ws_vault_accounts (user_id, admitted_incarnation)
+    SELECT ${grant.account.userId}, restore_incarnation FROM ws_vault_state
+  `;
+  const vault = {
+    authority: { selectMode: () => "exception" as const },
+    ring: { generation: 1n, activeKeyId: vaultKeyId, keys: new Map([[vaultKeyId, key]]) },
+    allowedOrigins: [vaultOrigin],
+  };
+  const authorization = `Bearer ${Redacted.value(grant.accessToken)}`;
+  return { db, auth, grant, vault, authorization };
+});
+
+const expectVaultPolicy = (reply: { readonly headers: NodeHttp.IncomingHttpHeaders }) => {
+  expect(reply.headers["cache-control"]).toBe("private, no-store");
+  expect(reply.headers.vary?.split(",").map((header) => header.trim().toLowerCase())).toContain(
+    "origin",
+  );
+};
+
+const vaultHeader = { "x-forwarded-proto": "https", origin: vaultOrigin };
+const bodyHeaders = { ...vaultHeader, "content-type": "application/json" };
+
+describe("WS Connect Vault loopback HTTP", () => {
+  it.live(
+    "keeps all dormant and recovery spellings absent and the capabilities bytes unchanged",
+    () =>
+      Effect.gen(function* () {
+        const { db, vault } = yield* makeVaultHttpFixture();
+        const dormantPort = yield* startLoopback({ trustedProxy });
+        const recoveryPort = yield* startLoopback({ trustedProxy, vault });
+        yield* db.$client`UPDATE ws_vault_state SET lifecycle = 'recovery'`;
+        const paths = Object.values(vaultPaths).map((path) => vaultItemPath(path));
+        for (const port of [dormantPort, recoveryPort]) {
+          const unknown = yield* sendLoopback(port, "/v1/ws-connect/unknown");
+          expect(unknown.status).toBe(404);
+          expect(unknown.headers["cache-control"]).toBe("no-store");
+          expect(
+            (yield* sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, { headers: vaultHeader }))
+              .body,
+          ).toBe(legacyCapabilities);
+          for (const path of paths) {
+            for (const method of ["GET", "OPTIONS", "POST", "PUT", "PATCH", "HEAD", "DELETE"]) {
+              const reply = yield* sendLoopback(port, path, {
+                method,
+                headers: { ...vaultHeader, "access-control-request-method": "GET" },
+              });
+              expect(reply.status).toBe(unknown.status);
+              expect(reply.body).toBe(unknown.body);
+              expect(reply.headers["cache-control"]).toBe(unknown.headers["cache-control"]);
+              expect(reply.headers["access-control-allow-origin"]).toBeUndefined();
+            }
+          }
+          for (const path of [
+            WS_CONNECT_VAULT_PREFIX,
+            WS_CONNECT_VAULT_PREFIX + "/",
+            "/v1/ws-connect/VAULT/status",
+            "/v1//ws-connect///vault/status/",
+            "/v1/ws-connect/va%75lt/status",
+            "/v1/ws-connect/va%75lt/items/%invalid",
+            "/v1/ws-connect/vault;ignored",
+          ]) {
+            const reply = yield* sendLoopback(port, path, {
+              method: "OPTIONS",
+              headers: vaultHeader,
+            });
+            expect(reply.status).toBe(404);
+            expect(reply.headers["access-control-allow-origin"]).toBeUndefined();
+          }
+        }
+      }).pipe(Effect.scoped, withDatabase),
+  );
+
+  it.live("uses socket header occurrences and the actual peer for methods and preflights", () =>
+    Effect.gen(function* () {
+      const { vault, authorization } = yield* makeVaultHttpFixture();
+      const port = yield* startLoopback({ trustedProxy, vault });
+      const headers = { ...vaultHeader, authorization };
+      const accepted = yield* sendLoopback(port, vaultPaths.status, { headers });
+      expect(accepted.status).toBe(200);
+      expect(JSON.parse(accepted.body)).toEqual({ mode: "exception", admitted: true });
+      expect(accepted.headers["access-control-allow-origin"]).toBe(vaultOrigin);
+      expectVaultPolicy(accepted);
+
+      for (const method of ["GET", "OPTIONS"]) {
+        for (const [peerHeaders, code, status] of [
+          [{ origin: vaultOrigin }, "vault_unavailable", 503],
+          [{ ...vaultHeader, "x-forwarded-proto": "http" }, "vault_unavailable", 503],
+          [{ ...vaultHeader, origin: otherVaultOrigin }, "forbidden", 403],
+        ] as const) {
+          const reply = yield* sendLoopback(port, vaultPaths.status, {
+            method,
+            headers: { ...peerHeaders, authorization, "access-control-request-method": "GET" },
+          });
+          expect(reply.status).toBe(status);
+          expect(JSON.parse(reply.body)).toEqual({ code });
+          expect(reply.headers["access-control-allow-origin"]).toBeUndefined();
+          expectVaultPolicy(reply);
+        }
+        const duplicate = yield* sendLoopback(port, vaultPaths.status, {
+          method,
+          headers: [
+            "Host",
+            "127.0.0.1",
+            "x-forwarded-proto",
+            "https",
+            "X-Forwarded-Proto",
+            "https",
+            "Origin",
+            vaultOrigin,
+            "Authorization",
+            authorization,
+            "Access-Control-Request-Method",
+            "GET",
+          ],
+        });
+        expect(duplicate.status).toBe(503);
+        expectVaultPolicy(duplicate);
+      }
+      const wrongPeer = yield* startLoopback({
+        trustedProxy: NetAddress.ipFromStringUnsafe("127.0.0.2"),
+        vault,
+      });
+      for (const method of ["GET", "OPTIONS"]) {
+        const spoofed = yield* sendLoopback(wrongPeer, vaultPaths.status, {
+          method,
+          headers: {
+            ...headers,
+            "x-real-ip": "127.0.0.2",
+            forwarded: "proto=https",
+            "access-control-request-method": "GET",
+          },
+        });
+        expect(spoofed.status).toBe(503);
+        expectVaultPolicy(spoofed);
+      }
+
+      const preflight = yield* sendLoopback(port, vaultPaths.status, {
+        method: "OPTIONS",
+        headers: {
+          ...vaultHeader,
+          "access-control-request-method": "GET",
+          "access-control-request-headers": "Authorization, content-type",
+        },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers["access-control-allow-origin"]).toBe(vaultOrigin);
+      expect(preflight.headers["access-control-allow-headers"]).toBe("authorization, content-type");
+      expectVaultPolicy(preflight);
+      const unknown = yield* sendLoopback(port, `${WS_CONNECT_VAULT_PREFIX}/unknown`, { headers });
+      expect(unknown.status).toBe(404);
+      expect(JSON.parse(unknown.body)).toEqual({ code: "not_found" });
+      expectVaultPolicy(unknown);
+
+      const unknownPreflight = yield* sendLoopback(port, `${WS_CONNECT_VAULT_PREFIX}/unknown`, {
+        method: "OPTIONS",
+        headers: { ...vaultHeader, "access-control-request-method": "GET" },
+      });
+      expect(unknownPreflight.status).toBe(404);
+      expectVaultPolicy(unknownPreflight);
+      const wrongMethodPreflight = yield* sendLoopback(port, vaultPaths.status, {
+        method: "OPTIONS",
+        headers: { ...vaultHeader, "access-control-request-method": "POST" },
+      });
+      expect(wrongMethodPreflight.status).toBe(404);
+      expectVaultPolicy(wrongMethodPreflight);
+      const nativeReply = yield* sendLoopback(port, vaultPaths.status, {
+        headers: { "x-forwarded-proto": "https", authorization },
+      });
+      expect(nativeReply.status).toBe(200);
+      expect(nativeReply.headers["access-control-allow-origin"]).toBeUndefined();
+      expectVaultPolicy(nativeReply);
+      const legacy = yield* sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, { headers });
+      expect(legacy.body).toBe(legacyCapabilities);
+      expect(legacy.headers["access-control-allow-origin"]).toBe("*");
+    }).pipe(Effect.scoped, withDatabase),
+  );
+
+  it.effect(
+    "rejects fromWeb requests even when their headers and overridden peer look trusted",
+    () =>
+      Effect.gen(function* () {
+        const { auth, db, vault, authorization } = yield* makeVaultHttpFixture();
+        const handler = yield* HttpRouter.toHttpEffect(
+          makeSelfHostedRoutes({ trustedProxy, vault }).pipe(
+            Layer.provide(Layer.succeed(LocalAuth.LocalAuth, auth)),
+            Layer.provide(Layer.succeed(RelayDb.RelayDb, db)),
+            Layer.provide(HttpServer.layerServices),
+          ),
+        );
+        const reply = yield* handler.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(
+              new Request(`http://127.0.0.1${vaultPaths.status}`, {
+                headers: { ...vaultHeader, authorization },
+              }),
+            ).modify({ peerAddress: Option.some("127.0.0.1") }),
+          ),
+        );
+        expect(reply.status).toBe(503);
+        expect(reply.headers["cache-control"]).toBe("private, no-store");
+        expect(reply.headers.vary).toBe("Origin");
+        expect(reply.headers["access-control-allow-origin"]).toBeUndefined();
+      }).pipe(Effect.scoped, withDatabase),
+  );
+
+  it.live("serves the item and audit wire with clear values only in audited reveals", () =>
+    Effect.gen(function* () {
+      const { db, vault, authorization } = yield* makeVaultHttpFixture();
+      const port = yield* startLoopback({ trustedProxy, vault });
+      const mutate = (method: string, path: string, body: unknown) =>
+        sendLoopback(port, path, {
+          method,
+          headers: { ...bodyHeaders, authorization },
+          body: JSON.stringify(body),
+        });
+      const read = (path: string) =>
+        sendLoopback(port, path, { headers: { ...vaultHeader, authorization } });
+      const firstSpaces = yield* read(`${vaultPaths.spaces}?limit=1`);
+      expect(firstSpaces.status).toBe(200);
+      expect(JSON.parse(firstSpaces.body).spaces).toEqual([{ kind: "private", spaceId: null }]);
+      const create = yield* mutate("POST", vaultPaths.createItem, vaultCreate);
+      expect(create.status).toBe(201);
+      expect(JSON.parse(create.body)).toMatchObject({ itemId: vaultItemId, version: 1 });
+      const [space] = yield* db.$client<{ space_id: string }>`SELECT space_id FROM ws_vault_spaces`;
+      const path = (template: string) => vaultItemPath(template, space!.space_id);
+      const list = yield* read(`${path(vaultPaths.items)}?archived=false&limit=1`);
+      expect(list.status).toBe(200);
+      expect(JSON.parse(list.body).items).toHaveLength(1);
+      const get = yield* read(path(vaultPaths.item));
+      expect(get.status).toBe(200);
+      const edit = yield* mutate("PUT", path(vaultPaths.item), {
+        expectedVersion: 1,
+        title: "Renamed",
+        tags: [],
+        fields: [{ op: "keep", id: "f_1", label: "Renamed field" }],
+      });
+      expect(edit.status).toBe(200);
+      expect(JSON.parse(edit.body).version).toBe(2);
+
+      const revealed = yield* mutate("POST", path(vaultPaths.revealField), {
+        expectedVersion: 2,
+        fieldId: "f_1",
+      });
+      expect(revealed.status).toBe(200);
+      const value = JSON.parse(revealed.body);
+      expect(value.value === vaultValue).toBe(true);
+      expect(Object.keys(value).toSorted()).toEqual(["fieldId", "itemId", "value", "version"]);
+      expectVaultPolicy(revealed);
+      expect(
+        yield* db.$client`SELECT action FROM ws_vault_audit_events WHERE action = 'reveal'`,
+      ).toEqual([{ action: "reveal" }]);
+
+      const archive = yield* mutate("PATCH", path(vaultPaths.item), {
+        expectedVersion: 2,
+        action: "archive",
+      });
+      expect(archive.status).toBe(200);
+      const restore = yield* mutate("PATCH", path(vaultPaths.item), {
+        expectedVersion: 3,
+        action: "restore",
+      });
+      expect(restore.status).toBe(200);
+      yield* mutate("PATCH", path(vaultPaths.item), { expectedVersion: 4, action: "archive" });
+      const purge = yield* mutate("POST", path(vaultPaths.purgeItem), { expectedVersion: 5 });
+      expect(purge.status).toBe(204);
+      expect(purge.body).toBe("");
+      const audit = yield* read(path(vaultPaths.spaceAudit));
+      expect(audit.status).toBe(200);
+      expect(JSON.parse(audit.body).events.map(({ action }: { action: string }) => action)).toEqual(
+        ["delete", "archive", "restore", "archive", "reveal", "edit", "create"],
+      );
+      const installation = yield* read(vaultPaths.adminAudit);
+      expect(installation.status).toBe(200);
+      expect(JSON.parse(installation.body)).toEqual({ events: [] });
+      for (const reply of [
+        firstSpaces,
+        create,
+        list,
+        get,
+        edit,
+        archive,
+        restore,
+        purge,
+        audit,
+        installation,
+      ]) {
+        expect(reply.body.includes(JSON.stringify(vaultValue).slice(1, -1))).toBe(false);
+        expectVaultPolicy(reply);
+      }
+    }).pipe(Effect.scoped, withDatabase),
+  );
+
+  it.live("seals raw, parsed, session, rate and backend errors without leaking diagnostics", () =>
+    Effect.gen(function* () {
+      const logs: Array<string> = [];
+      yield* Effect.gen(function* () {
+        const { db, auth, vault, authorization } = yield* makeVaultHttpFixture();
+        const specialToken = "A".repeat(43);
+        const busyToken = "B".repeat(43);
+        const checkedAuth = LocalAuth.LocalAuth.of({
+          ...auth,
+          session: (token) => {
+            if (Redacted.value(token) === specialToken) {
+              return Effect.fail(
+                new LocalAuthSystemError({
+                  operation: "session",
+                  cause: new Error(diagnostic),
+                }),
+              );
+            }
+            if (Redacted.value(token) === busyToken) {
+              return Effect.fail(
+                new LocalAuth.LocalAuthError({ code: "rate_limited", retryAfterSeconds: 2 }),
+              );
+            }
+            return auth.session(token);
+          },
+        });
+        const port = yield* startLoopback({ trustedProxy, vault }).pipe(
+          Effect.provideService(LocalAuth.LocalAuth, checkedAuth),
+        );
+        const send = (body: string | Uint8Array, token = authorization, contentLength?: number) =>
+          sendLoopback(port, vaultPaths.createItem, {
+            method: "POST",
+            headers: {
+              ...bodyHeaders,
+              authorization: token,
+              ...(contentLength === undefined
+                ? { "transfer-encoding": "chunked" }
+                : { "content-length": String(contentLength) }),
+            },
+            body,
+          });
+        const goodBody = JSON.stringify(vaultCreate);
+        const oversized = " ".repeat(WS_CONNECT_VAULT_LIMITS.bodyBytes + 1);
+        const fields = Array.from({ length: 16 }, () => ({
+          label: "\u0001".repeat(64),
+          type: "text",
+          value: vaultValue,
+        }));
+        const parsedOversize = JSON.stringify({
+          ...vaultCreate,
+          fields,
+          tags: fields.map(() => "\u0001".repeat(32)),
+        });
+        const parsedValueOversize = JSON.stringify({
+          ...vaultCreate,
+          fields: fields.map((field) => ({
+            ...field,
+            label: "Field",
+            value: "\u0001".repeat(1460),
+          })),
+        });
+        expect(parsedValueOversize.length).toBeLessThan(WS_CONNECT_VAULT_LIMITS.bodyBytes);
+        for (const [request, status, code] of [
+          [send(oversized, authorization, oversized.length), 413, "request_too_large"],
+          [send(oversized), 413, "request_too_large"],
+          [send(parsedOversize), 400, "invalid_input"],
+          [send(parsedValueOversize), 400, "invalid_input"],
+          [
+            send(goodBody.replace('"title":', '"ti\\u0074le":"duplicate","title":')),
+            400,
+            "invalid_input",
+          ],
+          [
+            send(
+              JSON.stringify({
+                ...vaultCreate,
+                fields: [{ ...vaultCreate.fields[0], unexpected: vaultValue }],
+              }),
+            ),
+            400,
+            "invalid_input",
+          ],
+          [send(Uint8Array.from([0xc3, 0x28])), 400, "invalid_input"],
+          [send(goodBody, "Bearer invalid"), 401, "invalid_session"],
+          [send(goodBody, `Bearer ${specialToken}`), 500, "internal_error"],
+          [send(goodBody, `Bearer ${busyToken}`), 429, "rate_limited"],
+        ] as const) {
+          const reply = yield* request;
+          expect(reply.status).toBe(status);
+          expect(JSON.parse(reply.body)).toEqual({ code });
+          expect(reply.body.includes(diagnostic)).toBe(false);
+          expect(reply.headers["access-control-allow-origin"]).toBe(vaultOrigin);
+          if (status === 429) expect(reply.headers["retry-after"]).toBe("2");
+          expectVaultPolicy(reply);
+        }
+        for (const query of ["?cursor=abc", "?limit=01", "?limit=1&limit=2", "?unknown=1"]) {
+          const reply = yield* sendLoopback(port, vaultPaths.spaces + query, {
+            headers: { ...vaultHeader, authorization },
+          });
+          expect(reply.status).toBe(400);
+          expectVaultPolicy(reply);
+        }
+        expect(yield* db.$client`SELECT item_id FROM ws_vault_item_ids`).toEqual([]);
+        expect(yield* db.$client`SELECT action FROM ws_vault_audit_events`).toEqual([]);
+
+        const create = yield* send(goodBody);
+        expect(create.status).toBe(201);
+        const [space] = yield* db.$client<{
+          space_id: string;
+        }>`SELECT space_id FROM ws_vault_spaces`;
+        yield* db.$client`ALTER TABLE ws_vault_audit_events ADD CONSTRAINT fixture_block_reveal CHECK (action <> 'reveal')`;
+        const reveal = yield* sendLoopback(
+          port,
+          vaultItemPath(vaultPaths.revealField, space!.space_id),
+          {
+            method: "POST",
+            headers: { ...bodyHeaders, authorization },
+            body: '{"expectedVersion":1,"fieldId":"f_1"}',
+          },
+        );
+        expect(reveal.status).toBe(500);
+        expect(JSON.parse(reveal.body)).toEqual({ code: "internal_error" });
+        expectVaultPolicy(reveal);
+        expect(yield* db.$client`SELECT action FROM ws_vault_audit_events`).toEqual([
+          { action: "create" },
+        ]);
+      }).pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message, cause }) => {
+              logs.push(JSON.stringify({ message, cause }));
+            }),
+          ]),
+        ),
+      );
+      const text = logs.join("\n");
+      expect(text.includes(diagnostic)).toBe(false);
+      expect(text.includes(vaultValue.trim())).toBe(false);
+      expect(text.includes(WS_CONNECT_VAULT_PREFIX)).toBe(false);
+    }).pipe(Effect.scoped, withDatabase),
+  );
+
+  it.live("applies Vault policy when request admission reaches its limit", () =>
+    Effect.gen(function* () {
+      const { auth, vault, authorization } = yield* makeVaultHttpFixture();
+      const entered = yield* Ref.make(0);
+      const full = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const heldAuth = LocalAuth.LocalAuth.of({
+        ...auth,
+        session: () =>
+          Effect.gen(function* () {
+            const count = yield* Ref.updateAndGet(entered, (value) => value + 1);
+            if (count > 32) return yield* Effect.die("Vault admitted an extra request");
+            if (count === 32) yield* Deferred.succeed(full, undefined);
+            yield* Deferred.await(release);
+            return yield* new LocalAuth.LocalAuthError({ code: "invalid_session" });
+          }),
+      });
+      const port = yield* startLoopback({ trustedProxy, vault }).pipe(
+        Effect.provideService(LocalAuth.LocalAuth, heldAuth),
+      );
+      const request = sendLoopback(port, vaultPaths.createItem, {
+        method: "POST",
+        headers: { ...bodyHeaders, authorization },
+        body: JSON.stringify(vaultCreate),
+      });
+      const waiting = yield* Effect.forEach(
+        Array.from({ length: 32 }, () => request),
+        (request) => request,
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkScoped);
+      yield* Effect.raceFirst(
+        Deferred.await(full),
+        Fiber.join(waiting).pipe(Effect.andThen(Effect.die("Requests ended before filling slots"))),
+      );
+      const refused = yield* request;
+      yield* Deferred.succeed(release, undefined);
+      expect(refused.status).toBe(429);
+      expect(JSON.parse(refused.body)).toEqual({ code: "rate_limited" });
+      expect(refused.headers["retry-after"]).toBe("60");
+      expect(refused.headers["access-control-allow-origin"]).toBe(vaultOrigin);
+      expectVaultPolicy(refused);
+      expect((yield* Fiber.join(waiting)).every(({ status }) => status === 401)).toBe(true);
+    }).pipe(Effect.scoped, withDatabase),
+  );
+
+  it.live(
+    "trusts a local TLS proxy that replaces forwarded headers and reconciles a lost create reply",
+    () =>
+      Effect.gen(function* () {
+        const { db, vault, authorization } = yield* makeVaultHttpFixture();
+        const backendPort = yield* startLoopback({ trustedProxy, vault });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fs.makeTempDirectoryScoped({
+          directory: process.cwd(),
+          prefix: ".vault-proxy-",
+        });
+        const keyPath = path.join(directory, "fixture.pem");
+        const certPath = path.join(directory, "fixture.crt");
+        const configPath = path.join(directory, "openssl.cnf");
+        yield* fs.writeFileString(configPath, "[req]\ndistinguished_name=subject\n[subject]\n");
+        const environment: NodeJS.ProcessEnv = { PATH: fixtureToolPath };
+        for (const [variable, name] of [
+          ["HOME", "home"],
+          ["T3CODE_HOME", "data"],
+          ["XDG_CONFIG_HOME", "config"],
+          ["XDG_RUNTIME_DIR", "run"],
+          ["TMPDIR", "tmp"],
+        ]) {
+          const parent = path.join(directory, name!);
+          yield* fs.makeDirectory(parent, { mode: 0o700 });
+          environment[variable!] = parent;
+        }
+        yield* Effect.sync(() =>
+          NodeChildProcess.execFileSync(
+            "openssl",
+            [
+              "req",
+              "-config",
+              configPath,
+              "-newkey",
+              "rsa:2048",
+              "-nodes",
+              "-x509",
+              "-days",
+              "1",
+              "-subj",
+              "/CN=127.0.0.1",
+              "-addext",
+              "subjectAltName=IP:127.0.0.1",
+              "-keyout",
+              keyPath,
+              "-out",
+              certPath,
+            ],
+            { cwd: directory, env: environment, stdio: "ignore" },
+          ),
+        );
+        const key = yield* fs.readFileString(keyPath);
+        const cert = yield* fs.readFileString(certPath);
+
+        let disconnectAfterCommit = true;
+        const proxy = NodeHttps.createServer({ key, cert }, (incoming, downstream) => {
+          const upstreamHeaders = { ...incoming.headers };
+          delete upstreamHeaders.forwarded;
+          delete upstreamHeaders["x-forwarded-proto"];
+          delete upstreamHeaders["x-real-ip"];
+          const upstream = NodeHttp.request(
+            {
+              hostname: "127.0.0.1",
+              port: backendPort,
+              method: incoming.method,
+              path: incoming.url,
+              headers: { ...upstreamHeaders, "x-forwarded-proto": "https" },
+              agent: false,
+            },
+            (response) => {
+              if (disconnectAfterCommit && incoming.method === "POST") {
+                disconnectAfterCommit = false;
+                response.resume();
+                response.once("end", () => downstream.destroy());
+              } else {
+                downstream.writeHead(response.statusCode!, response.headers);
+                response.pipe(downstream);
+              }
+            },
+          );
+          upstream.once("error", () => downstream.destroy());
+          incoming.pipe(upstream);
+        });
+        const proxyPort = yield* Effect.acquireRelease(
+          Effect.callback<number, Error>((resume) => {
+            proxy.once("error", (error) => resume(Effect.fail(error)));
+            proxy.listen(0, "127.0.0.1", () => {
+              const address = proxy.address();
+              if (address && typeof address !== "string") resume(Effect.succeed(address.port));
+              else resume(Effect.die("Expected proxy TCP port"));
+            });
+            return Effect.sync(() => proxy.close());
+          }),
+          () =>
+            Effect.callback<void>((resume) => {
+              proxy.close(() => resume(Effect.void));
+            }),
+        );
+        const send = (url: string, method: string, body?: unknown) =>
+          sendLoopback(proxyPort, url, {
+            method,
+            headers: {
+              ...bodyHeaders,
+              authorization,
+              "x-forwarded-proto": "http, https",
+              forwarded: "proto=http",
+            },
+            tlsCertificate: cert,
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          });
+        expect((yield* send(vaultPaths.status, "GET")).status).toBe(200);
+        const lost = yield* Effect.result(send(vaultPaths.createItem, "POST", vaultCreate));
+        expect(lost._tag).toBe("Failure");
+        expect(yield* db.$client`SELECT action FROM ws_vault_audit_events`).toEqual([
+          { action: "create" },
+        ]);
+        const retry = yield* send(vaultPaths.createItem, "POST", vaultCreate);
+        expect(retry.status).toBe(409);
+        expect(JSON.parse(retry.body)).toEqual({ code: "item_exists" });
+        const [space] = yield* db.$client<{
+          space_id: string;
+        }>`SELECT space_id FROM ws_vault_spaces`;
+        const read = yield* send(vaultItemPath(vaultPaths.item, space!.space_id), "GET");
+        expect(read.status).toBe(200);
+        expect(JSON.parse(read.body)).toMatchObject({ itemId: vaultItemId, version: 1 });
+        expect(read.body.includes(vaultValue.trim())).toBe(false);
+        expectVaultPolicy(read);
+      }).pipe(Effect.scoped, withDatabase),
   );
 });

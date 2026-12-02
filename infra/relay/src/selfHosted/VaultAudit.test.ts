@@ -21,6 +21,7 @@ const itemId = "00000000-0000-4000-8000-000000000005";
 const privateScope = { kind: "private", ownerUserId: actorUserId, spaceId } as const;
 const teamScope = { kind: "team", teamId, spaceId } as const;
 const installationScope = { kind: "installation" } as const;
+const isAuditPage = Schema.is(WsConnectVaultAuditPage);
 const isNative = process.env.TEAM_HOST_TEST_POSTGRES_PORT !== undefined;
 const fixture = isNative ? layerNativeTeamDatabase : layerTestDatabase;
 const test = isNative ? it.live : it.effect;
@@ -80,7 +81,7 @@ test("applies audit scope and retention before paging and projects only allowed 
         subjectUserId: otherUserId,
       },
     ]);
-    expect(Schema.is(WsConnectVaultAuditPage)({ events: install.events })).toBe(true);
+    expect(isAuditPage({ events: install.events })).toBe(true);
   }).pipe(Effect.scoped, Effect.provide(fixture)));
 
 test("prunes bounded batches past the cutoff without touching legacy audit", () =>

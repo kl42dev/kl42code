@@ -16,10 +16,12 @@ const create = {
   title: "Test item",
   fields: [{ label: "Value", type: "text", value: "  synthetic\nvalue  " }],
 };
-const decodeCreate = (value: unknown) =>
-  Schema.decodeUnknownOption(Vault.WsConnectVaultCreateItem, { onExcessProperty: "error" })(value);
-const decodeEdit = (value: unknown) =>
-  Schema.decodeUnknownOption(Vault.WsConnectVaultEditItem, { onExcessProperty: "error" })(value);
+const decodeCreate = Schema.decodeUnknownOption(Vault.WsConnectVaultCreateItem, {
+  onExcessProperty: "error",
+});
+const decodeEdit = Schema.decodeUnknownOption(Vault.WsConnectVaultEditItem, {
+  onExcessProperty: "error",
+});
 
 describe("Vault wire bounds", () => {
   it("preserves whitespace and checks canonical UUIDs, UTF-8 bytes and strict nested members", () => {

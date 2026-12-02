@@ -19,6 +19,7 @@ import { migrateBeforeTeams } from "../src/selfHosted/testDatabase.ts";
 import { verifyBackupMembers } from "./ws-connect-backup.ts";
 
 const backupScript = NodeURL.fileURLToPath(new URL("./ws-connect-backup.sh", import.meta.url));
+const backupBridge = NodeURL.fileURLToPath(new URL("./ws-connect-backup.ts", import.meta.url));
 const relayCli = NodeURL.fileURLToPath(new URL("../src/selfHosted/main.ts", import.meta.url));
 
 function makeKey(path: string) {
@@ -29,9 +30,9 @@ function makeKey(path: string) {
   return key.publicKey.export({ format: "jwk" });
 }
 
-function makeBackupMembers(directory: string, migration = "a".repeat(64)) {
+function makeBackupMembers(directory: string, migration = "a".repeat(64), publicConfig = "") {
   const publicKey = makeKey(NodePath.join(directory, "signing-key.pem"));
-  const config = "WS_CONNECT_TEAM_HOST_ISSUER='https://relay.example.test'\n";
+  const config = "WS_CONNECT_TEAM_HOST_ISSUER='https://relay.example.test'\n" + publicConfig;
   NodeFS.writeFileSync(NodePath.join(directory, "config.env"), config, { mode: 0o600 });
   NodeFS.writeFileSync(NodePath.join(directory, "database.pgdump"), "payload for manifest checks", {
     mode: 0o600,
@@ -112,6 +113,28 @@ it("rejects connection URLs disguised as archived listener settings", async () =
       () => "rejected",
     );
     expect(result).toBe("rejected");
+  } finally {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+const vaultOrigins = "https://vault.example.test,https://desktop.example.test:8443";
+const archivedVaultOrigins = `WS_CONNECT_VAULT_ALLOWED_ORIGINS='${vaultOrigins}'`;
+
+it("accepts exactly the public Vault origins in archive configuration", async () => {
+  const directory = NodeFS.mkdtempSync(NodePath.join(process.cwd(), ".vault-config-"));
+  try {
+    const { manifest } = makeBackupMembers(directory, undefined, archivedVaultOrigins + "\n");
+    await expect(verifyBackupMembers(directory)).resolves.toEqual(manifest);
+    for (const unsafe of [
+      "WS_CONNECT_VAULT_ALLOWED_ORIGINS='https://user:fixture@vault.example.test'\n",
+      "WS_CONNECT_VAULT_ALLOWED_ORIGINS='https://vault.example.test/path'\n",
+      "WS_CONNECT_VAULT_ALLOWED_ORIGINS='http://vault.example.test'\n",
+      archivedVaultOrigins + "\nWS_CONNECT_DATABASE_URL='fixture-credential'\n",
+    ]) {
+      makeBackupMembers(directory, undefined, unsafe);
+      await expect(verifyBackupMembers(directory)).rejects.toThrow();
+    }
   } finally {
     NodeFS.rmSync(directory, { recursive: true, force: true });
   }
@@ -947,6 +970,46 @@ const nativeArchiveFixture = Effect.fn("RelayBackupFixture.archive")(function* (
     targetKey,
   };
 });
+
+if (available.some(({ mode, schema }) => mode === "recipient" && schema === "current")) {
+  it.live(
+    "round-trips Vault origins exported by the backup bridge through quarantine restore",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* nativeArchiveFixture({
+          mode: "recipient",
+          schema: "current",
+          reason: undefined,
+        });
+        const work = NodePath.join(fixture.directory, "bridge-work");
+        NodeFS.mkdirSync(work, { mode: 0o700 });
+        output(
+          command(process.execPath, [backupBridge, "backup", work], {
+            ...fixture.sourceEnv,
+            WS_CONNECT_VAULT_ALLOWED_ORIGINS: vaultOrigins,
+          }),
+          "export archive members with Vault origins",
+        );
+        const config = NodeFS.readFileSync(NodePath.join(work, "config.env"), "utf8");
+        expect(config).toContain(archivedVaultOrigins + "\n");
+        expect(config).not.toContain("WS_CONNECT_BACKUP_DATABASE_URL");
+        expect(config.includes(fixture.sourceEnv.WS_CONNECT_DATABASE_URL)).toBe(false);
+        const archive = NodePath.join(fixture.directory, "bridge.age");
+        packFixtureArchive(work, fixture.encryption[1]!, archive);
+        fixture.sql(
+          "postgres",
+          `REVOKE CONNECT ON DATABASE ${fixture.restoredDatabase} FROM PUBLIC`,
+        );
+        const result = fixture.restore(archive);
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain(archivedVaultOrigins);
+        expect(result.stdout).not.toContain("WS_CONNECT_RESTORE_DATABASE_URL");
+        expect(fixture.sql(fixture.restoredDatabase, "SELECT lifecycle FROM ws_vault_state")).toBe(
+          "recovery",
+        );
+      }).pipe(Effect.scoped),
+  );
+}
 
 if (available.length > 0) {
   it.live.each(available)(

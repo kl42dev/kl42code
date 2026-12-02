@@ -83,11 +83,20 @@ export type VaultCommand =
 const invalidInput = () => new VaultServiceError({ code: "invalid_input" });
 const notFound = () => new VaultServiceError({ code: "not_found" });
 
-function validate<S extends Schema.Decoder<unknown>>(schema: S, input: unknown) {
-  return Effect.fromOption(
-    Schema.decodeUnknownOption(schema, { onExcessProperty: "error" })(input),
-  ).pipe(Effect.mapError(invalidInput));
+function makeValidator<S extends Schema.Decoder<unknown>>(schema: S) {
+  const decode = Schema.decodeUnknownOption(schema, { onExcessProperty: "error" });
+  return (input: unknown) => Effect.fromOption(decode(input)).pipe(Effect.mapError(invalidInput));
 }
+
+const validateId = makeValidator(WsConnectVaultId);
+const validateCreate = makeValidator(WsConnectVaultCreateItem);
+const validateEdit = makeValidator(WsConnectVaultEditItem);
+const validateArchive = makeValidator(WsConnectVaultSetArchive);
+const validatePurge = makeValidator(WsConnectVaultPurgeItem);
+const validateReveal = makeValidator(WsConnectVaultRevealField);
+const validateSpaceQuery = makeValidator(WsConnectVaultSpaceQuery);
+const validateItemsQuery = makeValidator(WsConnectVaultItemsQuery);
+const validateAuditQuery = makeValidator(WsConnectVaultAuditQuery);
 
 function checkCursor<S extends Schema.Decoder<unknown>>(schema: S, cursor: string | undefined) {
   if (cursor === undefined) return Effect.undefined;
@@ -99,29 +108,29 @@ function checkCursor<S extends Schema.Decoder<unknown>>(schema: S, cursor: strin
 const prepareCommand = Effect.fn("wsConnect.vaultService.prepare")(function* (
   command: VaultCommand,
 ) {
-  if ("spaceId" in command) yield* validate(WsConnectVaultId, command.spaceId);
-  if ("itemId" in command) yield* validate(WsConnectVaultId, command.itemId);
+  if ("spaceId" in command) yield* validateId(command.spaceId);
+  if ("itemId" in command) yield* validateId(command.itemId);
   switch (command.action) {
     case "status":
     case "get_item":
       return command;
     case "create":
-      return { ...command, input: yield* validate(WsConnectVaultCreateItem, command.input) };
+      return { ...command, input: yield* validateCreate(command.input) };
     case "edit":
-      return { ...command, input: yield* validate(WsConnectVaultEditItem, command.input) };
+      return { ...command, input: yield* validateEdit(command.input) };
     case "set_archive":
-      return { ...command, input: yield* validate(WsConnectVaultSetArchive, command.input) };
+      return { ...command, input: yield* validateArchive(command.input) };
     case "purge":
-      return { ...command, input: yield* validate(WsConnectVaultPurgeItem, command.input) };
+      return { ...command, input: yield* validatePurge(command.input) };
     case "reveal":
-      return { ...command, input: yield* validate(WsConnectVaultRevealField, command.input) };
+      return { ...command, input: yield* validateReveal(command.input) };
     case "list_spaces": {
-      const query = yield* validate(WsConnectVaultSpaceQuery, command.query);
+      const query = yield* validateSpaceQuery(command.query);
       const cursor = yield* checkCursor(WsConnectVaultSpaceCursor, query.cursor);
       return { ...command, limit: query.limit ?? WS_CONNECT_VAULT_LIMITS.pageSize, cursor };
     }
     case "list_items": {
-      const query = yield* validate(WsConnectVaultItemsQuery, command.query);
+      const query = yield* validateItemsQuery(command.query);
       const cursor = yield* checkCursor(WsConnectVaultItemsCursor, query.cursor);
       return {
         ...command,
@@ -132,7 +141,7 @@ const prepareCommand = Effect.fn("wsConnect.vaultService.prepare")(function* (
     }
     case "read_audit":
     case "read_installation_audit": {
-      const query = yield* validate(WsConnectVaultAuditQuery, command.query);
+      const query = yield* validateAuditQuery(command.query);
       const cursor = yield* checkCursor(WsConnectVaultAuditCursor, query.cursor);
       return { ...command, limit: query.limit ?? WS_CONNECT_VAULT_LIMITS.pageSize, cursor };
     }
@@ -381,9 +390,10 @@ export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(functio
           }),
         )
         .pipe(
-          Effect.catchTag("VaultItemsError", () =>
-            Effect.fail(new VaultServiceError({ code: "vault_unavailable" })),
-          ),
+          Effect.catchTags({
+            VaultItemsError: () =>
+              Effect.fail(new VaultServiceError({ code: "vault_unavailable" })),
+          }),
           Effect.provideService(RelayDb.RelayDb, db),
         );
     },
@@ -392,5 +402,3 @@ export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(functio
 
   return { isMounted, execute };
 });
-
-export type VaultService = Effect.Success<ReturnType<typeof makeVaultService>>;
