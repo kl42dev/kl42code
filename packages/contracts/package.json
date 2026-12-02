@@ -23,6 +23,10 @@
       "types": "./src/wsConnectAuth.ts",
       "import": "./src/wsConnectAuth.ts"
     },
+    "./wsConnectVault": {
+      "types": "./src/wsConnectVault.ts",
+      "import": "./src/wsConnectVault.ts"
+    },
     "./relay": {
       "types": "./src/relay.ts",
       "import": "./src/relay.ts"
