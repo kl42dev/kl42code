@@ -1216,12 +1216,33 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             );
       const protectedSubpaths =
         canonicalCwd === undefined ? [] : internalPathGuard!.protectedSubpathsWithin(canonicalCwd);
-      const protectedGlobs =
+      const rawProtectedGlobs =
         canonicalCwd === undefined
           ? []
           : internalPathGuard!
               .gitExcludePathspecsWithin(canonicalCwd)
               .filter((spec) => spec.startsWith(":(glob,exclude)"));
+      const globDirProbe = (spec: string): string | null => {
+        const pattern = spec.slice(":(glob,exclude)".length);
+        const slashIndex = pattern.lastIndexOf("/");
+        return slashIndex === -1 ? null : `${pattern.slice(0, slashIndex)}/`;
+      };
+      const globDirProbes = [
+        ...new Set(
+          rawProtectedGlobs.flatMap((spec) => {
+            const dir = globDirProbe(spec);
+            return dir === null ? [] : [dir];
+          }),
+        ),
+      ];
+      const unignoredGlobDirs =
+        globDirProbes.length === 0
+          ? new Set<string>()
+          : new Set(yield* filterIgnoredPaths(input.cwd, globDirProbes));
+      const protectedGlobs = rawProtectedGlobs.filter((spec) => {
+        const dir = globDirProbe(spec);
+        return dir === null || unignoredGlobDirs.has(dir);
+      });
       const combinedExcludePaths =
         protectedSubpaths.length === 0
           ? input.excludePaths

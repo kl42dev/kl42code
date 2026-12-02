@@ -3123,16 +3123,119 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return pathspecFromFileSupported;
   });
 
+  const toTopLevelExcludePathspec = (spec: string): string => {
+    if (spec.startsWith(":(exclude,literal)")) {
+      return `:(top,exclude,literal)${spec.slice(":(exclude,literal)".length)}`;
+    }
+    if (spec.startsWith(":(glob,exclude)")) {
+      return `:(top,glob,exclude)${spec.slice(":(glob,exclude)".length)}`;
+    }
+    return spec;
+  };
+
+  const protectedCommitExcludesForWorkTree = Effect.fn(
+    "GitVcsDriver.protectedCommitExcludesForWorkTree",
+  )(function* (cwd: string, knownTopLevel?: string) {
+    const rawTopLevel =
+      knownTopLevel ??
+      (yield* runGitStdout("GitVcsDriver.protectedExcludes.topLevel", cwd, [
+        "rev-parse",
+        "--show-toplevel",
+      ]).pipe(
+        Effect.map((stdout) => stdout.trim()),
+        Effect.orElseSucceed(() => cwd),
+      ));
+    const workTreeRoot = rawTopLevel.length > 0 ? rawTopLevel : cwd;
+    const canonicalTop = yield* nativeRealPath(workTreeRoot).pipe(
+      Effect.orElseSucceed(() => path.resolve(workTreeRoot)),
+    );
+    const rawExcludes = internalPathGuard.gitExcludePathspecsWithin(canonicalTop);
+    if (rawExcludes.length === 0) {
+      return {
+        canonicalTop,
+        diffExcludes: [] as ReadonlyArray<string>,
+        addExcludes: [] as ReadonlyArray<string>,
+      };
+    }
+    const diffExcludes = rawExcludes.map(toTopLevelExcludePathspec);
+    const protectedSubpaths = internalPathGuard.protectedSubpathsWithin(canonicalTop);
+    const globSpecs = rawExcludes.filter((spec) => spec.startsWith(":(glob,exclude)"));
+    const globDirProbe = (spec: string): string | null => {
+      const pattern = spec.slice(":(glob,exclude)".length);
+      const slashIndex = pattern.lastIndexOf("/");
+      return slashIndex === -1 ? null : `${pattern.slice(0, slashIndex)}/`;
+    };
+    const ignoreProbes = [
+      ...new Set([
+        ...protectedSubpaths,
+        ...globSpecs.flatMap((spec) => {
+          const dir = globDirProbe(spec);
+          return dir === null ? [] : [dir];
+        }),
+      ]),
+    ];
+    const ignoredProbes = new Set<string>();
+    if (ignoreProbes.length > 0) {
+      // git add rejects pathspecs matching an ignored folder, and skips that folder anyway.
+      const checked = yield* executeGit(
+        "GitVcsDriver.protectedExcludes.checkIgnore",
+        workTreeRoot,
+        ["check-ignore", "--no-index", "-z", "--stdin"],
+        {
+          stdin: `${ignoreProbes.join("\0")}\0`,
+          allowNonZeroExit: true,
+          maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
+        },
+      ).pipe(Effect.orElseSucceed(() => undefined));
+      if (checked?.exitCode === 0) {
+        for (const ignored of splitNullSeparatedGitStdoutPaths(checked)) {
+          ignoredProbes.add(ignored);
+        }
+      }
+    }
+    const addExcludes = [
+      ...protectedSubpaths
+        .filter((subpath) => !ignoredProbes.has(subpath))
+        .map((subpath) => `:(top,exclude,literal)${subpath}`),
+      ...globSpecs
+        .filter((spec) => {
+          const dir = globDirProbe(spec);
+          return dir === null || !ignoredProbes.has(dir);
+        })
+        .map(toTopLevelExcludePathspec),
+    ];
+    return { canonicalTop, diffExcludes, addExcludes };
+  });
+
   const stageCommitChanges = Effect.fnUntraced(function* (
     cwd: string,
     filePaths?: readonly string[],
     env?: NodeJS.ProcessEnv,
+    precomputedExcludes?: {
+      readonly canonicalTop: string;
+      readonly diffExcludes: ReadonlyArray<string>;
+      readonly addExcludes: ReadonlyArray<string>;
+    },
   ) {
     const config = env
       ? ["-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never"]
       : [];
+    const protectedExcludes =
+      precomputedExcludes ?? (yield* protectedCommitExcludesForWorkTree(cwd));
+    const effectiveFilePaths =
+      filePaths && filePaths.length > 0 && protectedExcludes.diffExcludes.length > 0
+        ? filePaths.filter(
+            (file) =>
+              !internalPathGuard.isProtectedCanonicalPath(
+                path.resolve(protectedExcludes.canonicalTop, file),
+              ),
+          )
+        : filePaths;
     let preserveUnselectedConflicts = false;
     if (filePaths && filePaths.length > 0) {
+      if (effectiveFilePaths === undefined || effectiveFilePaths.length === 0) {
+        return undefined;
+      }
       if (env) {
         const head = yield* executeGit(
           "GitVcsDriver.prepareCommitContext.head",
@@ -3208,7 +3311,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             detail: `Cannot commit selected files during a ${operation}. Commit all files to finish the ${operation}.`,
           });
         }
-        const selectedFiles = new Set(filePaths);
+        const selectedFiles = new Set(effectiveFilePaths);
         const unmergedPaths = yield* runGitStdoutWithOptions(
           "GitVcsDriver.commit.unmergedPaths",
           cwd,
@@ -3224,7 +3327,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
       }
       // Status paths are repository-relative, while cwd can be a subdirectory.
-      const pathspecs = filePaths.map((file) => `:(top,literal)${file}`);
+      const pathspecs = effectiveFilePaths.map((file) => `:(top,literal)${file}`);
       const fromStdin = yield* supportsPathspecFromFile(cwd);
       yield* runGit(
         "GitVcsDriver.commit.addSelected",
@@ -3333,12 +3436,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       yield* runGit(
         "GitVcsDriver.commit.addAll",
         cwd,
-        [...config, "add", "-A"],
+        protectedExcludes.addExcludes.length === 0
+          ? [...config, "add", "-A"]
+          : [...config, "add", "-A", "--", ":(top)", ...protectedExcludes.addExcludes],
         env ? { env } : {},
       );
     }
-    return preserveUnselectedConflicts && filePaths
-      ? filePaths.map((file) => `:(top,literal)${file}`)
+    return preserveUnselectedConflicts && effectiveFilePaths
+      ? effectiveFilePaths.map((file) => `:(top,literal)${file}`)
       : undefined;
   });
 
@@ -3346,14 +3451,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     Effect.fn("prepareCommitContext")(function* (cwd, filePaths, options) {
       return yield* Effect.scoped(
         Effect.gen(function* () {
-          const [indexValue = "", objectsValue = ""] = (yield* runGitStdout(
+          const [indexValue = "", objectsValue = "", topLevelValue = ""] = (yield* runGitStdout(
             "GitVcsDriver.prepareCommitContext.gitPaths",
             cwd,
-            ["rev-parse", "--git-path", "index", "--git-path", "objects"],
+            ["rev-parse", "--git-path", "index", "--git-path", "objects", "--show-toplevel"],
           )).split("\n");
           // Git's relative paths use the physical cwd, even when the project uses a symlink.
-          const physicalCwd = yield* fileSystem.realPath(cwd);
+          const physicalCwd = yield* nativeRealPath(cwd);
           const indexPath = path.resolve(physicalCwd, indexValue.trim());
+          const protectedExcludes = yield* protectedCommitExcludesForWorkTree(
+            cwd,
+            topLevelValue.trim() || undefined,
+          );
           const directory = yield* fileSystem.makeTempDirectoryScoped({
             prefix: "t3code-commit-index-",
           });
@@ -3401,13 +3510,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               { env },
             );
           }
-          yield* stageCommitChanges(cwd, filePaths, env);
+          yield* stageCommitChanges(cwd, filePaths, env, protectedExcludes);
+          const diffExcludeArgs =
+            protectedExcludes.diffExcludes.length === 0
+              ? []
+              : ["--", ":(top)", ...protectedExcludes.diffExcludes];
 
           const stagedSummary = yield* runGitStdoutWithOptions(
             "GitVcsDriver.prepareCommitContext.stagedSummary",
             cwd,
             // cwd can be a subdirectory; diff.relative would hide changes outside it.
-            ["-c", "diff.relative=false", "diff", "--cached", "--name-status"],
+            ["-c", "diff.relative=false", "diff", "--cached", "--name-status", ...diffExcludeArgs],
             { env, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
           ).pipe(Effect.map((stdout) => stdout.trim()));
           if (stagedSummary.length === 0) {
@@ -3438,6 +3551,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "--cached",
               "--patch",
               "--minimal",
+              ...diffExcludeArgs,
             ],
             {
               env,

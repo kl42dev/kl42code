@@ -4813,7 +4813,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
     );
 
     it.effect(
-      "excludes protected roots lying inside a work tree from review preview and checkpoint capture",
+      "excludes protected roots lying inside a work tree from review preview, checkpoint capture, prepareCommitContext, and stage-all commit",
       () =>
         Effect.gen(function* () {
           const cwd = yield* makeTmpDir();
@@ -4852,7 +4852,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             (yield* fileSystem.exists(upperCwd).pipe(Effect.orElseSucceed(() => false)));
           const reviewCwds = hasCaseVariantCwd ? [cwd, upperCwd] : [cwd];
           for (const targetCwd of reviewCwds) {
-            const { previewFiles, stagedFiles } = yield* Effect.gen(function* () {
+            const { previewFiles, stagedFiles, commitContext } = yield* Effect.gen(function* () {
               const driver = yield* GitVcsDriver.GitVcsDriver;
               const vcsDriver = yield* GitVcsDriver.makeVcsDriverShape();
 
@@ -4880,7 +4880,11 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
                 .trim()
                 .split("\n")
                 .filter(Boolean);
-              return { previewFiles, stagedFiles };
+
+              // 3. prepareCommitContext (stage-all summary and commit-message patch) must exclude protected roots.
+              const commitContext = yield* driver.prepareCommitContext(targetCwd);
+
+              return { previewFiles, stagedFiles, commitContext };
             }).pipe(Effect.provide(nestedLayer));
 
             assert.include(previewFiles, "visible.txt");
@@ -4893,7 +4897,58 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
               stagedFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
               `unexpected protected files in checkpoint tree (${targetCwd}): ${stagedFiles.join(", ")}`,
             );
+            assert.isNotNull(commitContext);
+            assert.include(commitContext!.stagedSummary, "visible.txt");
+            assert.notInclude(commitContext!.stagedSummary, "secrets");
+            assert.notInclude(commitContext!.stagedSummary, ".sqlite");
+            assert.include(commitContext!.stagedPatch, "+visible");
+            assert.notInclude(commitContext!.stagedPatch, "UNIGNORED_WORKTREE_SECRET");
+            assert.notInclude(commitContext!.stagedPatch, "SQLITE_BYTES");
           }
+
+          // 4. Stage-all commit must exclude protected roots and state files while committing ordinary files.
+          const committedFiles = yield* Effect.gen(function* () {
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            yield* driver.commit(cwd, "feat: add visible file", "", { stage: {} });
+            return (yield* git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"]))
+              .trim()
+              .split("\n")
+              .filter(Boolean);
+          }).pipe(Effect.provide(nestedLayer));
+          assert.include(committedFiles, "visible.txt");
+          assert.isFalse(
+            committedFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
+            `unexpected protected files in committed tree: ${committedFiles.join(", ")}`,
+          );
+
+          // 5. Same stage-all prepareCommitContext, commit, and checkpoint capture succeed cleanly when .t3-live/ is gitignored.
+          yield* fileSystem.writeFileString(pathService.join(cwd, ".gitignore"), "/.t3-live/\n");
+          yield* fileSystem.writeFileString(pathService.join(cwd, "visible2.txt"), "visible2\n");
+          const ignoredCommitFiles = yield* Effect.gen(function* () {
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            const vcsDriver = yield* GitVcsDriver.makeVcsDriverShape();
+            const context = yield* driver.prepareCommitContext(cwd);
+            assert.isNotNull(context);
+            assert.include(context!.stagedSummary, "visible2.txt");
+            assert.notInclude(context!.stagedPatch, "UNIGNORED_WORKTREE_SECRET");
+            const ignoredCheckpointRef = CheckpointRef.make(
+              "refs/t3/checkpoints/test-l2-f-ignored",
+            );
+            yield* vcsDriver.checkpoints.captureCheckpoint({
+              cwd,
+              checkpointRef: ignoredCheckpointRef,
+            });
+            yield* driver.commit(cwd, "feat: add second visible file", "", { stage: {} });
+            return (yield* git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"]))
+              .trim()
+              .split("\n")
+              .filter(Boolean);
+          }).pipe(Effect.provide(nestedLayer));
+          assert.include(ignoredCommitFiles, "visible2.txt");
+          assert.isFalse(
+            ignoredCommitFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
+            `unexpected protected files after gitignored commit: ${ignoredCommitFiles.join(", ")}`,
+          );
         }),
     );
 
