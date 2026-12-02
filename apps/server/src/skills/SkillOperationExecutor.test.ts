@@ -4042,3 +4042,271 @@ describe("SkillOperationExecutor", () => {
     }).pipe(Effect.provide(runLayer)),
   );
 });
+
+const callerReadReviewContext = {
+  environmentId: ENV_ID,
+  sessionId: SESSION_1,
+  authority: "ordinary",
+  scopes: FULL_SCOPES,
+  operationClass: "filesystem",
+} as const;
+
+const callerReadRequest = (reviewId: Reviews.SkillOperationReview["reviewId"], key: string) => ({
+  session: ordinarySession(),
+  environmentId: ENV_ID,
+  reviewId,
+  requestId: SkillOperationRequestId.make(key),
+  operationClass: "filesystem" as const,
+  direction: "forward" as const,
+  seal: () => Effect.succeed(makeSimplePlan()),
+});
+
+const callerReadOutcome = (
+  exit: Exit.Exit<Executor.SkillOperationExecuteResult, Executor.SkillOperationExecutorError>,
+) =>
+  Exit.isSuccess(exit) ? exit.value.receipt + ":" + exit.value.operation.status : failReason(exit);
+
+describe("SkillOperationExecutor caller reads answer from what they read (R-59, R-60)", () => {
+  it.effect.each(["evicted", "replaced"] as const)(
+    "keeps a read pending receipt when the real journal row is %s",
+    (refreshOrder) =>
+      Effect.gen(function* () {
+        const firstReadStarted = Deferred.makeUnsafe<void>();
+        const allowRead = yield* makeGate();
+        const pendingRead = Deferred.makeUnsafe<Executor.SkillJournalOperation>();
+        const deliverPending = yield* makeGate();
+        const refreshStarted = Deferred.makeUnsafe<void>();
+        const allowRefresh = yield* makeGate();
+        const refreshResult = Deferred.makeUnsafe<Executor.SkillJournalOperation | undefined>();
+        const stepStarted = Deferred.makeUnsafe<void>();
+        const allowStep = yield* makeGate();
+        const requestId = SkillOperationRequestId.make("caller-read-pending-" + refreshOrder);
+        let readerId: number | undefined;
+        let readerReads = 0;
+        const harness = yield* makeHarness({
+          wrapJournal: (journal) => ({
+            ...journal,
+            findByRequest: (sessionId, key) => {
+              const lookup = journal.findByRequest(sessionId, key);
+              if (key !== requestId) return lookup;
+              return Effect.withFiber((fiber) => {
+                if (fiber.id !== readerId) return lookup;
+                readerReads += 1;
+                if (readerReads === 1) {
+                  return Deferred.succeed(firstReadStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(allowRead)),
+                    Effect.andThen(lookup),
+                    Effect.tap((row) => {
+                      assert.isDefined(row);
+                      return Deferred.succeed(pendingRead, row).pipe(
+                        Effect.andThen(Deferred.await(deliverPending)),
+                      );
+                    }),
+                  );
+                }
+                if (readerReads === 2) {
+                  return Deferred.succeed(refreshStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(allowRefresh)),
+                    Effect.andThen(lookup),
+                    Effect.tap((row) => Deferred.succeed(refreshResult, row)),
+                  );
+                }
+                return lookup;
+              });
+            },
+          }),
+        });
+        yield* harness.executor.classifyOnStart();
+        const review = yield* issueReview(harness.reviews);
+        const request = callerReadRequest(review.reviewId, requestId);
+        const reader = yield* Effect.forkScoped(
+          Effect.withFiber((fiber) => {
+            readerId = fiber.id;
+            return harness.executor.execute(request);
+          }),
+        );
+        yield* Deferred.await(firstReadStarted);
+        const owner = yield* Effect.forkScoped(
+          harness.executor.execute({
+            ...request,
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  steps: [
+                    {
+                      preimage: "pre",
+                      postimage: "post",
+                      undo: null,
+                      run: () =>
+                        Deferred.succeed(stepStarted, undefined).pipe(
+                          Effect.andThen(Deferred.await(allowStep)),
+                          Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                        ),
+                    },
+                  ],
+                }),
+              ),
+          }),
+        );
+        yield* Deferred.await(stepStarted);
+        yield* Deferred.succeed(allowRead, undefined);
+        const snapshot = yield* Deferred.await(pendingRead);
+        assert.strictEqual(snapshot.status, "pending");
+        yield* Deferred.succeed(allowStep, undefined);
+        const applied = yield* Fiber.join(owner);
+        assert.strictEqual(applied.operation.status, "applied");
+        assert.strictEqual(applied.operation.opId, snapshot.opId);
+
+        yield* Deferred.succeed(deliverPending, undefined);
+        yield* Deferred.await(refreshStarted);
+        yield* TestClock.adjust(
+          refreshOrder === "evicted" ? Duration.days(31) : Duration.millis(1),
+        );
+        const newerOperations = refreshOrder === "evicted" ? 1 : 100;
+        for (let index = 0; index < newerOperations; index += 1) {
+          const otherReview = yield* issueReview(harness.reviews);
+          const other = yield* harness.executor.execute(
+            callerReadRequest(otherReview.reviewId, "caller-read-prune-" + index),
+          );
+          assert.strictEqual(other.operation.status, "applied");
+        }
+        assert.isUndefined(yield* harness.journal.findByRequest(SESSION_1, requestId));
+
+        let replacementId: string | undefined;
+        if (refreshOrder === "replaced") {
+          const replacementReview = yield* issueReview(harness.reviews);
+          const replacement = yield* harness.executor.execute(
+            callerReadRequest(replacementReview.reviewId, requestId),
+          );
+          assert.strictEqual(replacement.operation.status, "applied");
+          replacementId = replacement.operation.opId;
+          assert.notStrictEqual(replacementId, snapshot.opId);
+        }
+
+        yield* Deferred.succeed(allowRefresh, undefined);
+        assert.strictEqual((yield* Deferred.await(refreshResult))?.opId, replacementId);
+        const readerExit = yield* Fiber.await(reader);
+        assert.strictEqual(callerReadOutcome(readerExit), "existing:pending");
+        if (Exit.isSuccess(readerExit)) {
+          assert.strictEqual(readerExit.value.operation.opId, snapshot.opId);
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect("never answers busy when the only owner was exact and failed before claim", () =>
+    Effect.gen(function* () {
+      const cut = makeProbeScheduler();
+      const peeked = Deferred.makeUnsafe<void>();
+      const deliverPeek = yield* makeGate();
+      const ownerInLookup = Deferred.makeUnsafe<void>();
+      const failOwnerLookup = yield* makeGate();
+      const requestId = SkillOperationRequestId.make("caller-read-exact-owner-failed");
+      let callerId: number | undefined;
+      let peekDelivery: unknown;
+      let deliveringPeek = false;
+      let reads = 0;
+      let peeks = 0;
+      let seals = 0;
+      yield* Effect.addFinalizer(() => cut.release);
+
+      const tracer = Tracer.make({
+        span: Tracer.nativeTracer.span,
+        context(primitive, fiber) {
+          const next = primitive["~effect/Effect/evaluate"](fiber);
+          if (fiber.id === callerId) {
+            if (primitive === peekDelivery) deliveringPeek = true;
+            const nextOperation = (Object(next) as { readonly _op?: string })._op;
+            if (deliveringPeek && nextOperation !== "Success") {
+              deliveringPeek = false;
+              cut.armNextYield(fiber.id);
+            }
+          }
+          return next;
+        },
+      });
+
+      const harness = yield* makeHarness({
+        wrapReviews: (reviews) => ({
+          ...reviews,
+          peek: (id, context) => {
+            const peek = reviews.peek(id, context);
+            if (++peeks !== 1) return peek;
+            return peek.pipe(
+              Effect.flatMap((review) => {
+                const delivery = Effect.sync(() => review);
+                peekDelivery = delivery;
+                return Deferred.succeed(peeked, undefined).pipe(
+                  Effect.andThen(Deferred.await(deliverPeek)),
+                  Effect.andThen(delivery),
+                );
+              }),
+            );
+          },
+        }),
+        wrapJournal: (journal) => ({
+          ...journal,
+          findByRequest: (sessionId, key) => {
+            const read = journal.findByRequest(sessionId, key);
+            if (key !== requestId || ++reads !== 3) return read;
+            return Deferred.succeed(ownerInLookup, undefined).pipe(
+              Effect.andThen(Deferred.await(failOwnerLookup)),
+              Effect.andThen(Effect.fail(sqlFailure("owner lookup unavailable"))),
+            );
+          },
+        }),
+      });
+      yield* harness.executor.classifyOnStart();
+      const review = yield* issueReview(harness.reviews);
+      const request = {
+        ...callerReadRequest(review.reviewId, requestId),
+        seal: () =>
+          Effect.sync(() => {
+            seals += 1;
+            return makeSimplePlan();
+          }),
+      };
+
+      const caller = yield* Effect.forkScoped(
+        Effect.withFiber((fiber) => {
+          callerId = fiber.id;
+          return harness.executor.execute(request);
+        }).pipe(
+          Effect.provideService(Tracer.Tracer, tracer),
+          Effect.provideService(Scheduler.Scheduler, cut.scheduler),
+        ),
+      );
+      yield* Deferred.await(peeked);
+      const first = yield* Effect.forkScoped(harness.executor.execute(request));
+      yield* Deferred.await(ownerInLookup);
+      yield* Deferred.succeed(deliverPeek, undefined);
+      assert.isTrue(
+        yield* Effect.raceFirst(
+          Deferred.await(cut.paused).pipe(Effect.as(true)),
+          Fiber.await(caller).pipe(Effect.as(false)),
+        ),
+      );
+      yield* Deferred.succeed(failOwnerLookup, undefined);
+      assert.strictEqual(callerReadOutcome(yield* Fiber.await(first)), "storage-error");
+      assert.strictEqual(seals, 0);
+      assert.isUndefined(yield* harness.journal.findByRequest(SESSION_1, requestId));
+
+      yield* cut.release;
+      const callerOutcome = callerReadOutcome(yield* Fiber.await(caller));
+      const sealsBeforeRetry = seals;
+      assert.isNull(
+        (yield* harness.reviews.peek(review.reviewId, callerReadReviewContext)).claimedByRequestId,
+      );
+      assert.isUndefined(yield* harness.journal.findByRequest(SESSION_1, requestId));
+      const replay = yield* Effect.exit(harness.executor.execute(request));
+      assert.deepStrictEqual(
+        { callerOutcome, sealsBeforeRetry, retryOutcome: callerReadOutcome(replay), seals },
+        {
+          callerOutcome: "storage-error",
+          sealsBeforeRetry: 0,
+          retryOutcome: "reserved:applied",
+          seals: 1,
+        },
+      );
+    }).pipe(Effect.provide(runLayer)),
+  );
+});

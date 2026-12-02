@@ -636,11 +636,11 @@ const make = Effect.gen(function* () {
       if (liveMatch.kind === "exact") {
         return yield* awaitOwner(liveMatch.owner, false);
       }
+      // A receipt this call has read is its answer; only a fresher row of the same operation replaces it (R-59).
       const refreshed = yield* findOperationByRequest(context.request);
-      if (refreshed === undefined) {
-        return null;
+      if (refreshed !== undefined && refreshed.opId === existing.opId) {
+        return asExistingResult(refreshed);
       }
-      return yield* replayExistingOperation(refreshed, context.identity);
     }
     return asExistingResult(existing);
   });
@@ -876,7 +876,11 @@ const make = Effect.gen(function* () {
       return yield* peekResult.failure;
     }
 
-    if (activeOwner !== null) {
+    const matchAfterPeek = matchActiveOwner(context);
+    if (matchAfterPeek.kind === "exact") {
+      return yield* awaitOwner(matchAfterPeek.owner, false);
+    }
+    if (matchAfterPeek.kind === "occupied") {
       return yield* resolveOccupiedSlot(context);
     }
 
