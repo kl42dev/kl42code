@@ -184,6 +184,14 @@ function formatServiceStatus(
   if (!status.supported) {
     return "T3 Code service\n  Status: unavailable on this machine\n  Supported on: Linux with systemd, macOS with launchd, Windows with Task Scheduler";
   }
+  if (status.maintenanceReason !== undefined) {
+    return [
+      "T3 Code service",
+      `  Status: parked for maintenance (${status.maintenanceReason})`,
+      `  Logs: ${status.logPath}`,
+      `  Next: Resolve the reported condition, then run \`${commands.restart}\`.`,
+    ].join("\n");
+  }
   if (!status.installed) {
     return `T3 Code service\n  Status: not installed\n  Next: Run \`${commands.install}\`.`;
   }

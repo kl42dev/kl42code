@@ -254,6 +254,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       hint: "service restart",
       args: [],
     },
+    {
+      label: "a parked launcher",
+      status: { ...status, current: false, maintenanceReason: "database-image-changed" },
+      hint: "service restart",
+      args: [],
+    },
   ])("status of $label names its next step with --base-dir", (input) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -279,7 +285,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
           ),
         ),
       );
-      expect(lines.join("\n")).toContain(`\`${next.command}\``);
+      const output = lines.join("\n");
+      expect(output).toContain(`\`${next.command}\``);
+      if ("maintenanceReason" in input.status) {
+        expect(output).toContain("Status: parked for maintenance (database-image-changed)");
+        expect(output).not.toContain("needs an update or repair");
+      }
     }),
   );
 

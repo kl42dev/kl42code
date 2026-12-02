@@ -19,7 +19,10 @@ import { HttpClient } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 
-import { buildSanitizedChildEnv } from "../auth/secretStoreIsolation.testkit.ts";
+import {
+  acquireIsolatedHomeFixture,
+  buildSanitizedChildEnv,
+} from "../auth/secretStoreIsolation.testkit.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { serviceLauncherLockPath } from "../serviceLauncher.ts";
@@ -218,6 +221,8 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     failCommand: string | undefined;
     interruptCommand?: string;
     stateAfterStop?: string;
+    afterStop?: Effect.Effect<void>;
+    launcherProbe?: ProcessRunner.ProcessRunner["Service"]["run"];
     /** `undefined` makes `loginctl show-user` fail, as when logind does not know the user. */
     linger: string | undefined;
     managerReachable: boolean;
@@ -246,6 +251,34 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     run: Effect.fn("test.run_boot_service_command")(function* (
       input: ProcessRunner.ProcessRunInput,
     ) {
+      if (
+        input.args.includes("--secret-store-capabilities") &&
+        control.launcherProbe !== undefined
+      ) {
+        return yield* control.launcherProbe(input).pipe(Effect.orDie);
+      }
+      if (["secrets-store", "__service-preflight"].includes(input.args[0] ?? "")) {
+        const version = /versions[\\/]([^\\/]+)[\\/]/.exec(input.command)?.[1];
+        return {
+          stdout:
+            input.args[0] === "__service-preflight"
+              ? JSON.stringify({
+                  status: "ready",
+                  version,
+                  launcherProtocol: Number(
+                    input.args[input.args.indexOf("--launcher-protocol") + 1],
+                  ),
+                })
+              : "",
+          stderr: "",
+          code: ChildProcessSpawner.ExitCode(input.args[0] === "__service-preflight" ? 0 : 1),
+          timedOut: false,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          stdoutInvalidUtf8: false,
+          stderrInvalidUtf8: false,
+        };
+      }
       const command = `${input.command} ${input.args.join(" ")}`;
       commands.push(command);
       const marker = path.join(baseDir, "runtime", DESKTOP_UPDATE_RESTART_MARKER_FILE);
@@ -298,7 +331,10 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         command === "systemctl --user enable t3code.service" &&
         !(yield* fs.exists(path.join(managerUnitDir, "t3code.service")));
       // A timed-out stop may still stop the service.
-      if (command === "systemctl --user stop t3code.service") control.active = false;
+      if (command === "systemctl --user stop t3code.service") {
+        control.active = false;
+        if (control.afterStop !== undefined) yield* control.afterStop;
+      }
       if (
         control.stateAfterStop !== undefined &&
         (command === "systemctl --user stop t3code.service" ||
@@ -334,21 +370,26 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                     : "",
         stderr: "",
         code: ChildProcessSpawner.ExitCode(
-          taskMissing && input.args.includes("/HRESULT")
-            ? 0x80070002
-            : failed ||
-                taskMissing ||
-                unitOutsideManager ||
-                ((command === "systemctl --user show-environment" || input.command === "busctl") &&
-                  (!control.managerReachable ||
-                    (control.busNeedsRuntimeDir && input.env?.XDG_RUNTIME_DIR === undefined))) ||
-                (input.command === "loginctl" &&
-                  input.args[0] === "show-user" &&
-                  control.linger === undefined) ||
-                (input.args[1] === "is-active" && !control.active) ||
-                (input.args[1] === "is-enabled" && !control.enabled)
-              ? 1
-              : 0,
+          control.launcherProbe !== undefined &&
+            command.startsWith("launchctl print ") &&
+            !control.active
+            ? 113
+            : taskMissing && input.args.includes("/HRESULT")
+              ? 0x80070002
+              : failed ||
+                  taskMissing ||
+                  unitOutsideManager ||
+                  ((command === "systemctl --user show-environment" ||
+                    input.command === "busctl") &&
+                    (!control.managerReachable ||
+                      (control.busNeedsRuntimeDir && input.env?.XDG_RUNTIME_DIR === undefined))) ||
+                  (input.command === "loginctl" &&
+                    input.args[0] === "show-user" &&
+                    control.linger === undefined) ||
+                  (input.args[1] === "is-active" && !control.active) ||
+                  (input.args[1] === "is-enabled" && !control.enabled)
+                ? 1
+                : 0,
         ),
         timedOut: false,
         stdoutTruncated: false,
@@ -437,6 +478,102 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
 });
 
 it.layer(NodeServices.layer)("boot service install", (it) => {
+  it.effect(
+    "proves the stopped macOS unit's own launcher and its independent version witness",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-witness-");
+        const { service, fs, baseDir, runtime, control, makeService } =
+          yield* makeHarness("darwin");
+        const path = yield* Path.Path;
+        const direct = (version: string) => `#!${process.execPath}
+const fs = require("node:fs");
+console.log(JSON.stringify({ secretStoreGuard: 1, executablePath: fs.realpathSync.native(process.argv[1]) }));
+// fixture version ${version}
+`;
+        yield* fs.writeFileString(runtime.entryPath, direct("1.2.3"));
+        yield* fs.chmod(runtime.entryPath, 0o755);
+        const plan = yield* service.install();
+        control.active = false;
+        const nodeRunner = yield* ProcessRunner.ProcessRunner.pipe(
+          Effect.provide(ProcessRunner.layer),
+        );
+        control.launcherProbe = (input) =>
+          nodeRunner.run({ ...input, env: fixture.childEnv(), extendEnv: false });
+
+        const launcher = serviceLauncherPaths(path, baseDir);
+        yield* makeService(undefined, "1.2.4");
+        const selectedRuntime = pinnedRuntimePaths(path, baseDir, "1.2.4", "darwin");
+        yield* fs.writeFileString(selectedRuntime.entryPath, direct("1.2.4"));
+        yield* fs.chmod(selectedRuntime.entryPath, 0o755);
+        const proof = yield* service.assertStoppedForMaintenance;
+        expect(proof).toMatchObject({
+          launcherPath: yield* fs.realPath(plan.program[0]!),
+          activeVersion: "1.2.3",
+        });
+
+        yield* fs.writeFileString(launcher.versionPath, "1.2.4\n");
+        expect((yield* service.assertStoppedForMaintenance.pipe(Effect.flip)).message).toContain(
+          "install witness",
+        );
+        yield* fs.writeFileString(launcher.versionPath, "1.2.3\n");
+
+        yield* fs.writeFileString(
+          launcher.entryPath,
+          `#!${process.execPath}
+const child = require("node:child_process").spawnSync(${JSON.stringify(selectedRuntime.entryPath)}, process.argv.slice(2), { stdio: "inherit" });
+process.exit(child.status ?? 1);
+`,
+        );
+        expect((yield* service.assertStoppedForMaintenance.pipe(Effect.flip)).message).toContain(
+          "own executable",
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    "install",
+    "deferred install",
+    "restart",
+    "systemd handoff",
+    "after stop",
+  ] as const)("leaves selection and unit untouched when a fenced home refuses %s", (operation) =>
+    Effect.gen(function* () {
+      const { service, fs, baseDir, statePath, commands, makeService, control } =
+        yield* makeHarness();
+      const path = yield* Path.Path;
+      const plan = yield* service.install();
+      const state = yield* fs.readFileString(statePath);
+      const unit = yield* fs.readFileString(plan.unitPath);
+      const fence = path.join(baseDir, "userdata", "secret-store-layout.json.next");
+      const newer = yield* makeService(
+        undefined,
+        "1.2.4",
+        baseDir,
+        operation === "systemd handoff",
+      );
+      if (operation === "after stop") {
+        control.afterStop = fs.writeFileString(fence, "maintenance fence").pipe(Effect.orDie);
+      } else {
+        yield* fs.writeFileString(fence, "maintenance fence");
+      }
+      commands.length = 0;
+      const result =
+        operation === "restart"
+          ? yield* newer.restart.pipe(Effect.exit)
+          : yield* newer.install({ start: operation !== "deferred install" }).pipe(Effect.exit);
+
+      expect(result._tag).toBe("Failure");
+      expect(yield* fs.readFileString(statePath)).toBe(state);
+      expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
+      expect(
+        commands.filter((command) =>
+          /^systemd-run |^systemctl --user (stop|restart|enable)/.test(command),
+        ),
+      ).toEqual(operation === "after stop" ? ["systemctl --user stop t3code.service"] : []);
+      if (operation === "after stop") expect(control.active).toBe(false);
+    }),
+  );
   it.effect(
     "marks immediate and deferred service restarts without blocking on a marker error",
     () =>
@@ -1087,12 +1224,17 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           }),
         );
         const rejection = path.join(plan.baseDir, "rejected-update");
-        const databasePath = path.join(plan.baseDir, "state.sqlite");
+        const databasePath = path.join(plan.baseDir, "userdata", "statev2.sqlite");
         yield* fs.writeFileString(databasePath, "database");
         yield* fs.writeFileString(
           runtime.entryPath,
           `#!${process.execPath}
 import { writeFileSync } from "node:fs";
+if (process.argv[2] === "secrets-store") process.exit(1);
+if (process.argv[2] === "__service-preflight") {
+  console.log(JSON.stringify({ status: "ready", version: "1.2.3", launcherProtocol: Number(process.argv[process.argv.indexOf("--launcher-protocol") + 1]) }));
+  process.exit(0);
+}
 process.on("message", message => {
   if (message === "request-update") process.send({ type: "request-update", targetVersion: "1.2.5", dbPath: ${JSON.stringify(databasePath)} });
   if (message.type === "update-rejected") {
@@ -1181,7 +1323,7 @@ process.disconnect();
           ]),
         );
         leaseObserver.contended = (destination) => {
-          if (destination === plan.unitPath + ".selection-lock") milestone.resolve();
+          if (destination === statePath + ".selection-lock") milestone.resolve();
         };
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
@@ -1191,7 +1333,7 @@ process.disconnect();
         const installing = yield* newer
           .install({ start: false })
           .pipe(Effect.ensuring(Effect.sync(() => milestone.resolve())), Effect.forkChild);
-        // Resume the launcher once the installer contends for the unit lease, or once an
+        // Resume the launcher once the installer contends for the selection lease, or once an
         // uncoordinated installer has finished, which makes the stale snapshot win.
         yield* Effect.promise(() => milestone.promise);
         child.send("resume");
@@ -1216,23 +1358,25 @@ process.disconnect();
       }),
   );
 
-  it.effect("install with start=false keeps the marker when a later write fails", () =>
-    Effect.gen(function* () {
-      const { service, fs, statePath, makeService } = yield* makeHarness();
-      const path = yield* Path.Path;
-      yield* service.install();
-      const newer = yield* makeService(undefined, "1.2.4");
-      const unitPath = (yield* service.status).unitPath;
-      yield* fs.remove(unitPath);
-      yield* fs.makeDirectory(unitPath);
-      yield* fs.writeFileString(path.join(unitPath, "occupied"), "");
+  it.effect(
+    "install with start=false refuses an unreadable existing service definition before writing the marker",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, statePath, makeService } = yield* makeHarness();
+        const path = yield* Path.Path;
+        yield* service.install();
+        const newer = yield* makeService(undefined, "1.2.4");
+        const unitPath = (yield* service.status).unitPath;
+        yield* fs.remove(unitPath);
+        yield* fs.makeDirectory(unitPath);
+        yield* fs.writeFileString(path.join(unitPath, "occupied"), "");
 
-      const error = yield* newer.install({ start: false }).pipe(Effect.flip);
-      expect(error._tag).toBe("BootServiceInstallError");
-      expect(
-        yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),
-      ).toBe(true);
-    }),
+        const error = yield* newer.install({ start: false }).pipe(Effect.flip);
+        expect(error._tag).toBe("BootServiceInstallError");
+        expect(
+          yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),
+        ).toBe(false);
+      }),
   );
 
   it.effect("install with start=false refuses while a remote update is pending", () =>

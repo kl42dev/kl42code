@@ -156,6 +156,30 @@ layout lock ignore. Before running destructive maintenance, stop the background
 service and desktop app for that home and use the same build for the CLI, the
 backup command, and the service launcher.
 
+For a managed home, settle any pending update or deferred restart before
+maintenance. Confirm the installed unit points to a guard-capable launcher and
+keep the previous complete runtime available. On macOS, the installed launcher
+copy under `runtime/launcher` has its own version witness. A remote update can
+change the selected runtime without replacing that copy. For a Desktop-managed
+home, quit Desktop and retain the previous app bundle. Check its bundled server
+entry directly when qualifying it for rollback.
+
+Before copying or replacing SQLite during a service trial, the launcher checks
+the live layout and both journals and checks the exact candidate and fallback
+builds against the database each would use. An admitted archive restore changes
+the physical database image identity, even when it preserves the environment
+identity. A leftover trial snapshot from before the restore cannot replace the
+restored image.
+
+If `t3 service status` reports **parked for maintenance**, the launcher is still
+running and its server is stopped. Check the service log for the refusal.
+Preserve any snapshot under `runtime/db-backup` and the pending selection while
+investigating. A `database-image-changed` result ends that update and retains its
+snapshot for inspection. A snapshot from an older launcher without an image
+binding requires offline inspection before recovery. Resolve the condition and
+explicitly restart the service. Start Desktop again only after maintenance is
+complete.
+
 - **Move or recover the original.** Restore without `--new-identity` to keep the
   environment ID, link keys, and access state. The restored copy is the original
   environment. Keep the old copy stopped from cutover onward. Start at most one
