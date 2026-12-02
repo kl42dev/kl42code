@@ -78,7 +78,6 @@ import {
   type OrchestrationV2DelegatedCompletionDelivery,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
-  type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
@@ -121,6 +120,12 @@ import {
   isHumanRescueComposerPrompt,
 } from "./ContextRescueComposer.ts";
 import * as ContextRescueStore from "./ContextRescueStore.ts";
+import {
+  preparedRunFailureEvents,
+  preparedRunState,
+  WORKSPACE_PREPARATION_INPUT,
+  WORKSPACE_PREPARATION_INTERRUPTED_MESSAGE,
+} from "./PreparedRunEvents.ts";
 import { contextRescuePhaseBlocksQueue, rescuePromptMatches } from "./ContextRescueRecord.ts";
 import {
   addQueueHold,
@@ -1213,82 +1218,8 @@ function delegatedTasksStopEffect(command: {
   };
 }
 
-const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
-export const WORKSPACE_PREPARATION_INTERRUPTED_MESSAGE = "Workspace preparation interrupted";
 const RUNTIME_REQUEST_DELIVERY_FAILED_MESSAGE =
   "T3 Code could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.";
-
-function preparedRunState(
-  runId: RunId,
-  projection: Pick<
-    OrchestrationV2ThreadProjection,
-    "runs" | "attempts" | "nodes" | "providerThreads" | "turnItems"
-  >,
-  expectedStatus: "preparing" | "failed" = "preparing",
-) {
-  const run = projection.runs.find((candidate) => candidate.id === runId);
-  if (run?.status !== expectedStatus) return null;
-  const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
-  const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
-  const providerThread = projection.providerThreads.find(
-    (candidate) => candidate.id === run.providerThreadId,
-  );
-  const preparationItem = projection.turnItems.find(
-    (candidate) =>
-      candidate.runId === runId &&
-      candidate.type === "command_execution" &&
-      candidate.input === WORKSPACE_PREPARATION_INPUT,
-  );
-  return attempt && rootNode && providerThread && preparationItem?.type === "command_execution"
-    ? { run, attempt, rootNode, providerThread, preparationItem }
-    : null;
-}
-
-export function preparedRunFailureEvents(
-  runId: RunId,
-  projection: Parameters<typeof preparedRunState>[1],
-  failure: OrchestrationV2ProviderFailure,
-  now: DateTime.Utc,
-) {
-  const state = preparedRunState(runId, projection);
-  if (state === null) return null;
-  const { run, attempt, rootNode, providerThread, preparationItem } = state;
-  const identity = { threadId: run.threadId, runId, nodeId: rootNode.id };
-  const scope = { ...identity, providerInstanceId: run.providerInstanceId, occurredAt: now };
-  const failed = { status: "failed", completedAt: now } as const;
-  const itemFailure = { ...failed, title: "Workspace preparation failed", updatedAt: now };
-  return [
-    { ...scope, type: "run-attempt.updated", payload: { ...attempt, ...failed } },
-    { ...scope, type: "node.updated", payload: { ...rootNode, ...failed } },
-    {
-      ...scope,
-      type: "turn-item.updated",
-      payload: { ...preparationItem, ...itemFailure, output: failure.message, exitCode: 1 },
-    },
-    {
-      ...scope,
-      type: "turn-item.updated",
-      payload: {
-        ...identity,
-        ...itemFailure,
-        id: IdAllocator.derive.turnItemFromProviderItem({
-          driver: providerThread.driver,
-          nativeItemId: `workspace-preparation-failure:${runId}`,
-        }),
-        providerThreadId: providerThread.id,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        // EventSink allocates the real position.
-        ordinal: 0,
-        startedAt: now,
-        type: "error",
-        failure: { ...failure, code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE },
-      },
-    },
-    { ...scope, type: "run.updated", payload: { ...run, ...failed } },
-  ] as const satisfies ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">>;
-}
 
 function withoutPreparationResult(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>,
@@ -3994,11 +3925,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failedRun && failedRunId !== undefined && failedRun.id === failedRunId
           ? latestRootProviderFailure(failedRun, projection.turnItems)?.class
           : undefined;
+      const endedWithMissingWorktree =
+        endedRunId !== undefined &&
+        failedRun?.id === endedRunId &&
+        failedRun?.workspacePreparation?.type === "worktree" &&
+        projection.thread.worktreePath === null;
       const worktreeMissing =
-        (endedRunId !== undefined &&
-          failedRun?.id === endedRunId &&
-          failedRun.workspacePreparation?.type === "worktree" &&
-          projection.thread.worktreePath === null) ||
+        endedWithMissingWorktree ||
         orchestrationV2WorktreePending(projection.thread.worktreePath, projection.runs);
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       const projectOverride =
@@ -15352,12 +15285,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ["runs", "attempts", "nodes", "providerThreads", "turnItems"],
       { turnItemTypes: ["command_execution"], turnItemRunId: command.runId },
     );
-    const failed = preparedRunFailureEvents(
-      command.runId,
-      projection,
-      command.failure,
-      yield* DateTime.now,
-    );
+    const now = yield* DateTime.now;
+    const failed = preparedRunFailureEvents(command.runId, projection, command.failure, now);
     if (failed === null) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,

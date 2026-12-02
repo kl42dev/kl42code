@@ -27,7 +27,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { runUsesPiDurable } from "@t3tools/provider-pi-durable/server";
-import * as Orchestrator from "./Orchestrator.ts";
+import * as PreparedRunEvents from "./PreparedRunEvents.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { ThreadTaskStopStore, type ExactStopTargetKey } from "./ThreadTaskStopStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -729,13 +729,13 @@ export const make = Effect.gen(function* () {
       }
       for (const run of runs) {
         if (run.status === "preparing") {
-          const failure = Orchestrator.preparedRunFailureEvents(
+          const failure = PreparedRunEvents.preparedRunFailureEvents(
             run.id,
             projection,
             {
               class: "validation_error",
               code: null,
-              message: Orchestrator.WORKSPACE_PREPARATION_INTERRUPTED_MESSAGE,
+              message: PreparedRunEvents.WORKSPACE_PREPARATION_INTERRUPTED_MESSAGE,
               retryable: false,
             },
             now,
