@@ -555,6 +555,7 @@ export const evaluateUndoForOperation = Effect.fn("SkillSetup.evaluateUndo")(fun
   if (owned.ownedClaudeAlias !== null && owned.ownedClaude === null) {
     if (
       owned.expectedParents.claude === null ||
+      (proved.claude?.alias.kind === "case-conflict" && proved.claude.alias.scope === "parent") ||
       observation.claude.kind !== "directory" ||
       !matchesSerializedIdentity(observation.claude.identity, owned.expectedParents.claude)
     ) {
@@ -566,6 +567,9 @@ export const evaluateUndoForOperation = Effect.fn("SkillSetup.evaluateUndo")(fun
   if (owned.ownedClaudeAlias !== null) {
     if (
       owned.expectedParents.claude === null ||
+      proved.claude === null ||
+      proved.claude.alias.kind !== "untracked-match" ||
+      !matchesSerializedIdentity(proved.claude.alias.identity, owned.ownedClaudeAlias.identity) ||
       observation.claude.kind !== "directory" ||
       !matchesSerializedIdentity(observation.claude.identity, owned.expectedParents.claude) ||
       observation.claudeSkills.kind !== "link" ||
@@ -577,6 +581,7 @@ export const evaluateUndoForOperation = Effect.fn("SkillSetup.evaluateUndo")(fun
   }
   if (owned.ownedClaude !== null) {
     if (
+      (proved.claude?.alias.kind === "case-conflict" && proved.claude.alias.scope === "parent") ||
       observation.claude.kind !== "directory" ||
       !matchesSerializedIdentity(observation.claude.identity, owned.ownedClaude)
     ) {
@@ -788,6 +793,15 @@ export const sealUndoSetupPlan = Effect.fn("SkillSetup.applyUndoSetup.seal")(fun
               reason: "parent-changed",
             } satisfies Executor.SkillOperationStepResult;
           }
+          if (
+            fresh.claude.alias.kind !== "untracked-match" ||
+            !matchesSerializedIdentity(fresh.claude.alias.identity, spec.identity)
+          ) {
+            return {
+              kind: "conflict",
+              reason: "ownership-removed",
+            } satisfies Executor.SkillOperationStepResult;
+          }
           yield* deps.worker.removeSetupClaudeAlias(workerProof, parseIdentity(spec.claudeParent), {
             kind: "link",
             target: SKILL_SETUP_CLAUDE_ALIAS_TARGET,
@@ -803,6 +817,8 @@ export const sealUndoSetupPlan = Effect.fn("SkillSetup.applyUndoSetup.seal")(fun
           if (
             fresh.claude?.parent === null ||
             fresh.claude?.parent === undefined ||
+            (fresh.claude.alias.kind === "case-conflict" &&
+              fresh.claude.alias.scope === "parent") ||
             !matchesSerializedIdentity(fresh.claude.parent.identity, spec.identity)
           ) {
             return {

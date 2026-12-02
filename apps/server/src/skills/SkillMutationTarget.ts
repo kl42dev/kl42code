@@ -164,6 +164,11 @@ export type SetupClaudeAliasState =
       readonly kind: "wrong-type";
       readonly type: FileSystem.File.Info["type"];
       readonly identity: Identity;
+    }
+  | {
+      readonly kind: "case-conflict";
+      readonly scope: "parent" | "alias";
+      readonly identity: Identity;
     };
 
 export type SetupClaudeGitState =
@@ -605,6 +610,18 @@ const make = Effect.gen(function* () {
     alias: string,
   ) {
     if (owner.git.kind !== "owned") return yield* refuse("symlink");
+    const claudeParent = path.dirname(alias);
+    const canonicalParent = yield* realPath(claudeParent);
+    if (
+      path.dirname(canonicalParent) !== owner.root.path ||
+      path.basename(canonicalParent) !== ".claude"
+    ) {
+      return yield* refuse("symlink");
+    }
+    const parentEntries = yield* fs
+      .readDirectory(canonicalParent)
+      .pipe(Effect.mapError(() => refuse("symlink")));
+    if (!parentEntries.includes("skills")) return yield* refuse("symlink");
     const literal = yield* fs.readLink(alias).pipe(Effect.mapError(() => refuse("symlink")));
     if (literal !== CLAUDE_TARGET) return yield* refuse("symlink");
     const stdout = yield* readIndex(
@@ -829,31 +846,51 @@ const make = Effect.gen(function* () {
 
     let alias: SetupClaudeAliasState = { kind: "absent" };
     if (parent !== null) {
-      const aliasStat = yield* lstat(claudeSkillsPath);
-      if (aliasStat !== null) {
-        const aliasId = yield* identity(aliasStat);
-        if (aliasStat.type === "SymbolicLink") {
-          const literal = yield* fs
-            .readLink(claudeSkillsPath)
+      const canonicalParent = yield* realPath(claudePath);
+      if (path.dirname(canonicalParent) !== owner.root.path) {
+        return yield* refuse("changed");
+      }
+      const canonicalParentStat = yield* lstat(canonicalParent);
+      if (
+        canonicalParentStat?.type !== "Directory" ||
+        !sameIdentity(parent.identity, yield* identity(canonicalParentStat))
+      ) {
+        return yield* refuse("changed");
+      }
+      if (path.basename(canonicalParent) !== ".claude") {
+        alias = { kind: "case-conflict", scope: "parent", identity: parent.identity };
+      } else {
+        const aliasStat = yield* lstat(claudeSkillsPath);
+        if (aliasStat !== null) {
+          const aliasId = yield* identity(aliasStat);
+          const parentEntries = yield* fs
+            .readDirectory(parent.path)
             .pipe(Effect.mapError(() => refuse("changed")));
-          const recheck = yield* lstat(claudeSkillsPath);
-          if (
-            recheck?.type !== "SymbolicLink" ||
-            !sameIdentity(aliasId, yield* identity(recheck))
-          ) {
-            return yield* refuse("changed");
-          }
-          if (literal !== CLAUDE_TARGET) {
-            alias = { kind: "foreign-link", identity: aliasId, target: literal };
-          } else if (gitState.kind === "checked" && gitState.indexStatus === "matching-alias") {
-            alias = { kind: "tracked-match", identity: aliasId, target: CLAUDE_TARGET };
+          if (!parentEntries.includes("skills")) {
+            alias = { kind: "case-conflict", scope: "alias", identity: aliasId };
+          } else if (aliasStat.type === "SymbolicLink") {
+            const literal = yield* fs
+              .readLink(claudeSkillsPath)
+              .pipe(Effect.mapError(() => refuse("changed")));
+            const recheck = yield* lstat(claudeSkillsPath);
+            if (
+              recheck?.type !== "SymbolicLink" ||
+              !sameIdentity(aliasId, yield* identity(recheck))
+            ) {
+              return yield* refuse("changed");
+            }
+            if (literal !== CLAUDE_TARGET) {
+              alias = { kind: "foreign-link", identity: aliasId, target: literal };
+            } else if (gitState.kind === "checked" && gitState.indexStatus === "matching-alias") {
+              alias = { kind: "tracked-match", identity: aliasId, target: CLAUDE_TARGET };
+            } else {
+              alias = { kind: "untracked-match", identity: aliasId, target: CLAUDE_TARGET };
+            }
+          } else if (aliasStat.type === "Directory") {
+            alias = { kind: "conflict-directory", identity: aliasId };
           } else {
-            alias = { kind: "untracked-match", identity: aliasId, target: CLAUDE_TARGET };
+            alias = { kind: "wrong-type", type: aliasStat.type, identity: aliasId };
           }
-        } else if (aliasStat.type === "Directory") {
-          alias = { kind: "conflict-directory", identity: aliasId };
-        } else {
-          alias = { kind: "wrong-type", type: aliasStat.type, identity: aliasId };
         }
       }
     }

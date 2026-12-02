@@ -5,6 +5,43 @@ import * as Path from "effect/Path";
 
 import { VcsProcess } from "../vcs/VcsProcess.ts";
 
+const EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+const SKILL_GIT_SLOT_MAX_OUTPUT_BYTES = 8192;
+
+function splitValidatedRelativePath(relative: string): ReadonlyArray<string> | null {
+  if (relative.length === 0 || relative.includes("\0")) {
+    return null;
+  }
+  const segments = relative.split("/");
+  for (const segment of segments) {
+    if (segment.length === 0 || segment === "." || segment === "..") {
+      return null;
+    }
+  }
+  return segments;
+}
+
+function escapeGitGlobPathspec(value: string): string {
+  return value.replace(/[\\*?[\]]/gu, "\\$&");
+}
+
+function buildConflictPathspecQueries(
+  segments: ReadonlyArray<string>,
+): ReadonlyArray<ReadonlyArray<string>> {
+  const queries: Array<ReadonlyArray<string>> = [];
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const ancestor = segments.slice(0, index + 1).join("/");
+    queries.push([
+      `:(icase,top,literal)${ancestor}`,
+      `:(icase,top,exclude,glob)${escapeGitGlobPathspec(ancestor)}/**`,
+    ]);
+  }
+  const slot = segments.join("/");
+  queries.push([`:(icase,top,literal)${slot}`]);
+  return queries;
+}
+
 export const makeReadSkillGitIndex = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -14,6 +51,8 @@ export const makeReadSkillGitIndex = Effect.gen(function* () {
     git: { readonly repoRoot: string; readonly gitDir: string; readonly commonDir: string },
     relative: string,
   ) {
+    const segments = splitValidatedRelativePath(relative);
+    if (segments === null) return yield* Effect.fail("unreadable" as const);
     const index = path.join(git.gitDir, "index");
     const stat = yield* fs.lstat(index).pipe(
       Effect.catchIf(
@@ -25,41 +64,55 @@ export const makeReadSkillGitIndex = Effect.gen(function* () {
     if (stat === null) return "";
     if (stat.type !== "File") return yield* Effect.fail("unsafe-index" as const);
     // Git's shared-index mtime refresh on split-index reads is permitted.
-    const result = yield* vcs
-      .run({
-        operation: "SkillMutationTarget.readGitIndex",
-        command: "git",
-        cwd: git.repoRoot,
-        args: [
-          "-c",
-          "core.fsmonitor=false",
-          "-c",
-          `core.hooksPath=${nullDevice}`,
-          "--literal-pathspecs",
-          `--git-dir=${git.gitDir}`,
-          `--work-tree=${git.repoRoot}`,
-          "ls-files",
-          "--stage",
-          "-z",
-          "--",
-          relative,
-        ],
-        env: {
-          GIT_INDEX_FILE: index,
-          GIT_COMMON_DIR: git.commonDir,
-          GIT_OPTIONAL_LOCKS: "0",
-          GIT_NO_LAZY_FETCH: "1",
-          GIT_CONFIG_GLOBAL: nullDevice,
-          GIT_CONFIG_NOSYSTEM: "1",
-        },
-        timeoutMs: 5_000,
-        maxOutputBytes: 8192,
-        outputMode: "error",
-      })
-      .pipe(Effect.mapError(() => "unreadable" as const));
-    if (result.stdoutInvalidUtf8 || result.stdoutTruncated)
-      return yield* Effect.fail("unreadable" as const);
-    return result.stdout;
+    const queries = buildConflictPathspecQueries(segments);
+    const chunks: Array<string> = [];
+    let totalBytes = 0;
+    for (const pathspecs of queries) {
+      const result = yield* vcs
+        .run({
+          operation: "SkillMutationTarget.readGitIndex",
+          command: "git",
+          cwd: git.repoRoot,
+          args: [
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            `core.hooksPath=${nullDevice}`,
+            `--git-dir=${git.gitDir}`,
+            `--work-tree=${git.repoRoot}`,
+            "ls-files",
+            "--stage",
+            "-z",
+            "--",
+            ...pathspecs,
+          ],
+          env: {
+            GIT_INDEX_FILE: index,
+            GIT_COMMON_DIR: git.commonDir,
+            GIT_OPTIONAL_LOCKS: "0",
+            GIT_NO_LAZY_FETCH: "1",
+            GIT_CONFIG_GLOBAL: nullDevice,
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_LITERAL_PATHSPECS: undefined,
+            GIT_GLOB_PATHSPECS: undefined,
+            GIT_NOGLOB_PATHSPECS: undefined,
+            GIT_ICASE_PATHSPECS: undefined,
+          },
+          timeoutMs: 5_000,
+          maxOutputBytes: SKILL_GIT_SLOT_MAX_OUTPUT_BYTES,
+          outputMode: "error",
+        })
+        .pipe(Effect.mapError(() => "unreadable" as const));
+      if (result.stdoutInvalidUtf8 || result.stdoutTruncated)
+        return yield* Effect.fail("unreadable" as const);
+      if (result.stdout !== "" && !result.stdout.endsWith("\0"))
+        return yield* Effect.fail("unreadable" as const);
+      totalBytes += Buffer.byteLength(result.stdout, "utf8");
+      if (totalBytes > SKILL_GIT_SLOT_MAX_OUTPUT_BYTES)
+        return yield* Effect.fail("unreadable" as const);
+      if (result.stdout !== "") chunks.push(result.stdout);
+    }
+    return chunks.join("");
   });
 });
 
@@ -70,12 +123,13 @@ export const makeReadSkillGitHead = Effect.gen(function* () {
     git: SkillGitLocation,
     relative: string,
   ) {
+    const segments = splitValidatedRelativePath(relative);
+    if (segments === null) return yield* Effect.fail("unreadable" as const);
     const isolatedArgs = [
       "-c",
       "core.fsmonitor=false",
       "-c",
       `core.hooksPath=${nullDevice}`,
-      "--literal-pathspecs",
       `--git-dir=${git.gitDir}`,
       `--work-tree=${git.repoRoot}`,
     ];
@@ -85,6 +139,11 @@ export const makeReadSkillGitHead = Effect.gen(function* () {
       GIT_NO_LAZY_FETCH: "1",
       GIT_CONFIG_GLOBAL: nullDevice,
       GIT_CONFIG_NOSYSTEM: "1",
+      GIT_EXTERNAL_DIFF: undefined,
+      GIT_LITERAL_PATHSPECS: undefined,
+      GIT_GLOB_PATHSPECS: undefined,
+      GIT_NOGLOB_PATHSPECS: undefined,
+      GIT_ICASE_PATHSPECS: undefined,
     };
     const runIsolated = (args: ReadonlyArray<string>) =>
       vcs
@@ -96,34 +155,69 @@ export const makeReadSkillGitHead = Effect.gen(function* () {
           env: isolatedEnv,
           allowNonZeroExit: true,
           timeoutMs: 5_000,
-          maxOutputBytes: 8192,
+          maxOutputBytes: SKILL_GIT_SLOT_MAX_OUTPUT_BYTES,
           outputMode: "error",
         })
         .pipe(Effect.mapError(() => "unreadable" as const));
 
-    const result = yield* runIsolated(["ls-tree", "-z", "HEAD", "--", relative]);
-    if (result.stdoutInvalidUtf8 || result.stdoutTruncated) {
+    const headTreeResult = yield* runIsolated(["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]);
+    if (headTreeResult.stdoutInvalidUtf8 || headTreeResult.stdoutTruncated) {
       return yield* Effect.fail("unreadable" as const);
     }
-    if (result.exitCode === 0) {
-      return result.stdout;
+    if (headTreeResult.exitCode !== 0) {
+      const symbolicRef = yield* runIsolated(["symbolic-ref", "--quiet", "HEAD"]);
+      const headCommit = yield* runIsolated(["rev-parse", "--verify", "--quiet", "HEAD"]);
+      const isUnbornHead =
+        symbolicRef.exitCode === 0 &&
+        !symbolicRef.stdoutInvalidUtf8 &&
+        !symbolicRef.stdoutTruncated &&
+        symbolicRef.stdout.trim().startsWith("refs/") &&
+        headCommit.exitCode === 1 &&
+        !headCommit.stdoutInvalidUtf8 &&
+        !headCommit.stdoutTruncated &&
+        headCommit.stdout === "" &&
+        headCommit.stderr === "";
+      if (isUnbornHead) {
+        return "";
+      }
+      return yield* Effect.fail("unreadable" as const);
     }
-    const symbolicRef = yield* runIsolated(["symbolic-ref", "--quiet", "HEAD"]);
-    const headCommit = yield* runIsolated(["rev-parse", "--verify", "--quiet", "HEAD"]);
-    const isUnbornHead =
-      symbolicRef.exitCode === 0 &&
-      !symbolicRef.stdoutInvalidUtf8 &&
-      !symbolicRef.stdoutTruncated &&
-      symbolicRef.stdout.trim().startsWith("refs/") &&
-      headCommit.exitCode === 1 &&
-      !headCommit.stdoutInvalidUtf8 &&
-      !headCommit.stdoutTruncated &&
-      headCommit.stdout === "" &&
-      headCommit.stderr === "";
-    if (isUnbornHead) {
-      return "";
+    const headTree = headTreeResult.stdout.trim();
+    if (!/^([0-9a-f]{40}|[0-9a-f]{64})$/u.test(headTree)) {
+      return yield* Effect.fail("unreadable" as const);
     }
-    return yield* Effect.fail("unreadable" as const);
+    const emptyTree = headTree.length === 40 ? EMPTY_TREE_SHA1 : EMPTY_TREE_SHA256;
+    const queries = buildConflictPathspecQueries(segments);
+    const chunks: Array<string> = [];
+    let totalBytes = 0;
+    for (const pathspecs of queries) {
+      const result = yield* runIsolated([
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "-r",
+        "-z",
+        emptyTree,
+        headTree,
+        "--",
+        ...pathspecs,
+      ]);
+      if (result.exitCode !== 0 || result.stdoutInvalidUtf8 || result.stdoutTruncated) {
+        return yield* Effect.fail("unreadable" as const);
+      }
+      if (result.stdout !== "" && !result.stdout.endsWith("\0")) {
+        return yield* Effect.fail("unreadable" as const);
+      }
+      totalBytes += Buffer.byteLength(result.stdout, "utf8");
+      if (totalBytes > SKILL_GIT_SLOT_MAX_OUTPUT_BYTES) {
+        return yield* Effect.fail("unreadable" as const);
+      }
+      if (result.stdout !== "") chunks.push(result.stdout);
+    }
+    return chunks.join("");
   });
 });
 

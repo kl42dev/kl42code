@@ -491,4 +491,138 @@ describe("skillSetupForward", () => {
         }
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "refuses staged or committed ancestor conflicts and case-variant aliases while allowing unrelated tracked siblings under .claude",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+        const registeredDestination = {
+          kind: "registered",
+          projectId: PRIMARY_PROJECT_ID,
+        } as const;
+
+        type GitSlotConflictCase = {
+          readonly name: string;
+          readonly setupState: (repository: string) => void;
+          readonly expectedReason: SetupRefusalReason;
+        };
+
+        const conflictTable: ReadonlyArray<GitSlotConflictCase> = [
+          {
+            name: "staged-file-at-claude-parent-removed-from-worktree",
+            setupState: (repository) => {
+              NodeFS.writeFileSync(`${repository}/.claude`, "ancestor file");
+              runFixtureGit(repository, "add", "--", ".claude");
+              NodeFS.unlinkSync(`${repository}/.claude`);
+            },
+            expectedReason: "claude-staged-conflict",
+          },
+          {
+            name: "committed-file-at-claude-parent-staged-deleted",
+            setupState: (repository) => {
+              NodeFS.writeFileSync(`${repository}/.claude`, "ancestor file");
+              runFixtureGit(repository, "add", "--", ".claude");
+              runFixtureGit(repository, "commit", "-qm", "Commit file at .claude");
+              runFixtureGit(repository, "rm", "-q", "--", ".claude");
+            },
+            expectedReason: "claude-staged-conflict",
+          },
+          {
+            name: "staged-case-variant-alias-requires-exact-portable-spelling",
+            setupState: (repository) => {
+              NodeFS.mkdirSync(`${repository}/.claude`, { recursive: true });
+              NodeFS.symlinkSync("../.agents/skills", `${repository}/.claude/Skills`);
+              runFixtureGit(repository, "add", "--", ".claude/Skills");
+            },
+            expectedReason: "claude-staged-conflict",
+          },
+        ];
+
+        for (const row of conflictTable) {
+          const fixture = yield* makeSetupHarness({ initGit: true });
+          row.setupState(fixture.repository);
+          const preview = yield* fixture.setup.previewSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            destination: registeredDestination,
+            includeClaudeAlias: true,
+          });
+          assert.deepStrictEqual(
+            preview,
+            { status: "refused", reason: row.expectedReason },
+            row.name,
+          );
+        }
+
+        // Unrelated tracked sibling .claude/settings.json must NOT block Setup.
+        const siblingFixture = yield* makeSetupHarness({ initGit: true });
+        NodeFS.mkdirSync(siblingFixture.path.join(siblingFixture.repository, ".claude"), {
+          recursive: true,
+        });
+        NodeFS.writeFileSync(
+          siblingFixture.path.join(siblingFixture.repository, ".claude", "settings.json"),
+          "{}\n",
+        );
+        runFixtureGit(siblingFixture.repository, "add", "--", ".claude/settings.json");
+        runFixtureGit(siblingFixture.repository, "commit", "-qm", "Track claude settings");
+
+        const siblingPreview = yield* siblingFixture.setup.previewSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          destination: registeredDestination,
+          includeClaudeAlias: true,
+        });
+        assert.strictEqual(siblingPreview.status, "ready");
+        if (siblingPreview.status !== "ready") return;
+        assert.deepStrictEqual(siblingPreview.steps, [
+          "create-agents",
+          "create-agents-skills",
+          "create-claude-skills",
+        ]);
+
+        // Same ancestor conflict introduced after reservation must fail the last proof before mutation.
+        let lateConflictRepo = "";
+        let stagedLateAncestor = false;
+        const lateConflictFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapJournal: (base) => ({
+            ...base,
+            reserve: (input, admission) =>
+              Effect.tap(base.reserve(input, admission), () =>
+                Effect.sync(() => {
+                  if (!stagedLateAncestor) {
+                    stagedLateAncestor = true;
+                    NodeFS.writeFileSync(`${lateConflictRepo}/.claude`, "late ancestor");
+                    runFixtureGit(lateConflictRepo, "add", "--", ".claude");
+                    NodeFS.unlinkSync(`${lateConflictRepo}/.claude`);
+                  }
+                }),
+              ),
+          }),
+        });
+        lateConflictRepo = lateConflictFixture.repository;
+        const latePreview = yield* lateConflictFixture.setup.previewSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          destination: registeredDestination,
+          includeClaudeAlias: true,
+        });
+        assert.strictEqual(latePreview.status, "ready");
+        if (latePreview.status !== "ready") return;
+        const lateResult = yield* lateConflictFixture.setup.applySetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: latePreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-late-ancestor-conflict"),
+        });
+        assert.strictEqual(lateResult.operation.status, "conflict");
+        assert.isFalse(
+          NodeFS.existsSync(
+            lateConflictFixture.path.join(lateConflictFixture.repository, ".agents"),
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

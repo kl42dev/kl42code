@@ -668,4 +668,109 @@ describe("skillSetupUndo", () => {
         );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "refuses Undo when the owned alias is staged under a case variant in preview and at the last proof before mutation",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+        const registeredDestination = {
+          kind: "registered",
+          projectId: PRIMARY_PROJECT_ID,
+        } as const;
+
+        // 1. Preview refusal: pre-existing .claude, Setup creates .claude/skills, then case-only rename + stage .claude/Skills (on case-insensitive volume) or sibling staged .claude/Skills (on case-sensitive volume).
+        const previewFixture = yield* makeSetupHarness({ initGit: true });
+        NodeFS.mkdirSync(previewFixture.path.join(previewFixture.repository, ".claude"));
+        const { applied: previewSetup } = yield* applyFreshSetup(previewFixture, {
+          session,
+          destination: registeredDestination,
+          includeClaudeAlias: true,
+          requestId: "req-case-variant-undo-setup",
+        });
+
+        const lowerAlias = previewFixture.path.join(previewFixture.repository, ".claude", "skills");
+        const upperAlias = previewFixture.path.join(previewFixture.repository, ".claude", "Skills");
+        const lowerStat = NodeFS.lstatSync(lowerAlias, { bigint: true });
+        const upperStat = NodeFS.lstatSync(upperAlias, { bigint: true, throwIfNoEntry: false });
+        const caseInsensitive =
+          upperStat !== undefined &&
+          upperStat.dev === lowerStat.dev &&
+          upperStat.ino === lowerStat.ino;
+
+        if (caseInsensitive) {
+          NodeFS.renameSync(lowerAlias, upperAlias);
+        } else {
+          NodeFS.symlinkSync("../.agents/skills", upperAlias);
+        }
+        runFixtureGit(previewFixture.repository, "add", "--", ".claude/Skills");
+
+        assert.deepStrictEqual(
+          yield* previewFixture.setup.previewUndoSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            opId: previewSetup.operation.opId,
+          }),
+          { status: "refused", reason: "alias-tracked-in-git" },
+        );
+
+        // 2. Last-proof-before-mutation refusal: stage .claude/Skills after Undo reservation before remove-claude-skills runs.
+        let lateRepoPath = "";
+        let stagedLateVariant = false;
+        const lateUndoFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapJournal: (base) => ({
+            ...base,
+            reserve: (input, admission) =>
+              Effect.tap(base.reserve(input, admission), () =>
+                Effect.sync(() => {
+                  if (admission?.related?.purpose === "undo" && !stagedLateVariant) {
+                    stagedLateVariant = true;
+                    const lateLower = `${lateRepoPath}/.claude/skills`;
+                    const lateUpper = `${lateRepoPath}/.claude/Skills`;
+                    if (caseInsensitive) {
+                      NodeFS.renameSync(lateLower, lateUpper);
+                    } else {
+                      NodeFS.symlinkSync("../.agents/skills", lateUpper);
+                    }
+                    runFixtureGit(lateRepoPath, "add", "--", ".claude/Skills");
+                  }
+                }),
+              ),
+          }),
+        });
+        lateRepoPath = lateUndoFixture.repository;
+        NodeFS.mkdirSync(lateUndoFixture.path.join(lateUndoFixture.repository, ".claude"));
+        const { applied: lateSetup } = yield* applyFreshSetup(lateUndoFixture, {
+          session,
+          destination: registeredDestination,
+          includeClaudeAlias: true,
+          requestId: "req-case-variant-late-undo-setup",
+        });
+
+        const lateUndoPreview = yield* lateUndoFixture.setup.previewUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: lateSetup.operation.opId,
+        });
+        assert.strictEqual(lateUndoPreview.status, "ready");
+        if (lateUndoPreview.status !== "ready") return;
+
+        const lateUndoResult = yield* lateUndoFixture.setup.applyUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: lateUndoPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-case-variant-late-undo"),
+        });
+        assert.strictEqual(lateUndoResult.operation.status, "conflict");
+        assert.strictEqual(lateUndoResult.operation.finishDetails?.reason, "alias-tracked-in-git");
+        assert.strictEqual(
+          NodeFS.readlinkSync(
+            lateUndoFixture.path.join(lateUndoFixture.repository, ".claude", "Skills"),
+          ),
+          "../.agents/skills",
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

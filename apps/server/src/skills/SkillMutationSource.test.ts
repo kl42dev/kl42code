@@ -498,19 +498,20 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationSource
               yield* source.proveSource(SESSION, ref, REGISTERED);
             }
           }
-          assert.lengthOf(reads, 1);
-          const request = reads[0]!;
+          assert.lengthOf(reads, 2);
           const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
-          assert.deepStrictEqual(
-            [
-              request.env?.GIT_CONFIG_GLOBAL,
-              request.env?.GIT_CONFIG_NOSYSTEM,
-              request.args.includes(`core.hooksPath=${nullDevice}`),
-              request.timeoutMs,
-              request.outputMode,
-            ],
-            [nullDevice, "1", true, 5_000, "error"],
-          );
+          for (const request of reads) {
+            assert.deepStrictEqual(
+              [
+                request.env?.GIT_CONFIG_GLOBAL,
+                request.env?.GIT_CONFIG_NOSYSTEM,
+                request.args.includes(`core.hooksPath=${nullDevice}`),
+                request.timeoutMs,
+                request.outputMode,
+              ],
+              [nullDevice, "1", true, 5_000, "error"],
+            );
+          }
         }),
       );
     }),

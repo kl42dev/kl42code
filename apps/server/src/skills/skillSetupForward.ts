@@ -204,6 +204,14 @@ export function evaluateForwardTarget(
         return { status: "refused", reason: "claude-directory-conflict" };
       case "wrong-type":
         return { status: "refused", reason: "claude-entry-conflict" };
+      case "case-conflict":
+        return {
+          status: "refused",
+          reason:
+            git.indexStatus === "incompatible" || (git.indexStatus === "absent" && git.headPresent)
+              ? "claude-staged-conflict"
+              : "claude-entry-conflict",
+        };
       case "foreign-link":
         return { status: "refused", reason: "claude-foreign-alias" };
       case "untracked-match":
