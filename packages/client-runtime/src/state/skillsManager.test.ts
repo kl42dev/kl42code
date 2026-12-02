@@ -3162,6 +3162,239 @@ function expectShellFixtureCoverage(
   }).toEqual({ missingReasons: [], oneCapabilityState: [] });
 }
 
+it("matches every frozen parity fixture entry to a real adapter snapshot", async () => {
+  const personal = space("private", "head-more");
+  const codex = creatableProvider("codex");
+  const claude = creatableProvider("claudeAgent");
+  const ready = (h: ReturnType<typeof setup>) =>
+    h.when(
+      ({ sources }) => sources.length > 0 && sources.every(({ status }) => status !== "loading"),
+    );
+  using counts = setup({
+    held: { ...held, thread: { ...held.thread!, activePromptSkills: [] } },
+    capabilities: {
+      providers: [codex],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        activePromptsEnabled: true,
+        defaultActivePromptSkills: ["review", "draft"],
+        projectSettingsOverrides: { [project]: { defaultActivePromptSkills: ["review"] } },
+      },
+    },
+    connect: {
+      account,
+      teamsStatus: "ready",
+      spaces: [personal, space(team)],
+      evictionGeneration: 0,
+    },
+  });
+  const continuing = Promise.withResolvers<ConnectSkillsResult<ConnectSkillsChunk>>();
+  counts.loadMore.mockReturnValue(continuing.promise);
+  counts.adapter.setTab("connect");
+  counts.adapter.setTeamScopes([team]);
+  counts.open();
+  const tabCounts = await counts.when(
+    ({ sources }) =>
+      sources.some(({ id, status }) => id === "local" && status === "ready") &&
+      sources.some(({ id, status }) => id === "private" && status === "loading"),
+  );
+  continuing.resolve({ ok: false, error: "operation-failed" });
+
+  const inventoryRow = first.rows[0]!;
+  using delivered = setup({
+    held: { ...held, thread: { ...held.thread!, activePromptSkills: ["review"] } },
+    capabilities: { providers: [codex, claude] },
+    replies: {
+      listSkillInventory: fake({
+        ...first,
+        instances: [
+          ...first.instances,
+          { instanceId: claude.instanceId, driver: claude.driver, status: "held" },
+        ],
+        rows: [
+          {
+            ...inventoryRow,
+            observations: [
+              {
+                ...inventoryRow.observations[0]!,
+                instanceId: claude.instanceId,
+                driver: claude.driver,
+                foreignRank: 0,
+              },
+            ],
+          },
+        ],
+      }),
+      readSkillInventoryFile: fake({
+        ...inventory.found,
+        s0EditContext: {
+          ...inventory.found.s0EditContext,
+          instanceId: claude.instanceId,
+          cwd: "/worktree",
+        },
+      }),
+    },
+  });
+  delivered.open();
+  delivered.adapter.openDetail((await ready(delivered)).rows[0]!.ref);
+  const deliveredInventory = await delivered.when(({ detail }) => detail?.kind === "inventory");
+
+  const olderRevision = `sha256:${"b".repeat(64)}` as LibraryRevisionId;
+  const saved = [{ packageId, revisionId }];
+  const locked = [
+    {
+      packageId,
+      revisionId: olderRevision,
+      componentId,
+      kind: "skill",
+      exposedName: "review",
+      digest: revisionId,
+      via: "selected",
+    },
+  ];
+  using local = setupSuspend({
+    replies: {
+      listLibrarySkillSummaries: fake({
+        status: "ready",
+        items: [revisionId, olderRevision].map((revisionId) => ({
+          ...localSummary,
+          revisionId,
+          kind: "skill",
+          skillName: "Review",
+        })),
+        nextCursor: null,
+      }),
+      readRevision: fake({
+        summary: {
+          ...localSummary,
+          name: "Review Kit",
+          componentCount: 1,
+          fileCount: 1,
+          totalBytes: 9,
+        },
+        components: [
+          {
+            id: componentId,
+            kind: "skill",
+            path: "review",
+            exposedName: "review",
+            closure: [componentId],
+            digest: revisionId,
+            requiredSecrets: [],
+          },
+        ],
+      }),
+      getSelection: fake({
+        ...localSelection,
+        entries: saved,
+        locked: [{ ...locked[0]!, revisionId }],
+      }),
+      inspectCheckout: fake({
+        ...checkoutPin,
+        status: "valid",
+        lockDigest: olderRevision,
+        selection: [{ packageId, revisionId: olderRevision }],
+        locked,
+      }),
+      previewSelection: fake({
+        projectId: project,
+        baseGeneration: localSelection.generation,
+        conflicts: [],
+        locked: [],
+        changes: [
+          {
+            packageId,
+            componentId,
+            change: "removed",
+            fromRevisionId: revisionId,
+            toRevisionId: null,
+          },
+        ],
+      }),
+    },
+  });
+  local.adapter.setTab("library");
+  local.open();
+  const [current, older] = (await ready(local)).rows;
+  local.adapter.openPackageTools(older!.ref);
+  local.adapter.closePackageTools();
+  const localToolsReopen = local.adapter.getSnapshot();
+  local.adapter.openDetail(current!.ref);
+  const clearSelection = await local.when(({ detail }) => detail?.kind === "local");
+  await expect(local.adapter.previewSelectionIntent("clear")).resolves.toMatchObject({ ok: true });
+  const clearSelectionReview = local.adapter.getSnapshot();
+
+  async function fileSnapshot(viewer: "thread" | "draft") {
+    const cwd = viewer === "thread" ? "/worktree" : "/registered";
+    const skill = {
+      name: "review",
+      path: `${cwd}/.agents/skills/review/SKILL.md`,
+      enabled: true,
+      scope: "project",
+    };
+    using files = setup({
+      old: true,
+      context:
+        viewer === "thread"
+          ? { ...context, fileViewer: "thread" }
+          : {
+              ...context,
+              savedThreadId: null,
+              draftProjectId: project,
+              fileViewer: "thread-and-draft",
+            },
+      held: { ...held, draftInstanceId: codex.instanceId },
+      capabilities: {
+        providers: [
+          {
+            ...codex,
+            skills: [skill],
+            workspaceSnapshots: [
+              { cwd, checkedAt: codex.checkedAt, skills: [skill], slashCommands: [] },
+            ],
+          },
+        ],
+      },
+      replies: {
+        readActivePromptSkill: fake({
+          found: true,
+          name: skill.name,
+          filePath: skill.path,
+          rawContent: "# Review",
+          body: "Review",
+          editable: false,
+          deletable: false,
+          truncated: false,
+          fileId: "file-review",
+        }),
+      },
+    });
+    files.open();
+    files.adapter.openDetail((await ready(files)).rows[0]!.ref);
+    const state = await files.when(({ detail }) => detail?.kind === "inventory");
+    const { detail } = state;
+    if (detail?.kind !== "inventory" || !detail.openFile)
+      throw new Error("Expected an open file offer");
+    return {
+      ...state,
+      detail: {
+        ...detail,
+        openFile: { ...detail.openFile, id: `fixture-${viewer}-file` as typeof detail.openFile.id },
+      },
+    };
+  }
+  const actual = {
+    tabCounts,
+    deliveredInventory,
+    localToolsReopen,
+    clearSelection,
+    clearSelectionReview,
+    threadOpenFile: await fileSnapshot("thread"),
+    draftOpenFile: await fileSnapshot("draft"),
+  } satisfies Record<keyof typeof skillsManagerParityFixture, SkillsManagerSnapshot>;
+  expect(actual).toEqual(skillsManagerParityFixture);
+});
+
 it("matches every frozen shell fixture entry to a real adapter snapshot", async () => {
   const fixture: Record<string, SkillsManagerSnapshot> = {};
   const results: Record<string, SkillsResult> = {};

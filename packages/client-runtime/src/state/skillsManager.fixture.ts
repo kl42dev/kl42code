@@ -40,8 +40,8 @@ export function withSkillsParityFixtureDefaults(
   };
 }
 
-function patchedSnapshot(changes: readonly FixtureChange[], base: unknown = fixture.base) {
-  const result = structuredClone(base) as Record<string, unknown>;
+function patchedSnapshot(changes: readonly FixtureChange[]) {
+  const result: Record<string, unknown> = structuredClone(fixture.base);
   for (const change of changes) {
     const [pointer, value] = change;
     const path = pointer
@@ -72,19 +72,9 @@ export const skillsManagerFixture = Object.freeze(
   readonly [Key in keyof typeof fixture.snapshots]: SkillsManagerSnapshot;
 };
 
-export const skillsManagerParityFixture = Object.freeze(
-  Object.fromEntries(
-    Object.entries(fixture.paritySnapshots).map(([name, { base, changes }]) => [
-      name,
-      freeze(
-        patchedSnapshot(
-          changes as unknown as readonly FixtureChange[],
-          skillsManagerFixture[base as keyof typeof fixture.snapshots],
-        ),
-      ),
-    ]),
-  ),
-) as { readonly [Key in keyof typeof fixture.paritySnapshots]: SkillsManagerSnapshot };
+export const skillsManagerParityFixture = freeze(fixture.paritySnapshots) as unknown as {
+  readonly [Key in keyof typeof fixture.paritySnapshots]: SkillsManagerSnapshot;
+};
 
 export const skillsManagerFixtureResults = freeze(fixture.results) as unknown as {
   readonly [Key in keyof typeof fixture.results]: SkillsResult;

@@ -24129,148 +24129,4394 @@
     "deliveryBadge": null,
     "reopenLocalTools": null,
     "openFile": null,
-    "clear": { "enabled": false, "reason": "not-applicable" }
+    "clear": { "enabled": false, "reason": "needs-detail" }
   },
   "paritySnapshots": {
     "tabCounts": {
-      "base": "coalesced",
-      "changes": [
-        ["/tabs/0/count", { "kind": "pins", "value": 0 }],
-        ["/tabs/1/count", { "kind": "pins", "value": 1 }],
-        ["/tabs/2/count", { "kind": "pins", "value": 2 }],
-        ["/tabs/3/count", { "kind": "loaded", "value": 0 }],
-        ["/tabs/4/count", { "kind": "loaded", "value": 1, "more": true }]
-      ]
+      "context": {
+        "environmentId": "host",
+        "savedThreadId": "thread",
+        "draftProjectId": null,
+        "isScratch": false
+      },
+      "launch": {
+        "kind": "thread",
+        "thread": {
+          "environmentId": "host",
+          "threadId": "thread",
+          "projectId": "project",
+          "worktreePath": "/worktree",
+          "providerInstanceId": "codex",
+          "activePromptSkills": []
+        },
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "choices": [],
+        "inventoryTarget": {
+          "kind": "thread",
+          "threadId": "thread"
+        },
+        "cwd": "/worktree",
+        "checkout": "worktree",
+        "instanceId": "codex"
+      },
+      "tab": "connect",
+      "visible": true,
+      "query": "",
+      "detail": null,
+      "busy": false,
+      "fileReceipt": null,
+      "packageTools": false,
+      "toolsTarget": null,
+      "reopenLocalTools": null,
+      "connectToolsLaunch": null,
+      "controls": {
+        "openLocalTools": {
+          "enabled": true,
+          "reason": null
+        },
+        "openConnectTools": {
+          "enabled": true,
+          "reason": null
+        },
+        "closePackageTools": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "closeDetail": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "openInstructions": {
+          "enabled": true,
+          "reason": null
+        },
+        "openCheckout": {
+          "enabled": true,
+          "reason": null
+        },
+        "openRegisteredCheckout": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "writeLock": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "saveFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "deleteFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "rereadFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "loadPackageHistory": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "retryDetail": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "confirmRelayReview": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "previewSelection": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "setPins": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "createSkill": {
+          "enabled": true,
+          "reason": null
+        },
+        "changeContext": {
+          "enabled": true,
+          "reason": null
+        },
+        "show": {
+          "enabled": false,
+          "reason": "already-visible"
+        },
+        "hide": {
+          "enabled": true,
+          "reason": null
+        },
+        "suspend": {
+          "enabled": true,
+          "reason": null
+        },
+        "refresh": {
+          "enabled": true,
+          "reason": null
+        },
+        "revalidate": {
+          "enabled": true,
+          "reason": null
+        },
+        "search": {
+          "enabled": true,
+          "reason": null
+        },
+        "setTeams": {
+          "enabled": true,
+          "reason": null
+        },
+        "retryTeams": {
+          "enabled": true,
+          "reason": null
+        },
+        "setLocalPackageFilter": {
+          "enabled": true,
+          "reason": null
+        },
+        "backToFirstResults": {
+          "enabled": false,
+          "reason": "no-earlier-results"
+        },
+        "returnToGroup": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "dismissFileReceipt": {
+          "enabled": false,
+          "reason": "no-receipt"
+        }
+      },
+      "pinEditors": [
+        {
+          "scope": "thread",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "project",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "environment",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "driver",
+          "driver": "codex",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "pinEdits": {
+        "add": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "turnOff": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "reset": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        }
+      },
+      "filePins": [],
+      "localSelectionEdits": {
+        "component": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "whole": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "remove-component": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "remove-package": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "commit": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "discard": {
+          "enabled": false,
+          "reason": "no-review"
+        }
+      },
+      "tabs": [
+        {
+          "id": "thread",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "project",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 1
+          }
+        },
+        {
+          "id": "environment",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 2
+          }
+        },
+        {
+          "id": "library",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "loaded",
+            "value": 0
+          }
+        },
+        {
+          "id": "connect",
+          "selected": true,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "loaded",
+            "value": 1,
+            "more": true
+          }
+        }
+      ],
+      "projectChoices": [],
+      "target": {
+        "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
+        "environmentId": "host",
+        "environmentLabel": "host",
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "checkout": {
+          "kind": "worktree",
+          "path": "/worktree"
+        }
+      },
+      "window": 0,
+      "localPackageFilter": null,
+      "localPackageFilterEdit": null,
+      "teamScopes": ["team:00000000-0000-4000-8000-000000000001"],
+      "sources": [
+        {
+          "id": "inventory",
+          "status": "ready",
+          "label": "inventory",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "local",
+          "status": "ready",
+          "label": "local",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "private",
+          "status": "loading",
+          "label": "Personal",
+          "spaceLabel": {
+            "kind": "personal"
+          },
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "busy"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "busy"
+          }
+        },
+        {
+          "id": "team:00000000-0000-4000-8000-000000000001",
+          "status": "ready",
+          "label": "QA Team",
+          "spaceLabel": {
+            "kind": "team",
+            "displayName": "QA Team"
+          },
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "sourceProgress": {
+        "inventory": {
+          "mode": "skills",
+          "reason": "held",
+          "inventory": {
+            "coverage": "held",
+            "checkout": "worktree",
+            "instances": [
+              {
+                "instanceId": "codex",
+                "driver": "codex",
+                "status": "held"
+              }
+            ],
+            "instancesTruncated": false
+          }
+        },
+        "local": {
+          "mode": "skills",
+          "reason": "ready"
+        },
+        "private": {
+          "mode": "skills",
+          "reason": null
+        },
+        "team:00000000-0000-4000-8000-000000000001": {
+          "mode": "skills",
+          "reason": null
+        }
+      },
+      "teamsStatus": "ready",
+      "teamDirectoryRetry": null,
+      "teams": [
+        {
+          "ref": {
+            "origin": "https://relay.example.test",
+            "accountId": "account",
+            "epoch": 1,
+            "scope": "private",
+            "generation": 1
+          },
+          "displayName": "Personal",
+          "spaceLabel": {
+            "kind": "personal"
+          },
+          "role": "owner",
+          "status": "ready",
+          "stale": false,
+          "selected": true,
+          "select": {
+            "enabled": false,
+            "reason": "not-applicable"
+          },
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
+          "publish": {
+            "enabled": false,
+            "reason": "needs-detail"
+          }
+        },
+        {
+          "ref": {
+            "origin": "https://relay.example.test",
+            "accountId": "account",
+            "epoch": 1,
+            "scope": "team:00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "displayName": "QA Team",
+          "spaceLabel": {
+            "kind": "team",
+            "displayName": "QA Team"
+          },
+          "role": "member",
+          "status": "ready",
+          "stale": false,
+          "selected": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
+          "publish": {
+            "enabled": false,
+            "reason": "needs-detail"
+          }
+        }
+      ],
+      "rows": [
+        {
+          "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
+          "ref": {
+            "kind": "connect",
+            "actions": [
+              {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "private",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "team:00000000-0000-4000-8000-000000000001",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            ],
+            "componentId": "skill"
+          },
+          "name": "Remote Review",
+          "description": null,
+          "badges": [],
+          "chips": [
+            {
+              "ref": {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "private",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "displayName": "Personal",
+              "role": "owner",
+              "publisher": null,
+              "publishedAt": "2026-01-01T00:00:00.000Z",
+              "skillsComplete": false,
+              "skillsNextCursor": "head-more",
+              "summaryStatus": "ok"
+            },
+            {
+              "ref": {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "team:00000000-0000-4000-8000-000000000001",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "displayName": "QA Team",
+              "role": "member",
+              "publisher": null,
+              "publishedAt": "2026-01-01T00:00:00.000Z",
+              "skillsComplete": true,
+              "skillsNextCursor": null,
+              "summaryStatus": "ok"
+            }
+          ],
+          "deliveryBadge": null,
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": false,
+            "reason": "not-applicable"
+          },
+          "connectActions": [
+            {
+              "ref": {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "private",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "open": {
+                "enabled": true,
+                "reason": null
+              },
+              "tools": {
+                "enabled": true,
+                "reason": null
+              },
+              "continueHead": {
+                "enabled": false,
+                "reason": "busy"
+              },
+              "remove": {
+                "enabled": true,
+                "reason": null
+              },
+              "pull": [
+                {
+                  "environmentId": "host",
+                  "label": "host",
+                  "capability": {
+                    "enabled": true,
+                    "reason": null
+                  }
+                }
+              ]
+            },
+            {
+              "ref": {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "team:00000000-0000-4000-8000-000000000001",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "open": {
+                "enabled": true,
+                "reason": null
+              },
+              "tools": {
+                "enabled": true,
+                "reason": null
+              },
+              "continueHead": {
+                "enabled": false,
+                "reason": "no-more"
+              },
+              "remove": {
+                "enabled": false,
+                "reason": "denied"
+              },
+              "pull": [
+                {
+                  "environmentId": "host",
+                  "label": "host",
+                  "capability": {
+                    "enabled": true,
+                    "reason": null
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "emptyReason": null,
+      "pinTarget": null,
+      "configuredPins": [],
+      "paused": false,
+      "locked": false,
+      "pins": {
+        "source": "project",
+        "configured": ["review"],
+        "effective": ["review"]
+      },
+      "creatableInstances": [
+        {
+          "instanceId": "codex",
+          "driver": "codex",
+          "label": "codex label",
+          "defaultLocation": "project",
+          "roots": {
+            "project": ".agents/skills",
+            "user": ".agents/skills",
+            "claudeConfig": false
+          },
+          "locations": {
+            "user": {
+              "root": "~/.agents/skills",
+              "pathPrecision": "home-relative",
+              "create": {
+                "enabled": true,
+                "reason": null
+              }
+            },
+            "project": {
+              "root": "/worktree/.agents/skills",
+              "pathPrecision": "exact",
+              "create": {
+                "enabled": true,
+                "reason": null
+              }
+            }
+          },
+          "create": {
+            "enabled": true,
+            "reason": null
+          },
+          "pinAfterCreate": {
+            "enabled": false,
+            "reason": "needs-pin-scope"
+          }
+        }
+      ],
+      "permissions": {
+        "listSkillInventory": true,
+        "readSkillInventoryFile": true,
+        "readActivePromptSkill": false,
+        "writeActivePromptSkill": true,
+        "deleteActivePromptSkill": true,
+        "createActivePromptSkill": true,
+        "setActivePrompts": true,
+        "updateSettings": true,
+        "getProjectHarnessPins": true,
+        "setProjectHarnessPins": true,
+        "readThreadInstructions": true,
+        "listLibrarySkillSummaries": true,
+        "list": true,
+        "readRevision": true,
+        "inspect": true,
+        "import": true,
+        "getSelection": true,
+        "previewSelection": true,
+        "commitSelection": true,
+        "previewExport": true,
+        "exportRevision": true,
+        "importRevision": true,
+        "previewTransfer": true,
+        "transfer": true,
+        "inspectSource": true,
+        "importSource": true,
+        "inspectCheckout": true,
+        "writeCheckoutLock": true,
+        "saveFile": false,
+        "deleteFile": false,
+        "writeLock": false,
+        "confirmPull": false,
+        "confirmPublish": false
+      }
     },
     "deliveredInventory": {
-      "base": "inventory",
-      "changes": [
-        ["/tabs/0/count", { "kind": "pins", "value": 1 }],
-        ["/rows/0/deliveryBadge", "delivered-by-t3"],
-        ["/detail/row/deliveryBadge", "delivered-by-t3"],
-        ["/pins", { "source": "thread", "configured": ["review"], "effective": ["review"] }],
-        ["/launch/thread/activePromptSkills", ["review"]],
-        ["/rows/0/pin/pinned", true],
-        ["/detail/observations/0/instanceId", "claudeAgent"],
-        ["/detail/observations/0/driver", "claudeAgent"],
-        ["/detail/observations/0/foreignRank", 0]
-      ]
+      "context": {
+        "environmentId": "host",
+        "savedThreadId": "thread",
+        "draftProjectId": null,
+        "isScratch": false
+      },
+      "launch": {
+        "kind": "thread",
+        "thread": {
+          "environmentId": "host",
+          "threadId": "thread",
+          "projectId": "project",
+          "worktreePath": "/worktree",
+          "providerInstanceId": "codex",
+          "activePromptSkills": ["review"]
+        },
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "choices": [],
+        "inventoryTarget": {
+          "kind": "thread",
+          "threadId": "thread"
+        },
+        "cwd": "/worktree",
+        "checkout": "worktree",
+        "instanceId": "codex"
+      },
+      "tab": "thread",
+      "visible": true,
+      "query": "",
+      "detail": {
+        "kind": "inventory",
+        "row": {
+          "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+          "ref": {
+            "kind": "inventory",
+            "environmentId": "host",
+            "target": {
+              "kind": "thread",
+              "threadId": "thread"
+            },
+            "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "name": "Review",
+          "description": null,
+          "badges": ["workspace"],
+          "chips": [],
+          "deliveryBadge": "delivered-by-t3"
+        },
+        "copyIdentity": {
+          "name": "Review",
+          "provenance": "workspace",
+          "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "content": "# Review\n",
+        "truncated": false,
+        "binding": {
+          "instanceId": "claudeAgent",
+          "skillName": "review",
+          "cwd": "/worktree",
+          "fileId": "file-fixture",
+          "revision": "revision-fixture",
+          "canEdit": true,
+          "canDelete": true
+        },
+        "validUtf8": true,
+        "observations": [
+          {
+            "instanceId": "claudeAgent",
+            "driver": "claudeAgent",
+            "nativeName": "review",
+            "pinKey": "review",
+            "enabled": true,
+            "observationKind": "native",
+            "provenance": "workspace",
+            "deliveryChannels": ["native"],
+            "listingOrder": 0,
+            "resolution": "winner",
+            "foreignRank": 0
+          }
+        ],
+        "status": "found",
+        "openFile": null,
+        "cleanupTarget": {
+          "scope": "thread"
+        },
+        "reread": {
+          "enabled": false,
+          "reason": "not-applicable"
+        }
+      },
+      "busy": false,
+      "fileReceipt": null,
+      "packageTools": false,
+      "toolsTarget": null,
+      "reopenLocalTools": null,
+      "connectToolsLaunch": null,
+      "controls": {
+        "openLocalTools": {
+          "enabled": true,
+          "reason": null
+        },
+        "openConnectTools": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "closePackageTools": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "closeDetail": {
+          "enabled": true,
+          "reason": null
+        },
+        "openInstructions": {
+          "enabled": true,
+          "reason": null
+        },
+        "openCheckout": {
+          "enabled": true,
+          "reason": null
+        },
+        "openRegisteredCheckout": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "writeLock": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "saveFile": {
+          "enabled": true,
+          "reason": null
+        },
+        "deleteFile": {
+          "enabled": true,
+          "reason": null
+        },
+        "rereadFile": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "loadPackageHistory": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "retryDetail": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "confirmRelayReview": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "previewSelection": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "setPins": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "createSkill": {
+          "enabled": true,
+          "reason": null
+        },
+        "changeContext": {
+          "enabled": true,
+          "reason": null
+        },
+        "show": {
+          "enabled": false,
+          "reason": "already-visible"
+        },
+        "hide": {
+          "enabled": true,
+          "reason": null
+        },
+        "suspend": {
+          "enabled": true,
+          "reason": null
+        },
+        "refresh": {
+          "enabled": true,
+          "reason": null
+        },
+        "revalidate": {
+          "enabled": true,
+          "reason": null
+        },
+        "search": {
+          "enabled": true,
+          "reason": null
+        },
+        "setTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "retryTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "setLocalPackageFilter": {
+          "enabled": true,
+          "reason": null
+        },
+        "backToFirstResults": {
+          "enabled": false,
+          "reason": "no-earlier-results"
+        },
+        "returnToGroup": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "dismissFileReceipt": {
+          "enabled": false,
+          "reason": "no-receipt"
+        }
+      },
+      "pinEditors": [
+        {
+          "scope": "thread",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "project",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "environment",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "driver",
+          "driver": "claudeAgent",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "driver",
+          "driver": "codex",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "pinEdits": {
+        "add": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "turnOff": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "reset": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        }
+      },
+      "filePins": [
+        {
+          "key": "review",
+          "pinned": true,
+          "toggle": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "localSelectionEdits": {
+        "component": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "whole": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "remove-component": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "remove-package": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "commit": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "discard": {
+          "enabled": false,
+          "reason": "no-review"
+        }
+      },
+      "tabs": [
+        {
+          "id": "thread",
+          "selected": true,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 1
+          }
+        },
+        {
+          "id": "project",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "environment",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "library",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "loaded",
+            "value": 0
+          }
+        },
+        {
+          "id": "connect",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": null
+        }
+      ],
+      "projectChoices": [],
+      "target": {
+        "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
+        "environmentId": "host",
+        "environmentLabel": "host",
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "checkout": {
+          "kind": "worktree",
+          "path": "/worktree"
+        }
+      },
+      "window": 0,
+      "localPackageFilter": null,
+      "localPackageFilterEdit": null,
+      "teamScopes": [],
+      "sources": [
+        {
+          "id": "inventory",
+          "status": "ready",
+          "label": "inventory",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "local",
+          "status": "ready",
+          "label": "local",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "private",
+          "status": "unavailable",
+          "label": "private",
+          "spaceLabel": {
+            "kind": "personal"
+          },
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "signed-out"
+          }
+        }
+      ],
+      "sourceProgress": {
+        "inventory": {
+          "mode": "skills",
+          "reason": "held",
+          "inventory": {
+            "coverage": "held",
+            "checkout": "worktree",
+            "instances": [
+              {
+                "instanceId": "codex",
+                "driver": "codex",
+                "status": "held"
+              },
+              {
+                "instanceId": "claudeAgent",
+                "driver": "claudeAgent",
+                "status": "held"
+              }
+            ],
+            "instancesTruncated": false
+          }
+        },
+        "local": {
+          "mode": "skills",
+          "reason": "ready"
+        },
+        "private": {
+          "mode": "skills",
+          "reason": null
+        }
+      },
+      "teamsStatus": "idle",
+      "teamDirectoryRetry": null,
+      "teams": [],
+      "rows": [
+        {
+          "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+          "ref": {
+            "kind": "inventory",
+            "environmentId": "host",
+            "target": {
+              "kind": "thread",
+              "threadId": "thread"
+            },
+            "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "name": "Review",
+          "description": null,
+          "badges": ["workspace"],
+          "chips": [],
+          "deliveryBadge": "delivered-by-t3",
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": false,
+            "reason": "not-applicable"
+          },
+          "connectActions": [],
+          "pin": {
+            "key": "review",
+            "pinned": true,
+            "toggle": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          "copyIdentity": {
+            "name": "Review",
+            "provenance": "workspace",
+            "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        }
+      ],
+      "emptyReason": null,
+      "pinTarget": {
+        "scope": "thread"
+      },
+      "configuredPins": [
+        {
+          "key": "review",
+          "remove": {
+            "enabled": false,
+            "reason": "needs-detail"
+          },
+          "status": "present"
+        }
+      ],
+      "paused": false,
+      "locked": false,
+      "pins": {
+        "source": "thread",
+        "configured": ["review"],
+        "effective": ["review"]
+      },
+      "creatableInstances": [
+        {
+          "instanceId": "codex",
+          "driver": "codex",
+          "label": "codex label",
+          "defaultLocation": "project",
+          "roots": {
+            "project": ".agents/skills",
+            "user": ".agents/skills",
+            "claudeConfig": false
+          },
+          "locations": {
+            "user": {
+              "root": "~/.agents/skills",
+              "pathPrecision": "home-relative",
+              "create": {
+                "enabled": true,
+                "reason": null
+              }
+            },
+            "project": {
+              "root": "/worktree/.agents/skills",
+              "pathPrecision": "exact",
+              "create": {
+                "enabled": true,
+                "reason": null
+              }
+            }
+          },
+          "create": {
+            "enabled": true,
+            "reason": null
+          },
+          "pinAfterCreate": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "instanceId": "claudeAgent",
+          "driver": "claudeAgent",
+          "label": "claudeAgent label",
+          "defaultLocation": "project",
+          "roots": {
+            "project": ".claude/skills",
+            "user": ".claude/skills",
+            "claudeConfig": true
+          },
+          "locations": {
+            "user": {
+              "root": "~/.claude/skills",
+              "pathPrecision": "host-override",
+              "create": {
+                "enabled": true,
+                "reason": null
+              }
+            },
+            "project": {
+              "root": "/worktree/.claude/skills",
+              "pathPrecision": "exact",
+              "create": {
+                "enabled": true,
+                "reason": null
+              }
+            }
+          },
+          "create": {
+            "enabled": true,
+            "reason": null
+          },
+          "pinAfterCreate": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "permissions": {
+        "listSkillInventory": true,
+        "readSkillInventoryFile": true,
+        "readActivePromptSkill": false,
+        "writeActivePromptSkill": true,
+        "deleteActivePromptSkill": true,
+        "createActivePromptSkill": true,
+        "setActivePrompts": true,
+        "updateSettings": true,
+        "getProjectHarnessPins": true,
+        "setProjectHarnessPins": true,
+        "readThreadInstructions": true,
+        "listLibrarySkillSummaries": true,
+        "list": true,
+        "readRevision": true,
+        "inspect": true,
+        "import": true,
+        "getSelection": true,
+        "previewSelection": true,
+        "commitSelection": true,
+        "previewExport": true,
+        "exportRevision": true,
+        "importRevision": true,
+        "previewTransfer": true,
+        "transfer": true,
+        "inspectSource": true,
+        "importSource": true,
+        "inspectCheckout": true,
+        "writeCheckoutLock": true,
+        "saveFile": true,
+        "deleteFile": true,
+        "writeLock": false,
+        "confirmPull": false,
+        "confirmPublish": false
+      }
     },
     "localToolsReopen": {
-      "base": "savedWorktree",
-      "changes": [
-        [
-          "/reopenLocalTools",
-          {
+      "context": {
+        "environmentId": "host",
+        "savedThreadId": "thread",
+        "draftProjectId": null,
+        "isScratch": false
+      },
+      "launch": {
+        "kind": "thread",
+        "thread": {
+          "environmentId": "host",
+          "threadId": "thread",
+          "projectId": "project",
+          "worktreePath": "/worktree",
+          "providerInstanceId": "codex"
+        },
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "choices": [],
+        "inventoryTarget": {
+          "kind": "thread",
+          "threadId": "thread"
+        },
+        "cwd": "/worktree",
+        "checkout": "worktree",
+        "instanceId": "codex"
+      },
+      "tab": "library",
+      "visible": true,
+      "query": "",
+      "detail": null,
+      "busy": false,
+      "fileReceipt": null,
+      "packageTools": false,
+      "toolsTarget": null,
+      "reopenLocalTools": {
+        "packageId": "review-kit",
+        "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "displayName": "Review Kit",
+        "capability": {
+          "enabled": true,
+          "reason": null
+        }
+      },
+      "connectToolsLaunch": null,
+      "controls": {
+        "openLocalTools": {
+          "enabled": true,
+          "reason": null
+        },
+        "openConnectTools": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "closePackageTools": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "closeDetail": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "openInstructions": {
+          "enabled": true,
+          "reason": null
+        },
+        "openCheckout": {
+          "enabled": true,
+          "reason": null
+        },
+        "openRegisteredCheckout": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "writeLock": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "saveFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "deleteFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "rereadFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "loadPackageHistory": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "retryDetail": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "confirmRelayReview": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "previewSelection": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "setPins": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "createSkill": {
+          "enabled": false,
+          "reason": "no-providers"
+        },
+        "changeContext": {
+          "enabled": true,
+          "reason": null
+        },
+        "show": {
+          "enabled": false,
+          "reason": "already-visible"
+        },
+        "hide": {
+          "enabled": true,
+          "reason": null
+        },
+        "suspend": {
+          "enabled": true,
+          "reason": null
+        },
+        "refresh": {
+          "enabled": true,
+          "reason": null
+        },
+        "revalidate": {
+          "enabled": true,
+          "reason": null
+        },
+        "search": {
+          "enabled": true,
+          "reason": null
+        },
+        "setTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "retryTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "setLocalPackageFilter": {
+          "enabled": true,
+          "reason": null
+        },
+        "backToFirstResults": {
+          "enabled": false,
+          "reason": "no-earlier-results"
+        },
+        "returnToGroup": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "dismissFileReceipt": {
+          "enabled": false,
+          "reason": "no-receipt"
+        }
+      },
+      "pinEditors": [
+        {
+          "scope": "thread",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "project",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "environment",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "pinEdits": {
+        "add": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "turnOff": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "reset": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        }
+      },
+      "filePins": [],
+      "localSelectionEdits": {
+        "component": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "whole": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "remove-component": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "remove-package": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "commit": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "discard": {
+          "enabled": false,
+          "reason": "no-review"
+        }
+      },
+      "tabs": [
+        {
+          "id": "thread",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "project",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "environment",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "library",
+          "selected": true,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "loaded",
+            "value": 2
+          }
+        },
+        {
+          "id": "connect",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": null
+        }
+      ],
+      "projectChoices": [],
+      "target": {
+        "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]",
+        "environmentId": "host",
+        "environmentLabel": "host",
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "checkout": {
+          "kind": "worktree",
+          "path": "/worktree"
+        }
+      },
+      "window": 0,
+      "localPackageFilter": null,
+      "localPackageFilterEdit": {
+        "applied": null,
+        "apply": {
+          "enabled": true,
+          "reason": null
+        },
+        "clear": null
+      },
+      "teamScopes": [],
+      "sources": [
+        {
+          "id": "inventory",
+          "status": "ready",
+          "label": "inventory",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "local",
+          "status": "ready",
+          "label": "local",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "private",
+          "status": "unavailable",
+          "label": "private",
+          "spaceLabel": {
+            "kind": "personal"
+          },
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "signed-out"
+          }
+        }
+      ],
+      "sourceProgress": {
+        "inventory": {
+          "mode": "skills",
+          "reason": "held",
+          "inventory": {
+            "coverage": "held",
+            "checkout": "worktree",
+            "instances": [
+              {
+                "instanceId": "codex",
+                "driver": "codex",
+                "status": "held"
+              }
+            ],
+            "instancesTruncated": false
+          }
+        },
+        "local": {
+          "mode": "skills",
+          "reason": "ready"
+        },
+        "private": {
+          "mode": "skills",
+          "reason": null
+        }
+      },
+      "teamsStatus": "idle",
+      "teamDirectoryRetry": null,
+      "teams": [],
+      "rows": [
+        {
+          "id": "[\"local\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\",\"Review Kit\"]",
+          "ref": {
+            "kind": "local",
+            "environmentId": "host",
+            "packageId": "review-kit",
+            "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "componentId": "skill"
+          },
+          "name": "Review",
+          "description": null,
+          "badges": [],
+          "chips": [],
+          "deliveryBadge": null,
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
+          "connectActions": []
+        },
+        {
+          "id": "[\"local\",\"review-kit\",\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"skill\",\"Review Kit\"]",
+          "ref": {
+            "kind": "local",
+            "environmentId": "host",
             "packageId": "review-kit",
             "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "displayName": "Review Kit",
-            "capability": { "enabled": true, "reason": null }
-          }
-        ]
-      ]
+            "componentId": "skill"
+          },
+          "name": "Review",
+          "description": null,
+          "badges": [],
+          "chips": [],
+          "deliveryBadge": null,
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
+          "connectActions": []
+        }
+      ],
+      "emptyReason": null,
+      "pinTarget": null,
+      "configuredPins": [],
+      "paused": false,
+      "locked": false,
+      "pins": {
+        "source": "none",
+        "configured": [],
+        "effective": []
+      },
+      "creatableInstances": [],
+      "permissions": {
+        "listSkillInventory": true,
+        "readSkillInventoryFile": true,
+        "readActivePromptSkill": false,
+        "writeActivePromptSkill": true,
+        "deleteActivePromptSkill": true,
+        "createActivePromptSkill": true,
+        "setActivePrompts": true,
+        "updateSettings": true,
+        "getProjectHarnessPins": true,
+        "setProjectHarnessPins": true,
+        "readThreadInstructions": true,
+        "listLibrarySkillSummaries": true,
+        "list": true,
+        "readRevision": true,
+        "inspect": true,
+        "import": true,
+        "getSelection": true,
+        "previewSelection": true,
+        "commitSelection": true,
+        "previewExport": true,
+        "exportRevision": true,
+        "importRevision": true,
+        "previewTransfer": true,
+        "transfer": true,
+        "inspectSource": true,
+        "importSource": true,
+        "inspectCheckout": true,
+        "writeCheckoutLock": true,
+        "saveFile": false,
+        "deleteFile": false,
+        "writeLock": false,
+        "confirmPull": false,
+        "confirmPublish": false
+      }
     },
     "clearSelection": {
-      "base": "local",
-      "changes": [
-        [
-          "/detail/selection/entries",
-          [
+      "context": {
+        "environmentId": "host",
+        "savedThreadId": "thread",
+        "draftProjectId": null,
+        "isScratch": false
+      },
+      "launch": {
+        "kind": "thread",
+        "thread": {
+          "environmentId": "host",
+          "threadId": "thread",
+          "projectId": "project",
+          "worktreePath": "/worktree",
+          "providerInstanceId": "codex"
+        },
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "choices": [],
+        "inventoryTarget": {
+          "kind": "thread",
+          "threadId": "thread"
+        },
+        "cwd": "/worktree",
+        "checkout": "worktree",
+        "instanceId": "codex"
+      },
+      "tab": "library",
+      "visible": true,
+      "query": "",
+      "detail": {
+        "kind": "local",
+        "ref": {
+          "kind": "local",
+          "environmentId": "host",
+          "packageId": "review-kit",
+          "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "componentId": "skill"
+        },
+        "revision": {
+          "summary": {
+            "packageId": "review-kit",
+            "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "componentId": "skill",
+            "packageName": "Review Kit",
+            "version": null,
+            "importedAt": null,
+            "name": "Review Kit",
+            "componentCount": 1,
+            "fileCount": 1,
+            "totalBytes": 9
+          },
+          "components": [
+            {
+              "id": "skill",
+              "kind": "skill",
+              "path": "review",
+              "exposedName": "review",
+              "closure": ["skill"],
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "requiredSecrets": []
+            }
+          ]
+        },
+        "selection": {
+          "projectId": "project",
+          "generation": 7,
+          "entries": [
             {
               "packageId": "review-kit",
               "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             }
-          ]
-        ],
-        [
-          "/detail/checkout/locked",
-          [
+          ],
+          "locked": [
+            {
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "componentId": "skill",
+              "kind": "skill",
+              "exposedName": "review",
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "via": "selected"
+            }
+          ],
+          "updatedAt": null,
+          "schemaVersion": 1
+        },
+        "checkout": {
+          "applies": "repository",
+          "status": "valid",
+          "selection": [
             {
               "packageId": "review-kit",
               "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             }
-          ]
+          ],
+          "selectionDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lockGeneration": 1,
+          "lockDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "locked": [
+            {
+              "packageId": "review-kit",
+              "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "componentId": "skill",
+              "kind": "skill",
+              "exposedName": "review",
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "via": "selected"
+            }
+          ],
+          "environmentGeneration": 1
+        },
+        "selected": {
+          "kind": "whole"
+        },
+        "selectionEdits": {
+          "component": {
+            "enabled": false,
+            "reason": "already-selected"
+          },
+          "whole": {
+            "enabled": false,
+            "reason": "already-selected"
+          },
+          "remove-component": {
+            "enabled": true,
+            "reason": null
+          },
+          "remove-package": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": {
+            "enabled": true,
+            "reason": null
+          },
+          "commit": {
+            "enabled": false,
+            "reason": "no-review"
+          },
+          "discard": {
+            "enabled": false,
+            "reason": "no-review"
+          }
+        },
+        "removeSelectionEntries": [
+          {
+            "packageId": "review-kit",
+            "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "remove": {
+              "enabled": true,
+              "reason": null
+            }
+          }
         ],
-        ["/detail/selected", { "kind": "whole" }],
-        ["/detail/selectionEdits/clear", { "enabled": true, "reason": null }],
-        ["/localSelectionEdits/clear", { "enabled": true, "reason": null }]
-      ]
+        "tools": {
+          "enabled": true,
+          "reason": null
+        }
+      },
+      "busy": false,
+      "fileReceipt": null,
+      "packageTools": false,
+      "toolsTarget": null,
+      "reopenLocalTools": {
+        "packageId": "review-kit",
+        "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "displayName": "Review Kit",
+        "capability": {
+          "enabled": true,
+          "reason": null
+        }
+      },
+      "connectToolsLaunch": null,
+      "controls": {
+        "openLocalTools": {
+          "enabled": true,
+          "reason": null
+        },
+        "openConnectTools": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "closePackageTools": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "closeDetail": {
+          "enabled": true,
+          "reason": null
+        },
+        "openInstructions": {
+          "enabled": true,
+          "reason": null
+        },
+        "openCheckout": {
+          "enabled": true,
+          "reason": null
+        },
+        "openRegisteredCheckout": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "writeLock": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "saveFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "deleteFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "rereadFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "loadPackageHistory": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "retryDetail": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "confirmRelayReview": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "previewSelection": {
+          "enabled": true,
+          "reason": null
+        },
+        "setPins": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "createSkill": {
+          "enabled": false,
+          "reason": "no-providers"
+        },
+        "changeContext": {
+          "enabled": true,
+          "reason": null
+        },
+        "show": {
+          "enabled": false,
+          "reason": "already-visible"
+        },
+        "hide": {
+          "enabled": true,
+          "reason": null
+        },
+        "suspend": {
+          "enabled": true,
+          "reason": null
+        },
+        "refresh": {
+          "enabled": true,
+          "reason": null
+        },
+        "revalidate": {
+          "enabled": true,
+          "reason": null
+        },
+        "search": {
+          "enabled": true,
+          "reason": null
+        },
+        "setTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "retryTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "setLocalPackageFilter": {
+          "enabled": true,
+          "reason": null
+        },
+        "backToFirstResults": {
+          "enabled": false,
+          "reason": "no-earlier-results"
+        },
+        "returnToGroup": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "dismissFileReceipt": {
+          "enabled": false,
+          "reason": "no-receipt"
+        }
+      },
+      "pinEditors": [
+        {
+          "scope": "thread",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "project",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "environment",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "pinEdits": {
+        "add": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "turnOff": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "reset": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        }
+      },
+      "filePins": [],
+      "localSelectionEdits": {
+        "component": {
+          "enabled": false,
+          "reason": "already-selected"
+        },
+        "whole": {
+          "enabled": false,
+          "reason": "already-selected"
+        },
+        "remove-component": {
+          "enabled": true,
+          "reason": null
+        },
+        "remove-package": {
+          "enabled": true,
+          "reason": null
+        },
+        "clear": {
+          "enabled": true,
+          "reason": null
+        },
+        "commit": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "discard": {
+          "enabled": false,
+          "reason": "no-review"
+        }
+      },
+      "tabs": [
+        {
+          "id": "thread",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "project",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "environment",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "library",
+          "selected": true,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "loaded",
+            "value": 2
+          }
+        },
+        {
+          "id": "connect",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": null
+        }
+      ],
+      "projectChoices": [],
+      "target": {
+        "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]",
+        "environmentId": "host",
+        "environmentLabel": "host",
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "checkout": {
+          "kind": "worktree",
+          "path": "/worktree"
+        }
+      },
+      "window": 0,
+      "localPackageFilter": null,
+      "localPackageFilterEdit": {
+        "applied": null,
+        "apply": {
+          "enabled": true,
+          "reason": null
+        },
+        "clear": null
+      },
+      "teamScopes": [],
+      "sources": [
+        {
+          "id": "inventory",
+          "status": "ready",
+          "label": "inventory",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "local",
+          "status": "ready",
+          "label": "local",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "private",
+          "status": "unavailable",
+          "label": "private",
+          "spaceLabel": {
+            "kind": "personal"
+          },
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "signed-out"
+          }
+        }
+      ],
+      "sourceProgress": {
+        "inventory": {
+          "mode": "skills",
+          "reason": "held",
+          "inventory": {
+            "coverage": "held",
+            "checkout": "worktree",
+            "instances": [
+              {
+                "instanceId": "codex",
+                "driver": "codex",
+                "status": "held"
+              }
+            ],
+            "instancesTruncated": false
+          }
+        },
+        "local": {
+          "mode": "skills",
+          "reason": "ready"
+        },
+        "private": {
+          "mode": "skills",
+          "reason": null
+        }
+      },
+      "teamsStatus": "idle",
+      "teamDirectoryRetry": null,
+      "teams": [],
+      "rows": [
+        {
+          "id": "[\"local\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\",\"Review Kit\"]",
+          "ref": {
+            "kind": "local",
+            "environmentId": "host",
+            "packageId": "review-kit",
+            "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "componentId": "skill"
+          },
+          "name": "Review",
+          "description": null,
+          "badges": [],
+          "chips": [],
+          "deliveryBadge": null,
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
+          "connectActions": []
+        },
+        {
+          "id": "[\"local\",\"review-kit\",\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"skill\",\"Review Kit\"]",
+          "ref": {
+            "kind": "local",
+            "environmentId": "host",
+            "packageId": "review-kit",
+            "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "componentId": "skill"
+          },
+          "name": "Review",
+          "description": null,
+          "badges": [],
+          "chips": [],
+          "deliveryBadge": null,
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
+          "connectActions": []
+        }
+      ],
+      "emptyReason": null,
+      "pinTarget": null,
+      "configuredPins": [],
+      "paused": false,
+      "locked": false,
+      "pins": {
+        "source": "none",
+        "configured": [],
+        "effective": []
+      },
+      "creatableInstances": [],
+      "permissions": {
+        "listSkillInventory": true,
+        "readSkillInventoryFile": true,
+        "readActivePromptSkill": false,
+        "writeActivePromptSkill": true,
+        "deleteActivePromptSkill": true,
+        "createActivePromptSkill": true,
+        "setActivePrompts": true,
+        "updateSettings": true,
+        "getProjectHarnessPins": true,
+        "setProjectHarnessPins": true,
+        "readThreadInstructions": true,
+        "listLibrarySkillSummaries": true,
+        "list": true,
+        "readRevision": true,
+        "inspect": true,
+        "import": true,
+        "getSelection": true,
+        "previewSelection": true,
+        "commitSelection": true,
+        "previewExport": true,
+        "exportRevision": true,
+        "importRevision": true,
+        "previewTransfer": true,
+        "transfer": true,
+        "inspectSource": true,
+        "importSource": true,
+        "inspectCheckout": true,
+        "writeCheckoutLock": true,
+        "saveFile": false,
+        "deleteFile": false,
+        "writeLock": false,
+        "confirmPull": false,
+        "confirmPublish": false
+      }
     },
     "clearSelectionReview": {
-      "base": "localReviewReady",
-      "changes": [
-        [
-          "/detail/selection/entries",
-          [
+      "context": {
+        "environmentId": "host",
+        "savedThreadId": "thread",
+        "draftProjectId": null,
+        "isScratch": false
+      },
+      "launch": {
+        "kind": "thread",
+        "thread": {
+          "environmentId": "host",
+          "threadId": "thread",
+          "projectId": "project",
+          "worktreePath": "/worktree",
+          "providerInstanceId": "codex"
+        },
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "choices": [],
+        "inventoryTarget": {
+          "kind": "thread",
+          "threadId": "thread"
+        },
+        "cwd": "/worktree",
+        "checkout": "worktree",
+        "instanceId": "codex"
+      },
+      "tab": "library",
+      "visible": true,
+      "query": "",
+      "detail": {
+        "kind": "local",
+        "ref": {
+          "kind": "local",
+          "environmentId": "host",
+          "packageId": "review-kit",
+          "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "componentId": "skill"
+        },
+        "revision": {
+          "summary": {
+            "packageId": "review-kit",
+            "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "componentId": "skill",
+            "packageName": "Review Kit",
+            "version": null,
+            "importedAt": null,
+            "name": "Review Kit",
+            "componentCount": 1,
+            "fileCount": 1,
+            "totalBytes": 9
+          },
+          "components": [
+            {
+              "id": "skill",
+              "kind": "skill",
+              "path": "review",
+              "exposedName": "review",
+              "closure": ["skill"],
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "requiredSecrets": []
+            }
+          ]
+        },
+        "selection": {
+          "projectId": "project",
+          "generation": 7,
+          "entries": [
             {
               "packageId": "review-kit",
               "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             }
-          ]
-        ],
-        [
-          "/detail/checkout/locked",
-          [
+          ],
+          "locked": [
+            {
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "componentId": "skill",
+              "kind": "skill",
+              "exposedName": "review",
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "via": "selected"
+            }
+          ],
+          "updatedAt": null,
+          "schemaVersion": 1
+        },
+        "checkout": {
+          "applies": "repository",
+          "status": "valid",
+          "selection": [
             {
               "packageId": "review-kit",
               "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             }
-          ]
-        ],
-        ["/detail/selected", { "kind": "whole" }],
-        ["/detail/review/entries", []],
-        ["/detail/removeSelectionEntries", []],
-        ["/detail/selectionEdits/clear", { "enabled": false, "reason": "not-selected" }],
-        ["/localSelectionEdits/clear", { "enabled": false, "reason": "not-selected" }]
-      ]
+          ],
+          "selectionDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lockGeneration": 1,
+          "lockDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "locked": [
+            {
+              "packageId": "review-kit",
+              "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "componentId": "skill",
+              "kind": "skill",
+              "exposedName": "review",
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "via": "selected"
+            }
+          ],
+          "environmentGeneration": 1
+        },
+        "review": {
+          "entries": [],
+          "preview": {
+            "projectId": "project",
+            "baseGeneration": 7,
+            "conflicts": [],
+            "locked": [],
+            "changes": [
+              {
+                "packageId": "review-kit",
+                "componentId": "skill",
+                "change": "removed",
+                "fromRevisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "toRevisionId": null
+              }
+            ]
+          },
+          "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
+        },
+        "selected": {
+          "kind": "whole"
+        },
+        "selectionEdits": {
+          "component": {
+            "enabled": true,
+            "reason": null
+          },
+          "whole": {
+            "enabled": true,
+            "reason": null
+          },
+          "remove-component": {
+            "enabled": false,
+            "reason": "not-selected"
+          },
+          "remove-package": {
+            "enabled": false,
+            "reason": "not-selected"
+          },
+          "clear": {
+            "enabled": false,
+            "reason": "not-selected"
+          },
+          "commit": {
+            "enabled": true,
+            "reason": null
+          },
+          "discard": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        "removeSelectionEntries": [],
+        "tools": {
+          "enabled": true,
+          "reason": null
+        }
+      },
+      "busy": false,
+      "fileReceipt": null,
+      "packageTools": false,
+      "toolsTarget": null,
+      "reopenLocalTools": {
+        "packageId": "review-kit",
+        "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "displayName": "Review Kit",
+        "capability": {
+          "enabled": true,
+          "reason": null
+        }
+      },
+      "connectToolsLaunch": null,
+      "controls": {
+        "openLocalTools": {
+          "enabled": true,
+          "reason": null
+        },
+        "openConnectTools": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "closePackageTools": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "closeDetail": {
+          "enabled": true,
+          "reason": null
+        },
+        "openInstructions": {
+          "enabled": true,
+          "reason": null
+        },
+        "openCheckout": {
+          "enabled": true,
+          "reason": null
+        },
+        "openRegisteredCheckout": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "writeLock": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "saveFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "deleteFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "rereadFile": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "loadPackageHistory": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "retryDetail": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "confirmRelayReview": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "previewSelection": {
+          "enabled": true,
+          "reason": null
+        },
+        "setPins": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "createSkill": {
+          "enabled": false,
+          "reason": "no-providers"
+        },
+        "changeContext": {
+          "enabled": true,
+          "reason": null
+        },
+        "show": {
+          "enabled": false,
+          "reason": "already-visible"
+        },
+        "hide": {
+          "enabled": true,
+          "reason": null
+        },
+        "suspend": {
+          "enabled": true,
+          "reason": null
+        },
+        "refresh": {
+          "enabled": true,
+          "reason": null
+        },
+        "revalidate": {
+          "enabled": true,
+          "reason": null
+        },
+        "search": {
+          "enabled": true,
+          "reason": null
+        },
+        "setTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "retryTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "setLocalPackageFilter": {
+          "enabled": true,
+          "reason": null
+        },
+        "backToFirstResults": {
+          "enabled": false,
+          "reason": "no-earlier-results"
+        },
+        "returnToGroup": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "dismissFileReceipt": {
+          "enabled": false,
+          "reason": "no-receipt"
+        }
+      },
+      "pinEditors": [
+        {
+          "scope": "thread",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "project",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "environment",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "pinEdits": {
+        "add": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "turnOff": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "reset": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        }
+      },
+      "filePins": [],
+      "localSelectionEdits": {
+        "component": {
+          "enabled": true,
+          "reason": null
+        },
+        "whole": {
+          "enabled": true,
+          "reason": null
+        },
+        "remove-component": {
+          "enabled": false,
+          "reason": "not-selected"
+        },
+        "remove-package": {
+          "enabled": false,
+          "reason": "not-selected"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "not-selected"
+        },
+        "commit": {
+          "enabled": true,
+          "reason": null
+        },
+        "discard": {
+          "enabled": true,
+          "reason": null
+        }
+      },
+      "tabs": [
+        {
+          "id": "thread",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "project",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "environment",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "library",
+          "selected": true,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "loaded",
+            "value": 2
+          }
+        },
+        {
+          "id": "connect",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": null
+        }
+      ],
+      "projectChoices": [],
+      "target": {
+        "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]",
+        "environmentId": "host",
+        "environmentLabel": "host",
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "checkout": {
+          "kind": "worktree",
+          "path": "/worktree"
+        }
+      },
+      "window": 0,
+      "localPackageFilter": null,
+      "localPackageFilterEdit": {
+        "applied": null,
+        "apply": {
+          "enabled": true,
+          "reason": null
+        },
+        "clear": null
+      },
+      "teamScopes": [],
+      "sources": [
+        {
+          "id": "inventory",
+          "status": "ready",
+          "label": "inventory",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "local",
+          "status": "ready",
+          "label": "local",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "private",
+          "status": "unavailable",
+          "label": "private",
+          "spaceLabel": {
+            "kind": "personal"
+          },
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "signed-out"
+          }
+        }
+      ],
+      "sourceProgress": {
+        "inventory": {
+          "mode": "skills",
+          "reason": "held",
+          "inventory": {
+            "coverage": "held",
+            "checkout": "worktree",
+            "instances": [
+              {
+                "instanceId": "codex",
+                "driver": "codex",
+                "status": "held"
+              }
+            ],
+            "instancesTruncated": false
+          }
+        },
+        "local": {
+          "mode": "skills",
+          "reason": "ready"
+        },
+        "private": {
+          "mode": "skills",
+          "reason": null
+        }
+      },
+      "teamsStatus": "idle",
+      "teamDirectoryRetry": null,
+      "teams": [],
+      "rows": [
+        {
+          "id": "[\"local\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\",\"Review Kit\"]",
+          "ref": {
+            "kind": "local",
+            "environmentId": "host",
+            "packageId": "review-kit",
+            "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "componentId": "skill"
+          },
+          "name": "Review",
+          "description": null,
+          "badges": [],
+          "chips": [],
+          "deliveryBadge": null,
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
+          "connectActions": []
+        },
+        {
+          "id": "[\"local\",\"review-kit\",\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"skill\",\"Review Kit\"]",
+          "ref": {
+            "kind": "local",
+            "environmentId": "host",
+            "packageId": "review-kit",
+            "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "componentId": "skill"
+          },
+          "name": "Review",
+          "description": null,
+          "badges": [],
+          "chips": [],
+          "deliveryBadge": null,
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
+          "connectActions": []
+        }
+      ],
+      "emptyReason": null,
+      "pinTarget": null,
+      "configuredPins": [],
+      "paused": false,
+      "locked": false,
+      "pins": {
+        "source": "none",
+        "configured": [],
+        "effective": []
+      },
+      "creatableInstances": [],
+      "permissions": {
+        "listSkillInventory": true,
+        "readSkillInventoryFile": true,
+        "readActivePromptSkill": false,
+        "writeActivePromptSkill": true,
+        "deleteActivePromptSkill": true,
+        "createActivePromptSkill": true,
+        "setActivePrompts": true,
+        "updateSettings": true,
+        "getProjectHarnessPins": true,
+        "setProjectHarnessPins": true,
+        "readThreadInstructions": true,
+        "listLibrarySkillSummaries": true,
+        "list": true,
+        "readRevision": true,
+        "inspect": true,
+        "import": true,
+        "getSelection": true,
+        "previewSelection": true,
+        "commitSelection": true,
+        "previewExport": true,
+        "exportRevision": true,
+        "importRevision": true,
+        "previewTransfer": true,
+        "transfer": true,
+        "inspectSource": true,
+        "importSource": true,
+        "inspectCheckout": true,
+        "writeCheckoutLock": true,
+        "saveFile": false,
+        "deleteFile": false,
+        "writeLock": false,
+        "confirmPull": false,
+        "confirmPublish": false
+      }
     },
     "threadOpenFile": {
-      "base": "heldFilePath",
-      "changes": [
-        ["/context/fileViewer", "thread"],
-        [
-          "/detail/openFile",
-          {
-            "id": "fixture-thread-file",
-            "viewer": "thread",
-            "capability": { "enabled": true, "reason": null }
+      "context": {
+        "environmentId": "host",
+        "savedThreadId": "thread",
+        "draftProjectId": null,
+        "isScratch": false,
+        "fileViewer": "thread"
+      },
+      "launch": {
+        "kind": "thread",
+        "thread": {
+          "environmentId": "host",
+          "threadId": "thread",
+          "projectId": "project",
+          "worktreePath": "/worktree",
+          "providerInstanceId": "codex"
+        },
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "choices": [],
+        "inventoryTarget": {
+          "kind": "thread",
+          "threadId": "thread"
+        },
+        "cwd": "/worktree",
+        "checkout": "worktree",
+        "instanceId": "codex"
+      },
+      "tab": "thread",
+      "visible": true,
+      "query": "",
+      "detail": {
+        "kind": "inventory",
+        "row": {
+          "id": "[\"inventory\",\"review\",\"file:/worktree/.agents/skills/review/SKILL.md\"]",
+          "ref": {
+            "kind": "inventory",
+            "environmentId": "host",
+            "target": {
+              "kind": "thread",
+              "threadId": "thread"
+            },
+            "snapshotId": "held",
+            "copyId": "file:/worktree/.agents/skills/review/SKILL.md"
+          },
+          "name": "review",
+          "description": null,
+          "badges": ["held"],
+          "chips": [],
+          "deliveryBadge": null
+        },
+        "copyIdentity": {
+          "name": "review",
+          "provenance": "held",
+          "copyId": "file:/worktree/.agents/skills/review/SKILL.md",
+          "path": "/worktree/.agents/skills/review/SKILL.md"
+        },
+        "content": "# Review",
+        "truncated": false,
+        "binding": null,
+        "validUtf8": null,
+        "observations": [],
+        "displayPath": "/worktree/.agents/skills/review/SKILL.md",
+        "status": "found",
+        "openFile": {
+          "id": "fixture-thread-file",
+          "viewer": "thread",
+          "capability": {
+            "enabled": true,
+            "reason": null
           }
-        ]
-      ]
+        },
+        "cleanupTarget": {
+          "scope": "thread"
+        },
+        "reread": {
+          "enabled": false,
+          "reason": "not-applicable"
+        }
+      },
+      "busy": false,
+      "fileReceipt": null,
+      "packageTools": false,
+      "toolsTarget": null,
+      "reopenLocalTools": null,
+      "connectToolsLaunch": null,
+      "controls": {
+        "openLocalTools": {
+          "enabled": true,
+          "reason": null
+        },
+        "openConnectTools": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "closePackageTools": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "closeDetail": {
+          "enabled": true,
+          "reason": null
+        },
+        "openInstructions": {
+          "enabled": true,
+          "reason": null
+        },
+        "openCheckout": {
+          "enabled": true,
+          "reason": null
+        },
+        "openRegisteredCheckout": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "writeLock": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "saveFile": {
+          "enabled": false,
+          "reason": "read-only"
+        },
+        "deleteFile": {
+          "enabled": false,
+          "reason": "read-only"
+        },
+        "rereadFile": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "loadPackageHistory": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "retryDetail": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "confirmRelayReview": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "previewSelection": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "setPins": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "createSkill": {
+          "enabled": true,
+          "reason": null
+        },
+        "changeContext": {
+          "enabled": true,
+          "reason": null
+        },
+        "show": {
+          "enabled": false,
+          "reason": "already-visible"
+        },
+        "hide": {
+          "enabled": true,
+          "reason": null
+        },
+        "suspend": {
+          "enabled": true,
+          "reason": null
+        },
+        "refresh": {
+          "enabled": true,
+          "reason": null
+        },
+        "revalidate": {
+          "enabled": true,
+          "reason": null
+        },
+        "search": {
+          "enabled": true,
+          "reason": null
+        },
+        "setTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "retryTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "setLocalPackageFilter": {
+          "enabled": true,
+          "reason": null
+        },
+        "backToFirstResults": {
+          "enabled": false,
+          "reason": "no-earlier-results"
+        },
+        "returnToGroup": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "dismissFileReceipt": {
+          "enabled": false,
+          "reason": "no-receipt"
+        }
+      },
+      "pinEditors": [
+        {
+          "scope": "thread",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "project",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "environment",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "driver",
+          "driver": "codex",
+          "open": {
+            "enabled": false,
+            "reason": "denied"
+          }
+        }
+      ],
+      "pinEdits": {
+        "add": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "turnOff": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "reset": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        }
+      },
+      "filePins": [
+        {
+          "key": "review",
+          "pinned": false,
+          "toggle": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "localSelectionEdits": {
+        "component": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "whole": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "remove-component": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "remove-package": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "commit": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "discard": {
+          "enabled": false,
+          "reason": "no-review"
+        }
+      },
+      "tabs": [
+        {
+          "id": "thread",
+          "selected": true,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "project",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "environment",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "library",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "loaded",
+            "value": 0
+          }
+        },
+        {
+          "id": "connect",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": null
+        }
+      ],
+      "projectChoices": [],
+      "target": {
+        "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
+        "environmentId": "host",
+        "environmentLabel": "host",
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "checkout": {
+          "kind": "worktree",
+          "path": "/worktree"
+        }
+      },
+      "window": 0,
+      "localPackageFilter": null,
+      "localPackageFilterEdit": null,
+      "teamScopes": [],
+      "sources": [
+        {
+          "id": "inventory",
+          "status": "ready",
+          "label": "inventory",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "local",
+          "status": "ready",
+          "label": "local",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "private",
+          "status": "unavailable",
+          "label": "private",
+          "spaceLabel": {
+            "kind": "personal"
+          },
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "signed-out"
+          }
+        }
+      ],
+      "sourceProgress": {
+        "inventory": {
+          "mode": "held",
+          "reason": "held"
+        },
+        "local": {
+          "mode": "packages",
+          "reason": null
+        },
+        "private": {
+          "mode": "skills",
+          "reason": null
+        }
+      },
+      "teamsStatus": "idle",
+      "teamDirectoryRetry": null,
+      "teams": [],
+      "rows": [
+        {
+          "id": "[\"inventory\",\"review\",\"file:/worktree/.agents/skills/review/SKILL.md\"]",
+          "ref": {
+            "kind": "inventory",
+            "environmentId": "host",
+            "target": {
+              "kind": "thread",
+              "threadId": "thread"
+            },
+            "snapshotId": "held",
+            "copyId": "file:/worktree/.agents/skills/review/SKILL.md"
+          },
+          "name": "review",
+          "description": null,
+          "badges": ["held"],
+          "chips": [],
+          "deliveryBadge": null,
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": false,
+            "reason": "not-applicable"
+          },
+          "connectActions": [],
+          "pin": {
+            "key": "review",
+            "pinned": false,
+            "toggle": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          "copyIdentity": {
+            "name": "review",
+            "provenance": "held",
+            "copyId": "file:/worktree/.agents/skills/review/SKILL.md",
+            "path": "/worktree/.agents/skills/review/SKILL.md"
+          }
+        }
+      ],
+      "emptyReason": null,
+      "pinTarget": {
+        "scope": "thread"
+      },
+      "configuredPins": [],
+      "paused": false,
+      "locked": false,
+      "pins": {
+        "source": "none",
+        "configured": [],
+        "effective": []
+      },
+      "creatableInstances": [
+        {
+          "instanceId": "codex",
+          "driver": "codex",
+          "label": "codex label",
+          "defaultLocation": "project",
+          "roots": {
+            "project": ".agents/skills",
+            "user": ".agents/skills",
+            "claudeConfig": false
+          },
+          "locations": {
+            "user": {
+              "root": "~/.agents/skills",
+              "pathPrecision": "home-relative",
+              "create": {
+                "enabled": true,
+                "reason": null
+              }
+            },
+            "project": {
+              "root": "/worktree/.agents/skills",
+              "pathPrecision": "exact",
+              "create": {
+                "enabled": true,
+                "reason": null
+              }
+            }
+          },
+          "create": {
+            "enabled": true,
+            "reason": null
+          },
+          "pinAfterCreate": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "permissions": {
+        "listSkillInventory": false,
+        "readSkillInventoryFile": false,
+        "readActivePromptSkill": true,
+        "writeActivePromptSkill": true,
+        "deleteActivePromptSkill": true,
+        "createActivePromptSkill": true,
+        "setActivePrompts": true,
+        "updateSettings": true,
+        "getProjectHarnessPins": false,
+        "setProjectHarnessPins": false,
+        "readThreadInstructions": true,
+        "listLibrarySkillSummaries": false,
+        "list": true,
+        "readRevision": true,
+        "inspect": true,
+        "import": true,
+        "getSelection": true,
+        "previewSelection": true,
+        "commitSelection": true,
+        "previewExport": true,
+        "exportRevision": true,
+        "importRevision": true,
+        "previewTransfer": true,
+        "transfer": true,
+        "inspectSource": true,
+        "importSource": true,
+        "inspectCheckout": false,
+        "writeCheckoutLock": true,
+        "saveFile": false,
+        "deleteFile": false,
+        "writeLock": false,
+        "confirmPull": false,
+        "confirmPublish": false
+      }
     },
     "draftOpenFile": {
-      "base": "heldFilePath",
-      "changes": [
-        ["/context/savedThreadId", null],
-        ["/context/draftProjectId", "project"],
-        ["/context/fileViewer", "thread-and-draft"],
-        ["/launch/kind", "project"],
-        ["/launch/thread", null],
-        ["/launch/checkout", "registered"],
-        ["/launch/cwd", "/registered"],
-        ["/launch/inventoryTarget", { "kind": "project", "projectId": "project" }],
-        ["/tab", "project"],
-        ["/tabs/0/selected", false],
-        ["/tabs/0/available", false],
-        ["/tabs/0/select", { "enabled": false, "reason": "needs-thread" }],
-        ["/tabs/1/selected", true],
-        [
-          "/target/id",
-          "[\"host\",\"project\",{\"kind\":\"project\",\"projectId\":\"project\"},\"project\",\"/registered\",\"registered\",\"/registered\",\"codex\",\"project\",null]"
-        ],
-        ["/target/checkout", { "kind": "registered", "path": "/registered" }],
-        ["/rows/0/ref/target", { "kind": "project", "projectId": "project" }],
-        ["/detail/row/ref/target", { "kind": "project", "projectId": "project" }],
-        ["/detail/cleanupTarget/scope", "project"],
-        [
-          "/detail/openFile",
-          {
-            "id": "fixture-draft-file",
-            "viewer": "draft",
-            "capability": { "enabled": true, "reason": null }
+      "context": {
+        "environmentId": "host",
+        "savedThreadId": null,
+        "draftProjectId": "project",
+        "isScratch": false,
+        "fileViewer": "thread-and-draft"
+      },
+      "launch": {
+        "thread": null,
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "choices": [],
+        "inventoryTarget": {
+          "kind": "project",
+          "projectId": "project"
+        },
+        "cwd": "/registered",
+        "checkout": "registered",
+        "instanceId": "codex",
+        "kind": "project"
+      },
+      "tab": "project",
+      "visible": true,
+      "query": "",
+      "detail": {
+        "kind": "inventory",
+        "row": {
+          "id": "[\"inventory\",\"review\",\"file:/registered/.agents/skills/review/SKILL.md\"]",
+          "ref": {
+            "kind": "inventory",
+            "environmentId": "host",
+            "target": {
+              "kind": "project",
+              "projectId": "project"
+            },
+            "snapshotId": "held",
+            "copyId": "file:/registered/.agents/skills/review/SKILL.md"
+          },
+          "name": "review",
+          "description": null,
+          "badges": ["held"],
+          "chips": [],
+          "deliveryBadge": null
+        },
+        "copyIdentity": {
+          "name": "review",
+          "provenance": "held",
+          "copyId": "file:/registered/.agents/skills/review/SKILL.md",
+          "path": "/registered/.agents/skills/review/SKILL.md"
+        },
+        "content": "# Review",
+        "truncated": false,
+        "binding": null,
+        "validUtf8": null,
+        "observations": [],
+        "displayPath": "/registered/.agents/skills/review/SKILL.md",
+        "status": "found",
+        "openFile": {
+          "id": "fixture-draft-file",
+          "viewer": "draft",
+          "capability": {
+            "enabled": true,
+            "reason": null
           }
-        ]
-      ]
+        },
+        "cleanupTarget": {
+          "scope": "project"
+        },
+        "reread": {
+          "enabled": false,
+          "reason": "not-applicable"
+        }
+      },
+      "busy": false,
+      "fileReceipt": null,
+      "packageTools": false,
+      "toolsTarget": null,
+      "reopenLocalTools": null,
+      "connectToolsLaunch": null,
+      "controls": {
+        "openLocalTools": {
+          "enabled": true,
+          "reason": null
+        },
+        "openConnectTools": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "closePackageTools": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "closeDetail": {
+          "enabled": true,
+          "reason": null
+        },
+        "openInstructions": {
+          "enabled": false,
+          "reason": "needs-thread"
+        },
+        "openCheckout": {
+          "enabled": true,
+          "reason": null
+        },
+        "openRegisteredCheckout": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "writeLock": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "saveFile": {
+          "enabled": false,
+          "reason": "read-only"
+        },
+        "deleteFile": {
+          "enabled": false,
+          "reason": "read-only"
+        },
+        "rereadFile": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "loadPackageHistory": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "retryDetail": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "confirmRelayReview": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "previewSelection": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "setPins": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "createSkill": {
+          "enabled": true,
+          "reason": null
+        },
+        "changeContext": {
+          "enabled": true,
+          "reason": null
+        },
+        "show": {
+          "enabled": false,
+          "reason": "already-visible"
+        },
+        "hide": {
+          "enabled": true,
+          "reason": null
+        },
+        "suspend": {
+          "enabled": true,
+          "reason": null
+        },
+        "refresh": {
+          "enabled": true,
+          "reason": null
+        },
+        "revalidate": {
+          "enabled": true,
+          "reason": null
+        },
+        "search": {
+          "enabled": true,
+          "reason": null
+        },
+        "setTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "retryTeams": {
+          "enabled": false,
+          "reason": "signed-out"
+        },
+        "setLocalPackageFilter": {
+          "enabled": true,
+          "reason": null
+        },
+        "backToFirstResults": {
+          "enabled": false,
+          "reason": "no-earlier-results"
+        },
+        "returnToGroup": {
+          "enabled": false,
+          "reason": "not-applicable"
+        },
+        "dismissFileReceipt": {
+          "enabled": false,
+          "reason": "no-receipt"
+        }
+      },
+      "pinEditors": [
+        {
+          "scope": "thread",
+          "open": {
+            "enabled": false,
+            "reason": "needs-thread"
+          }
+        },
+        {
+          "scope": "project",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "environment",
+          "open": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "scope": "driver",
+          "driver": "codex",
+          "open": {
+            "enabled": false,
+            "reason": "denied"
+          }
+        }
+      ],
+      "pinEdits": {
+        "add": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "turnOff": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "reset": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        }
+      },
+      "filePins": [
+        {
+          "key": "review",
+          "pinned": false,
+          "toggle": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "localSelectionEdits": {
+        "component": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "whole": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "remove-component": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "remove-package": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "clear": {
+          "enabled": false,
+          "reason": "needs-detail"
+        },
+        "commit": {
+          "enabled": false,
+          "reason": "no-review"
+        },
+        "discard": {
+          "enabled": false,
+          "reason": "no-review"
+        }
+      },
+      "tabs": [
+        {
+          "id": "thread",
+          "selected": false,
+          "available": false,
+          "select": {
+            "enabled": false,
+            "reason": "needs-thread"
+          },
+          "count": null
+        },
+        {
+          "id": "project",
+          "selected": true,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "environment",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "pins",
+            "value": 0
+          }
+        },
+        {
+          "id": "library",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": {
+            "kind": "loaded",
+            "value": 0
+          }
+        },
+        {
+          "id": "connect",
+          "selected": false,
+          "available": true,
+          "select": {
+            "enabled": true,
+            "reason": null
+          },
+          "count": null
+        }
+      ],
+      "projectChoices": [],
+      "target": {
+        "id": "[\"host\",\"project\",{\"kind\":\"project\",\"projectId\":\"project\"},\"project\",\"/registered\",\"registered\",\"/registered\",\"codex\",\"project\",null]",
+        "environmentId": "host",
+        "environmentLabel": "host",
+        "project": {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        "checkout": {
+          "kind": "registered",
+          "path": "/registered"
+        }
+      },
+      "window": 0,
+      "localPackageFilter": null,
+      "localPackageFilterEdit": null,
+      "teamScopes": [],
+      "sources": [
+        {
+          "id": "inventory",
+          "status": "ready",
+          "label": "inventory",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "local",
+          "status": "ready",
+          "label": "local",
+          "spaceLabel": null,
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": true,
+            "reason": null
+          }
+        },
+        {
+          "id": "private",
+          "status": "unavailable",
+          "label": "private",
+          "spaceLabel": {
+            "kind": "personal"
+          },
+          "hasMore": false,
+          "stale": false,
+          "active": false,
+          "continuation": {
+            "enabled": false,
+            "reason": "inactive-lane"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "signed-out"
+          }
+        }
+      ],
+      "sourceProgress": {
+        "inventory": {
+          "mode": "held",
+          "reason": "held"
+        },
+        "local": {
+          "mode": "packages",
+          "reason": null
+        },
+        "private": {
+          "mode": "skills",
+          "reason": null
+        }
+      },
+      "teamsStatus": "idle",
+      "teamDirectoryRetry": null,
+      "teams": [],
+      "rows": [
+        {
+          "id": "[\"inventory\",\"review\",\"file:/registered/.agents/skills/review/SKILL.md\"]",
+          "ref": {
+            "kind": "inventory",
+            "environmentId": "host",
+            "target": {
+              "kind": "project",
+              "projectId": "project"
+            },
+            "snapshotId": "held",
+            "copyId": "file:/registered/.agents/skills/review/SKILL.md"
+          },
+          "name": "review",
+          "description": null,
+          "badges": ["held"],
+          "chips": [],
+          "deliveryBadge": null,
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": false,
+            "reason": "not-applicable"
+          },
+          "connectActions": [],
+          "pin": {
+            "key": "review",
+            "pinned": false,
+            "toggle": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          "copyIdentity": {
+            "name": "review",
+            "provenance": "held",
+            "copyId": "file:/registered/.agents/skills/review/SKILL.md",
+            "path": "/registered/.agents/skills/review/SKILL.md"
+          }
+        }
+      ],
+      "emptyReason": null,
+      "pinTarget": {
+        "scope": "project"
+      },
+      "configuredPins": [],
+      "paused": false,
+      "locked": false,
+      "pins": {
+        "source": "none",
+        "configured": [],
+        "effective": []
+      },
+      "creatableInstances": [
+        {
+          "instanceId": "codex",
+          "driver": "codex",
+          "label": "codex label",
+          "defaultLocation": "project",
+          "roots": {
+            "project": ".agents/skills",
+            "user": ".agents/skills",
+            "claudeConfig": false
+          },
+          "locations": {
+            "user": {
+              "root": "~/.agents/skills",
+              "pathPrecision": "home-relative",
+              "create": {
+                "enabled": true,
+                "reason": null
+              }
+            },
+            "project": {
+              "root": "/registered/.agents/skills",
+              "pathPrecision": "exact",
+              "create": {
+                "enabled": true,
+                "reason": null
+              }
+            }
+          },
+          "create": {
+            "enabled": true,
+            "reason": null
+          },
+          "pinAfterCreate": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      "permissions": {
+        "listSkillInventory": false,
+        "readSkillInventoryFile": false,
+        "readActivePromptSkill": true,
+        "writeActivePromptSkill": true,
+        "deleteActivePromptSkill": true,
+        "createActivePromptSkill": true,
+        "setActivePrompts": false,
+        "updateSettings": true,
+        "getProjectHarnessPins": false,
+        "setProjectHarnessPins": false,
+        "readThreadInstructions": false,
+        "listLibrarySkillSummaries": false,
+        "list": true,
+        "readRevision": true,
+        "inspect": true,
+        "import": true,
+        "getSelection": true,
+        "previewSelection": true,
+        "commitSelection": true,
+        "previewExport": true,
+        "exportRevision": true,
+        "importRevision": true,
+        "previewTransfer": true,
+        "transfer": true,
+        "inspectSource": true,
+        "importSource": true,
+        "inspectCheckout": true,
+        "writeCheckoutLock": true,
+        "saveFile": false,
+        "deleteFile": false,
+        "writeLock": false,
+        "confirmPull": false,
+        "confirmPublish": false
+      }
     }
   },
   "results": {
