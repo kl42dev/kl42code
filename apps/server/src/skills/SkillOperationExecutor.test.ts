@@ -37,6 +37,7 @@ import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
 import * as ServerConfig from "../config.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
@@ -1055,7 +1056,7 @@ describe("SkillOperationExecutor", () => {
         yield* Deferred.await(committedAfterCut);
         yield* h.executor.stop();
 
-        assert.isTrue(Exit.isFailure(yield* Fiber.await(fRace)));
+        assert.strictEqual(failReason(yield* Fiber.await(fRace)), "placement-unavailable");
         const settledRow = yield* h.journal.findByRequest(SESSION_1, reqRace.requestId);
         assert.strictEqual(settledRow?.status, "conflict");
         assert.strictEqual(stepCalls, 0);
@@ -2966,6 +2967,156 @@ describe("SkillOperationExecutor", () => {
           { receipt: "existing", status: "applied", steps: 1 },
         );
       }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "replays the recovered receipt to a joined duplicate when stop interrupts reserve delivery (R-49)",
+    () =>
+      Effect.gen(function* () {
+        const committed = Deferred.makeUnsafe<void>();
+        const delivery = yield* makeGate();
+        const enteredRecovery = Deferred.makeUnsafe<void>();
+        const releaseRecovery = yield* makeGate();
+        let steps = 0;
+        const requestId = SkillOperationRequestId.make("req-r49-joined-stop-commit");
+
+        const harness = yield* makeHarness({
+          wrapJournal: (journal) => ({
+            ...journal,
+            reserve: (input, admission) =>
+              journal.reserve(input, admission).pipe(
+                Effect.tap(() => Deferred.succeed(committed, undefined)),
+                Effect.tap(() => Deferred.await(delivery)),
+              ),
+          }),
+        });
+        yield* harness.executor.classifyOnStart();
+        const review = yield* issueReview(harness.reviews);
+        const request: Executor.SkillOperationExecuteRequest = {
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: review.reviewId,
+          requestId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer: {
+                  proveTargets: () =>
+                    Deferred.succeed(enteredRecovery, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseRecovery)),
+                      Effect.as([fakeProof()]),
+                    ),
+                  observeSteps: () => Effect.succeed(["pre-0"]),
+                },
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        steps += 1;
+                        return { kind: "done" as const, receipt: absentReceipt };
+                      }),
+                  },
+                ],
+              }),
+            ),
+        };
+
+        const initiator = yield* Effect.forkScoped(harness.executor.execute(request));
+        yield* Deferred.await(committed);
+        const duplicate = yield* Effect.forkScoped(harness.executor.execute(request), {
+          startImmediately: true,
+        });
+        assert.isUndefined(duplicate.pollUnsafe());
+
+        const stopFiber = yield* Effect.forkScoped(harness.executor.stop(), {
+          startImmediately: true,
+        });
+        yield* Deferred.await(enteredRecovery);
+        const pending = yield* harness.journal.findByRequest(SESSION_1, requestId);
+        assert.strictEqual(pending?.status, "pending");
+        yield* Deferred.succeed(releaseRecovery, undefined);
+        yield* Fiber.join(stopFiber);
+
+        const initiatorExit = yield* Fiber.await(initiator);
+        const duplicateExit = yield* Fiber.await(duplicate);
+        const stored = yield* harness.journal.findByRequest(SESSION_1, requestId);
+        const duplicateOutcome = Exit.isSuccess(duplicateExit)
+          ? {
+              receipt: duplicateExit.value.receipt,
+              status: duplicateExit.value.operation.status,
+              sameOperation: duplicateExit.value.operation.opId === pending?.opId,
+            }
+          : Cause.hasInterruptsOnly(duplicateExit.cause)
+            ? "interrupted"
+            : failReason(duplicateExit);
+
+        assert.deepStrictEqual(
+          {
+            duplicate: duplicateOutcome,
+            status: stored?.status,
+            steps,
+            initiatorReason: failReason(initiatorExit),
+          },
+          {
+            duplicate: { receipt: "existing", status: "conflict", sameOperation: true },
+            status: "conflict",
+            steps: 0,
+            initiatorReason: "placement-unavailable",
+          },
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect("cannot start classification after executor stop has closed admission (R-50)", () =>
+    Effect.gen(function* () {
+      const cut = makeProbeScheduler();
+      let classifications = 0;
+      const tracer = Tracer.make({
+        span(options) {
+          if (options.name === "SkillOperationStartup.stop") {
+            cut.armNextYield(cut.lastRunningFiberId());
+          }
+          return Tracer.nativeTracer.span(options);
+        },
+      });
+      const harness = yield* makeHarness({
+        wrapJournal: (journal) => ({
+          ...journal,
+          classifyOnStart: (observe) => {
+            classifications += 1;
+            return journal.classifyOnStart(observe);
+          },
+        }),
+      });
+      const stopFiber = yield* Effect.forkScoped(
+        harness.executor
+          .stop()
+          .pipe(
+            Effect.provideService(Scheduler.Scheduler, cut.scheduler),
+            Effect.provideService(Tracer.Tracer, tracer),
+          ),
+        { startImmediately: true },
+      );
+      yield* Effect.addFinalizer(() => cut.release);
+      const handoff = yield* Effect.raceFirst(
+        Deferred.await(cut.paused).pipe(Effect.as("paused after executor admission closed")),
+        Fiber.await(stopFiber).pipe(Effect.as("stop completed without a startup handoff")),
+      );
+      const report = yield* harness.executor.classifyOnStart();
+      yield* cut.release;
+      yield* Fiber.join(stopFiber);
+
+      assert.deepStrictEqual(
+        { readiness: report.readiness, classifications },
+        { readiness: "unavailable", classifications: 0 },
+        handoff,
+      );
+    }).pipe(Effect.provide(runLayer)),
   );
 
   it.live("exercises a test action calling the real worker observe on a supported host", () =>

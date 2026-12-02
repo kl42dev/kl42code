@@ -58,6 +58,27 @@ const UNAVAILABLE_START_REPORT: SkillOperationStartReport = {
   outcomes: [],
 };
 
+type StartupState =
+  | { readonly kind: "idle" }
+  | {
+      readonly kind: "pending-fork";
+      readonly done: Deferred.Deferred<SkillOperationStartReport>;
+    }
+  | {
+      readonly kind: "forking";
+      readonly done: Deferred.Deferred<SkillOperationStartReport>;
+      readonly fiberReady: Deferred.Deferred<void>;
+    }
+  | {
+      readonly kind: "running";
+      readonly done: Deferred.Deferred<SkillOperationStartReport>;
+      readonly fiber: Fiber.Fiber<SkillOperationStartReport, never>;
+    }
+  | {
+      readonly kind: "settled";
+      readonly done: Deferred.Deferred<SkillOperationStartReport>;
+    };
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const journal = yield* Journal.SkillOperationJournal;
@@ -70,8 +91,7 @@ const make = Effect.gen(function* () {
   let stopping = false;
   let readinessState: SkillOperationReadinessState = "pending";
   const readyDeferred = Deferred.makeUnsafe<SkillOperationSettledReadiness>();
-  let startupDeferred: Deferred.Deferred<SkillOperationStartReport> | null = null;
-  let startupFiber: Fiber.Fiber<SkillOperationStartReport, never> | null = null;
+  let startupState: StartupState = { kind: "idle" };
 
   const settleReady = (nextState: SkillOperationSettledReadiness) => {
     if (readinessState === "pending") {
@@ -80,6 +100,16 @@ const make = Effect.gen(function* () {
     const settledState: SkillOperationSettledReadiness =
       readinessState === "ready" ? "ready" : "unavailable";
     Deferred.doneUnsafe(readyDeferred, Exit.succeed(settledState));
+  };
+
+  const beginStop = (): void => {
+    stopping = true;
+    if (startupState.kind === "pending-fork") {
+      const done = startupState.done;
+      startupState = { kind: "settled", done };
+      settleReady("unavailable");
+      Deferred.doneUnsafe(done, Exit.succeed(UNAVAILABLE_START_REPORT));
+    }
   };
 
   const settleStartupOperation = Effect.fnUntraced(function* (
@@ -152,14 +182,14 @@ const make = Effect.gen(function* () {
     return { readiness: "ready", outcomes } satisfies SkillOperationStartReport;
   });
 
-  // Load-bearing masked handoff (R-38 / R-44): publish startupDeferred before forking so a second
-  // caller joins it, and record startupFiber plus its exit observer as the child's first step so
-  // stop() always sees the running classification even if the starter yields right after forkIn.
-  const classifyOnStart = Effect.fn("SkillOperationStartup.classifyOnStart")(() =>
+  // Load-bearing masked handoff (R-38 / R-44 / R-50): publish pending-fork before reading
+  // inspectors or forking so a second caller joins it and stop() can cancel/settle it if the
+  // starter yields before forkIn; preserve the established span name across extraction (R-51).
+  const classifyOnStart = Effect.fn("SkillOperationExecutor.classifyOnStart")(() =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        if (startupDeferred !== null) {
-          return yield* restore(Deferred.await(startupDeferred));
+        if (startupState.kind !== "idle") {
+          return yield* restore(Deferred.await(startupState.done));
         }
         if (stopping) {
           settleReady("unavailable");
@@ -167,9 +197,10 @@ const make = Effect.gen(function* () {
         }
 
         const startupDone = Deferred.makeUnsafe<SkillOperationStartReport>();
-        startupDeferred = startupDone;
+        startupState = { kind: "pending-fork", done: startupDone };
         const startupInspectors = config.startupInspectors ?? {};
 
+        const fiberReady = Deferred.makeUnsafe<void>();
         let startupSettled = false;
         let startupRegistered = false;
         const onStartupExit = (exit: Exit.Exit<SkillOperationStartReport, never>) => {
@@ -177,7 +208,8 @@ const make = Effect.gen(function* () {
             return;
           }
           startupSettled = true;
-          startupFiber = null;
+          startupState = { kind: "settled", done: startupDone };
+          Deferred.doneUnsafe(fiberReady, Exit.void);
           const report = Exit.isSuccess(exit) ? exit.value : UNAVAILABLE_START_REPORT;
           settleReady(report.readiness);
           Deferred.doneUnsafe(startupDone, Exit.succeed(report));
@@ -187,7 +219,8 @@ const make = Effect.gen(function* () {
             return;
           }
           startupRegistered = true;
-          startupFiber = fiber;
+          startupState = { kind: "running", done: startupDone, fiber };
+          Deferred.doneUnsafe(fiberReady, Exit.void);
           fiber.addObserver(onStartupExit);
         };
 
@@ -202,17 +235,28 @@ const make = Effect.gen(function* () {
           return Effect.catch(classifyPendingOperations(startupInspectors), handleStartupError);
         });
 
-        const fiber = yield* Effect.forkIn(runStartup, drainScope);
-        registerStartupFiber(fiber);
+        const fiber = yield* Effect.suspend(() => {
+          if (stopping || startupState.kind !== "pending-fork") {
+            return Effect.succeed(null);
+          }
+          startupState = { kind: "forking", done: startupDone, fiberReady };
+          return Effect.forkIn(runStartup, drainScope);
+        });
+        if (fiber !== null) {
+          registerStartupFiber(fiber);
+        }
         return yield* restore(Deferred.await(startupDone));
       }),
     ),
   );
 
   const stop = Effect.fn("SkillOperationStartup.stop")(function* () {
-    stopping = true;
-    if (startupFiber) {
-      yield* Fiber.interrupt(startupFiber);
+    beginStop();
+    if (startupState.kind === "forking") {
+      yield* Deferred.await(startupState.fiberReady);
+    }
+    if (startupState.kind === "running") {
+      yield* Fiber.interrupt(startupState.fiber);
     }
     settleReady("unavailable");
   });
@@ -226,6 +270,7 @@ const make = Effect.gen(function* () {
     classifyOnStart,
     current: Effect.sync(() => readinessState),
     awaitReady: Deferred.await(readyDeferred),
+    beginStop,
     stop,
   };
 });

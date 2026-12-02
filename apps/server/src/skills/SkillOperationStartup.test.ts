@@ -24,6 +24,7 @@ import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
+import * as Tracer from "effect/Tracer";
 
 import * as ServerConfig from "../config.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
@@ -716,6 +717,77 @@ describe("SkillOperationStartup", () => {
           second: "unavailable",
         },
       );
+    }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "drains or settles a published startup whose starter was preempted before the fork (R-50)",
+    () =>
+      Effect.gen(function* () {
+        const cut = makeProbeScheduler();
+        let classifications = 0;
+        const harness = yield* makeStartupHarness({
+          config: {
+            get startupInspectors() {
+              cut.armNextYield();
+              return {};
+            },
+          },
+          wrapJournal: (journal) => ({
+            ...journal,
+            classifyOnStart: (observe) => {
+              classifications += 1;
+              return journal.classifyOnStart(observe);
+            },
+          }),
+        });
+        const starter = yield* Effect.forkScoped(
+          harness.startup
+            .classifyOnStart()
+            .pipe(Effect.provideService(Scheduler.Scheduler, cut.scheduler)),
+          { startImmediately: true },
+        );
+        yield* Effect.addFinalizer(() => cut.release);
+        yield* Deferred.await(cut.paused);
+
+        const stopFiber = yield* Effect.forkScoped(harness.startup.stop(), {
+          startImmediately: true,
+        });
+        const duplicate = yield* Effect.forkScoped(harness.startup.classifyOnStart(), {
+          startImmediately: true,
+        });
+        const stopReturnedBeforeFork = stopFiber.pollUnsafe() !== undefined;
+        const duplicateStillWaiting = duplicate.pollUnsafe() === undefined;
+        yield* cut.release;
+        yield* Fiber.join(stopFiber);
+        const first = yield* Fiber.join(starter);
+        const second = yield* Fiber.join(duplicate);
+
+        assert.deepStrictEqual(
+          { first: first.readiness, second: second.readiness, classifications },
+          { first: "unavailable", second: "unavailable", classifications: 0 },
+        );
+        assert.isFalse(stopReturnedBeforeFork && duplicateStillWaiting);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect("emits the preserved SkillOperationExecutor.classifyOnStart span name (R-51)", () =>
+    Effect.gen(function* () {
+      const spanNames: Array<string> = [];
+      const tracer = Tracer.make({
+        span(options) {
+          spanNames.push(options.name);
+          return Tracer.nativeTracer.span(options);
+        },
+      });
+      const harness = yield* makeStartupHarness();
+      const report = yield* harness.startup
+        .classifyOnStart()
+        .pipe(Effect.provideService(Tracer.Tracer, tracer));
+
+      assert.deepStrictEqual(report, { readiness: "ready", outcomes: [] });
+      assert.isTrue(spanNames.includes("SkillOperationExecutor.classifyOnStart"));
+      assert.isFalse(spanNames.includes("SkillOperationStartup.classifyOnStart"));
     }).pipe(Effect.provide(runLayer)),
   );
 

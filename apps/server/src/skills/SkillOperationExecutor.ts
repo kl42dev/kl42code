@@ -139,8 +139,11 @@ type ActiveOperationOwner = {
   readonly requestKey: string;
   readonly identity: ReplayIdentity;
   phase: "preparing" | "reserving" | "executing" | "settling" | "done";
+  forked: boolean;
   fiber: Fiber.Fiber<OwnerSettlement, SkillOperationExecutorError> | null;
+  readonly fiberReady: Deferred.Deferred<void>;
   readonly settled: Deferred.Deferred<OwnerSettlement, SkillOperationExecutorError>;
+  publishedSettlement: Exit.Exit<OwnerSettlement, SkillOperationExecutorError> | null;
 };
 
 type ActiveSlot =
@@ -721,7 +724,17 @@ const make = Effect.gen(function* () {
         owner.phase = "executing";
         const executed = yield* executeSteps(reserveResult.operation, sealedPlan, owner, context);
         return { kind: "result", value: executed } satisfies OwnerSettlement;
-      }),
+      }).pipe(
+        // Store the typed settlement under the mask before exiting so a pending stop interrupt at
+        // mask exit does not replace a recovered COMMIT-cut receipt or result (R-49).
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (owner.publishedSettlement === null) {
+              owner.publishedSettlement = exit;
+            }
+          }),
+        ),
+      ),
     );
 
   // Before the hand-over, permit acquisition and receipt lookup run in the caller's own
@@ -778,8 +791,11 @@ const make = Effect.gen(function* () {
                 requestKey: context.requestKey,
                 identity: context.identity,
                 phase: "preparing",
+                forked: false,
                 fiber: null,
+                fiberReady: Deferred.makeUnsafe<void>(),
                 settled: Deferred.makeUnsafe(),
+                publishedSettlement: null,
               };
 
               let ownerSettled = false;
@@ -793,10 +809,11 @@ const make = Effect.gen(function* () {
                 ownerSettled = true;
                 nextOwner.phase = "done";
                 nextOwner.fiber = null;
+                Deferred.doneUnsafe(nextOwner.fiberReady, Exit.void);
                 if (activeSlot?.kind === "owner" && activeSlot.owner === nextOwner) {
                   activeSlot = null;
                 }
-                Deferred.doneUnsafe(nextOwner.settled, exit);
+                Deferred.doneUnsafe(nextOwner.settled, nextOwner.publishedSettlement ?? exit);
               };
               const registerOwnerFiber = (
                 fiber: Fiber.Fiber<OwnerSettlement, SkillOperationExecutorError>,
@@ -806,6 +823,7 @@ const make = Effect.gen(function* () {
                 }
                 ownerRegistered = true;
                 nextOwner.fiber = fiber;
+                Deferred.doneUnsafe(nextOwner.fiberReady, Exit.void);
                 fiber.addObserver(onOwnerExit);
               };
 
@@ -826,8 +844,16 @@ const make = Effect.gen(function* () {
                 owner: nextOwner,
               };
               Deferred.doneUnsafe(admittingSlot.released, Exit.void);
-              const fiber = yield* Effect.forkIn(runForkedOwner, drainScope);
-              registerOwnerFiber(fiber);
+              const fiber = yield* Effect.suspend(() => {
+                if (stopping || nextOwner.phase === "done") {
+                  return Effect.succeed(null);
+                }
+                nextOwner.forked = true;
+                return Effect.forkIn(runForkedOwner, drainScope);
+              });
+              if (fiber !== null) {
+                registerOwnerFiber(fiber);
+              }
               return nextOwner;
             }),
           );
@@ -900,13 +926,30 @@ const make = Effect.gen(function* () {
   });
 
   const stop = Effect.fn("SkillOperationExecutor.stop")(function* () {
+    // Close both admission gates in one synchronous transition before either service waits (R-50).
     stopping = true;
+    startup.beginStop();
     const slot = activeSlot;
-    if (slot?.kind === "owner" && slot.owner.fiber) {
-      if (canInterruptOnStop(slot.owner)) {
-        yield* Fiber.interrupt(slot.owner.fiber);
+    if (slot?.kind === "owner") {
+      const owner = slot.owner;
+      if (!owner.forked && owner.phase !== "done") {
+        owner.phase = "done";
+        Deferred.doneUnsafe(owner.fiberReady, Exit.void);
+        if (activeSlot === slot) {
+          activeSlot = null;
+        }
+        Deferred.doneUnsafe(owner.settled, Exit.fail(executorError("placement-unavailable")));
       } else {
-        yield* Fiber.await(slot.owner.fiber);
+        if (owner.fiber === null && owner.phase !== "done") {
+          yield* Deferred.await(owner.fiberReady);
+        }
+        if (owner.fiber !== null) {
+          if (canInterruptOnStop(owner)) {
+            yield* Fiber.interrupt(owner.fiber);
+          } else {
+            yield* Fiber.await(owner.fiber);
+          }
+        }
       }
     }
     yield* startup.stop();
