@@ -68,20 +68,23 @@ const deadline = Date.now() + timeoutMs;
 const probe = () => new Promise((resolve) => {
   const request = http.get({ hostname: host, port, path: "/", timeout: probeTimeoutMs }, (response) => {
     response.resume();
-    response.once("end", () => resolve(response.statusCode >= 200 && response.statusCode < 300));
+    response.once("end", () => resolve(response.statusCode >= 200 && response.statusCode < 300 ? "ready" : "not-ready"));
   });
   request.once("timeout", () => {
     request.destroy();
-    resolve(false);
+    resolve("not-ready");
   });
-  request.once("error", () => resolve(false));
+  request.once("error", (error) => resolve(error?.code === "ECONNREFUSED" ? "refused" : "not-ready"));
 });
 (async () => {
+  let refusedOnly = true;
   while (Date.now() < deadline) {
-    if (await probe()) process.exit(0);
+    const result = await probe();
+    if (result === "ready") process.exit(0);
+    refusedOnly &&= result === "refused";
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  process.exit(1);
+  process.exit(refusedOnly ? 2 : 1);
 })().catch(() => process.exit(1));`;
 
 const WS_SERVICE_INSTALLED_SCRIPT = String.raw`const fs = require("node:fs");

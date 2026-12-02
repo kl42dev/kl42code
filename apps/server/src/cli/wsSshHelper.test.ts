@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Supplies POSIX process metadata for the archive helper.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -196,5 +198,81 @@ it.effect.each(["launchd", "systemd"] as const)(
         baseDir,
       ]);
       assert.equal(output, "true");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const listenHttp = (statusCode: number) =>
+  Effect.acquireRelease(
+    Effect.promise(
+      () =>
+        new Promise<{ readonly server: NodeHttp.Server; readonly port: number }>((resolve) => {
+          const server = NodeHttp.createServer((_request, response) => {
+            response.statusCode = statusCode;
+            response.end();
+          });
+          server.listen(0, "127.0.0.1", () => {
+            const address = server.address() as NodeNet.AddressInfo;
+            resolve({ server, port: address.port });
+          });
+        }),
+    ),
+    ({ server }) =>
+      Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+  );
+
+const closedLoopbackPort = Effect.promise(
+  () =>
+    new Promise<number>((resolve) => {
+      const server = NodeNet.createServer();
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address() as NodeNet.AddressInfo;
+        server.close(() => resolve(address.port));
+      });
+    }),
+);
+
+it.live(
+  "ws-wait-ready exits 0 when ready, 1 when unhealthy, and 2 when connection is refused",
+  () =>
+    Effect.gen(function* () {
+      const previousExitCode = process.exitCode;
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          process.exitCode = previousExitCode;
+        }),
+      );
+
+      const healthy = yield* listenHttp(200);
+      process.exitCode = undefined;
+      yield* Command.runWith(sshHelperCommand, { version: "0.0.0" })([
+        "ws-wait-ready",
+        String(healthy.port),
+        "150",
+        "500",
+        "127.0.0.1",
+      ]);
+      assert.equal(process.exitCode, undefined);
+
+      const unhealthy = yield* listenHttp(503);
+      process.exitCode = undefined;
+      yield* Command.runWith(sshHelperCommand, { version: "0.0.0" })([
+        "ws-wait-ready",
+        String(unhealthy.port),
+        "150",
+        "500",
+        "127.0.0.1",
+      ]);
+      assert.equal(process.exitCode, 1);
+
+      const closedPort = yield* closedLoopbackPort;
+      process.exitCode = undefined;
+      yield* Command.runWith(sshHelperCommand, { version: "0.0.0" })([
+        "ws-wait-ready",
+        String(closedPort),
+        "150",
+        "500",
+        "127.0.0.1",
+      ]);
+      assert.equal(process.exitCode, 2);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -2,6 +2,8 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
@@ -23,6 +25,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as SshAuth from "./auth.ts";
 import { remoteStateKey } from "./command.ts";
 import * as SshTunnel from "./tunnel.ts";
+import { buildWsLaunchFunctions } from "./wsLaunch.ts";
 
 const makeHandle = (stdout: string, running: boolean) => {
   const stdoutStream = Stream.make(new TextEncoder().encode(stdout));
@@ -533,5 +536,77 @@ cp "$WS_FIXTURE/SHA256SUMS" "$WS_FIXTURE/${stem}.tar.gz" "$destination/"
       ),
       Effect.scoped,
     ),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "wait_ready exits 0 when ready, 1 when unhealthy, and 2 when connection is refused",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-wait-ready-" });
+        const runWaitReady = (port: number) =>
+          Effect.promise(
+            () =>
+              new Promise<number | null>((resolve, reject) => {
+                const child = NodeChildProcess.spawn(
+                  "/bin/sh",
+                  [
+                    "-c",
+                    `STATE_DIR=$1; T3_ARCHIVE_MODE=0; REMOTE_PORT=$2\n${buildWsLaunchFunctions({ probeTimeoutMs: 500 })}\nwait_ready 150`,
+                    "sh",
+                    stateDir,
+                    String(port),
+                  ],
+                  {
+                    stdio: "ignore",
+                    env: {
+                      ...process.env,
+                      PATH: `${NodePath.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+                    },
+                  },
+                );
+                child.once("error", reject);
+                child.once("close", (code) => resolve(code));
+              }),
+          );
+        const listenHttp = (statusCode: number) =>
+          Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<{ readonly server: NodeHttp.Server; readonly port: number }>(
+                  (resolve) => {
+                    const server = NodeHttp.createServer((_request, response) => {
+                      response.statusCode = statusCode;
+                      response.end();
+                    });
+                    server.listen(0, "127.0.0.1", () => {
+                      const address = server.address() as NodeNet.AddressInfo;
+                      resolve({ server, port: address.port });
+                    });
+                  },
+                ),
+            ),
+            ({ server }) =>
+              Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+          );
+
+        const healthy = yield* listenHttp(200);
+        assert.equal(yield* runWaitReady(healthy.port), 0);
+
+        const unhealthy = yield* listenHttp(503);
+        assert.equal(yield* runWaitReady(unhealthy.port), 1);
+
+        const closedPort = yield* Effect.promise(
+          () =>
+            new Promise<number>((resolve) => {
+              const server = NodeNet.createServer();
+              server.listen(0, "127.0.0.1", () => {
+                const address = server.address() as NodeNet.AddressInfo;
+                server.close(() => resolve(address.port));
+              });
+            }),
+        );
+        assert.equal(yield* runWaitReady(closedPort), 2);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
