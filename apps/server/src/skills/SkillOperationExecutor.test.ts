@@ -4641,4 +4641,100 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         assert.strictEqual(cleanResult.operation.steps[1]?.state, "pending");
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "preserves optional-observer settlement when no observer is configured while keeping per-step proof when an observer is present",
+    () =>
+      Effect.gen(function* () {
+        // 1. Action with no observer and no startup inspector settles applied without worker observation dispatches.
+        const noObserverHarness = yield* makeHarness();
+        yield* noObserverHarness.executor.classifyOnStart();
+        const noObserverReview = yield* issueReview(noObserverHarness.reviews);
+        const { observer: _omittedObserver, ...planWithoutObserver } = makeSimplePlan();
+        const noObserverResult = yield* noObserverHarness.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: noObserverReview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r62-no-observer"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () => Effect.succeed(planWithoutObserver),
+        });
+        const noObserverClaims = yield* noObserverHarness.sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM skill_operation_claims
+          WHERE op_id = ${noObserverResult.operation.opId}
+        `;
+        assert.deepStrictEqual(
+          {
+            status: noObserverResult.operation.status,
+            marker: noObserverResult.operation.steps[0]?.state,
+            claims: noObserverClaims[0]?.count,
+            dispatches: noObserverHarness.dispatches.map((job) => job.op),
+          },
+          { status: "applied", marker: "done", claims: 0, dispatches: [] },
+        );
+
+        // 2. Action with an observer keeps per-step proof: mismatch fails closed to repair-required with claim kept.
+        const mismatchHarness = yield* makeHarness();
+        yield* mismatchHarness.executor.classifyOnStart();
+        const mismatchReview = yield* issueReview(mismatchHarness.reviews);
+        const mismatchResult = yield* mismatchHarness.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: mismatchReview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r62-observer-mismatch"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer: {
+                  proveTargets: () => Effect.succeed([fakeProof()]),
+                  observeSteps: () => Effect.succeed(["unexpected-postimage"]),
+                },
+              }),
+            ),
+        });
+        const mismatchClaims = yield* mismatchHarness.sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM skill_operation_claims
+          WHERE op_id = ${mismatchResult.operation.opId}
+        `;
+        assert.deepStrictEqual(
+          {
+            status: mismatchResult.operation.status,
+            marker: mismatchResult.operation.steps[0]?.state,
+            claims: mismatchClaims[0]?.count,
+          },
+          { status: "repair-required", marker: "pending", claims: 1 },
+        );
+        assert.isTrue(mismatchHarness.dispatches.some((job) => job.op === "listLeftovers"));
+
+        // 3. Action with an observer that confirms the postimage settles applied and releases claims.
+        const provedHarness = yield* makeHarness();
+        yield* provedHarness.executor.classifyOnStart();
+        const provedReview = yield* issueReview(provedHarness.reviews);
+        const provedResult = yield* provedHarness.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: provedReview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r62-observer-proved"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () => Effect.succeed(makeSimplePlan()),
+        });
+        const provedClaims = yield* provedHarness.sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM skill_operation_claims
+          WHERE op_id = ${provedResult.operation.opId}
+        `;
+        assert.deepStrictEqual(
+          {
+            status: provedResult.operation.status,
+            marker: provedResult.operation.steps[0]?.state,
+            claims: provedClaims[0]?.count,
+          },
+          { status: "applied", marker: "done", claims: 0 },
+        );
+        assert.isTrue(provedHarness.dispatches.some((job) => job.op === "listLeftovers"));
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

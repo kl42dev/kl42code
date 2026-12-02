@@ -524,13 +524,21 @@ const make = Effect.gen(function* () {
         ordinal,
         stepOutcome.receipt ?? null,
       );
-      const decodedPlans = new Map<SkillOps.SkillOperationId, Schema.Json>();
-      const verified = yield* observeOperation(worker, candidateOperation, observer, decodedPlans);
-      if (verified === null) {
-        return yield* finishOperation("repair-required", "postimage-mismatch");
+      let innerPlan: Schema.Json | undefined;
+      if (observer !== undefined) {
+        const decodedPlans = new Map<SkillOps.SkillOperationId, Schema.Json>();
+        const verified = yield* observeOperation(
+          worker,
+          candidateOperation,
+          observer,
+          decodedPlans,
+        );
+        if (verified === null) {
+          return yield* finishOperation("repair-required", "postimage-mismatch");
+        }
+        innerPlan = decodedPlans.get(opId);
       }
 
-      const innerPlan = decodedPlans.get(opId);
       let terminalStatus: SkillOps.SkillOperationFinishedStatus | null = null;
       if (isLastStep) {
         terminalStatus = "applied";
