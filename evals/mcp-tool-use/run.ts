@@ -42,7 +42,10 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
 import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../apps/server/src/mcp/McpInvocationContext.ts";
-import { advertisedJsonSchema } from "../../apps/server/src/mcp/advertisedJsonSchema.ts";
+import {
+  advertisedJsonSchema,
+  advertisedParametersSchema,
+} from "../../apps/server/src/mcp/advertisedJsonSchema.ts";
 import * as Contracts from "@t3tools/contracts";
 import {
   EnvironmentId,
@@ -538,47 +541,31 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   HtmlToolkit,
   MessageToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
-const advertisedArgumentsOnly = (tool: Tool.Any) => {
-  const { properties } = advertisedJsonSchema(tool);
-  const accepted = new Set(isRecord(properties) ? Object.keys(properties) : []);
-  const acceptedText = [...accepted].join(", ") || "none";
-  return Schema.Record(Schema.String, Schema.Unknown).check(
-    Schema.makeFilter((input) => {
-      const unknown = Object.keys(input).filter((key) => !accepted.has(key));
-      if (unknown.length === 0) return undefined;
-      const named = unknown.slice(0, 5).map((key) => JSON.stringify(key.slice(0, 64)));
-      const more =
-        unknown.length > named.length ? ` and ${unknown.length - named.length} more` : "";
-      return `Unknown argument${unknown.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments: ${acceptedText}.`;
-    }),
-  );
-};
 const omitUndefinedEntries = <T extends Record<string, unknown>>(value: T): T =>
   Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined)) as T;
 const configureTool = ThreadToolkit.tools.t3_thread_configure;
-const configureInputSchema = advertisedArgumentsOnly(configureTool).pipe(
-  Schema.decodeTo(Schema.toCodecJson(configureTool.parametersSchema)),
-);
+const configureInputSchema = advertisedParametersSchema(configureTool);
 const decodeConfigureInputExit = (input: unknown) =>
-  Exit.map(Schema.decodeUnknownExit(configureInputSchema)(input), (value) =>
-    omitUndefinedEntries(value as Record<string, unknown>),
+  Exit.map(
+    Schema.decodeUnknownExit(configureInputSchema)(input, {
+      onExcessProperty: "ignore",
+      errors: "all",
+    }),
+    (value) => omitUndefinedEntries(value as Record<string, unknown>),
   );
 const decodeConfigureInputOption = (input: unknown) =>
   Option.map(Schema.decodeUnknownOption(configureInputSchema)(input), (value) =>
     omitUndefinedEntries(value as Record<string, unknown>),
   );
 
-// McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
-// For t3_thread_configure, keep the real advertised top-level argument check so Codex's
-// normalization does not silently strip misspelled top-level arguments before answerToolCall.
+// Decode every T3 tool with McpHttpServer's advertised parameter schema so evals match the server
+// (rejecting undeclared top-level keys and retrying top-level `"null"` strings as JSON null).
 const t3InputDecoders = new Map(
   t3SourceTools.map((tool) => [
     tool.name,
     tool.name === configureTool.name
       ? decodeConfigureInputOption
-      : Schema.decodeUnknownOption(
-          Schema.toCodecJson(tool.parametersSchema as Schema.Codec<unknown, unknown>),
-        ),
+      : Schema.decodeUnknownOption(advertisedParametersSchema(tool)),
   ]),
 );
 const t3Tools: ReadonlyArray<ApiTool> = t3SourceTools.map((tool) => ({

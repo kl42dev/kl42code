@@ -1,5 +1,9 @@
 import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 import { Tool } from "effect/ai";
 
 type Json = unknown;
@@ -139,4 +143,82 @@ export const advertisedJsonSchema = (tool: Tool.Any) => {
     } as ReturnType<typeof Tool.getJsonSchema>;
   }
   return compacted as ReturnType<typeof Tool.getJsonSchema>;
+};
+
+const MAX_NAMED_ARGUMENTS = 5;
+const MAX_ARGUMENT_NAME_CHARS = 64;
+
+const cutArgumentName = (text: string) => {
+  if (text.length <= MAX_ARGUMENT_NAME_CHARS) return text;
+  // Half an emoji serializes to a lone surrogate escape, which provider JSON parsers reject.
+  const last = text.charCodeAt(MAX_ARGUMENT_NAME_CHARS - 1);
+  return `${text.slice(0, last >= 0xd800 && last <= 0xdbff ? MAX_ARGUMENT_NAME_CHARS - 1 : MAX_ARGUMENT_NAME_CHARS)}…`;
+};
+
+/**
+ * Rejects top-level arguments the advertised schema does not list, naming them. Nested objects stay lenient:
+ * the advertised schema merges tagged unions, so strict decoding would reject keys agents were shown.
+ */
+const advertisedArgumentsOnly = (tool: Tool.Any) => {
+  const { properties } = advertisedJsonSchema(tool);
+  const accepted = new Set(Predicate.isObject(properties) ? Object.keys(properties) : []);
+  const acceptedText = [...accepted].join(", ") || "none";
+  return Schema.Record(Schema.String, Schema.Unknown).check(
+    Schema.makeFilter((input) => {
+      const unknown = Object.keys(input).filter((key) => !accepted.has(key));
+      if (unknown.length === 0) return undefined;
+      const named = unknown
+        .slice(0, MAX_NAMED_ARGUMENTS)
+        .map((key) => JSON.stringify(cutArgumentName(key)));
+      const more =
+        unknown.length > named.length ? ` and ${unknown.length - named.length} more` : "";
+      return `Unknown argument${unknown.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments: ${acceptedText}.`;
+    }),
+  );
+};
+
+const replaceTopLevelNullStrings = (
+  input: Readonly<Record<string, unknown>>,
+): Record<string, unknown> | undefined => {
+  const entries = Object.entries(input);
+  if (!entries.some(([, value]) => value === "null")) return undefined;
+  // Object.fromEntries defines own properties even for "__proto__", keeping unknown-key checks intact.
+  return Object.fromEntries(entries.map(([key, value]) => [key, value === "null" ? null : value]));
+};
+
+/**
+ * Decodes tool arguments against the advertised top-level keys and the tool's JSON codec.
+ * When decoding fails and one or more top-level values are the exact string `"null"`, retries
+ * once with those values replaced by JSON `null`; if the retry also fails, returns the first failure.
+ */
+export const advertisedParametersSchema = (tool: Tool.Any) => {
+  const parametersSchema = tool.parametersSchema as Schema.Codec<unknown, unknown>;
+  const base = advertisedArgumentsOnly(tool).pipe(
+    Schema.decodeTo(Schema.toCodecJson(parametersSchema)),
+  );
+  const decodeBase = Schema.decodeUnknownEffect(base);
+  const encodeBase = Schema.encodeUnknownEffect(base);
+  return Schema.Record(Schema.String, Schema.Unknown).pipe(
+    Schema.decodeTo(Schema.toType(parametersSchema), {
+      decode: SchemaGetter.transformEffect((input, options) =>
+        Effect.result(decodeBase(input, options)).pipe(
+          Effect.flatMap((first) => {
+            if (Result.isSuccess(first)) return Effect.succeed(first.success);
+            const rewritten = replaceTopLevelNullStrings(input);
+            if (rewritten === undefined) return Effect.fail(first.failure.issue);
+            return Effect.result(decodeBase(rewritten, options)).pipe(
+              Effect.flatMap((second) =>
+                Result.isSuccess(second)
+                  ? Effect.succeed(second.success)
+                  : Effect.fail(first.failure.issue),
+              ),
+            );
+          }),
+        ),
+      ),
+      encode: SchemaGetter.transformEffect((value, options) =>
+        encodeBase(value, options).pipe(Effect.mapError((error) => error.issue)),
+      ),
+    }),
+  );
 };
