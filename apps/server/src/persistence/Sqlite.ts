@@ -211,26 +211,31 @@ const mapInspectionFailure = (
   );
 };
 
-const buildAdmittedSharedStorage = (
-  dbPath: string,
+const buildOrderedStorage = <E, R>(
+  sqlLayer: Layer.Layer<SqlClient.SqlClient, E, R>,
   lease: SecretStoreAdmission.SecretStoreLayoutLeaseWitness,
 ) => {
   const leaseLayer = Layer.succeed(SecretStoreAdmission.SecretStoreLayoutLease, lease);
-  return Layer.mergeAll(
-    layerSharedCurrentWal(dbPath),
-    ServerSecretStore.layer.pipe(Layer.provide(leaseLayer)),
-    leaseLayer,
-  );
+  return Layer.unwrap(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return ServerSecretStore.layer.pipe(
+        Layer.provideMerge(leaseLayer),
+        Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+      );
+    }),
+  ).pipe(Layer.provide(sqlLayer));
 };
 
-/**
- * Ordered CLI DB + secret-store admission helper. `"live"` requires an existing current WAL DB
- * without claiming ownership; `"ordinary"` runs closed-scope owned setup when needed then reenters shared.
- */
-export const layerCliStorage = (
-  mode: CliStorageMode,
-  options?: { readonly onBeforeReentry?: Effect.Effect<void> },
-) =>
+/** Owned CLI storage branch: builds the database first, then the secret store with the inherited lease. */
+export const layerOwnedCliStorage = Layer.unwrap(
+  Effect.gen(function* () {
+    const lease = yield* SecretStoreAdmission.SecretStoreLayoutLease;
+    return buildOrderedStorage(layerConfig, lease);
+  }),
+);
+
+export const layerCliStorage = (mode: CliStorageMode) =>
   Layer.unwrap(
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
@@ -259,9 +264,7 @@ export const layerCliStorage = (
           });
         }
       } else {
-        // Probe existing directory under a shared layout lease that we either retain (current_wal)
-        // or close completely before attempting ownership (ordinary setup) or failing (live).
-        const probeScope = yield* Scope.make();
+        const probeScope = yield* Scope.fork(yield* Effect.scope);
         const probeResult = yield* Effect.gen(function* () {
           const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
             baseDir: config.baseDir,
@@ -283,8 +286,7 @@ export const layerCliStorage = (
           ),
         );
         if (probeResult.kind === "ready") {
-          yield* Effect.addFinalizer((exit) => Scope.close(probeScope, exit));
-          return buildAdmittedSharedStorage(config.dbPath, probeResult.lease);
+          return buildOrderedStorage(layerSharedCurrentWal(config.dbPath), probeResult.lease);
         }
         const { probed } = probeResult;
         if (
@@ -303,8 +305,6 @@ export const layerCliStorage = (
         }
       }
 
-      // Ordinary closed-scope owned initialization branch:
-      // minimal state dir -> owner -> shared layout -> re-probe -> layerConfig -> close DB -> layout -> owner.
       yield* Effect.scoped(
         Effect.gen(function* () {
           yield* ServerConfig.ensureMinimalStateDirectory(config.stateDir).pipe(
@@ -354,11 +354,6 @@ export const layerCliStorage = (
         }),
       );
 
-      if (options?.onBeforeReentry !== undefined) {
-        yield* options.onBeforeReentry;
-      }
-
-      // Reenter shared layout and revalidate before returning the CLI storage layer.
       const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
         baseDir: config.baseDir,
         stateDir: config.stateDir,
@@ -382,7 +377,7 @@ export const layerCliStorage = (
         });
       }
 
-      return buildAdmittedSharedStorage(config.dbPath, lease);
+      return buildOrderedStorage(layerSharedCurrentWal(config.dbPath), lease);
     }),
   );
 

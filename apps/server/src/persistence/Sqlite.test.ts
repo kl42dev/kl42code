@@ -17,7 +17,8 @@ import * as SqlError from "effect/sql/SqlError";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
-import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
@@ -507,57 +508,123 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
         );
         assert.equal(incompatErr._tag, "MigrationError");
 
-        // 4. Competing change at reentry (restore journal planted before reentry) fails instead of running with stale proof.
+        // 4. Competing change appearing after owned setup's layout check fails reentry instead of running with stale proof.
         const reentryFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-reentry-", {
           createStateDir: true,
         });
         const reentryConfig = yield* makeIsolatedServerConfig(reentryFixture);
-        const reentryErr = yield* Effect.void.pipe(
-          Effect.provide(
-            SqlitePersistence.layerCliStorage("ordinary", {
-              onBeforeReentry: fs
-                .writeFileString(
+        let plantedFence = false;
+        const fenceOnSetupFs = FileSystem.make({
+          ...fs,
+          readDirectory: (target, options) =>
+            Effect.gen(function* () {
+              const entries = yield* fs.readDirectory(target, options);
+              if (!plantedFence && target === reentryConfig.stateDir) {
+                plantedFence = true;
+                yield* fs.writeFileString(
                   NodePath.join(reentryConfig.stateDir, "environment-restore-journal.json"),
                   '{"version":1}\n',
-                )
-                .pipe(Effect.orDie),
-            }).pipe(Layer.provide(ServerConfig.layer(reentryConfig))),
+                );
+              }
+              return entries;
+            }),
+        });
+        const reentryErr = yield* Effect.void.pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("ordinary").pipe(
+              Layer.provide(ServerConfig.layer(reentryConfig)),
+              Layer.provide(Layer.succeed(FileSystem.FileSystem, fenceOnSetupFs)),
+            ),
           ),
           Effect.flip,
         );
+        assert.isTrue(plantedFence);
         assert.equal(reentryErr._tag, "SecretStoreAdmissionError");
         if (reentryErr._tag === "SecretStoreAdmissionError") {
           assert.equal(reentryErr.reason, "restore_journal");
         }
+      }),
+  );
 
-        // 5. Exclusive lock prevents reentry cleanly.
-        const busyReentryFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-reentry-busy-", {
+  it.effect(
+    "builds the database before the secret store on both owned and shared CLI storage branches",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+
+        // 1. Owned branch: a failing DB must not leave a freshly created secrets directory.
+        const ownedFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-order-owned-", {
           createStateDir: true,
         });
-        const busyReentryConfig = yield* makeIsolatedServerConfig(busyReentryFixture);
-        let held: ReturnType<typeof acquireLayoutLock> | undefined;
-        try {
-          const busyErr = yield* Effect.void.pipe(
+        const ownedConfig = yield* makeIsolatedServerConfig(ownedFixture);
+        yield* fs.writeFileString(ownedConfig.dbPath, "not-a-sqlite-database");
+        const ownedErr = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+              baseDir: ownedConfig.baseDir,
+              stateDir: ownedConfig.stateDir,
+              mode: "shared",
+              busyTimeoutMs: 0,
+              createIfMissing: true,
+            });
+            return yield* Effect.void.pipe(
+              Effect.provide(
+                EnvironmentAuth.layerOwnedRuntime.pipe(
+                  Layer.provide(ServerConfig.layer(ownedConfig)),
+                  Layer.provide(Layer.succeed(SecretStoreAdmission.SecretStoreLayoutLease, lease)),
+                ),
+              ),
+              Effect.flip,
+            );
+          }),
+        );
+        assert.isDefined(ownedErr);
+        assert.isFalse(
+          yield* fs.exists(ownedConfig.secretsDir),
+          "owned branch must fail on DB before ServerSecretStore creates userdata/secrets",
+        );
+
+        // 2. Shared branch: on a closed current WAL DB (no -shm), SQLite opens (-shm present)
+        //    strictly before ServerSecretStore creates userdata/secrets.
+        const sharedFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-order-shared-", {
+          createStateDir: true,
+        });
+        const sharedConfig = yield* makeIsolatedServerConfig(sharedFixture);
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`PRAGMA journal_mode = WAL;`;
+          yield* runMigrations();
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: sharedConfig.dbPath })));
+        assert.isFalse(yield* fs.exists(`${sharedConfig.dbPath}-shm`));
+
+        let shmPresentWhenSecretsCreated = false;
+        const observingFs = FileSystem.make({
+          ...fs,
+          makeDirectory: (dirPath, options) =>
+            Effect.gen(function* () {
+              if (dirPath === sharedConfig.secretsDir) {
+                shmPresentWhenSecretsCreated = yield* fs.exists(`${sharedConfig.dbPath}-shm`);
+              }
+              return yield* fs.makeDirectory(dirPath, options);
+            }),
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`SELECT 1`;
+          }).pipe(
             Effect.provide(
-              SqlitePersistence.layerCliStorage("ordinary", {
-                onBeforeReentry: Effect.sync(() => {
-                  held = acquireLayoutLock(busyReentryConfig.stateDir, {
-                    mode: "exclusive",
-                    busyTimeoutMs: 0,
-                    createIfMissing: false,
-                  });
-                }),
-              }).pipe(Layer.provide(ServerConfig.layer(busyReentryConfig))),
+              SqlitePersistence.layerCliStorage("ordinary").pipe(
+                Layer.provide(ServerConfig.layer(sharedConfig)),
+              ),
             ),
-            Effect.flip,
-          );
-          assert.equal(busyErr._tag, "SecretStoreAdmissionError");
-          if (busyErr._tag === "SecretStoreAdmissionError") {
-            assert.equal(busyErr.reason, "busy");
-          }
-        } finally {
-          held?.release();
-        }
+            Effect.provideService(FileSystem.FileSystem, observingFs),
+          ),
+        );
+        assert.isTrue(
+          shmPresentWhenSecretsCreated,
+          "shared branch must build SQLite before ServerSecretStore creates userdata/secrets",
+        );
       }),
   );
 });

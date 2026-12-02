@@ -1,9 +1,12 @@
 import { SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 
+import { ensureMinimalStateDirectory } from "../config.ts";
+import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import {
   acquireLayoutLock,
   SecretStoreLockError,
@@ -188,3 +191,91 @@ export const assertInheritedLayoutAdmission = Effect.fn(
   });
   yield* checkLegacyClassification(input.baseDir, witness.stateDir);
 });
+
+/**
+ * Runs a short managed-file read or write under layout admission, closing the
+ * lease before returning. Handles absent state directories either via `onAbsent`
+ * (read-only defaults) or closed-scope owner-then-layout bootstrap when
+ * `bootstrapRuntimeStatePath` is provided.
+ */
+export const withManagedHomeAdmission = Effect.fn("SecretStoreAdmission.withManagedHomeAdmission")(
+  function* <A, E, R, E2 = never, R2 = never>(
+    input: {
+      readonly baseDir: string;
+      readonly stateDir: string;
+      readonly mode?: LayoutLockMode;
+      readonly busyTimeoutMs: 0 | 250;
+      readonly createIfMissing?: boolean;
+      readonly bootstrapRuntimeStatePath?: string;
+      readonly onAbsent?: Effect.Effect<A, E2, R2>;
+    },
+    use: (lease: SecretStoreLayoutLeaseWitness) => Effect.Effect<A, E, R>,
+  ): Effect.fn.Return<A, E | E2 | SecretStoreAdmissionError, R | R2 | FileSystem.FileSystem> {
+    const stateStatus = probeStateDirectoryStatus(input.stateDir);
+    if (stateStatus === "not_directory") {
+      return yield* new SecretStoreAdmissionError({
+        reason: "unsafe_layout",
+        baseDir: input.baseDir,
+        stateDir: input.stateDir,
+      });
+    }
+    if (stateStatus === "error") {
+      return yield* new SecretStoreAdmissionError({
+        reason: "lock_io",
+        baseDir: input.baseDir,
+        stateDir: input.stateDir,
+      });
+    }
+    if (stateStatus === "absent") {
+      if (input.onAbsent !== undefined) {
+        return yield* input.onAbsent;
+      }
+      if (input.bootstrapRuntimeStatePath !== undefined) {
+        const runtimePath = input.bootstrapRuntimeStatePath;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* ensureMinimalStateDirectory(input.stateDir).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new SecretStoreAdmissionError({
+                    reason: "unsafe_layout",
+                    baseDir: input.baseDir,
+                    stateDir: input.stateDir,
+                    cause,
+                  }),
+              ),
+            );
+            yield* holdServerOwnershipLock(runtimePath).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new SecretStoreAdmissionError({
+                    reason: cause._tag === "ServerAlreadyRunningError" ? "busy" : "lock_io",
+                    baseDir: input.baseDir,
+                    stateDir: input.stateDir,
+                    cause,
+                  }),
+              ),
+            );
+            yield* acquireLayoutAdmission({
+              baseDir: input.baseDir,
+              stateDir: input.stateDir,
+              mode: "shared",
+              busyTimeoutMs: input.busyTimeoutMs,
+              createIfMissing: true,
+            });
+          }),
+        );
+      }
+    }
+
+    return yield* Effect.scoped(
+      acquireLayoutAdmission({
+        baseDir: input.baseDir,
+        stateDir: input.stateDir,
+        mode: input.mode ?? "shared",
+        busyTimeoutMs: input.busyTimeoutMs,
+        ...(input.createIfMissing === undefined ? {} : { createIfMissing: input.createIfMissing }),
+      }).pipe(Effect.flatMap(use)),
+    );
+  },
+);

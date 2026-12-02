@@ -280,36 +280,16 @@ const preloadPersistedObservabilitySettings = Effect.fn(
   readonly createLockIfMissing?: boolean;
   readonly skipSettingsOnMissingLock?: boolean;
 }) {
-  const stateStatus = SecretStoreAdmission.probeStateDirectoryStatus(input.stateDir);
-  if (stateStatus === "absent") {
-    return EMPTY_OBSERVABILITY_SETTINGS;
-  }
-  if (stateStatus === "not_directory") {
-    return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
-      reason: "unsafe_layout",
+  return yield* SecretStoreAdmission.withManagedHomeAdmission(
+    {
       baseDir: input.baseDir,
       stateDir: input.stateDir,
-    });
-  }
-  if (stateStatus === "error") {
-    return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
-      reason: "lock_io",
-      baseDir: input.baseDir,
-      stateDir: input.stateDir,
-    });
-  }
-
-  return yield* Effect.scoped(
-    Effect.gen(function* () {
-      yield* SecretStoreAdmission.acquireLayoutAdmission({
-        baseDir: input.baseDir,
-        stateDir: input.stateDir,
-        mode: "shared",
-        busyTimeoutMs: 0,
-        createIfMissing: input.createLockIfMissing ?? true,
-      });
-      return yield* loadPersistedObservabilitySettings(input.settingsPath);
-    }),
+      mode: "shared",
+      busyTimeoutMs: 0,
+      createIfMissing: input.createLockIfMissing ?? true,
+      onAbsent: Effect.succeed(EMPTY_OBSERVABILITY_SETTINGS),
+    },
+    () => loadPersistedObservabilitySettings(input.settingsPath),
   ).pipe(
     Effect.catchIf(
       (error) =>

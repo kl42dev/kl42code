@@ -2023,6 +2023,4 @@ export const layerRuntime = layerRuntimeWithStorage(SqlitePersistence.layerCliSt
 
 export const layerLiveRuntime = layerRuntimeWithStorage(SqlitePersistence.layerCliStorage("live"));
 
-export const layerOwnedRuntime = layerRuntimeWithStorage(
-  Layer.mergeAll(ServerSecretStore.layer, SqlitePersistence.layerConfig),
-);
+export const layerOwnedRuntime = layerRuntimeWithStorage(SqlitePersistence.layerOwnedCliStorage);

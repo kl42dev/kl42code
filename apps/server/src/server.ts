@@ -31,7 +31,6 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
-import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
@@ -1055,8 +1054,6 @@ const layerMakeServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    // Fresh startup creates only the checked minimal state directory before claiming ownership.
     yield* ServerConfig.ensureMinimalStateDirectory(config.stateDir).pipe(
       Effect.mapError(
         (cause) =>
@@ -1070,7 +1067,6 @@ const layerMakeServer = Layer.unwrap(
     );
     // Before anything opens the database or layout lock: one server per T3 home.
     const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
-    // Shared secret-store layout admission under owner before any service opens DB or records.
     const layoutLease = yield* SecretStoreAdmission.acquireLayoutAdmission({
       baseDir: config.baseDir,
       stateDir: config.stateDir,
@@ -1078,10 +1074,8 @@ const layerMakeServer = Layer.unwrap(
       busyTimeoutMs: 0,
       createIfMissing: true,
     }).pipe(Effect.mapError(SecretStoreAdmission.toServerMaintenanceError));
-    // Only after owner + shared layout admission: prepare server directories, cwd, and trace parent.
     yield* ServerConfig.ensureServerDirectories(config);
     yield* fs.makeDirectory(config.cwd, { recursive: true });
-    yield* fs.makeDirectory(path.dirname(config.serverTracePath), { recursive: true });
     const reclaimReadiness = yield* Effect.serviceOption(
       ServerRuntimeStartup.ServerReclaimReadiness,
     );
