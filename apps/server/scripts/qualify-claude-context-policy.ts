@@ -703,11 +703,16 @@ export async function runQualification(input?: {
   const turns = explicitTurns ?? defaultPromptTurns;
   if (
     model === undefined
-      ? Object.keys(values).length > 0
+      ? Object.keys(values).length > 0 && explicitTurns === undefined
       : !modelPattern.test(model) ||
         (modelWindow !== 200_000 && modelWindow !== 1_000_000) ||
-        ((values.reset || explicitTurns !== undefined) && records === undefined)
+        (values.reset && explicitTurns === undefined && records === undefined)
   ) {
+    throw new QualificationError(
+      "Select an exact Haiku model and expected window (200000 or 1000000). Reset needs seeded history.",
+    );
+  }
+  if (explicitTurns !== undefined && (model === undefined || records === undefined)) {
     throw new QualificationError(
       "Select an exact Haiku model and expected window (200000 or 1000000). Reset and turns need seeded history.",
     );

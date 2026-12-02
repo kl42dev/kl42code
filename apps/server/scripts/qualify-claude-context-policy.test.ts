@@ -618,6 +618,40 @@ describe("qualify-claude-context-policy probe", () => {
       assert.isUndefined(unsetHostRecord.managedSettings);
       assert.isUndefined(unsetHostRecord.transport);
       assert.equal(unsetHostRecord.apiProvider, "firstParty");
+
+      // Unset invalid-argument refusals preserve the exact 682aedd18e diagnostic when --turns is absent.
+      const invalidArgsStubPath = path.join(root, "fake-claude-invalid-args");
+      const invalidArgsLog = path.join(root, "invalid-args-invocations.jsonl");
+      yield* fs.writeFileString(
+        invalidArgsStubPath,
+        buildFakeClaudeStub({ nodeExecutable: process.execPath, logFile: invalidArgsLog }),
+      );
+      yield* fs.chmod(invalidArgsStubPath, 0o700);
+      for (const invalidCase of [
+        {
+          dir: path.join(root, "invalid-model"),
+          args: ["--model", "claude-sonnet-4-6", "--model-window", "200000"],
+        },
+        {
+          dir: path.join(root, "reset-without-records"),
+          args: ["--model", "claude-haiku-4-5", "--model-window", "200000", "--reset"],
+        },
+      ]) {
+        const invalidRes = yield* runProbe({
+          args: [invalidCase.dir, ...invalidCase.args],
+          env: {
+            PATH: hostEnv.PATH,
+            T3_CLAUDE_QUALIFICATION_BINARY: invalidArgsStubPath,
+          },
+        });
+        assert.notEqual(invalidRes.exitCode, 0);
+        assert.equal(
+          invalidRes.stderr.trim(),
+          "Select an exact Haiku model and expected window (200000 or 1000000). Reset needs seeded history.",
+        );
+        assert.isFalse(yield* fs.exists(invalidArgsLog), "stub binary must never be launched");
+        assert.isFalse(yield* fs.exists(invalidCase.dir), "output directory must not be created");
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
