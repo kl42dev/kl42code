@@ -493,6 +493,23 @@ function hasManagedModelAutoCompactWindow(
   return false;
 }
 
+function managedSettingsRestrictContextPolicy(
+  managed: Effect.Success<ReturnType<typeof readClaudeManagedContextSettings>>,
+  catalog: ClaudeModelCatalog,
+  apiModelId: string,
+  selectedModel: string,
+): boolean {
+  return (
+    managed.policyHelper !== undefined ||
+    managed.autoCompactEnabled === false ||
+    managed.autoCompactWindow !== undefined ||
+    hasManagedModelAutoCompactWindow(managed.modelSettings, catalog, apiModelId, selectedModel) ||
+    managed.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW !== undefined ||
+    isClaudeEnvTruthy(managed.env?.DISABLE_COMPACT) ||
+    isClaudeEnvTruthy(managed.env?.DISABLE_AUTO_COMPACT)
+  );
+}
+
 function matchesClaudeRootModel(reported: string, apiModelId: string): boolean {
   if (reported === apiModelId) return true;
   const selectionHas1m = /\[1m\]$/i.test(apiModelId);
@@ -14261,18 +14278,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               return { identity, resolution: { status: "pending", reason: "sessionCheck" } };
             }
             if (
-              managed.policyHelper !== undefined ||
-              managed.autoCompactEnabled === false ||
-              managed.autoCompactWindow !== undefined ||
-              hasManagedModelAutoCompactWindow(
-                managed.modelSettings,
+              managedSettingsRestrictContextPolicy(
+                managed,
                 catalog,
                 selection.apiModelId,
                 turn.modelSelection.model,
-              ) ||
-              managed.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW !== undefined ||
-              isClaudeEnvTruthy(managed.env?.DISABLE_COMPACT) ||
-              isClaudeEnvTruthy(managed.env?.DISABLE_AUTO_COMPACT)
+              )
             ) {
               return { identity, resolution: { status: "parked", reason: "managedRestriction" } };
             }
@@ -14912,18 +14923,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ).pipe(Effect.orElseSucceed(() => undefined));
               const latestManagedRestriction =
                 latestManaged !== undefined &&
-                (latestManaged.policyHelper !== undefined ||
-                  latestManaged.autoCompactEnabled === false ||
-                  latestManaged.autoCompactWindow !== undefined ||
-                  hasManagedModelAutoCompactWindow(
-                    latestManaged.modelSettings,
-                    catalog,
-                    compiledSelection.apiModelId,
-                    turnInput.modelSelection.model,
-                  ) ||
-                  latestManaged.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW !== undefined ||
-                  isClaudeEnvTruthy(latestManaged.env?.DISABLE_COMPACT) ||
-                  isClaudeEnvTruthy(latestManaged.env?.DISABLE_AUTO_COMPACT));
+                managedSettingsRestrictContextPolicy(
+                  latestManaged,
+                  catalog,
+                  compiledSelection.apiModelId,
+                  turnInput.modelSelection.model,
+                );
               const latestPinBlocker =
                 latestManaged === undefined
                   ? "policySettings:unreadable"
