@@ -95,8 +95,18 @@ outcome, size and time checks before it can confirm cancellation.
       canonical names and kernel no-follow descriptors (Darwin `O_NOFOLLOW_ANY`;
       Linux and Android `O_NOFOLLOW` with exact `/proc/self/fd/<fd>` read-back),
       with directory mutations and non-openable metadata/classification stats
-      bound to held, proved parent descriptors. On Darwin and Windows,
-      protected-name matching always folds case and normalizes to NFC regardless
+      bound to held, proved parent descriptors. Guarded create, rename, and
+      remove operations refuse to mutate directly inside `stateDir` or
+      `baseDir`; every lazily created protected directory (`secrets`,
+      `secret-request-files`, `locks`, `library/undo`, `backup-rollback-*`, and
+      reserved Vault V3a directories) is verified through a single helper that
+      requires owner-only permissions (`0700`, refusing existing group- or
+      world-writable directories without tightening) and checks the canonical
+      on-disk basename byte-for-byte against the expected ASCII name before
+      adoption. On Darwin and Windows, protected-name matching applies a wide
+      Unicode case fold (`NFC`, then uppercase, then lowercase, with an ASCII
+      fast path) so compatibility and multi-character case folds (such as
+      `ſ`, `ﬆ`, and `K`) as well as NFD and case variants are matched regardless
       of caller spelling; a case-variant sibling on a case-sensitive APFS volume
       is intentionally over-protected. Hard-link aliases to protected files
       require already being able to name and link them (the same-OS-user P3
@@ -109,15 +119,22 @@ outcome, size and time checks before it can confirm cancellation.
       that result check is the guarantee regardless of `.gitignore` or `.ignore`
       rules. The native search index is used only while every protected root
       beneath the search root is ignored by the index's own rules (checked at
-      creation and at every refresh); otherwise name search falls back to a
-      pruning scan and content search falls back to Git grep with exclude
-      pathspecs (or reports content search unavailable in a non-Git workspace).
+      creation and at every refresh); if a `.ignore` edit re-includes a
+      protected tree after startup, the native index may hold that tree in
+      memory until the next refresh, while nothing from it leaves the service
+      because of the result check. When the native index is not used, name
+      search falls back to a pruning walk that scores matches during traversal
+      and reports truncation when capped, and content search falls back to Git
+      grep with exclude pathspecs (or reports content search unavailable in a
+      non-Git workspace, while returning an error if Git grep fails or times out
+      in a Git repository).
     - **Git operations:** Git's own reads of a work tree are outside the
       descriptor proof (working-tree diff expansion uses it). When a protected
       root lies inside a registered work tree, review preview's temporary index,
-      checkpoint staging, stage-all commits (`prepareCommitContext` / `commit`),
-      and commit-message staged patches pass Git exclude pathspecs for protected
-      roots beneath that work tree.
+      checkpoint staging, stage-all and selected-files commits (both
+      `--pathspec-from-file` and argv forms in `prepareCommitContext` /
+      `commit`), and commit-message staged patches pass Git exclude pathspecs
+      for protected roots beneath that work tree.
     - **Windows and unsupported platforms:** Windows retains pathname and stat
       fallback checks and is not qualified for the POSIX no-follow descriptor or
       held-parent guarantees. Non-Windows platforms without a descriptor proof

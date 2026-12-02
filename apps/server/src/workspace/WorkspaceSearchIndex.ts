@@ -57,6 +57,7 @@ const IMAGE_SEARCH_CONSTRAINT = `**/*.{${PROJECT_FAVICON_EXTENSIONS.map((extensi
 const FFF_FILENAME_FALLBACK_MAX_MATCHES = 15_000;
 
 const WORKSPACE_INDEX_MAX_ENTRIES = 25_000;
+const FALLBACK_SEARCH_MAX_VISITED = 250_000;
 const WORKSPACE_INDEX_PAGE_SIZE = WORKSPACE_INDEX_MAX_ENTRIES + 2;
 const WORKSPACE_INDEX_SCAN_TIMEOUT = "15 seconds";
 const WORKSPACE_INDEX_SCAN_TIMEOUT_MS = 15_000;
@@ -657,7 +658,13 @@ const waitForIndexReady = Effect.fn("WorkspaceSearchIndex.waitForIndexReady")(fu
 export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   cwd: string,
   variant: WorkspaceSearchIndexVariant = "paths",
+  options?: {
+    readonly fallbackMaxEntries?: number;
+    readonly fallbackSearchMaxVisited?: number;
+  },
 ) {
+  const fallbackMaxEntries = options?.fallbackMaxEntries ?? WORKSPACE_INDEX_MAX_ENTRIES;
+  const fallbackSearchMaxVisited = options?.fallbackSearchMaxVisited ?? FALLBACK_SEARCH_MAX_VISITED;
   const hostIsWindows = yield* HostProcess.isWindows;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -853,6 +860,24 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     return !contentIndexPending;
   });
 
+  const isNotGitRepositoryStderr = (stderr: string): boolean =>
+    /not a git repository/i.test(stderr);
+
+  const isGitBinaryMissing = (error: unknown): boolean => {
+    if (typeof error !== "object" || error === null || !("_tag" in error)) return false;
+    if ((error as { readonly _tag?: unknown })._tag !== "VcsProcessSpawnError") return false;
+    const cause = (error as { readonly cause?: unknown }).cause;
+    if (typeof cause !== "object" || cause === null) return false;
+    if ("code" in cause && (cause as { readonly code?: unknown }).code === "ENOENT") return true;
+    const reason = (cause as { readonly reason?: unknown }).reason;
+    return (
+      typeof reason === "object" &&
+      reason !== null &&
+      "_tag" in reason &&
+      (reason as { readonly _tag?: unknown })._tag === "NotFound"
+    );
+  };
+
   const runGitGrep = Effect.fn("WorkspaceSearchIndex.runGitGrep")(function* (
     pattern: string,
     options: {
@@ -894,7 +919,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         outputMode: "truncate",
         appendTruncationMarker: false,
       })
-      .pipe(Effect.option);
+      .pipe(Effect.result);
   });
 
   // fff leaves out what `.ignore` files exclude, which git cannot evaluate; the nearest
@@ -913,35 +938,71 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     });
   };
 
+  type GitGrepSearchOutcome =
+    | { readonly _tag: "ok"; readonly result: ProjectSearchContentsResult }
+    | { readonly _tag: "unavailable" }
+    | { readonly _tag: "failed"; readonly reason: string; readonly cause?: unknown };
+
   // fff's grep before its content index is ready opens every file itself, as slowly as the build.
-  // None when git cannot search this folder (not a repository, git missing, no PCRE for a regex).
+  // Distinguishes non-Git / missing-git ("unavailable") from transient git grep failures/timeouts ("failed").
   const searchContentsWithGit = Effect.fn("WorkspaceSearchIndex.searchContentsWithGit")(function* (
     input: Omit<ProjectSearchContentsInput, "cwd">,
     allowExtendedRegexFallback: boolean,
-  ): Effect.fn.Return<Option.Option<ProjectSearchContentsResult>> {
+  ): Effect.fn.Return<GitGrepSearchOutcome> {
     const options = {
       ignoreCase: !input.caseSensitive,
       maxMatchesPerFile: CONTENT_SEARCH_MAX_MATCHES_PER_FILE,
       onlyMatching: false,
     };
+    const classifyGitFailure = (
+      outcome: typeof result,
+    ): Exclude<GitGrepSearchOutcome, { readonly _tag: "ok" }> | undefined => {
+      if (outcome._tag === "Failure") {
+        if (isGitBinaryMissing(outcome.failure)) {
+          return { _tag: "unavailable" };
+        }
+        return {
+          _tag: "failed",
+          reason: outcome.failure.message,
+          cause: outcome.failure,
+        };
+      }
+      if (outcome.success.exitCode === 128 && isNotGitRepositoryStderr(outcome.success.stderr)) {
+        return { _tag: "unavailable" };
+      }
+      if (outcome.success.exitCode > 1) {
+        const detail = outcome.success.stderr.trim().split("\n")[0];
+        return {
+          _tag: "failed",
+          reason: detail || `git grep exited with code ${outcome.success.exitCode}.`,
+        };
+      }
+      return undefined;
+    };
+
     let patternMode: "fixed" | "pcre" | "extended" = input.useRegex ? "pcre" : "fixed";
     let regexFallbackError: string | undefined;
     let result = yield* runGitGrep(input.query, { ...options, patternMode });
-    if (patternMode === "pcre" && Option.isSome(result) && result.value.exitCode === 128) {
-      if (/USE_LIBPCRE|Perl-compatible/i.test(result.value.stderr)) {
-        if (!allowExtendedRegexFallback) return Option.none();
-        patternMode = "extended";
-        result = yield* runGitGrep(input.query, { ...options, patternMode });
-      }
+    if (
+      patternMode === "pcre" &&
+      result._tag === "Success" &&
+      result.success.exitCode === 128 &&
+      /USE_LIBPCRE|Perl-compatible/i.test(result.success.stderr)
+    ) {
+      if (!allowExtendedRegexFallback) return { _tag: "unavailable" };
+      patternMode = "extended";
+      result = yield* runGitGrep(input.query, { ...options, patternMode });
     }
-    if (patternMode !== "fixed" && Option.isSome(result) && result.value.exitCode === 128) {
-      if (/not a git repository/i.test(result.value.stderr)) return Option.none();
+    if (patternMode !== "fixed" && result._tag === "Success" && result.success.exitCode === 128) {
+      if (isNotGitRepositoryStderr(result.success.stderr)) return { _tag: "unavailable" };
       // fff searches an invalid pattern as a literal and reports why.
-      regexFallbackError = result.value.stderr.trim().split("\n")[0] || "Invalid regex";
+      regexFallbackError = result.success.stderr.trim().split("\n")[0] || "Invalid regex";
       patternMode = "fixed";
       result = yield* runGitGrep(input.query, { ...options, patternMode });
     }
-    if (Option.isNone(result) || result.value.exitCode > 1) return Option.none();
+    const primaryFailure = classifyGitFailure(result);
+    if (primaryFailure !== undefined) return primaryFailure;
+    if (result._tag !== "Success") return { _tag: "unavailable" };
 
     const regexMode = patternMode !== "fixed";
     // Per line: the first match's byte column and every match's text, in order.
@@ -955,13 +1016,15 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         onlyMatching: true,
       });
       // Without ranges, whole-word filtering would drop every hit and report no matches.
-      if (Option.isNone(ranges) || ranges.value.exitCode > 1) return Option.none();
-      rangesTruncated = ranges.value.stdoutTruncated;
-      if (ranges.value.exitCode === 0) {
+      const rangesFailure = classifyGitFailure(ranges);
+      if (rangesFailure !== undefined) return rangesFailure;
+      if (ranges._tag !== "Success") return { _tag: "unavailable" };
+      rangesTruncated = ranges.success.stdoutTruncated;
+      if (ranges.success.exitCode === 0) {
         for (const record of parseGitGrepRecords(
-          ranges.value.stdout,
+          ranges.success.stdout,
           4,
-          ranges.value.stdoutTruncated,
+          ranges.success.stdoutTruncated,
         )) {
           const [relativePath, lineNumber, column, text] = record as [
             string,
@@ -984,9 +1047,9 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     const matches: Array<ProjectSearchContentsResult["matches"][number]> = [];
     let rangesCutOff = false;
     for (const record of parseGitGrepRecords(
-      result.value.stdout,
+      result.success.stdout,
       3,
-      result.value.stdoutTruncated,
+      result.success.stdoutTruncated,
     )) {
       const [relativePath, lineNumber, rawLine] = record as [string, string, string];
       if (isProtectedRelativePath(relativePath)) continue;
@@ -1025,20 +1088,24 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       });
       if (matches.length > input.limit) break;
     }
-    return Option.some({
-      matches: matches.slice(0, input.limit),
-      truncated: matches.length > input.limit || result.value.stdoutTruncated || rangesCutOff,
-      ...(regexFallbackError !== undefined ? { regexFallbackError } : {}),
-    });
+    return {
+      _tag: "ok",
+      result: {
+        matches: matches.slice(0, input.limit),
+        truncated: matches.length > input.limit || result.success.stdoutTruncated || rangesCutOff,
+        ...(regexFallbackError !== undefined ? { regexFallbackError } : {}),
+      },
+    };
   });
 
-  const scanFallbackEntries = Effect.fn("WorkspaceSearchIndex.scanFallbackEntries")(function* () {
+  const walkFallbackEntries = Effect.fn("WorkspaceSearchIndex.walkFallbackEntries")(function* (
+    onEntry: (entry: ProjectEntry) => boolean,
+  ) {
     const decide = makeIgnoreFileDecider();
-    const entries: ProjectEntry[] = [];
-    let truncated = false;
+    let stoppedEarly = false;
     const queue: Array<string> = [""];
 
-    while (queue.length > 0 && !truncated) {
+    while (queue.length > 0 && !stoppedEarly) {
       const directory = queue.shift()!;
       const canonicalDir =
         directory === "" ? canonicalCwd : path.join(canonicalCwd, ...directory.split("/"));
@@ -1063,6 +1130,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         ) {
           continue;
         }
+        let emitted: ProjectEntry | undefined;
         if (child.isSymbolicLink()) {
           if (isIgnoredPath(ignoredPaths, entryPath, hostIsWindows)) continue;
           if ((yield* decide(entryPath, false)) === "ignored") continue;
@@ -1088,26 +1156,41 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           ) {
             continue;
           }
-          entries.push({
+          emitted = {
             path: entryPath,
             kind: target[1].type === "Directory" ? "directory" : "file",
-          });
+          };
         } else if (child.isDirectory()) {
           if (isIgnoredPath(ignoredPaths, entryPath, hostIsWindows)) continue;
           if ((yield* decide(entryPath, true)) === "ignored") continue;
-          entries.push({ path: entryPath, kind: "directory" });
+          emitted = { path: entryPath, kind: "directory" };
           queue.push(entryPath);
         } else if (child.isFile()) {
           if (isIgnoredPath(ignoredPaths, entryPath, hostIsWindows)) continue;
           if ((yield* decide(entryPath, false)) === "ignored") continue;
-          entries.push({ path: entryPath, kind: "file" });
+          emitted = { path: entryPath, kind: "file" };
         }
-        if (entries.length >= WORKSPACE_INDEX_MAX_ENTRIES) {
-          truncated = true;
-          break;
+        if (emitted !== undefined && !isProtectedRelativePath(emitted.path)) {
+          if (!onEntry(emitted)) {
+            stoppedEarly = true;
+            break;
+          }
         }
       }
     }
+
+    return stoppedEarly;
+  });
+
+  const scanFallbackEntries = Effect.fn("WorkspaceSearchIndex.scanFallbackEntries")(function* () {
+    const entries: ProjectEntry[] = [];
+    const truncated = yield* walkFallbackEntries((entry) => {
+      if (entries.length >= fallbackMaxEntries) {
+        return false;
+      }
+      entries.push(entry);
+      return true;
+    });
 
     const sorted = entries
       .filter((entry) => !isProtectedRelativePath(entry.path))
@@ -1128,41 +1211,95 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     kind: ProjectEntryKind | undefined,
     imageOnly: boolean | undefined,
   ): Effect.fn.Return<ProjectSearchEntriesResult> {
-    const scanned = yield* getFallbackEntries();
-    const filtered = scanned.entries.filter((entry) => {
+    const matchesKind = (entry: ProjectEntry): boolean => {
       if (isProtectedRelativePath(entry.path)) return false;
       if (imageOnly) return entry.kind === "file" && isProjectFaviconPath(entry.path);
       return kind === undefined || entry.kind === kind;
-    });
+    };
     const normalized = query.trim().toLowerCase();
     if (normalized === "") {
+      const scanned = yield* getFallbackEntries();
+      const filtered = scanned.entries.filter(matchesKind);
       return {
         entries: filtered.slice(0, limit),
         truncated: scanned.truncated || filtered.length > limit,
       };
     }
+
     const tokens = normalized.split(/\s+/).filter(Boolean);
-    const scored: Array<{ readonly entry: ProjectEntry; readonly score: number }> = [];
-    for (const entry of filtered) {
+    const scoreEntry = (entry: ProjectEntry): number | null => {
+      if (!matchesKind(entry)) return null;
       const lowerPath = entry.path.toLowerCase();
       let totalScore = 0;
-      let matched = true;
       for (const token of tokens) {
         const tokenScore = scoreSubsequenceMatch(lowerPath, token);
-        if (tokenScore === null) {
-          matched = false;
-          break;
-        }
+        if (tokenScore === null) return null;
         totalScore += tokenScore;
       }
-      if (matched) scored.push({ entry, score: totalScore });
+      return totalScore;
+    };
+    const compareScored = (
+      left: { readonly entry: ProjectEntry; readonly score: number },
+      right: { readonly entry: ProjectEntry; readonly score: number },
+    ): number => left.score - right.score || left.entry.path.localeCompare(right.entry.path);
+
+    const topScored: Array<{ readonly entry: ProjectEntry; readonly score: number }> = [];
+    let matchedCount = 0;
+    const considerEntry = (entry: ProjectEntry) => {
+      const score = scoreEntry(entry);
+      if (score === null) return;
+      matchedCount += 1;
+      if (limit <= 0) return;
+      const candidate = { entry, score };
+      if (topScored.length === limit && compareScored(candidate, topScored[limit - 1]!) >= 0) {
+        return;
+      }
+      let lo = 0;
+      let hi = topScored.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (compareScored(candidate, topScored[mid]!) < 0) hi = mid;
+        else lo = mid + 1;
+      }
+      topScored.splice(lo, 0, candidate);
+      if (topScored.length > limit) topScored.pop();
+    };
+
+    // Reuse the in-memory cache when it already holds the complete, un-truncated workspace.
+    if (fallbackEntriesCache !== undefined && !fallbackEntriesCache.truncated) {
+      for (const entry of fallbackEntriesCache.entries) {
+        considerEntry(entry);
+      }
+      return {
+        entries: topScored.map((item) => item.entry),
+        truncated: matchedCount > limit,
+      };
     }
-    scored.sort(
-      (left, right) => left.score - right.score || left.entry.path.localeCompare(right.entry.path),
-    );
+
+    // Score matches during the walk so deep paths are not dropped by the breadth-first list cap.
+    const collectForCache = fallbackEntriesCache === undefined;
+    const cachedEntries: ProjectEntry[] = [];
+    let visited = 0;
+    const walkTruncated = yield* walkFallbackEntries((entry) => {
+      if (visited >= fallbackSearchMaxVisited) {
+        return false;
+      }
+      visited += 1;
+      if (collectForCache && cachedEntries.length < fallbackMaxEntries) {
+        cachedEntries.push(entry);
+      }
+      considerEntry(entry);
+      return true;
+    });
+    if (collectForCache) {
+      fallbackEntriesCache = {
+        entries: cachedEntries.toSorted((left, right) => left.path.localeCompare(right.path)),
+        truncated: walkTruncated || visited > fallbackMaxEntries,
+      };
+    }
     return {
-      entries: scored.slice(0, limit).map((item) => item.entry),
-      truncated: scanned.truncated || scored.length > limit,
+      entries: topScored.map((item) => item.entry),
+      truncated: walkTruncated || matchedCount > limit,
     };
   });
 
@@ -1523,7 +1660,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         const scanned = yield* getFallbackEntries();
         const entries = scanned.entries
           .filter((entry) => !isProtectedRelativePath(entry.path))
-          .slice(0, WORKSPACE_INDEX_MAX_ENTRIES);
+          .slice(0, fallbackMaxEntries);
         return {
           entries,
           truncated: scanned.truncated || entries.length < scanned.entries.length,
@@ -1656,7 +1793,16 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     const finder = activeFinder;
     if (finder === undefined) {
       const gitResult = yield* searchContentsWithGit(input, true);
-      if (Option.isSome(gitResult)) return gitResult.value;
+      if (gitResult._tag === "ok") return gitResult.result;
+      if (gitResult._tag === "failed") {
+        return yield* new WorkspaceSearchIndexSearchFailed({
+          cwd,
+          queryLength: input.query.length,
+          pageSize: input.limit,
+          reason: gitResult.reason,
+          ...(gitResult.cause !== undefined ? { cause: gitResult.cause } : {}),
+        });
+      }
       return {
         matches: [],
         truncated: false,
@@ -1665,7 +1811,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
     if (!(yield* isContentIndexReady())) {
       const gitResult = yield* searchContentsWithGit(input, false);
-      if (Option.isSome(gitResult)) return gitResult.value;
+      if (gitResult._tag === "ok") return gitResult.result;
       yield* waitForIndexReady(
         cwd,
         finder,
