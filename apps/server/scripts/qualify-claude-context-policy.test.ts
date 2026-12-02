@@ -6,6 +6,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import {
+  checkHostManagedSettings,
+  managedSettingsPathsForPlatform,
+  runQualification,
+} from "./qualify-claude-context-policy.ts";
 
 const PROBE_SCRIPT = new URL("./qualify-claude-context-policy.ts", import.meta.url).pathname;
 
@@ -255,6 +260,19 @@ function extractFixtureNumbers(content: string): number[] {
   return Array.from(content.matchAll(/^Fixture (\d+): /gmu), (match) => Number(match[1]));
 }
 
+function extractFlagSettingsJson(args: ReadonlyArray<string>): Record<string, unknown> | undefined {
+  const inline = args.find((arg) => arg.startsWith("--settings="));
+  const raw =
+    inline !== undefined
+      ? inline.slice("--settings=".length)
+      : (() => {
+          const idx = args.indexOf("--settings");
+          return idx >= 0 ? args[idx + 1] : undefined;
+        })();
+  if (raw === undefined) return undefined;
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
 describe("qualify-claude-context-policy probe", () => {
   it.live.each([
     {
@@ -444,9 +462,13 @@ describe("qualify-claude-context-policy probe", () => {
           .map((line) => JSON.parse(line) as Record<string, unknown>);
 
         assert.equal(preflightRecord.endpoint, "https://proxy.example.test/anthropic");
+        assert.equal(preflightRecord.managedSettings, "absent");
+        assert.equal(preflightRecord.transport, "http");
         assert.equal(preflightRecord.apiProvider, "firstParty");
         assert.equal(preflightRecord.oauthEnvironmentSupplied, false);
         assert.equal(primaryRecords[0]?.endpoint, "https://proxy.example.test/anthropic");
+        assert.equal(primaryRecords[0]?.managedSettings, "absent");
+        assert.equal(primaryRecords[0]?.transport, "http");
 
         for (const text of [preflightRaw, primaryRaw, res.stdout, res.stderr]) {
           assert.notInclude(text, helperCmd);
@@ -466,6 +488,12 @@ describe("qualify-claude-context-policy probe", () => {
         );
         assert.isDefined(sdkCall);
         assert.include(sdkCall!.args, "--setting-sources=user");
+        const flagSettings = extractFlagSettingsJson(sdkCall!.args);
+        assert.equal(
+          (flagSettings?.env as Record<string, unknown> | undefined)?.ANTHROPIC_BASE_URL,
+          "https://proxy.example.test/anthropic",
+          "probe must pin custom ANTHROPIC_BASE_URL in flag settings",
+        );
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -500,6 +528,8 @@ describe("qualify-claude-context-policy probe", () => {
         (yield* fs.readFileString(path.join(outputDir, "preflight.jsonl"))).trim(),
       ) as Record<string, unknown>;
       assert.isUndefined(preflightRecord.endpoint);
+      assert.equal(preflightRecord.managedSettings, "absent");
+      assert.equal(preflightRecord.transport, "http");
       assert.equal(preflightRecord.oauthEnvironmentSupplied, true);
       assert.equal(preflightRecord.apiProvider, "firstParty");
 
@@ -507,6 +537,8 @@ describe("qualify-claude-context-policy probe", () => {
         (yield* fs.readFileString(path.join(outputDir, "primary.jsonl"))).trim().split("\n")[0]!,
       ) as Record<string, unknown>;
       assert.isUndefined(primaryStart.endpoint);
+      assert.equal(primaryStart.managedSettings, "absent");
+      assert.equal(primaryStart.transport, "http");
 
       const invocations = (yield* fs.readFileString(logFile))
         .trim()
@@ -517,6 +549,10 @@ describe("qualify-claude-context-policy probe", () => {
       );
       assert.isDefined(sdkCall);
       assert.include(sdkCall!.args, "--setting-sources=");
+      const flagSettings = extractFlagSettingsJson(sdkCall!.args);
+      assert.isUndefined(
+        (flagSettings?.env as Record<string, unknown> | undefined)?.ANTHROPIC_BASE_URL,
+      );
 
       // Refusal with both custom-endpoint variables unset keeps legacy apiProvider: null serialization.
       const gatewayStubPath = path.join(root, "fake-claude-gateway");
@@ -1060,5 +1096,188 @@ describe("qualify-claude-context-policy probe", () => {
       assert.lengthOf(primarySubmits, 6);
       assert.lengthOf(peerSubmits, 6);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.each([
+    { name: "ANTHROPIC_UNIX_SOCKET", envVar: "ANTHROPIC_UNIX_SOCKET" },
+    { name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET", envVar: "CLAUDE_CODE_RUNNER_MODEL_SOCKET" },
+  ])("refuses before launch when $name redirects transport over a Unix socket", ({ envVar }) =>
+    Effect.gen(function* () {
+      if (yield* HostProcess.isWindows) return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-sock-" });
+      const stubPath = path.join(root, "fake-claude");
+      const logFile = path.join(root, "invocations.jsonl");
+      const outputDir = path.join(root, "out");
+      const socketPath = "/tmp/secret-socket-path.sock";
+      yield* fs.writeFileString(
+        stubPath,
+        buildFakeClaudeStub({ nodeExecutable: process.execPath, logFile }),
+      );
+      yield* fs.chmod(stubPath, 0o700);
+
+      const hostEnv = yield* HostProcess.Environment;
+      const res = yield* runProbe({
+        args: [outputDir],
+        env: {
+          PATH: hostEnv.PATH,
+          T3_CLAUDE_QUALIFICATION_BINARY: stubPath,
+          T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+          T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+          [envVar]: socketPath,
+        },
+      });
+      assert.notEqual(res.exitCode, 0);
+      assert.isFalse(yield* fs.exists(logFile), "stub binary must never be launched");
+      const preflightRaw = yield* fs.readFileString(path.join(outputDir, "preflight.jsonl"));
+      const preflightRecord = JSON.parse(preflightRaw.trim()) as Record<string, unknown>;
+      assert.equal(preflightRecord.endpoint, "https://proxy.example.test");
+      assert.equal(preflightRecord.transport, "unix");
+      assert.equal(preflightRecord.transportRefused, true);
+      assert.equal(preflightRecord.turns, 0);
+      assert.notInclude(preflightRaw, socketPath);
+      assert.notInclude(res.stderr, socketPath);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "checks platform managed-settings sources and refuses before launch without leaking raw settings",
+    () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        // Per-platform paths match Claude Code 2.1.332 managed-settings sources.
+        assert.deepEqual(
+          managedSettingsPathsForPlatform({ platform: "darwin", username: "alice" }).map(
+            (source) => source.path,
+          ),
+          [
+            "/Library/Application Support/ClaudeCode/managed-settings.json",
+            "/Library/Application Support/ClaudeCode/managed-settings.d",
+            "/Library/Managed Preferences/alice/com.anthropic.claudecode.plist",
+            "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+          ],
+        );
+        assert.deepEqual(
+          managedSettingsPathsForPlatform({ platform: "darwin", username: "../bad" }).map(
+            (source) => source.path,
+          ),
+          [
+            "/Library/Application Support/ClaudeCode/managed-settings.json",
+            "/Library/Application Support/ClaudeCode/managed-settings.d",
+            "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+          ],
+        );
+        assert.deepEqual(
+          managedSettingsPathsForPlatform({ platform: "linux", isWsl: false }).map(
+            (source) => source.path,
+          ),
+          ["/etc/claude-code/managed-settings.json", "/etc/claude-code/managed-settings.d"],
+        );
+        assert.deepEqual(
+          managedSettingsPathsForPlatform({ platform: "linux", isWsl: true }).map(
+            (source) => source.path,
+          ),
+          [
+            "/etc/claude-code/managed-settings.json",
+            "/etc/claude-code/managed-settings.d",
+            "/mnt/c/Program Files/ClaudeCode/managed-settings.json",
+            "/mnt/c/Program Files/ClaudeCode/managed-settings.d",
+            "HKLM\\SOFTWARE\\Policies\\ClaudeCode",
+            "HKCU\\SOFTWARE\\Policies\\ClaudeCode",
+          ],
+        );
+        assert.deepEqual(
+          managedSettingsPathsForPlatform({ platform: "win32" }).map((source) => source.path),
+          [
+            "C:\\Program Files\\ClaudeCode\\managed-settings.json",
+            "C:\\Program Files\\ClaudeCode\\managed-settings.d",
+            "HKLM\\SOFTWARE\\Policies\\ClaudeCode",
+            "HKCU\\SOFTWARE\\Policies\\ClaudeCode",
+          ],
+        );
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-managed-" });
+        const managedFile = path.join(root, "managed-settings.json");
+        const managedDir = path.join(root, "managed-settings.d");
+        const plistFile = path.join(root, "com.anthropic.claudecode.plist");
+        const sources = [
+          { kind: "file" as const, path: managedFile },
+          { kind: "dir" as const, path: managedDir },
+          { kind: "file" as const, path: plistFile },
+        ];
+
+        assert.deepEqual(checkHostManagedSettings({ sources }), { status: "absent" });
+        yield* fs.makeDirectory(managedDir, { recursive: true });
+        assert.deepEqual(checkHostManagedSettings({ sources }), { status: "absent" });
+        yield* fs.writeFileString(path.join(managedDir, "10-override.json"), "{}");
+        assert.deepEqual(checkHostManagedSettings({ sources }), { status: "present" });
+        yield* fs.remove(path.join(managedDir, "10-override.json"));
+        assert.deepEqual(checkHostManagedSettings({ sources }), { status: "absent" });
+
+        const managedSecret = "MANAGED_POLICY_SECRET_VALUE_999";
+        yield* fs.writeFileString(
+          managedFile,
+          JSON.stringify({
+            env: {
+              ANTHROPIC_BASE_URL: "https://managed-override.example.test",
+              ANTHROPIC_API_KEY: managedSecret,
+            },
+          }),
+        );
+        assert.deepEqual(checkHostManagedSettings({ sources }), { status: "present" });
+
+        const stubPath = path.join(root, "fake-claude");
+        const logFile = path.join(root, "invocations.jsonl");
+        yield* fs.writeFileString(
+          stubPath,
+          buildFakeClaudeStub({ nodeExecutable: process.execPath, logFile }),
+        );
+        yield* fs.chmod(stubPath, 0o700);
+
+        for (const scenario of [
+          {
+            name: "present",
+            check: () => checkHostManagedSettings({ sources }),
+            expectedStatus: "present",
+          },
+          {
+            name: "unreadable",
+            check: () => ({ status: "unreadable" as const }),
+            expectedStatus: "unreadable",
+          },
+        ]) {
+          const outputDir = path.join(root, `out-${scenario.name}`);
+          const outcome = yield* Effect.tryPromise({
+            try: () =>
+              runQualification({
+                argv: [outputDir],
+                env: {
+                  T3_CLAUDE_QUALIFICATION_BINARY: stubPath,
+                  T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+                  T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+                },
+                checkManagedSettings: scenario.check,
+              }),
+            catch: (error) => (error instanceof Error ? error.message : String(error)),
+          }).pipe(Effect.result);
+          assert.equal(outcome._tag, "Failure", scenario.name);
+          const errorMessage = outcome._tag === "Failure" ? outcome.failure : "";
+          assert.notInclude(errorMessage, managedSecret);
+          assert.notInclude(errorMessage, "managed-override.example.test");
+          assert.isFalse(yield* fs.exists(logFile), "stub binary must never be launched");
+          const preflightRaw = yield* fs.readFileString(path.join(outputDir, "preflight.jsonl"));
+          const preflightRecord = JSON.parse(preflightRaw.trim()) as Record<string, unknown>;
+          assert.equal(preflightRecord.endpoint, "https://proxy.example.test");
+          assert.equal(preflightRecord.managedSettings, scenario.expectedStatus);
+          assert.equal(preflightRecord.managedSettingsRefused, true);
+          assert.equal(preflightRecord.transport, "http");
+          assert.equal(preflightRecord.turns, 0);
+          assert.notInclude(preflightRaw, managedSecret);
+          assert.notInclude(preflightRaw, "managed-override.example.test");
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

@@ -2,8 +2,10 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
+import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { normalizeClaudeApiEndpoint } from "../src/provider/claudeEndpointNormalization.ts";
@@ -15,6 +17,11 @@ const maxPromptTurns = 12;
 const maxUserSends = 12;
 const modelPattern = /^claude-haiku-(?:4-5(?:-20251001)?|5-5)(?:\[1m\])?$/u;
 const safeIdentifier = /^[\w.:[\]-]{1,120}$/u;
+const invalidMacOsUsernamePattern = /[/\u0000-\u001F\u007F]/u;
+const unixSocketTransportEnvVars = [
+  "ANTHROPIC_UNIX_SOCKET",
+  "CLAUDE_CODE_RUNNER_MODEL_SOCKET",
+] as const;
 const knownApiProviders = new Set<string>([
   "firstParty",
   "bedrock",
@@ -26,6 +33,193 @@ const knownApiProviders = new Set<string>([
   "gateway",
 ]);
 const acknowledgement = "Reply with exactly OK.";
+
+export interface HostManagedSettingsSource {
+  readonly kind: "file" | "dir" | "registry";
+  readonly path: string;
+  readonly regExecutable?: string;
+  readonly valueName?: string;
+}
+
+export type HostManagedSettingsStatus = "absent" | "present" | "unreadable";
+
+export interface HostManagedSettingsCheck {
+  readonly status: HostManagedSettingsStatus;
+}
+
+/**
+ * Host managed-settings locations that Claude Code 2.1.332 loads into `policySettings`
+ * above `flagSettings` (`hr`, `EXt`, `Yed`, `AXt`, `E6r`, `SH`).
+ */
+export function managedSettingsPathsForPlatform(input: {
+  readonly platform: NodeJS.Platform;
+  readonly username?: string | undefined;
+  readonly isWsl?: boolean | undefined;
+}): ReadonlyArray<HostManagedSettingsSource> {
+  if (input.platform === "darwin") {
+    const sources: Array<HostManagedSettingsSource> = [
+      { kind: "file", path: "/Library/Application Support/ClaudeCode/managed-settings.json" },
+      { kind: "dir", path: "/Library/Application Support/ClaudeCode/managed-settings.d" },
+    ];
+    if (
+      input.username !== undefined &&
+      input.username !== "" &&
+      input.username !== "." &&
+      input.username !== ".." &&
+      !invalidMacOsUsernamePattern.test(input.username)
+    ) {
+      sources.push({
+        kind: "file",
+        path: `/Library/Managed Preferences/${input.username}/com.anthropic.claudecode.plist`,
+      });
+    }
+    sources.push({
+      kind: "file",
+      path: "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+    });
+    return sources;
+  }
+  if (input.platform === "win32") {
+    return [
+      { kind: "file", path: "C:\\Program Files\\ClaudeCode\\managed-settings.json" },
+      { kind: "dir", path: "C:\\Program Files\\ClaudeCode\\managed-settings.d" },
+      {
+        kind: "registry",
+        path: "HKLM\\SOFTWARE\\Policies\\ClaudeCode",
+        regExecutable: "reg.exe",
+        valueName: "Settings",
+      },
+      {
+        kind: "registry",
+        path: "HKCU\\SOFTWARE\\Policies\\ClaudeCode",
+        regExecutable: "reg.exe",
+        valueName: "Settings",
+      },
+    ];
+  }
+  const sources: Array<HostManagedSettingsSource> = [
+    { kind: "file", path: "/etc/claude-code/managed-settings.json" },
+    { kind: "dir", path: "/etc/claude-code/managed-settings.d" },
+  ];
+  if (input.isWsl === true) {
+    sources.push(
+      { kind: "file", path: "/mnt/c/Program Files/ClaudeCode/managed-settings.json" },
+      { kind: "dir", path: "/mnt/c/Program Files/ClaudeCode/managed-settings.d" },
+      {
+        kind: "registry",
+        path: "HKLM\\SOFTWARE\\Policies\\ClaudeCode",
+        regExecutable: "/mnt/c/Windows/System32/reg.exe",
+        valueName: "Settings",
+      },
+      {
+        kind: "registry",
+        path: "HKCU\\SOFTWARE\\Policies\\ClaudeCode",
+        regExecutable: "/mnt/c/Windows/System32/reg.exe",
+        valueName: "Settings",
+      },
+    );
+  }
+  return sources;
+}
+
+function detectWsl(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): boolean {
+  if (platform !== "linux") return false;
+  if (env.WSL_DISTRO_NAME !== undefined || env.WSL_INTEROP !== undefined) return true;
+  try {
+    return /microsoft|wsl/iu.test(NodeFS.readFileSync("/proc/version", "utf8"));
+  } catch {
+    return false;
+  }
+}
+
+function readCurrentUsername(): string | undefined {
+  try {
+    return NodeOS.userInfo().username;
+  } catch {
+    return undefined;
+  }
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error !== null &&
+    typeof error === "object" &&
+    "code" in error &&
+    typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+/**
+ * Checks whether any host managed-settings source exists or cannot be inspected.
+ * Never reads raw file contents so secrets in host policy stay off probe memory and evidence.
+ */
+export function checkHostManagedSettings(options?: {
+  readonly sources?: ReadonlyArray<HostManagedSettingsSource>;
+  readonly env?: NodeJS.ProcessEnv;
+}): HostManagedSettingsCheck {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone CLI probe has no Effect runtime; tests pass platform sources explicitly.
+  const hostPlatform = NodeOS.platform();
+  const sources =
+    options?.sources ??
+    managedSettingsPathsForPlatform({
+      platform: hostPlatform,
+      username: readCurrentUsername(),
+      isWsl: detectWsl(hostPlatform, options?.env ?? process.env),
+    });
+  for (const source of sources) {
+    if (source.kind === "file") {
+      try {
+        NodeFS.lstatSync(source.path);
+        return { status: "present" };
+      } catch (error) {
+        const code = errorCode(error);
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        return { status: "unreadable" };
+      }
+    }
+    if (source.kind === "dir") {
+      try {
+        const stat = NodeFS.lstatSync(source.path);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) return { status: "present" };
+        if (NodeFS.readdirSync(source.path).length > 0) return { status: "present" };
+      } catch (error) {
+        const code = errorCode(error);
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        return { status: "unreadable" };
+      }
+      continue;
+    }
+    const query = NodeChildProcess.spawnSync(
+      source.regExecutable ?? "reg.exe",
+      ["query", source.path, "/v", source.valueName ?? "Settings"],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 5_000,
+        killSignal: "SIGKILL",
+      },
+    );
+    if (query.status === 0) return { status: "present" };
+    if (
+      query.error === undefined &&
+      /unable to find the specified registry key or value/iu.test(query.stderr ?? "")
+    ) {
+      continue;
+    }
+    return { status: "unreadable" };
+  }
+  return { status: "absent" };
+}
+
+function detectCallerTransport(env: NodeJS.ProcessEnv): "http" | "unix" {
+  for (const key of unixSocketTransportEnvVars) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim().length > 0) {
+      return "unix";
+    }
+  }
+  return "http";
+}
 
 // @effect-diagnostics-next-line extendsNativeError:off -- This diagnostic stays in the standalone CLI's Promise boundary.
 class QualificationError extends Error {}
@@ -98,6 +292,8 @@ function preflight(
   env: NodeJS.ProcessEnv,
   file: string,
   endpoint: string | undefined,
+  managedSettings: HostManagedSettingsStatus,
+  transport: "http" | "unix",
 ) {
   const call = (...args: string[]) =>
     NodeChildProcess.spawnSync(binary, args, {
@@ -114,6 +310,8 @@ function preflight(
     log(file, {
       binary,
       ...(endpoint === undefined ? {} : { endpoint }),
+      managedSettings,
+      transport,
       version: null,
       versionExitCode: versionCheck.status,
       turns: 0,
@@ -141,6 +339,8 @@ function preflight(
   log(file, {
     binary,
     ...(endpoint === undefined ? {} : { endpoint }),
+    managedSettings,
+    transport,
     version,
     authExitCode: check.status,
     oauthEnvironmentSupplied: env.CLAUDE_CODE_OAUTH_TOKEN !== undefined,
@@ -162,6 +362,8 @@ async function measure(input: {
   binary: string;
   version: string;
   endpoint: string | undefined;
+  managedSettings: HostManagedSettingsStatus;
+  transport: "http" | "unix";
   cwd: string;
   env: NodeJS.ProcessEnv;
   file: string;
@@ -175,13 +377,27 @@ async function measure(input: {
   persist?: boolean;
 }): Promise<void> {
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
-  const { binary, version, endpoint, cwd, env, file, model, modelWindow, launchWindow, sessionId } =
-    input;
+  const {
+    binary,
+    version,
+    endpoint,
+    managedSettings,
+    transport,
+    cwd,
+    env,
+    file,
+    model,
+    modelWindow,
+    launchWindow,
+    sessionId,
+  } = input;
   const record = (data: object) => log(file, data);
   const expectedThreshold = launchWindow === undefined ? null : launchWindow - reserveTokens;
   record({
     event: "start",
     ...(endpoint === undefined ? {} : { endpoint }),
+    managedSettings,
+    transport,
     ...(input.turns === undefined ? {} : { turns: input.turns }),
     version,
     model,
@@ -225,6 +441,7 @@ async function measure(input: {
             ANTHROPIC_DEFAULT_SONNET_MODEL: model,
             ANTHROPIC_SMALL_FAST_MODEL: model,
             CLAUDE_CODE_SUBAGENT_MODEL: model,
+            ...(endpoint === undefined ? {} : { ANTHROPIC_BASE_URL: endpoint }),
             ...(launchWindow === undefined
               ? {}
               : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(launchWindow) }),
@@ -381,8 +598,14 @@ async function measure(input: {
   }
 }
 
-async function main(): Promise<void> {
+export async function runQualification(input?: {
+  readonly argv?: ReadonlyArray<string>;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly checkManagedSettings?: () => HostManagedSettingsCheck;
+}): Promise<void> {
+  const callerEnv = input?.env ?? process.env;
   const { values, positionals } = NodeUtil.parseArgs({
+    ...(input?.argv === undefined ? {} : { args: [...input.argv] }),
     allowPositionals: true,
     options: {
       model: { type: "string" },
@@ -394,7 +617,7 @@ async function main(): Promise<void> {
       reset: { type: "boolean" },
     },
   });
-  const cliBinary = process.env.T3_CLAUDE_QUALIFICATION_BINARY;
+  const cliBinary = callerEnv.T3_CLAUDE_QUALIFICATION_BINARY;
   const [directory] = positionals;
   if (
     cliBinary === undefined ||
@@ -406,7 +629,7 @@ async function main(): Promise<void> {
       "Set T3_CLAUDE_QUALIFICATION_BINARY to an absolute path and pass a new output directory.",
     );
   }
-  const customEndpoint = resolveCustomEndpoint(process.env);
+  const customEndpoint = resolveCustomEndpoint(callerEnv);
   const binary = NodeFS.realpathSync(cliBinary);
   const model = values.model;
   const modelWindow = integer(values["model-window"], 1_000_000);
@@ -448,6 +671,38 @@ async function main(): Promise<void> {
 
   const output = NodePath.resolve(directory);
   NodeFS.mkdirSync(output, { mode: 0o700 });
+  const preflightFile = NodePath.join(output, "preflight.jsonl");
+  const endpoint = customEndpoint?.normalizedEndpoint;
+  const transport = detectCallerTransport(callerEnv);
+  const managedSettingsCheck = (
+    input?.checkManagedSettings ?? (() => checkHostManagedSettings({ env: callerEnv }))
+  )();
+  if (managedSettingsCheck.status !== "absent") {
+    log(preflightFile, {
+      binary,
+      ...(endpoint === undefined ? {} : { endpoint }),
+      managedSettings: managedSettingsCheck.status,
+      managedSettingsRefused: true,
+      transport,
+      turns: 0,
+    });
+    throw new QualificationError(
+      "Refusing to run qualification because host managed settings exist or could not be verified absent.",
+    );
+  }
+  if (transport !== "http") {
+    log(preflightFile, {
+      binary,
+      ...(endpoint === undefined ? {} : { endpoint }),
+      managedSettings: managedSettingsCheck.status,
+      transport,
+      transportRefused: true,
+      turns: 0,
+    });
+    throw new QualificationError(
+      "Refusing to run qualification because Unix-socket transport environment variables are set.",
+    );
+  }
   const home = NodePath.join(output, "home");
   const config = NodePath.join(output, "config");
   const cwd = NodePath.join(output, "workspace");
@@ -477,12 +732,21 @@ async function main(): Promise<void> {
     DISABLE_AUTOUPDATER: "1",
     DISABLE_TELEMETRY: "1",
     DISABLE_ERROR_REPORTING: "1",
-    ...(customEndpoint === undefined && process.env.CLAUDE_CODE_OAUTH_TOKEN !== undefined
-      ? { CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN }
-      : {}),
+    ...(customEndpoint === undefined
+      ? callerEnv.CLAUDE_CODE_OAUTH_TOKEN !== undefined
+        ? { CLAUDE_CODE_OAUTH_TOKEN: callerEnv.CLAUDE_CODE_OAUTH_TOKEN }
+        : {}
+      : { ANTHROPIC_BASE_URL: customEndpoint.normalizedEndpoint }),
   };
-  const endpoint = customEndpoint?.normalizedEndpoint;
-  const version = preflight(binary, cwd, env, NodePath.join(output, "preflight.jsonl"), endpoint);
+  const version = preflight(
+    binary,
+    cwd,
+    env,
+    preflightFile,
+    endpoint,
+    managedSettingsCheck.status,
+    transport,
+  );
   if (model === undefined || modelWindow === undefined) return;
 
   const prompts = buildFixturePrompts(records, turns);
@@ -490,6 +754,8 @@ async function main(): Promise<void> {
     binary,
     version,
     endpoint,
+    managedSettings: managedSettingsCheck.status,
+    transport,
     cwd,
     env,
     model,
@@ -534,13 +800,28 @@ async function main(): Promise<void> {
   }
 }
 
-try {
-  await main();
-} catch (error) {
-  const message =
-    error instanceof QualificationError
-      ? error.message
-      : "Claude qualification stopped. Check the arguments and evidence directory.";
-  console.error(message);
-  process.exitCode = 1;
+function isMainModule(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return (
+      NodeFS.realpathSync(NodePath.resolve(entry)) ===
+      NodeFS.realpathSync(NodeURL.fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  try {
+    await runQualification();
+  } catch (error) {
+    const message =
+      error instanceof QualificationError
+        ? error.message
+        : "Claude qualification stopped. Check the arguments and evidence directory.";
+    console.error(message);
+    process.exitCode = 1;
+  }
 }
