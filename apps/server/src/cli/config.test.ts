@@ -3,10 +3,13 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
 import { assert, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -14,6 +17,7 @@ import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import { vi } from "vite-plus/test";
 
 import {
   DesktopBackendBootstrap,
@@ -29,9 +33,14 @@ import { ServiceLauncherHostProcess } from "../cloud/serviceLauncherClient.ts";
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
+  SERVICE_UNIT_ENV,
 } from "../cloud/serviceProtocol.ts";
 import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
-import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
+import {
+  acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
+} from "../auth/secretStoreIsolation.testkit.ts";
+import * as ServerConfig from "../config.ts";
 import { deriveServerPaths } from "../config.ts";
 import { resolveServerConfig } from "./config.ts";
 
@@ -71,21 +80,25 @@ const makeDesktopBootstrap = (
   ...overrides,
 });
 
-const liveProcess = Effect.acquireRelease(
-  Effect.promise(async () => {
-    const child = NodeChildProcess.spawn(process.execPath, ["-e", "process.stdin.resume()"], {
-      stdio: ["pipe", "ignore", "ignore"],
-    });
-    await NodeEvents.EventEmitter.once(child, "spawn");
-    return child;
-  }),
-  (child) =>
+const liveProcess = Effect.gen(function* () {
+  const fixture = yield* acquireIsolatedHomeFixture("t3-config-live-pid-");
+  return yield* Effect.acquireRelease(
     Effect.promise(async () => {
-      const exited = NodeEvents.EventEmitter.once(child, "exit");
-      child.kill();
-      await exited;
+      const child = NodeChildProcess.spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+        stdio: ["pipe", "ignore", "ignore"],
+        env: fixture.childEnv(),
+      });
+      await NodeEvents.EventEmitter.once(child, "spawn");
+      return child;
     }),
-);
+    (child) =>
+      Effect.promise(async () => {
+        const exited = NodeEvents.EventEmitter.once(child, "exit");
+        child.kill();
+        await exited;
+      }),
+  );
+});
 
 it.layer(NodeServices.layer)("cli config resolution", (it) => {
   const defaultObservabilityConfig = {
@@ -1298,6 +1311,82 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           expect(fencedError.reason).toBe("restore_journal");
         }
         expect(yield* fs.exists(secretStoreLockPath(fixture.stateDir))).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "isolation kit strips T3_BOOT_SERVICE_UNIT and T3_SERVICE_LAUNCHER_CONTEXT, rejects unisolated overrides, and layerTest refuses symlinked live-home aliases before mkdir",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-v10-isolation-");
+
+        // 1. childEnv strips T3_BOOT_SERVICE_UNIT and T3_SERVICE_LAUNCHER_CONTEXT from ambient env.
+        vi.stubEnv(SERVICE_UNIT_ENV, "t3code.service");
+        vi.stubEnv(SERVICE_LAUNCHER_CONTEXT_ENV, '{"protocol":4}');
+        yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+        const env = fixture.childEnv();
+        expect(env[SERVICE_UNIT_ENV]).toBeUndefined();
+        expect(env[SERVICE_LAUNCHER_CONTEXT_ENV]).toBeUndefined();
+
+        // 2. childEnv rejects overrides that escape fixtureRoot or re-inject service unit/context.
+        const outsidePath = NodePath.join(NodeOS.tmpdir(), "t3-outside-escape-target");
+        expect(() => fixture.childEnv({ T3CODE_HOME: outsidePath })).toThrow();
+        expect(() => fixture.childEnv({ HOME: outsidePath })).toThrow();
+        expect(() => fixture.childEnv({ [SERVICE_UNIT_ENV]: "t3code.service" })).toThrow();
+
+        // 3. makeIsolatedServerConfig rejects overrides that escape fixtureRoot.
+        const escapedConfigExit = yield* makeIsolatedServerConfig(fixture, {
+          baseDir: outsidePath,
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(escapedConfigExit)).toBe(true);
+
+        // 4. ServerConfig.layerTest refuses an absent child under a symlink to live ~/.t3 BEFORE any mkdir.
+        if (HostProcess.Platform.defaultValue() !== "win32") {
+          const aliasToLiveT3 = NodePath.join(fixture.fixtureRoot, "alias-to-live-t3");
+          const liveT3 = NodePath.resolve(NodeOS.userInfo().homedir, ".t3");
+          NodeFS.symlinkSync(liveT3, aliasToLiveT3);
+          const absentUnderAlias = NodePath.join(aliasToLiveT3, "never-create-v10-child");
+
+          let mkdirCalled = false;
+          const noWriteFs = FileSystem.make({
+            ...fs,
+            makeDirectory: (dirPath) => {
+              mkdirCalled = true;
+              return Effect.die(new Error(`mkdir must not run before isolation check: ${dirPath}`));
+            },
+          });
+
+          const layerTestExit = yield* Effect.void.pipe(
+            Effect.provide(ServerConfig.layerTest(fixture.fixtureRoot, absentUnderAlias)),
+            Effect.provideService(FileSystem.FileSystem, noWriteFs),
+            Effect.exit,
+          );
+          expect(mkdirCalled).toBe(false);
+          expect(Exit.isFailure(layerTestExit)).toBe(true);
+          if (Exit.isFailure(layerTestExit)) {
+            expect(Cause.pretty(layerTestExit.cause)).toContain("refuses live T3 home path");
+          }
+
+          // 5. acquireIsolatedHomeFixture validates TMPDIR canonical parent BEFORE mkdtempSync.
+          const previousTmpDir = process.env.TMPDIR;
+          process.env.TMPDIR = aliasToLiveT3;
+          try {
+            const unsafeTmpExit = yield* Effect.scoped(
+              acquireIsolatedHomeFixture("t3-should-not-create-"),
+            ).pipe(Effect.exit);
+            expect(Exit.isFailure(unsafeTmpExit)).toBe(true);
+            if (Exit.isFailure(unsafeTmpExit)) {
+              expect(Cause.pretty(unsafeTmpExit.cause)).toContain("touching live home");
+            }
+          } finally {
+            if (previousTmpDir === undefined) {
+              delete process.env.TMPDIR;
+            } else {
+              process.env.TMPDIR = previousTmpDir;
+            }
+          }
+        }
       }),
   );
 });

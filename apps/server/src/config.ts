@@ -274,30 +274,50 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   }
 });
 
+const isSameOrContainedPath = (parent: string, candidate: string): boolean => {
+  const relative = NodePath.relative(parent, candidate);
+  return (
+    relative === "" ||
+    (relative !== ".." &&
+      !relative.startsWith(`..${NodePath.sep}`) &&
+      !NodePath.isAbsolute(relative))
+  );
+};
+
+const canonicalizeExistingAncestor = (targetPath: string): string => {
+  const absolute = NodePath.resolve(targetPath);
+  const missingTail: Array<string> = [];
+  let current = absolute;
+  while (true) {
+    try {
+      const canonicalAncestor = NodeFS.realpathSync(current);
+      return missingTail.length === 0
+        ? canonicalAncestor
+        : NodePath.join(canonicalAncestor, ...missingTail.toReversed());
+    } catch (cause) {
+      const code =
+        cause instanceof Error && "code" in cause && typeof cause.code === "string"
+          ? cause.code
+          : undefined;
+      const parent = NodePath.dirname(current);
+      if (code !== "ENOENT" || parent === current) {
+        throw cause;
+      }
+      missingTail.push(NodePath.basename(current));
+      current = parent;
+    }
+  }
+};
+
 const assertDisposableTestBaseDir = (baseDir: string): void => {
-  const realHomeT3 = (() => {
-    const resolved = NodePath.resolve(NodeOS.userInfo().homedir, ".t3");
-    try {
-      return NodeFS.realpathSync(resolved);
-    } catch {
-      return resolved;
-    }
-  })();
-  const candidate = (() => {
-    const resolved = NodePath.resolve(baseDir);
-    try {
-      return NodeFS.realpathSync(resolved);
-    } catch {
-      return resolved;
-    }
-  })();
-  const relativeFromLive = NodePath.relative(realHomeT3, candidate);
-  const insideLive =
-    relativeFromLive === "" ||
-    (relativeFromLive !== ".." &&
-      !relativeFromLive.startsWith(`..${NodePath.sep}`) &&
-      !NodePath.isAbsolute(relativeFromLive));
-  if (insideLive) {
+  const realHomeT3 = canonicalizeExistingAncestor(
+    NodePath.resolve(NodeOS.userInfo().homedir, ".t3"),
+  );
+  const candidate = canonicalizeExistingAncestor(baseDir);
+  if (
+    isSameOrContainedPath(realHomeT3, candidate) ||
+    isSameOrContainedPath(candidate, realHomeT3)
+  ) {
     throw new Error(
       `ServerConfig.layerTest refuses live T3 home path ${candidate} (under ${realHomeT3}).`,
     );
@@ -310,6 +330,11 @@ const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
 ) {
   const devUrl = undefined;
   const fs = yield* FileSystem.FileSystem;
+  if (typeof baseDirOrPrefix === "string") {
+    assertDisposableTestBaseDir(baseDirOrPrefix);
+  } else {
+    assertDisposableTestBaseDir(NodeOS.tmpdir());
+  }
   const baseDir =
     typeof baseDirOrPrefix === "string"
       ? baseDirOrPrefix

@@ -19,6 +19,7 @@ import { HttpClient } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 
+import { buildSanitizedChildEnv } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { serviceLauncherLockPath } from "../serviceLauncher.ts";
@@ -1064,7 +1065,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     "serializes a local install with another process reconciling an older unit snapshot",
     () =>
       Effect.gen(function* () {
-        const { service, fs, statePath, makeService, runtime } = yield* makeHarness();
+        const { service, fs, home, statePath, makeService, runtime } = yield* makeHarness();
         const path = yield* Path.Path;
         const plan = yield* service.install();
         const unit = yield* fs.readFileString(plan.unitPath);
@@ -1151,6 +1152,11 @@ process.disconnect();
             NodeChildProcess.fork(script, [], {
               execArgv: [],
               stdio: ["ignore", "inherit", "inherit", "ipc"],
+              env: buildSanitizedChildEnv({
+                fixtureRoot: home,
+                baseDir: plan.baseDir,
+                homeDir: home,
+              }),
             }),
           ),
           (child) =>
