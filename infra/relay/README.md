@@ -82,23 +82,83 @@ with a host, database and username. Run commands from `infra/relay`.
 
 ### Upgrading an existing installation
 
-Plan a maintenance window before replacing a running relay. Existing installations must
-complete migration and first-key provisioning before the new relay can accept traffic.
+An existing installation needs the complete migration ledger, separate database roles,
+and its first Vault key before the new relay can accept traffic. Stage the new relay
+build alongside the running version.
 
-1. Back up the current relay, stop it, and hold ingress. Run the explicit migration below
-   before starting the new relay. The old Teams/Audit ledger is too early for this build.
-2. Run any needed administrator bootstrap or password reset after migration. Both commands
-   require the complete ledger and leave DDL to the migration command.
-3. For migration, set `WS_CONNECT_DATABASE_URL` to the non-superuser maintenance owner of
-   the database and its relay objects. Transfer ownership first if the old login is a
-   superuser or the relay objects belong to another role.
-4. Create a separate serving login with the grants below, then point the service's
-   `WS_CONNECT_DATABASE_URL` at that login. The maintenance owner will be refused at startup.
-5. Set `WS_CONNECT_VAULT_KEY_FILE`. Prepare the first key, get the custodian's independent
-   escrow verification, and activate it. Run `self-hosted:vault-verify` before restarting
-   the relay and reopening ingress. Startup refuses an unprovisioned Vault.
-6. Run a scheduled backup with the new serving login and verify the resulting archive.
-   Include the read-only migration sequence grant below so `pg_dump` can read its position.
+#### Before stopping traffic
+
+1. Back up the current relay and [verify the archive](../../docs/operations/backup-restore.md#verify-offline)
+   using the existing working configuration. [Backup commands](../../docs/operations/backup-restore.md#schedule-backups)
+2. Create the non-superuser maintenance login if needed and a separate serving login.
+   The SQL examples use `ws_connect`, `ws_connect_maintenance`, and `ws_connect_runtime`.
+   Use your existing PostgreSQL authentication setup for both logins.
+3. As the relay OS user, create separate owned mode-`0700` directories for the live
+   keyring and staged files. Set `WS_CONNECT_VAULT_KEY_FILE` to the new absolute live
+   path. Keep the staged files outside the live keyring and Team Host signer directories.
+   From the new build's `infra/relay`, prepare the pair.
+
+   ```sh
+   vp run self-hosted:vault-provision -- prepare --out-ring "$staged_ring" --out-canary "$staged_canary"
+   ```
+
+   Encrypt the pair with `./scripts/ws-connect-vault-key-backup.sh backup` and wait for
+   the independent custodian to run `./scripts/ws-connect-vault-key-backup.sh verify`.
+   Use the [first-key procedure](../../docs/operations/backup-restore.md#provision-the-first-vault-key)
+   for the exact escrow arguments and verification witness.
+
+#### Maintenance window
+
+1. Stop the relay and hold ingress. Take a final [relay backup](../../docs/operations/backup-restore.md#schedule-backups)
+   if needed, then switch the service to the new build.
+2. If the previous owner was a superuser or the relay objects belong to another
+   role, transfer ownership as a PostgreSQL administrator. Connect to the dedicated
+   relay database and adapt these names to the installation.
+
+   ```sql
+   ALTER DATABASE ws_connect OWNER TO ws_connect_maintenance;
+   ALTER SCHEMA drizzle OWNER TO ws_connect_maintenance;
+   ALTER TABLE drizzle.__drizzle_migrations OWNER TO ws_connect_maintenance;
+
+   SELECT format('ALTER TABLE %I.%I OWNER TO ws_connect_maintenance', schemaname, tablename)
+   FROM pg_tables WHERE schemaname = 'public'
+   \gexec
+
+   SELECT 'ALTER SCHEMA public OWNER TO ws_connect_maintenance'
+   FROM pg_namespace
+   WHERE nspname = 'public' AND pg_get_userbyid(nspowner) <> 'pg_database_owner'
+   \gexec
+   ```
+
+   The ledger table owns `drizzle.__drizzle_migrations_id_seq`, so changing the
+   table owner also changes the sequence owner. Verify both belong to the
+   maintenance role.
+
+3. Set `WS_CONNECT_DATABASE_URL` to the maintenance login and run
+   `vp run self-hosted:migrate` from the new build's `infra/relay`. Apply the
+   [serving grants](#database-roles-and-startup) afterward.
+4. Save the serving login's `WS_CONNECT_DATABASE_URL` and the live
+   `WS_CONNECT_VAULT_KEY_FILE` in the service configuration. Update any separate
+   scheduled backup configuration to use the serving database login. With the
+   same serving environment, activate the independently verified staged pair.
+
+   ```sh
+   vp run self-hosted:vault-provision -- activate --ring-file "$staged_ring" \
+     --canary-file "$staged_canary" --operator "$operator_label"
+   vp run self-hosted:vault-verify
+   ```
+
+5. Retire the clear staged files after verification and retain the verified encrypted
+   archive. Start the relay with `vp run self-hosted:serve` or its configured
+   service launcher, check `GET /health`, and reopen ingress. If needed, use
+   `vp run self-hosted:reset-admin-password -- "$admin_username" --password-stdin`
+   with the serving login and a private password input.
+   [Administrator recovery](../../docs/operations/backup-restore.md#recover-a-forgotten-administrator-password)
+6. Run `./scripts/ws-connect-backup.sh backup` under the updated scheduled backup
+   configuration and verify the resulting archive with
+   `./scripts/ws-connect-backup.sh verify`.
+   [Backup arguments](../../docs/operations/backup-restore.md#schedule-backups) ·
+   [Verification arguments](../../docs/operations/backup-restore.md#verify-offline)
 
 ### Database roles and startup
 
@@ -124,8 +184,9 @@ GRANT USAGE, SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq TO ws_
 ```
 
 Check grants inherited from group roles as well. The serving login needs read-only access to
-the migration sequence. It must lack sequence `USAGE` and `UPDATE`, table `MAINTAIN`,
-and membership in PostgreSQL's `pg_maintain`, `pg_execute_server_program`,
+the migration sequence. It must lack `USAGE` and `UPDATE` on
+`drizzle.__drizzle_migrations_id_seq` and `UPDATE` on
+`public.ws_vault_audit_events_event_id_seq`. It must also lack table `MAINTAIN` and membership in PostgreSQL's `pg_maintain`, `pg_execute_server_program`,
 `pg_read_server_files`, or `pg_write_server_files` roles. Use `WS_CONNECT_DATABASE_URL` for the serving
 login when bootstrapping or resetting an administrator, provisioning Vault, verifying the key,
 or serving. The administrator commands require a fully migrated database.

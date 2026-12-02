@@ -22,9 +22,7 @@ enrollments, unenroll the hosts locally, enroll them again, and recreate grants.
 
 ### Provision the first Vault key
 
-Stop the relay and hold ingress through verification. Apply the migration as the maintenance
-owner, then switch to the [restricted serving login](../../infra/relay/README.md#self-hosted-ws-connect).
-Set `WS_CONNECT_VAULT_KEY_FILE` to a new absolute file path in a directory owned by the relay
+Prepare the staged pair and verify its escrow before the maintenance window. Set `WS_CONNECT_VAULT_KEY_FILE` to a new absolute file path in a directory owned by the relay
 OS user with mode `0700`. Keep it separate from the Team Host signer. Set `staged_ring` and
 `staged_canary` to two unused absolute paths in a separate directory with the same ownership
 and mode. Use their real paths so that a directory symlink cannot redirect a write.
@@ -57,8 +55,11 @@ with mode `0600` on the file.
   --expected-generation "$vault_generation" --expected-active-key-id "$vault_key_id"
 ```
 
-After the custodian confirms the match, activate the exact staged pair using a nonsecret
-operator label, then verify the database and live keyring together.
+After the custodian confirms the match, stop the relay and hold ingress. Apply the
+migration as the maintenance owner and switch to the
+[restricted serving login](../../infra/relay/README.md#database-roles-and-startup).
+Activate the exact staged pair using a nonsecret operator label, then verify the
+database and live keyring together.
 
 ```sh
 vp run self-hosted:vault-provision -- activate --ring-file "$staged_ring" \
@@ -73,8 +74,11 @@ verified archive with the generation, key ID and its associated database backups
 
 To replace a missing or damaged Vault keyring, keep ingress held and verify the matching
 archive with the custodian first. Use `restore` with that archive, its identity file and the
-absolute `--target-file` in an owned `0700` directory. Add `--force` when you intend to
-replace an existing private keyring. Run `self-hosted:vault-verify` before restarting.
+absolute `--target-file` in an owned `0700` staging directory separate from the live
+keyring and Team Host signer directories. Use `--force` only to replace an existing
+private staging file. With ingress still held, install the verified recovery copy as the
+relay OS user's mode-`0600` live keyring, then run `vp run self-hosted:vault-verify`
+before restarting.
 
 ### Schedule backups
 
