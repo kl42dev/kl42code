@@ -341,7 +341,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       assert.include(guard.protectedSubpathsWithin(canonicalStateDir), "library/undo");
       assert.include(guard.protectedSubpathsWithin(canonicalBaseDir), "private-keys");
       assert.isTrue(
-        guard.gitExcludePathspecsWithin(canonicalStateDir).includes(":(exclude)secrets"),
+        guard.gitExcludePathspecsWithin(canonicalStateDir).includes(":(exclude,literal)secrets"),
       );
       assert.isTrue(
         guard

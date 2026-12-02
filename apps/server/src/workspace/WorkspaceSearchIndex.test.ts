@@ -909,7 +909,7 @@ it.effect(
           useRegex: false,
         });
         expect(grepCalls.length).toBeGreaterThan(0);
-        expect(grepCalls[0]).toContain(":(exclude).t3/userdata/secrets");
+        expect(grepCalls[0]).toContain(":(exclude,literal).t3/userdata/secrets");
 
         // 4. Normal workspace with no protected root beneath cwd keeps git grep args unchanged.
         grepCalls.length = 0;
