@@ -151,9 +151,14 @@ of `main` for that work, never the tag-pinned diagnosis clone.
 
 ## 9. Redact
 
-Never read the secrets directory named in the context file. Scrub anything you
-quote in an issue or comment: API keys, tokens, pairing credentials, and the
-user's home directory path. When in doubt, leave it out.
+Never read any protected secret, key, lock, undo, backup-restore, or rollback
+path marked `(NEVER read ...)` in the context file, including `secrets`,
+`secrets-v2`, `.secret-migrate`, `.secret-store-transition`,
+`secret-request-files`, `locks`, `.backup-restore`, `library/undo`,
+`private-keys`, `backup-rollback-*`, and the secret-store lock and journal
+files. Scrub anything you quote in an issue or comment: API keys, tokens,
+pairing credentials, and the user's home directory path. When in doubt, leave it
+out.
 
 ## 10. Prefer duplicates over new issues
 

@@ -707,3 +707,30 @@ export const makeIsServerInternalPath = Effect.map(
   makeServerInternalPathGuard,
   (guard) => guard.isProtectedPath,
 );
+
+/**
+ * Formats the server-internal protected path lines for the triage context file from the same
+ * constants enforced by `makeServerInternalPathGuard`.
+ */
+export function describeProtectedTriagePaths(
+  input: {
+    readonly baseDir?: string | undefined;
+    readonly stateDir: string;
+    readonly secretsDir: string;
+  },
+  path: Pick<Path.Path, "join" | "dirname">,
+): ReadonlyArray<string> {
+  const baseDir = input.baseDir ?? path.dirname(input.stateDir);
+  return [
+    `- Secrets dir (NEVER read this): ${input.secretsDir}`,
+    `- Secrets v2 store (NEVER read this): ${path.join(input.stateDir, SECRET_STORE_V2_DIRNAME)}`,
+    `- Secret store transition dirs (NEVER read these): ${path.join(input.stateDir, SECRET_STORE_TRANSITION_DIR)}, ${path.join(input.stateDir, SECRET_STORE_PLAN_TRANSITION_DIRNAME)}`,
+    `- Secret store journals and locks (NEVER read these): ${path.join(input.stateDir, SECRET_STORE_LAYOUT_JOURNAL_FILENAME)}, ${path.join(input.stateDir, ENVIRONMENT_RESTORE_JOURNAL_FILENAME)}, ${path.join(input.stateDir, SECRET_STORE_LOCK_FILENAME)}, ${path.join(input.stateDir, SECRET_STORE_WRITE_LOCK_FILENAME)}`,
+    `- Delivered secret request files (NEVER read these): ${path.join(input.stateDir, SECRET_REQUEST_FILES_DIRNAME)}`,
+    `- Server locks dir (NEVER read this): ${path.join(input.stateDir, SERVER_LOCKS_DIRNAME)}`,
+    `- Backup restore staging dir (NEVER read this): ${path.join(input.stateDir, BACKUP_RESTORE_DIRNAME)}`,
+    `- Skill undo store (NEVER read this): ${path.join(input.stateDir, "library", "undo")}`,
+    `- Private keys dir (NEVER read this): ${path.join(baseDir, PRIVATE_KEYS_DIRNAME)}`,
+    `- Backup rollback dirs (NEVER read these): ${path.join(baseDir, `${BACKUP_ROLLBACK_PREFIX}*`)}`,
+  ];
+}

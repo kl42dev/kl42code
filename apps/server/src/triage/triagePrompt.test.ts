@@ -94,11 +94,56 @@ it("uses the host path separator for the private undo store", () => {
   const context = buildTriageContext(
     {
       ...contextInput,
-      paths: { ...contextInput.paths, stateDir },
+      paths: { ...contextInput.paths, baseDir: String.raw`C:\Users\fixture`, stateDir },
       entry: { kind: "cli", cliVersion: "0.0.42", launchedAs: "t3 triage" },
       server: "stopped",
     },
     NodePath.win32,
   );
   assert.include(context, String.raw`C:\Users\fixture\userdata\library\undo`);
+  assert.include(context, String.raw`C:\Users\fixture\userdata\secret-request-files`);
+  assert.include(context, String.raw`C:\Users\fixture\private-keys`);
+});
+
+it("lists all protected L2 paths in triage context and playbook redaction guidance", () => {
+  const context = buildTriageContext(
+    {
+      ...contextInput,
+      paths: { ...contextInput.paths, baseDir: "/home/u/.t3" },
+      entry: { kind: "cli", cliVersion: "0.0.42", launchedAs: "t3 triage" },
+      server: "stopped",
+    },
+    NodePath.posix,
+  );
+  for (const protectedPath of [
+    "/home/u/.t3/userdata/secrets",
+    "/home/u/.t3/userdata/secrets-v2",
+    "/home/u/.t3/userdata/.secret-migrate",
+    "/home/u/.t3/userdata/.secret-store-transition",
+    "/home/u/.t3/userdata/secret-request-files",
+    "/home/u/.t3/userdata/locks",
+    "/home/u/.t3/userdata/.backup-restore",
+    "/home/u/.t3/userdata/library/undo",
+    "/home/u/.t3/userdata/secret-store.lock",
+    "/home/u/.t3/userdata/secret-store-write.lock",
+    "/home/u/.t3/userdata/secret-store-layout.json",
+    "/home/u/.t3/userdata/environment-restore-journal.json",
+    "/home/u/.t3/private-keys",
+    "/home/u/.t3/backup-rollback-*",
+  ]) {
+    assert.include(context, protectedPath);
+  }
+  for (const token of [
+    "secrets-v2",
+    ".secret-migrate",
+    ".secret-store-transition",
+    "secret-request-files",
+    "locks",
+    ".backup-restore",
+    "library/undo",
+    "private-keys",
+    "backup-rollback-*",
+  ]) {
+    assert.include(TRIAGE_PLAYBOOK, token);
+  }
 });

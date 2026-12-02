@@ -24,19 +24,20 @@ once it has one.
 
 ## Principals
 
-| Principal                                                                                        | How it gets in                              | What it may do                                                                                                                                                                             |
-| ------------------------------------------------------------------------------------------------ | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Anyone who reaches the port                                                                      | Network                                     | Read the environment descriptor, pair with a valid one-time credential, run OAuth flows. Nothing else.                                                                                     |
-| Full-scope client (desktop, paired browser or phone, `t3 auth session issue`, T3 Connect device) | Pairing, token exchange, Connect mint       | Everything the server's OS user can do. This is the default grant.                                                                                                                         |
-| Narrow client                                                                                    | Pairing link with explicit scopes           | Only the RPCs and routes its scopes allow. Can never widen its own grant.                                                                                                                  |
-| MCP client (outside agent, subject `mcp-client`)                                                 | OAuth on `/mcp`                             | Only `/mcp`, within a read-only grant or a runtime-mode ceiling. Every other route rejects it.                                                                                             |
-| Linked environment (peer link)                                                                   | OAuth client `t3code-peer-link`             | Work it starts carries an immutable `linkOrigin` and stays within the pairing grant. The gated composer Stop route can cancel its own proven queue entry or unclaimed first start.         |
-| Agent run by T3                                                                                  | Thread's runtime mode and thread credential | Within its runtime mode, managed policy, and the MCP access declared per tool.                                                                                                             |
-| Guest link                                                                                       | HMAC token for one share                    | Read one thread and propose messages. Never a session; no RPC, WebSocket, or MCP path accepts it.                                                                                          |
-| Signed asset URL                                                                                 | Minted with `filesystem:read`               | One file, by device and inode identity, until it expires.                                                                                                                                  |
-| T3 Connect relay                                                                                 | Environment link                            | Trusted broker for mint requests. It never sees environment session tokens. With `requireConnectDeviceApproval` on, a new device key also needs approval from someone with `access:write`. |
-| Managed policy                                                                                   | Admin-deployed file, read at startup        | Ceilings and locks the server enforces for every client.                                                                                                                                   |
-| Preview pages, HTML renders, file previews, agent output                                         | Rendered by clients                         | Untrusted content. It must never run script in the app's origin or reach Electron IPC or Node.                                                                                             |
+| Principal                                                                                        | How it gets in                                                                  | What it may do                                                                                                                                                                                                                 |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Anyone who reaches the port                                                                      | Network                                                                         | Read the environment descriptor, pair with a valid one-time credential, run OAuth flows. Nothing else.                                                                                                                         |
+| Full-scope client (desktop, paired browser or phone, `t3 auth session issue`, T3 Connect device) | Pairing, token exchange, Connect mint                                           | Everything the server's OS user can do. This is the default grant.                                                                                                                                                             |
+| Narrow client                                                                                    | Pairing link with explicit scopes                                               | Only the RPCs and routes its scopes allow. Can never widen its own grant.                                                                                                                                                      |
+| MCP client (outside agent, subject `mcp-client`)                                                 | OAuth on `/mcp`                                                                 | Only `/mcp`, within a read-only grant or a runtime-mode ceiling. Every other route rejects it.                                                                                                                                 |
+| Linked environment (peer link)                                                                   | OAuth client `t3code-peer-link`                                                 | Work it starts carries an immutable `linkOrigin` and stays within the pairing grant. The gated composer Stop route can cancel its own proven queue entry or unclaimed first start.                                             |
+| Agent run by T3                                                                                  | Thread's runtime mode and thread credential                                     | Within its runtime mode, managed policy, and the MCP access declared per tool.                                                                                                                                                 |
+| Workspace-confined agent                                                                         | Restricted agent turn or workspace-scoped file/asset/skill/preview/diff request | Only non-protected paths permitted by its workspace or surface rules; never server-internal protected storage directly, via symlinks, via protected hard-link aliases, or by racing a path it controls between check and open. |
+| Guest link                                                                                       | HMAC token for one share                                                        | Read one thread and propose messages. Never a session; no RPC, WebSocket, or MCP path accepts it.                                                                                                                              |
+| Signed asset URL                                                                                 | Minted with `filesystem:read`                                                   | One file, by device and inode identity, until it expires.                                                                                                                                                                      |
+| T3 Connect relay                                                                                 | Environment link                                                                | Trusted broker for mint requests. It never sees environment session tokens. With `requireConnectDeviceApproval` on, a new device key also needs approval from someone with `access:write`.                                     |
+| Managed policy                                                                                   | Admin-deployed file, read at startup                                            | Ceilings and locks the server enforces for every client.                                                                                                                                                                       |
+| Preview pages, HTML renders, file previews, agent output                                         | Rendered by clients                                                             | Untrusted content. It must never run script in the app's origin or reach Electron IPC or Node.                                                                                                                                 |
 
 Direct Team Host sessions use an explicit per-team grant on a host-approved link.
 All linked teams can see the same shared threads. Trusted Operators can run agents
@@ -77,7 +78,19 @@ outcome, size and time checks before it can confirm cancellation.
 8. **Client-side code execution.** Untrusted content running script in the web
    origin, the desktop renderer, or with access to preload or IPC.
 9. **Filesystem writes escaping workspace path rules.** Reads are another
-   matter: `filesystem:read` is intentionally the whole account.
+   matter: `filesystem:read` is intentionally the whole non-protected account.
+10. **Protected server storage escape.** A workspace-confined agent or guarded
+    T3 surface reading or writing server-internal protected storage (under
+    `stateDir`: `secrets`, `secrets-v2`, `.secret-migrate`,
+    `.secret-store-transition`, `secret-request-files`, `locks`,
+    `.backup-restore`, `library/undo`, SQLite database/WAL/SHM/journal files,
+    the `secret-store.lock` / `secret-store-write.lock` lock families including
+    exact UUID initialization temporaries, and the `secret-store-layout.json` /
+    `environment-restore-journal.json` journals and temp siblings; under
+    `baseDir`: `private-keys` and `backup-rollback-*`; plus `/dev/fd` and Linux
+    `/proc/self/fd`, `/proc/thread-self/fd`), whether directly, via symlinks,
+    via hard-link aliases to a protected inode, or by racing a workspace path
+    between check and open. Ordinary hard-linked workspace files remain allowed.
 
 ## Intended, not vulnerabilities
 
@@ -86,8 +99,9 @@ outcome, size and time checks before it can confirm cancellation.
 - The default grant includes `access:write`, so a full session can mint more
   pairing links and sessions. They appear in Sharing & access, and "revoke all
   others" removes them.
-- `filesystem:read` reads anything the server's user can read, including paths
-  outside projects.
+- `filesystem:read` reads non-protected paths the server's user can read,
+  including paths outside projects, while still denying server-internal
+  protected storage.
 - Plain HTTP on a LAN or tailnet is the user's choice. `t3 serve` warns when it
   advertises a non-loopback HTTP address. The iOS app allows arbitrary loads so
   it can reach these addresses.
@@ -100,7 +114,9 @@ outcome, size and time checks before it can confirm cancellation.
   the stated trust assumption; device approval is the mitigation.
 - `T3CODE_DEV_AUTH_TOKEN` and dev startup URLs are administrative by design and
   ignored outside development servers.
-- An attacker already running code as the same OS user.
+- An attacker already running code as the same OS user (capped at P3;
+  checked descriptor opens defend against workspace-confined agents racing paths
+  they control, not against arbitrary same-OS-user processes).
 
 ## Where enforcement lives
 
@@ -110,7 +126,7 @@ outcome, size and time checks before it can confirm cancellation.
 - MCP: [`auth/McpOAuth.ts`](apps/server/src/auth/McpOAuth.ts), [`mcp/McpToolAccess.ts`](apps/server/src/mcp/McpToolAccess.ts), [`mcp/threadAccess.ts`](apps/server/src/mcp/threadAccess.ts), [`mcp/linkOrigin.ts`](apps/server/src/mcp/linkOrigin.ts)
 - Private peer Stop: [`peer/linkThreadHttp.ts`](apps/server/src/peer/linkThreadHttp.ts) and [`peer/PeerComposerStopReceiver.ts`](apps/server/src/peer/PeerComposerStopReceiver.ts). The write requires the live link's operate grant, original child ownership and admission proof in the same SQLite transaction as cancellation. A live read grant can recover only a receipt bound to that same session and current disclosure limits. Production leaves the route disabled.
 - Guest links: [`guest/GuestShareService.ts`](apps/server/src/guest/GuestShareService.ts)
-- Files and assets: [`workspace/WorkspaceFileSystem.ts`](apps/server/src/workspace/WorkspaceFileSystem.ts), [`assets/AssetAccess.ts`](apps/server/src/assets/AssetAccess.ts)
+- Protected paths and checked descriptor opens: [`auth/serverInternalPaths.ts`](apps/server/src/auth/serverInternalPaths.ts) and [`assets/MediaFile.ts`](apps/server/src/assets/MediaFile.ts), applied across [`assets/AssetAccess.ts`](apps/server/src/assets/AssetAccess.ts), [`workspace/WorkspaceFileSystem.ts`](apps/server/src/workspace/WorkspaceFileSystem.ts), [`vcs/GitVcsDriverCore.ts`](apps/server/src/vcs/GitVcsDriverCore.ts), [`htmlRender/HtmlRender.ts`](apps/server/src/htmlRender/HtmlRender.ts), [`provider/ActivePrompts.ts`](apps/server/src/provider/ActivePrompts.ts), [`provider/SkillInventory.ts`](apps/server/src/provider/SkillInventory.ts), [`preview/ServerBrowser.ts`](apps/server/src/preview/ServerBrowser.ts), [`provider/acp/AntigravityClientFiles.ts`](apps/server/src/provider/acp/AntigravityClientFiles.ts), [`project/readRepositoryInstructions.ts`](apps/server/src/project/readRepositoryInstructions.ts), and [`skills/SkillMutationTarget.ts`](apps/server/src/skills/SkillMutationTarget.ts)
 - Managed policy: [`apps/server/src/policy`](apps/server/src/policy)
 - T3 Connect: [`cloud/CloudLink.ts`](apps/server/src/cloud/CloudLink.ts), [`EnvironmentConnector.ts`](infra/relay/src/environments/EnvironmentConnector.ts)
 - Desktop preview isolation: [`preview/WebviewPreferences.ts`](apps/desktop/src/preview/WebviewPreferences.ts)
