@@ -117,7 +117,7 @@ export function isPermittedSkillTreeArchiveMode(
   kind: SkillTreeArchiveEntryKind,
   mode: number,
 ): boolean {
-  if (!Number.isInteger(mode) || (mode & ~0o777) !== 0) {
+  if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) {
     return false;
   }
   return kind === "directory" ? (mode & 0o500) === 0o500 : (mode & 0o400) === 0o400;

@@ -811,8 +811,18 @@ describe("skillTreeArchive", () => {
         buildRawArchive({
           records: [
             ROOT_RECORD,
-            { kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE, mode: 0o640, path: "Notes", payload: Uint8Array.of(1) },
-            { kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE, mode: 0o640, path: "notes", payload: Uint8Array.of(2) },
+            {
+              kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE,
+              mode: 0o640,
+              path: "Notes",
+              payload: Uint8Array.of(1),
+            },
+            {
+              kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE,
+              mode: 0o640,
+              path: "notes",
+              payload: Uint8Array.of(2),
+            },
           ],
         }),
       "folded-sibling-collision",
@@ -845,7 +855,12 @@ describe("skillTreeArchive", () => {
         buildRawArchive({
           records: [
             ROOT_RECORD,
-            { kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE, mode: 0o640, path: "ff", payload: Uint8Array.of(1) },
+            {
+              kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE,
+              mode: 0o640,
+              path: "ff",
+              payload: Uint8Array.of(1),
+            },
             {
               kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE,
               mode: 0o640,
@@ -904,6 +919,30 @@ describe("skillTreeArchive", () => {
     [
       "unmasked special bits on mode",
       [{ kind: "directory", path: "", mode: 0o2755 }],
+      "invalid-mode",
+    ],
+    [
+      "mode above 32-bit range (2^32 + 0o700)",
+      [{ kind: "directory", path: "", mode: 2 ** 32 + 0o700 }],
+      "invalid-mode",
+    ],
+    [
+      "file mode above 32-bit range (2^32 + 0o600)",
+      [
+        { kind: "directory", path: "", mode: 0o700 },
+        { kind: "file", path: "a", mode: 2 ** 32 + 0o600, bytes: new Uint8Array(0) },
+      ],
+      "invalid-mode",
+    ],
+    [
+      "negative mode wrapping bitwise range (-(2^32) + 0o700)",
+      [{ kind: "directory", path: "", mode: -(2 ** 32) + 0o700 }],
+      "invalid-mode",
+    ],
+    ["negative mode (-1)", [{ kind: "directory", path: "", mode: -1 }], "invalid-mode"],
+    [
+      "MAX_SAFE_INTEGER mode",
+      [{ kind: "directory", path: "", mode: Number.MAX_SAFE_INTEGER }],
       "invalid-mode",
     ],
     [
