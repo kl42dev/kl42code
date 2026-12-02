@@ -180,17 +180,9 @@ function formatProtection(
 function formatServiceStatus(
   status: BootService.BootServiceStatus,
   cliVersion: string,
-  commands: {
-    readonly install: string;
-    readonly restart: string;
-    readonly update: string;
-    readonly abandon?: string;
-    readonly launcher: string;
-  },
+  commands: { readonly install: string; readonly restart: string; readonly update: string },
   protection?: ServiceProtection.ServiceProtectionState,
 ): string {
-  const maintenance = formatServiceMaintenance(status, commands);
-  if (maintenance.length > 0) return ["T3 Code service", ...maintenance].join("\n");
   if (!status.supported) {
     return "T3 Code service\n  Status: unavailable on this machine\n  Supported on: Linux with systemd, macOS with launchd, Windows with Task Scheduler";
   }
@@ -265,6 +257,24 @@ function formatServiceMaintenance(
       : [`  To give up the update, stop its launcher and run \`${commands.abandon}\`.`]),
   ];
 }
+
+export const serviceMaintenanceLines = Effect.fn("cli.service.maintenance_lines")(function* (
+  status: BootService.BootServiceStatus,
+  baseDir: string,
+) {
+  if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
+    return [];
+  const launcherBase = Option.some(status.pendingUpdateBaseDir ?? baseDir);
+  return formatServiceMaintenance(status, {
+    restart: yield* resolveHostCliHint("service restart", launcherBase),
+    launcher: yield* resolveHostCliHint("__service-launcher", launcherBase),
+    ...(status.pendingUpdateBaseDir === undefined
+      ? {}
+      : {
+          abandon: yield* resolveHostCliHint("service abandon-update", launcherBase),
+        }),
+  });
+});
 
 const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(
   flags: { readonly baseDir: Parameters<typeof resolveCliAuthConfig>[0]["baseDir"] },
@@ -429,6 +439,11 @@ const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
         const path = yield* Path.Path;
         const status = yield* service.status;
         const { baseDir } = yield* ServerConfig.ServerConfig;
+        const maintenance = yield* serviceMaintenanceLines(status, baseDir);
+        if (maintenance.length > 0) {
+          yield* Console.log(["T3 Code service", ...maintenance].join("\n"));
+          return;
+        }
         const protection =
           status.installed && (yield* HostProcess.Platform) === "linux"
             ? yield* ServiceProtection.readProtection(path.dirname(status.unitPath)).pipe(
@@ -441,18 +456,6 @@ const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
           update: yield* resolveHostCliHint("update", flags.baseDir, [
             status.installedVersion ?? packageJson.version,
           ]),
-          launcher: yield* resolveHostCliHint(
-            "__service-launcher",
-            Option.some(status.pendingUpdateBaseDir ?? baseDir),
-          ),
-          ...(status.pendingUpdateBaseDir === undefined
-            ? {}
-            : {
-                abandon: yield* resolveHostCliHint(
-                  "service abandon-update",
-                  Option.some(status.pendingUpdateBaseDir),
-                ),
-              }),
         };
         yield* Console.log(formatServiceStatus(status, packageJson.version, commands, protection));
       }),

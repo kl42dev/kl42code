@@ -302,6 +302,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
       envAfter: "",
     },
     {
+      label: "status gives a parked service a recovery command",
+      installed: true,
+      reportStatus: true,
+      status: { maintenanceReason: "snapshot-unproved" },
+      prints: [
+        "parked for maintenance (snapshot-unproved)",
+        "service restart --base-dir <baseDir>",
+      ],
+      env: "",
+      args: [],
+      installs: 0,
+      restarts: 0,
+      envAfter: "",
+    },
+    {
       label: "a host override gets no --no-lan hint it would ignore",
       installed: true,
       reportStatus: true,

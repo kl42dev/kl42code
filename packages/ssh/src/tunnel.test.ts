@@ -1994,6 +1994,27 @@ describe("SSH launch during desktop update", () => {
     }),
   );
 
+  it.effect.each([true, false])(
+    "respects a non-archive park marker only while its launcher is held (%s)",
+    (launcherRunning) =>
+      Effect.gen(function* () {
+        const result = runLauncher(yield* captureLauncher, {
+          parkMarker: true,
+          launcherRunning,
+          readyAt: 5_000,
+        });
+        assert.deepEqual(
+          result.output,
+          launcherRunning
+            ? { remotePort: 4888, serverKind: "external" }
+            : { remotePort: 5999, serverKind: "managed" },
+        );
+        assert.equal(
+          result.events.some((event) => event.startsWith("start ")),
+          !launcherRunning,
+        );
+      }),
+  );
   it.effect("starts immediately without a marker", () =>
     Effect.gen(function* () {
       const result = runLauncher(yield* captureLauncher, {});

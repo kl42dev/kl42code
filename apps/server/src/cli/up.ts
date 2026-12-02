@@ -63,9 +63,11 @@ export const connectEnabled = (link: {
   // The server starts no tunnel for a CLI publish-only link, even with an old tunnel config.
   !link.revoked && (link.cliDesired ? link.cliMode === "managed" : link.managedTunnel);
 
-const readSetup = Effect.fn("cli.up.read_setup")(function* () {
+const readSetup = Effect.fn("cli.up.read_setup")(function* (
+  serviceStatus?: BootService.BootServiceStatus,
+) {
   const { baseDir } = yield* ServerConfig.ServerConfig;
-  const service = yield* (yield* BootService.BootService).status;
+  const service = serviceStatus ?? (yield* (yield* BootService.BootService).status);
   const { entries } = yield* CliService.readServiceEnv(baseDir);
   // Parsed as the server parses it.
   const lan = yield* Config.Boolean("T3CODE_LAN")
@@ -523,22 +525,38 @@ export const connectCommand = Command.make("connect", {
 );
 
 /** `t3 status --json`, for scripts and agents. */
-const setupJson = (setup: Setup) =>
+const setupJson = (
+  service: BootService.BootServiceStatus,
+  setup?: Setup,
+  recovery: ReadonlyArray<string> = [],
+) =>
   JSON.stringify(
     {
       service: {
-        supported: setup.service.supported,
-        installed: setup.service.installed,
-        installedVersion: setup.service.installedVersion ?? null,
-        otherBaseDir: setup.service.otherBaseDir ?? null,
+        supported: service.supported,
+        installed: service.installed,
+        installedVersion: service.installedVersion ?? null,
+        otherBaseDir: service.otherBaseDir ?? null,
+        ...(recovery.length === 0
+          ? {}
+          : {
+              maintenanceReason: service.maintenanceReason ?? "service_update_pending",
+              pendingUpdateBaseDir: service.pendingUpdateBaseDir ?? null,
+              recovery: recovery.map((line) => line.trim()),
+            }),
       },
       connect:
-        setup.connect === null ? null : { enabled: setup.connect, revoked: setup.connectRevoked },
-      lan: {
-        enabled: setup.lan,
-        inheritedDefault: setup.lanFromOldDefault,
-        hostOverride: setup.host ?? null,
-      },
+        setup == null || setup.connect === null
+          ? null
+          : { enabled: setup.connect, revoked: setup.connectRevoked },
+      lan:
+        setup === undefined
+          ? null
+          : {
+              enabled: setup.lan,
+              inheritedDefault: setup.lanFromOldDefault,
+              hostOverride: setup.host ?? null,
+            },
     },
     null,
     2,
@@ -560,16 +578,29 @@ export const statusCommand = Command.make("status", {
     Effect.fn("cli.status")(function* (flags) {
       const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
         quietLogs: flags.json,
+        skipSettingsPreload: true,
       });
+      const bootService = CliService.layer(config);
+      const service = yield* BootService.BootService.use((boot) => boot.status).pipe(
+        Effect.provide(bootService),
+      );
+      const maintenance = yield* CliService.serviceMaintenanceLines(service, config.baseDir);
+      if (maintenance.length > 0) {
+        return yield* Console.log(
+          flags.json
+            ? setupJson(service, undefined, maintenance)
+            : ["This machine", ...maintenance].join("\n"),
+        );
+      }
       // Only what readSetup reads: no database and no resident store, unlike a live server.
-      const setup = yield* readSetup().pipe(
+      const setup = yield* readSetup(service).pipe(
         Effect.provide(
-          Layer.merge(CliService.layer(config), makeCloudCliStorageLayer(config)).pipe(
+          Layer.merge(bootService, makeCloudCliStorageLayer(config)).pipe(
             Layer.provideMerge(ServerConfig.layer(config)),
           ),
         ),
       );
-      if (flags.json) return yield* Console.log(setupJson(setup));
+      if (flags.json) return yield* Console.log(setupJson(service, setup));
       const hints = yield* resolveHints(flags.baseDir);
       yield* Console.log(
         setup.service.otherBaseDir !== undefined
