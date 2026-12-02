@@ -285,7 +285,7 @@ export const withManagedHomeAdmission = Effect.fn("SecretStoreAdmission.withMana
       Effect.catchIf(
         (error): error is SecretStoreAdmissionError =>
           input.onLockMissing !== undefined &&
-          error instanceof SecretStoreAdmissionError &&
+          isSecretStoreAdmissionError(error) &&
           error.reason === "lock_missing",
         () =>
           checkLegacyLayoutReadOnly(input.baseDir, input.stateDir).pipe(

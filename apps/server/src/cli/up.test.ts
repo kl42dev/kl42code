@@ -597,10 +597,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
             probe.release();
             exclusiveAtPrompt = true;
             // Plant a restore fence while the user is answering the prompt.
-            yield* fs.writeFileString(
-              `${fixture.stateDir}/environment-restore-journal.json`,
-              '{"version":1}\n',
-            );
+            yield* fs
+              .writeFileString(
+                `${fixture.stateDir}/environment-restore-journal.json`,
+                '{"version":1}\n',
+              )
+              .pipe(Effect.orDie);
             const input = yield* Queue.unbounded<Terminal.UserInput, Cause.Done>();
             yield* Queue.offer(input, {
               input: Option.some("y"),
@@ -663,10 +665,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
               restart: Effect.gen(function* () {
                 restarts += 1;
                 // Plant a fence during the failed restart so rollback must refuse to touch service.env.
-                yield* fs.writeFileString(
-                  `${fixture.stateDir}/environment-restore-journal.json`,
-                  '{"version":1}\n',
-                );
+                yield* fs
+                  .writeFileString(
+                    `${fixture.stateDir}/environment-restore-journal.json`,
+                    '{"version":1}\n',
+                  )
+                  .pipe(Effect.orDie);
                 return yield* new BootService.BootServiceCommandError({ step: "restart" });
               }),
               install: () => Effect.die("current service must not reinstall"),

@@ -15,6 +15,7 @@ import { Command } from "effect/cli";
 import { vi } from "vite-plus/test";
 
 import { cli } from "../binCli.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -296,7 +297,7 @@ describe("t3 theme", () => {
       const busyFailure = yield* runCli(["theme", "clear", "--base-dir", baseDir]).pipe(
         Effect.flip,
       );
-      assert.equal(busyFailure._tag, "SecretStoreAdmissionError");
+      assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(busyFailure));
       assert.equal(readSettings(baseDir).defaultTheme, "ocean");
 
       exclusiveLease.release();
@@ -307,7 +308,7 @@ describe("t3 theme", () => {
       const fencedFailure = yield* runCli(["theme", "clear", "--base-dir", baseDir]).pipe(
         Effect.flip,
       );
-      assert.equal(fencedFailure._tag, "SecretStoreAdmissionError");
+      assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(fencedFailure));
       assert.equal(readSettings(baseDir).defaultTheme, "ocean");
     }),
   );
@@ -332,13 +333,13 @@ describe("t3 theme", () => {
         const setIdErr = yield* runCli(["theme", "set", "ember", "--base-dir", baseDir]).pipe(
           Effect.flip,
         );
-        assert.equal(setIdErr._tag, "SecretStoreAdmissionError");
+        assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(setIdErr));
         assert.equal(readSettings(baseDir).defaultTheme, "ocean");
 
         const publishErr = yield* runCli(["theme", "set", themeFile, "--base-dir", baseDir]).pipe(
           Effect.flip,
         );
-        assert.equal(publishErr._tag, "SecretStoreAdmissionError");
+        assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(publishErr));
         assert.equal(readSettings(baseDir).defaultTheme, "ocean");
         assert.equal(NodeFS.existsSync(NodePath.join(stateDir, "themes", "nightfall.json")), false);
 
@@ -354,7 +355,7 @@ describe("t3 theme", () => {
           "--base-dir",
           baseDir,
         ]).pipe(Effect.flip);
-        assert.equal(fencedPublishErr._tag, "SecretStoreAdmissionError");
+        assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(fencedPublishErr));
         assert.equal(readSettings(baseDir).defaultTheme, "ocean");
         assert.equal(NodeFS.existsSync(NodePath.join(stateDir, "themes", "nightfall.json")), false);
       }),

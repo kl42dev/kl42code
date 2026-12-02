@@ -979,7 +979,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
                   }
                   yield chunk;
                 }
-              };
+              } as typeof origAsyncIterator;
               return stream;
             }) as typeof handle.createReadStream;
           }

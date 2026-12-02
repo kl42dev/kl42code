@@ -1383,8 +1383,6 @@ it.effect(
         {
           baseDir: Option.some(fixture.baseDir),
           devUrl: Option.none(),
-          cwd: Option.none(),
-          mode: Option.none(),
         },
         Option.none(),
       ).pipe(

@@ -173,7 +173,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
                 installed: true,
                 current: true,
                 installedBaseDir: fixture.baseDir,
-                unitPath: `${fixture.root}/t3code.service`,
+                unitPath: `${fixture.fixtureRoot}/t3code.service`,
                 logPath: `${fixture.stateDir}/logs/boot-service.log`,
               }),
               withStopped: (operation) => operation,

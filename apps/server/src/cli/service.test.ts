@@ -348,10 +348,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
         const fencedService = BootService.BootService.of({
           ...makeTestService({ ...status, installed: false, current: false }).service,
           status: Effect.gen(function* () {
-            yield* fs.writeFileString(
-              `${fixture.stateDir}/environment-restore-journal.json`,
-              '{"version":1}\n',
-            );
+            yield* fs
+              .writeFileString(
+                `${fixture.stateDir}/environment-restore-journal.json`,
+                '{"version":1}\n',
+              )
+              .pipe(Effect.orDie);
             return { ...status, installed: false, current: false };
           }),
           install: () =>
@@ -452,7 +454,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
           );
         }
 
-        const unitDir = `${fixture.root}/systemd-user`;
+        const unitDir = `${fixture.fixtureRoot}/systemd-user`;
         yield* fs.makeDirectory(unitDir, { recursive: true });
         const { service, uninstalls } = makeTestService({
           ...status,
@@ -462,10 +464,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
         vi.spyOn(BootService, "layer").mockReturnValue(
           Layer.succeed(BootService.BootService, service),
         );
-        vi.spyOn(ServiceProtection, "readProtection").mockReturnValue(Effect.succeed(undefined));
-        vi.spyOn(ServiceProtection, "installedProtection").mockReturnValue(
-          Effect.succeed(undefined),
-        );
+        vi.spyOn(ServiceProtection, "readProtection").mockReturnValue(Effect.undefined);
+        vi.spyOn(ServiceProtection, "installedProtection").mockReturnValue(Effect.undefined);
 
         const fakeSpawner = ChildProcessSpawner.make(() =>
           Effect.succeed(

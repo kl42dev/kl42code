@@ -1372,22 +1372,20 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           }
 
           // 5. acquireIsolatedHomeFixture validates TMPDIR canonical parent BEFORE mkdtempSync.
-          const previousTmpDir = process.env.TMPDIR;
-          process.env.TMPDIR = aliasToLiveT3;
-          try {
-            const unsafeTmpExit = yield* Effect.scoped(
-              acquireIsolatedHomeFixture("t3-should-not-create-"),
-            ).pipe(Effect.exit);
-            expect(Exit.isFailure(unsafeTmpExit)).toBe(true);
-            if (Exit.isFailure(unsafeTmpExit)) {
-              expect(Cause.pretty(unsafeTmpExit.cause)).toContain("touching live home");
-            }
-          } finally {
-            if (previousTmpDir === undefined) {
-              delete process.env.TMPDIR;
-            } else {
-              process.env.TMPDIR = previousTmpDir;
-            }
+          const unsafeTmpExit = yield* Effect.acquireUseRelease(
+            Effect.sync(() => {
+              vi.stubEnv("TMPDIR", aliasToLiveT3);
+            }),
+            () =>
+              Effect.scoped(acquireIsolatedHomeFixture("t3-should-not-create-")).pipe(Effect.exit),
+            () =>
+              Effect.sync(() => {
+                vi.unstubAllEnvs();
+              }),
+          );
+          expect(Exit.isFailure(unsafeTmpExit)).toBe(true);
+          if (Exit.isFailure(unsafeTmpExit)) {
+            expect(Cause.pretty(unsafeTmpExit.cause)).toContain("touching live home");
           }
         }
       }),
