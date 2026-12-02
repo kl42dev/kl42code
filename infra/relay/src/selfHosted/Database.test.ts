@@ -831,7 +831,7 @@ if (nativePostgresPort !== undefined) {
 
     function runInEnvironment(
       args: ReadonlyArray<string>,
-      env: ReturnType<typeof environment>,
+      env: NodeJS.ProcessEnv,
       entryPoint = relayEntryPoint,
     ) {
       const result = NodeChildProcess.spawnSync(
@@ -951,7 +951,11 @@ if (nativePostgresPort !== undefined) {
       const ownerUrl = new URL(ownerEnv.WS_CONNECT_DATABASE_URL);
       ownerUrl.pathname = quarantine;
       const run = (args: ReadonlyArray<string>) =>
-        fixture.runInEnvironment(args, { ...ownerEnv, WS_CONNECT_DATABASE_URL: ownerUrl.href });
+        fixture.runInEnvironment(args, {
+          ...ownerEnv,
+          WS_CONNECT_DATABASE_URL: ownerUrl.href,
+          WS_CONNECT_VAULT_KEY_FILE: undefined,
+        });
       const sql = (command: string) => fixture.administer(command, quarantine).trim();
       const success = (args: ReadonlyArray<string>) => {
         const outcome = run(args);

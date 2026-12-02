@@ -27,6 +27,7 @@ import {
   maximumRingBytes,
   readVaultFile,
   vaultPathsOverlap,
+  VaultKeyFileError,
 } from "./vaultKeyFiles.ts";
 
 const Identifier = Schema.String.check(Schema.makeFilter(isVaultKeyId));
@@ -522,17 +523,25 @@ export const reconcile = Effect.fn("wsConnect.vaultRecovery.reconcile")(function
 });
 
 function loadRecoveryRing(liveFile: string | undefined, signerFile: string | undefined) {
-  if (!liveFile) return undefined;
+  if (liveFile === undefined) return { status: "absent" } as const;
   try {
-    if (signerFile && vaultPathsOverlap(liveFile, signerFile)) return undefined;
+    if (signerFile && vaultPathsOverlap(liveFile, signerFile)) {
+      throw new VaultKeyFileError("Use separate paths for the Vault keyring and Team Host signer.");
+    }
     const { bytes, target } = readVaultFile(liveFile, maximumRingBytes);
     try {
-      return { ring: decodeVaultRing(bytes), target };
+      return { status: "loaded", ring: decodeVaultRing(bytes), target } as const;
     } finally {
       bytes.fill(0);
     }
-  } catch {
-    return undefined;
+  } catch (error) {
+    return {
+      status: "refused",
+      message:
+        error instanceof VaultKeyFileError
+          ? error.message
+          : "The configured Vault keyring could not be opened safely.",
+    } as const;
   }
 }
 
@@ -552,7 +561,7 @@ const exitRefusals = {
 
 const readExitEvidence = Effect.fn("wsConnect.vaultRecovery.readExitEvidence")(function* (
   state: VaultState.LockedState,
-  ring: ReturnType<typeof loadRecoveryRing>,
+  ring: Extract<ReturnType<typeof loadRecoveryRing>, { status: "loaded" }> | undefined,
 ) {
   return {
     state,
@@ -570,9 +579,13 @@ export const exitRecovery = Effect.fn("wsConnect.vaultRecovery.exit")(function* 
   },
 ) {
   yield* checkOperator(input.operatorLabel);
-  const ring = yield* Effect.sync(() => loadRecoveryRing(input.liveFile, input.signerFile));
+  const loaded = yield* Effect.sync(() => loadRecoveryRing(input.liveFile, input.signerFile));
+  const ring = loaded.status === "loaded" ? loaded : undefined;
   const previous = yield* withQuarantineState(input.target, "share", (state) =>
     Effect.gen(function* () {
+      if (loaded.status === "refused") {
+        return yield* new VaultRecoveryError({ message: loaded.message });
+      }
       const evidence = yield* readExitEvidence(state, ring);
       const next = VaultState.decideRecoveryExit(evidence);
       if (!next.ok) return yield* new VaultRecoveryError({ message: exitRefusals[next.reason] });

@@ -1411,6 +1411,62 @@ it.effect.each([
   ),
 );
 
+it.effect.each([
+  { keyed: true, problem: "permissions", message: /owned regular file with mode 0600/u },
+  { keyed: true, problem: "overlap", message: /separate paths.*signer/u },
+  { keyed: false, problem: "unreadable", message: /missing, empty or too large/u },
+  { keyed: false, problem: "overlap", message: /separate paths.*signer/u },
+] as const)("refuses configured ring $problem with keyed=$keyed", ({ keyed, problem, message }) =>
+  withRecovery(
+    Effect.gen(function* () {
+      const fixture = yield* restore(keyed);
+      yield* fixture.recover("historical-admin");
+      yield* fixture.recover("verified-member");
+      yield* fixture.writePlan({ ...fixture.defaultPlan, retainItems: [] });
+      yield* fixture.apply();
+      if (problem === "permissions") yield* fixture.fs.chmod(fixture.ringFile, 0o644);
+      const result = yield* Effect.result(
+        asQuarantine(
+          VaultRecovery.exitRecovery({
+            ...recoveryOptions,
+            liveFile: fixture.ringFile,
+            signerFile: problem === "overlap" ? fixture.ringFile : undefined,
+          }),
+        ),
+      );
+      expect(Result.isFailure(result) && result.failure.message).toMatch(message);
+      expect(yield* fixture.lifecycle).toEqual([
+        { lifecycle: "recovery", authority_mode: "disabled" },
+      ]);
+    }),
+  ),
+);
+
+it.effect("refuses a ring file changed at the final installation lock", () =>
+  withRecovery(
+    Effect.gen(function* () {
+      const fixture = yield* restore(true);
+      yield* fixture.recover("historical-admin");
+      yield* fixture.recover("verified-member");
+      yield* fixture.writePlan({ ...fixture.defaultPlan, retainItems: [] });
+      yield* fixture.apply();
+      let acquisitions = 0;
+      const result = yield* Effect.result(
+        asQuarantine(fixture.exit(), (statement) =>
+          statement.compile()[0].includes("pg_advisory_xact_lock") && ++acquisitions === 2
+            ? fixture.fs.chmod(fixture.ringFile, 0o644).pipe(Effect.orDie, Effect.as(statement))
+            : Effect.succeed(statement),
+        ),
+      );
+      expect(acquisitions).toBe(2);
+      expect(Result.isFailure(result) && result.failure.message).toMatch(/keyring changed/u);
+      expect(yield* fixture.lifecycle).toEqual([
+        { lifecycle: "recovery", authority_mode: "disabled" },
+      ]);
+    }),
+  ),
+);
+
 it.effect("refuses a symlinked plan", () =>
   withRecovery(
     Effect.gen(function* () {
