@@ -214,8 +214,12 @@ describe("skillSetupUndo", () => {
           {
             name: "replaced-owned-alias-new-inode",
             mutateAfterSetup: (repository) => {
-              NodeFS.unlinkSync(`${repository}/.claude/skills`);
-              NodeFS.symlinkSync("../.agents/skills", `${repository}/.claude/skills`);
+              // The replacement exists before the original goes, so no file system can reuse its inode.
+              NodeFS.symlinkSync("../.agents/skills", `${repository}/.claude/skills-replacement`);
+              NodeFS.renameSync(
+                `${repository}/.claude/skills-replacement`,
+                `${repository}/.claude/skills`,
+              );
             },
             expectedReason: "ownership-removed",
           },

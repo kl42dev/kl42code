@@ -417,8 +417,12 @@ describe("skillSetupForward", () => {
             setupCommittedAlias: true,
             triggerPoint: "after-step-0",
             drift: (repository) => {
-              NodeFS.unlinkSync(`${repository}/.claude/skills`);
-              NodeFS.symlinkSync("../.agents/skills", `${repository}/.claude/skills`);
+              // The replacement exists before the original goes, so no file system can reuse its inode.
+              NodeFS.symlinkSync("../.agents/skills", `${repository}/.claude/skills-replacement`);
+              NodeFS.renameSync(
+                `${repository}/.claude/skills-replacement`,
+                `${repository}/.claude/skills`,
+              );
             },
             // Disk identity of the reviewed tracked alias drifted, so R-55 keeps claims in repair-required.
             expectedStatus: "repair-required",

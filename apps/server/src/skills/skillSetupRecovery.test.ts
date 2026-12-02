@@ -637,8 +637,10 @@ describe("skillSetupRecovery", () => {
             name: "prefix-1-replaced-agents-inode",
             doneSteps: 1,
             tamper: (repository) => {
+              // The replacement exists before the original goes, so no file system can reuse its inode.
+              NodeFS.mkdirSync(`${repository}/.agents-replacement`);
               NodeFS.rmdirSync(`${repository}/.agents`);
-              NodeFS.mkdirSync(`${repository}/.agents`);
+              NodeFS.renameSync(`${repository}/.agents-replacement`, `${repository}/.agents`);
             },
             expectedStatus: "repair-required",
           },
