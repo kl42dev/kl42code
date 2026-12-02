@@ -20,6 +20,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Mac from "effect/crypto/Mac";
@@ -35,6 +36,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import type { LayoutLockLease } from "../auth/SecretStoreLock.ts";
 import { SECRET_REQUEST_FILES_DIRNAME } from "../auth/serverInternalPaths.ts";
 import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import * as ServerConfig from "../config.ts";
@@ -260,27 +262,49 @@ const unlinkIfMatchesIdentityAsync = async (
   }
 };
 
-const ensureOwnerOnlyDirectoryAsync = async (
+const verifyManagedDirectoryAsync = async (
   directoryPath: string,
   platform: NodeJS.Platform,
-): Promise<void> => {
-  const probe = await probeDirectoryNotSymlink(directoryPath);
-  if (probe === "symlink" || probe === "special_file" || probe === "unreadable") {
-    throw new Error(`Refusing unsafe secret files directory (${probe}): ${directoryPath}`);
+  options?: { readonly requireOwnerOnlyMode?: boolean },
+): Promise<"absent" | "ok" | "needs_tighten" | "unsafe"> => {
+  let before: NodeFS.BigIntStats;
+  try {
+    before = await NodeFSP.lstat(directoryPath, { bigint: true });
+  } catch (cause) {
+    const code = errnoCodeOf(cause);
+    if (code === "ENOENT" || code === "ENOTDIR") return "absent";
+    return "unsafe";
   }
-  if (probe === "absent") {
-    await NodeFSP.mkdir(directoryPath, { recursive: true, mode: 0o700 });
-  }
-  const verified = await NodeFSP.lstat(directoryPath, { bigint: true });
-  if (verified.isSymbolicLink() || !verified.isDirectory()) {
-    throw new Error(`Secret files directory is not a genuine directory: ${directoryPath}`);
-  }
+  if (before.isSymbolicLink() || !before.isDirectory()) return "unsafe";
   const uid = currentPosixUid(platform);
-  if (uid !== undefined && verified.uid !== uid) {
-    throw new Error(`Secret files directory is not owned by the current user: ${directoryPath}`);
-  }
-  if (platform !== "win32") {
-    await NodeFSP.chmod(directoryPath, 0o700);
+  if (uid !== undefined && before.uid !== uid) return "unsafe";
+  if (platform === "win32") return "ok";
+  if (Number(before.mode & 0o022n) !== 0) return "unsafe";
+
+  let handle: NodeFSP.FileHandle | undefined;
+  try {
+    handle = await NodeFSP.open(
+      directoryPath,
+      NodeFS.constants.O_RDONLY |
+        (NodeFS.constants.O_NOFOLLOW ?? 0) |
+        (NodeFS.constants.O_DIRECTORY ?? 0),
+    );
+    const fdStat = await handle.stat({ bigint: true });
+    if (!fdStat.isDirectory() || fdStat.dev !== before.dev || fdStat.ino !== before.ino) {
+      return "unsafe";
+    }
+    if (uid !== undefined && fdStat.uid !== uid) return "unsafe";
+    if (Number(fdStat.mode & 0o022n) !== 0) return "unsafe";
+    if (options?.requireOwnerOnlyMode !== false && Number(fdStat.mode & 0o077n) !== 0) {
+      return "needs_tighten";
+    }
+    return "ok";
+  } catch (cause) {
+    const code = errnoCodeOf(cause);
+    if (code === "ENOENT" || code === "ENOTDIR") return "absent";
+    return "unsafe";
+  } finally {
+    await handle?.close().catch(() => {});
   }
 };
 
@@ -299,13 +323,7 @@ const fsyncDirectoryAsync = async (
     await handle.sync();
   } catch (cause) {
     const code = errnoCodeOf(cause);
-    if (
-      code === "EINVAL" ||
-      code === "EBADF" ||
-      code === "EPERM" ||
-      code === "EROFS" ||
-      code === "EISDIR"
-    ) {
+    if (code === "EINVAL" || code === "ENOTSUP") {
       return;
     }
     throw cause;
@@ -314,20 +332,100 @@ const fsyncDirectoryAsync = async (
   }
 };
 
-const removeStalePartialIfRegularAsync = async (partialPath: string): Promise<void> => {
-  let stat: NodeFS.BigIntStats;
-  try {
-    stat = await NodeFSP.lstat(partialPath, { bigint: true });
-  } catch (cause) {
-    if (errnoCodeOf(cause) === "ENOENT") return;
-    throw cause;
+const ensureOwnerOnlyDirectoryAsync = async (
+  directoryPath: string,
+  platform: NodeJS.Platform,
+): Promise<void> => {
+  const probe = await probeDirectoryNotSymlink(directoryPath);
+  if (probe === "symlink" || probe === "special_file" || probe === "unreadable") {
+    throw new Error(`Refusing unsafe secret files directory (${probe}): ${directoryPath}`);
   }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    // Leave non-regular obstacles intact so exclusive open rejects them cleanly.
+  const created = probe === "absent";
+  if (created) {
+    await NodeFSP.mkdir(directoryPath, { recursive: true, mode: 0o700 });
+  }
+  const verified = await NodeFSP.lstat(directoryPath, { bigint: true });
+  if (verified.isSymbolicLink() || !verified.isDirectory()) {
+    throw new Error(`Secret files directory is not a genuine directory: ${directoryPath}`);
+  }
+  const uid = currentPosixUid(platform);
+  if (uid !== undefined && verified.uid !== uid) {
+    throw new Error(`Secret files directory is not owned by the current user: ${directoryPath}`);
+  }
+  if (platform !== "win32") {
+    await NodeFSP.chmod(directoryPath, 0o700);
+  }
+  if (created) {
+    await fsyncDirectoryAsync(NodePath.dirname(directoryPath), platform);
+  }
+};
+
+const ensureDeliveredFileDurableAsync = async (
+  directoryPath: string,
+  filePath: string,
+  expected: CheckedFileIdentity,
+  platform: NodeJS.Platform,
+): Promise<void> => {
+  const openFlags =
+    NodeFS.constants.O_RDONLY |
+    (NodeFS.constants.O_NOFOLLOW ?? 0) |
+    (NodeFS.constants.O_NONBLOCK ?? 0);
+  let handle: NodeFSP.FileHandle | undefined;
+  try {
+    handle = await NodeFSP.open(filePath, openFlags);
+    const fdStat = await handle.stat({ bigint: true });
+    if (!fdStat.isFile() || fdStat.dev !== expected.dev || fdStat.ino !== expected.ino) {
+      throw new Error("Delivered secret file identity changed before durability sync.");
+    }
+    const uid = currentPosixUid(platform);
+    if (uid !== undefined && fdStat.uid !== uid) {
+      throw new Error("Delivered secret file is not owned by the current user.");
+    }
+    if (platform !== "win32" && Number(fdStat.mode & 0o777n) !== 0o600) {
+      throw new Error("Delivered secret file mode is not owner-only.");
+    }
+    await handle.sync();
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+  await fsyncDirectoryAsync(directoryPath, platform);
+};
+
+const removeStalePartialIfRegularAsync = async (
+  partialPath: string,
+  platform: NodeJS.Platform,
+): Promise<void> => {
+  const probe = await probeDeliveredSecretFileAsync(partialPath, 0, platform, {
+    requireOwnerOnlyMode: true,
+  });
+  if (probe.status !== "live" && probe.status !== "expired") {
+    // Leave absent or unsafe non-regular/wrong-owner obstacles untouched so exclusive open rejects them.
     return;
   }
-  await NodeFSP.unlink(partialPath);
+  await unlinkIfMatchesIdentityAsync(partialPath, probe.identity);
 };
+
+const sweepFailureCategory = (
+  cause: Cause.Cause<unknown>,
+): { readonly category: string; readonly code?: string } => {
+  const failure = Cause.squash(cause);
+  const code = errnoCodeOf(failure);
+  if (code !== undefined) return { category: "filesystem_error", code };
+  if (
+    typeof failure === "object" &&
+    failure !== null &&
+    "_tag" in failure &&
+    typeof failure._tag === "string"
+  ) {
+    return { category: failure._tag };
+  }
+  return { category: "unexpected_error" };
+};
+
+export const AnswerLockObserver = Context.Reference<(() => void) | undefined>(
+  "t3/secrets/SecretRequests/AnswerLockObserver",
+  { defaultValue: () => undefined },
+);
 
 interface LegacySecretsPreflightBlocker {
   readonly reason:
@@ -340,7 +438,30 @@ interface LegacySecretsPreflightBlocker {
   readonly path: string;
 }
 
-interface LegacySecretsPreflightResult {
+interface LegacyFileCandidate {
+  readonly path: string;
+  readonly identity: CheckedFileIdentity;
+}
+
+interface LegacySecretsScan {
+  readonly blockers: ReadonlyArray<LegacySecretsPreflightBlocker>;
+  readonly expiredLegacyFiles: ReadonlyArray<LegacyFileCandidate>;
+  readonly staleTemps: ReadonlyArray<LegacyFileCandidate>;
+  readonly staleLocks: ReadonlyArray<string>;
+  readonly filesDirPath: string | undefined;
+  readonly removableFilesDir: boolean;
+}
+
+export interface LegacySecretsClassification {
+  readonly status: "ready" | "blocked";
+  readonly blockers: ReadonlyArray<LegacySecretsPreflightBlocker>;
+  readonly expiredLegacyFiles: ReadonlyArray<string>;
+  readonly staleTemps: ReadonlyArray<string>;
+  readonly staleLocks: ReadonlyArray<string>;
+  readonly removableFilesDir: boolean;
+}
+
+export interface LegacySecretsCleanupResult {
   readonly status: "ready" | "blocked";
   readonly blockers: ReadonlyArray<LegacySecretsPreflightBlocker>;
   readonly retiredExpiredFiles: ReadonlyArray<string>;
@@ -349,210 +470,316 @@ interface LegacySecretsPreflightResult {
   readonly removedFilesDir: boolean;
 }
 
-/**
- * Offline L4 preflight for legacy `secrets/`: retires proved expired deliveries, sweeps known
- * stale UUID temps and empty lease dirs, and blocks on live legacy deliveries or unsafe entries.
- */
-export const runLegacySecretsPreflight = Effect.fn("SecretRequests.runLegacySecretsPreflight")(
-  function* (input: { readonly secretsDir: string; readonly nowMs?: number }) {
-    const nowMs = input.nowMs ?? (yield* Clock.currentTimeMillis);
-    const platform = yield* HostProcess.Platform;
-    return yield* Effect.promise(async (): Promise<LegacySecretsPreflightResult> => {
-      const blockers: Array<LegacySecretsPreflightBlocker> = [];
-      const retiredExpiredFiles: Array<string> = [];
-      const removedStaleTemps: Array<string> = [];
-      const removedStaleLocks: Array<string> = [];
-      let removedFilesDir = false;
+const scanLegacySecretsDirectoryAsync = async (
+  secretsDir: string,
+  nowMs: number,
+  platform: NodeJS.Platform,
+): Promise<LegacySecretsScan> => {
+  const blockers: Array<LegacySecretsPreflightBlocker> = [];
+  const expiredLegacyFiles: Array<LegacyFileCandidate> = [];
+  const staleTemps: Array<LegacyFileCandidate> = [];
+  const staleLocks: Array<string> = [];
+  let filesDirPath: string | undefined;
+  let removableFilesDir = false;
 
-      const rootProbe = await probeDirectoryNotSymlink(input.secretsDir);
-      if (rootProbe === "absent") {
-        return {
-          status: "ready",
-          blockers,
-          retiredExpiredFiles,
-          removedStaleTemps,
-          removedStaleLocks,
-          removedFilesDir,
-        };
-      }
-      if (rootProbe !== "directory") {
-        blockers.push({ reason: rootProbe, path: input.secretsDir });
-        return {
-          status: "blocked",
-          blockers,
-          retiredExpiredFiles,
-          removedStaleTemps,
-          removedStaleLocks,
-          removedFilesDir,
-        };
-      }
+  const rootProbe = await probeDirectoryNotSymlink(secretsDir);
+  if (rootProbe === "absent") {
+    return {
+      blockers,
+      expiredLegacyFiles,
+      staleTemps,
+      staleLocks,
+      filesDirPath,
+      removableFilesDir,
+    };
+  }
+  if (rootProbe !== "directory") {
+    blockers.push({ reason: rootProbe, path: secretsDir });
+    return {
+      blockers,
+      expiredLegacyFiles,
+      staleTemps,
+      staleLocks,
+      filesDirPath,
+      removableFilesDir,
+    };
+  }
+  if (
+    (await verifyManagedDirectoryAsync(secretsDir, platform, { requireOwnerOnlyMode: false })) !==
+    "ok"
+  ) {
+    blockers.push({ reason: "special_file", path: secretsDir });
+    return {
+      blockers,
+      expiredLegacyFiles,
+      staleTemps,
+      staleLocks,
+      filesDirPath,
+      removableFilesDir,
+    };
+  }
 
-      let entries: ReadonlyArray<string>;
+  let entries: ReadonlyArray<string>;
+  try {
+    entries = (await NodeFSP.readdir(secretsDir)).toSorted();
+  } catch {
+    blockers.push({ reason: "unreadable", path: secretsDir });
+    return {
+      blockers,
+      expiredLegacyFiles,
+      staleTemps,
+      staleLocks,
+      filesDirPath,
+      removableFilesDir,
+    };
+  }
+
+  for (const name of entries) {
+    const entryPath = NodePath.join(secretsDir, name);
+    let stat: NodeFS.BigIntStats;
+    try {
+      stat = await NodeFSP.lstat(entryPath, { bigint: true });
+    } catch (cause) {
+      if (errnoCodeOf(cause) === "ENOENT") continue;
+      blockers.push({ reason: "unreadable", path: entryPath });
+      continue;
+    }
+
+    if (stat.isSymbolicLink()) {
+      blockers.push({ reason: "symlink", path: entryPath });
+      continue;
+    }
+
+    if (name === "files") {
+      if (!stat.isDirectory()) {
+        blockers.push({ reason: "special_file", path: entryPath });
+        continue;
+      }
+      if ((await verifyManagedDirectoryAsync(entryPath, platform)) !== "ok") {
+        blockers.push({ reason: "special_file", path: entryPath });
+        continue;
+      }
+      filesDirPath = entryPath;
+      let fileEntries: ReadonlyArray<string>;
       try {
-        entries = (await NodeFSP.readdir(input.secretsDir)).toSorted();
+        fileEntries = (await NodeFSP.readdir(entryPath)).toSorted();
       } catch {
-        blockers.push({ reason: "unreadable", path: input.secretsDir });
-        return {
-          status: "blocked",
-          blockers,
-          retiredExpiredFiles,
-          removedStaleTemps,
-          removedStaleLocks,
-          removedFilesDir,
-        };
+        blockers.push({ reason: "unreadable", path: entryPath });
+        continue;
       }
-
-      for (const name of entries) {
-        const entryPath = NodePath.join(input.secretsDir, name);
-        let stat: NodeFS.BigIntStats;
+      let filesDirBlocked = false;
+      for (const fileName of fileEntries) {
+        const childPath = NodePath.join(entryPath, fileName);
+        let childStat: NodeFS.BigIntStats;
         try {
-          stat = await NodeFSP.lstat(entryPath, { bigint: true });
+          childStat = await NodeFSP.lstat(childPath, { bigint: true });
         } catch (cause) {
           if (errnoCodeOf(cause) === "ENOENT") continue;
-          blockers.push({ reason: "unreadable", path: entryPath });
+          filesDirBlocked = true;
+          blockers.push({ reason: "unreadable", path: childPath });
           continue;
         }
-
-        if (stat.isSymbolicLink()) {
-          blockers.push({ reason: "symlink", path: entryPath });
+        if (childStat.isSymbolicLink()) {
+          filesDirBlocked = true;
+          blockers.push({ reason: "symlink", path: childPath });
           continue;
         }
-
-        if (name === "files") {
-          if (!stat.isDirectory()) {
-            blockers.push({ reason: "special_file", path: entryPath });
-            continue;
-          }
-          let fileEntries: ReadonlyArray<string>;
-          try {
-            fileEntries = (await NodeFSP.readdir(entryPath)).toSorted();
-          } catch {
-            blockers.push({ reason: "unreadable", path: entryPath });
-            continue;
-          }
-          let filesDirBlocked = false;
-          for (const fileName of fileEntries) {
-            const childPath = NodePath.join(entryPath, fileName);
-            let childStat: NodeFS.BigIntStats;
-            try {
-              childStat = await NodeFSP.lstat(childPath, { bigint: true });
-            } catch (cause) {
-              if (errnoCodeOf(cause) === "ENOENT") continue;
-              filesDirBlocked = true;
-              blockers.push({ reason: "unreadable", path: childPath });
-              continue;
-            }
-            if (childStat.isSymbolicLink()) {
-              filesDirBlocked = true;
-              blockers.push({ reason: "symlink", path: childPath });
-              continue;
-            }
-            if (!childStat.isFile()) {
-              filesDirBlocked = true;
-              blockers.push({ reason: "special_file", path: childPath });
-              continue;
-            }
-            if (!FILE_NAME_PATTERN.test(fileName)) {
-              filesDirBlocked = true;
-              blockers.push({ reason: "unknown_artifact", path: childPath });
-              continue;
-            }
-            const probe = await probeDeliveredSecretFileAsync(childPath, nowMs, platform);
-            if (probe.status === "absent") continue;
-            if (probe.status === "live") {
-              filesDirBlocked = true;
-              blockers.push({ reason: "live_legacy_delivery", path: childPath });
-              continue;
-            }
-            if (probe.status === "unsafe") {
-              filesDirBlocked = true;
-              blockers.push({ reason: probe.reason, path: childPath });
-              continue;
-            }
-            try {
-              if (await unlinkIfMatchesIdentityAsync(childPath, probe.identity)) {
-                retiredExpiredFiles.push(childPath);
-              }
-            } catch {
-              filesDirBlocked = true;
-              blockers.push({ reason: "unreadable", path: childPath });
-            }
-          }
-          if (!filesDirBlocked) {
-            try {
-              const remaining = await NodeFSP.readdir(entryPath);
-              if (remaining.length === 0) {
-                await NodeFSP.rmdir(entryPath);
-                removedFilesDir = true;
-              }
-            } catch {
-              blockers.push({ reason: "unreadable", path: entryPath });
-            }
-          }
+        if (!childStat.isFile()) {
+          filesDirBlocked = true;
+          blockers.push({ reason: "special_file", path: childPath });
           continue;
         }
-
-        if (isValidUuidTempBasename(name)) {
-          const check = await verifyReadableRegularFileAsync(entryPath, platform);
-          if (check === "absent") continue;
-          if (check !== "ok") {
-            blockers.push({ reason: check, path: entryPath });
-            continue;
-          }
-          try {
-            if (await unlinkIfMatchesIdentityAsync(entryPath, { dev: stat.dev, ino: stat.ino })) {
-              removedStaleTemps.push(entryPath);
-            }
-          } catch {
-            blockers.push({ reason: "unreadable", path: entryPath });
-          }
+        if (!FILE_NAME_PATTERN.test(fileName)) {
+          filesDirBlocked = true;
+          blockers.push({ reason: "unknown_artifact", path: childPath });
           continue;
         }
-
-        if (LEGACY_CODEX_LOCK_DIR_PATTERN.test(name)) {
-          if (!stat.isDirectory()) {
-            blockers.push({ reason: "special_file", path: entryPath });
-            continue;
-          }
-          let lockChildren: ReadonlyArray<string>;
-          try {
-            lockChildren = await NodeFSP.readdir(entryPath);
-          } catch {
-            blockers.push({ reason: "unreadable", path: entryPath });
-            continue;
-          }
-          if (lockChildren.length > 0) {
-            blockers.push({ reason: "non_empty_lease_dir", path: entryPath });
-            continue;
-          }
-          try {
-            await NodeFSP.rmdir(entryPath);
-            removedStaleLocks.push(entryPath);
-          } catch {
-            blockers.push({ reason: "unreadable", path: entryPath });
-          }
+        const probe = await probeDeliveredSecretFileAsync(childPath, nowMs, platform);
+        if (probe.status === "absent") continue;
+        if (probe.status === "live") {
+          filesDirBlocked = true;
+          blockers.push({ reason: "live_legacy_delivery", path: childPath });
           continue;
         }
-
-        if (LEGACY_SECRET_RECORD_PATTERN.test(name) && isValidSecretRecordBasename(name)) {
-          const check = await verifyReadableRegularFileAsync(entryPath, platform);
-          if (check !== "ok" && check !== "absent") {
-            blockers.push({ reason: check, path: entryPath });
-          }
+        if (probe.status === "unsafe") {
+          filesDirBlocked = true;
+          blockers.push({ reason: probe.reason, path: childPath });
           continue;
         }
-
-        blockers.push({ reason: "unknown_artifact", path: entryPath });
+        expiredLegacyFiles.push({ path: childPath, identity: probe.identity });
       }
+      if (!filesDirBlocked) {
+        removableFilesDir = true;
+      }
+      continue;
+    }
 
-      return {
-        status: blockers.length === 0 ? "ready" : "blocked",
-        blockers,
-        retiredExpiredFiles,
-        removedStaleTemps,
-        removedStaleLocks,
-        removedFilesDir,
-      };
+    if (isValidUuidTempBasename(name)) {
+      const check = await verifyReadableRegularFileAsync(entryPath, platform);
+      if (check === "absent") continue;
+      if (check !== "ok") {
+        blockers.push({ reason: check, path: entryPath });
+        continue;
+      }
+      staleTemps.push({ path: entryPath, identity: { dev: stat.dev, ino: stat.ino } });
+      continue;
+    }
+
+    if (LEGACY_CODEX_LOCK_DIR_PATTERN.test(name)) {
+      if (!stat.isDirectory()) {
+        blockers.push({ reason: "special_file", path: entryPath });
+        continue;
+      }
+      let lockChildren: ReadonlyArray<string>;
+      try {
+        lockChildren = await NodeFSP.readdir(entryPath);
+      } catch {
+        blockers.push({ reason: "unreadable", path: entryPath });
+        continue;
+      }
+      if (lockChildren.length > 0) {
+        blockers.push({ reason: "non_empty_lease_dir", path: entryPath });
+        continue;
+      }
+      staleLocks.push(entryPath);
+      continue;
+    }
+
+    if (LEGACY_SECRET_RECORD_PATTERN.test(name) && isValidSecretRecordBasename(name)) {
+      const check = await verifyReadableRegularFileAsync(entryPath, platform);
+      if (check !== "ok" && check !== "absent") {
+        blockers.push({ reason: check, path: entryPath });
+      }
+      continue;
+    }
+
+    blockers.push({ reason: "unknown_artifact", path: entryPath });
+  }
+
+  return {
+    blockers,
+    expiredLegacyFiles,
+    staleTemps,
+    staleLocks,
+    filesDirPath,
+    removableFilesDir,
+  };
+};
+
+/**
+ * Read-only L4 classification for legacy `secrets/`: inspects live deliveries, expired deliveries,
+ * stale UUID temps, empty lease dirs, and blockers without modifying the filesystem.
+ */
+export const classifyLegacySecretsDirectory = Effect.fn(
+  "SecretRequests.classifyLegacySecretsDirectory",
+)(function* (input: { readonly secretsDir: string; readonly nowMs?: number }) {
+  const nowMs = input.nowMs ?? (yield* Clock.currentTimeMillis);
+  const platform = yield* HostProcess.Platform;
+  const scan = yield* Effect.promise(() =>
+    scanLegacySecretsDirectoryAsync(input.secretsDir, nowMs, platform),
+  );
+  return {
+    status: scan.blockers.length === 0 ? "ready" : "blocked",
+    blockers: scan.blockers,
+    expiredLegacyFiles: scan.expiredLegacyFiles.map((entry) => entry.path),
+    staleTemps: scan.staleTemps.map((entry) => entry.path),
+    staleLocks: scan.staleLocks,
+    removableFilesDir: scan.removableFilesDir,
+  } satisfies LegacySecretsClassification;
+});
+
+/**
+ * Locked L4 cleanup for legacy `secrets/`: requires a maintenance owner and an exclusive held
+ * layout lock lease. Removes nothing when the directory is blocked, then rechecks readiness.
+ */
+export const cleanLegacySecretsDirectory = Effect.fn("SecretRequests.cleanLegacySecretsDirectory")(
+  function* (input: {
+    readonly stateDir: string;
+    readonly secretsDir: string;
+    readonly owner: string;
+    readonly layoutLease: LayoutLockLease;
+    readonly nowMs?: number;
+  }) {
+    if (input.owner.trim().length === 0 || input.layoutLease.mode !== "exclusive") {
+      return yield* new SecretRequestError({ reason: "store_failed" });
+    }
+    yield* Effect.try({
+      try: () => input.layoutLease.assertHeld(input.stateDir),
+      catch: (cause) => new SecretRequestError({ reason: "store_failed", cause }),
+    });
+    const nowMs = input.nowMs ?? (yield* Clock.currentTimeMillis);
+    const platform = yield* HostProcess.Platform;
+    return yield* Effect.tryPromise({
+      try: async (): Promise<LegacySecretsCleanupResult> => {
+        const initial = await scanLegacySecretsDirectoryAsync(input.secretsDir, nowMs, platform);
+        if (initial.blockers.length > 0) {
+          return {
+            status: "blocked",
+            blockers: initial.blockers,
+            retiredExpiredFiles: [],
+            removedStaleTemps: [],
+            removedStaleLocks: [],
+            removedFilesDir: false,
+          };
+        }
+
+        input.layoutLease.assertHeld(input.stateDir);
+        const retiredExpiredFiles: Array<string> = [];
+        const removedStaleTemps: Array<string> = [];
+        const removedStaleLocks: Array<string> = [];
+        let removedFilesDir = false;
+        const cleanupBlockers: Array<LegacySecretsPreflightBlocker> = [];
+
+        for (const candidate of initial.expiredLegacyFiles) {
+          try {
+            if (await unlinkIfMatchesIdentityAsync(candidate.path, candidate.identity)) {
+              retiredExpiredFiles.push(candidate.path);
+            }
+          } catch {
+            cleanupBlockers.push({ reason: "unreadable", path: candidate.path });
+          }
+        }
+        if (initial.removableFilesDir && initial.filesDirPath !== undefined) {
+          try {
+            const remaining = await NodeFSP.readdir(initial.filesDirPath);
+            if (remaining.length === 0) {
+              await NodeFSP.rmdir(initial.filesDirPath);
+              removedFilesDir = true;
+            }
+          } catch {
+            cleanupBlockers.push({ reason: "unreadable", path: initial.filesDirPath });
+          }
+        }
+        for (const candidate of initial.staleTemps) {
+          try {
+            if (await unlinkIfMatchesIdentityAsync(candidate.path, candidate.identity)) {
+              removedStaleTemps.push(candidate.path);
+            }
+          } catch {
+            cleanupBlockers.push({ reason: "unreadable", path: candidate.path });
+          }
+        }
+        for (const lockDir of initial.staleLocks) {
+          try {
+            await NodeFSP.rmdir(lockDir);
+            removedStaleLocks.push(lockDir);
+          } catch {
+            cleanupBlockers.push({ reason: "unreadable", path: lockDir });
+          }
+        }
+
+        const rechecked = await scanLegacySecretsDirectoryAsync(input.secretsDir, nowMs, platform);
+        const allBlockers = [...cleanupBlockers, ...rechecked.blockers];
+        return {
+          status: allBlockers.length === 0 ? "ready" : "blocked",
+          blockers: allBlockers,
+          retiredExpiredFiles,
+          removedStaleTemps,
+          removedStaleLocks,
+          removedFilesDir,
+        };
+      },
+      catch: (cause) => new SecretRequestError({ reason: "store_failed", cause }),
     });
   },
 );
@@ -674,6 +901,25 @@ const make = Effect.gen(function* () {
   // One answer at a time: fields are stored one by one, so two racing answers could otherwise
   // each keep some of their values on one card.
   const answerLock = yield* Semaphore.make(1);
+  let answerLockHeld = false;
+  const withAnswerLock = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(AnswerLockObserver, (observer) => {
+      if (answerLockHeld && observer !== undefined) {
+        observer();
+      }
+      return answerLock.withPermits(1)(
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            answerLockHeld = true;
+          }),
+          () => effect,
+          () =>
+            Effect.sync(() => {
+              answerLockHeld = false;
+            }),
+        ),
+      );
+    });
   const answer: SecretRequests["Service"]["answer"] = Effect.fn("SecretRequests.answer")(function* (
     input,
   ) {
@@ -784,7 +1030,7 @@ const make = Effect.gen(function* () {
         });
       }),
     );
-  }, answerLock.withPermits(1));
+  }, withAnswerLock);
 
   const savedRef: SecretRequests["Service"]["savedRef"] = Effect.fn("SecretRequests.savedRef")(
     function* (input) {
@@ -866,7 +1112,7 @@ const make = Effect.gen(function* () {
         yield* Effect.tryPromise({
           try: async () => {
             await ensureOwnerOnlyDirectoryAsync(dir, platform);
-            await removeStalePartialIfRegularAsync(partial);
+            await removeStalePartialIfRegularAsync(partial, platform);
           },
           catch: (cause) => new SecretRequestError({ reason: "store_failed", cause }),
         });
@@ -938,6 +1184,13 @@ const make = Effect.gen(function* () {
       if (legacyFilesDir === undefined || !(yield* isLegacyV1Active)) {
         return undefined;
       }
+      const parentState = yield* Effect.promise(() =>
+        verifyManagedDirectoryAsync(legacyFilesDir, platform),
+      );
+      if (parentState === "absent") return undefined;
+      if (parentState !== "ok") {
+        return yield* new SecretRequestError({ reason: "store_failed" });
+      }
       const legacyFile = path.join(legacyFilesDir, fileName);
       const probe = yield* Effect.promise(() =>
         probeDeliveredSecretFileAsync(legacyFile, nowMs, platform),
@@ -949,6 +1202,42 @@ const make = Effect.gen(function* () {
         return yield* new SecretRequestError({ reason: "store_failed" });
       }
       return undefined;
+    },
+  );
+
+  const ensureExistingDeliveredFile = Effect.fn("SecretRequests.ensureExistingDeliveredFile")(
+    function* (file: string, nowMs: number) {
+      if (filesDir === undefined) return yield* new SecretRequestError({ reason: "store_failed" });
+      const parentState = yield* Effect.promise(() =>
+        verifyManagedDirectoryAsync(filesDir, platform),
+      );
+      if (parentState === "unsafe") {
+        return yield* new SecretRequestError({ reason: "store_failed" });
+      }
+      if (parentState === "absent") return false;
+      const existing = yield* Effect.promise(() =>
+        probeDeliveredSecretFileAsync(file, nowMs, platform),
+      );
+      if (parentState === "needs_tighten") {
+        if (existing.status === "absent") return false;
+        return yield* new SecretRequestError({ reason: "store_failed" });
+      }
+      if (existing.status === "live") {
+        yield* Effect.tryPromise({
+          try: () => ensureDeliveredFileDurableAsync(filesDir, file, existing.identity, platform),
+          catch: (cause) => new SecretRequestError({ reason: "store_failed", cause }),
+        });
+        return true;
+      }
+      if (existing.status === "unsafe") {
+        return yield* new SecretRequestError({ reason: "store_failed" });
+      }
+      if (existing.status === "expired") {
+        yield* Effect.promise(() =>
+          unlinkIfMatchesIdentityAsync(file, existing.identity).catch(() => false),
+        );
+      }
+      return false;
     },
   );
 
@@ -995,19 +1284,8 @@ const make = Effect.gen(function* () {
       }
 
       const file = path.join(filesDir, fileName);
-      const existing = yield* Effect.promise(() =>
-        probeDeliveredSecretFileAsync(file, nowMs, platform),
-      );
-      if (existing.status === "live") {
+      if (yield* ensureExistingDeliveredFile(file, nowMs)) {
         return yield* finishRemoveStored(file);
-      }
-      if (existing.status === "unsafe") {
-        return yield* new SecretRequestError({ reason: "store_failed" });
-      }
-      if (existing.status === "expired") {
-        yield* Effect.promise(() =>
-          unlinkIfMatchesIdentityAsync(file, existing.identity).catch(() => false),
-        );
       }
 
       // The stored value goes only after the file is durable on disk, so a failed write can retry.
@@ -1042,19 +1320,8 @@ const make = Effect.gen(function* () {
       if (legacyPath !== undefined) {
         return legacyPath;
       }
-      const existing = yield* Effect.promise(() =>
-        probeDeliveredSecretFileAsync(file, nowMs, platform),
-      );
-      if (existing.status === "live") {
+      if (yield* ensureExistingDeliveredFile(file, nowMs)) {
         return file;
-      }
-      if (existing.status === "unsafe") {
-        return yield* new SecretRequestError({ reason: "store_failed" });
-      }
-      if (existing.status === "expired") {
-        yield* Effect.promise(() =>
-          unlinkIfMatchesIdentityAsync(file, existing.identity).catch(() => false),
-        );
       }
       yield* writeSecretFile(filesDir, file, input.value);
       return file;
@@ -1082,13 +1349,15 @@ const make = Effect.gen(function* () {
     }
     yield* Effect.annotateCurrentSpan({ "secret_request.expired_removed": removed });
   }).pipe(
-    Effect.catchCause((cause) => Effect.logWarning("Could not sweep expired secret refs", cause)),
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Could not sweep expired secret refs", sweepFailureCategory(cause)),
+    ),
     Effect.withSpan("SecretRequests.sweepExpired"),
   );
 
   const sweepDirectoryExpiredFiles = (directory: string, nowMs: number) =>
     Effect.promise(async () => {
-      if ((await probeDirectoryNotSymlink(directory)) !== "directory") return 0;
+      if ((await verifyManagedDirectoryAsync(directory, platform)) !== "ok") return 0;
       let removed = 0;
       const names = await NodeFSP.readdir(directory);
       for (const name of names) {
@@ -1114,7 +1383,9 @@ const make = Effect.gen(function* () {
     }
     yield* Effect.annotateCurrentSpan({ "secret_request.expired_files_removed": removed });
   }).pipe(
-    Effect.catchCause((cause) => Effect.logWarning("Could not sweep expired secret files", cause)),
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Could not sweep expired secret files", sweepFailureCategory(cause)),
+    ),
     Effect.withSpan("SecretRequests.sweepExpiredFiles"),
   );
   const sweep = Effect.andThen(sweepExpired, sweepExpiredFiles);

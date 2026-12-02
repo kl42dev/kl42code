@@ -26,6 +26,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Metric from "effect/Metric";
 import * as Tracer from "effect/Tracer";
 import * as Option from "effect/Option";
@@ -39,6 +40,7 @@ import {
   makeIsolatedServerConfig,
 } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
 import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SecretRequests from "./SecretRequests.ts";
@@ -1325,6 +1327,7 @@ it.effect(
       // stored value is KEPT and waiting callers/permits do not block interruption.
       {
         const dispatchCommitted = yield* Deferred.make<void>();
+        const waiterArrived = yield* Deferred.make<void>();
         yield* withService(
           ({ service, stored }) =>
             Effect.gen(function* () {
@@ -1343,8 +1346,13 @@ it.effect(
                   turnItemId,
                   answer: { type: "decline" },
                 })
-                .pipe(Effect.forkChild);
-              yield* Effect.yieldNow;
+                .pipe(
+                  Effect.provideService(SecretRequests.AnswerLockObserver, () => {
+                    Deferred.doneUnsafe(waiterArrived, Exit.void);
+                  }),
+                  Effect.forkChild,
+                );
+              yield* Deferred.await(waiterArrived);
               yield* Fiber.interrupt(waiter);
               yield* Fiber.interrupt(fiber);
               assert.isTrue(
@@ -1425,7 +1433,7 @@ it.effect(
 );
 
 it.effect(
-  "runLegacySecretsPreflight retires expired legacy deliveries, cleans stale UUID temps and empty lease dirs, blocks on live legacy deliveries or unsafe artifacts, and ignores relocated deliveries",
+  "classifyLegacySecretsDirectory is read-only and cleanLegacySecretsDirectory requires an exclusive layout lease and removes nothing while blocked",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1468,90 +1476,367 @@ it.effect(
       NodeFS.chmodSync(liveLegacy, 0o600);
       NodeFS.utimesSync(liveLegacy, liveSec, liveSec);
 
-      // First run: live legacy delivery blocks, expired legacy file + stale temp + empty lease dir cleaned.
-      const first = yield* SecretRequests.runLegacySecretsPreflight({
+      // 1. Read-only classification reports blockers and cleanable artifacts without modifying disk.
+      const classified = yield* SecretRequests.classifyLegacySecretsDirectory({
         secretsDir,
         nowMs: BASE_TEST_TIME_MS,
       });
-      assert.equal(first.status, "blocked");
-      assert.deepEqual(first.blockers, [{ reason: "live_legacy_delivery", path: liveLegacy }]);
-      assert.deepEqual(first.retiredExpiredFiles, [expiredLegacy]);
-      assert.deepEqual(first.removedStaleTemps, [staleUuidTemp]);
-      assert.deepEqual(first.removedStaleLocks, [emptyLeaseDir]);
-      assert.isFalse(first.removedFilesDir);
-      assert.isFalse(yield* fs.exists(expiredLegacy));
-      assert.isFalse(yield* fs.exists(staleUuidTemp));
-      assert.isFalse(yield* fs.exists(emptyLeaseDir));
+      assert.equal(classified.status, "blocked");
+      assert.deepEqual(classified.blockers, [{ reason: "live_legacy_delivery", path: liveLegacy }]);
+      assert.deepEqual(classified.expiredLegacyFiles, [expiredLegacy]);
+      assert.deepEqual(classified.staleTemps, [staleUuidTemp]);
+      assert.deepEqual(classified.staleLocks, [emptyLeaseDir]);
+      assert.isFalse(classified.removableFilesDir);
+      assert.isTrue(yield* fs.exists(expiredLegacy));
+      assert.isTrue(yield* fs.exists(staleUuidTemp));
+      assert.isTrue(yield* fs.exists(emptyLeaseDir));
       assert.isTrue(yield* fs.exists(liveLegacy));
-      assert.isTrue(yield* fs.exists(validRecord));
-      assert.isTrue(yield* fs.exists(relocatedLive));
 
-      // After legacy delivery expires, preflight retires it, removes empty secrets/files/, and returns ready
-      // even though the live relocated file still exists.
-      const second = yield* SecretRequests.runLegacySecretsPreflight({
-        secretsDir,
-        nowMs: BASE_TEST_TIME_MS + SECRET_FILE_TTL_MS + 1,
+      // 2. Cleanup refuses a shared lease and removes nothing.
+      const sharedLease = acquireLayoutLock(fixture.stateDir, {
+        mode: "shared",
+        busyTimeoutMs: 0,
+        createIfMissing: true,
       });
-      assert.equal(second.status, "ready");
-      assert.deepEqual(second.blockers, []);
-      assert.deepEqual(second.retiredExpiredFiles, [liveLegacy]);
-      assert.isTrue(second.removedFilesDir);
-      assert.isFalse(yield* fs.exists(legacyFilesDir));
-      assert.isTrue(yield* fs.exists(validRecord));
-      assert.isTrue(yield* fs.exists(relocatedLive));
-
-      // Unknown non-records, symlinks, FIFOs, non-empty lease dirs, and unreadable entries block and stay untouched.
-      const unknownArtifact = path.join(secretsDir, "unexpected.txt");
-      const externalFile = path.join(fixture.fixtureRoot, "outside.txt");
-      const symlinkEntry = path.join(secretsDir, "link.bin");
-      const nonEmptyLeaseDir = path.join(secretsDir, `provider-auth-${"b".repeat(64)}.bin.lock`);
-      const nonEmptyLeaseChild = path.join(nonEmptyLeaseDir, "extra");
-      const fifoEntry = path.join(secretsDir, "fifo.bin");
-      NodeFS.writeFileSync(unknownArtifact, "operator-owned", { mode: 0o600 });
-      NodeFS.writeFileSync(externalFile, "outside", { mode: 0o600 });
-      NodeFS.symlinkSync(externalFile, symlinkEntry);
-      NodeFS.mkdirSync(nonEmptyLeaseDir, { mode: 0o700 });
-      NodeFS.writeFileSync(nonEmptyLeaseChild, "keep", { mode: 0o600 });
-      const platform = yield* HostProcess.Platform;
-      const createdFifo = makeFifoIfSupported(fifoEntry, platform);
-
-      const unreadableRecord = path.join(secretsDir, "unreadable.bin");
-      const canTestUnreadable =
-        platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
-      if (canTestUnreadable) {
-        NodeFS.writeFileSync(unreadableRecord, "locked", { mode: 0o000 });
-        NodeFS.chmodSync(unreadableRecord, 0o000);
-      }
-
       try {
-        const third = yield* SecretRequests.runLegacySecretsPreflight({
+        const sharedErr = yield* SecretRequests.cleanLegacySecretsDirectory({
+          stateDir: fixture.stateDir,
           secretsDir,
+          owner: "vault-l4-migration",
+          layoutLease: sharedLease,
+          nowMs: BASE_TEST_TIME_MS + SECRET_FILE_TTL_MS + 1,
+        }).pipe(Effect.flip);
+        assert.equal(sharedErr.reason, "store_failed");
+      } finally {
+        sharedLease.release();
+      }
+      assert.isTrue(yield* fs.exists(expiredLegacy));
+      assert.isTrue(yield* fs.exists(staleUuidTemp));
+      assert.isTrue(yield* fs.exists(emptyLeaseDir));
+
+      // 3. Cleanup with an exclusive lease removes NOTHING when blocked by a live legacy delivery.
+      const exclusiveLease = acquireLayoutLock(fixture.stateDir, {
+        mode: "exclusive",
+        busyTimeoutMs: 0,
+        createIfMissing: true,
+      });
+      try {
+        const blockedCleanup = yield* SecretRequests.cleanLegacySecretsDirectory({
+          stateDir: fixture.stateDir,
+          secretsDir,
+          owner: "vault-l4-migration",
+          layoutLease: exclusiveLease,
+          nowMs: BASE_TEST_TIME_MS,
+        });
+        assert.equal(blockedCleanup.status, "blocked");
+        assert.deepEqual(blockedCleanup.blockers, [
+          { reason: "live_legacy_delivery", path: liveLegacy },
+        ]);
+        assert.deepEqual(blockedCleanup.retiredExpiredFiles, []);
+        assert.deepEqual(blockedCleanup.removedStaleTemps, []);
+        assert.deepEqual(blockedCleanup.removedStaleLocks, []);
+        assert.isFalse(blockedCleanup.removedFilesDir);
+        assert.isTrue(yield* fs.exists(expiredLegacy));
+        assert.isTrue(yield* fs.exists(staleUuidTemp));
+        assert.isTrue(yield* fs.exists(emptyLeaseDir));
+        assert.isTrue(yield* fs.exists(liveLegacy));
+        assert.isTrue(yield* fs.exists(validRecord));
+        assert.isTrue(yield* fs.exists(relocatedLive));
+
+        // 4. After legacy delivery expires, locked cleanup retires expired files, temps, empty locks, and empty secrets/files/.
+        const cleaned = yield* SecretRequests.cleanLegacySecretsDirectory({
+          stateDir: fixture.stateDir,
+          secretsDir,
+          owner: "vault-l4-migration",
+          layoutLease: exclusiveLease,
           nowMs: BASE_TEST_TIME_MS + SECRET_FILE_TTL_MS + 1,
         });
-        assert.equal(third.status, "blocked");
-        const reasonByPath = new Map(
-          third.blockers.map((blocker) => [blocker.path, blocker.reason]),
-        );
-        assert.equal(reasonByPath.get(unknownArtifact), "unknown_artifact");
-        assert.equal(reasonByPath.get(symlinkEntry), "symlink");
-        assert.equal(reasonByPath.get(nonEmptyLeaseDir), "non_empty_lease_dir");
-        if (createdFifo) {
-          assert.equal(reasonByPath.get(fifoEntry), "special_file");
-        }
+        assert.equal(cleaned.status, "ready");
+        assert.deepEqual(cleaned.blockers, []);
+        assert.deepEqual(cleaned.retiredExpiredFiles, [expiredLegacy, liveLegacy]);
+        assert.deepEqual(cleaned.removedStaleTemps, [staleUuidTemp]);
+        assert.deepEqual(cleaned.removedStaleLocks, [emptyLeaseDir]);
+        assert.isTrue(cleaned.removedFilesDir);
+        assert.isFalse(yield* fs.exists(legacyFilesDir));
+        assert.isFalse(yield* fs.exists(staleUuidTemp));
+        assert.isFalse(yield* fs.exists(emptyLeaseDir));
+        assert.isTrue(yield* fs.exists(validRecord));
+        assert.isTrue(yield* fs.exists(relocatedLive));
+
+        // 5. Unknown non-records, symlinks, FIFOs, non-empty lease dirs, and unreadable entries block and stay untouched.
+        const unknownArtifact = path.join(secretsDir, "unexpected.txt");
+        const externalFile = path.join(fixture.fixtureRoot, "outside.txt");
+        const symlinkEntry = path.join(secretsDir, "link.bin");
+        const nonEmptyLeaseDir = path.join(secretsDir, `provider-auth-${"b".repeat(64)}.bin.lock`);
+        const nonEmptyLeaseChild = path.join(nonEmptyLeaseDir, "extra");
+        const fifoEntry = path.join(secretsDir, "fifo.bin");
+        NodeFS.writeFileSync(unknownArtifact, "operator-owned", { mode: 0o600 });
+        NodeFS.writeFileSync(externalFile, "outside", { mode: 0o600 });
+        NodeFS.symlinkSync(externalFile, symlinkEntry);
+        NodeFS.mkdirSync(nonEmptyLeaseDir, { mode: 0o700 });
+        NodeFS.writeFileSync(nonEmptyLeaseChild, "keep", { mode: 0o600 });
+        const platform = yield* HostProcess.Platform;
+        const createdFifo = makeFifoIfSupported(fifoEntry, platform);
+
+        const unreadableRecord = path.join(secretsDir, "unreadable.bin");
+        const canTestUnreadable =
+          platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
         if (canTestUnreadable) {
-          assert.equal(reasonByPath.get(unreadableRecord), "unreadable");
+          NodeFS.writeFileSync(unreadableRecord, "locked", { mode: 0o000 });
+          NodeFS.chmodSync(unreadableRecord, 0o000);
         }
-        // None of the blocking entries were removed or modified.
-        assert.equal(yield* fs.readFileString(unknownArtifact), "operator-owned");
-        assert.isTrue(NodeFS.lstatSync(symlinkEntry).isSymbolicLink());
-        assert.equal(yield* fs.readFileString(nonEmptyLeaseChild), "keep");
-        if (createdFifo) {
-          assert.isTrue(NodeFS.lstatSync(fifoEntry).isFIFO());
+
+        try {
+          const third = yield* SecretRequests.classifyLegacySecretsDirectory({
+            secretsDir,
+            nowMs: BASE_TEST_TIME_MS + SECRET_FILE_TTL_MS + 1,
+          });
+          assert.equal(third.status, "blocked");
+          const reasonByPath = new Map(
+            third.blockers.map((blocker) => [blocker.path, blocker.reason]),
+          );
+          assert.equal(reasonByPath.get(unknownArtifact), "unknown_artifact");
+          assert.equal(reasonByPath.get(symlinkEntry), "symlink");
+          assert.equal(reasonByPath.get(nonEmptyLeaseDir), "non_empty_lease_dir");
+          if (createdFifo) {
+            assert.equal(reasonByPath.get(fifoEntry), "special_file");
+          }
+          if (canTestUnreadable) {
+            assert.equal(reasonByPath.get(unreadableRecord), "unreadable");
+          }
+          // None of the blocking entries were removed or modified.
+          assert.equal(yield* fs.readFileString(unknownArtifact), "operator-owned");
+          assert.isTrue(NodeFS.lstatSync(symlinkEntry).isSymbolicLink());
+          assert.equal(yield* fs.readFileString(nonEmptyLeaseChild), "keep");
+          if (createdFifo) {
+            assert.isTrue(NodeFS.lstatSync(fifoEntry).isFIFO());
+          }
+        } finally {
+          if (canTestUnreadable) {
+            NodeFS.chmodSync(unreadableRecord, 0o600);
+          }
         }
       } finally {
-        if (canTestUnreadable) {
-          NodeFS.chmodSync(unreadableRecord, 0o600);
+        exclusiveLease.release();
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "saveToFile finishes durable file and directory sync on retry, syncs parent on first directory creation, and keeps ref on non-EINVAL/ENOTSUP sync errors",
+  () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const platform = yield* HostProcess.Platform;
+      if (platform === "win32") return;
+      const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-durability-");
+      const relocatedDir = path.join(fixture.stateDir, "secret-request-files");
+      const actualFsp = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+
+      let remainingDirSyncEio = 2;
+      let parentDirSynced = false;
+      let fileSyncCount = 0;
+      let dirSyncSuccessCount = 0;
+      using openSpy = vi
+        .spyOn(NodeFSP, "open")
+        .mockImplementation(async (targetPath, flags, mode) => {
+          const handle = await actualFsp.open(targetPath, flags, mode);
+          const p = String(targetPath);
+          if (p === fixture.stateDir) {
+            const origSync = handle.sync.bind(handle);
+            handle.sync = async () => {
+              await origSync();
+              parentDirSynced = true;
+            };
+            return handle;
+          }
+          if (p === relocatedDir) {
+            const origSync = handle.sync.bind(handle);
+            handle.sync = async () => {
+              if (remainingDirSyncEio > 0) {
+                remainingDirSyncEio -= 1;
+                throw Object.assign(new Error("simulated directory sync EIO"), { code: "EIO" });
+              }
+              await origSync();
+              dirSyncSuccessCount += 1;
+            };
+            return handle;
+          }
+          if (p.startsWith(`${relocatedDir}${path.sep}`) && !p.endsWith(".partial")) {
+            const origSync = handle.sync.bind(handle);
+            handle.sync = async () => {
+              await origSync();
+              fileSyncCount += 1;
+            };
+            return handle;
+          }
+          return handle;
+        });
+      openSpy.mockClear();
+
+      yield* withService(
+        ({ service, stored }) =>
+          Effect.gen(function* () {
+            yield* service.answer({
+              threadId,
+              turnItemId,
+              answer: { type: "save", secret: "durability-probe-secret" },
+            });
+            const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+            const expectedFile = path.join(relocatedDir, ref.slice("secret-ref:".length));
+
+            // First call: rename succeeds, dir sync fails with EIO -> fails with store_failed, keeps ref.
+            const firstErr = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
+            assert.equal(firstErr.reason, "store_failed");
+            assert.isTrue(
+              parentDirSynced,
+              "expected stateDir fsync on first creation of delivery dir",
+            );
+            assert.isTrue(NodeFS.existsSync(expectedFile));
+            assert.isTrue(valuesOf(stored).some((v) => v.includes("durability-probe-secret")));
+
+            // Retry while dir sync still fails with EIO -> MUST STILL FAIL and KEEP ref!
+            const secondErr = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
+            assert.equal(secondErr.reason, "store_failed");
+            assert.isTrue(valuesOf(stored).some((v) => v.includes("durability-probe-secret")));
+            assert.equal(dirSyncSuccessCount, 0);
+
+            // Next retry after EIO clears -> finishes file sync + dir sync, then removes ref!
+            const delivered = singleFile(yield* service.saveToFile({ threadId, turnItemId }));
+            assert.equal(delivered, expectedFile);
+            assert.isAtLeast(fileSyncCount, 1);
+            assert.equal(dirSyncSuccessCount, 1);
+            assert.deepEqual(valuesOf(stored), []);
+          }),
+        { delivery: "file", directory: serverConfig.secretsDir, serverConfig },
+      );
+
+      // ENOTSUP on dir sync counts as done, whereas EPERM preserves the ref.
+      const { fixture: fixture2, serverConfig: serverConfig2 } = yield* acquireSecretFixture(
+        "secret-files-durability-enotsup-",
+      );
+      const relocatedDir2 = path.join(fixture2.stateDir, "secret-request-files");
+      let injectedDirSyncCode: string | null = "EPERM";
+      using openSpy2 = vi
+        .spyOn(NodeFSP, "open")
+        .mockImplementation(async (targetPath, flags, mode) => {
+          const handle = await actualFsp.open(targetPath, flags, mode);
+          if (String(targetPath) === relocatedDir2 && injectedDirSyncCode !== null) {
+            const code = injectedDirSyncCode;
+            handle.sync = async () => {
+              throw Object.assign(new Error(`simulated ${code}`), { code });
+            };
+          }
+          return handle;
+        });
+      openSpy2.mockClear();
+
+      yield* withService(
+        ({ service, stored }) =>
+          Effect.gen(function* () {
+            yield* service.answer({
+              threadId,
+              turnItemId,
+              answer: { type: "save", secret: "eperm-then-enotsup" },
+            });
+            const epermErr = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
+            assert.equal(epermErr.reason, "store_failed");
+            assert.isTrue(valuesOf(stored).some((v) => v.includes("eperm-then-enotsup")));
+
+            injectedDirSyncCode = "ENOTSUP";
+            const ok = singleFile(yield* service.saveToFile({ threadId, turnItemId }));
+            assert.isTrue(NodeFS.existsSync(ok));
+            assert.deepEqual(valuesOf(stored), []);
+          }),
+        {
+          delivery: "file",
+          directory: serverConfig2.secretsDir,
+          serverConfig: serverConfig2,
+        },
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "verifies managed delivery parent before reuse and expiry removal, and redacts delivery basenames from sweep warnings",
+  () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const platform = yield* HostProcess.Platform;
+      if (platform === "win32") return;
+      const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-p3-2-");
+      const relocatedDir = path.join(fixture.stateDir, "secret-request-files");
+      NodeFS.mkdirSync(relocatedDir, { recursive: true, mode: 0o700 });
+
+      // 1. Group-writable managed parent refuses existing delivery reuse and prevents expiry unlinking.
+      const expiredName = "f".repeat(32);
+      const expiredFile = path.join(relocatedDir, expiredName);
+      const expiredSec = (BASE_TEST_TIME_MS - SECRET_FILE_TTL_MS - 10_000) / 1000;
+      NodeFS.writeFileSync(expiredFile, "keep-when-parent-unsafe", { mode: 0o600 });
+      NodeFS.chmodSync(expiredFile, 0o600);
+      NodeFS.utimesSync(expiredFile, expiredSec, expiredSec);
+      NodeFS.chmodSync(relocatedDir, 0o777);
+
+      try {
+        yield* TestClock.setTime(BASE_TEST_TIME_MS);
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              // Startup sweep must NOT unlink under an unsafe parent.
+              assert.isTrue(NodeFS.existsSync(expiredFile));
+              // savePasted must refuse when managed parent is unsafe.
+              const err = yield* service
+                .savePasted({
+                  threadId,
+                  requestNamespace: "ns",
+                  requestKey: "k1",
+                  value: "val",
+                })
+                .pipe(Effect.flip);
+              assert.equal(err.reason, "store_failed");
+            }),
+          { directory: serverConfig.secretsDir, serverConfig },
+        );
+      } finally {
+        NodeFS.chmodSync(relocatedDir, 0o700);
+      }
+
+      // 2. Sweep failure logs must report category/code only, never the delivery basename/path.
+      const logged: Array<string> = [];
+      const captureLogger = Logger.make((options) => {
+        logged.push(JSON.stringify({ message: options.message, cause: String(options.cause) }));
+      });
+      const secretDeliveryName = "1234567890abcdef1234567890abcdef";
+      const actualFsp = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      using readdirSpy = vi.spyOn(NodeFSP, "readdir").mockImplementation((async (
+        targetPath: NodeFS.PathLike,
+        options?: unknown,
+      ) => {
+        if (String(targetPath) === relocatedDir) {
+          throw Object.assign(
+            new Error(
+              `EACCES: permission denied, scandir '${path.join(relocatedDir, secretDeliveryName)}'`,
+            ),
+            { code: "EACCES", path: path.join(relocatedDir, secretDeliveryName) },
+          );
         }
+        return actualFsp.readdir(targetPath, options as never);
+      }) as typeof NodeFSP.readdir);
+      readdirSpy.mockClear();
+
+      yield* withService(() => Effect.void, {
+        directory: serverConfig.secretsDir,
+        serverConfig,
+      }).pipe(Effect.provide(Logger.layer([captureLogger])));
+
+      assert.isAtLeast(logged.length, 1);
+      for (const line of logged) {
+        assert.notInclude(line, secretDeliveryName);
+        assert.notInclude(line, relocatedDir);
       }
     }).pipe(Effect.provide(NodeServices.layer)),
 );
