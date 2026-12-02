@@ -14983,6 +14983,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             };
           });
           const liveToReuse = policyReusable ?? reusable;
+          const canRetain = (live: ClaudeLiveQueryContext) =>
+            live.claudeLaunch === undefined
+              ? Effect.succeed(true)
+              : Ref.get(queryContext).pipe(
+                  Effect.map((current) => current === live && !live.stopping),
+                );
           const maintenancePrompt =
             policyReusable !== null &&
             (clearPrompt || isCompactionCommandMessage({ role: "user", ...turnInput.message }));
@@ -15013,7 +15019,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             liveToReuse !== null &&
             (initial.action === "reuse" ||
               initial.action === "reuseHeld" ||
-              (policyReusable === null && (yield* hasContextPolicyReopenBlockers(liveToReuse))))
+              (policyReusable === null && (yield* hasContextPolicyReopenBlockers(liveToReuse)))) &&
+            (yield* canRetain(liveToReuse))
           ) {
             return yield* reuseQuery(
               liveToReuse,
@@ -15034,17 +15041,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return yield* new ClaudeBackgroundWorkBlocksQueryReplacementError();
           }
 
-          const retainAfterPreparationFailure = (live: ClaudeLiveQueryContext) =>
-            reuseQuery(
-              live,
-              initialContextPolicyPlan,
+          const retainAfterPreparationFailure = (live: ClaudeLiveQueryContext) => {
+            const held =
               decideReopen(contextPolicyPlan, { stage: "preparationFailed" }).action ===
-                "reuseHeld",
+              "reuseHeld";
+            return reuseQuery(
+              live,
+              held ? (contextPolicyPlan ?? initialContextPolicyPlan) : initialContextPolicyPlan,
+              held,
             );
+          };
           if (reuseLaunchSettings) {
             const reloaded = yield* readLaunchSettings.pipe(Effect.result);
             if (reloaded._tag === "Failure") {
-              if (liveToReuse !== null) return yield* retainAfterPreparationFailure(liveToReuse);
+              if (liveToReuse !== null && (yield* canRetain(liveToReuse)))
+                return yield* retainAfterPreparationFailure(liveToReuse);
               return yield* reloaded.failure;
             }
             launchArgSettings = reloaded.success;
@@ -15072,7 +15083,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 unchanged:
                   compiledSelection.queryIdentity === initialSelection.queryIdentity &&
                   Equal.equals(launchArgSettings, liveToReuse.launchArgSettings),
-              }).action === "reuse"
+              }).action === "reuse" &&
+              (yield* canRetain(liveToReuse))
             ) {
               return yield* reuseQuery(liveToReuse, initialContextPolicyPlan);
             }
@@ -15092,7 +15104,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             { concurrency: "unbounded" },
           ).pipe(Effect.result);
           if (launchInputs._tag === "Failure") {
-            if (liveToReuse !== null) return yield* retainAfterPreparationFailure(liveToReuse);
+            if (liveToReuse !== null && (yield* canRetain(liveToReuse)))
+              return yield* retainAfterPreparationFailure(liveToReuse);
             return yield* launchInputs.failure;
           }
           const [appendSystemPromptFileText, toolSearchOverride] = launchInputs.success;
@@ -15100,7 +15113,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const claimClose = Effect.fn("ClaudeAdapterV2.claimClose")(function* (
             live: ClaudeLiveQueryContext,
           ) {
-            const alreadyClosing = live.claudeLaunch !== undefined && live.stopping;
+            const alreadyClosing =
+              live.claudeLaunch !== undefined &&
+              (live.stopping || (yield* Ref.get(queryContext)) === null);
             const blocked =
               !alreadyClosing &&
               live === liveToReuse &&
@@ -15112,7 +15127,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               live,
             );
             if (decision.action === "reuse" || decision.action === "reuseHeld") return decision;
-            live.stopping = true;
+            if (!alreadyClosing) live.stopping = true;
             if (live.claudeLaunch === undefined) {
               yield* invalidateQueryContextPolicyBinding(live, turnInput.threadId);
               yield* live.query.close;
@@ -15142,7 +15157,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }
               return yield* reuseQuery(
                 liveToReuse!,
-                initialContextPolicyPlan,
+                decision.action === "reuseHeld"
+                  ? (contextPolicyPlan ?? initialContextPolicyPlan)
+                  : initialContextPolicyPlan,
                 decision.action === "reuseHeld",
               );
             case "waitForClosing":

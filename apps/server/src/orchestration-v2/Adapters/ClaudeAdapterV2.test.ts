@@ -5030,6 +5030,72 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.provide(services)),
     );
 
+    it.effect.each(["natural exit", "late blocker"] as const)(
+      "delivers the prompt when reopen preparation encounters a %s",
+      (interruption) =>
+        Effect.gen(function* () {
+          const preparing = yield* Deferred.make<void>();
+          const resumePreparation = yield* Deferred.make<void>();
+          let plansUntilPause = Number.POSITIVE_INFINITY;
+          const harness = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+            contextPolicyQualification: Effect.suspend(() => {
+              plansUntilPause -= 1;
+              return plansUntilPause === 0
+                ? Deferred.succeed(preparing, undefined).pipe(
+                    Effect.andThen(Deferred.await(resumePreparation)),
+                    Effect.as(qualification),
+                  )
+                : Effect.succeed(qualification);
+            }),
+            readContextPolicy: (options) =>
+              Effect.succeed(
+                launchWindow(options) === "123000"
+                  ? enabled(model, 123_000, 90_000)
+                  : enabled(model, 133_000, 100_000),
+              ),
+          });
+          const now = yield* DateTime.now;
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(100_000), basis)));
+          yield* result(harness, 1);
+          const exitsNaturally = interruption === "natural exit";
+          // A live-incompatible selection defers the first plan until launch settings reload.
+          plansUntilPause = exitsNaturally ? 2 : 1;
+          const next = exitsNaturally
+            ? policy(2, fixed(90_000), basis)
+            : policy(
+                2,
+                { mode: "providerDefaults" },
+                {
+                  ...basis,
+                  modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+                },
+              );
+          const followUp = yield* harness.runtime
+            .startTurn(turn(harness, now, 2, next))
+            .pipe(Effect.forkScoped);
+          yield* Deferred.await(preparing);
+          if (exitsNaturally) {
+            yield* Queue.shutdown(harness.processQueues[0]!);
+            yield* harness.until(() => binding(harness) === undefined);
+          } else {
+            yield* harness.offerAndWait(wakeTaskStarted);
+            assert.isTrue(yield* harness.hasPendingBackgroundWork);
+          }
+          yield* Deferred.succeed(resumePreparation, undefined);
+          yield* Fiber.join(followUp);
+          yield* result(harness, 2);
+          assert.deepEqual(harness.offeredQueryIndices, exitsNaturally ? [0, 1] : [0, 0]);
+          assert.deepEqual(binding(harness)?.key, next.key);
+          assert.equal(
+            binding(harness)?.claudeLaunch?.thresholdTokens,
+            exitsNaturally ? 90_000 : 100_000,
+          );
+        }).pipe(Effect.provide(services)),
+    );
+
     it.effect("keeps the accepted effort and window for a live-incompatible held follow-up", () =>
       Effect.gen(function* () {
         const harness = yield* makeWakeHarnessWithOptions({
