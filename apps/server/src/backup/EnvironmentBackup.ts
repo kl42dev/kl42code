@@ -28,6 +28,11 @@ import { BUILD_MIGRATION_HEAD, knownMigrationName } from "../persistence/databas
 import { skippedV2MigrationEntries } from "../persistence/Migrations.ts";
 import { reconciledV2PreviewHistory } from "../persistence/reconcileV2PreviewMigration.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import {
+  readDatabaseImageIdentity,
+  revertDatabaseImageIdentity,
+  writeDatabaseImageIdentity,
+} from "../cloud/databaseImageIdentity.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { readPendingServiceUpdateState } from "../serviceLauncher.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
@@ -662,7 +667,7 @@ const make = Effect.gen(function* () {
         mapOwnershipError,
       );
       yield* checkTarget(stateDir, serverRuntimeStatePath);
-      yield* SecretStoreAdmission.acquireLayoutAdmission({
+      const layoutAdmission = yield* SecretStoreAdmission.acquireLayoutAdmission({
         baseDir,
         stateDir,
         mode: "exclusive",
@@ -688,7 +693,38 @@ const make = Effect.gen(function* () {
       }
       const existing = yield* existingState(baseDir, input.replace);
       const staged = yield* stageOnTargetVolume(stage, baseDir);
-      return yield* publish(baseDir, staged, existing, input.replace);
+      return yield* Effect.gen(function* () {
+        const canonicalDatabase = path.join(
+          layoutAdmission.stateDir,
+          path.basename(BACKUP_DATABASE),
+        );
+        const previous = yield* Effect.try({
+          try: () => ({ identity: readDatabaseImageIdentity(canonicalDatabase) }),
+          catch: () => new EnvironmentBackupError({ reason: "publish" }),
+        }).pipe(Effect.option);
+        yield* Effect.tryPromise({
+          try: () => {
+            layoutAdmission.assertHeld(stateDir);
+            // Fence stale launcher backups before the first live database move.
+            return writeDatabaseImageIdentity(canonicalDatabase);
+          },
+          catch: (cause) => new EnvironmentBackupError({ reason: "publish", cause }),
+        });
+        return yield* publish(baseDir, staged, existing, input.replace).pipe(
+          Effect.tapError((cause) =>
+            Option.isSome(previous) &&
+            !(cause._tag === "EnvironmentBackupError" && cause.reason === "rollback")
+              ? Effect.tryPromise({
+                  try: () => {
+                    layoutAdmission.assertHeld(stateDir);
+                    return revertDatabaseImageIdentity(canonicalDatabase, previous.value.identity);
+                  },
+                  catch: () => new EnvironmentBackupError({ reason: "publish" }),
+                }).pipe(Effect.ignore)
+              : Effect.void,
+          ),
+        );
+      }).pipe(Effect.uninterruptible);
     },
     Effect.catchTags({
       PlatformError: (cause) => new EnvironmentBackupError({ reason: "target", cause }),

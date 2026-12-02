@@ -4,7 +4,6 @@ import * as NodeFS from "node:fs";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import * as NodeUtil from "node:util";
 
 import { parseUnambiguousJson } from "@t3tools/contracts/unambiguousJson";
 
@@ -128,7 +127,16 @@ export async function serviceExecutableMatches(
   return current?.path === previous.path && current.identity === previous.identity;
 }
 
-const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
+export function abortServiceSubprocess(
+  child: NodeChildProcess.ChildProcess,
+  signal: AbortSignal | undefined,
+): void {
+  if (signal === undefined) return;
+  const stop = () => child.kill("SIGKILL");
+  signal.addEventListener("abort", stop, { once: true });
+  child.once("close", () => signal.removeEventListener("abort", stop));
+  if (signal.aborted) stop();
+}
 
 export async function runServiceArtifactProbe(
   artifact: ServiceArtifactCommand,
@@ -136,21 +144,47 @@ export async function runServiceArtifactProbe(
   timeout: number,
   signal?: AbortSignal,
 ): Promise<ProbeOutput> {
-  try {
-    const { stdout } = await execFile(artifact.command, [...artifact.args, ...args], {
-      env: artifact.env,
-      timeout,
-      maxBuffer: SERVICE_PROBE_MAX_BYTES,
-      signal,
-      windowsHide: true,
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    let output:
+      | { readonly error: NodeChildProcess.ExecFileException | null; readonly stdout: Buffer }
+      | undefined;
+    const child = NodeChildProcess.execFile(
+      artifact.command,
+      [...artifact.args, ...args],
+      {
+        env: artifact.env,
+        timeout,
+        maxBuffer: SERVICE_PROBE_MAX_BYTES,
+        encoding: "buffer",
+        killSignal: "SIGKILL",
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        output = { error, stdout };
+      },
+    );
+    abortServiceSubprocess(child, signal);
+    child.once("close", () => {
+      if (output === undefined) {
+        reject(new Error("Service preflight ended without a result."));
+        return;
+      }
+      if (output.error !== null) {
+        if (typeof output.error.code === "number") resolve({ stdout: "", code: output.error.code });
+        else reject(output.error);
+        return;
+      }
+      try {
+        resolve({
+          stdout: new TextDecoder("utf-8", { fatal: true }).decode(output.stdout),
+          code: 0,
+        });
+      } catch (cause) {
+        reject(cause);
+      }
     });
-    return { stdout, code: 0 };
-  } catch (cause) {
-    if (typeof (cause as NodeJS.ErrnoException).code === "number") {
-      return { stdout: "", code: Number((cause as NodeJS.ErrnoException).code) };
-    }
-    throw cause;
-  }
+  });
 }
 
 export function launcherGuardPath(result: ProbeOutput): string | undefined {

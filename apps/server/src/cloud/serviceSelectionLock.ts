@@ -5,12 +5,17 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 
 // Coarse boot time: a lease from an earlier boot is dead even when its PID is live again.
 const bootEpochSeconds = () => Math.round(Date.now() / 1000 - NodeOS.uptime());
 
 /** Serialize durable selection and unit writes, never manager stop/start commands. */
-export async function acquireServiceSelectionLock(selectionPath: string): Promise<() => void> {
+export async function acquireServiceSelectionLock(
+  selectionPath: string,
+  signal?: AbortSignal,
+): Promise<() => void> {
+  signal?.throwIfAborted();
   const directory = NodePath.dirname(selectionPath);
   NodeFS.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const lock = selectionPath + ".selection-lock";
@@ -29,6 +34,7 @@ export async function acquireServiceSelectionLock(selectionPath: string): Promis
   try {
     NodeFS.writeFileSync(NodePath.join(candidate, owner), "", { mode: 0o600 });
     while (true) {
+      signal?.throwIfAborted();
       try {
         // Publish the owner atomically; rename cannot replace another populated directory.
         NodeFS.renameSync(candidate, lock);
@@ -80,7 +86,7 @@ export async function acquireServiceSelectionLock(selectionPath: string): Promis
         throw new Error(
           `Service selection is locked at ${lock}. Retry when the other operation finishes.`,
         );
-      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      await NodeTimersPromises.setTimeout(50, undefined, { signal });
     }
   } finally {
     NodeFS.rmSync(candidate, { recursive: true, force: true });

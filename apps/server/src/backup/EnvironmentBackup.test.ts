@@ -776,6 +776,12 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         if (targetState === "existing") {
           yield* writeFixture(baseDir, settings, "previous fixture");
           yield* writeFixture(baseDir, BACKUP_DATABASE, "previous database");
+          yield* writeFixture(
+            baseDir,
+            `${BACKUP_DATABASE}.image-id`,
+            "8dd61586-a71f-4d34-a118-8882b0da6aa1\n",
+          );
+          yield* fs.chmod(path.join(baseDir, `${BACKUP_DATABASE}.image-id`), 0o600);
           yield* fs.chmod(path.join(baseDir, "userdata"), 0o755);
         }
         const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
@@ -1329,6 +1335,127 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
       }),
   );
 
+  it.effect.each(["userdata alias", "database alias"] as const)(
+    "preserves the restored archive canary after restarting a pending launcher through a %s",
+    (alias) =>
+      Effect.gen(function* () {
+        const source = yield* setup();
+        const target = yield* acquireIsolatedHomeFixture("t3-backup-image-binding-", {
+          createStateDir: true,
+        });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const archive = { archivePath: source.archivePath, passphrase: source.passphrase };
+        const targetDatabase = path.join(target.baseDir, BACKUP_DATABASE);
+        const launcherBase = path.join(target.fixtureRoot, "launcher-home");
+        const launcherStateDir = path.join(launcherBase, "userdata");
+        const launcherDatabase = path.join(launcherBase, BACKUP_DATABASE);
+        const statePath = path.join(launcherBase, "runtime", "service-state.json");
+        const snapshotDir = path.join(launcherBase, "runtime", "db-backup", "external-update");
+        const setCanary = (dbPath: string, value: string) =>
+          Effect.scoped(
+            openDb(dbPath).pipe(
+              Effect.map((db) => {
+                db.exec("CREATE TABLE image_canary (value TEXT)");
+                db.prepare("INSERT INTO image_canary VALUES (?)").run(value);
+              }),
+            ),
+          );
+        const canary = (dbPath: string) =>
+          Effect.scoped(
+            openDb(dbPath, true).pipe(
+              Effect.map((db) => db.prepare("SELECT value FROM image_canary").get()?.value),
+            ),
+          );
+        yield* setCanary(source.dbPath, "verified archive");
+        yield* backup.create({ ...archive, baseDir: source.baseDir, includeAttachments: false });
+        yield* setCanary(targetDatabase, "old launcher image");
+        yield* fs.makeDirectory(launcherBase);
+        if (alias === "userdata alias") {
+          yield* fs.symlink(target.stateDir, launcherStateDir);
+        } else {
+          yield* fs.makeDirectory(launcherStateDir);
+          yield* fs.symlink(targetDatabase, launcherDatabase);
+        }
+        for (const version of ["1.0.0", "1.1.0"]) {
+          const directory = path.join(launcherBase, "runtime", "versions", version);
+          const entry = path.join(directory, "t3");
+          yield* fs.makeDirectory(directory, { recursive: true });
+          yield* fs.writeFileString(path.join(directory, ".install-complete"), version);
+          yield* fs.writeFileString(
+            entry,
+            `#!${process.execPath}
+const [command, ...args] = process.argv.slice(2);
+if (command === "__service-preflight") {
+  console.log(JSON.stringify({ status: "ready", version: ${JSON.stringify(version)}, launcherProtocol: Number(args[args.indexOf("--launcher-protocol") + 1]) }));
+  process.exit(0);
+}
+process.exit(command === "serve" ? 79 : 1);
+`,
+          );
+          yield* fs.chmod(entry, 0o755);
+        }
+
+        const pending = {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          update: {
+            id: "external-update",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            dbPath: launcherDatabase,
+            status: "pending",
+          },
+        } as const;
+        yield* Effect.promise(() => writeServiceState(statePath, pending));
+        const startAndStop = () =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const parked = Promise.withResolvers<void>();
+              yield* Effect.acquireRelease(
+                Effect.sync(() =>
+                  vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+                    if (String(chunk).includes("Parking without changing the database"))
+                      parked.resolve();
+                    return true;
+                  }),
+                ),
+                (spy) => Effect.sync(() => spy.mockRestore()),
+              );
+              const launcher = new Launcher(launcherBase, pending, {
+                environment: target.childEnv({ T3CODE_HOME: launcherBase }),
+              });
+              const running = launcher.run();
+              yield* Effect.addFinalizer(() =>
+                Effect.promise(async () => {
+                  await launcher.stop("SIGTERM");
+                  await running.catch(() => undefined);
+                }),
+              );
+              yield* Effect.promise(() => Promise.race([parked.promise, running]));
+            }),
+          );
+        yield* startAndStop();
+        assert.equal(yield* canary(path.join(snapshotDir, "database")), "old launcher image");
+
+        yield* backup
+          .restore({ ...archive, baseDir: target.baseDir, replace: true, newIdentity: false })
+          .pipe(Effect.provide(target.hostLayer));
+        yield* fs.remove(path.join(launcherBase, "runtime", "versions", "1.1.0"), {
+          recursive: true,
+        });
+        yield* startAndStop();
+        assert.equal(yield* canary(targetDatabase), "verified archive");
+        assert.equal(yield* canary(path.join(snapshotDir, "database")), "old launcher image");
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.deepInclude(state.update as object, {
+          status: "failed",
+          reason: "database-image-changed",
+        });
+      }),
+  );
+
   it.effect(
     "refuses backup restore when a service update is pending or a rollback is unresolved, preserves preimages, and survives restart once resolved",
     () =>
@@ -1471,12 +1598,20 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           );
 
         yield* runLauncherUntilParked(targetBaseDir, statePath);
-        assert.equal(yield* readCanary(targetDatabase), "old pending launcher snapshot");
+        assert.equal(yield* readCanary(targetDatabase), "old live");
+        const parked = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(parked.update?.status, "pending");
         assert.equal(
-          (yield* Effect.promise(() => readServiceState(statePath))).update?.status,
-          "failed",
+          yield* readCanary(path.join(backupDir, "database")),
+          "old pending launcher snapshot",
         );
 
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: parked.activeVersion,
+          }),
+        );
         // Now restore --replace succeeds and survives a subsequent launcher restart.
         yield* backup
           .restore({

@@ -7,9 +7,52 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { acquireLayoutLock, SecretStoreLockError } from "./auth/SecretStoreLock.ts";
-import { classifySecretStoreLayout } from "./auth/secretStoreLayout.ts";
+import {
+  decidePendingServiceUpdate,
+  type PendingUpdateDecision,
+  type PendingUpdateFacts,
+} from "./cloud/pendingServiceUpdateDecision.ts";
+import {
+  abortServiceSubprocess,
+  inspectPinnedServiceExecutable,
+  launcherGuardPath,
+  LAUNCHER_GUARD_ARGS,
+  readRuntimeCapabilities,
+  readServicePreflightResult,
+  RUNTIME_CAPABILITIES_ARGS,
+  runServiceArtifactProbe,
+  SERVICE_CAPABILITIES_TIMEOUT_MS,
+  SERVICE_PREFLIGHT_TIMEOUT_MS,
+  serviceExecutableMatches,
+  servicePreflightArgs,
+} from "./cloud/serviceArtifactProbe.ts";
+import {
+  acquireLiveServiceLayout,
+  acquireServiceLayout,
+  readServiceLayout,
+  serviceLayoutMessage,
+} from "./cloud/serviceLayoutAdmission.ts";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
+import {
+  inspectRegularServiceFile,
+  readSmallServiceFile,
+  replaceFileDurably,
+  syncDirectory,
+  syncFile,
+} from "./cloud/serviceFiles.ts";
+import {
+  captureServiceSnapshot,
+  databaseBackupDir,
+  databaseBackupFile,
+  DATABASE_FILE_SUFFIXES,
+  inspectServiceDatabase,
+  inspectServiceSnapshot,
+  restoreMarkerPath,
+  restoreServiceSnapshot,
+  samePendingServiceUpdate,
+  sameServiceDatabase,
+  type ServiceDatabaseTarget,
+} from "./cloud/serviceUpdateDatabase.ts";
 import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 
 import type {
@@ -66,7 +109,6 @@ const STATE_DIR_OWNED_EXIT_CODE = 78;
 const SECRET_STORE_MAINTENANCE_EXIT_CODE = 79;
 const STATE_DIR_OWNER_POLL_MS = 30_000;
 const MAINTENANCE_PARK_KEEPALIVE_MS = 60 * 60_000;
-const DATABASE_REPLACEMENT_LAYOUT_BUSY_TIMEOUT_MS = 0;
 
 type TerminalStatus = "committed" | "rolled-back" | "failed";
 type ChildRole = "active" | "trial";
@@ -305,15 +347,6 @@ async function serviceLogPath(
   return contents === undefined ? undefined : serviceUnitLogPathOf(contents);
 }
 
-const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
-const RESTORE_MARKER = ".restore-pending";
-
-const databaseBackupDir = (baseDir: string, updateId: string) =>
-  NodePath.join(baseDir, "runtime", "db-backup", updateId);
-
-const databaseBackupFile = (backupDir: string, suffix: (typeof DB_FILE_SUFFIXES)[number]) =>
-  NodePath.join(backupDir, suffix === "" ? "database" : `database${suffix}`);
-
 async function pathExists(target: string): Promise<boolean> {
   try {
     await NodeFSP.access(target);
@@ -354,31 +387,15 @@ export async function readServiceEnvironment(
   return environment;
 }
 
-// Opened read-write: Windows refuses to flush a handle without write access.
-async function syncFile(filePath: string): Promise<void> {
-  const handle = await NodeFSP.open(filePath, "r+");
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-}
-
-// Fsync makes renames durable; Windows returns EPERM and NTFS journals them itself.
-async function syncDirectory(directory: string): Promise<void> {
-  const handle = await NodeFSP.open(directory, "r");
-  try {
-    await handle.sync();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
-  } finally {
-    await handle.close();
-  }
-}
-
 function runCp(args: ReadonlyArray<string>, signal?: AbortSignal): Promise<boolean> {
+  signal?.throwIfAborted();
   return new Promise((resolve) => {
-    NodeChildProcess.execFile("cp", args, { signal }, (error) => resolve(error === null));
+    let completed = false;
+    const child = NodeChildProcess.execFile("cp", args, (error) => {
+      completed = error === null;
+    });
+    abortServiceSubprocess(child, signal);
+    child.once("close", () => resolve(completed));
   });
 }
 
@@ -414,7 +431,7 @@ const ONLINE_BACKUP_WAL_HEADROOM_BYTES = 2 * 128 * 1024 ** 2;
 
 async function statDatabaseFiles(dbPath: string): Promise<ReadonlyArray<NodeFS.Stats>> {
   const stats: Array<NodeFS.Stats> = [];
-  for (const suffix of DB_FILE_SUFFIXES) {
+  for (const suffix of DATABASE_FILE_SUFFIXES) {
     const stat = await NodeFSP.stat(`${dbPath}${suffix}`).catch((cause: unknown) => {
       if (suffix !== "" && (cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw cause;
@@ -442,14 +459,14 @@ async function backupCanClone(dbPath: string, backupRoot: string): Promise<boole
   if (platform !== "linux") return false;
   const probe = NodePath.join(backupRoot, `.clone-probe-${NodeCrypto.randomUUID()}`);
   try {
-    for (const suffix of DB_FILE_SUFFIXES) {
+    for (const suffix of DATABASE_FILE_SUFFIXES) {
       const source = `${dbPath}${suffix}`;
       if (suffix !== "" && !(await pathExists(source))) continue;
       if (!(await runCp(["--reflink=always", source, `${probe}${suffix}`]))) return false;
     }
     return true;
   } finally {
-    for (const suffix of DB_FILE_SUFFIXES) {
+    for (const suffix of DATABASE_FILE_SUFFIXES) {
       await NodeFSP.rm(`${probe}${suffix}`, { force: true }).catch(() => undefined);
     }
   }
@@ -505,10 +522,14 @@ export async function databaseBackupBlocker(
 }
 
 // A child-process copy: closing any descriptor this process opens on the database drops the snapshot's POSIX locks.
-async function copyWithoutOpening(source: string, destination: string): Promise<void> {
+async function copyWithoutOpening(
+  source: string,
+  destination: string,
+  signal?: AbortSignal,
+): Promise<void> {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   if (process.platform === "win32") return NodeFSP.copyFile(source, destination);
-  if (!(await runCp([source, destination]))) throw new Error(`cp ${source} failed.`);
+  if (!(await runCp([source, destination], signal))) throw new Error(`cp ${source} failed.`);
 }
 
 // Copies the main file while the server runs; an open read transaction stops SQLite resetting the WAL,
@@ -516,31 +537,30 @@ async function copyWithoutOpening(source: string, destination: string): Promise<
 // `-shm` is left out: its backfill count would make SQLite trust those pages. Past the WAL size gate,
 // a write-heavy server's new writes wait, uncommitted, until the server stops.
 async function startOnlineDatabaseBackup(
-  baseDir: string,
-  pending: PendingServiceUpdate,
+  backupDir: string,
+  dbPath: string,
   probe: Partial<BackupSpaceProbe> = {},
-): Promise<(() => Promise<void>) | undefined> {
-  const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (await pathExists(backupDir)) return undefined;
+  signal?: AbortSignal,
+): Promise<(() => Promise<boolean>) | undefined> {
   const { canClone } = { ...filesystemBackupSpaceProbe, ...probe };
-  if (await canClone(pending.dbPath, NodePath.dirname(backupDir)).catch(() => true))
-    return undefined;
+  if (await canClone(dbPath, NodePath.dirname(backupDir)).catch(() => true)) return undefined;
+  signal?.throwIfAborted();
   const NodeSqlite = await import("node:sqlite").catch(() => undefined);
   if (NodeSqlite === undefined) return undefined;
 
   const stagingDir = `${backupDir}.staging`;
   const discardStaging = () =>
     NodeFSP.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
-  const fallBack = async (cause: unknown) => {
+  const fallBack = async () => {
     await discardStaging();
-    process.stderr.write(
-      `[service-launcher] Copying the database while the server runs failed; backing it up offline: ${cause instanceof Error ? cause.message : String(cause)}\n`,
-    );
-    return undefined;
+    if (!signal?.aborted) {
+      process.stderr.write(
+        "[service-launcher] Copying the database while the server runs failed. Backing it up offline.\n",
+      );
+    }
+    return false;
   };
   let snapshot: InstanceType<typeof NodeSqlite.DatabaseSync> | undefined;
-  // SQLite keeps -wal beside the resolved file, not beside a symlink to it.
-  let dbPath = pending.dbPath;
   const release = () => {
     try {
       snapshot?.close();
@@ -550,148 +570,40 @@ async function startOnlineDatabaseBackup(
   try {
     await discardStaging();
     await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
-    dbPath = await NodeFSP.realpath(pending.dbPath);
     snapshot = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
     const mode = String(snapshot.prepare("PRAGMA journal_mode").get()?.journal_mode);
-    if (mode.toLowerCase() !== "wal") throw new Error(`journal_mode is ${mode}, not wal.`);
+    if (mode.toLowerCase() !== "wal") throw new Error("The database is not in WAL mode.");
     snapshot.exec("BEGIN");
     snapshot.prepare("SELECT count(*) FROM sqlite_schema").get();
-    const mainCopy = databaseBackupFile(stagingDir, "");
-    await copyWithoutOpening(dbPath, mainCopy);
+    const mainCopy = databaseBackupFile(stagingDir);
+    await copyWithoutOpening(dbPath, mainCopy, signal);
     await syncFile(mainCopy);
-  } catch (cause) {
+  } catch {
     release();
-    return fallBack(cause);
+    await fallBack();
+    return undefined;
   }
   return async () => {
     try {
+      signal?.throwIfAborted();
       const wal = `${dbPath}-wal`;
-      if (!(await pathExists(wal)))
-        throw new Error("the WAL disappeared while the snapshot was open.");
+      if (inspectRegularServiceFile(wal) === undefined) {
+        throw new Error("The WAL disappeared while the snapshot was open.");
+      }
       const walCopy = databaseBackupFile(stagingDir, "-wal");
-      await copyWithoutOpening(wal, walCopy);
+      await copyWithoutOpening(wal, walCopy, signal);
       await syncFile(walCopy);
+      return true;
+    } catch {
+      return await fallBack();
+    } finally {
       release();
-      await NodeFSP.rename(stagingDir, backupDir);
-      await syncDirectory(NodePath.dirname(backupDir));
-    } catch (cause) {
-      release();
-      await fallBack(cause);
     }
   };
 }
 
-// Preserve completed backups; restarted trials may already have changed the live database.
-async function backupDatabaseOnce(
-  baseDir: string,
-  pending: PendingServiceUpdate,
-  signal: AbortSignal,
-): Promise<void> {
-  const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (await pathExists(backupDir)) return;
-
-  const stagingDir = `${backupDir}.staging`;
-  await NodeFSP.rm(stagingDir, { recursive: true, force: true });
-  await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
-  try {
-    // SQLite keeps -wal and -shm beside the canonical target when dbPath is a symlink.
-    const mainSource = await NodeFSP.realpath(pending.dbPath).catch(() => pending.dbPath);
-    for (const suffix of DB_FILE_SUFFIXES) {
-      signal.throwIfAborted();
-      const source = `${mainSource}${suffix}`;
-      if (suffix !== "" && !(await pathExists(source))) continue;
-      const destination = databaseBackupFile(stagingDir, suffix);
-      await copyDatabaseFile(source, destination, signal);
-      await syncFile(destination);
-    }
-    await NodeFSP.rename(stagingDir, backupDir);
-    await syncDirectory(NodePath.dirname(backupDir));
-  } catch (cause) {
-    await NodeFSP.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
-    throw cause;
-  }
-}
-
-const restoreMarkerPath = (baseDir: string, updateId: string) =>
-  NodePath.join(databaseBackupDir(baseDir, updateId), RESTORE_MARKER);
-
 const databaseRestorePending = (baseDir: string, pending: PendingServiceUpdate) =>
   pathExists(restoreMarkerPath(baseDir, pending.id));
-
-// Mark before live writes so recovery cannot boot a partial restore.
-async function markDatabaseRestorePending(backupDir: string): Promise<void> {
-  const markerPath = NodePath.join(backupDir, RESTORE_MARKER);
-  if (!(await pathExists(markerPath))) {
-    const handle = await NodeFSP.open(markerPath, "wx", 0o600);
-    try {
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await syncDirectory(backupDir);
-  }
-}
-
-// Resolve symlink targets even if a crashed cp -c left the final target missing.
-async function restoreTarget(path: string): Promise<string> {
-  let current = path;
-  for (let hops = 0; hops < 40; hops++) {
-    try {
-      return await NodeFSP.realpath(current);
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
-    }
-    const link = await NodeFSP.readlink(current).catch((cause: unknown) => {
-      const code = (cause as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "EINVAL") return undefined;
-      throw cause;
-    });
-    if (link === undefined) return current;
-    // Do not normalize .. before following directory symlinks; match filesystem resolution.
-    current = NodePath.isAbsolute(link)
-      ? link
-      : `${await NodeFSP.realpath(NodePath.dirname(current))}${NodePath.sep}${link}`;
-  }
-  throw new Error(`Too many symbolic links resolving ${path}.`);
-}
-
-async function restoreDatabaseBackup(
-  baseDir: string,
-  pending: PendingServiceUpdate,
-): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-  const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (!(await pathExists(backupDir))) return { ok: true };
-
-  const admission = await acquireDatabaseReplacementAdmission(baseDir);
-  if (!admission.ok) return admission;
-
-  try {
-    await markDatabaseRestorePending(backupDir);
-    const directories = new Set([NodePath.dirname(pending.dbPath)]);
-    // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
-    const mainTarget = await restoreTarget(pending.dbPath);
-    for (const suffix of DB_FILE_SUFFIXES) {
-      const livePath = suffix === "" ? pending.dbPath : `${mainTarget}${suffix}`;
-      if (livePath !== `${pending.dbPath}${suffix}`) {
-        await NodeFSP.rm(`${pending.dbPath}${suffix}`, { force: true });
-      }
-      const source = databaseBackupFile(backupDir, suffix);
-      if (await pathExists(source)) {
-        // Restore into the symlink target; cloning would replace the link.
-        const target = await restoreTarget(livePath);
-        await copyDatabaseFile(source, target);
-        await syncFile(target);
-        directories.add(NodePath.dirname(target));
-      } else {
-        await NodeFSP.rm(livePath, { force: true });
-      }
-    }
-    for (const directory of directories) await syncDirectory(directory);
-    return { ok: true };
-  } finally {
-    admission.release();
-  }
-}
 
 async function discardDatabaseBackup(baseDir: string, updateId: string): Promise<void> {
   const backupDir = databaseBackupDir(baseDir, updateId);
@@ -779,40 +691,29 @@ function adoptLegacyServiceState(contents: string): ServiceState | undefined {
   return legacy && { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: legacy.activeVersion };
 }
 
-export async function writeServiceState(filePath: string, state: ServiceState): Promise<void> {
+export async function writeServiceState(
+  filePath: string,
+  state: ServiceState,
+  beforeRename?: () => void,
+): Promise<void> {
   await NodeFSP.mkdir(NodePath.dirname(filePath), { recursive: true, mode: 0o700 });
-  await replaceFileDurably(filePath, `${JSON.stringify(state, null, 2)}\n`);
+  await replaceFileDurably(filePath, `${JSON.stringify(state, null, 2)}\n`, beforeRename);
 }
 
-async function replaceFileDurably(filePath: string, contents: string | Uint8Array): Promise<void> {
-  const directory = NodePath.dirname(filePath);
-  const tempPath = NodePath.join(
-    directory,
-    `.${NodePath.basename(filePath)}.${process.pid}.${NodeCrypto.randomUUID()}`,
+/** Both installer and launcher publish the manager's rendered unit under their unit lease. */
+export function writeServiceUnit(path: string, contents: string, beforeRename?: () => void) {
+  return replaceFileDurably(
+    path,
+    path.endsWith(".xml") ? encodeServiceTask(contents) : contents,
+    beforeRename,
   );
-  let handle: NodeFSP.FileHandle | undefined;
-  try {
-    handle = await NodeFSP.open(tempPath, "wx", 0o600);
-    await handle.writeFile(contents);
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-    await NodeFSP.rename(tempPath, filePath);
-    await syncDirectory(directory);
-  } finally {
-    await handle?.close().catch(() => undefined);
-    await NodeFSP.rm(tempPath, { force: true }).catch(() => undefined);
-  }
 }
 
 async function runtimeExists(baseDir: string, version: string): Promise<boolean> {
   const paths = runtimePaths(baseDir, version);
   try {
-    const [entry, sentinel] = await Promise.all([
-      NodeFSP.stat(paths.entryPath),
-      NodeFSP.readFile(paths.sentinelPath, "utf8"),
-    ]);
-    return entry.isFile() && sentinel.trim() === version;
+    await inspectPinnedServiceExecutable(paths);
+    return readSmallServiceFile(paths.sentinelPath, 1024)?.trim() === version;
   } catch {
     return false;
   }
@@ -919,18 +820,27 @@ async function tryAcquireSqliteLock(
 }
 
 export async function serviceLauncherIsRunning(lockPath: string): Promise<boolean> {
-  if (!NodeFS.existsSync(lockPath)) return false;
-  const lock = await tryAcquireSqliteLock(lockPath);
-  lock?.close();
-  return lock === undefined;
+  if (inspectRegularServiceFile(lockPath) === undefined) return false;
+  const { DatabaseSync } = await import("node:sqlite");
+  const database = new DatabaseSync(lockPath, { readOnly: true });
+  try {
+    database.exec("PRAGMA busy_timeout = 0");
+    database.prepare("PRAGMA schema_version").get();
+    return false;
+  } catch (cause) {
+    if (cause instanceof Error && "errcode" in cause && cause.errcode === 5) return true;
+    throw cause;
+  } finally {
+    database.close();
+  }
 }
 
-const servingLockPath = (baseDir: string) =>
+export const serviceServingLockPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_SERVING_LOCK_FILE);
 
 /** Whether a launcher has, or is about to start, a server for this home. An idle one does not. */
 export const serviceLauncherIsServing = (baseDir: string): Promise<boolean> =>
-  serviceLauncherIsRunning(servingLockPath(baseDir)).catch(() => false);
+  serviceLauncherIsRunning(serviceServingLockPath(baseDir)).catch(() => false);
 
 /** Resolves once no launcher holds the lock; the caller bounds the wait through `signal`. */
 export async function waitForServiceLauncherExit(
@@ -992,115 +902,111 @@ export async function stateDirOwned(baseDir: string): Promise<boolean> {
   return hasLiveLegacyRuntimeOwner(stateDir);
 }
 
-// Prove home ownership first, then exclusive secret-store layout, before replacing any database file.
-async function acquireDatabaseReplacementAdmission(
+type ServiceDatabaseAdmission =
+  | {
+      readonly ok: true;
+      readonly assertHeld: (imageIdentity?: string, restored?: boolean) => void;
+      readonly release: () => void;
+    }
+  | { readonly ok: false; readonly reason: string };
+
+async function admitServiceDatabase(
   baseDir: string,
-): Promise<
-  | { readonly ok: true; readonly release: () => void }
-  | { readonly ok: false; readonly reason: string }
-> {
-  const rawStateDir = NodePath.join(baseDir, "userdata");
-  let canonicalStateDir: string;
-  try {
-    canonicalStateDir = await NodeFSP.realpath(rawStateDir);
-    const stat = await NodeFSP.stat(canonicalStateDir);
-    if (!stat.isDirectory()) {
-      return { ok: false, reason: `T3 state directory ${rawStateDir} is not a directory.` };
-    }
-  } catch (cause) {
-    return {
-      ok: false,
-      reason: `Could not resolve T3 state directory ${rawStateDir}: ${cause instanceof Error ? cause.message : String(cause)}`,
-    };
-  }
-
-  let ownerLock: { readonly close: () => void } | undefined;
-  try {
-    ownerLock = await tryAcquireSqliteLock(
-      NodePath.join(canonicalStateDir, "server-owner.sqlite"),
-      0,
-    );
-  } catch (cause) {
-    return {
-      ok: false,
-      reason: `Could not acquire home owner lock: ${cause instanceof Error ? cause.message : String(cause)}`,
-    };
-  }
-  if (ownerLock === undefined) {
-    return { ok: false, reason: "Another T3 Code server owns this T3 home." };
-  }
-
-  let layoutLease: { readonly stateDir: string; readonly release: () => void } | undefined;
-  try {
-    if (await hasLiveLegacyRuntimeOwner(canonicalStateDir)) {
-      ownerLock.close();
-      return { ok: false, reason: "Another T3 Code server owns this T3 home." };
-    }
-
+  target: ServiceDatabaseTarget,
+  mode: "shared" | "exclusive",
+): Promise<ServiceDatabaseAdmission> {
+  const statePath = NodePath.join(baseDir, "userdata");
+  const databaseDir = NodePath.dirname(target.location.databasePath);
+  const directories = [...new Set([target.location.stateDir, databaseDir])].sort();
+  const owners: Array<{ readonly close: () => void }> = [];
+  const leases: Array<Extract<ServiceDatabaseAdmission, { readonly ok: true }>> = [];
+  const release = () => {
     try {
-      layoutLease = acquireLayoutLock(canonicalStateDir, {
-        mode: "exclusive",
-        busyTimeoutMs: DATABASE_REPLACEMENT_LAYOUT_BUSY_TIMEOUT_MS,
-        createIfMissing: false,
-      });
-    } catch (cause) {
-      if (cause instanceof SecretStoreLockError && cause.reason === "lock_missing") {
-        // Check for a fence before publishing a missing coordination file.
-        const initialClassification = classifySecretStoreLayout(canonicalStateDir);
-        if (initialClassification.status !== "legacy") {
-          ownerLock.close();
-          return {
-            ok: false,
-            reason: `This T3 home has layout status ${initialClassification.status} and cannot have its database replaced.`,
-          };
-        }
-        layoutLease = acquireLayoutLock(canonicalStateDir, {
-          mode: "exclusive",
-          busyTimeoutMs: DATABASE_REPLACEMENT_LAYOUT_BUSY_TIMEOUT_MS,
-          createIfMissing: true,
-        });
-      } else {
-        throw cause;
+      for (const lease of leases.toReversed()) lease.release();
+    } finally {
+      for (const owner of owners.toReversed()) owner.close();
+    }
+  };
+  const refuse = (reason: string): ServiceDatabaseAdmission => {
+    release();
+    return { ok: false, reason };
+  };
+  try {
+    for (const directory of directories) {
+      const status = readServiceLayout(directory);
+      if (status !== "legacy") return refuse(status);
+    }
+    if (mode === "exclusive") {
+      for (const directory of directories) {
+        const ownerPath = NodePath.join(directory, "server-owner.sqlite");
+        inspectRegularServiceFile(ownerPath);
+        const owner = await tryAcquireSqliteLock(ownerPath);
+        if (owner === undefined) return refuse("home-owned");
+        owners.push(owner);
+        if (await hasLiveLegacyRuntimeOwner(directory)) return refuse("home-owned");
       }
     }
-
-    const classification = classifySecretStoreLayout(layoutLease.stateDir);
-    if (classification.status !== "legacy") {
-      layoutLease.release();
-      ownerLock.close();
-      return {
-        ok: false,
-        reason: `This T3 home has layout status ${classification.status} and cannot have its database replaced.`,
-      };
+    for (const directory of directories) {
+      const lease = acquireServiceLayout(
+        directory === target.location.stateDir ? statePath : directory,
+        mode,
+      );
+      if (!lease.ok) return refuse(lease.reason);
+      leases.push(lease);
     }
-
-    const activeLayoutLease = layoutLease;
-    const activeOwnerLock = ownerLock;
-    return {
-      ok: true,
-      release: () => {
-        try {
-          activeLayoutLease.release();
-        } finally {
-          activeOwnerLock.close();
-        }
-      },
+    const assertHeld = (imageIdentity = target.imageIdentity, restored = false) => {
+      for (const lease of leases) lease.assertHeld();
+      const current = inspectServiceDatabase(baseDir, target.logicalPath);
+      const fileIdentity = restored ? current.fileIdentity : target.fileIdentity;
+      if (
+        (restored && current.database !== "regular") ||
+        !sameServiceDatabase({ ...target, imageIdentity, fileIdentity }, current)
+      ) {
+        throw new Error("The database target changed during admission.");
+      }
     };
-  } catch (cause) {
-    try {
-      layoutLease?.release();
-    } finally {
-      ownerLock.close();
-    }
-    return {
-      ok: false,
-      reason: `Could not admit database replacement: ${cause instanceof Error ? cause.message : String(cause)}`,
-    };
+    assertHeld();
+    return { ok: true, assertHeld, release };
+  } catch {
+    return refuse("database-target-unproved");
   }
 }
 
+function sameServiceSelection(selected: ServiceState, expected: ServiceState): boolean {
+  if (
+    selected.activeVersion !== expected.activeVersion ||
+    selected.previousVersion !== expected.previousVersion ||
+    selected.update?.id !== expected.update?.id ||
+    selected.update?.status !== expected.update?.status
+  ) {
+    return false;
+  }
+  return expected.update?.status === "pending"
+    ? samePendingServiceUpdate(selected.update, expected.update)
+    : true;
+}
+
+type RuntimeProof =
+  | { readonly status: "missing" | "blocked" }
+  | { readonly status: "ready"; readonly stillInstalled: () => Promise<boolean> };
+type CheckedPendingUpdate = {
+  readonly target: ServiceDatabaseTarget;
+  readonly snapshot: ReturnType<typeof inspectServiceSnapshot>;
+  readonly candidate: RuntimeProof;
+  readonly assertAdmitted: (imageIdentity?: string, restored?: boolean) => void;
+};
+
 const stopMarkerPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_STOP_MARKER_FILE);
+const maintenanceParkPath = (baseDir: string) =>
+  NodePath.join(baseDir, "runtime", ".service-maintenance-parked");
+
+export async function readServiceLauncherParkReason(baseDir: string): Promise<string | undefined> {
+  const marker = readSmallServiceFile(maintenanceParkPath(baseDir), 128)?.trim();
+  if (marker === undefined || !/^[a-z0-9_-]+$/.test(marker)) return undefined;
+  return (await serviceLauncherIsRunning(serviceLauncherLockPath(baseDir))) ? marker : undefined;
+}
+
 const restartPendingPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_RESTART_PENDING_FILE);
 
@@ -1119,10 +1025,11 @@ export class Launcher {
   readonly #backupSpaceProbe: Partial<BackupSpaceProbe> | undefined;
   readonly #serviceUnit: ServiceUnit | undefined;
   readonly #environment: Readonly<NodeJS.ProcessEnv>;
+  #childEnvironment: NodeJS.ProcessEnv | undefined;
   readonly #stateDirOwnerPollMs: number;
   #stateDirFreeProbes = 0;
   readonly #output: number | undefined;
-  readonly #lockPath: string | undefined;
+  readonly #lockPath: string;
   #servingLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
 
@@ -1148,7 +1055,7 @@ export class Launcher {
     this.#serviceUnit = options.serviceUnit;
     this.#environment = { ...(options.environment ?? process.env) };
     this.#output = options.output;
-    this.#lockPath = options.lockPath;
+    this.#lockPath = options.lockPath ?? serviceLauncherLockPath(baseDir);
     // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
     this.#stopChildOverIpc = options.stopChildOverIpc ?? process.platform === "win32";
     this.#statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
@@ -1161,11 +1068,13 @@ export class Launcher {
     process.once("SIGTERM", onSigterm);
     process.once("SIGINT", onSigint);
     try {
-      const lock =
-        this.#lockPath === undefined ? undefined : await this.#acquireLock(this.#lockPath);
+      const lock = await this.#acquireLock(this.#lockPath);
       try {
         // The launcher that held the lock may have moved the state since main read it.
-        if (lock !== undefined) this.#state = await readServiceState(this.#statePath);
+        if (lock !== undefined && !this.#stopRequested) {
+          this.#state = await readServiceState(this.#statePath);
+          NodeFS.rmSync(maintenanceParkPath(this.#baseDir), { force: true });
+        }
         // A stop that arrived before this point leaves nothing to start or recover.
         if (!this.#stopRequested) this.#enqueue(() => this.#recover());
         await this.#completion.promise;
@@ -1197,8 +1106,7 @@ export class Launcher {
 
   // Advisory: without it an SSH launch may start its own server, as it does beside no service.
   async #claimServing(): Promise<void> {
-    // An SSH launch probes this lock for a moment; wait out that probe.
-    this.#servingLock ??= await tryAcquireSqliteLock(servingLockPath(this.#baseDir), 250).catch(
+    this.#servingLock ??= await tryAcquireSqliteLock(serviceServingLockPath(this.#baseDir)).catch(
       () => undefined,
     );
   }
@@ -1224,7 +1132,9 @@ export class Launcher {
     this.#transitions = this.#transitions
       .then(transition, transition)
       .catch((cause: unknown) =>
-        this.#fatal(cause instanceof Error ? cause : new Error(String(cause))),
+        this.#stopRequested
+          ? undefined
+          : this.#fatal(cause instanceof Error ? cause : new Error(String(cause))),
       );
   }
 
@@ -1251,14 +1161,14 @@ export class Launcher {
     this.#stopRequested = true;
     this.#stopSignal.abort();
     this.#clearTimer();
+    const child = this.#child?.process;
+    this.#child = null;
+    const termination = child === undefined ? undefined : this.#terminate(child, signal);
     this.#enqueue(async () => {
-      // Let in-progress updates start replacements first; replacements observe the marker and own pre-activation tunnel cleanup.
       this.#stopping = true;
       // An exit-78 transition queued before this one may have started the owner poll.
       this.#clearTimer();
-      const child = this.#child?.process;
-      this.#child = null;
-      if (child !== undefined) await this.#terminate(child, signal);
+      await termination;
       this.#done = true;
       this.#completion.resolve();
     });
@@ -1275,7 +1185,6 @@ export class Launcher {
       this.#state.update?.status === "pending"
         ? this.#state.update.dbPath
         : NodePath.join(this.#baseDir, "userdata", "statev2.sqlite");
-    const resolvedDatabasePath = await restoreTarget(databasePath).catch(() => databasePath);
     const freeBytes = async (directory: string): Promise<number> => {
       try {
         return await filesystemBackupSpaceProbe.readFreeBytes(directory);
@@ -1289,7 +1198,7 @@ export class Launcher {
     };
     const available = await Promise.all([
       freeBytes(this.#baseDir),
-      freeBytes(NodePath.dirname(resolvedDatabasePath)),
+      freeBytes(NodePath.dirname(databasePath)),
     ]);
     const free = Math.min(...available);
     return free < MIN_SERVICE_START_FREE_BYTES
@@ -1319,112 +1228,418 @@ export class Launcher {
     return true;
   }
 
-  async #selectState(next: ServiceState): Promise<void> {
-    const release = await acquireServiceSelectionLock(this.#statePath);
+  async #writeSelection(next: ServiceState, assertAdmitted: () => void): Promise<void> {
+    await writeServiceState(this.#statePath, next, () => {
+      this.#stopSignal.signal.throwIfAborted();
+      assertAdmitted();
+    });
+    this.#state = next;
+  }
+
+  async #probeRuntime(
+    version: string,
+    databasePath: string,
+    stateDir: string,
+  ): Promise<RuntimeProof> {
+    const paths = runtimePaths(this.#baseDir, version);
+    const { entryPath } = paths;
+    const artifact = { command: entryPath, args: [], entryPath, env: this.#environment };
+    const signal = this.#stopSignal.signal;
     try {
-      const selected = await readServiceState(this.#statePath);
-      // Local installs replace the selection and clear its update record. An old
-      // launcher must not restore its own selection when asked to update again.
+      const sentinel = readSmallServiceFile(paths.sentinelPath, 1024);
+      if (sentinel === undefined) return { status: "missing" };
+      if (sentinel.trim() !== version) return { status: "blocked" };
+      const identity = await inspectPinnedServiceExecutable(paths);
+      const capabilities = readRuntimeCapabilities(
+        await runServiceArtifactProbe(
+          artifact,
+          RUNTIME_CAPABILITIES_ARGS,
+          SERVICE_CAPABILITIES_TIMEOUT_MS,
+          signal,
+        ),
+      );
       if (
-        selected.activeVersion !== this.#state.activeVersion ||
-        selected.update?.id !== this.#state.update?.id ||
-        selected.update?.status !== this.#state.update?.status
+        capabilities.status === "invalid" ||
+        (capabilities.status === "ready" && !capabilities.versions.includes(1))
       ) {
-        throw new Error("Service selection changed. Restart the service before updating.");
+        return { status: "blocked" };
       }
-      await writeServiceState(this.#statePath, next);
-      this.#state = next;
+      if (capabilities.status === "ready") {
+        const guard = await runServiceArtifactProbe(
+          artifact,
+          LAUNCHER_GUARD_ARGS,
+          SERVICE_CAPABILITIES_TIMEOUT_MS,
+          signal,
+        );
+        if (launcherGuardPath(guard) !== identity.path) return { status: "blocked" };
+      }
+      const result = await runServiceArtifactProbe(
+        artifact,
+        servicePreflightArgs({
+          databasePath,
+          stateDir,
+          launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+          supportsStateDir: capabilities.status === "ready",
+        }),
+        SERVICE_PREFLIGHT_TIMEOUT_MS,
+        signal,
+      );
+      const stillInstalled = async () =>
+        readSmallServiceFile(paths.sentinelPath, 1024)?.trim() === version &&
+        (await serviceExecutableMatches(entryPath, identity));
+      if (
+        readServicePreflightResult(result, SERVICE_LAUNCHER_PROTOCOL, version)?.status !==
+          "ready" ||
+        !(await stillInstalled())
+      ) {
+        return { status: "blocked" };
+      }
+      return { status: "ready", stillInstalled };
+    } catch (cause) {
+      return { status: (cause as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "blocked" };
+    }
+  }
+
+  async #clearRestartPending(): Promise<void> {
+    const marker = restartPendingPath(this.#baseDir);
+    const version = (await NodeFSP.readFile(marker, "utf8").catch(() => undefined))?.trim();
+    if (
+      !this.#stopRequested &&
+      version !== undefined &&
+      isExactServiceVersion(version) &&
+      compareExactServiceVersions(version, this.#state.activeVersion) <= 0
+    ) {
+      NodeFS.rmSync(marker, { force: true });
+    }
+  }
+
+  async #withPendingDecision<A>(
+    phase: PendingUpdateFacts["phase"],
+    pending: PendingServiceUpdate,
+    perform: (decision: PendingUpdateDecision, proof?: CheckedPendingUpdate) => Promise<A>,
+    child?: ManagedChild,
+  ): Promise<A> {
+    const stopped = () =>
+      this.#stopRequested ||
+      (child !== undefined &&
+        (this.#child !== child ||
+          !child.process.connected ||
+          child.process.exitCode !== null ||
+          child.process.signalCode !== null));
+    const facts: PendingUpdateFacts = {
+      phase,
+      stopped: stopped(),
+      selectionMatches: false,
+      admission: { ok: false, reason: "database-target-unproved" },
+      database: "unsafe",
+      snapshot: "absent",
+      interrupted: false,
+      candidate: "blocked",
+      fallback: "blocked",
+    };
+    if (facts.stopped) return perform(decidePendingServiceUpdate(facts));
+    const releaseSelection = await acquireServiceSelectionLock(
+      this.#statePath,
+      this.#stopSignal.signal,
+    ).catch(() => undefined);
+    if (releaseSelection === undefined) {
+      const current = {
+        ...facts,
+        stopped: stopped(),
+        selectionMatches: true,
+        admission: { ok: false, reason: "selection-locked" } as const,
+      };
+      return perform(decidePendingServiceUpdate(current));
+    }
+    try {
+      const selected = await readServiceState(this.#statePath).catch(() => undefined);
+      const selectionMatches =
+        selected !== undefined && sameServiceSelection(selected, this.#state);
+      if (stopped() || !selectionMatches) {
+        return await perform(
+          decidePendingServiceUpdate({ ...facts, stopped: stopped(), selectionMatches }),
+        );
+      }
+      const stateDir = NodePath.join(this.#baseDir, "userdata");
+      const layout = readServiceLayout(stateDir);
+      if (layout !== "legacy" || this.#servingLock === undefined) {
+        const reason = layout !== "legacy" ? layout : "service-serving-unproved";
+        return await perform(
+          decidePendingServiceUpdate({
+            ...facts,
+            selectionMatches,
+            admission: { ok: false, reason },
+          }),
+        );
+      }
+      let target: ServiceDatabaseTarget;
+      try {
+        target = inspectServiceDatabase(this.#baseDir, pending.dbPath);
+      } catch {
+        return await perform(decidePendingServiceUpdate({ ...facts, selectionMatches }));
+      }
+      const mode = phase === "trial" || phase === "rollback" ? "exclusive" : "shared";
+      const admission = await admitServiceDatabase(this.#baseDir, target, mode);
+      const admitted = { ...facts, selectionMatches, admission, database: target.database };
+      if (!admission.ok) return await perform(decidePendingServiceUpdate(admitted));
+      try {
+        const snapshot = inspectServiceSnapshot(this.#baseDir, pending, target);
+        const interrupted =
+          snapshot.status === "matches" && snapshot.rollbackIdentity !== undefined;
+        const checked = { ...admitted, snapshot: snapshot.status, interrupted };
+        let fallback: RuntimeProof = { status: "blocked" };
+        let candidate: RuntimeProof = { status: "blocked" };
+        if (
+          phase !== "commit" &&
+          !stopped() &&
+          (snapshot.status === "absent" || snapshot.status === "matches") &&
+          (target.database === "regular" || interrupted)
+        ) {
+          const fallbackDatabase =
+            snapshot.status === "matches"
+              ? databaseBackupFile(snapshot.directory)
+              : target.location.databasePath;
+          fallback = await this.#probeRuntime(pending.fromVersion, fallbackDatabase, stateDir);
+          if (fallback.status === "ready" && phase !== "rollback" && !interrupted && !stopped()) {
+            candidate = await this.#probeRuntime(
+              pending.targetVersion,
+              target.location.databasePath,
+              stateDir,
+            );
+          }
+        }
+        const assertAdmitted = (imageIdentity?: string, restored?: boolean) => {
+          if (stopped()) throw new Error("The service or update request stopped.");
+          admission.assertHeld(imageIdentity, restored);
+        };
+        if (fallback.status === "ready" && !(await fallback.stillInstalled().catch(() => false))) {
+          fallback = { status: "blocked" };
+        }
+        if (
+          candidate.status === "ready" &&
+          !(await candidate.stillInstalled().catch(() => false))
+        ) {
+          candidate = { status: "blocked" };
+        }
+        let currentAdmission: PendingUpdateFacts["admission"] = admission;
+        try {
+          admission.assertHeld();
+        } catch {
+          currentAdmission = { ok: false, reason: "database-admission-changed" };
+        }
+        const decision = decidePendingServiceUpdate({
+          ...checked,
+          admission: currentAdmission,
+          stopped: stopped(),
+          fallback: fallback.status,
+          candidate: candidate.status,
+        });
+        return await perform(decision, { target, snapshot, candidate, assertAdmitted });
+      } finally {
+        admission.release();
+      }
     } finally {
-      release();
+      releaseSelection();
     }
   }
 
   async #recover(): Promise<void> {
+    if (this.#stopRequested) return;
+    NodeFS.rmSync(stopMarkerPath(this.#baseDir), { force: true });
     await this.#claimServing();
-    // Clear old stop markers to preserve future tunnels; clear restart-pending only for the awaited version to avoid CLI races.
-    await NodeFSP.rm(stopMarkerPath(this.#baseDir), { force: true }).catch(() => undefined);
-    const restartPending = restartPendingPath(this.#baseDir);
-    try {
-      const release = await acquireServiceSelectionLock(this.#statePath);
-      try {
-        const selected = await readServiceState(this.#statePath);
-        const awaitedVersion = await NodeFSP.readFile(restartPending, "utf8").catch(
-          () => undefined,
-        );
-        const awaited = awaitedVersion?.trim();
-        if (
-          selected.activeVersion === this.#state.activeVersion &&
-          selected.update?.id === this.#state.update?.id &&
-          selected.update?.status === this.#state.update?.status &&
-          awaited !== undefined &&
-          isExactServiceVersion(awaited) &&
-          compareExactServiceVersions(awaited, this.#state.activeVersion) <= 0
-        ) {
-          await NodeFSP.rm(restartPending, { force: true });
-        }
-      } finally {
-        release();
-      }
-    } catch (error) {
-      process.stderr.write(
-        `[service-launcher] Could not clear ${restartPending}: ${error instanceof Error ? error.message : String(error)}\n`,
-      );
+    if (this.#servingLock === undefined) {
+      await this.#parkForMaintenance("service-serving-unproved");
+      return;
     }
     const update = this.#state.update;
-    if (update?.status !== "pending") {
-      if (update !== undefined) {
+    if (update?.status === "pending") {
+      await this.#drivePendingUpdate(update, "trial");
+      return;
+    }
+    const started = await this.#startChild(this.#state.activeVersion, "active", update);
+    if (started && update !== undefined) {
+      if (update.status !== "failed" || update.reason !== "database-image-changed") {
         await discardDatabaseBackup(this.#baseDir, update.id).catch(() => undefined);
       }
+      await this.#repointServiceUnit(this.#state.activeVersion);
+    }
+  }
+
+  async #drivePendingUpdate(
+    pending: PendingServiceUpdate,
+    phase: "trial" | "rollback",
+    failure?: { readonly status: "rolled-back" | "failed"; readonly reason: string },
+    onlineTarget?: ServiceDatabaseTarget,
+  ): Promise<void> {
+    if (this.#stopRequested) return;
+    const outcome = await this.#withPendingDecision(phase, pending, async (decision, proof) => {
+      if (decision.action === "park") {
+        await this.#parkForMaintenance(decision.reason);
+        return;
+      }
+      if (proof === undefined || decision.action === "stop") return;
+      if (
+        decision.action !== "abandon" &&
+        (await this.#deferForDiskSpace(() =>
+          this.#drivePendingUpdate(pending, phase, failure, onlineTarget),
+        ))
+      )
+        return;
+      switch (decision.action) {
+        case "capture":
+        case "resume": {
+          let imageIdentity = proof.target.imageIdentity;
+          if (decision.action === "capture") {
+            try {
+              imageIdentity = await captureServiceSnapshot({
+                baseDir: this.#baseDir,
+                pending,
+                target: proof.target,
+                onlineTarget,
+                signal: this.#stopSignal.signal,
+                copy: copyDatabaseFile,
+                assertAdmitted: proof.assertAdmitted,
+              });
+            } catch {
+              return { action: "backup-failed" } as const;
+            }
+          }
+          if (this.#stopRequested) return;
+          if (await this.#deferForDiskSpace(() => this.#drivePendingUpdate(pending, "trial")))
+            return;
+          if (
+            proof.candidate.status !== "ready" ||
+            !(await proof.candidate.stillInstalled().catch(() => false))
+          ) {
+            await this.#parkForMaintenance("candidate-runtime-changed");
+            return;
+          }
+          await this.#loadChildEnvironment();
+          proof.assertAdmitted(imageIdentity);
+          await this.#clearRestartPending();
+          return { action: "trial" } as const;
+        }
+        case "abandon": {
+          const update = terminalUpdate({ pending, status: "failed", reason: decision.reason });
+          await this.#writeSelection({ ...this.#state, update }, proof.assertAdmitted);
+          await this.#parkForMaintenance(decision.reason);
+          return;
+        }
+        case "restore":
+        case "select-fallback": {
+          let restoredImage: string | undefined;
+          if (decision.action === "restore" && proof.snapshot.status === "matches") {
+            try {
+              restoredImage = await restoreServiceSnapshot({
+                baseDir: this.#baseDir,
+                pending,
+                target: proof.target,
+                snapshot: proof.snapshot,
+                signal: this.#stopSignal.signal,
+                copy: copyDatabaseFile,
+                assertAdmitted: proof.assertAdmitted,
+              });
+            } catch {
+              await this.#parkForMaintenance("rollback-copy-failed");
+              return;
+            }
+          }
+          const update = terminalUpdate({
+            pending,
+            status: failure?.status ?? "failed",
+            reason: failure?.reason ?? decision.reason,
+          });
+          await this.#writeSelection(
+            { ...this.#state, activeVersion: pending.fromVersion, update },
+            () => proof.assertAdmitted(restoredImage, restoredImage !== undefined),
+          );
+          await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+          return { action: "fallback", update } as const;
+        }
+      }
+    });
+    if (this.#stopRequested || outcome === undefined) return;
+    if (outcome.action === "backup-failed") {
+      await this.#drivePendingUpdate(pending, "rollback", {
+        status: "failed",
+        reason: "db-backup-failed",
+      });
+      return;
+    }
+    if (outcome.action === "trial") {
       try {
-        await this.#startChild(this.#state.activeVersion, "active", update);
-      } finally {
-        if (update !== undefined) await this.#repointServiceUnit(this.#state.activeVersion);
+        await this.#spawnChild(pending.targetVersion, "trial", pending);
+      } catch {
+        await this.#drivePendingUpdate(pending, "rollback", {
+          status: "failed",
+          reason: "candidate-start-failed",
+        });
       }
       return;
     }
-    if (await databaseRestorePending(this.#baseDir, update)) {
-      await this.#returnToPrevious(update, "failed", "rollback-interrupted");
-      return;
-    }
-    if (!(await runtimeExists(this.#baseDir, update.targetVersion))) {
-      await this.#returnToPrevious(update, "failed", "target-runtime-missing");
-      return;
-    }
-    await this.#startTrial(update);
-  }
-
-  async #startTrial(pending: PendingServiceUpdate): Promise<void> {
-    if (await this.#deferForDiskSpace(() => this.#startTrial(pending))) return;
-    try {
-      await backupDatabaseOnce(this.#baseDir, pending, this.#stopSignal.signal);
-    } catch {
-      // A stop aborts the copy and leaves the update pending for the next start.
-      if (this.#stopRequested) return;
-      await this.#returnToPrevious(pending, "failed", "db-backup-failed");
-      return;
-    }
-    if (this.#stopRequested) return;
-    try {
-      await this.#startChild(pending.targetVersion, "trial", pending);
-    } catch {
-      await this.#returnToPrevious(pending, "failed", "candidate-start-failed");
+    if (await this.#startChild(pending.fromVersion, "active", outcome.update)) {
+      await this.#repointServiceUnit(pending.fromVersion);
     }
   }
 
-  async #startChild(version: string, role: ChildRole, update?: ServiceUpdateRecord): Promise<void> {
-    if (this.#stopping) return;
-    if (
-      await this.#deferForDiskSpace(() =>
-        role === "trial" && update?.status === "pending"
-          ? this.#startTrial(update)
-          : this.#startChild(version, role, update),
-      )
-    )
-      return;
-    if (!(await runtimeExists(this.#baseDir, version))) {
-      throw new Error(`Selected t3@${version} runtime is missing or incomplete.`);
+  async #loadChildEnvironment(): Promise<void> {
+    this.#childEnvironment ??= await readServiceEnvironment(this.#baseDir, this.#environment);
+  }
+
+  async #startChild(
+    version: string,
+    role: ChildRole,
+    update?: ServiceUpdateRecord,
+  ): Promise<boolean> {
+    if (this.#stopRequested || this.#stopping) return false;
+    const release = await acquireServiceSelectionLock(this.#statePath, this.#stopSignal.signal);
+    try {
+      if (!sameServiceSelection(await readServiceState(this.#statePath), this.#state)) {
+        await this.#parkForMaintenance("selection-changed");
+        return false;
+      }
+      const stateDir = NodePath.join(this.#baseDir, "userdata");
+      const databasePath = NodePath.join(stateDir, "statev2.sqlite");
+      const lease = acquireLiveServiceLayout(stateDir, databasePath);
+      if (!lease.ok) {
+        await this.#parkForMaintenance(lease.reason);
+        return false;
+      }
+      try {
+        if (
+          await this.#deferForDiskSpace(() =>
+            this.#startChild(version, role, update).then(() => undefined),
+          )
+        )
+          return false;
+        const proved = await this.#probeRuntime(version, databasePath, stateDir);
+        if (proved.status !== "ready") {
+          await this.#parkForMaintenance("active-preflight-" + proved.status);
+          return false;
+        }
+        if (this.#stopRequested) return false;
+        await this.#loadChildEnvironment();
+        await this.#clearRestartPending();
+        lease.assertHeld();
+        if (!(await proved.stillInstalled().catch(() => false))) {
+          await this.#parkForMaintenance("active-runtime-changed");
+          return false;
+        }
+      } finally {
+        lease.release();
+      }
+    } finally {
+      release();
     }
-    if (this.#stopping) return;
+    return this.#spawnChild(version, role, update);
+  }
+
+  async #spawnChild(
+    version: string,
+    role: ChildRole,
+    update?: ServiceUpdateRecord,
+  ): Promise<boolean> {
+    if (this.#stopRequested || this.#stopping) return false;
     const paths = runtimePaths(this.#baseDir, version);
     const context: ServiceLauncherContext = {
       protocol: SERVICE_LAUNCHER_PROTOCOL,
@@ -1435,7 +1650,7 @@ export class Launcher {
     const appendStdout = this.#output === undefined && isRegularFile(1);
     const appendStderr = this.#output === undefined && isRegularFile(2);
     const child = NodeChildProcess.spawn(spawnArguments.command, spawnArguments.args, {
-      env: { ...this.#environment, [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context) },
+      env: { ...this.#childEnvironment, [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context) },
       stdio:
         this.#output === undefined
           ? ["inherit", appendStdout ? "pipe" : "inherit", appendStderr ? "pipe" : "inherit", "ipc"]
@@ -1452,9 +1667,9 @@ export class Launcher {
         resolve();
       });
     });
-    if (this.#stopping) {
+    if (this.#stopRequested || this.#stopping) {
       await this.#terminate(child);
-      return;
+      return false;
     }
 
     const managed: ManagedChild = {
@@ -1477,6 +1692,7 @@ export class Launcher {
         PREPARED_TIMEOUT_MS,
       );
     }
+    return true;
   }
 
   async #handleMessage(child: ManagedChild, message: ServiceLauncherChildMessage): Promise<void> {
@@ -1522,21 +1738,6 @@ export class Launcher {
       await reject("The requested target runtime is missing or incomplete.");
       return;
     }
-    // Failed checks must refuse updates rather than stop the server with unknown backup capacity.
-    const backupBlocker = await databaseBackupBlocker(
-      this.#baseDir,
-      message.dbPath,
-      this.#backupSpaceProbe,
-    ).catch(
-      (error: unknown) =>
-        `Could not check that the database backup fits before updating: ${error instanceof Error ? error.message : String(error)}. The server was not stopped.`,
-    );
-    if (!child.process.connected) return;
-    if (backupBlocker !== undefined) {
-      await reject(backupBlocker);
-      return;
-    }
-
     const pending: PendingServiceUpdate = {
       id: NodeCrypto.randomUUID(),
       fromVersion: child.version,
@@ -1544,33 +1745,90 @@ export class Launcher {
       dbPath: message.dbPath,
       status: "pending",
     };
-    const next: ServiceState = { ...this.#state, update: pending };
-    try {
-      await this.#selectState(next);
-    } catch (error) {
-      await reject(error instanceof Error ? error.message : String(error));
-      return;
-    }
-    await sendMessage(child.process, { type: "update-accepted", updateId: pending.id });
+    const accepted = await this.#withPendingDecision(
+      "accept",
+      pending,
+      async (decision, proof) => {
+        if (decision.action === "stop") return false;
+        if (decision.action !== "accept" || proof === undefined) {
+          const reason = "reason" in decision ? decision.reason : "update-admission-unproved";
+          if (child.process.connected) {
+            const message =
+              reason === "selection-changed"
+                ? "Service selection changed. Restart the service before updating."
+                : serviceLayoutMessage(reason);
+            await reject(message).catch(() => undefined);
+          }
+          return false;
+        }
+        const blocker = await databaseBackupBlocker(
+          this.#baseDir,
+          proof.target.location.databasePath,
+          this.#backupSpaceProbe,
+        ).catch(
+          () =>
+            "Could not check that the database backup fits before updating. The server was not stopped.",
+        );
+        if (blocker !== undefined) {
+          if (child.process.connected) await reject(blocker).catch(() => undefined);
+          return false;
+        }
+        try {
+          await this.#writeSelection({ ...this.#state, update: pending }, proof.assertAdmitted);
+          return true;
+        } catch {
+          if (child.process.connected && !this.#stopRequested) {
+            await reject(
+              "The service or database changed before the update could be accepted.",
+            ).catch(() => undefined);
+          }
+          return false;
+        }
+      },
+      child,
+    );
+    if (!accepted || this.#stopRequested) return;
+    await sendMessage(child.process, { type: "update-accepted", updateId: pending.id }).catch(
+      () => undefined,
+    );
+    if (this.#stopRequested) return;
     this.#timer = setTimeout(() => this.#enqueue(() => this.#beginTrial(child)), HANDOFF_DELAY_MS);
   }
 
   async #beginTrial(child: ManagedChild): Promise<void> {
     const pending = this.#state.update;
-    if (this.#child !== child || child.role !== "active" || pending?.status !== "pending") {
-      return;
-    }
+    if (this.#child !== child || child.role !== "active" || pending?.status !== "pending") return;
     this.#timer = undefined;
-    // Anything thrown outside its own fallback still leaves the offline backup to run.
-    const finishOnlineBackup = await startOnlineDatabaseBackup(
-      this.#baseDir,
+    const outcome = await this.#withPendingDecision(
+      "online",
       pending,
-      this.#backupSpaceProbe,
-    ).catch(() => undefined);
-    this.#child = null;
-    await this.#terminate(child.process);
-    await finishOnlineBackup?.();
-    await this.#startTrial(pending);
+      async (decision, proof) => {
+        if (decision.action === "stop") return;
+        if (decision.action === "park" || decision.action === "abandon") {
+          this.#child = null;
+          await this.#terminate(child.process);
+          await this.#parkForMaintenance(decision.reason);
+          return;
+        }
+        if (proof === undefined) return;
+        const finish =
+          decision.action === "capture"
+            ? await startOnlineDatabaseBackup(
+                databaseBackupDir(this.#baseDir, pending.id),
+                proof.target.location.databasePath,
+                this.#backupSpaceProbe,
+                this.#stopSignal.signal,
+              ).catch(() => undefined)
+            : undefined;
+        this.#child = null;
+        await this.#terminate(child.process);
+        const captured = await finish?.();
+        return { onlineTarget: captured === true ? proof.target : undefined };
+      },
+      child,
+    );
+    if (outcome !== undefined)
+      await this.#drivePendingUpdate(pending, "trial", undefined, outcome.onlineTarget);
   }
 
   async #handlePrepared(child: ManagedChild, updateId: string): Promise<void> {
@@ -1595,9 +1853,28 @@ export class Launcher {
       previousVersion: pending.fromVersion,
       update: committed,
     };
-    await this.#selectState(next);
+    const selected = await this.#withPendingDecision(
+      "commit",
+      pending,
+      async (decision, proof) => {
+        if (decision.action === "commit" && proof !== undefined) {
+          await this.#writeSelection(next, proof.assertAdmitted);
+          await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+          return true;
+        }
+        if (decision.action !== "stop") {
+          this.#child = null;
+          await this.#terminate(child.process);
+          await this.#parkForMaintenance(
+            "reason" in decision ? decision.reason : "trial-commit-unproved",
+          );
+        }
+        return false;
+      },
+      child,
+    );
+    if (!selected) return;
     child.role = "active";
-    await discardDatabaseBackup(this.#baseDir, committed.id).catch(() => undefined);
     try {
       await sendMessage(child.process, { type: "committed", updateId: committed.id });
     } finally {
@@ -1608,44 +1885,47 @@ export class Launcher {
   // Selection is durable before this best-effort unit reconciliation.
   async #repointServiceUnit(version: string): Promise<void> {
     const unit = this.#serviceUnit;
-    if (unit === undefined) return;
+    if (unit === undefined || this.#stopRequested) return;
+    const signal = this.#stopSignal.signal;
     try {
-      const release = await acquireServiceSelectionLock(unit.path);
+      const releaseSelection = await acquireServiceSelectionLock(this.#statePath, signal);
       try {
-        // The installer writes state before the unit under this lease. Do not
-        // acquire its state lease here: the installer takes that lease first.
-        const selected = await readServiceState(this.#statePath);
-        if (
-          selected.activeVersion !== this.#state.activeVersion ||
-          selected.update?.id !== this.#state.update?.id ||
-          selected.update?.status !== this.#state.update?.status
-        ) {
-          return;
+        if (!sameServiceSelection(await readServiceState(this.#statePath), this.#state)) return;
+        const releaseUnit = await acquireServiceSelectionLock(unit.path, signal);
+        try {
+          const stateDir = NodePath.join(this.#baseDir, "userdata");
+          const dbPath = NodePath.join(stateDir, "statev2.sqlite");
+          const lease = acquireLiveServiceLayout(stateDir, dbPath);
+          if (!lease.ok) return;
+          try {
+            const contents = decodeServiceUnit(await NodeFSP.readFile(unit.path));
+            const installedBaseDir = serviceUnitBaseDirOf(contents);
+            if (
+              installedBaseDir === undefined ||
+              NodePath.resolve(installedBaseDir) !== NodePath.resolve(this.#baseDir)
+            )
+              return;
+            const repointed = repointServiceUnit(contents, version);
+            if (repointed !== contents) {
+              if ((await this.#probeRuntime(version, dbPath, stateDir)).status !== "ready") return;
+              await writeServiceUnit(unit.path, repointed, () => {
+                signal.throwIfAborted();
+                lease.assertHeld();
+              });
+            }
+            if (!this.#stopRequested) await unit.reload();
+          } finally {
+            lease.release();
+          }
+        } finally {
+          releaseUnit();
         }
-        const contents = decodeServiceUnit(await NodeFSP.readFile(unit.path));
-        const installedBaseDir = serviceUnitBaseDirOf(contents);
-        if (
-          installedBaseDir === undefined ||
-          NodePath.resolve(installedBaseDir) !== NodePath.resolve(this.#baseDir)
-        ) {
-          return;
-        }
-        const repointed = repointServiceUnit(contents, version);
-        if (repointed !== contents) {
-          await replaceFileDurably(
-            unit.path,
-            unit.path.endsWith(".xml") ? encodeServiceTask(repointed) : repointed,
-          );
-        }
-        // A previous rename may have succeeded before reload failed.
-        await unit.reload();
       } finally {
-        release();
+        releaseSelection();
       }
-    } catch (error) {
-      process.stderr.write(
-        `[service-launcher] Could not point ${unit.path} at t3@${version}: ${error instanceof Error ? error.message : String(error)}\n`,
-      );
+    } catch {
+      if (!this.#stopRequested)
+        this.#log(`[service-launcher] Could not point the service unit at t3@${version}.\n`);
     }
   }
 
@@ -1670,9 +1950,7 @@ export class Launcher {
       return;
     }
     if (code === SECRET_STORE_MAINTENANCE_EXIT_CODE) {
-      this.#parkForMaintenance(
-        "The server refused to start because this T3 home is blocked by maintenance or an unsupported secret-store layout.",
-      );
+      await this.#parkForMaintenance("child-exit-79");
       return;
     }
     if (child.role === "trial") {
@@ -1692,12 +1970,12 @@ export class Launcher {
     this.#clearTimer();
     const pending = this.#state.update;
     if (pending?.status === "pending") {
-      await this.#startTrial(pending);
+      await this.#drivePendingUpdate(pending, "trial");
       return;
     }
     if (
       await this.#deferForDiskSpace(() =>
-        this.#startChild(child.version, "active", this.#state.update),
+        this.#startChild(child.version, "active", this.#state.update).then(() => undefined),
       )
     )
       return;
@@ -1712,18 +1990,23 @@ export class Launcher {
     this.#clearTimer();
     const pending = this.#state.update;
     if (pending?.status === "pending") {
-      const discarded = await discardDatabaseBackup(this.#baseDir, pending.id).then(
-        () => true,
-        () => false,
-      );
-      if (!discarded) {
-        const next: ServiceState = {
-          ...this.#state,
-          activeVersion: pending.fromVersion,
-          update: terminalUpdate({ pending, status: "failed", reason: "state-dir-owned" }),
-        };
-        await this.#selectState(next);
-        await this.#repointServiceUnit(next.activeVersion);
+      const release = await acquireServiceSelectionLock(this.#statePath, this.#stopSignal.signal);
+      try {
+        if (!sameServiceSelection(await readServiceState(this.#statePath), this.#state)) {
+          await this.#parkForMaintenance("selection-changed");
+          return;
+        }
+        if (this.#stopRequested) return;
+        const discarded = await discardDatabaseBackup(this.#baseDir, pending.id).then(
+          () => true,
+          () => false,
+        );
+        if (!discarded) {
+          await this.#parkForMaintenance("state-dir-owned");
+          return;
+        }
+      } finally {
+        release();
       }
     }
     this.#releaseServing();
@@ -1754,15 +2037,20 @@ export class Launcher {
     await this.#claimServing();
     this.#log("[service-launcher] The T3 home is free again. Starting the server.\n");
     const update = this.#state.update;
-    if (update?.status === "pending") await this.#startTrial(update);
+    if (update?.status === "pending") await this.#drivePendingUpdate(update, "trial");
     else await this.#startChild(this.#state.activeVersion, "active", update);
   }
 
-  #parkForMaintenance(reason: string): void {
+  async #parkForMaintenance(reason: string): Promise<void> {
+    if (this.#stopRequested) return;
+    await replaceFileDurably(maintenanceParkPath(this.#baseDir), `${reason}\n`).catch(
+      () => undefined,
+    );
+    if (this.#stopRequested) return;
     this.#clearTimer();
     this.#releaseServing();
     this.#log(
-      `[service-launcher] ${reason} Parking without changing the database or update state until the service is stopped or restarted.\n`,
+      `[service-launcher] ${serviceLayoutMessage(reason)} Parking without changing the database until the service is stopped or restarted.\n`,
     );
     // The interval keeps Node alive while parked: signal listeners alone do not.
     this.#timer = setInterval(() => undefined, MAINTENANCE_PARK_KEEPALIVE_MS);
@@ -1778,26 +2066,7 @@ export class Launcher {
       this.#child = null;
       await this.#terminate(child.process);
     }
-    if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
-      return;
-    const restored = await restoreDatabaseBackup(this.#baseDir, pending);
-    if (!restored.ok) {
-      this.#parkForMaintenance(restored.reason);
-      return;
-    }
-    const outcome = terminalUpdate({ pending, status, reason });
-    const next: ServiceState = {
-      ...this.#state,
-      activeVersion: pending.fromVersion,
-      update: outcome,
-    };
-    await this.#selectState(next);
-    await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
-    try {
-      await this.#startChild(next.activeVersion, "active", outcome);
-    } finally {
-      await this.#repointServiceUnit(next.activeVersion);
-    }
+    await this.#drivePendingUpdate(pending, "rollback", { status, reason });
   }
 }
 
@@ -1819,7 +2088,8 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
   const windows = process.platform === "win32";
   let logTimer: NodeJS.Timeout | undefined;
   // A failed stderr write (ENOSPC on a redirected log) is emitted asynchronously; without a listener it is fatal.
-  process.stderr.on("error", () => undefined);
+  const ignoreOutputError = () => undefined;
+  process.stderr.on("error", ignoreOutputError);
   try {
     // What the service manager started the launcher with. It locates the unit; service.env
     // changes only what the server gets.
@@ -1828,7 +2098,6 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
       T3CODE_HOME: baseDir,
       ...(options.serviceUnit === undefined ? {} : { [SERVICE_UNIT_ENV]: options.serviceUnit }),
     };
-    const environment = await readServiceEnvironment(baseDir, managerEnvironment);
     const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     const contents = await NodeFSP.readFile(statePath, "utf8");
     let state = parseServiceState(contents);
@@ -1849,10 +2118,9 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
       ).unref();
     }
     const launcher = new Launcher(baseDir, state, {
-      environment,
+      environment: managerEnvironment,
       ...(serviceUnit === undefined ? {} : { serviceUnit }),
       ...(output === undefined ? {} : { output }),
-      ...(windows ? { lockPath: serviceLauncherLockPath(baseDir) } : {}),
     });
     // Ending a scheduled task kills its console host without a signal; the console read fails instead.
     const watchConsole = windows && process.stdin.isTTY === true;
@@ -1889,6 +2157,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     throw cause;
   } finally {
     clearInterval(logTimer);
+    process.stderr.off("error", ignoreOutputError);
     if (output !== undefined) NodeFS.closeSync(output);
   }
 }
