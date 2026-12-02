@@ -8,7 +8,8 @@ import {
   wsVaultRecoveryReceipts,
   wsVaultState,
 } from "../persistence/wsConnectVaultSchema.ts";
-import type { VaultCanary } from "./vaultCrypto.ts";
+import { authenticatesVaultCanary, type VaultCanary } from "./vaultCrypto.ts";
+import type { VaultRing } from "./vaultKeyFiles.ts";
 
 export class VaultStateError extends Schema.TaggedError<VaultStateError>()("VaultStateError", {
   message: Schema.String,
@@ -103,3 +104,77 @@ export const enterRestoreRecovery = Effect.fn("wsConnect.vaultState.enterRestore
     yield* db.delete(wsVaultRecoveryReceipts);
   },
 );
+
+interface RecoveryState {
+  readonly lifecycle: typeof wsVaultState.$inferSelect.lifecycle;
+  readonly authorityMode: typeof wsVaultState.$inferSelect.authorityMode;
+  readonly restoreIncarnation: string;
+  readonly kekGeneration: bigint;
+  readonly activeKekId: string | null;
+  readonly revision: string;
+}
+
+interface RecoveryReceipt {
+  readonly restoreIncarnation: string;
+  readonly evidenceDigest: Uint8Array;
+  readonly kekGeneration: bigint;
+  readonly operatorLabel: string;
+  readonly revision: string;
+}
+
+export function decideRecoveryExit(input: {
+  readonly state: RecoveryState;
+  readonly receipt: RecoveryReceipt | undefined;
+  readonly canaries: ReadonlyArray<VaultCanary>;
+  readonly ring: VaultRing | undefined;
+  readonly hasItems: boolean;
+  readonly previous?: { readonly state: RecoveryState; readonly receipt: RecoveryReceipt };
+}) {
+  const { state, receipt, canaries, ring, hasItems, previous } = input;
+  if (state.lifecycle !== "recovery" || state.authorityMode !== "disabled") {
+    return { ok: false, reason: "not_recovering" } as const;
+  }
+  if (
+    !receipt ||
+    receipt.restoreIncarnation !== state.restoreIncarnation ||
+    receipt.kekGeneration !== state.kekGeneration
+  ) {
+    return { ok: false, reason: "receipt_missing" } as const;
+  }
+  if (
+    previous &&
+    (previous.state.revision !== state.revision ||
+      previous.state.restoreIncarnation !== state.restoreIncarnation ||
+      previous.state.kekGeneration !== state.kekGeneration ||
+      previous.state.activeKekId !== state.activeKekId ||
+      previous.receipt.revision !== receipt.revision ||
+      previous.receipt.operatorLabel !== receipt.operatorLabel ||
+      !Buffer.from(previous.receipt.evidenceDigest).equals(receipt.evidenceDigest))
+  ) {
+    return { ok: false, reason: "proof_changed" } as const;
+  }
+  if (state.kekGeneration === 0n) {
+    return state.activeKekId === null && canaries.length === 0 && !hasItems
+      ? ({ ok: true, lifecycle: "unprovisioned" } as const)
+      : ({ ok: false, reason: "not_empty" } as const);
+  }
+  if (
+    !ring ||
+    ring.generation !== state.kekGeneration ||
+    ring.activeKeyId !== state.activeKekId ||
+    !ring.keys.has(ring.activeKeyId)
+  ) {
+    return { ok: false, reason: "ring_mismatch" } as const;
+  }
+  if (
+    canaries.length !== ring.keys.size ||
+    new Set(canaries.map(({ keyId }) => keyId)).size !== ring.keys.size ||
+    !canaries.every((canary) => {
+      const key = ring.keys.get(canary.keyId);
+      return key !== undefined && authenticatesVaultCanary(canary, key);
+    })
+  ) {
+    return { ok: false, reason: "canary_mismatch" } as const;
+  }
+  return { ok: true, lifecycle: "ready" } as const;
+}
