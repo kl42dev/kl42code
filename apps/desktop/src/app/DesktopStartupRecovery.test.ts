@@ -687,11 +687,9 @@ it.effect(
           ),
         );
 
-        // Mark backend Ready while main window is visible.
         yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
         yield* Deferred.await(readyObserved);
 
-        // Later exit 79 must still surface maintenance recovery over the visible main window.
         yield* SubscriptionRef.set(state.primaryBackendStartup, {
           _tag: "Failing",
           reason: "The server could not start (code=79).",

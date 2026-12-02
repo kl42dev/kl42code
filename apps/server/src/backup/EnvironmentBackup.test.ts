@@ -1504,7 +1504,6 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           "failed",
         );
 
-        // Now restore --replace succeeds and survives a subsequent launcher restart.
         yield* backup
           .restore({
             ...options,
@@ -1518,7 +1517,6 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         yield* runLauncherUntilParked(targetBaseDir, statePath);
         assert.equal(yield* readCanary(targetDatabase), "from verified archive");
 
-        // Orphan rollback marker left behind after a terminal install selection must not block restore.
         const orphanFixture = yield* acquireIsolatedHomeFixture("t3-backup-orphan-marker-", {
           createStateDir: true,
         });
@@ -1559,8 +1557,6 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           .pipe(Effect.provide(orphanFixture.hostLayer));
         assert.equal(yield* readCanary(orphanDb), "from verified archive");
 
-        // Pending-state matrix: only service-state.json's pending update (and its own marker) or
-        // an unreadable service-state.json refuses; orphans, plain files, and inert markers never do.
         const matrixFixture = yield* acquireIsolatedHomeFixture("t3-backup-pending-matrix-", {
           createBaseDir: true,
         });
