@@ -1644,22 +1644,33 @@ describe("SkillOperationExecutor", () => {
   );
 
   it.effect(
-    "joins exact duplicates and refuses mismatched same-key reuse while the owner runs its initial receipt lookup",
+    "joins exact duplicates, answers busy for mismatched same-key reuse while the owner runs its initial receipt lookup, and refuses with request-conflict after apply (R-59)",
     () =>
       Effect.gen(function* () {
         const lookupReached = Deferred.makeUnsafe<void>();
         const releaseLookup = Deferred.makeUnsafe<void>();
         let findCalls = 0;
-        const targetReq = SkillOperationRequestId.make("req-samekey-hold");
+        const targetRequestId = SkillOperationRequestId.make("req-samekey-hold");
+        const reviewContext = {
+          environmentId: ENV_ID,
+          sessionId: SESSION_1,
+          authority: "ordinary" as const,
+          scopes: FULL_SCOPES,
+          operationClass: "filesystem" as const,
+        };
 
-        const h = yield* makeHarness({
-          wrapJournal: (real) => ({
-            ...real,
-            findByRequest: (sid, rid) => {
-              if (rid !== targetReq) return real.findByRequest(sid, rid);
+        const harness = yield* makeHarness({
+          wrapJournal: (journal) => ({
+            ...journal,
+            findByRequest: (sessionId, requestId) => {
+              if (requestId !== targetRequestId) {
+                return journal.findByRequest(sessionId, requestId);
+              }
               findCalls += 1;
-              if (findCalls !== 2) return real.findByRequest(sid, rid);
-              return real.findByRequest(sid, rid).pipe(
+              if (findCalls !== 2) {
+                return journal.findByRequest(sessionId, requestId);
+              }
+              return journal.findByRequest(sessionId, requestId).pipe(
                 Effect.tap(() => Deferred.succeed(lookupReached, undefined)),
                 Effect.tap(() => Deferred.await(releaseLookup)),
               );
@@ -1669,17 +1680,17 @@ describe("SkillOperationExecutor", () => {
         yield* Effect.addFinalizer(() =>
           Deferred.succeed(releaseLookup, undefined).pipe(Effect.asVoid),
         );
-        yield* h.executor.classifyOnStart();
+        yield* harness.executor.classifyOnStart();
 
         let stepCalls = 0;
-        const rev1 = yield* issueReview(h.reviews);
-        const rev2 = yield* issueReview(h.reviews);
-        const rev3 = yield* issueReview(h.reviews);
-        const req1: Executor.SkillOperationExecuteRequest = {
+        const primaryReview = yield* issueReview(harness.reviews);
+        const mismatchedReview = yield* issueReview(harness.reviews);
+        const unrelatedReview = yield* issueReview(harness.reviews);
+        const primaryRequest: Executor.SkillOperationExecuteRequest = {
           session: ordinarySession(),
           environmentId: ENV_ID,
-          reviewId: rev1.reviewId,
-          requestId: targetReq,
+          reviewId: primaryReview.reviewId,
+          requestId: targetRequestId,
           operationClass: "filesystem",
           direction: "forward",
           seal: () =>
@@ -1700,63 +1711,69 @@ describe("SkillOperationExecutor", () => {
             ),
         };
 
-        const fFirst = yield* Effect.forkScoped(h.executor.execute(req1));
+        const firstCaller = yield* Effect.forkScoped(harness.executor.execute(primaryRequest));
         yield* Deferred.await(lookupReached);
 
-        // Exact duplicate joins while the owner's initial receipt lookup is still running (not `busy`).
-        const fDup = yield* Effect.forkScoped(h.executor.execute(req1), { startImmediately: true });
+        // Exact duplicate joins while the owner's initial receipt lookup is still running.
+        const duplicateCaller = yield* Effect.forkScoped(harness.executor.execute(primaryRequest), {
+          startImmediately: true,
+        });
 
-        // Different review under the same key is refused as `request-conflict` (not `busy`),
-        // leaving rev2 unspent.
-        const mismatchExit = yield* Effect.exit(
-          h.executor.execute({
-            ...req1,
-            reviewId: rev2.reviewId,
+        // Different review under the same key sees an occupied slot before any row exists -> `busy`,
+        // leaving mismatchedReview unspent (R-59).
+        const mismatchDuringLookup = yield* Effect.exit(
+          harness.executor.execute({
+            ...primaryRequest,
+            reviewId: mismatchedReview.reviewId,
           }),
         );
-        const rev2Peek = yield* Effect.exit(
-          h.reviews.peek(rev2.reviewId, {
-            environmentId: ENV_ID,
-            sessionId: SESSION_1,
-            authority: "ordinary",
-            scopes: FULL_SCOPES,
-            operationClass: "filesystem",
-          }),
+        const mismatchedPeekDuringLookup = yield* harness.reviews.peek(
+          mismatchedReview.reviewId,
+          reviewContext,
         );
 
-        // A different request key still gets `busy` with rev3 unspent.
+        // A different request key also gets `busy` with unrelatedReview unspent.
         const otherExit = yield* Effect.exit(
-          h.executor.execute({
-            ...req1,
-            reviewId: rev3.reviewId,
+          harness.executor.execute({
+            ...primaryRequest,
+            reviewId: unrelatedReview.reviewId,
             requestId: SkillOperationRequestId.make("req-samekey-other"),
           }),
         );
-        const rev3Peek = yield* Effect.exit(
-          h.reviews.peek(rev3.reviewId, {
-            environmentId: ENV_ID,
-            sessionId: SESSION_1,
-            authority: "ordinary",
-            scopes: FULL_SCOPES,
-            operationClass: "filesystem",
-          }),
-        );
+        const unrelatedPeek = yield* harness.reviews.peek(unrelatedReview.reviewId, reviewContext);
 
         yield* Deferred.succeed(releaseLookup, undefined);
-        const first = yield* Fiber.join(fFirst);
-        const dupExit = yield* Fiber.await(fDup);
+        const firstResult = yield* Fiber.join(firstCaller);
+        const duplicateExit = yield* Fiber.await(duplicateCaller);
 
-        assert.strictEqual(failReason(mismatchExit), "request-conflict");
-        assert.isTrue(Exit.isSuccess(rev2Peek));
+        // Once the first owner applies, the journal row refuses mismatched same-key reuse with
+        // `request-conflict` while still leaving mismatchedReview unspent.
+        const mismatchAfterApply = yield* Effect.exit(
+          harness.executor.execute({
+            ...primaryRequest,
+            reviewId: mismatchedReview.reviewId,
+          }),
+        );
+        const mismatchedPeekAfterApply = yield* harness.reviews.peek(
+          mismatchedReview.reviewId,
+          reviewContext,
+        );
+
+        assert.strictEqual(failReason(mismatchDuringLookup), "busy");
+        assert.isNull(mismatchedPeekDuringLookup.claimedByRequestId);
         assert.strictEqual(failReason(otherExit), "busy");
-        assert.isTrue(Exit.isSuccess(rev3Peek));
-        assert.strictEqual(first.receipt, "reserved");
-        assert.strictEqual(first.operation.status, "applied");
-        if (Exit.isFailure(dupExit)) assert.fail(`expected dup to join, got ${dupExit.cause}`);
-        assert.strictEqual(dupExit.value.receipt, "existing");
-        assert.strictEqual(dupExit.value.operation.opId, first.operation.opId);
-        assert.strictEqual(dupExit.value.operation.status, "applied");
+        assert.isNull(unrelatedPeek.claimedByRequestId);
+        assert.strictEqual(firstResult.receipt, "reserved");
+        assert.strictEqual(firstResult.operation.status, "applied");
+        if (Exit.isFailure(duplicateExit)) {
+          assert.fail(`expected duplicate to join, got ${duplicateExit.cause}`);
+        }
+        assert.strictEqual(duplicateExit.value.receipt, "existing");
+        assert.strictEqual(duplicateExit.value.operation.opId, firstResult.operation.opId);
+        assert.strictEqual(duplicateExit.value.operation.status, "applied");
         assert.strictEqual(stepCalls, 1);
+        assert.strictEqual(failReason(mismatchAfterApply), "request-conflict");
+        assert.isNull(mismatchedPeekAfterApply.claimedByRequestId);
       }).pipe(Effect.provide(runLayer)),
   );
 
@@ -3145,151 +3162,173 @@ describe("SkillOperationExecutor", () => {
   );
 
   it.effect(
-    "joins an owner published while an exact duplicate is reading its pending receipt (R-52)",
+    "resolves a pending receipt by joining a live exact owner or re-reading once after the owner drains (R-59)",
     () =>
       Effect.gen(function* () {
-        const lookupEntered = Deferred.makeUnsafe<void>();
-        const allowRead = yield* makeGate();
-        const receiptRead = Deferred.makeUnsafe<string | undefined>();
-        const stepEntered = Deferred.makeUnsafe<void>();
-        const releaseStep = yield* makeGate();
-        const requestId = SkillOperationRequestId.make("req-r52-pending-replay");
-        let reads = 0;
+        for (const mode of ["owner-live", "owner-drained"] as const) {
+          const lookupEntered = Deferred.makeUnsafe<void>();
+          const allowRead = yield* makeGate();
+          const receiptRead = Deferred.makeUnsafe<string | undefined>();
+          const allowDelivery = yield* makeGate();
+          const stepEntered = Deferred.makeUnsafe<void>();
+          const releaseStep = yield* makeGate();
+          const requestId = SkillOperationRequestId.make(`req-r59-pending-${mode}`);
+          let reads = 0;
 
-        const harness = yield* makeHarness({
-          wrapJournal: (journal) => ({
-            ...journal,
-            findByRequest: (sessionId, key) => {
-              const read = journal.findByRequest(sessionId, key);
-              if (key !== requestId) {
-                return read;
-              }
-              reads += 1;
-              if (reads !== 1) {
-                return read;
-              }
-              return Deferred.succeed(lookupEntered, undefined).pipe(
-                Effect.andThen(Deferred.await(allowRead)),
-                Effect.andThen(read),
-                Effect.tap((row) => Deferred.succeed(receiptRead, row?.status)),
-              );
+          const harness = yield* makeHarness({
+            wrapJournal: (journal) => ({
+              ...journal,
+              findByRequest: (sessionId, key) => {
+                const read = journal.findByRequest(sessionId, key);
+                if (key !== requestId) {
+                  return read;
+                }
+                reads += 1;
+                if (reads !== 1) {
+                  return read;
+                }
+                return Deferred.succeed(lookupEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(allowRead)),
+                  Effect.andThen(read),
+                  Effect.tap((row) => Deferred.succeed(receiptRead, row?.status)),
+                  Effect.tap(() => Deferred.await(allowDelivery)),
+                );
+              },
+            }),
+          });
+          yield* harness.executor.classifyOnStart();
+          const review = yield* issueReview(harness.reviews);
+          const request: Executor.SkillOperationExecuteRequest = {
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: review.reviewId,
+            requestId,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  steps: [
+                    {
+                      preimage: "pre",
+                      postimage: "post",
+                      undo: null,
+                      run: () =>
+                        Deferred.succeed(stepEntered, undefined).pipe(
+                          Effect.andThen(Deferred.await(releaseStep)),
+                          Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                        ),
+                    },
+                  ],
+                }),
+              ),
+          };
+
+          const duplicate = yield* Effect.forkScoped(harness.executor.execute(request));
+          yield* Deferred.await(lookupEntered);
+          const owner = yield* Effect.forkScoped(harness.executor.execute(request));
+          yield* Deferred.await(stepEntered);
+          yield* Deferred.succeed(allowRead, undefined);
+          assert.strictEqual(yield* Deferred.await(receiptRead), "pending");
+
+          let applied: Executor.SkillOperationExecuteResult;
+          if (mode === "owner-live") {
+            yield* Deferred.succeed(allowDelivery, undefined);
+            yield* Deferred.succeed(releaseStep, undefined);
+            applied = yield* Fiber.join(owner);
+          } else {
+            yield* Deferred.succeed(releaseStep, undefined);
+            applied = yield* Fiber.join(owner);
+            yield* Deferred.succeed(allowDelivery, undefined);
+          }
+          const replay = yield* Fiber.join(duplicate);
+
+          assert.deepStrictEqual(
+            {
+              mode,
+              ownerStatus: applied.operation.status,
+              receipt: replay.receipt,
+              duplicateStatus: replay.operation.status,
+              sameOperation: replay.operation.opId === applied.operation.opId,
             },
-          }),
-        });
-        yield* harness.executor.classifyOnStart();
-        const review = yield* issueReview(harness.reviews);
-        const request: Executor.SkillOperationExecuteRequest = {
-          session: ordinarySession(),
-          environmentId: ENV_ID,
-          reviewId: review.reviewId,
-          requestId,
-          operationClass: "filesystem",
-          direction: "forward",
-          seal: () =>
-            Effect.succeed(
-              makeSimplePlan({
-                steps: [
-                  {
-                    preimage: "pre",
-                    postimage: "post",
-                    undo: null,
-                    run: () =>
-                      Deferred.succeed(stepEntered, undefined).pipe(
-                        Effect.andThen(Deferred.await(releaseStep)),
-                        Effect.as({ kind: "done" as const, receipt: absentReceipt }),
-                      ),
-                  },
-                ],
-              }),
-            ),
-        };
-
-        const duplicate = yield* Effect.forkScoped(harness.executor.execute(request));
-        yield* Deferred.await(lookupEntered);
-        const owner = yield* Effect.forkScoped(harness.executor.execute(request));
-        yield* Deferred.await(stepEntered);
-        yield* Deferred.succeed(allowRead, undefined);
-        assert.strictEqual(yield* Deferred.await(receiptRead), "pending");
-        yield* Deferred.succeed(releaseStep, undefined);
-        const applied = yield* Fiber.join(owner);
-        const replay = yield* Fiber.join(duplicate);
-
-        assert.deepStrictEqual(
-          {
-            ownerStatus: applied.operation.status,
-            receipt: replay.receipt,
-            duplicateStatus: replay.operation.status,
-            sameOperation: replay.operation.opId === applied.operation.opId,
-          },
-          {
-            ownerStatus: "applied",
-            receipt: "existing",
-            duplicateStatus: "applied",
-            sameOperation: true,
-          },
-        );
+            {
+              mode,
+              ownerStatus: "applied",
+              receipt: "existing",
+              duplicateStatus: "applied",
+              sameOperation: true,
+            },
+          );
+        }
       }).pipe(Effect.provide(runLayer)),
   );
 
   it.effect(
-    "joins the newly published exact owner instead of returning busy from a stale miss (R-52)",
+    "replays a matching durable row when a stale mismatched request becomes the provisional owner (R-59)",
     () =>
       Effect.gen(function* () {
-        const unrelatedAtSeal = Deferred.makeUnsafe<void>();
-        const releaseUnrelated = yield* makeGate();
-        const duplicateAtEmptyRead = Deferred.makeUnsafe<void>();
-        const releaseRead = yield* makeGate();
-        const exactAtSeal = Deferred.makeUnsafe<void>();
-        const releaseExact = yield* makeGate();
-        const requestId = SkillOperationRequestId.make("req-r52-stale-busy");
-        let reads = 0;
+        const mismatchedPeeked = Deferred.makeUnsafe<void>();
+        const allowMismatchedAdmission = yield* makeGate();
+        const exactRead = Deferred.makeUnsafe<Executor.SkillJournalOperation>();
+        const deliverExact = yield* makeGate();
+        const mismatchedOwnerReading = Deferred.makeUnsafe<void>();
+        const allowMismatchedRead = yield* makeGate();
+        const requestId = SkillOperationRequestId.make("req-r59-applied-masked-by-mismatch");
+        const reviewContext = {
+          environmentId: ENV_ID,
+          sessionId: SESSION_1,
+          authority: "ordinary" as const,
+          scopes: FULL_SCOPES,
+          operationClass: "filesystem" as const,
+        };
+        let holdMismatchedPeek = false;
+        let nextRead: "none" | "exact" | "mismatch" = "none";
 
         const harness = yield* makeHarness({
+          wrapReviews: (reviews) => ({
+            ...reviews,
+            peek: (reviewId, context) => {
+              const peek = reviews.peek(reviewId, context);
+              if (!holdMismatchedPeek) {
+                return peek;
+              }
+              holdMismatchedPeek = false;
+              return peek.pipe(
+                Effect.tap(() => Deferred.succeed(mismatchedPeeked, undefined)),
+                Effect.tap(() => Deferred.await(allowMismatchedAdmission)),
+              );
+            },
+          }),
           wrapJournal: (journal) => ({
             ...journal,
             findByRequest: (sessionId, key) => {
               const read = journal.findByRequest(sessionId, key);
-              if (key !== requestId) {
+              if (key !== requestId || nextRead === "none") {
                 return read;
               }
-              reads += 1;
-              if (reads !== 2) {
-                return read;
+              const gatedRead = nextRead;
+              nextRead = "none";
+              if (gatedRead === "mismatch") {
+                return Deferred.succeed(mismatchedOwnerReading, undefined).pipe(
+                  Effect.andThen(Deferred.await(allowMismatchedRead)),
+                  Effect.andThen(read),
+                );
               }
               return read.pipe(
-                Effect.tap((row) =>
-                  Effect.sync(() => {
-                    assert.isUndefined(row);
-                  }),
-                ),
-                Effect.tap(() => Deferred.succeed(duplicateAtEmptyRead, undefined)),
-                Effect.tap(() => Deferred.await(releaseRead)),
+                Effect.tap((row) => {
+                  assert.isDefined(row);
+                  return Deferred.succeed(exactRead, row).pipe(
+                    Effect.andThen(Deferred.await(deliverExact)),
+                  );
+                }),
               );
             },
           }),
         });
         yield* harness.executor.classifyOnStart();
-        const unrelatedReview = yield* issueReview(harness.reviews);
         const exactReview = yield* issueReview(harness.reviews);
-
-        const unrelated = yield* Effect.forkScoped(
-          harness.executor.execute({
-            session: ordinarySession(),
-            environmentId: ENV_ID,
-            reviewId: unrelatedReview.reviewId,
-            requestId: SkillOperationRequestId.make("req-r52-unrelated"),
-            operationClass: "filesystem",
-            direction: "forward",
-            seal: () =>
-              Deferred.succeed(unrelatedAtSeal, undefined).pipe(
-                Effect.andThen(Deferred.await(releaseUnrelated)),
-                Effect.as(makeSimplePlan()),
-              ),
-          }),
-        );
-        yield* Deferred.await(unrelatedAtSeal);
-
-        const request: Executor.SkillOperationExecuteRequest = {
+        const refreshedReview = yield* issueReview(harness.reviews);
+        const exactRequest: Executor.SkillOperationExecuteRequest = {
           session: ordinarySession(),
           environmentId: ENV_ID,
           reviewId: exactReview.reviewId,
@@ -3298,31 +3337,367 @@ describe("SkillOperationExecutor", () => {
           direction: "forward",
           seal: () => Effect.succeed(makeSimplePlan()),
         };
-        const duplicate = yield* Effect.forkScoped(harness.executor.execute(request));
-        yield* Deferred.await(duplicateAtEmptyRead);
-        yield* Deferred.succeed(releaseUnrelated, undefined);
-        yield* Fiber.join(unrelated);
+        const mismatchedRequest: Executor.SkillOperationExecuteRequest = {
+          ...exactRequest,
+          reviewId: refreshedReview.reviewId,
+        };
+        const describeOutcome = (
+          exit: Exit.Exit<
+            Executor.SkillOperationExecuteResult,
+            Executor.SkillOperationExecutorError
+          >,
+        ) =>
+          Exit.isSuccess(exit)
+            ? `${exit.value.receipt}:${exit.value.operation.status}`
+            : failReason(exit);
 
-        const exact = yield* Effect.forkScoped(
-          harness.executor.execute({
-            ...request,
+        holdMismatchedPeek = true;
+        const staleCaller = yield* Effect.forkScoped(harness.executor.execute(mismatchedRequest));
+        yield* Deferred.await(mismatchedPeeked);
+        const applied = yield* harness.executor.execute(exactRequest);
+        assert.strictEqual(applied.operation.status, "applied");
+
+        nextRead = "exact";
+        const retryDuringRead = yield* Effect.forkScoped(harness.executor.execute(exactRequest));
+        const row = yield* Deferred.await(exactRead);
+        assert.strictEqual(row.opId, applied.operation.opId);
+        assert.strictEqual(row.status, "applied");
+
+        nextRead = "mismatch";
+        yield* Deferred.succeed(allowMismatchedAdmission, undefined);
+        yield* Deferred.await(mismatchedOwnerReading);
+        yield* Deferred.succeed(deliverExact, undefined);
+        const duringReadExit = yield* Fiber.await(retryDuringRead);
+        const beforeReadExit = yield* Effect.exit(harness.executor.execute(exactRequest));
+        yield* Deferred.succeed(allowMismatchedRead, undefined);
+
+        const staleExit = yield* Fiber.await(staleCaller);
+        const refreshedPeek = yield* harness.reviews.peek(refreshedReview.reviewId, reviewContext);
+        const finalRetryExit = yield* Effect.exit(harness.executor.execute(exactRequest));
+
+        assert.deepStrictEqual(
+          {
+            duringRead: describeOutcome(duringReadExit),
+            beforeRead: describeOutcome(beforeReadExit),
+            staleOutcome: describeOutcome(staleExit),
+            refreshedClaimedBy: refreshedPeek.claimedByRequestId,
+            finalRetry: describeOutcome(finalRetryExit),
+          },
+          {
+            duringRead: "existing:applied",
+            beforeRead: "existing:applied",
+            staleOutcome: "request-conflict",
+            refreshedClaimedBy: null,
+            finalRetry: "existing:applied",
+          },
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "answers busy on a miss under contention without spending the review, and exact retry answers existing:applied (R-60)",
+    () =>
+      Effect.gen(function* () {
+        const reviewContext = {
+          environmentId: ENV_ID,
+          sessionId: SESSION_1,
+          authority: "ordinary" as const,
+          scopes: FULL_SCOPES,
+          operationClass: "filesystem" as const,
+        };
+        const describeOutcome = (
+          exit: Exit.Exit<
+            Executor.SkillOperationExecuteResult,
+            Executor.SkillOperationExecutorError
+          >,
+        ) =>
+          Exit.isSuccess(exit)
+            ? `${exit.value.receipt}:${exit.value.operation.status}`
+            : failReason(exit);
+
+        for (const contentionCut of ["early-busy", "late-busy"] as const) {
+          const cutScheduler = makeProbeScheduler();
+          let callerFiberId: number | undefined;
+          let watchForMiss = false;
+          const tracer = Tracer.make({
+            span: Tracer.nativeTracer.span,
+            context(primitive, fiber) {
+              const next = primitive["~effect/Effect/evaluate"](fiber);
+              if (
+                watchForMiss &&
+                fiber.id === callerFiberId &&
+                typeof next === "object" &&
+                next !== null &&
+                "_tag" in next &&
+                next._tag === "Success" &&
+                "value" in next &&
+                next.value === null
+              ) {
+                watchForMiss = false;
+                cutScheduler.armNextYield(fiber.id);
+              }
+              return next;
+            },
+          });
+
+          const requestId = SkillOperationRequestId.make(`req-r60-${contentionCut}`);
+          const startedPrepare = Deferred.makeUnsafe<void>();
+          const releasePrepare = yield* makeGate();
+          const unrelatedAtSeal = Deferred.makeUnsafe<void>();
+          const releaseUnrelated = yield* makeGate();
+          const nextUnrelatedAtSeal = Deferred.makeUnsafe<void>();
+          const releaseNextUnrelated = yield* makeGate();
+          let reads = 0;
+          let claimCallsForExact = 0;
+
+          const harness = yield* makeHarness({
+            wrapJournal: (journal) => ({
+              ...journal,
+              findByRequest: (sessionId, key) => {
+                const read = journal.findByRequest(sessionId, key);
+                if (key !== requestId) {
+                  return read;
+                }
+                reads += 1;
+                if (reads !== (contentionCut === "early-busy" ? 2 : 3)) {
+                  return read;
+                }
+                return read.pipe(
+                  Effect.tap((row) =>
+                    Effect.sync(() => {
+                      assert.isUndefined(row);
+                      watchForMiss = true;
+                    }),
+                  ),
+                );
+              },
+            }),
+            wrapReviews: (reviews) => ({
+              ...reviews,
+              claim: (reviewId, key, context) =>
+                Effect.suspend(() => {
+                  if (key === requestId) {
+                    claimCallsForExact += 1;
+                  }
+                  return reviews.claim(reviewId, key, context);
+                }),
+            }),
+          });
+          yield* harness.executor.classifyOnStart();
+          const exactReview = yield* issueReview(harness.reviews);
+          const unrelatedReview = yield* issueReview(harness.reviews);
+          const nextUnrelatedReview = yield* issueReview(harness.reviews);
+          const exactRequest: Executor.SkillOperationExecuteRequest = {
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: exactReview.reviewId,
+            requestId,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          };
+          const startUnrelated = Effect.forkScoped(
+            harness.executor.execute({
+              session: ordinarySession(),
+              environmentId: ENV_ID,
+              reviewId: unrelatedReview.reviewId,
+              requestId: SkillOperationRequestId.make(`req-r60-unrelated-${contentionCut}`),
+              operationClass: "filesystem",
+              direction: "forward",
+              seal: () =>
+                Deferred.succeed(unrelatedAtSeal, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseUnrelated)),
+                  Effect.as(makeSimplePlan()),
+                ),
+            }),
+            { startImmediately: true },
+          );
+
+          if (contentionCut === "early-busy") {
+            yield* startUnrelated;
+            yield* Deferred.await(unrelatedAtSeal);
+          }
+
+          const caller = yield* Effect.forkScoped(
+            Effect.withFiber((fiber) => {
+              callerFiberId = fiber.id;
+              return harness.executor.execute(
+                contentionCut === "early-busy"
+                  ? exactRequest
+                  : {
+                      ...exactRequest,
+                      prepare: () =>
+                        Deferred.succeed(startedPrepare, undefined).pipe(
+                          Effect.andThen(Deferred.await(releasePrepare)),
+                        ),
+                    },
+              );
+            }).pipe(
+              Effect.provideService(Tracer.Tracer, tracer),
+              Effect.provideService(Scheduler.Scheduler, cutScheduler.scheduler),
+            ),
+            { startImmediately: true },
+          );
+          yield* Effect.addFinalizer(() => cutScheduler.release);
+
+          if (contentionCut === "late-busy") {
+            yield* Deferred.await(startedPrepare);
+            yield* startUnrelated;
+            yield* Deferred.await(unrelatedAtSeal);
+            yield* Deferred.succeed(releasePrepare, undefined);
+          }
+
+          const paused = yield* Effect.raceFirst(
+            Deferred.await(cutScheduler.paused).pipe(Effect.as(true)),
+            Fiber.await(caller).pipe(Effect.as(false)),
+          );
+          assert.isTrue(paused, `caller exited before miss cut for ${contentionCut}`);
+          yield* Deferred.succeed(releaseUnrelated, undefined);
+
+          const unrelatedReplay = yield* harness.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: unrelatedReview.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r60-unrelated-${contentionCut}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          });
+          assert.strictEqual(unrelatedReplay.operation.status, "applied");
+
+          const applied = yield* harness.executor.execute(exactRequest);
+          assert.strictEqual(applied.receipt, "reserved");
+          assert.strictEqual(applied.operation.status, "applied");
+          const claimsBeforeResume = claimCallsForExact;
+
+          if (contentionCut === "early-busy") {
+            yield* Effect.forkScoped(
+              harness.executor.execute({
+                session: ordinarySession(),
+                environmentId: ENV_ID,
+                reviewId: nextUnrelatedReview.reviewId,
+                requestId: SkillOperationRequestId.make("req-r60-next-unrelated"),
+                operationClass: "filesystem",
+                direction: "forward",
+                seal: () =>
+                  Deferred.succeed(nextUnrelatedAtSeal, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseNextUnrelated)),
+                    Effect.as(makeSimplePlan()),
+                  ),
+              }),
+              { startImmediately: true },
+            );
+            yield* Deferred.await(nextUnrelatedAtSeal);
+          }
+
+          yield* cutScheduler.release;
+          const busyExit = yield* Fiber.await(caller);
+          yield* Deferred.succeed(releaseNextUnrelated, undefined);
+          const retryExit = yield* Effect.exit(harness.executor.execute(exactRequest));
+
+          assert.deepStrictEqual(
+            {
+              contentionCut,
+              busyOutcome: describeOutcome(busyExit),
+              extraClaimsFromBusyCaller: claimCallsForExact - claimsBeforeResume,
+              retryOutcome: describeOutcome(retryExit),
+            },
+            {
+              contentionCut,
+              busyOutcome: "busy",
+              extraClaimsFromBusyCaller: 0,
+              retryOutcome: "existing:applied",
+            },
+          );
+        }
+
+        // Different-key contender appearing during a caller's miss answers `busy` with the
+        // waiting caller's review unspent; retrying after the contender finishes applies cleanly.
+        const missRead = Deferred.makeUnsafe<void>();
+        const deliverMiss = yield* makeGate();
+        const contenderAtSeal = Deferred.makeUnsafe<void>();
+        const releaseContender = yield* makeGate();
+        const waitingRequestId = SkillOperationRequestId.make("req-r60-different-across-read");
+        let waitingReads = 0;
+
+        const harnessContended = yield* makeHarness({
+          wrapJournal: (journal) => ({
+            ...journal,
+            findByRequest: (sessionId, key) => {
+              const read = journal.findByRequest(sessionId, key);
+              if (key !== waitingRequestId) {
+                return read;
+              }
+              waitingReads += 1;
+              if (waitingReads !== 1) {
+                return read;
+              }
+              return read.pipe(
+                Effect.tap((row) =>
+                  Effect.sync(() => {
+                    assert.isUndefined(row);
+                  }),
+                ),
+                Effect.tap(() => Deferred.succeed(missRead, undefined)),
+                Effect.tap(() => Deferred.await(deliverMiss)),
+              );
+            },
+          }),
+        });
+        yield* harnessContended.executor.classifyOnStart();
+        const waitingReview = yield* issueReview(harnessContended.reviews);
+        const contenderReview = yield* issueReview(harnessContended.reviews);
+        const waitingRequest: Executor.SkillOperationExecuteRequest = {
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: waitingReview.reviewId,
+          requestId: waitingRequestId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () => Effect.succeed(makeSimplePlan()),
+        };
+
+        const waitingCaller = yield* Effect.forkScoped(
+          harnessContended.executor.execute(waitingRequest),
+        );
+        yield* Deferred.await(missRead);
+        const contenderCaller = yield* Effect.forkScoped(
+          harnessContended.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: contenderReview.reviewId,
+            requestId: SkillOperationRequestId.make("req-r60-contender"),
+            operationClass: "filesystem",
+            direction: "forward",
             seal: () =>
-              Deferred.succeed(exactAtSeal, undefined).pipe(
-                Effect.andThen(Deferred.await(releaseExact)),
+              Deferred.succeed(contenderAtSeal, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseContender)),
                 Effect.as(makeSimplePlan()),
               ),
           }),
         );
-        yield* Deferred.await(exactAtSeal);
-        yield* Deferred.succeed(releaseRead, undefined);
-        yield* Deferred.succeed(releaseExact, undefined);
+        yield* Deferred.await(contenderAtSeal);
+        yield* Deferred.succeed(deliverMiss, undefined);
 
-        const exactResult = yield* Fiber.join(exact);
-        const duplicateResult = yield* Fiber.join(duplicate);
-        assert.strictEqual(exactResult.receipt, "reserved");
-        assert.strictEqual(exactResult.operation.status, "applied");
-        assert.strictEqual(duplicateResult.receipt, "existing");
-        assert.strictEqual(duplicateResult.operation.status, "applied");
+        const waitingBusyExit = yield* Fiber.await(waitingCaller);
+        const waitingPeek = yield* harnessContended.reviews.peek(
+          waitingReview.reviewId,
+          reviewContext,
+        );
+        assert.strictEqual(describeOutcome(waitingBusyExit), "busy");
+        assert.isNull(waitingPeek.claimedByRequestId);
+        assert.isUndefined(
+          yield* harnessContended.journal.findByRequest(SESSION_1, waitingRequestId),
+        );
+
+        yield* Deferred.succeed(releaseContender, undefined);
+        assert.strictEqual(
+          describeOutcome(yield* Fiber.await(contenderCaller)),
+          "reserved:applied",
+        );
+        const retryApplied = yield* harnessContended.executor.execute(waitingRequest);
+        assert.strictEqual(retryApplied.receipt, "reserved");
+        assert.strictEqual(retryApplied.operation.status, "applied");
       }).pipe(Effect.provide(runLayer)),
   );
 

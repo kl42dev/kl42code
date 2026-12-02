@@ -145,10 +145,9 @@ type ActiveOperationOwner = {
 };
 
 type ActiveOwnerMatch =
-  | { readonly kind: "none" }
-  | { readonly kind: "other-key" }
-  | { readonly kind: "conflict" }
-  | { readonly kind: "same-key"; readonly owner: ActiveOperationOwner };
+  | { readonly kind: "empty" }
+  | { readonly kind: "occupied" }
+  | { readonly kind: "exact"; readonly owner: ActiveOperationOwner };
 
 type AdmissionDecision =
   | { readonly kind: "busy" }
@@ -339,7 +338,6 @@ const make = Effect.gen(function* () {
 
   let stopping = false;
   let activeOwner: ActiveOperationOwner | null = null;
-  let slotEpoch = 0;
 
   const isOpen = (): boolean => !stopping && startup.currentSync() === "ready";
 
@@ -351,15 +349,15 @@ const make = Effect.gen(function* () {
   const matchActiveOwner = (context: ExecutionRequestContext): ActiveOwnerMatch => {
     const owner = activeOwner;
     if (owner === null) {
-      return { kind: "none" };
+      return { kind: "empty" };
     }
-    if (owner.requestKey !== context.requestKey) {
-      return { kind: "other-key" };
+    if (
+      owner.requestKey === context.requestKey &&
+      isSameReplayIdentity(owner.identity, context.identity)
+    ) {
+      return { kind: "exact", owner };
     }
-    if (!isSameReplayIdentity(owner.identity, context.identity)) {
-      return { kind: "conflict" };
-    }
-    return { kind: "same-key", owner };
+    return { kind: "occupied" };
   };
 
   const failUnavailableWhenStopping = <A>(effect: Effect.Effect<A, SkillOperationExecutorError>) =>
@@ -621,37 +619,30 @@ const make = Effect.gen(function* () {
     );
 
   const resolveExisting = Effect.fnUntraced(function* (context: ExecutionRequestContext) {
-    while (true) {
-      const matchBeforeRead = matchActiveOwner(context);
-      if (matchBeforeRead.kind === "conflict") {
-        return yield* executorError("request-conflict");
-      }
-      if (matchBeforeRead.kind === "same-key") {
-        return yield* awaitOwner(matchBeforeRead.owner, false);
-      }
+    const activeMatch = matchActiveOwner(context);
+    if (activeMatch.kind === "exact") {
+      return yield* awaitOwner(activeMatch.owner, false);
+    }
 
-      const epochBeforeRead = slotEpoch;
-      const existing = yield* findOperationByRequest(context.request);
-
-      const matchAfterRead = matchActiveOwner(context);
-      if (matchAfterRead.kind === "conflict") {
-        return yield* executorError("request-conflict");
+    const existing = yield* findOperationByRequest(context.request);
+    if (existing === undefined) {
+      return null;
+    }
+    if (!matchesReplayIdentity(existing, context.identity)) {
+      return yield* executorError("request-conflict");
+    }
+    if (existing.status === "pending") {
+      const liveMatch = matchActiveOwner(context);
+      if (liveMatch.kind === "exact") {
+        return yield* awaitOwner(liveMatch.owner, false);
       }
-      if (matchAfterRead.kind === "same-key") {
-        return yield* awaitOwner(matchAfterRead.owner, false);
-      }
-
-      if (
-        slotEpoch !== epochBeforeRead &&
-        (existing === undefined || existing.status === "pending")
-      ) {
-        continue;
-      }
-      if (existing === undefined) {
+      const refreshed = yield* findOperationByRequest(context.request);
+      if (refreshed === undefined) {
         return null;
       }
-      return yield* replayExistingOperation(existing, context.identity);
+      return yield* replayExistingOperation(refreshed, context.identity);
     }
+    return asExistingResult(existing);
   });
 
   const runOwner = (
@@ -775,13 +766,10 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<AdmissionDecision, SkillOperationExecutorError> =>
     Effect.withFiber((parent): Effect.Effect<AdmissionDecision, SkillOperationExecutorError> => {
       const existingMatch = matchActiveOwner(context);
-      if (existingMatch.kind === "other-key") {
+      if (existingMatch.kind === "occupied") {
         return Effect.succeed({ kind: "busy" } as const);
       }
-      if (existingMatch.kind === "conflict") {
-        return Effect.fail(executorError("request-conflict"));
-      }
-      if (existingMatch.kind === "same-key") {
+      if (existingMatch.kind === "exact") {
         return Effect.succeed({ kind: "joined", owner: existingMatch.owner } as const);
       }
       if (!isOpen()) {
@@ -841,7 +829,6 @@ const make = Effect.gen(function* () {
       });
 
       activeOwner = nextOwner;
-      slotEpoch += 1;
       const fiber = Effect.runForkWith(parent.context)(runForkedOwner);
       registerOwnerFiber(fiber);
       return Effect.succeed({ kind: "started", owner: nextOwner } as const);
@@ -853,6 +840,14 @@ const make = Effect.gen(function* () {
       return null;
     }
     return yield* awaitOwner(decision.owner, decision.kind === "started");
+  });
+
+  const resolveOccupiedSlot = Effect.fnUntraced(function* (context: ExecutionRequestContext) {
+    const recovered = yield* resolveExisting(context);
+    if (recovered !== null) {
+      return recovered;
+    }
+    return yield* executorError("busy");
   });
 
   const execute = Effect.fn("SkillOperationExecutor.execute")(function* (
@@ -882,20 +877,7 @@ const make = Effect.gen(function* () {
     }
 
     if (activeOwner !== null) {
-      const recovered = yield* resolveExisting(context);
-      if (recovered !== null) {
-        return recovered;
-      }
-      const busyMatch = matchActiveOwner(context);
-      if (busyMatch.kind === "conflict") {
-        return yield* executorError("request-conflict");
-      }
-      if (busyMatch.kind === "same-key") {
-        return yield* awaitOwner(busyMatch.owner, false);
-      }
-      if (busyMatch.kind === "other-key") {
-        return yield* executorError("busy");
-      }
+      return yield* resolveOccupiedSlot(context);
     }
 
     if (request.prepare) {
@@ -910,18 +892,7 @@ const make = Effect.gen(function* () {
     if (admitted !== null) {
       return admitted;
     }
-    const recovered = yield* resolveExisting(context);
-    if (recovered !== null) {
-      return recovered;
-    }
-    const afterBusyMatch = matchActiveOwner(context);
-    if (afterBusyMatch.kind === "conflict") {
-      return yield* executorError("request-conflict");
-    }
-    if (afterBusyMatch.kind === "same-key") {
-      return yield* awaitOwner(afterBusyMatch.owner, false);
-    }
-    return yield* executorError("busy");
+    return yield* resolveOccupiedSlot(context);
   });
 
   const stop = Effect.fn("SkillOperationExecutor.stop")(function* () {
