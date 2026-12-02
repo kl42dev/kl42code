@@ -2200,8 +2200,9 @@ describe("Skills Local revision details", () => {
     await h.when(({ detail }) => detail?.kind === "error");
     expect(shortcut()).toBeNull();
 
-    adapter.openPackageTools(local);
+    adapter.openPackageTools(adapter.getSnapshot().rows[1]!.ref);
     adapter.closePackageTools();
+    expect(shortcut()?.revisionId).toBe(older);
     adapter.setContext({
       ...context,
       environmentId: linked,
