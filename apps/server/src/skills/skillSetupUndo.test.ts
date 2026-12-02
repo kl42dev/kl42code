@@ -9,12 +9,15 @@ import {
   SkillOperationTargetIdentity,
 } from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 
+import * as Worker from "./SkillMutationWorker.ts";
 import type { SkillJournalOperation } from "./SkillOperationObservation.ts";
 import {
   applyFreshSetup,
   isSupportedPosixHost,
   makeSetupHarness,
+  makeSqlFailure,
   ordinarySession,
   PRIMARY_PROJECT_ID,
   PRIMARY_SESSION_ID,
@@ -403,6 +406,266 @@ describe("skillSetupUndo", () => {
           includePaths: true,
         });
         assert.isNull(originalAfterRace?.undoneByOpId);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "completes a partial Undo by subtracting proved durable absence prefixes while refusing ambiguous disappearance and repair-required inverses (R-57)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+        const registeredDestination = {
+          kind: "registered",
+          projectId: PRIMARY_PROJECT_ID,
+        } as const;
+
+        // 1. Late obstruction causes partial Undo (2/4 done); clearing the obstruction allows finishing the remaining 2 steps.
+        let injectObstruction = false;
+        let obstructedRepository = "";
+        const partialRaceFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapWorker: (base) => ({
+            ...base,
+            removeSetupDirectory: (proof, target, expected) => {
+              if (injectObstruction && target === "agents-skills") {
+                injectObstruction = false;
+                NodeFS.writeFileSync(`${obstructedRepository}/.agents/skills/blocker.txt`, "block");
+              }
+              return base.removeSetupDirectory(proof, target, expected);
+            },
+          }),
+        });
+        obstructedRepository = partialRaceFixture.repository;
+
+        const { applied: originalSetup } = yield* applyFreshSetup(partialRaceFixture, {
+          session,
+          destination: registeredDestination,
+          includeClaudeAlias: true,
+          requestId: "req-r57-setup-1",
+        });
+        const firstUndoPreview = yield* partialRaceFixture.setup.previewUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: originalSetup.operation.opId,
+        });
+        assert.strictEqual(firstUndoPreview.status, "ready");
+        if (firstUndoPreview.status !== "ready") return;
+
+        injectObstruction = true;
+        const firstUndoResult = yield* partialRaceFixture.setup.applyUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: firstUndoPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r57-undo-1"),
+        });
+        assert.strictEqual(firstUndoResult.operation.status, "partial");
+
+        // While the obstruction remains, re-previewing the original refuses directory-not-empty (not ownership-removed).
+        assert.deepStrictEqual(
+          yield* partialRaceFixture.setup.previewUndoSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            opId: originalSetup.operation.opId,
+          }),
+          { status: "refused", reason: "directory-not-empty" },
+        );
+
+        // Clearing the obstruction makes the remainder reviewable and completable.
+        NodeFS.unlinkSync(
+          partialRaceFixture.path.join(
+            partialRaceFixture.repository,
+            ".agents",
+            "skills",
+            "blocker.txt",
+          ),
+        );
+        const remainderPreview = yield* partialRaceFixture.setup.previewUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: originalSetup.operation.opId,
+        });
+        assert.strictEqual(remainderPreview.status, "ready");
+        if (remainderPreview.status !== "ready") return;
+        assert.deepStrictEqual(remainderPreview.steps, ["remove-agents-skills", "remove-agents"]);
+
+        const remainderResult = yield* partialRaceFixture.setup.applyUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: remainderPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r57-undo-2"),
+        });
+        assert.strictEqual(remainderResult.operation.status, "applied");
+        assert.isFalse(
+          NodeFS.existsSync(partialRaceFixture.path.join(partialRaceFixture.repository, ".agents")),
+        );
+        const originalAfterCompletion = yield* partialRaceFixture.journal.findById(
+          originalSetup.operation.opId,
+          { includePaths: true },
+        );
+        assert.strictEqual(originalAfterCompletion?.undoneByOpId, remainderResult.operation.opId);
+        assert.deepStrictEqual(
+          yield* partialRaceFixture.setup.previewUndoSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            opId: originalSetup.operation.opId,
+          }),
+          { status: "refused", reason: "already-undone" },
+        );
+
+        // 2. Startup-settled partial inverse after crash (1/4 done) -> remaining 3 steps reviewable and completable.
+        const restartBaseFixture = yield* makeSetupHarness({ initGit: true });
+        const { applied: restartOriginal } = yield* applyFreshSetup(restartBaseFixture, {
+          session,
+          destination: registeredDestination,
+          includeClaudeAlias: true,
+          requestId: "req-r57-restart-setup",
+        });
+
+        const undoCrashFixture = yield* makeSetupHarness({
+          root: restartBaseFixture.root,
+          home: restartBaseFixture.home,
+          repository: restartBaseFixture.repository,
+          baseDir: restartBaseFixture.baseDir,
+          dbPath: restartBaseFixture.dbPath,
+          wrapJournal: (base) => ({
+            ...base,
+            finish: () => Effect.fail(makeSqlFailure("crash before undo finish")),
+          }),
+          wrapWorker: (base) => {
+            let removedCount = 0;
+            return {
+              ...base,
+              removeSetupClaudeAlias: (proof, claudeParent, expected) => {
+                removedCount += 1;
+                return base.removeSetupClaudeAlias(proof, claudeParent, expected);
+              },
+              removeSetupDirectory: (proof, target, expected) =>
+                removedCount >= 1
+                  ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                  : base.removeSetupDirectory(proof, target, expected),
+            };
+          },
+        });
+        const crashUndoPreview = yield* undoCrashFixture.setup.previewUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: restartOriginal.operation.opId,
+        });
+        assert.strictEqual(crashUndoPreview.status, "ready");
+        if (crashUndoPreview.status !== "ready") return;
+        const crashExit = yield* Effect.exit(
+          undoCrashFixture.setup.applyUndoSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            reviewId: crashUndoPreview.reviewId,
+            requestId: SkillOperationRequestId.make("req-r57-restart-undo-1"),
+          }),
+        );
+        assert.isTrue(Exit.isFailure(crashExit));
+
+        const restartedFixture = yield* makeSetupHarness({
+          root: restartBaseFixture.root,
+          home: restartBaseFixture.home,
+          repository: restartBaseFixture.repository,
+          baseDir: restartBaseFixture.baseDir,
+          dbPath: restartBaseFixture.dbPath,
+          skipStart: true,
+        });
+        const startReport = yield* restartedFixture.startup.classifyOnStart();
+        assert.strictEqual(startReport.readiness, "ready");
+        assert.strictEqual(startReport.outcomes[0]?.status, "partial");
+
+        // If a previously removed component reappears on disk (drift), refuse as changed instead of silently continuing.
+        NodeFS.symlinkSync(
+          "../.agents/skills",
+          restartedFixture.path.join(restartedFixture.repository, ".claude", "skills"),
+        );
+        assert.deepStrictEqual(
+          yield* restartedFixture.setup.previewUndoSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            opId: restartOriginal.operation.opId,
+          }),
+          { status: "refused", reason: "changed" },
+        );
+        NodeFS.unlinkSync(
+          restartedFixture.path.join(restartedFixture.repository, ".claude", "skills"),
+        );
+
+        const afterRestartPreview = yield* restartedFixture.setup.previewUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: restartOriginal.operation.opId,
+        });
+        assert.strictEqual(afterRestartPreview.status, "ready");
+        if (afterRestartPreview.status !== "ready") return;
+        assert.deepStrictEqual(afterRestartPreview.steps, [
+          "remove-claude",
+          "remove-agents-skills",
+          "remove-agents",
+        ]);
+
+        const afterRestartUndo = yield* restartedFixture.setup.applyUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: afterRestartPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r57-restart-undo-2"),
+        });
+        assert.strictEqual(afterRestartUndo.operation.status, "applied");
+        assert.isFalse(
+          NodeFS.existsSync(restartedFixture.path.join(restartedFixture.repository, ".claude")),
+        );
+        assert.isFalse(
+          NodeFS.existsSync(restartedFixture.path.join(restartedFixture.repository, ".agents")),
+        );
+
+        // 3. Prior inverse in repair-required blocks new Undo (never subtracts unproved/ambiguous disappearance).
+        const repairFixture = yield* makeSetupHarness({ initGit: true });
+        const { applied: repairOriginal } = yield* applyFreshSetup(repairFixture, {
+          session,
+          destination: registeredDestination,
+          includeClaudeAlias: true,
+          requestId: "req-r57-repair-setup",
+        });
+        const repairUndoFixture = yield* makeSetupHarness({
+          root: repairFixture.root,
+          home: repairFixture.home,
+          repository: repairFixture.repository,
+          baseDir: repairFixture.baseDir,
+          dbPath: repairFixture.dbPath,
+          wrapWorker: (base) => ({
+            ...base,
+            removeSetupClaudeAlias: (proof, claudeParent, expected) =>
+              Effect.andThen(
+                base.removeSetupClaudeAlias(proof, claudeParent, expected),
+                Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" })),
+              ),
+          }),
+        });
+        const repairUndoPreview = yield* repairUndoFixture.setup.previewUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: repairOriginal.operation.opId,
+        });
+        assert.strictEqual(repairUndoPreview.status, "ready");
+        if (repairUndoPreview.status !== "ready") return;
+        const repairUndoResult = yield* repairUndoFixture.setup.applyUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: repairUndoPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r57-repair-undo"),
+        });
+        assert.strictEqual(repairUndoResult.operation.status, "repair-required");
+
+        assert.deepStrictEqual(
+          yield* repairUndoFixture.setup.previewUndoSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            opId: repairOriginal.operation.opId,
+          }),
+          { status: "refused", reason: "undo-unavailable" },
+        );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

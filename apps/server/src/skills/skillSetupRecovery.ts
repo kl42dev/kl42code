@@ -129,6 +129,7 @@ export type SetupUndoPlan = typeof SetupUndoPlanSchema.Type;
 const SetupPersistedPlanSchema = Schema.Union([SetupForwardPlanSchema, SetupUndoPlanSchema]);
 const decodeSetupPersistedPlanUnknown = Schema.decodeUnknownOption(SetupPersistedPlanSchema);
 const decodeSetupForwardPlanUnknown = Schema.decodeUnknownOption(SetupForwardPlanSchema);
+const decodeSetupUndoPlanUnknown = Schema.decodeUnknownOption(SetupUndoPlanSchema);
 
 function decodeSetupPersistedPlan(value: unknown) {
   return decodeSetupPersistedPlanUnknown(value, STRICT_SCHEMA);
@@ -136,6 +137,10 @@ function decodeSetupPersistedPlan(value: unknown) {
 
 export function decodeSetupForwardPlan(value: unknown) {
   return decodeSetupForwardPlanUnknown(value, STRICT_SCHEMA);
+}
+
+export function decodeSetupUndoPlan(value: unknown) {
+  return decodeSetupUndoPlanUnknown(value, STRICT_SCHEMA);
 }
 
 export function sha256Hex(input: string): string {
@@ -156,7 +161,7 @@ export function parseIdentity(identity: SerializedIdentity): SkillTreeIdentity {
   };
 }
 
-function sameSerializedIdentity(
+export function sameSerializedIdentity(
   left: SerializedIdentity | null,
   right: SerializedIdentity | null,
 ): boolean {
