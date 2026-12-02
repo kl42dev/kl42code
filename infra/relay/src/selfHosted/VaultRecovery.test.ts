@@ -5,10 +5,17 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Statement from "effect/sql/Statement";
 
 import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
+import * as LocalAuth from "./LocalAuth.ts";
+import { encodeVaultRing } from "./vaultKeyFiles.ts";
 import * as VaultRecovery from "./VaultRecovery.ts";
 import * as VaultState from "./VaultState.ts";
 import { openVaultItem, sealVaultItem, sealVaultCanary } from "./vaultCrypto.ts";
@@ -557,6 +564,7 @@ function independentItem(
   key: NodeCrypto.KeyObject,
   metadata = JSON.stringify(metadataFixture),
   values = JSON.stringify(valueFixture),
+  coordinates = itemCoordinates,
 ) {
   const dek = NodeCrypto.createSecretKey(Buffer.alloc(32, 13));
   function seal(
@@ -573,8 +581,9 @@ function independentItem(
       bytes: Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]),
     };
   }
-  const scope = [itemCoordinates.spaceId, itemCoordinates.itemId, itemCoordinates.version] as const;
-  const wrap = seal(key, dek.export(), ["t3-vault-dek/v1", ...scope, keyId], 1);
+  const { spaceId, itemId, version, kekId } = coordinates;
+  const scope = [spaceId, itemId, version] as const;
+  const wrap = seal(key, dek.export(), ["t3-vault-dek/v1", ...scope, kekId], 1);
   const meta = seal(
     dek,
     metadata === "INVALID_UTF8" ? Buffer.from([255]) : Buffer.from(metadata),
@@ -583,7 +592,7 @@ function independentItem(
   );
   const value = seal(dek, Buffer.from(values), ["t3-vault/v1", ...scope, "value"], 3);
   return {
-    ...itemCoordinates,
+    ...coordinates,
     dekNonce: wrap.nonce,
     wrappedDek: wrap.bytes,
     metaNonce: meta.nonce,
@@ -602,9 +611,26 @@ function badTag(bytes: Uint8Array) {
 describe("authenticated item envelope decision", () => {
   const key = NodeCrypto.createSecretKey(Buffer.alloc(32, 14));
   const envelope = independentItem(key);
+  const {
+    valueNonce: _valueNonce,
+    valueCiphertext: _valueCiphertext,
+    ...metadataEnvelope
+  } = envelope;
   const fields = metadataFixture.fields;
   it.each([
     { name: "valid full envelope", envelope, mode: "full", expected: undefined },
+    {
+      name: "metadata without value columns",
+      envelope: metadataEnvelope,
+      mode: "metadata",
+      expected: undefined,
+    },
+    {
+      name: "full open requires value columns",
+      envelope: metadataEnvelope,
+      mode: "full",
+      expected: "row_format",
+    },
     {
       name: "metadata never opens bad value",
       envelope: { ...envelope, valueCiphertext: badTag(envelope.valueCiphertext) },
@@ -803,3 +829,679 @@ describe("authenticated item envelope decision", () => {
     expect(openVaultItem(first.envelope, key, "full").ok).toBe(true);
   });
 });
+
+const operatorLabel = "fixture-operator";
+const recoveryTarget = { database: "isolated_fixture", role: "fixture_owner" };
+
+// This substitutes only the PostgreSQL catalog proof. Database.test.ts exercises the real login.
+const asQuarantine = <A, E, R>(effect: Effect.Effect<A, E, R>, transform?: Statement.Transformer) =>
+  Effect.gen(function* () {
+    const { $client: sql } = yield* RelayDb.RelayDb;
+    return yield* effect.pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement, ...args) => {
+        if (statement.compile()[0].trim() === Database.quarantineProofSql.trim()) {
+          return Effect.succeed(sql`
+            SELECT ${recoveryTarget.database}::text AS database, ${recoveryTarget.role}::text AS role,
+              true AS "maintenanceOwner", false AS "ownsOtherDatabase",
+              false AS "publicConnect", false AS "otherLoginConnect",
+              false AS "otherConnections", false AS empty
+          `);
+        }
+        return transform?.(statement, ...args) ?? Effect.succeed(statement);
+      }),
+    );
+  });
+
+const newPassword = Redacted.make("test separately verified recovery passphrase");
+const noLongerUsedPassword = Redacted.make("test offline reset replacement passphrase");
+const recoveryOptions = { target: recoveryTarget, operatorLabel };
+const alternateSpaceId = "00000000-0000-4000-a000-000000000033";
+const archiveTeamId = "00000000-0000-4000-a000-000000000034";
+const discardedItemId = "00000000-0000-4000-a000-000000000035";
+const closingSpaceId = "00000000-0000-4000-a000-000000000036";
+const closingItemId = "00000000-0000-4000-a000-000000000037";
+
+const restore = Effect.fn("VaultRecoveryFixture.restore")(function* (keyed = false) {
+  const sql = yield* seedRestoredAuthority();
+  yield* sql`
+    INSERT INTO ws_connect_users (user_id, username, role, password_hash, state, enabled)
+    VALUES (${memberId}, 'verified-member', 'member', 'fixture-verifier', 'active', true),
+      (${omittedId}, 'omitted-member', 'member', 'fixture-verifier', 'active', true),
+      (${futureClosureId}, 'pending-member', 'member', NULL, 'pending', false)
+  `;
+  const [legacyTeam] = yield* sql<{
+    id: string;
+  }>`SELECT id FROM ws_connect_teams WHERE legacy_default`;
+  if (!legacyTeam) return yield* Effect.die("Missing fixture Team.");
+  yield* sql`
+    INSERT INTO ws_connect_team_members (team_id, user_id, role)
+    VALUES (${legacyTeam.id}, ${userId}, 'admin'), (${legacyTeam.id}, ${omittedId}, 'member')
+  `;
+  yield* sql`
+    INSERT INTO ws_connect_teams (id, name, archived_at)
+    VALUES (${archiveTeamId}, 'Archive fixture', statement_timestamp())
+  `;
+  yield* VaultRecovery.fenceRestoredAuthority();
+  const [state] = yield* sql<{
+    restore_incarnation: string;
+  }>`SELECT restore_incarnation FROM ws_vault_state`;
+  if (!state) return yield* Effect.die("Missing fixture state.");
+  const incarnation = state.restore_incarnation;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+  const planFile = path.join(directory, "plan.json");
+  const ringFile = path.join(directory, "ring.json");
+  const key = NodeCrypto.createSecretKey(Buffer.alloc(32, 7));
+  const historicalKey = NodeCrypto.createSecretKey(Buffer.alloc(32, 8));
+
+  if (keyed) {
+    for (const canary of [
+      sealVaultCanary(keyId, key),
+      sealVaultCanary(historicalKeyId, historicalKey),
+    ]) {
+      yield* sql`INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+        VALUES (${canary.keyId}, ${canary.nonce}, ${canary.ciphertext})`;
+    }
+    yield* sql`UPDATE ws_vault_state SET kek_generation = 2, active_kek_id = ${keyId}`;
+    yield* fs.writeFile(
+      ringFile,
+      encodeVaultRing({
+        generation: 2n,
+        activeKeyId: keyId,
+        keys: new Map([
+          [keyId, key],
+          [historicalKeyId, historicalKey],
+        ]),
+      }),
+      { mode: 0o600 },
+    );
+    yield* sql`INSERT INTO ws_vault_spaces (space_id, kind, owner_user_id)
+      VALUES (${spaceId}, 'private', ${userId}), (${alternateSpaceId}, 'private', ${omittedId})`;
+  }
+
+  const insertItem = Effect.fn("VaultRecoveryFixture.insertItem")(function* (
+    envelope: ReturnType<typeof independentItem>,
+  ) {
+    yield* sql`INSERT INTO ws_vault_item_ids (item_id) VALUES (${envelope.itemId})`;
+    yield* sql`
+      INSERT INTO ws_vault_items (item_id, space_id, version, kind, field_count, next_field_ordinal,
+        kek_id, dek_nonce, wrapped_dek, meta_nonce, meta_ciphertext, value_nonce, value_ciphertext)
+      VALUES (${envelope.itemId}, ${envelope.spaceId}, ${envelope.version}, 'password',
+        ${envelope.fieldCount}, 5, ${envelope.kekId}, ${envelope.dekNonce}, ${envelope.wrappedDek},
+        ${envelope.metaNonce}, ${envelope.metaCiphertext}, ${envelope.valueNonce}, ${envelope.valueCiphertext})
+    `;
+  });
+
+  const defaultPlan: VaultRecovery.VaultReconcilePlanV1 = {
+    version: 1,
+    restoreIncarnation: incarnation,
+    accounts: [adminEntry, memberEntry],
+    closedAccounts: [futureClosureId],
+    teams: [
+      { teamId: legacyTeam.id, archived: false, members: [adminEntry, memberEntry] },
+      { teamId: archiveTeamId, archived: true, members: [] },
+    ],
+    retainItems: keyed ? [retained] : [],
+  };
+  const writePlan = (plan: VaultRecovery.VaultReconcilePlanV1 = defaultPlan) =>
+    fs.writeFileString(planFile, JSON.stringify(plan), { mode: 0o600 });
+  const auth = yield* LocalAuth.LocalAuth;
+  const recover = (username: string) =>
+    asQuarantine(
+      VaultRecovery.recoverAccount({
+        ...recoveryOptions,
+        username,
+        password: newPassword,
+      }),
+    );
+  const reconcile = (confirmDigest?: string) =>
+    VaultRecovery.reconcile({ ...recoveryOptions, planFile, confirmDigest });
+  const apply = Effect.fn("VaultRecoveryFixture.apply")(function* () {
+    const { digest } = yield* asQuarantine(reconcile());
+    return yield* asQuarantine(reconcile(digest));
+  });
+  const exit = () =>
+    VaultRecovery.exitRecovery({
+      ...recoveryOptions,
+      liveFile: keyed ? ringFile : undefined,
+      signerFile: undefined,
+    });
+  const recoverTeam = (role: "admin" | "member") =>
+    asQuarantine(
+      VaultRecovery.recoverTeam({
+        ...recoveryOptions,
+        teamId: archiveTeamId,
+        username: "verified-member",
+        role,
+      }),
+    );
+  const receipts = sql`SELECT encode(evidence_digest, 'hex') AS digest,
+    reconciled_at::text AS reconciled_at, operator_label FROM ws_vault_recovery_receipts`;
+  const vaultActions = sql`SELECT action, subject_user_id, team_id
+    FROM ws_vault_audit_events ORDER BY event_id`;
+  const lifecycle = sql`SELECT lifecycle, authority_mode FROM ws_vault_state`;
+  return {
+    sql,
+    fs,
+    path,
+    directory,
+    planFile,
+    ringFile,
+    key,
+    historicalKey,
+    incarnation,
+    insertItem,
+    defaultPlan,
+    writePlan,
+    recover,
+    reconcile,
+    apply,
+    exit,
+    recoverTeam,
+    auth,
+    receipts,
+    vaultActions,
+    lifecycle,
+  };
+});
+
+const recoveryLayer = LocalAuth.layer.pipe(Layer.provideMerge(layer));
+
+const withRecovery = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(Effect.scoped, Effect.provide(recoveryLayer));
+
+it.effect(
+  "recovers both owner passwords, reconciles exact authority, and keeps item reservations",
+  () =>
+    withRecovery(
+      Effect.gen(function* () {
+        const fixture = yield* restore(true);
+        const { sql, key, incarnation, receipts, vaultActions, lifecycle } = fixture;
+        yield* fixture.insertItem(independentItem(key));
+        yield* fixture.insertItem(
+          independentItem(key, undefined, undefined, {
+            ...itemCoordinates,
+            spaceId: alternateSpaceId,
+            itemId: discardedItemId,
+          }),
+        );
+        yield* sql`INSERT INTO ws_vault_spaces (space_id, kind, owner_user_id)
+          VALUES (${closingSpaceId}, 'private', ${futureClosureId})`;
+        const closingItem = { spaceId: closingSpaceId, itemId: closingItemId, version: 2 };
+        yield* fixture.insertItem(
+          independentItem(key, undefined, undefined, {
+            ...itemCoordinates,
+            ...closingItem,
+          }),
+        );
+        yield* fixture.writePlan({
+          ...fixture.defaultPlan,
+          teams: [
+            { ...fixture.defaultPlan.teams[0]!, archived: true },
+            { teamId: archiveTeamId, archived: false, members: [adminEntry] },
+          ],
+          retainItems: [retained, closingItem],
+        });
+        expect((yield* Effect.result(asQuarantine(fixture.reconcile())))._tag).toBe("Failure");
+        expect((yield* Effect.result(fixture.recover("pending-member")))._tag).toBe("Failure");
+        yield* fixture.recover("historical-admin");
+        yield* fixture.recover("verified-member");
+        expect(
+          yield* sql`
+      SELECT user_id, admitted_incarnation, recovered_incarnation, auth_epoch::int
+      FROM ws_vault_accounts ORDER BY user_id
+    `,
+        ).toEqual([
+          {
+            user_id: userId,
+            admitted_incarnation: null,
+            recovered_incarnation: incarnation,
+            auth_epoch: 14,
+          },
+          {
+            user_id: memberId,
+            admitted_incarnation: null,
+            recovered_incarnation: incarnation,
+            auth_epoch: 2,
+          },
+        ]);
+        expect(yield* sql`SELECT 1 FROM ws_connect_sessions`).toEqual([]);
+        expect(yield* sql`SELECT 1 FROM ws_connect_invitations`).toEqual([]);
+        expect(
+          yield* Effect.result(
+            fixture.auth.login({ username: "verified-member", password: newPassword }),
+          ),
+        ).toMatchObject({ failure: { code: "invalid_credentials" } });
+
+        const preview = yield* asQuarantine(fixture.reconcile());
+        expect(preview).toMatchObject({
+          digest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/u),
+          applied: false,
+          counts: {
+            accounts: 2,
+            closedAccounts: 1,
+            disabledAccounts: 1,
+            retainItems: 2,
+            purgeItems: 1,
+            teams: 2,
+          },
+        });
+        expect(yield* receipts).toEqual([]);
+        expect(yield* sql`SELECT 1 FROM ws_vault_items`).toHaveLength(3);
+        const result = yield* asQuarantine(fixture.reconcile(preview.digest));
+        expect(result.applied).toBe(true);
+        const saved = yield* receipts;
+        expect(saved).toMatchObject([
+          { digest: preview.digest.slice(7), operator_label: operatorLabel },
+        ]);
+        expect(
+          yield* sql`
+      SELECT user_id, username, state, enabled, password_hash IS NULL AS hash_cleared, library_disposition
+      FROM ws_connect_users WHERE user_id IN (${omittedId}, ${futureClosureId}) ORDER BY user_id
+    `,
+        ).toEqual([
+          {
+            user_id: omittedId,
+            username: "omitted-member",
+            state: "active",
+            enabled: false,
+            hash_cleared: false,
+            library_disposition: null,
+          },
+          {
+            user_id: futureClosureId,
+            username: "pending-member",
+            state: "closed",
+            enabled: false,
+            hash_cleared: true,
+            library_disposition: "kept",
+          },
+        ]);
+        expect(yield* sql`SELECT item_id FROM ws_vault_items ORDER BY item_id`).toEqual([
+          { item_id: itemId },
+          { item_id: closingItemId },
+        ]);
+        expect(
+          yield* sql`SELECT legacy_default, archived_at IS NOT NULL AS archived
+        FROM ws_connect_teams ORDER BY legacy_default`,
+        ).toEqual([
+          { legacy_default: false, archived: false },
+          { legacy_default: true, archived: true },
+        ]);
+        expect(yield* sql`SELECT item_id FROM ws_vault_item_ids ORDER BY item_id`).toEqual([
+          { item_id: itemId },
+          { item_id: discardedItemId },
+          { item_id: closingItemId },
+        ]);
+        expect(yield* sql`SELECT space_id FROM ws_vault_spaces ORDER BY space_id`).toEqual([
+          { space_id: spaceId },
+          { space_id: alternateSpaceId },
+          { space_id: closingSpaceId },
+        ]);
+        yield* asQuarantine(fixture.reconcile(preview.digest));
+        expect(yield* receipts).toEqual(saved);
+        const events = yield* vaultActions;
+        expect(events.map(({ action }) => action)).toEqual([
+          "recovery_fence",
+          "recover_account",
+          "recover_account",
+          "recovery_reconcile",
+        ]);
+        expect(events.slice(1, 3).map(({ subject_user_id }) => subject_user_id)).toEqual([
+          userId,
+          memberId,
+        ]);
+
+        yield* asQuarantine(fixture.exit());
+        expect(yield* lifecycle).toEqual([{ lifecycle: "ready", authority_mode: "disabled" }]);
+        expect((yield* vaultActions).at(-1)?.action).toBe("recovery_exit");
+        for (const [username, role] of [
+          ["historical-admin", "admin"],
+          ["verified-member", "member"],
+        ] as const) {
+          expect(
+            (yield* fixture.auth.login({ username, password: newPassword })).account.role,
+          ).toBe(role);
+        }
+      }),
+    ),
+);
+
+it.effect(
+  "invalidates the receipt only for committed authority changes and exits verified keyless",
+  () =>
+    withRecovery(
+      Effect.gen(function* () {
+        const fixture = yield* restore();
+        yield* fixture.recover("historical-admin");
+        yield* fixture.recover("verified-member");
+        yield* fixture.recoverTeam("member");
+        // Match the recovered archived roster so that the later same-role repair is a no-op.
+        yield* fixture.writePlan({
+          ...fixture.defaultPlan,
+          teams: [
+            fixture.defaultPlan.teams[0]!,
+            { teamId: archiveTeamId, archived: true, members: [memberEntry] },
+          ],
+        });
+        yield* fixture.apply();
+        const saved = yield* fixture.receipts;
+        expect(
+          yield* Effect.result(
+            asQuarantine(
+              fixture.auth.resetAdminPassword(
+                {
+                  username: "verified-member",
+                  password: noLongerUsedPassword,
+                },
+                recoveryTarget,
+              ),
+            ),
+          ),
+        ).toMatchObject({ failure: { code: "admin_required" } });
+        yield* fixture.recoverTeam("member");
+        expect(yield* fixture.receipts).toEqual(saved);
+
+        yield* fixture.recoverTeam("admin");
+        expect(yield* fixture.receipts).toEqual([]);
+        expect(
+          yield* fixture.sql`SELECT archived_at IS NOT NULL AS archived FROM ws_connect_teams
+      WHERE id = ${archiveTeamId}`,
+        ).toEqual([{ archived: true }]);
+        expect((yield* fixture.vaultActions).at(-1)).toMatchObject({
+          action: "team_recover",
+          subject_user_id: memberId,
+          team_id: archiveTeamId,
+        });
+        expect(
+          yield* fixture.sql`SELECT actor_id, team_id, target_id FROM ws_connect_audit_events
+      WHERE action = 'membership.recover' ORDER BY occurred_at, id`,
+        ).toEqual([
+          { actor_id: null, team_id: archiveTeamId, target_id: memberId },
+          { actor_id: null, team_id: archiveTeamId, target_id: memberId },
+        ]);
+        expect((yield* Effect.result(asQuarantine(fixture.exit())))._tag).toBe("Failure");
+
+        yield* fixture.apply();
+        yield* fixture.recover("verified-member");
+        expect(yield* fixture.receipts).toEqual([]);
+        yield* fixture.apply();
+        const beforeReset = yield* fixture.vaultActions;
+        yield* asQuarantine(
+          fixture.auth.resetAdminPassword(
+            {
+              username: "historical-admin",
+              password: noLongerUsedPassword,
+            },
+            recoveryTarget,
+          ),
+        );
+        expect(yield* fixture.receipts).toEqual([]);
+        expect(yield* fixture.vaultActions).toEqual(beforeReset);
+        expect(
+          yield* fixture.sql`SELECT admitted_incarnation, recovered_incarnation
+      FROM ws_vault_accounts WHERE user_id = ${userId}`,
+        ).toEqual([{ admitted_incarnation: null, recovered_incarnation: null }]);
+        expect((yield* Effect.result(asQuarantine(fixture.reconcile())))._tag).toBe("Failure");
+        yield* fixture.recover("historical-admin");
+        yield* fixture.apply();
+        yield* asQuarantine(fixture.exit());
+        expect(yield* fixture.lifecycle).toEqual([
+          { lifecycle: "unprovisioned", authority_mode: "disabled" },
+        ]);
+      }),
+    ),
+);
+
+it.effect.each([
+  {
+    name: "old value tag",
+    corrupt: (envelope: ReturnType<typeof independentItem>) => ({
+      ...envelope,
+      valueCiphertext: badTag(envelope.valueCiphertext),
+    }),
+  },
+  { name: "wrong value id", values: '[{"id":"f_4","value":""}]' },
+  { name: "wrong value count", values: "[]" },
+  {
+    name: "wrong metadata count",
+    corrupt: (envelope: ReturnType<typeof independentItem>) => ({ ...envelope, fieldCount: 2 }),
+  },
+  {
+    name: "cross-space substitution",
+    corrupt: (envelope: ReturnType<typeof independentItem>) => ({
+      ...envelope,
+      spaceId: alternateSpaceId,
+    }),
+  },
+  {
+    name: "cross-revision substitution",
+    corrupt: (envelope: ReturnType<typeof independentItem>) => ({ ...envelope, version: 3 }),
+  },
+  {
+    name: "last item in a later batch",
+    prefix: 32,
+    corrupt: (envelope: ReturnType<typeof independentItem>) => ({
+      ...envelope,
+      valueCiphertext: badTag(envelope.valueCiphertext),
+    }),
+  },
+] as ReadonlyArray<{
+  name: string;
+  values?: string;
+  prefix?: number;
+  corrupt?: (envelope: ReturnType<typeof independentItem>) => ReturnType<typeof independentItem>;
+}>)("keeps quarantine on $name", ({ values, prefix = 0, corrupt }) =>
+  withRecovery(
+    Effect.gen(function* () {
+      const fixture = yield* restore(true);
+      const coordinates = { ...itemCoordinates, kekId: historicalKeyId };
+      const envelope = independentItem(fixture.historicalKey, undefined, values, coordinates);
+      const row = corrupt?.(envelope) ?? envelope;
+      const prefixItems = [];
+      for (let index = 0; index < prefix; index++) {
+        const earlier = {
+          ...coordinates,
+          itemId: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+        };
+        prefixItems.push({
+          itemId: earlier.itemId,
+          spaceId: earlier.spaceId,
+          version: earlier.version,
+        });
+        yield* fixture.insertItem(
+          independentItem(fixture.historicalKey, undefined, undefined, earlier),
+        );
+      }
+      yield* fixture.insertItem(row);
+      yield* fixture.writePlan({
+        ...fixture.defaultPlan,
+        retainItems: [
+          ...prefixItems,
+          { spaceId: row.spaceId, itemId: row.itemId, version: row.version },
+        ],
+      });
+      yield* fixture.recover("historical-admin");
+      yield* fixture.recover("verified-member");
+      yield* fixture.apply();
+      const before = yield* fixture.receipts;
+      const result = yield* Effect.result(asQuarantine(fixture.exit()));
+      expect(Result.isFailure(result) && result.failure.message).toMatch(
+        /authenticate a retained Vault item/u,
+      );
+      expect(yield* fixture.lifecycle).toEqual([
+        { lifecycle: "recovery", authority_mode: "disabled" },
+      ]);
+      expect(yield* fixture.receipts).toEqual(before);
+      expect((yield* fixture.vaultActions).at(-1)?.action).toBe("recovery_reconcile");
+    }),
+  ),
+);
+
+it.effect("checks the exact plan bytes again after acquiring the state lock", () =>
+  withRecovery(
+    Effect.gen(function* () {
+      const fixture = yield* restore();
+      yield* fixture.recover("historical-admin");
+      yield* fixture.recover("verified-member");
+      yield* fixture.writePlan();
+      const { digest } = yield* asQuarantine(fixture.reconcile());
+      const changed = yield* Effect.result(
+        asQuarantine(fixture.reconcile(digest), (statement) =>
+          statement.compile()[0].includes('from "ws_vault_state"') &&
+          statement.compile()[0].includes("for update")
+            ? fixture.fs
+                .writeFileString(fixture.planFile, JSON.stringify(fixture.defaultPlan) + "\n")
+                .pipe(Effect.orDie, Effect.as(statement))
+            : Effect.succeed(statement),
+        ),
+      );
+      expect(Result.isFailure(changed) && changed.failure.message).toMatch(/digest changed/u);
+      expect(yield* fixture.receipts).toEqual([]);
+      expect((yield* fixture.vaultActions).at(-1)?.action).toBe("recover_account");
+    }),
+  ),
+);
+
+it.effect.each([
+  { name: "unknown member", encode: (plan: object) => JSON.stringify({ ...plan, secret: "" }) },
+  {
+    name: "duplicate member",
+    encode: (plan: object) =>
+      JSON.stringify(plan).replace('"version":1', '"version":1,"versio\u006e":1'),
+  },
+  { name: "wrong plan version", encode: (plan: object) => JSON.stringify({ ...plan, version: 2 }) },
+  {
+    name: "nonpositive item version",
+    encode: (plan: object) =>
+      JSON.stringify({ ...plan, retainItems: [{ ...retained, version: 0 }] }),
+  },
+  { name: "oversized input", encode: () => " ".repeat(16 * 1024 * 1024 + 1) },
+])("refuses a plan with $name without creating a receipt", ({ encode }) =>
+  withRecovery(
+    Effect.gen(function* () {
+      const fixture = yield* restore();
+      yield* fixture.fs.writeFileString(fixture.planFile, encode(fixture.defaultPlan), {
+        mode: 0o600,
+      });
+      const result = yield* Effect.result(asQuarantine(fixture.reconcile()));
+      expect(Result.isFailure(result) && result.failure.message).toMatch(/plan file/u);
+      expect(yield* fixture.receipts).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("refuses a symlinked plan", () =>
+  withRecovery(
+    Effect.gen(function* () {
+      const fixture = yield* restore();
+      yield* fixture.writePlan();
+      const alias = fixture.path.join(fixture.directory, "alias.json");
+      yield* fixture.fs.symlink(fixture.planFile, alias);
+      const result = yield* Effect.result(
+        asQuarantine(
+          VaultRecovery.reconcile({
+            ...recoveryOptions,
+            planFile: alias,
+          }),
+        ),
+      );
+      expect(Result.isFailure(result) && result.failure.message).toMatch(/plan file/u);
+      expect(yield* fixture.receipts).toEqual([]);
+    }),
+  ),
+);
+
+it.effect.each(["recovery_reconcile", "recovery_exit"] as const)(
+  "rolls back changes when PostgreSQL refuses the %s commit",
+  (action) =>
+    withRecovery(
+      Effect.gen(function* () {
+        const fixture = yield* restore();
+        const { sql } = fixture;
+        yield* fixture.recover("historical-admin");
+        yield* fixture.recover("verified-member");
+        yield* fixture.writePlan();
+        const { digest } = yield* asQuarantine(fixture.reconcile());
+        if (action === "recovery_exit") yield* asQuarantine(fixture.reconcile(digest));
+        yield* sql`CREATE TABLE fixture_parent (id integer PRIMARY KEY)`;
+        yield* sql`CREATE TABLE fixture_deferred (
+      id integer REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED)`;
+        yield* sql`CREATE FUNCTION refuse_fixture_commit() RETURNS trigger LANGUAGE plpgsql AS
+      'BEGIN INSERT INTO fixture_deferred VALUES (1); RETURN NEW; END;'`;
+        yield* sql.unsafe(`
+      CREATE TRIGGER fixture_commit AFTER INSERT ON ws_vault_audit_events FOR EACH ROW
+      WHEN (NEW.action = '${action}') EXECUTE FUNCTION refuse_fixture_commit()
+    `);
+        const before = yield* fixture.receipts;
+        const beforeEvents = yield* fixture.vaultActions;
+        const beforeAccounts =
+          yield* sql`SELECT user_id, enabled, state FROM ws_connect_users ORDER BY user_id`;
+        const operation = Effect.gen(function* () {
+          if (action === "recovery_exit") {
+            yield* fixture.exit();
+          } else {
+            yield* fixture.reconcile(digest);
+          }
+        });
+        expect((yield* Effect.exit(asQuarantine(operation)))._tag).toBe("Failure");
+        expect(yield* fixture.receipts).toEqual(before);
+        expect(yield* fixture.vaultActions).toEqual(beforeEvents);
+        expect(
+          yield* sql`SELECT user_id, enabled, state FROM ws_connect_users ORDER BY user_id`,
+        ).toEqual(beforeAccounts);
+        expect(yield* fixture.lifecycle).toEqual([
+          { lifecycle: "recovery", authority_mode: "disabled" },
+        ]);
+        yield* sql`DROP TRIGGER fixture_commit ON ws_vault_audit_events`;
+        yield* asQuarantine(operation);
+      }),
+    ),
+);
+
+if (process.env.TEAM_HOST_TEST_POSTGRES_PORT !== undefined) {
+  it.live("rejects a receipt replaced on another connection after the retained scan", () =>
+    withRecovery(
+      Effect.gen(function* () {
+        const fixture = yield* restore(true);
+        yield* fixture.insertItem(independentItem(fixture.key));
+        yield* fixture.writePlan();
+        yield* fixture.recover("historical-admin");
+        yield* fixture.recover("verified-member");
+        yield* fixture.apply();
+        const awaitingFinalLock = yield* Deferred.make<void>();
+        const lock = yield* Deferred.make<void>();
+        let acquisitions = 0;
+        const exit = yield* asQuarantine(fixture.exit(), (statement) => {
+          if (statement.compile()[0].includes("pg_advisory_xact_lock") && ++acquisitions === 2) {
+            return Deferred.succeed(awaitingFinalLock, undefined).pipe(
+              Effect.andThen(Deferred.await(lock)),
+              Effect.as(statement),
+            );
+          }
+          return Effect.succeed(statement);
+        }).pipe(Effect.result, Effect.forkScoped);
+        yield* Effect.raceFirst(
+          Deferred.await(awaitingFinalLock),
+          Fiber.join(exit).pipe(
+            Effect.andThen(Effect.die("Exit did not reach its final transaction.")),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          yield* fixture.recover("verified-member");
+          yield* fixture.apply();
+        }).pipe(Effect.ensuring(Deferred.succeed(lock, undefined)));
+        const result = yield* Fiber.join(exit);
+        expect(Result.isFailure(result) && result.failure.message).toMatch(/receipt changed/u);
+        expect(yield* fixture.lifecycle).toEqual([
+          { lifecycle: "recovery", authority_mode: "disabled" },
+        ]);
+        yield* asQuarantine(fixture.exit());
+        expect(yield* fixture.lifecycle).toEqual([
+          { lifecycle: "ready", authority_mode: "disabled" },
+        ]);
+      }),
+    ),
+  );
+}

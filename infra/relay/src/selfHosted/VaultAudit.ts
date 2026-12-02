@@ -10,18 +10,26 @@ export class VaultAuditError extends Schema.TaggedError<VaultAuditError>()("Vaul
 
 export function isOperatorLabel(label: string): boolean {
   const bytes = new TextEncoder().encode(label).byteLength;
-  return bytes <= 64 && label.trim().length > 0 && !/\p{Cc}/u.test(label);
+  return bytes <= 64 && label.trim().length > 0 && !/[\p{C}\p{Zl}\p{Zp}]/u.test(label);
 }
 
 export const appendInstallationEvent = Effect.fn("wsConnect.vaultAudit.appendInstallationEvent")(
-  function* (event: {
-    readonly action: typeof wsVaultAuditEvents.$inferInsert.action;
-    readonly operatorLabel: string;
-  }) {
+  function* (
+    event: { readonly operatorLabel: string } & (
+      | { readonly action: "team_recover"; readonly teamId: string; readonly subjectUserId: string }
+      | { readonly action: "recover_account"; readonly subjectUserId: string }
+      | {
+          readonly action: Exclude<
+            typeof wsVaultAuditEvents.$inferInsert.action,
+            "team_recover" | "recover_account"
+          >;
+        }
+    ),
+  ) {
     if (!isOperatorLabel(event.operatorLabel)) {
       return yield* new VaultAuditError({
         message:
-          "Use a nonblank operator label of at most 64 UTF-8 bytes without control characters.",
+          "Use a nonblank operator label of at most 64 UTF-8 bytes with printable characters.",
       });
     }
     const db = yield* RelayDb.RelayDb;

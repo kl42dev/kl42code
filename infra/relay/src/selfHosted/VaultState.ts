@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, exists, getTableColumns, ne, sql } from "drizzle-orm";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -15,27 +15,53 @@ export class VaultStateError extends Schema.TaggedError<VaultStateError>()("Vaul
   message: Schema.String,
 }) {}
 
+export const lockState = Effect.fn("wsConnect.vaultState.lockState")(function* (
+  strength: "share" | "update",
+) {
+  const db = yield* RelayDb.RelayDb;
+  const [state] = yield* db
+    .select({
+      ...getTableColumns(wsVaultState),
+      revision: sql<string>`xmin::text || ':' || ${wsVaultState.updatedAt}::text`,
+    })
+    .from(wsVaultState)
+    .where(eq(wsVaultState.singleton, 1))
+    .for(strength);
+  if (!state) return yield* new VaultStateError({ message: "WS Connect Vault state is missing." });
+  return state;
+});
+
+export type LockedState = Effect.Success<ReturnType<typeof lockState>>;
+
 export const withLockedState = Effect.fn("wsConnect.vaultState.withLockedState")(function* <
   A,
   E,
   R,
->(
-  strength: "share" | "update",
-  use: (state: typeof wsVaultState.$inferSelect) => Effect.Effect<A, E, R>,
-) {
+>(strength: "share" | "update", use: (state: LockedState) => Effect.Effect<A, E, R>) {
   const db = yield* RelayDb.RelayDb;
-  return yield* db.$client.withTransaction(
-    Effect.gen(function* () {
-      const [state] = yield* db
-        .select()
-        .from(wsVaultState)
-        .where(eq(wsVaultState.singleton, 1))
-        .for(strength);
-      if (!state)
-        return yield* new VaultStateError({ message: "WS Connect Vault state is missing." });
-      return yield* use(state);
-    }),
+  return yield* db.$client.withTransaction(lockState(strength).pipe(Effect.flatMap(use)));
+});
+
+export const lockedStateQuery = (db: RelayDb.RelayDb["Service"]) =>
+  db
+    .$with("locked_vault_state")
+    .as(db.select().from(wsVaultState).where(eq(wsVaultState.singleton, 1)).for("share"));
+
+export const ordinaryTrafficAvailable = (db: RelayDb.RelayDb["Service"]) =>
+  exists(
+    db
+      .select({ singleton: wsVaultState.singleton })
+      .from(wsVaultState)
+      .where(and(eq(wsVaultState.singleton, 1), ne(wsVaultState.lifecycle, "recovery"))),
   );
+
+export const invalidateRecoveryReceipt = Effect.fn(
+  "wsConnect.vaultState.invalidateRecoveryReceipt",
+)(function* (restoreIncarnation: string) {
+  const db = yield* RelayDb.RelayDb;
+  yield* db
+    .delete(wsVaultRecoveryReceipts)
+    .where(eq(wsVaultRecoveryReceipts.restoreIncarnation, restoreIncarnation));
 });
 
 export const readCanaries = Effect.fn("wsConnect.vaultState.readCanaries")(function* (
@@ -104,6 +130,55 @@ export const enterRestoreRecovery = Effect.fn("wsConnect.vaultState.enterRestore
     yield* db.delete(wsVaultRecoveryReceipts);
   },
 );
+
+export const readRecoveryReceipt = Effect.fn("wsConnect.vaultState.readRecoveryReceipt")(function* (
+  restoreIncarnation: string,
+) {
+  const db = yield* RelayDb.RelayDb;
+  const [receipt] = yield* db
+    .select({
+      restoreIncarnation: wsVaultRecoveryReceipts.restoreIncarnation,
+      evidenceDigest: wsVaultRecoveryReceipts.evidenceDigest,
+      kekGeneration: wsVaultRecoveryReceipts.kekGeneration,
+      operatorLabel: wsVaultRecoveryReceipts.operatorLabel,
+      revision: sql<string>`xmin::text || ':' || ${wsVaultRecoveryReceipts.reconciledAt}::text`,
+    })
+    .from(wsVaultRecoveryReceipts)
+    .where(eq(wsVaultRecoveryReceipts.restoreIncarnation, restoreIncarnation));
+  return receipt;
+});
+
+export const saveRecoveryReceipt = Effect.fn("wsConnect.vaultState.saveRecoveryReceipt")(function* (
+  state: LockedState,
+  evidenceDigest: Uint8Array,
+  operatorLabel: string,
+) {
+  const db = yield* RelayDb.RelayDb;
+  const evidence = {
+    evidenceDigest,
+    kekGeneration: state.kekGeneration,
+    operatorLabel,
+    reconciledAt: sql`statement_timestamp()`,
+  };
+  yield* db
+    .insert(wsVaultRecoveryReceipts)
+    .values({ restoreIncarnation: state.restoreIncarnation, ...evidence })
+    .onConflictDoUpdate({ target: wsVaultRecoveryReceipts.restoreIncarnation, set: evidence });
+});
+
+export const commitRecoveryExit = Effect.fn("wsConnect.vaultState.commitRecoveryExit")(function* (
+  next: Extract<ReturnType<typeof decideRecoveryExit>, { readonly ok: true }>,
+) {
+  const db = yield* RelayDb.RelayDb;
+  yield* db
+    .update(wsVaultState)
+    .set({
+      lifecycle: next.lifecycle,
+      authorityMode: "disabled",
+      updatedAt: sql`statement_timestamp()`,
+    })
+    .where(eq(wsVaultState.singleton, 1));
+});
 
 interface RecoveryState {
   readonly lifecycle: typeof wsVaultState.$inferSelect.lifecycle;

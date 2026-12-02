@@ -6,6 +6,7 @@ import {
   type WsConnectTeam,
   type WsConnectTeamAccount,
   type WsConnectTeamMember,
+  type WsConnectTeamRole,
 } from "@t3tools/contracts/wsConnectAuth";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import * as Context from "effect/Context";
@@ -23,7 +24,8 @@ import { wsTeamHostGrants } from "../persistence/wsTeamHostSchema.ts";
 import { revokeTeamHostGrants } from "../team-hosts/revokeTeamHostGrants.ts";
 import { requireEligibleTeamAdmin, requireInstallationAdmin } from "./AdminGuard.ts";
 import { type Failure, LocalAuthError, persisted } from "./AuthErrors.ts";
-import { appendAuditEvent } from "./AuditRecord.ts";
+import { appendAuditEvent, type AuditEvent } from "./AuditRecord.ts";
+import { activeLegacyTeam } from "./LegacyTeam.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 
 type Bearer = Redacted.Redacted<string>;
@@ -86,6 +88,212 @@ export class Teams extends Context.Service<
 
 const memberKey = (teamId: string, userId: string) =>
   and(eq(members.teamId, teamId), eq(members.userId, userId));
+
+const storeMemberRole = Effect.fn("wsConnect.teams.storeMemberRole")(function* (
+  db: RelayDb.RelayDb["Service"],
+  teamId: string,
+  userId: string,
+  role: WsConnectTeamRole,
+) {
+  yield* db
+    .insert(members)
+    .values({ teamId, userId, role })
+    .onConflictDoUpdate({
+      target: [members.teamId, members.userId],
+      set: { role },
+    });
+});
+
+const disableMemberGrants = Effect.fn("wsConnect.teams.disableMemberGrants")(function* (
+  db: RelayDb.RelayDb["Service"],
+  teamId: string,
+  userId: string,
+) {
+  const [revoked] = yield* db.$client<{ readonly count: number }>`
+    WITH revoked AS (
+      UPDATE ws_team_host_grants SET enabled = false, version = version + 1
+      WHERE team_id = ${teamId} AND account_id = ${userId} AND enabled
+      RETURNING 1
+    )
+    SELECT count(*)::integer AS count FROM revoked
+  `;
+  return revoked?.count ?? 0;
+});
+
+const storeArchived = Effect.fn("wsConnect.teams.storeArchived")(function* (
+  db: RelayDb.RelayDb["Service"],
+  teamId: string,
+  archived: boolean,
+) {
+  const [updated] = yield* db
+    .update(teams)
+    .set({ archivedAt: archived ? sql`statement_timestamp()` : null })
+    .where(eq(teams.id, teamId))
+    .returning();
+  return updated;
+});
+
+export const joinLegacyTeam = Effect.fn("wsConnect.auth.joinLegacyTeam")(function* (
+  db: RelayDb.RelayDb["Service"],
+  account: Pick<WsConnectAccount, "userId" | "role">,
+  actor: AuditEvent["actor"],
+) {
+  const [team] = yield* db
+    .select({ id: teams.id })
+    .from(teams)
+    .where(activeLegacyTeam)
+    .for("share");
+  if (!team) return false;
+  const [joined] = yield* db
+    .insert(members)
+    .values({ teamId: team.id, userId: account.userId, role: account.role })
+    .onConflictDoNothing()
+    .returning({ teamId: members.teamId });
+  if (joined) {
+    yield* appendAuditEvent(db, {
+      actor,
+      action: "membership.set",
+      teamId: joined.teamId,
+      targetType: "membership",
+      targetId: account.userId,
+      details: { before: null, after: { role: account.role } },
+    });
+  }
+  return true;
+});
+
+export const lockAccountMemberships = Effect.fn("wsConnect.teams.lockAccountMemberships")(
+  function* (userId: string) {
+    const db = yield* RelayDb.RelayDb;
+    yield* db
+      .select({ id: teams.id })
+      .from(teams)
+      .innerJoin(members, eq(members.teamId, teams.id))
+      .where(eq(members.userId, userId))
+      .orderBy(teams.id)
+      .for("update", { of: teams });
+    yield* db
+      .select({ teamId: members.teamId })
+      .from(members)
+      .where(eq(members.userId, userId))
+      .orderBy(members.teamId)
+      .for("update");
+  },
+);
+
+export const removeAccountMemberships = Effect.fn("wsConnect.teams.removeAccountMemberships")(
+  function* (userId: string) {
+    const db = yield* RelayDb.RelayDb;
+    const removed = yield* db
+      .delete(members)
+      .where(eq(members.userId, userId))
+      .returning({ teamId: members.teamId });
+    return removed.length;
+  },
+);
+
+export const recoverMember = Effect.fn("wsConnect.teams.recoverMember")(function* (
+  teamId: string,
+  userId: string,
+  role: WsConnectTeamRole,
+) {
+  const db = yield* RelayDb.RelayDb;
+  const [team] = yield* db.select().from(teams).where(eq(teams.id, teamId)).for("update");
+  if (!team) return yield* new LocalAuthError({ code: "team_not_found" });
+  const [current] = yield* db.select().from(members).where(memberKey(teamId, userId)).for("update");
+  if (current?.role === role) return false;
+  if (current?.role === "admin" && role === "member") {
+    yield* requireEligibleTeamAdmin(db, teamId, userId);
+  }
+  yield* storeMemberRole(db, teamId, userId, role);
+  yield* appendAuditEvent(db, {
+    actor: null,
+    teamId,
+    action: "membership.recover",
+    targetType: "membership",
+    targetId: userId,
+    details: { before: current ? { role: current.role } : null, after: { role } },
+  });
+  return true;
+});
+
+export const lockRecoveryRosters = Effect.fn("wsConnect.teams.lockRecoveryRosters")(function* () {
+  const db = yield* RelayDb.RelayDb;
+  const teamRows = yield* db.select().from(teams).orderBy(teams.id).for("update");
+  const memberRows = yield* db
+    .select()
+    .from(members)
+    .orderBy(members.teamId, members.userId)
+    .for("update");
+  const byTeam = new Map<string, Array<{ userId: string; role: WsConnectTeamRole }>>();
+  for (const { teamId, userId, role } of memberRows) {
+    const roster = byTeam.get(teamId) ?? [];
+    roster.push({ userId, role });
+    byTeam.set(teamId, roster);
+  }
+  return teamRows.map((row) => ({
+    teamId: row.id,
+    archived: row.archivedAt !== null,
+    legacyDefault: row.legacyDefault,
+    members: byTeam.get(row.id) ?? [],
+  }));
+});
+
+export interface RecoveryRosterChange {
+  readonly teamId: string;
+  readonly archived: boolean | null;
+  readonly putMembers: ReadonlyArray<{ readonly userId: string; readonly role: WsConnectTeamRole }>;
+  readonly removeMembers: ReadonlyArray<string>;
+}
+
+const revokeTeamHostAccess = Effect.fn("wsConnect.teams.revokeTeamHostAccess")(function* (
+  db: RelayDb.RelayDb["Service"],
+  { id, legacyDefault }: Pick<TeamRow, "id" | "legacyDefault">,
+) {
+  const [challenges] = yield* db.$client<{ readonly count: number }>`
+      WITH revoked AS (DELETE FROM ws_team_host_link_challenges WHERE team_id = ${id} RETURNING 1)
+      SELECT count(*)::integer AS count FROM revoked
+    `;
+  const grantsRevoked = yield* revokeTeamHostGrants(db, eq(wsTeamHostGrants.teamId, id));
+  // Keep the first-team anchor marker for the legacy enrollment and grant workflow.
+  const [links] = yield* db.$client<{ readonly count: number }>`
+      WITH revoked AS (
+        DELETE FROM ws_team_host_enrollment_teams AS link
+        USING ws_team_host_enrollments AS enrollment
+        WHERE link.enrollment_id = enrollment.enrollment_id AND link.team_id = ${id}
+          AND (NOT ${legacyDefault} OR link.team_id <> enrollment.anchor_team_id)
+        RETURNING 1
+      )
+      SELECT count(*)::integer AS count FROM revoked
+    `;
+  return {
+    grantsRevoked,
+    linksRevoked: links?.count ?? 0,
+    challengesRevoked: challenges?.count ?? 0,
+  };
+});
+
+export const applyRecoveryRosters = Effect.fn("wsConnect.teams.applyRecoveryRosters")(function* (
+  changes: ReadonlyArray<RecoveryRosterChange>,
+  locked: ReadonlyArray<{ readonly teamId: string; readonly legacyDefault: boolean }>,
+) {
+  const db = yield* RelayDb.RelayDb;
+  const legacyTeamId = locked.find(({ legacyDefault }) => legacyDefault)?.teamId;
+  for (const { teamId, archived, putMembers, removeMembers } of changes) {
+    for (const userId of removeMembers) {
+      yield* db.delete(members).where(memberKey(teamId, userId));
+      yield* disableMemberGrants(db, teamId, userId);
+    }
+    for (const { userId, role } of putMembers) {
+      yield* storeMemberRole(db, teamId, userId, role);
+    }
+    if (archived !== null) {
+      if (archived)
+        yield* revokeTeamHostAccess(db, { id: teamId, legacyDefault: teamId === legacyTeamId });
+      yield* storeArchived(db, teamId, archived);
+    }
+  }
+});
 
 const make = Effect.gen(function* () {
   const db = yield* RelayDb.RelayDb;
@@ -207,33 +415,6 @@ const make = Effect.gen(function* () {
     );
   }, persisted("createTeam"));
 
-  const revokeTeamHostAccess = Effect.fn("wsConnect.teams.revokeTeamHostAccess")(function* ({
-    id,
-    legacyDefault,
-  }: TeamRow) {
-    const [challenges] = yield* db.$client<{ readonly count: number }>`
-      WITH revoked AS (DELETE FROM ws_team_host_link_challenges WHERE team_id = ${id} RETURNING 1)
-      SELECT count(*)::integer AS count FROM revoked
-    `;
-    const grantsRevoked = yield* revokeTeamHostGrants(db, eq(wsTeamHostGrants.teamId, id));
-    // Keep the first-team anchor marker for the legacy enrollment and grant workflow.
-    const [links] = yield* db.$client<{ readonly count: number }>`
-      WITH revoked AS (
-        DELETE FROM ws_team_host_enrollment_teams AS link
-        USING ws_team_host_enrollments AS enrollment
-        WHERE link.enrollment_id = enrollment.enrollment_id AND link.team_id = ${id}
-          AND (NOT ${legacyDefault} OR link.team_id <> enrollment.anchor_team_id)
-        RETURNING 1
-      )
-      SELECT count(*)::integer AS count FROM revoked
-    `;
-    return {
-      grantsRevoked,
-      linksRevoked: links?.count ?? 0,
-      challengesRevoked: challenges?.count ?? 0,
-    };
-  });
-
   const setArchived = Effect.fn("wsConnect.teams.setArchived")(function* (
     token: Bearer,
     teamId: string,
@@ -245,12 +426,8 @@ const make = Effect.gen(function* () {
         const team = yield* getTeam(teamId, "update");
         if ((team.archivedAt !== null) === archived) return teamView(team);
         if (!archived) yield* requireEligibleTeamAdmin(db, team.id);
-        const revoked = archived ? yield* revokeTeamHostAccess(team) : {};
-        const [updated] = yield* db
-          .update(teams)
-          .set({ archivedAt: archived ? sql`statement_timestamp()` : null })
-          .where(eq(teams.id, teamId))
-          .returning();
+        const revoked = archived ? yield* revokeTeamHostAccess(db, team) : {};
+        const updated = yield* storeArchived(db, team.id, archived);
         if (!updated) return yield* Effect.die("PostgreSQL lost the locked WS Connect team");
         const result = teamView(updated);
         yield* appendAuditEvent(db, {
@@ -376,13 +553,7 @@ const make = Effect.gen(function* () {
             yield* requireEligibleTeamAdmin(db, team.id, subject.userId);
           }
           if (current?.role !== input.role) {
-            yield* db
-              .insert(members)
-              .values({ teamId: team.id, userId: subject.userId, role: input.role })
-              .onConflictDoUpdate({
-                target: [members.teamId, members.userId],
-                set: { role: input.role },
-              });
+            yield* storeMemberRole(db, team.id, subject.userId, input.role);
             yield* appendAuditEvent(db, {
               actor,
               teamId: team.id,
@@ -421,15 +592,8 @@ const make = Effect.gen(function* () {
           if (current.role === "admin" && subject.enabled) {
             yield* requireEligibleTeamAdmin(db, team.id, subject.userId);
           }
-          const [revoked] = yield* db.$client<{ readonly count: number }>`
-            WITH revoked AS (
-              UPDATE ws_team_host_grants SET enabled = false, version = version + 1
-              WHERE team_id = ${team.id} AND account_id = ${subject.userId} AND enabled
-              RETURNING 1
-            )
-            SELECT count(*)::integer AS count FROM revoked
-          `;
           yield* db.delete(members).where(memberKey(team.id, subject.userId));
+          const grantsRevoked = yield* disableMemberGrants(db, team.id, subject.userId);
           yield* appendAuditEvent(db, {
             actor,
             teamId: team.id,
@@ -439,7 +603,7 @@ const make = Effect.gen(function* () {
             details: {
               before: { role: current.role },
               after: null,
-              grantsRevoked: revoked?.count ?? 0,
+              grantsRevoked,
             },
           });
         }),

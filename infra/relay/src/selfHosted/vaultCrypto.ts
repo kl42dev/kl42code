@@ -29,19 +29,9 @@ function canaryAssociatedData(keyId: string) {
 }
 
 export function sealVaultCanary(keyId: string, key: NodeCrypto.KeyObject): VaultCanary {
-  const nonce = NodeCrypto.randomBytes(nonceBytes);
   const plaintext = NodeCrypto.randomBytes(canaryBytes);
   try {
-    const cipher = NodeCrypto.createCipheriv("aes-256-gcm", key, nonce, {
-      authTagLength: tagBytes,
-    });
-    cipher.setAAD(canaryAssociatedData(keyId));
-    const ciphertext = Buffer.concat([
-      cipher.update(plaintext),
-      cipher.final(),
-      cipher.getAuthTag(),
-    ]);
-    return { keyId, nonce, ciphertext };
+    return { keyId, ...sealBytes(key, plaintext, canaryAssociatedData(keyId), freshNonce()) };
   } finally {
     plaintext.fill(0);
   }
@@ -54,23 +44,14 @@ export function authenticatesVaultCanary(canary: VaultCanary, key: NodeCrypto.Ke
   ) {
     return false;
   }
-  try {
-    const decipher = NodeCrypto.createDecipheriv("aes-256-gcm", key, canary.nonce, {
-      authTagLength: tagBytes,
-    });
-    decipher.setAAD(canaryAssociatedData(canary.keyId));
-    decipher.setAuthTag(canary.ciphertext.subarray(canaryBytes));
-    const plaintext = decipher.update(canary.ciphertext.subarray(0, canaryBytes));
-    try {
-      const remaining = decipher.final();
-      remaining.fill(0);
-      return plaintext.length === canaryBytes && remaining.length === 0;
-    } finally {
-      plaintext.fill(0);
-    }
-  } catch {
-    return false;
-  }
+  const plaintext = openBytes(
+    key,
+    canary.nonce,
+    canary.ciphertext,
+    canaryAssociatedData(canary.keyId),
+  );
+  plaintext?.fill(0);
+  return plaintext?.length === canaryBytes;
 }
 
 const maximumMetadataBytes = 8192;
@@ -123,11 +104,14 @@ interface ItemCoordinates {
   readonly kekId: string;
 }
 
-export interface VaultItemEnvelope extends ItemCoordinates {
+interface MetadataEnvelope extends ItemCoordinates {
   readonly dekNonce: Uint8Array;
   readonly wrappedDek: Uint8Array;
   readonly metaNonce: Uint8Array;
   readonly metaCiphertext: Uint8Array;
+}
+
+export interface VaultItemEnvelope extends MetadataEnvelope {
   readonly valueNonce: Uint8Array;
   readonly valueCiphertext: Uint8Array;
 }
@@ -157,8 +141,20 @@ function payloadAssociatedData(
   return Buffer.from(JSON.stringify(["t3-vault/v1", spaceId, itemId, version, kind]));
 }
 
-function sealBytes(key: NodeCrypto.KeyObject, plaintext: Buffer, associatedData: Buffer) {
-  const nonce = NodeCrypto.randomBytes(nonceBytes);
+function freshNonce(...used: ReadonlyArray<Buffer>) {
+  let nonce = NodeCrypto.randomBytes(nonceBytes);
+  while (used.some((previous) => previous.equals(nonce))) {
+    nonce = NodeCrypto.randomBytes(nonceBytes);
+  }
+  return nonce;
+}
+
+function sealBytes(
+  key: NodeCrypto.KeyObject,
+  plaintext: Buffer,
+  associatedData: Buffer,
+  nonce: Buffer,
+) {
   const cipher = NodeCrypto.createCipheriv("aes-256-gcm", key, nonce, { authTagLength: tagBytes });
   cipher.setAAD(associatedData);
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
@@ -248,9 +244,19 @@ export function sealVaultItem(
     if (valueBytes.length > maximumValueBytes)
       return { ok: false, reason: "value_format" } as const;
     const dek = NodeCrypto.createSecretKey(keyBytes);
-    const wrap = sealBytes(kek, keyBytes, wrapAssociatedData(coordinates));
-    const meta = sealBytes(dek, metaBytes, payloadAssociatedData(coordinates, "meta"));
-    const value = sealBytes(dek, valueBytes, payloadAssociatedData(coordinates, "value"));
+    const wrap = sealBytes(kek, keyBytes, wrapAssociatedData(coordinates), freshNonce());
+    const meta = sealBytes(
+      dek,
+      metaBytes,
+      payloadAssociatedData(coordinates, "meta"),
+      freshNonce(wrap.nonce),
+    );
+    const value = sealBytes(
+      dek,
+      valueBytes,
+      payloadAssociatedData(coordinates, "value"),
+      freshNonce(wrap.nonce, meta.nonce),
+    );
     return {
       ok: true,
       envelope: {
@@ -271,7 +277,7 @@ export function sealVaultItem(
 }
 
 export function openVaultItem(
-  row: VaultItemEnvelope,
+  row: MetadataEnvelope & Partial<Pick<VaultItemEnvelope, "valueNonce" | "valueCiphertext">>,
   kek: NodeCrypto.KeyObject,
   mode: "metadata" | "full",
 ) {
@@ -283,7 +289,8 @@ export function openVaultItem(
     row.metaCiphertext.byteLength <= tagBytes ||
     row.metaCiphertext.byteLength > maximumMetadataBytes + tagBytes ||
     (mode === "full" &&
-      (row.valueNonce.byteLength !== nonceBytes ||
+      (row.valueNonce?.byteLength !== nonceBytes ||
+        row.valueCiphertext === undefined ||
         row.valueCiphertext.byteLength <= tagBytes ||
         row.valueCiphertext.byteLength > maximumValueBytes + tagBytes))
   ) {
@@ -291,8 +298,12 @@ export function openVaultItem(
   }
   const unwrapped = openBytes(kek, row.dekNonce, row.wrappedDek, wrapAssociatedData(row));
   if (!unwrapped) return { ok: false, reason: "dek_authentication" } as const;
-  const dek = NodeCrypto.createSecretKey(unwrapped);
-  unwrapped.fill(0);
+  let dek: NodeCrypto.KeyObject;
+  try {
+    dek = NodeCrypto.createSecretKey(unwrapped);
+  } finally {
+    unwrapped.fill(0);
+  }
   const metaBytes = openBytes(
     dek,
     row.metaNonce,
@@ -307,8 +318,8 @@ export function openVaultItem(
   if (mode === "metadata") return { ok: true, mode, metadata: metadata.value } as const;
   const valueBytes = openBytes(
     dek,
-    row.valueNonce,
-    row.valueCiphertext,
+    row.valueNonce!,
+    row.valueCiphertext!,
     payloadAssociatedData(row, "value"),
   );
   if (!valueBytes) return { ok: false, reason: "value_authentication" } as const;
