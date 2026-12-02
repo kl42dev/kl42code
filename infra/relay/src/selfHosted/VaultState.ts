@@ -3,7 +3,11 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import * as RelayDb from "../db.ts";
-import { wsVaultKekCanaries, wsVaultState } from "../persistence/wsConnectVaultSchema.ts";
+import {
+  wsVaultKekCanaries,
+  wsVaultRecoveryReceipts,
+  wsVaultState,
+} from "../persistence/wsConnectVaultSchema.ts";
 import type { VaultCanary } from "./vaultCrypto.ts";
 
 export class VaultStateError extends Schema.TaggedError<VaultStateError>()("VaultStateError", {
@@ -72,3 +76,30 @@ export const activateFirstKey = Effect.fn("wsConnect.vaultState.activateFirstKey
     return yield* new VaultStateError({ message: "WS Connect Vault is no longer unprovisioned." });
   }
 });
+
+export const enterRestoreRecovery = Effect.fn("wsConnect.vaultState.enterRestoreRecovery")(
+  function* (previousIncarnation: string) {
+    const db = yield* RelayDb.RelayDb;
+    const [updated] = yield* db
+      .update(wsVaultState)
+      .set({
+        lifecycle: "recovery",
+        authorityMode: "disabled",
+        restoreIncarnation: sql`pg_catalog.gen_random_uuid()`,
+        updatedAt: sql`statement_timestamp()`,
+      })
+      .where(
+        and(
+          eq(wsVaultState.singleton, 1),
+          eq(wsVaultState.restoreIncarnation, previousIncarnation),
+        ),
+      )
+      .returning({ incarnation: wsVaultState.restoreIncarnation });
+    if (!updated || updated.incarnation === previousIncarnation) {
+      return yield* new VaultStateError({
+        message: "Could not create a fresh restore incarnation.",
+      });
+    }
+    yield* db.delete(wsVaultRecoveryReceipts);
+  },
+);

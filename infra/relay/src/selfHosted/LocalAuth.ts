@@ -61,8 +61,21 @@ import {
   makeAuditPruner,
 } from "./AuditRecord.ts";
 import { activeLegacyTeam } from "./LegacyTeam.ts";
+import * as VaultAuthority from "./VaultAuthority.ts";
 
 export { type Failure, LocalAuthError } from "./AuthErrors.ts";
+
+export const revokeRestoredCredentials = Effect.fn("wsConnect.auth.revokeRestoredCredentials")(
+  function* () {
+    const db = yield* RelayDb.RelayDb;
+    yield* db.$client`
+      SELECT count(*) FROM (SELECT user_id FROM ws_connect_users ORDER BY user_id FOR UPDATE) AS locked
+    `;
+    yield* VaultAuthority.resetRestoredAccounts();
+    yield* db.delete(wsConnectSessions);
+    yield* db.delete(invitations);
+  },
+);
 
 type Secret = Redacted.Redacted<string>;
 type PasswordLogin = { readonly username: string; readonly password: Secret };

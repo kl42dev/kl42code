@@ -1574,6 +1574,18 @@ const make = Effect.gen(function* () {
   });
 });
 
+export const revokeRestoredAccess = Effect.fn("wsConnect.teamHosts.revokeRestoredAccess")(
+  function* () {
+    const db = yield* RelayDb.RelayDb;
+    yield* db
+      .update(enrollments)
+      .set({ status: "disabled", current: false })
+      .where(eq(enrollments.status, "pending"));
+    yield* db.delete(linkChallenges);
+    yield* revokeTeamHostGrants(db, sql`true`);
+  },
+);
+
 export const layer = Layer.effect(TeamHostAccess, make).pipe(
   Layer.provide(SecureRandom.layerWebCrypto),
 );

@@ -829,6 +829,22 @@ if (nativePostgresPort !== undefined) {
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
+  it.live("keeps a decoy database untouched when a maintenance child has the wrong target", () =>
+    Effect.gen(function* () {
+      const { sql, run, owner } = yield* nativeRelay();
+      for (const command of ["migrate", "restore-fence"]) {
+        expectRefused(
+          run([command, "--quarantine-database", "expected_quarantine"], owner),
+          "connected to a different database",
+        );
+        expect(yield* sql`SELECT to_regnamespace('drizzle') IS NULL AS untouched`).toEqual([
+          { untouched: true },
+        ]);
+      }
+      expect(run(["restore-fence"], owner).status).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
   it.live("backs up with the serving login and verifies the archive offline", () =>
     Effect.gen(function* () {
       const { sql, group, role, directory, environment } = yield* nativeRelay();

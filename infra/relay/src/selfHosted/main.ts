@@ -29,6 +29,7 @@ import * as Database from "./Database.ts";
 import { startSelfHostedServer } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import * as VaultKeyring from "./VaultKeyring.ts";
+import * as VaultRecovery from "./VaultRecovery.ts";
 import { adminPasswordRecoveryMessage } from "./adminPasswordRecoveryMessage.ts";
 
 const usage = [
@@ -87,6 +88,26 @@ function databasePreflightError(error: { readonly _tag: string; readonly message
         : "WS Connect could not verify the relay database. Check the connection and migration files.",
   });
 }
+
+const quarantineCommand = Effect.fn("wsConnect.cli.quarantineCommand")(function* (
+  action: "migrate" | "restore-fence",
+  database: string,
+) {
+  const url = yield* databaseUrl;
+  const { role } = yield* Effect.try({
+    try: () => Database.parseDatabaseConnection(Redacted.value(url)),
+    catch: (error) =>
+      Database.isDatabasePreflightError(error)
+        ? databasePreflightError(error)
+        : new CommandError({ message: databaseUrlError }),
+  });
+  const target = { database, role };
+  yield* (
+    action === "migrate"
+      ? Database.migrateQuarantine(target)
+      : VaultRecovery.fenceQuarantine(target)
+  ).pipe(Effect.mapError(databasePreflightError), Effect.provide(Database.layer(url, 1)));
+});
 
 const checkServingDatabase = Database.assertServingDatabase().pipe(
   Effect.mapError(databasePreflightError),
@@ -334,6 +355,14 @@ const command = Effect.gen(function* () {
   }
   const action = args[0];
   const commandArgs = args[1] === "--" ? args.slice(2) : args.slice(1);
+  if (
+    (action === "migrate" || action === "restore-fence") &&
+    commandArgs.length === 2 &&
+    commandArgs[0] === "--quarantine-database" &&
+    commandArgs[1]
+  ) {
+    return yield* quarantineCommand(action, commandArgs[1]);
+  }
   if (action === "vault-provision") return yield* provision(commandArgs);
   if (action === "vault-verify" && commandArgs.length === 0) {
     const url = yield* databaseUrl;
