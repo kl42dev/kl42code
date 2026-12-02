@@ -77,9 +77,12 @@ Then work from evidence, not assumption. In rough order of value:
   service log or desktop backend logs from the context file if they exist. Recent
   failures usually leave a trail here.
 - The provider event log, for problems with claude/codex/cursor sessions.
-- The SQLite database. Read it freely, but only write when a write is necessary
-  to fix the problem the user described, and get their explicit permission
-  before any write.
+- The live SQLite database named under `Database` in the context file. This is an
+  intentional trusted diagnostic read for local triage: query it read-only to
+  inspect threads, runs, and settings, never lock it while the server is running,
+  and get the user's explicit permission before any write. This diagnostic
+  exception applies only to that database, never to the `(NEVER read ...)`
+  protected paths below.
 - Service state: is the server installed as a service (systemd, launchd, Windows)?
   Is it running, crash-looping, or dead? Is its port answering?
 - Harness health: are the user's coding-agent CLIs installed, on PATH, and logged in?
@@ -151,12 +154,15 @@ of `main` for that work, never the tag-pinned diagnosis clone.
 
 ## 9. Redact
 
-Never read any protected secret, key, lock, undo, backup-restore, or rollback
-path marked `(NEVER read ...)` in the context file, including `secrets`,
-`secrets-v2`, `.secret-migrate`, `.secret-store-transition`,
-`secret-request-files`, `locks`, `.backup-restore`, `library/undo`,
-`private-keys`, `backup-rollback-*`, and the secret-store lock and journal
-files. Scrub anything you quote in an issue or comment: API keys, tokens,
+Only the live SQLite database explicitly listed under `Database` in the context
+file is allowed as a trusted diagnostic read. Never read any protected secret,
+key, lock, undo, backup-restore, or rollback path marked `(NEVER read ...)` in
+the context file, including `secrets`, `secrets-v2`, `.secret-migrate`,
+`.secret-store-transition`, `secret-request-files`, `locks`,
+`.backup-restore`, `library/undo`, `private-keys`, `backup-rollback-*`, and
+the secret-store lock and journal files together with all of their sibling
+families (`-journal`, `-wal`, `-shm`, `*.tmp*`, and `.*` / `*.next` temp
+siblings). Scrub anything you quote in an issue or comment: API keys, tokens,
 pairing credentials, and the user's home directory path. When in doubt, leave it
 out.
 

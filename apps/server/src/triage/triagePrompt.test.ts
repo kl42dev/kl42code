@@ -128,11 +128,17 @@ it("lists all protected L2 paths in triage context and playbook redaction guidan
     "/home/u/.t3/userdata/secret-store-write.lock",
     "/home/u/.t3/userdata/secret-store-layout.json",
     "/home/u/.t3/userdata/environment-restore-journal.json",
+    "/home/u/.t3/userdata/.secret-store.lock.*.tmp*",
+    "/home/u/.t3/userdata/.secret-store-write.lock.*.tmp*",
+    "/home/u/.t3/userdata/.secret-store-layout.json.*",
+    "/home/u/.t3/userdata/.environment-restore-journal.json.*",
+    "-journal/-wal/-shm",
     "/home/u/.t3/private-keys",
     "/home/u/.t3/backup-rollback-*",
   ]) {
     assert.include(context, protectedPath);
   }
+  assert.include(context, "trusted diagnostic read");
   for (const token of [
     "secrets-v2",
     ".secret-migrate",
@@ -143,6 +149,8 @@ it("lists all protected L2 paths in triage context and playbook redaction guidan
     "library/undo",
     "private-keys",
     "backup-rollback-*",
+    "trusted diagnostic",
+    "sibling",
   ]) {
     assert.include(TRIAGE_PLAYBOOK, token);
   }
