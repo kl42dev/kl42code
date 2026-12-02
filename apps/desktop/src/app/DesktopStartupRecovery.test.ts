@@ -503,7 +503,6 @@ it.effect(
           ),
         );
 
-        // 1. Generic failure opens recovery first.
         yield* SubscriptionRef.set(state.primaryBackendStartup, {
           _tag: "Failing",
           reason: "first transient failure",
@@ -513,8 +512,6 @@ it.effect(
         yield* Deferred.await(firstRendered);
         expect(decodeURIComponent(loaded[0]!)).not.toContain("startup-recovery.invalid/retry");
 
-        // 2. Exit 79 supersedes the generic recovery view with maintenance UI + Retry, and a
-        // second exit 79 refreshes it while keeping the Retry action.
         yield* SubscriptionRef.set(state.primaryBackendStartup, {
           _tag: "Failing",
           reason: "The server could not start (code=79).",
@@ -551,7 +548,6 @@ it.effect(
         expect(revealCount).toBeGreaterThanOrEqual(2);
         expect(titles).toContain("This T3 home is being maintained");
 
-        // 3. After two consecutive exit 79 transitions, clicking Retry still restarts primary.
         yield* SubscriptionRef.set(state.primaryBackendStartup, {
           _tag: "Failing",
           reason: "The server could not start (code=79).",

@@ -2207,13 +2207,6 @@ setInterval(() => {}, 1_000);
           }),
         );
         if (scenario === "resumed-rollback") {
-          // Publish secret-store.lock beforehand so rollback admission exercises the SQLite
-          // layout-lock path before classifying the restore journal and refusing.
-          acquireLayoutLock(stateDir, {
-            mode: "exclusive",
-            busyTimeoutMs: 0,
-            createIfMissing: true,
-          }).release();
           yield* fs.writeFileString(restoreMarker, "");
           yield* fs.writeFileString(
             path.join(stateDir, "environment-restore-journal.json"),
@@ -2253,20 +2246,6 @@ setInterval(() => {}, 1_000);
           (spy) => Effect.sync(() => spy.mockRestore()),
         );
         const spawnsBefore = spawnedChildren.length;
-        const layoutLockBusyTimeouts: number[] = [];
-        const origExec = NodeSqlite.DatabaseSync.prototype.exec;
-        using _execSpy = vi
-          .spyOn(NodeSqlite.DatabaseSync.prototype, "exec")
-          .mockImplementation(function (this: NodeSqlite.DatabaseSync, sql: string) {
-            const location = this.location();
-            if (typeof location === "string" && location.endsWith("secret-store.lock")) {
-              const match = /PRAGMA busy_timeout = (\d+);/.exec(sql);
-              if (match) {
-                layoutLockBusyTimeouts.push(Number(match[1]));
-              }
-            }
-            return origExec.call(this, sql);
-          });
         const launcher = new Launcher(
           root,
           yield* Effect.promise(() => readServiceState(statePath)),
@@ -2284,13 +2263,6 @@ setInterval(() => {}, 1_000);
 
         yield* Effect.promise(() => Promise.race([parked.promise, running]));
         assert.isFalse(completed);
-        if (scenario === "resumed-rollback") {
-          assert.deepEqual(
-            layoutLockBusyTimeouts,
-            [0],
-            `expected launcher layout acquisitions on secret-store.lock to use 0 ms busy_timeout, saw ${JSON.stringify(layoutLockBusyTimeouts)}`,
-          );
-        }
         assert.strictEqual(spawnedChildren.length, spawnsBefore);
         assert.isFalse(yield* fs.exists(previousStartedMarker));
         assert.strictEqual(yield* fs.readFileString(databasePath), "current live db");

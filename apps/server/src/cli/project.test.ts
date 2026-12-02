@@ -755,9 +755,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
 
-          // 1. Without an inherited SecretStoreLayoutLease, the project runtime layer MUST fail
-          //    via Sqlite.layerOwnedCliStorage instead of privately building ServerSecretStore.layer
-          //    and acquiring a standalone layout lock.
           const unleasedFixture = yield* acquireIsolatedHomeFixture("t3-project-unleased-", {
             createStateDir: true,
           });
@@ -780,8 +777,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           assert.isFalse(yield* fs.exists(secretStoreLockPath(unleasedFixture.stateDir)));
           assert.isFalse(yield* fs.exists(unleasedConfig.secretsDir));
 
-          // 2. With an inherited SecretStoreLayoutLease, a corrupt DB fails BEFORE userdata/secrets
-          //    is created (DB-then-store order owned by Sqlite.layerOwnedCliStorage).
           const corruptFixture = yield* acquireIsolatedHomeFixture("t3-project-corrupt-db-", {
             createStateDir: true,
           });
@@ -814,8 +809,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           assert.isTrue(Exit.isFailure(corruptExit));
           assert.isFalse(yield* fs.exists(corruptConfig.secretsDir));
 
-          // 3. On a healthy home with an inherited lease, the project graph receives ProjectService,
-          //    ServerSettings, SqlClient, and ServerSecretStore from the single owned CLI storage layer.
           const healthyFixture = yield* acquireIsolatedHomeFixture("t3-project-owned-storage-", {
             createStateDir: true,
           });

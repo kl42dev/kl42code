@@ -1393,7 +1393,6 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           }),
         );
 
-        // 1. Unresolved rollback refuses restore --replace before mutating anything and preserves both preimages and markers.
         const rollbackErr = yield* backup
           .restore({
             ...options,
@@ -1417,7 +1416,6 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         const stateAfterRefusal = yield* Effect.promise(() => readServiceState(statePath));
         assert.equal(stateAfterRefusal.update?.status, "pending");
 
-        // 2. Pending update without .restore-pending also refuses restore --replace without touching live DB.
         yield* fs.remove(path.join(backupDir, ".restore-pending"));
         const pendingErr = yield* backup
           .restore({
@@ -1434,8 +1432,6 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         assert.notInclude(pendingErr.message, "t3 update");
         assert.equal(yield* readCanary(targetDatabase), "old live");
 
-        // 3. Re-arm .restore-pending, let the launcher resolve the rollback cleanly, then restore --replace
-        //    succeeds and a subsequent launcher restart preserves the restored archive database.
         yield* fs.writeFileString(path.join(backupDir, ".restore-pending"), "");
         const fallbackDir = path.join(targetBaseDir, "runtime", "versions", "1.0.0");
         yield* fs.makeDirectory(fallbackDir, { recursive: true });

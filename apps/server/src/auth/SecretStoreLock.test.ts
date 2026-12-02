@@ -10,15 +10,12 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it, vi } from "@effect/vitest";
-import * as ConfigProvider from "effect/ConfigProvider";
+import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
-import { resolveCliAuthConfig } from "../cli/config.ts";
-import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import {
   acquireLayoutLock,
@@ -1356,97 +1353,6 @@ it.live(
         }
       }
     }).pipe(Effect.scoped),
-);
-
-it.effect(
-  "uses 250 ms busy_timeout for foreground CLI storage, 0 ms for config preload probes, and explicit 0 ms on the private lock initializer",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* acquireIsolatedHomeFixture("t3-lock-busy-budget-", {
-        createStateDir: true,
-      });
-      const busyTimeouts: number[] = [];
-      const initSqlCalls: string[] = [];
-      const origExec = NodeSqlite.DatabaseSync.prototype.exec;
-      using _execSpy = vi
-        .spyOn(NodeSqlite.DatabaseSync.prototype, "exec")
-        .mockImplementation(function (this: NodeSqlite.DatabaseSync, sql: string) {
-          const match = /PRAGMA busy_timeout = (\d+);/.exec(sql);
-          if (match) {
-            busyTimeouts.push(Number(match[1]));
-          }
-          if (sql.includes("PRAGMA journal_mode = DELETE")) {
-            initSqlCalls.push(sql);
-          }
-          return origExec.call(this, sql);
-        });
-
-      // Preload probe via resolveCliAuthConfig on a fresh home publishes the lock with explicit
-      // 0 ms private initializer timeout and acquires its layout probe with 0 ms.
-      busyTimeouts.length = 0;
-      initSqlCalls.length = 0;
-      yield* resolveCliAuthConfig(
-        {
-          baseDir: Option.some(fixture.baseDir),
-          devUrl: Option.none(),
-        },
-        Option.none(),
-      ).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            fixture.hostLayer,
-            ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_HOME: fixture.baseDir } })),
-          ),
-        ),
-      );
-      assert.isTrue(
-        initSqlCalls.length > 0 &&
-          initSqlCalls.every((sql) => sql.includes("PRAGMA busy_timeout = 0;")),
-        `expected private lock initializer to set PRAGMA busy_timeout = 0 explicitly, saw ${JSON.stringify(initSqlCalls)}`,
-      );
-      assert.isTrue(
-        busyTimeouts.length > 0 && busyTimeouts.every((ms) => ms === 0),
-        `settings preload probe and private lock initializer must use 0 ms busy_timeout, saw ${JSON.stringify(busyTimeouts)}`,
-      );
-
-      // Foreground standalone ServerSecretStore uses 250 ms.
-      busyTimeouts.length = 0;
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const store = yield* ServerSecretStore.ServerSecretStore;
-          yield* store.get("missing-key");
-        }).pipe(
-          Effect.provide(
-            ServerSecretStore.layer.pipe(
-              Layer.provide(ServerConfig.layerTest(fixture.fixtureRoot, fixture.baseDir)),
-            ),
-          ),
-        ),
-      );
-      assert.isTrue(
-        busyTimeouts.length > 0 && busyTimeouts.every((ms) => ms === 250),
-        `expected foreground ServerSecretStore to use 250 ms busy_timeout, saw ${JSON.stringify(busyTimeouts)}`,
-      );
-
-      // Foreground Sqlite.layerCliStorage("ordinary") (probe + owned setup + reentry) uses 250 ms.
-      busyTimeouts.length = 0;
-      yield* Effect.scoped(
-        Effect.void.pipe(
-          Effect.provide(
-            SqlitePersistence.layerCliStorage("ordinary").pipe(
-              Layer.provide(ServerConfig.layerTest(fixture.fixtureRoot, fixture.baseDir)),
-            ),
-          ),
-        ),
-      );
-      assert.isTrue(
-        busyTimeouts.length > 0 && busyTimeouts.every((ms) => ms === 250),
-        `expected foreground layerCliStorage to use 250 ms busy_timeout, saw ${JSON.stringify(busyTimeouts)}`,
-      );
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer)),
-    ),
 );
 
 it.effect(

@@ -1324,7 +1324,6 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         const fs = yield* FileSystem.FileSystem;
         const fixture = yield* acquireIsolatedHomeFixture("t3-v10-isolation-");
 
-        // 1. childEnv strips T3_BOOT_SERVICE_UNIT and T3_SERVICE_LAUNCHER_CONTEXT from ambient env.
         vi.stubEnv(SERVICE_UNIT_ENV, "t3code.service");
         vi.stubEnv(SERVICE_LAUNCHER_CONTEXT_ENV, '{"protocol":4}');
         yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
@@ -1332,19 +1331,16 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         expect(env[SERVICE_UNIT_ENV]).toBeUndefined();
         expect(env[SERVICE_LAUNCHER_CONTEXT_ENV]).toBeUndefined();
 
-        // 2. childEnv rejects overrides that escape fixtureRoot or re-inject service unit/context.
         const outsidePath = NodePath.join(NodeOS.tmpdir(), "t3-outside-escape-target");
         expect(() => fixture.childEnv({ T3CODE_HOME: outsidePath })).toThrow();
         expect(() => fixture.childEnv({ HOME: outsidePath })).toThrow();
         expect(() => fixture.childEnv({ [SERVICE_UNIT_ENV]: "t3code.service" })).toThrow();
 
-        // 3. makeIsolatedServerConfig rejects overrides that escape fixtureRoot.
         const escapedConfigExit = yield* makeIsolatedServerConfig(fixture, {
           baseDir: outsidePath,
         }).pipe(Effect.exit);
         expect(Exit.isFailure(escapedConfigExit)).toBe(true);
 
-        // 4. ServerConfig.layerTest refuses an absent child under a symlink to live ~/.t3 BEFORE any mkdir.
         if (HostProcess.Platform.defaultValue() !== "win32") {
           const aliasToLiveT3 = NodePath.join(fixture.fixtureRoot, "alias-to-live-t3");
           const liveT3 = NodePath.resolve(NodeOS.userInfo().homedir, ".t3");
@@ -1371,7 +1367,6 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
             expect(Cause.pretty(layerTestExit.cause)).toContain("refuses live T3 home path");
           }
 
-          // 5. acquireIsolatedHomeFixture validates TMPDIR canonical parent BEFORE mkdtempSync.
           const unsafeTmpExit = yield* Effect.acquireUseRelease(
             Effect.sync(() => {
               vi.stubEnv("TMPDIR", aliasToLiveT3);
