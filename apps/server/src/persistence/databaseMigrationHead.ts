@@ -24,9 +24,51 @@ const isDamagedSqliteCause = (cause: unknown): boolean => {
   return false;
 };
 
+export type ResolvedDatabasePath =
+  | { readonly status: "missing" }
+  | { readonly status: "file"; readonly canonicalPath: string }
+  | { readonly status: "unreadable"; readonly cause: unknown };
+
+/**
+ * Canonicalize a database path once and verify the target is a regular file.
+ * Follows valid symlinks; dangling symlinks and non-files report `unreadable`, never `missing`.
+ */
+export function resolveCanonicalDatabasePath(databasePath: string): ResolvedDatabasePath {
+  try {
+    NodeFS.lstatSync(databasePath);
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
+      return { status: "missing" };
+    }
+    return { status: "unreadable", cause };
+  }
+
+  let canonicalPath: string;
+  try {
+    canonicalPath = NodeFS.realpathSync(databasePath);
+  } catch (cause) {
+    return { status: "unreadable", cause };
+  }
+
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.statSync(canonicalPath);
+  } catch (cause) {
+    return { status: "unreadable", cause };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      status: "unreadable",
+      cause: new Error(`Database path ${databasePath} is not a regular file.`),
+    };
+  }
+  return { status: "file", canonicalPath };
+}
+
 export type DatabaseReadOnlyInspection =
   | { readonly status: "missing" }
-  | { readonly status: "current_wal" }
+  | { readonly status: "current_wal"; readonly canonicalPath: string }
   | { readonly status: "pending" }
   | { readonly status: "non_wal"; readonly journalMode: string }
   | { readonly status: "incompatible"; readonly message: string }
@@ -38,25 +80,14 @@ export type DatabaseReadOnlyInspection =
  * PRAGMA journal_mode, and recorded migration ledger classification.
  */
 export function inspectDatabaseReadOnly(databasePath: string): DatabaseReadOnlyInspection {
-  let stat: NodeFS.Stats;
-  try {
-    stat = NodeFS.lstatSync(databasePath);
-  } catch (cause) {
-    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
-      return { status: "missing" };
-    }
-    return { status: "unreadable", cause };
-  }
-  if (!stat.isFile()) {
-    return {
-      status: "unreadable",
-      cause: new Error(`Database path ${databasePath} is not a regular file.`),
-    };
+  const resolved = resolveCanonicalDatabasePath(databasePath);
+  if (resolved.status !== "file") {
+    return resolved;
   }
 
   let db: NodeSqlite.DatabaseSync;
   try {
-    db = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+    db = new NodeSqlite.DatabaseSync(resolved.canonicalPath, { readOnly: true });
   } catch (cause) {
     return isDamagedSqliteCause(cause)
       ? { status: "damaged", cause }
@@ -93,7 +124,7 @@ export function inspectDatabaseReadOnly(databasePath: string): DatabaseReadOnlyI
     if (journalMode !== "wal") {
       return { status: "non_wal", journalMode };
     }
-    return { status: "current_wal" };
+    return { status: "current_wal", canonicalPath: resolved.canonicalPath };
   } catch (cause) {
     return isDamagedSqliteCause(cause)
       ? { status: "damaged", cause }
@@ -112,11 +143,15 @@ export function inspectDatabaseReadOnly(databasePath: string): DatabaseReadOnlyI
 export function recordedMigrations(
   databasePath: string,
 ): ReadonlyArray<{ readonly id: number; readonly name: string }> | null {
+  const resolved = resolveCanonicalDatabasePath(databasePath);
+  if (resolved.status === "missing") return [];
+  if (resolved.status === "unreadable") return null;
+
   let db: NodeSqlite.DatabaseSync;
   try {
-    db = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+    db = new NodeSqlite.DatabaseSync(resolved.canonicalPath, { readOnly: true });
   } catch {
-    return NodeFS.existsSync(databasePath) ? null : [];
+    return null;
   }
   try {
     const hasTable = db

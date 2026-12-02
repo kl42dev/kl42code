@@ -32,6 +32,12 @@ export interface SecretStoreLayoutClassification {
 
 export type StateDirectoryProbeStatus = "absent" | "directory" | "not_directory" | "error";
 
+export type ResolvedStateDirectory =
+  | { readonly status: "absent" }
+  | { readonly status: "directory"; readonly canonicalStateDir: string }
+  | { readonly status: "not_directory" }
+  | { readonly status: "error"; readonly cause: unknown };
+
 type PathProbe =
   | { readonly kind: "absent" }
   | { readonly kind: "file"; readonly stat: NodeFS.BigIntStats }
@@ -59,12 +65,48 @@ const probePath = (targetPath: string): PathProbe => {
   }
 };
 
+/**
+ * Canonicalize the state directory once and verify it resolves to a directory.
+ * A symlink pointing to an existing directory is accepted; a dangling symlink
+ * or non-directory reports `not_directory` (never `absent`).
+ */
+export function resolveStateDirectory(stateDir: string): ResolvedStateDirectory {
+  try {
+    NodeFS.lstatSync(stateDir, { bigint: true });
+  } catch (cause) {
+    const code = errnoCodeOf(cause);
+    if (code === "ENOENT") return { status: "absent" };
+    if (code === "ENOTDIR") return { status: "not_directory" };
+    return { status: "error", cause };
+  }
+
+  let canonicalStateDir: string;
+  try {
+    canonicalStateDir = NodeFS.realpathSync(stateDir);
+  } catch (cause) {
+    const code = errnoCodeOf(cause);
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+      return { status: "not_directory" };
+    }
+    return { status: "error", cause };
+  }
+
+  let stat: NodeFS.BigIntStats;
+  try {
+    stat = NodeFS.statSync(canonicalStateDir, { bigint: true });
+  } catch (cause) {
+    const code = errnoCodeOf(cause);
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: "not_directory" };
+    return { status: "error", cause };
+  }
+
+  return stat.isDirectory()
+    ? { status: "directory", canonicalStateDir }
+    : { status: "not_directory" };
+}
+
 export function probeStateDirectoryStatus(stateDir: string): StateDirectoryProbeStatus {
-  const probed = probePath(stateDir);
-  if (probed.kind === "absent") return "absent";
-  if (probed.kind === "directory") return "directory";
-  if (probed.kind === "error") return "error";
-  return "not_directory";
+  return resolveStateDirectory(stateDir).status;
 }
 
 type StrictJsonResult = { readonly ok: true; readonly value: unknown } | { readonly ok: false };
@@ -300,19 +342,20 @@ const hasOwn = (object: Record<string, unknown>, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(object, key);
 
 export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutClassification {
-  const dirProbe = probePath(stateDir);
-  if (dirProbe.kind !== "directory") {
+  const resolvedDir = resolveStateDirectory(stateDir);
+  if (resolvedDir.status !== "directory") {
     return { status: "unsafe_layout" };
   }
+  const canonicalStateDir = resolvedDir.canonicalStateDir;
 
   // Restore journal always takes precedence without parsing its contents.
-  const restoreJournal = probePath(NodePath.join(stateDir, RESTORE_JOURNAL_FILENAME));
+  const restoreJournal = probePath(NodePath.join(canonicalStateDir, RESTORE_JOURNAL_FILENAME));
   if (restoreJournal.kind === "error") return { status: "unsafe_layout" };
   if (restoreJournal.kind !== "absent") return { status: "restore_journal" };
 
   // Transitional layout sibling files/directories yield layout_recovery.
-  const layoutNext = probePath(NodePath.join(stateDir, SECRET_STORE_LAYOUT_NEXT_FILENAME));
-  const migrateDir = probePath(NodePath.join(stateDir, SECRET_STORE_MIGRATE_DIRNAME));
+  const layoutNext = probePath(NodePath.join(canonicalStateDir, SECRET_STORE_LAYOUT_NEXT_FILENAME));
+  const migrateDir = probePath(NodePath.join(canonicalStateDir, SECRET_STORE_MIGRATE_DIRNAME));
   if (layoutNext.kind === "error" || migrateDir.kind === "error") {
     return { status: "unsafe_layout" };
   }
@@ -320,12 +363,12 @@ export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutCl
     return { status: "layout_recovery" };
   }
 
-  const markerPath = NodePath.join(stateDir, SECRET_STORE_LAYOUT_FILENAME);
+  const markerPath = NodePath.join(canonicalStateDir, SECRET_STORE_LAYOUT_FILENAME);
   const markerProbe = probePath(markerPath);
   if (markerProbe.kind === "error") return { status: "unsafe_layout" };
 
-  const secretsProbe = probePath(NodePath.join(stateDir, LEGACY_SECRETS_DIRNAME));
-  const secretsV2Probe = probePath(NodePath.join(stateDir, V2_SECRETS_DIRNAME));
+  const secretsProbe = probePath(NodePath.join(canonicalStateDir, LEGACY_SECRETS_DIRNAME));
+  const secretsV2Probe = probePath(NodePath.join(canonicalStateDir, V2_SECRETS_DIRNAME));
   if (secretsProbe.kind === "error" || secretsV2Probe.kind === "error") {
     return { status: "unsafe_layout" };
   }

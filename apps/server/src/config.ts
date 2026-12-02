@@ -215,7 +215,11 @@ export const ensureMinimalStateDirectory = Effect.fn("ServerConfig.ensureMinimal
         );
       return;
     }
-    if (existing.value.type !== "Directory") {
+    const resolvedStat = yield* fs.realPath(stateDir).pipe(
+      Effect.flatMap((canonicalPath) => fs.stat(canonicalPath)),
+      Effect.option,
+    );
+    if (Option.isNone(resolvedStat) || resolvedStat.value.type !== "Directory") {
       return yield* PlatformError.systemError({
         _tag: "Unknown",
         module: "FileSystem",

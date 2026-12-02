@@ -26,6 +26,7 @@ import {
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { migrationManifest, runMigrations } from "./Migrations.ts";
+import { inspectDatabaseReadOnly } from "./databaseMigrationHead.ts";
 import * as SqlitePersistence from "./Sqlite.ts";
 
 const workerData = vi.hoisted((): Array<unknown> => []);
@@ -153,7 +154,7 @@ it.effect("upgrades an existing database on a read-write worker connection", () 
       ),
     );
     assert.deepInclude(workerData.slice(startedBefore), {
-      filename: dbPath,
+      filename: NodeFS.realpathSync(dbPath),
       readOnly: false,
       requireWal: false,
       allowExtension: false,
@@ -625,6 +626,91 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
           shmPresentWhenSecretsCreated,
           "shared branch must build SQLite before ServerSecretStore creates userdata/secrets",
         );
+      }),
+  );
+
+  it.effect.runIf(HostProcess.Platform.defaultValue() !== "win32")(
+    "supports symlinked statev2.sqlite and symlinked userdata state directory uniformly across server and CLI",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+
+        // 1. Symlinked statev2.sqlite pointing to an external regular WAL DB file.
+        const dbLinkFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-symlink-db-", {
+          createStateDir: true,
+        });
+        const dbLinkConfig = yield* makeIsolatedServerConfig(dbLinkFixture);
+        const externalDbPath = NodePath.join(dbLinkFixture.fixtureRoot, "external-statev2.sqlite");
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`PRAGMA journal_mode = WAL;`;
+          yield* runMigrations();
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: externalDbPath })));
+        yield* fs.symlink(externalDbPath, dbLinkConfig.dbPath);
+
+        const inspected = inspectDatabaseReadOnly(dbLinkConfig.dbPath);
+        assert.equal(inspected.status, "current_wal");
+
+        for (const mode of ["ordinary", "live"] as const) {
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const rows = yield* sql<{ readonly ok: number }>`SELECT 1 AS ok`;
+              assert.equal(rows[0]?.ok, 1);
+            }).pipe(
+              Effect.provide(
+                SqlitePersistence.layerCliStorage(mode).pipe(
+                  Layer.provide(ServerConfig.layer(dbLinkConfig)),
+                ),
+              ),
+            ),
+          );
+        }
+
+        // 2. Symlinked userdata state directory pointing to an external real directory.
+        const dirLinkFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-symlink-state-", {
+          createStateDir: false,
+        });
+        const externalStateDir = NodePath.join(dirLinkFixture.fixtureRoot, "real-userdata");
+        NodeFS.mkdirSync(dirLinkFixture.baseDir, { recursive: true, mode: 0o700 });
+        NodeFS.mkdirSync(externalStateDir, { recursive: true, mode: 0o700 });
+        yield* fs.symlink(externalStateDir, dirLinkFixture.stateDir);
+        const dirLinkConfig = yield* makeIsolatedServerConfig(dirLinkFixture);
+
+        yield* ServerConfig.ensureMinimalStateDirectory(dirLinkConfig.stateDir);
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ readonly ok: number }>`SELECT 1 AS ok`;
+            assert.equal(rows[0]?.ok, 1);
+          }).pipe(
+            Effect.provide(
+              SqlitePersistence.layerCliStorage("ordinary").pipe(
+                Layer.provide(ServerConfig.layer(dirLinkConfig)),
+              ),
+            ),
+          ),
+        );
+
+        // 3. Dangling statev2.sqlite symlink reports unreadable (not missing) and fails closed.
+        const danglingFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-dangling-db-", {
+          createStateDir: true,
+        });
+        const danglingConfig = yield* makeIsolatedServerConfig(danglingFixture);
+        yield* fs.symlink(
+          NodePath.join(danglingFixture.fixtureRoot, "missing-target.sqlite"),
+          danglingConfig.dbPath,
+        );
+        assert.equal(inspectDatabaseReadOnly(danglingConfig.dbPath).status, "unreadable");
+        const danglingErr = yield* Effect.void.pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("live").pipe(
+              Layer.provide(ServerConfig.layer(danglingConfig)),
+            ),
+          ),
+          Effect.flip,
+        );
+        assert.isTrue(SqlError.isSqlError(danglingErr));
       }),
   );
 });

@@ -23,7 +23,7 @@ import {
   SecretStoreLockError,
   secretStoreLockPath,
 } from "./SecretStoreLock.ts";
-import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
+import { classifySecretStoreLayout, probeStateDirectoryStatus } from "./secretStoreLayout.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import {
   acquireIsolatedHomeFixture,
@@ -902,4 +902,62 @@ it.effect(
       yield* stagedStore.set("staged-key", new TextEncoder().encode("staged"));
       assert.isTrue(Option.isSome(yield* stagedStore.get("staged-key")));
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect.runIf(isPosix)(
+  "canonicalizes a symlinked state directory while rejecting dangling symlinks and symlinked child markers",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-symlink-state-dir-", {
+        createStateDir: false,
+      });
+      const realStateDir = NodePath.join(fixture.fixtureRoot, "external-userdata");
+      NodeFS.mkdirSync(fixture.baseDir, { recursive: true, mode: 0o700 });
+      NodeFS.mkdirSync(realStateDir, { recursive: true, mode: 0o700 });
+      const canonicalTarget = NodeFS.realpathSync(realStateDir);
+      NodeFS.symlinkSync(realStateDir, fixture.stateDir);
+
+      assert.equal(probeStateDirectoryStatus(fixture.stateDir), "directory");
+      assert.equal(classifySecretStoreLayout(fixture.stateDir).status, "legacy");
+      const lease = acquireLayoutLock(fixture.stateDir, {
+        mode: "shared",
+        busyTimeoutMs: 0,
+        createIfMissing: true,
+      });
+      try {
+        assert.equal(lease.stateDir, canonicalTarget);
+      } finally {
+        lease.release();
+      }
+
+      // Symlinked child markers inside the canonical state directory remain unsafe_layout.
+      const externalMarker = NodePath.join(fixture.fixtureRoot, "marker.json");
+      NodeFS.writeFileSync(externalMarker, JSON.stringify({ version: 1, phase: "legacy" }));
+      NodeFS.symlinkSync(
+        externalMarker,
+        NodePath.join(canonicalTarget, "secret-store-layout.json"),
+      );
+      assert.equal(classifySecretStoreLayout(fixture.stateDir).status, "unsafe_layout");
+      NodeFS.unlinkSync(NodePath.join(canonicalTarget, "secret-store-layout.json"));
+
+      // A dangling stateDir symlink is not absent; it must refuse as not_directory / unsafe_layout / unsafe_lock.
+      const danglingFixture = yield* acquireIsolatedHomeFixture("t3-dangling-state-dir-", {
+        createStateDir: false,
+      });
+      NodeFS.mkdirSync(danglingFixture.baseDir, { recursive: true, mode: 0o700 });
+      NodeFS.symlinkSync(
+        NodePath.join(danglingFixture.fixtureRoot, "does-not-exist"),
+        danglingFixture.stateDir,
+      );
+      assert.equal(probeStateDirectoryStatus(danglingFixture.stateDir), "not_directory");
+      assert.equal(classifySecretStoreLayout(danglingFixture.stateDir).status, "unsafe_layout");
+      const danglingLockErr = captureLockError(() =>
+        acquireLayoutLock(danglingFixture.stateDir, {
+          mode: "shared",
+          busyTimeoutMs: 0,
+          createIfMissing: false,
+        }),
+      );
+      assert.equal(danglingLockErr.reason, "unsafe_lock");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

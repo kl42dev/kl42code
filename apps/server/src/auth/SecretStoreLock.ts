@@ -4,6 +4,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
+import { resolveStateDirectory } from "./secretStoreLayout.ts";
+
 export const SECRET_STORE_LOCK_FILENAME = "secret-store.lock";
 export const SECRET_STORE_LOCK_TEMP_PATTERN =
   /^\.secret-store\.lock\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
@@ -146,49 +148,33 @@ function failLock(
 
 const resolveExistingStateDir = (stateDir: string, createIfMissing: boolean): string => {
   const initialLockPath = secretStoreLockPath(stateDir);
-  let canonicalStateDir: string;
-  try {
-    canonicalStateDir = NodeFS.realpathSync(stateDir);
-  } catch (cause) {
-    const code = errnoCodeOf(cause);
-    if (code === "ENOENT") {
-      failLock(
-        createIfMissing ? "lock_io" : "lock_missing",
-        stateDir,
-        initialLockPath,
-        `State directory ${stateDir} does not exist.`,
-        cause,
-      );
-    }
+  const resolved = resolveStateDirectory(stateDir);
+  if (resolved.status === "directory") {
+    return resolved.canonicalStateDir;
+  }
+  if (resolved.status === "absent") {
     failLock(
-      code === "ENOTDIR" ? "unsafe_lock" : "lock_io",
+      createIfMissing ? "lock_io" : "lock_missing",
       stateDir,
       initialLockPath,
-      `Could not resolve state directory ${stateDir}.`,
-      cause,
+      `State directory ${stateDir} does not exist.`,
     );
   }
-  let dirStat: NodeFS.BigIntStats;
-  try {
-    dirStat = NodeFS.statSync(canonicalStateDir, { bigint: true });
-  } catch (cause) {
-    failLock(
-      "lock_io",
-      canonicalStateDir,
-      secretStoreLockPath(canonicalStateDir),
-      `Could not inspect state directory ${canonicalStateDir}.`,
-      cause,
-    );
-  }
-  if (!dirStat.isDirectory()) {
+  if (resolved.status === "not_directory") {
     failLock(
       "unsafe_lock",
-      canonicalStateDir,
-      secretStoreLockPath(canonicalStateDir),
-      `State path ${canonicalStateDir} is not a directory.`,
+      stateDir,
+      initialLockPath,
+      `State path ${stateDir} is not a directory.`,
     );
   }
-  return canonicalStateDir;
+  failLock(
+    "lock_io",
+    stateDir,
+    initialLockPath,
+    `Could not resolve state directory ${stateDir}.`,
+    resolved.cause,
+  );
 };
 
 const lstatLockPath = (stateDir: string, lockPath: string): NodeFS.BigIntStats | undefined => {

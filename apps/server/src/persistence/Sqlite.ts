@@ -17,6 +17,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import {
   inspectDatabaseReadOnly,
+  resolveCanonicalDatabasePath,
   type DatabaseReadOnlyInspection,
 } from "./databaseMigrationHead.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
@@ -133,16 +134,40 @@ const makeLayerFromPath = <E, R>(
     if (options?.createParentDirectory !== false) {
       yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
     }
+    let resolvedDbPath = dbPath;
+    if (dbPath !== ":memory:") {
+      const resolved = resolveCanonicalDatabasePath(dbPath);
+      if (resolved.status === "unreadable") {
+        return Layer.effect(
+          SqlClient.SqlClient,
+          Effect.fail(
+            new SqlError.SqlError({
+              reason: new SqlError.UnknownError({
+                cause: resolved.cause,
+                operation: "open",
+                message:
+                  resolved.cause instanceof Error
+                    ? resolved.cause.message
+                    : `Could not open ${dbPath}`,
+              }),
+            }),
+          ),
+        );
+      }
+      if (resolved.status === "file") {
+        resolvedDbPath = resolved.canonicalPath;
+      }
+    }
 
     return Layer.provideMerge(
-      makeSetup(dbPath),
+      makeSetup(resolvedDbPath),
       NodeSqliteClient.layer({
-        filename: dbPath,
+        filename: resolvedDbPath,
         readerWorker: true,
         // A slow disk then delays writes instead of freezing every client.
         writerWorker: true,
         spanAttributes: {
-          "db.name": path.basename(dbPath),
+          "db.name": path.basename(resolvedDbPath),
           "service.name": "t3code-server",
         },
       }),
@@ -275,7 +300,7 @@ export const layerCliStorage = (mode: CliStorageMode) =>
           }).pipe(Scope.provide(probeScope));
           const probed = inspectDatabaseReadOnly(config.dbPath);
           if (probed.status === "current_wal") {
-            return { kind: "ready" as const, lease };
+            return { kind: "ready" as const, lease, canonicalPath: probed.canonicalPath };
           }
           return { kind: "other" as const, probed };
         }).pipe(
@@ -286,7 +311,10 @@ export const layerCliStorage = (mode: CliStorageMode) =>
           ),
         );
         if (probeResult.kind === "ready") {
-          return buildOrderedStorage(layerSharedCurrentWal(config.dbPath), probeResult.lease);
+          return buildOrderedStorage(
+            layerSharedCurrentWal(probeResult.canonicalPath),
+            probeResult.lease,
+          );
         }
         const { probed } = probeResult;
         if (
