@@ -417,6 +417,7 @@ interface ClaudeContextPolicyPlan {
   readonly identity: Omit<ContextPolicyBinding, "result" | "previousApplied">;
   readonly resolution: ContextPolicySnapshot["resolution"];
   readonly qualification?: ClaudeContextPolicyModelQualification;
+  readonly rowModels?: ReadonlyMap<string, ReadonlySet<number>>;
   readonly launchWindow?: string;
   readonly observedApiProvider?: string;
   readonly verifiedEndpoint?: string;
@@ -435,6 +436,22 @@ function claudePinnedContextPolicyEndpoint(
     return undefined;
   }
   return plan.verifiedEndpoint;
+}
+
+function liveOverrideSupportsModelSelection(input: {
+  readonly live: Pick<
+    ClaudeLiveQueryContext,
+    "contextPolicyLaunchWindow" | "contextPolicyRowModels"
+  >;
+  readonly selection: CompiledClaudeModelSelection;
+  readonly windowTokens: number | undefined;
+}): boolean {
+  if (input.live.contextPolicyLaunchWindow === undefined) return true;
+  const rowModels = input.live.contextPolicyRowModels;
+  if (rowModels === undefined) return true;
+  const rowWindows = rowModels.get(input.selection.apiModelId);
+  if (rowWindows === undefined) return false;
+  return input.windowTokens === undefined || rowWindows.has(input.windowTokens);
 }
 
 const CLAUDE_MANAGED_FAMILY_PATTERN = /(?:^|[.-])claude-(opus|sonnet|haiku|fable)(?:-|$)/;
@@ -5801,6 +5818,7 @@ interface ClaudeLiveQueryContext {
   readonly queryPolicyKey: string;
   readonly contextPolicyLaunchWindow?: string;
   readonly contextPolicyPinnedEndpoint?: string;
+  readonly contextPolicyRowModels?: ReadonlyMap<string, ReadonlySet<number>>;
   contextPolicyBinding?: ContextPolicyBinding;
   contextPolicyQualification?: ClaudeContextPolicyModelQualification;
   contextPolicyWindow?: { readonly model: string; readonly tokens: number };
@@ -14389,6 +14407,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               resolution,
               ...(observedApiProvider === undefined ? {} : { observedApiProvider }),
               verifiedEndpoint: qualification.endpoint,
+              ...(CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent
+                ? { rowModels: qualification.models }
+                : {}),
               qualification: {
                 cliVersion: qualification.cliVersion,
                 reserveTokens: qualification.reserveTokens,
@@ -14639,14 +14660,41 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           let compiledSelection = compileClaudeModelSelection(turnInput.modelSelection, catalog);
           const initialSelection = compiledSelection;
           const policyLive = existing?.nativeThreadId === nativeThreadId ? existing : null;
+          const followUpWindowTokensFor = (
+            live: ClaudeLiveQueryContext,
+            selection: CompiledClaudeModelSelection,
+            currentCatalog: ClaudeModelCatalog,
+          ): number | undefined => {
+            const observed = live.contextPolicyWindow;
+            if (
+              live.settingsCwd === turnInput.runtimePolicy.cwd &&
+              observed?.model === selection.apiModelId
+            ) {
+              return observed.tokens;
+            }
+            return (
+              turnInput.contextPolicy?.basis.windowTokens ??
+              resolveClaudeCatalogContextWindowTokens(currentCatalog, turnInput.modelSelection)
+            );
+          };
+          const overrideBlocksReuse =
+            !turnInput.resume &&
+            reuseLaunchSettings &&
+            existing !== null &&
+            !liveOverrideSupportsModelSelection({
+              live: existing,
+              selection: initialSelection,
+              windowTokens: followUpWindowTokensFor(existing, initialSelection, catalog),
+            });
           const canReuseSelection = (
             live: ClaudeLiveQueryContext,
             selection: CompiledClaudeModelSelection,
           ) =>
-            live.selection.queryIdentity === selection.queryIdentity ||
-            (canApplyClaudeSelectionLive(live.selection, selection) &&
-              (live.selection.apiModelId === selection.apiModelId ||
-                live.openedPermissionMode === queryPolicy.permissionMode));
+            !overrideBlocksReuse &&
+            (live.selection.queryIdentity === selection.queryIdentity ||
+              (canApplyClaudeSelectionLive(live.selection, selection) &&
+                (live.selection.apiModelId === selection.apiModelId ||
+                  live.openedPermissionMode === queryPolicy.permissionMode)));
           // Keep the ordinary reuse decision taken before reloading launch settings fixed.
           const reusable =
             !turnInput.resume &&
@@ -14754,7 +14802,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             (existing.nativeThreadId === nativeThreadId ||
               existing.lastTurn?.input.threadId === turnInput.threadId) &&
             !existing.stopping &&
-            (yield* liveProcessRunsBackgroundWork(existing))
+            ((yield* liveProcessRunsBackgroundWork(existing)) ||
+              (overrideBlocksReuse && (yield* hasContextPolicyReopenBlockers(existing))))
           ) {
             return yield* new ClaudeBackgroundWorkBlocksQueryReplacementError();
           }
@@ -14843,12 +14892,30 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               unconfirmedReuseFallback = reused;
             }
           } else if (existing !== null) {
-            existing.stopping = true;
-            yield* invalidateQueryContextPolicyBinding(
-              existing,
-              existing.nativeThreadId === nativeThreadId ? turnInput.threadId : undefined,
-            );
-            yield* existing.query.close.pipe(Effect.ignore);
+            if (overrideBlocksReuse) {
+              const closedForOverride = yield* sdkMessageLock.withPermits(1)(
+                Effect.gen(function* () {
+                  if (yield* hasContextPolicyReopenBlockers(existing)) return false;
+                  existing.stopping = true;
+                  yield* invalidateQueryContextPolicyBinding(
+                    existing,
+                    existing.nativeThreadId === nativeThreadId ? turnInput.threadId : undefined,
+                  );
+                  yield* existing.query.close.pipe(Effect.ignore);
+                  return true;
+                }),
+              );
+              if (!closedForOverride) {
+                return yield* new ClaudeBackgroundWorkBlocksQueryReplacementError();
+              }
+            } else {
+              existing.stopping = true;
+              yield* invalidateQueryContextPolicyBinding(
+                existing,
+                existing.nativeThreadId === nativeThreadId ? turnInput.threadId : undefined,
+              );
+              yield* existing.query.close.pipe(Effect.ignore);
+            }
           }
           clearedNativeSessions.delete(nativeThreadId);
 
@@ -14881,6 +14948,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const openConfiguredQuery = Effect.fnUntraced(function* (override: {
             readonly launchWindow: string | undefined;
             readonly pinnedEndpoint: string | undefined;
+            readonly rowModels: ReadonlyMap<string, ReadonlySet<number>> | undefined;
           }) {
             const activePrompts: ClaudeActivePromptsState = {
               pending: undefined,
@@ -15031,6 +15099,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ...(override.pinnedEndpoint === undefined
                 ? {}
                 : { contextPolicyPinnedEndpoint: override.pinnedEndpoint }),
+              ...(override.launchWindow === undefined || override.rowModels === undefined
+                ? {}
+                : { contextPolicyRowModels: override.rowModels }),
               dialogOwner: initialDialogOwner,
               selection: compiledSelection,
               flagEnvironment,
@@ -15068,9 +15139,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               unconfirmedReuseFallback === undefined
                 ? claudePinnedContextPolicyEndpoint(contextPolicyPlan)
                 : undefined,
+            rowModels:
+              unconfirmedReuseFallback === undefined ? contextPolicyPlan?.rowModels : undefined,
           });
           if (unconfirmedReuseFallback !== undefined) {
-            spawned.context.contextPolicyBinding = unconfirmedReuseFallback.binding;
+            if (unconfirmedReuseFallback.binding !== undefined) {
+              spawned.context.contextPolicyBinding = unconfirmedReuseFallback.binding;
+            }
             spawned.context.observedApiProvider = unconfirmedReuseFallback.observedApiProvider;
             if (unconfirmedReuseFallback.qualification !== undefined) {
               spawned.context.contextPolicyQualification = unconfirmedReuseFallback.qualification;
@@ -15092,8 +15167,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               spawned = yield* openConfiguredQuery({
                 launchWindow: undefined,
                 pinnedEndpoint: undefined,
+                rowModels: undefined,
               });
-              spawned.context.contextPolicyBinding = failedBinding;
+              if (failedBinding !== undefined) {
+                spawned.context.contextPolicyBinding = failedBinding;
+              }
               spawned.context.observedApiProvider = observedApiProvider;
               if (failedQualification !== undefined) {
                 spawned.context.contextPolicyQualification = failedQualification;
@@ -16091,17 +16169,39 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               persistAttachmentBudget(existing.nativeThreadId),
             );
             // A selection sent with the steer applies to the running turn when the live process can switch to it.
-            const steerSelection =
+            const steerCatalog =
               turnInput.modelSelection === undefined
                 ? undefined
-                : compileClaudeModelSelection(
-                    turnInput.modelSelection,
-                    yield* routedCatalogFor(existing),
+                : yield* routedCatalogFor(existing);
+            const steerSelection =
+              turnInput.modelSelection === undefined || steerCatalog === undefined
+                ? undefined
+                : compileClaudeModelSelection(turnInput.modelSelection, steerCatalog);
+            const steerWindowTokens =
+              turnInput.modelSelection === undefined || steerCatalog === undefined
+                ? undefined
+                : resolveClaudeCatalogContextWindowTokens(steerCatalog, turnInput.modelSelection);
+            const currentTurnWindowTokens =
+              steerCatalog === undefined
+                ? undefined
+                : resolveClaudeCatalogContextWindowTokens(
+                    steerCatalog,
+                    currentTurn.input.modelSelection,
                   );
+            const steerChangesModelOrWindow =
+              steerSelection !== undefined &&
+              (existing.selection.apiModelId !== steerSelection.apiModelId ||
+                steerWindowTokens !== currentTurnWindowTokens);
             const liveSteerSelection =
               steerSelection !== undefined &&
               existing.selection.queryIdentity !== steerSelection.queryIdentity &&
               canApplyClaudeSelectionLive(existing.selection, steerSelection) &&
+              (!steerChangesModelOrWindow ||
+                liveOverrideSupportsModelSelection({
+                  live: existing,
+                  selection: steerSelection,
+                  windowTokens: steerWindowTokens,
+                })) &&
               (existing.selection.apiModelId === steerSelection.apiModelId ||
                 existing.openedPermissionMode === currentTurn.queryPolicy.permissionMode)
                 ? steerSelection

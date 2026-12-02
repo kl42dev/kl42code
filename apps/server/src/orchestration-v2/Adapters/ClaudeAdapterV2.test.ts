@@ -8192,6 +8192,214 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.lengthOf(busyHarness.offeredToQueries, 1);
         }).pipe(Effect.provide(services)),
     );
+
+    it.effect(
+      "defers live steer and busy follow-up model or window changes absent from the matched row while keeping listed-model steers live",
+      () =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const rowQualification = {
+            ...qualification,
+            models: new Map([
+              [model, new Set([200_000])],
+              ["claude-opus-4-6[1m]", new Set([1_000_000])],
+            ]),
+          };
+          const listedPeerSelection = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-opus-4-6",
+            options: [{ id: "contextWindow", value: "1m" }],
+          };
+          const unlistedModelSelection = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-unlisted-model",
+            options: [{ id: "effort", value: "high" }],
+          };
+          const unlistedWindowModelSelection = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model,
+            options: [{ id: "contextWindow", value: "1m" }],
+          };
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+
+          // 1. Steer: unlisted model and unlisted [1m] window do NOT call setModel on an overridden
+          // process; a model listed by the row steers live as today.
+          const steerHarness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(rowQualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const turn1 = turn(steerHarness, now, 1, desired);
+          yield* steerHarness.runtime.startTurn(turn1);
+          yield* steerHarness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              permissionMode: "bypassPermissions",
+              model,
+            }),
+          );
+          const turn1ProviderTurnId = idAllocator.derive.providerTurn({
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeTurnId: `turn:${turn1.attemptId}`,
+          });
+          yield* steerHarness.runtime.steerTurn({
+            threadId: steerHarness.threadId,
+            runId: turn1.runId,
+            providerThread: steerHarness.providerThread,
+            providerTurnId: turn1ProviderTurnId,
+            modelSelection: unlistedModelSelection,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make("steer-unlisted-model"),
+              text: "Switch to unlisted model.",
+              attachments: [],
+            },
+          });
+          yield* steerHarness.runtime.steerTurn({
+            threadId: steerHarness.threadId,
+            runId: turn1.runId,
+            providerThread: steerHarness.providerThread,
+            providerTurnId: turn1ProviderTurnId,
+            modelSelection: unlistedWindowModelSelection,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make("steer-unlisted-window"),
+              text: "Switch to unlisted 1m window.",
+              attachments: [],
+            },
+          });
+          const hasModelChange = (changes: ReadonlyArray<unknown>, expectedModel: string) =>
+            changes.some(
+              (change) =>
+                typeof change === "object" &&
+                change !== null &&
+                "model" in change &&
+                change.model === expectedModel,
+            );
+          assert.isFalse(
+            hasModelChange(steerHarness.liveSelectionChanges, "claude-unlisted-model"),
+            "steer must not call setModel for a model absent from the matched row",
+          );
+          assert.isFalse(
+            hasModelChange(steerHarness.liveSelectionChanges, `${model}[1m]`),
+            "steer must not call setModel for a model/window absent from the matched row",
+          );
+
+          yield* steerHarness.runtime.steerTurn({
+            threadId: steerHarness.threadId,
+            runId: turn1.runId,
+            providerThread: steerHarness.providerThread,
+            providerTurnId: turn1ProviderTurnId,
+            modelSelection: listedPeerSelection,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make("steer-listed-peer"),
+              text: "Switch to listed opus 1m.",
+              attachments: [],
+            },
+          });
+          assert.deepInclude(steerHarness.liveSelectionChanges, { model: "claude-opus-4-6[1m]" });
+          yield* result(steerHarness, 1);
+
+          // 2. Follow-up while background work holds the overridden process: unlisted model and
+          // unlisted window are both deferred (ClaudeBackgroundWorkBlocksQueryReplacementError)
+          // instead of calling setModel or sending a prompt with the native override still active.
+          const busyHarness = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+            contextPolicyQualification: Effect.succeed(rowQualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* busyHarness.runtime.startTurn(turn(busyHarness, now, 1, desired));
+          yield* busyHarness.offerAndWait(wakeTaskStarted);
+          yield* result(busyHarness, 1);
+          assert.lengthOf(busyHarness.offeredToQueries, 1);
+
+          const deferredModel = yield* busyHarness.runtime
+            .startTurn(
+              turn(
+                busyHarness,
+                now,
+                2,
+                policy(2, fixed(100_000), {
+                  modelSelection: unlistedModelSelection,
+                  windowTokens: 200_000,
+                }),
+              ),
+            )
+            .pipe(Effect.result);
+          assert.equal(deferredModel._tag, "Failure");
+          if (deferredModel._tag === "Failure") {
+            assert.instanceOf(
+              deferredModel.failure.cause,
+              ClaudeAdapterV2.ClaudeBackgroundWorkBlocksQueryReplacementError,
+            );
+          }
+
+          const deferredWindow = yield* busyHarness.runtime
+            .startTurn(
+              turn(
+                busyHarness,
+                now,
+                3,
+                policy(3, fixed(100_000), {
+                  modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                  windowTokens: 500_000,
+                }),
+              ),
+            )
+            .pipe(Effect.result);
+          assert.equal(deferredWindow._tag, "Failure");
+          if (deferredWindow._tag === "Failure") {
+            assert.instanceOf(
+              deferredWindow.failure.cause,
+              ClaudeAdapterV2.ClaudeBackgroundWorkBlocksQueryReplacementError,
+            );
+          }
+          assert.lengthOf(busyHarness.openedQueries, 1);
+          assert.lengthOf(busyHarness.offeredToQueries, 1);
+          assert.isFalse(hasModelChange(busyHarness.liveSelectionChanges, "claude-unlisted-model"));
+
+          // 3. Once background work completes, the follow-up clears the override by reopening
+          // with ordinary settings and sends the prompt to the unlisted model without launchWindow.
+          yield* busyHarness.runtime.startTurn(turn(busyHarness, now, 4, desired));
+          yield* busyHarness.offerAndWait(wakeNotification);
+          yield* result(busyHarness, 4);
+          assert.isFalse(yield* busyHarness.hasPendingBackgroundWork);
+
+          yield* busyHarness.runtime.startTurn(
+            turn(
+              busyHarness,
+              now,
+              5,
+              policy(5, fixed(100_000), {
+                modelSelection: unlistedModelSelection,
+                windowTokens: 200_000,
+              }),
+            ),
+          );
+          yield* result(busyHarness, 5);
+          assert.deepEqual(
+            busyHarness.openedQueries.map((entry) => ({
+              model: entry.model,
+              window: launchWindow(entry),
+            })),
+            [
+              { model, window: "133000" },
+              { model: "claude-unlisted-model", window: undefined },
+            ],
+          );
+          assert.lengthOf(busyHarness.offeredToQueries, 3);
+          assert.equal(busyHarness.offeredToQueries[2]?.model, "claude-unlisted-model");
+          assert.isUndefined(launchWindow(busyHarness.offeredToQueries[2]));
+        }).pipe(Effect.provide(services)),
+    );
   });
 
   describe("Claude Library session inputs", () => {
