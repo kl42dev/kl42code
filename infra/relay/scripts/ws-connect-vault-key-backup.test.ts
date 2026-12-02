@@ -30,7 +30,10 @@ it("runs the Node entry point through a symlink", () => {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "vault-entry-"));
   try {
     const entry = NodePath.join(root, "escrow.ts");
-    NodeFS.symlinkSync(NodeURL.fileURLToPath(new URL("./ws-connect-vault-key-backup.ts", import.meta.url)), entry);
+    NodeFS.symlinkSync(
+      NodeURL.fileURLToPath(new URL("./ws-connect-vault-key-backup.ts", import.meta.url)),
+      entry,
+    );
     const child = NodeChildProcess.spawnSync(process.execPath, [entry, "invalid"], {
       cwd: root,
       encoding: "utf8",

@@ -3,7 +3,6 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
 import {
@@ -225,10 +224,10 @@ function distinctRecipient(file: string, forbidden: string | undefined): string 
   return recipient;
 }
 
-function runAge(command: string, action: "encrypt" | "decrypt", argument: string, bytes: Buffer) {
+function runAge(action: "encrypt" | "decrypt", argument: string, bytes: Buffer) {
   const child = NodeChildProcess.spawnSync(
-    "sh",
-    ["-c", command, "ws-connect-vault-key-backup", action, argument],
+    "age",
+    action === "encrypt" ? ["-r", argument] : ["-d", "-i", argument],
     {
       input: bytes,
       stdio: ["pipe", "pipe", "ignore"],
@@ -268,7 +267,7 @@ function flags<const Options extends FlagOptions>(
   }
 }
 
-function backup(command: string, args: string[]) {
+function backup(args: string[]) {
   const { values } = flags(args, {
     "key-file": { type: "string" },
     "canary-file": { type: "string" },
@@ -297,7 +296,7 @@ function backup(command: string, args: string[]) {
       "canary.json": stagedCanary.bytes,
     });
     try {
-      const encrypted = runAge(command, "encrypt", recipient, tar);
+      const encrypted = runAge("encrypt", recipient, tar);
       assertVaultFileTarget(stagedRing.target);
       assertVaultFileTarget(stagedCanary.target);
       publishVaultFile(target, encrypted);
@@ -310,7 +309,7 @@ function backup(command: string, args: string[]) {
   }
 }
 
-function openArchive(command: string, action: "verify" | "restore", args: string[]) {
+function openArchive(action: "verify" | "restore", args: string[]) {
   const { positionals, values } = flags(
     args,
     {
@@ -360,7 +359,7 @@ function openArchive(command: string, action: "verify" | "restore", args: string
   if (target?.file && sameVaultFileIdentity(target.file, encrypted.identity)) {
     throw new EscrowError("Choose a separate Vault keyring target.");
   }
-  const tar = runAge(command, "decrypt", identity.path, encrypted.bytes);
+  const tar = runAge("decrypt", identity.path, encrypted.bytes);
   try {
     assertVaultFileTarget(identity);
     const { ring, ringBytes } = verifyVaultKeyTar(tar);
@@ -382,12 +381,11 @@ function openArchive(command: string, action: "verify" | "restore", args: string
   }
 }
 
-if (process.argv[1] && NodeURL.pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (import.meta.main) {
   try {
-    const [command, action, ...args] = process.argv.slice(2);
-    if (!command) throw new EscrowError(usage);
-    if (action === "backup") backup(command, args);
-    else if (action === "verify" || action === "restore") openArchive(command, action, args);
+    const [action, ...args] = process.argv.slice(2);
+    if (action === "backup") backup(args);
+    else if (action === "verify" || action === "restore") openArchive(action, args);
     else throw new EscrowError(usage);
   } catch (error) {
     process.stderr.write(
