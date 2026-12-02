@@ -8,6 +8,7 @@ import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
 import { SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
@@ -69,6 +70,18 @@ export interface IsolatedHomeFixture {
   readonly dispose: () => void;
 }
 
+const assertStrictEnvPathValue = (value: string, label: string): void => {
+  if (value.trim().length === 0) {
+    throw new Error(`Refusing empty path value for ${label}.`);
+  }
+  if (value !== value.trim()) {
+    throw new Error(
+      `Refusing leading or trailing whitespace in ${label}: ${JSON.stringify(value)}`,
+    );
+  }
+  ServerConfig.assertNormalizedAbsolutePath(value, label);
+};
+
 export function buildSanitizedChildEnv(input: {
   readonly fixtureRoot: string;
   readonly baseDir?: string;
@@ -78,6 +91,40 @@ export function buildSanitizedChildEnv(input: {
   readonly tmpDir?: string;
   readonly extra?: Readonly<Record<string, string | undefined>>;
 }): NodeJS.ProcessEnv {
+  assertStrictEnvPathValue(input.fixtureRoot, "fixtureRoot");
+
+  const explicitPathInputs: Readonly<
+    Record<(typeof ISOLATED_PATH_ENV_KEYS)[number], string | undefined>
+  > = {
+    HOME: input.homeDir,
+    T3CODE_HOME: input.baseDir,
+    XDG_CONFIG_HOME: input.xdgConfigHome,
+    XDG_RUNTIME_DIR: input.xdgRuntimeDir,
+    TMPDIR: input.tmpDir,
+  };
+  if (input.extra !== undefined) {
+    for (const key of FORBIDDEN_MANAGER_AND_BUS_ENV_KEYS) {
+      if (input.extra[key] !== undefined) {
+        throw new Error(
+          `Refusing unisolated manager or bus environment override ${key}=${input.extra[key]}`,
+        );
+      }
+    }
+    if (input.extra.T3CODE_TRACE_FILE !== undefined) {
+      assertStrictEnvPathValue(input.extra.T3CODE_TRACE_FILE, "env.T3CODE_TRACE_FILE");
+    }
+  }
+  for (const key of ISOLATED_PATH_ENV_KEYS) {
+    const hasExtra = input.extra !== undefined && Object.hasOwn(input.extra, key);
+    const rawValue = hasExtra ? input.extra![key] : explicitPathInputs[key];
+    if (hasExtra && rawValue === undefined) {
+      throw new Error(`Missing required isolated environment variable env.${key}`);
+    }
+    if (rawValue !== undefined) {
+      assertStrictEnvPathValue(rawValue, `env.${key}`);
+    }
+  }
+
   const canonicalRoot = ServerConfig.assertDisposableCanonicalPath(
     input.fixtureRoot,
     "fixtureRoot",
@@ -113,9 +160,7 @@ export function buildSanitizedChildEnv(input: {
   }
 
   if (env.T3CODE_TRACE_FILE !== undefined) {
-    if (env.T3CODE_TRACE_FILE.trim().length === 0) {
-      throw new Error("Refusing empty T3CODE_TRACE_FILE override in isolated child environment.");
-    }
+    assertStrictEnvPathValue(env.T3CODE_TRACE_FILE, "env.T3CODE_TRACE_FILE");
     ServerConfig.assertIsolatedCanonicalPath(
       canonicalRoot,
       env.T3CODE_TRACE_FILE,
@@ -129,6 +174,7 @@ export function buildSanitizedChildEnv(input: {
     if (typeof value !== "string" || value.trim().length === 0) {
       throw new Error(`Missing required isolated environment variable env.${key}`);
     }
+    assertStrictEnvPathValue(value, `env.${key}`);
     const { canonicalCandidate } = ServerConfig.assertIsolatedCanonicalPath(
       canonicalRoot,
       value,
@@ -147,6 +193,15 @@ export function buildSanitizedChildEnv(input: {
         );
       }
     }
+  }
+
+  const derivedPaths = Effect.runSync(
+    ServerConfig.deriveServerPaths(env.T3CODE_HOME!, undefined, {
+      baseDirIsExplicit: true,
+    }).pipe(Effect.provide(Path.layer)),
+  );
+  for (const key of ServerConfig.SERVER_WRITABLE_PATH_KEYS) {
+    ServerConfig.assertIsolatedCanonicalPath(canonicalRoot, derivedPaths[key], key);
   }
 
   return env;
@@ -237,6 +292,20 @@ export const makeIsolatedServerConfig = Effect.fn("testkit.makeIsolatedServerCon
   fixture: Pick<IsolatedHomeFixture, "fixtureRoot" | "baseDir">,
   overrides?: Partial<ServerConfig.ServerConfig["Service"]>,
 ) {
+  ServerConfig.assertNormalizedAbsolutePath(fixture.fixtureRoot, "fixtureRoot");
+  ServerConfig.assertNormalizedAbsolutePath(fixture.baseDir, "baseDir");
+  if (overrides?.baseDir !== undefined) {
+    ServerConfig.assertNormalizedAbsolutePath(overrides.baseDir, "baseDir");
+  }
+  if (overrides?.cwd !== undefined) {
+    ServerConfig.assertNormalizedAbsolutePath(overrides.cwd, "cwd");
+  }
+  for (const key of ServerConfig.SERVER_WRITABLE_PATH_KEYS) {
+    const overrideValue = overrides?.[key];
+    if (overrideValue !== undefined) {
+      ServerConfig.assertNormalizedAbsolutePath(overrideValue, key);
+    }
+  }
   ServerConfig.assertIsolatedCanonicalPath(fixture.fixtureRoot, fixture.baseDir, "baseDir");
   const effectiveBaseDir = overrides?.baseDir ?? fixture.baseDir;
   ServerConfig.assertIsolatedCanonicalPath(fixture.fixtureRoot, effectiveBaseDir, "baseDir");

@@ -78,6 +78,7 @@ class EnvironmentBackupError extends Schema.TaggedError<
   pendingUpdateKind: Schema.optional(
     Schema.Literals(["update_pending", "rollback_pending", "unreadable_state"]),
   ),
+  pendingUpdateStatePath: Schema.optional(Schema.String),
   pendingUpdateId: Schema.optional(Schema.String),
   pendingUpdateFromVersion: Schema.optional(Schema.String),
   pendingUpdateTargetVersion: Schema.optional(Schema.String),
@@ -101,7 +102,9 @@ class EnvironmentBackupError extends Schema.TaggedError<
         const baseFlag =
           this.quotedBaseDir === undefined ? "" : ` --base-dir ${this.quotedBaseDir}`;
         if (this.pendingUpdateKind === "unreadable_state") {
-          return `Could not read the background service update state under ${this.baseDir ?? "this T3 home"}/runtime. Inspect or repair the service state before restoring.`;
+          const unreadablePath =
+            this.pendingUpdateStatePath ?? `${this.baseDir ?? "this T3 home"}/runtime`;
+          return `Could not read the background service update state at ${unreadablePath}. Inspect or repair that service state before restoring here, or restore into a separate empty base directory with \`--base-dir\`.`;
         }
         const versionDetail =
           this.pendingUpdateFromVersion !== undefined &&
@@ -110,9 +113,9 @@ class EnvironmentBackupError extends Schema.TaggedError<
             : "";
         const updateLabel = `update ${this.pendingUpdateId ?? "unknown"}${versionDetail}`;
         if (this.pendingUpdateKind === "rollback_pending") {
-          return `This T3 home has an unresolved service update rollback for ${updateLabel} that could overwrite a restored database on the next start. Restart the managed service with \`t3 service restart${baseFlag}\` (or start its launcher) so it finishes rolling back, stop the service again, and then retry the restore.`;
+          return `This T3 home has an unresolved service update rollback for ${updateLabel} that could overwrite a restored database on the next start. This home's background service or launcher must finish rolling back that update before restoring here. When the background service is installed for this home, run \`t3 service restart${baseFlag}\` to let it finish rolling back, stop it again, and retry the restore; or restore into a separate empty base directory with \`--base-dir\`.`;
         }
-        return `This T3 home has a pending service update for ${updateLabel} that could snapshot or roll back the database on the next start. Restart the managed service with \`t3 service restart${baseFlag}\` (or start its launcher) so it finishes or rolls back the update, stop the service again, and then retry the restore.`;
+        return `This T3 home has a pending service update trial for ${updateLabel} that could snapshot or roll back the database on the next start. This home's background service or launcher must finish or roll back that update before restoring here. When the background service is installed for this home, run \`t3 service restart${baseFlag}\` to let it finish or roll back the update, stop it again, and retry the restore; or restore into a separate empty base directory with \`--base-dir\`.`;
       }
       case "occupied":
         return "This T3 home already contains state. Use --replace to move it into a rollback folder before restoring.";
@@ -678,7 +681,10 @@ const make = Effect.gen(function* () {
           quotedBaseDir: hostShellWord(platform, baseDir),
           pendingUpdateKind: pendingUpdate.kind,
           ...(pendingUpdate.kind === "unreadable_state"
-            ? { cause: pendingUpdate.cause }
+            ? {
+                pendingUpdateStatePath: pendingUpdate.statePath,
+                cause: pendingUpdate.cause,
+              }
             : {
                 pendingUpdateId: pendingUpdate.updateId,
                 pendingUpdateFromVersion: pendingUpdate.fromVersion,

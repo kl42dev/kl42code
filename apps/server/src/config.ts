@@ -335,7 +335,7 @@ export const arePathsSameOrOverlapping = (pathA: string, pathB: string): boolean
   );
 };
 
-const assertNormalizedAbsolutePath = (targetPath: string, label: string): void => {
+export const assertNormalizedAbsolutePath = (targetPath: string, label: string): void => {
   if (targetPath.length === 0 || targetPath.includes("\0") || !NodePath.isAbsolute(targetPath)) {
     throw new Error(`Disposable ${label} path must be absolute: ${targetPath}`);
   }
@@ -414,6 +414,7 @@ export const assertValidTempPrefix = (prefix: string): void => {
 };
 
 export const assertDisposableCanonicalPath = (targetPath: string, label: string): string => {
+  assertNormalizedAbsolutePath(targetPath, label);
   const realHomeT3 = canonicalizeExistingAncestor(
     NodePath.join(NodeOS.userInfo().homedir, ".t3"),
     "liveHomeT3",
@@ -435,6 +436,8 @@ export const assertIsolatedCanonicalPath = (
   readonly canonicalRoot: string;
   readonly canonicalCandidate: string;
 } => {
+  assertNormalizedAbsolutePath(fixtureRoot, "fixtureRoot");
+  assertNormalizedAbsolutePath(candidatePath, label);
   const canonicalRoot = assertDisposableCanonicalPath(fixtureRoot, "fixtureRoot");
   const canonicalCandidate = assertDisposableCanonicalPath(candidatePath, label);
   if (!isSameOrContainedPath(canonicalRoot, canonicalCandidate)) {

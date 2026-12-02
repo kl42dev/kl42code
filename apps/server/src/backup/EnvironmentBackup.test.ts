@@ -1403,9 +1403,15 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           .pipe(Effect.provide(targetFixture.hostLayer), Effect.flip);
         assert.equal(rollbackErr._tag, "EnvironmentBackupError");
         assert.propertyVal(rollbackErr, "reason", "pending_update");
+        assert.include(rollbackErr.message, "rollback");
         assert.include(rollbackErr.message, "qa2-interrupted");
         assert.include(rollbackErr.message, "1.0.0 -> 1.1.0");
+        assert.include(
+          rollbackErr.message,
+          "When the background service is installed for this home",
+        );
         assert.include(rollbackErr.message, expectedRestartCommand);
+        assert.include(rollbackErr.message, "separate empty base directory");
         assert.notInclude(rollbackErr.message, "t3 update");
         assert.equal(yield* readCanary(targetDatabase), "old live");
         assert.equal(
@@ -1415,6 +1421,20 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         assert.isTrue(yield* fs.exists(path.join(backupDir, ".restore-pending")));
         const stateAfterRefusal = yield* Effect.promise(() => readServiceState(statePath));
         assert.equal(stateAfterRefusal.update?.status, "pending");
+
+        const separateEmptyBaseDir = path.join(targetFixture.fixtureRoot, "separate-empty-home");
+        yield* backup
+          .restore({
+            ...options,
+            baseDir: separateEmptyBaseDir,
+            replace: false,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(targetFixture.hostLayer));
+        assert.equal(
+          yield* readCanary(path.join(separateEmptyBaseDir, BACKUP_DATABASE)),
+          "from verified archive",
+        );
 
         yield* fs.remove(path.join(backupDir, ".restore-pending"));
         const pendingErr = yield* backup
@@ -1427,8 +1447,15 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           .pipe(Effect.provide(targetFixture.hostLayer), Effect.flip);
         assert.equal(pendingErr._tag, "EnvironmentBackupError");
         assert.propertyVal(pendingErr, "reason", "pending_update");
+        assert.include(pendingErr.message, "trial");
         assert.include(pendingErr.message, "qa2-interrupted");
+        assert.include(pendingErr.message, "1.0.0 -> 1.1.0");
+        assert.include(
+          pendingErr.message,
+          "When the background service is installed for this home",
+        );
         assert.include(pendingErr.message, expectedRestartCommand);
+        assert.include(pendingErr.message, "separate empty base directory");
         assert.notInclude(pendingErr.message, "t3 update");
         assert.equal(yield* readCanary(targetDatabase), "old live");
 
@@ -1477,7 +1504,6 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           "failed",
         );
 
-        // Now restore --replace succeeds and survives a subsequent launcher restart.
         yield* backup
           .restore({
             ...options,
@@ -1491,7 +1517,6 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         yield* runLauncherUntilParked(targetBaseDir, statePath);
         assert.equal(yield* readCanary(targetDatabase), "from verified archive");
 
-        // Orphan rollback marker left behind after a terminal install selection must not block restore.
         const orphanFixture = yield* acquireIsolatedHomeFixture("t3-backup-orphan-marker-", {
           createStateDir: true,
         });
@@ -1532,8 +1557,6 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           .pipe(Effect.provide(orphanFixture.hostLayer));
         assert.equal(yield* readCanary(orphanDb), "from verified archive");
 
-        // Pending-state matrix: only service-state.json's pending update (and its own marker) or
-        // an unreadable service-state.json refuses; orphans, plain files, and inert markers never do.
         const matrixFixture = yield* acquireIsolatedHomeFixture("t3-backup-pending-matrix-", {
           createBaseDir: true,
         });
@@ -1602,14 +1625,45 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
             },
           }),
         );
-        assert.deepEqual(yield* inspectMatrix, {
-          kind: "update_pending",
-          updateId: "ordinary-file",
-          fromVersion: "1.0.0",
-          targetVersion: "1.1.0",
-        });
+        const enotdirState = yield* inspectMatrix;
+        const blockedMarkerPath = path.join(matrixBackupRoot, "ordinary-file", ".restore-pending");
+        assert.equal(enotdirState?.kind, "unreadable_state");
+        assert.equal(
+          enotdirState?.kind === "unreadable_state" ? enotdirState.statePath : undefined,
+          blockedMarkerPath,
+        );
+        const enotdirErr = yield* backup
+          .restore({
+            ...options,
+            baseDir: matrixFixture.baseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(matrixFixture.hostLayer), Effect.flip);
+        assert.equal(enotdirErr._tag, "EnvironmentBackupError");
+        assert.propertyVal(enotdirErr, "reason", "pending_update");
+        assert.include(enotdirErr.message, blockedMarkerPath);
+        assert.include(enotdirErr.message, "separate empty base directory");
+
         yield* fs.writeFileString(matrixStatePath, "{bad-json");
-        assert.propertyVal(yield* inspectMatrix, "kind", "unreadable_state");
+        const badJsonState = yield* inspectMatrix;
+        assert.equal(badJsonState?.kind, "unreadable_state");
+        assert.equal(
+          badJsonState?.kind === "unreadable_state" ? badJsonState.statePath : undefined,
+          matrixStatePath,
+        );
+        const badJsonErr = yield* backup
+          .restore({
+            ...options,
+            baseDir: matrixFixture.baseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(matrixFixture.hostLayer), Effect.flip);
+        assert.equal(badJsonErr._tag, "EnvironmentBackupError");
+        assert.propertyVal(badJsonErr, "reason", "pending_update");
+        assert.include(badJsonErr.message, matrixStatePath);
+        assert.include(badJsonErr.message, "separate empty base directory");
       }),
   );
 });
