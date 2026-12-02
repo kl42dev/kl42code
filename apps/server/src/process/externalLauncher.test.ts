@@ -61,6 +61,7 @@ const layerTest = (input: {
   readonly platform: NodeJS.Platform;
   readonly env?: Record<string, string>;
   readonly path?: Path.Path;
+  readonly fileSystem?: FileSystem.FileSystem;
   readonly resolveExecutable?: (command: string) => string | undefined;
   readonly onSpawn?: (command: ChildProcess.StandardCommand) => void;
   readonly onUnref?: () => void;
@@ -92,6 +93,7 @@ const layerTest = (input: {
           NodeServices.layer,
           layerSpawner,
           input.path ? Layer.succeed(Path.Path, input.path) : Layer.empty,
+          input.fileSystem ? Layer.succeed(FileSystem.FileSystem, input.fileSystem) : Layer.empty,
         ),
       ),
     ),
@@ -102,6 +104,22 @@ const layerTest = (input: {
     ),
     ConfigProvider.layer(ConfigProvider.fromEnv({ env: input.env ?? {} })),
   );
+};
+
+// Keep editors installed on the host out of system locations such as /Applications or /usr/bin.
+const sandboxedFileSystem = (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  root: string,
+): FileSystem.FileSystem => {
+  const missing = path.join(root, "missing");
+  const scoped = (file: string) =>
+    file === root || file.startsWith(`${root}${path.sep}`) ? file : missing;
+  return {
+    ...fs,
+    stat: (file) => fs.stat(scoped(file)),
+    readDirectory: (directory, options) => fs.readDirectory(scoped(directory), options),
+  };
 };
 
 // macOS command lookup cannot search a Windows drive-letter PATH.
@@ -1077,7 +1095,11 @@ it.effect("matches macOS bundles on the name boundary only", () =>
         return yield* launcher.resolveAvailableEditors();
       }).pipe(
         Effect.provide(
-          layerTest({ platform: "darwin", env: { HOME: home, PATH: path.join(home, "bin") } }),
+          layerTest({
+            platform: "darwin",
+            env: { HOME: home, PATH: path.join(home, "bin") },
+            fileSystem: sandboxedFileSystem(fs, path, home),
+          }),
         ),
       );
 
@@ -1120,6 +1142,7 @@ it.effect("keeps the macOS VS Code Insiders bundle out of stable VS Code", () =>
         layerTest({
           platform: "darwin",
           env: { HOME: home, PATH: path.join(home, "empty") },
+          fileSystem: sandboxedFileSystem(fs, path, home),
           onSpawn: (command) => {
             spawned = command;
           },
@@ -1174,12 +1197,7 @@ it.effect.each([
         PATHEXT: ".COM;.EXE;.BAT;.CMD",
       }).pipe(
         Effect.provideService(HostProcess.Platform, platform),
-        // Keep IDEs installed on the host out of system locations such as /Applications.
-        Effect.provideService(FileSystem.FileSystem, {
-          ...fs,
-          stat: (file) =>
-            fs.stat(file.startsWith(`${home}${path.sep}`) ? file : path.join(home, "missing")),
-        }),
+        Effect.provideService(FileSystem.FileSystem, sandboxedFileSystem(fs, path, home)),
       );
 
       assert.deepEqual(
@@ -1218,6 +1236,7 @@ for (const { platform, installPath, onPath } of [
                 PATH: onPath ? path.dirname(executable) : path.join(home, "empty"),
                 PATHEXT: ".COM;.EXE;.BAT;.CMD",
               },
+              fileSystem: sandboxedFileSystem(fs, path, home),
             }),
           ),
         );

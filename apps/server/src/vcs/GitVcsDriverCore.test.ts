@@ -815,7 +815,8 @@ it.effect.each(["on a branch", "detached", "unborn"] as const)(
         };
         const warm = { commonDir: 0, worktreeRoot: 0, branch: 0 };
         const branchRead = { ...warm, branch: 1 };
-        const cwd = yield* makeTmpDir();
+        const fs = yield* FileSystem.FileSystem;
+        const cwd = yield* fs.realPath(yield* makeTmpDir());
         if (state === "unborn") {
           yield* git(cwd, ["init", "-b", "main"]);
         } else {
@@ -918,7 +919,8 @@ it.effect("resolves a branch's base once while its refs and branch config are un
       const driver = yield* makeGitVcsDriverCore().pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
-      const cwd = yield* makeTmpDir();
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.realPath(yield* makeTmpDir());
       yield* initRepoWithCommit(cwd);
       yield* git(cwd, ["checkout", "-b", "feature/x"]);
       yield* writeTextFile(cwd, "feature.txt", "feature\n");

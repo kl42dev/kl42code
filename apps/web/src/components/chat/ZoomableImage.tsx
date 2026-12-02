@@ -166,7 +166,9 @@ export function ZoomableImage({
           "Click to zoom in or return to fit. Pinch or Ctrl+scroll to zoom, scroll or drag to pan. Use Enter to toggle zoom, plus or minus to zoom, and 0 to fit.",
         )}
         tabIndex={0}
-        className="max-w-[var(--media-width)] overflow-auto overscroll-contain rounded-lg bg-background shadow-2xl ring-1 ring-border/70 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        // Fit-to-viewer images do not scroll; overflow-hidden avoids macOS elastic overscroll
+        // leaking into scrollTop/scrollLeft when the user immediately zooms in.
+        className={`max-w-[var(--media-width)] ${zoom > 1 ? "overflow-auto" : "overflow-hidden"} overscroll-contain rounded-lg bg-background shadow-2xl ring-1 ring-border/70 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring`}
         style={{
           width: width || undefined,
           height: height || undefined,
