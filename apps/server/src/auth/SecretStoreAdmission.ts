@@ -199,7 +199,7 @@ export const assertInheritedLayoutAdmission = Effect.fn(
  * `bootstrapRuntimeStatePath` is provided.
  */
 export const withManagedHomeAdmission = Effect.fn("SecretStoreAdmission.withManagedHomeAdmission")(
-  function* <A, E, R, E2 = never, R2 = never>(
+  function* <A, E, R, E2 = never, R2 = never, E3 = never, R3 = never>(
     input: {
       readonly baseDir: string;
       readonly stateDir: string;
@@ -208,9 +208,14 @@ export const withManagedHomeAdmission = Effect.fn("SecretStoreAdmission.withMana
       readonly createIfMissing?: boolean;
       readonly bootstrapRuntimeStatePath?: string;
       readonly onAbsent?: Effect.Effect<A, E2, R2>;
+      readonly onLockMissing?: Effect.Effect<A, E3, R3>;
     },
     use: (lease: SecretStoreLayoutLeaseWitness) => Effect.Effect<A, E, R>,
-  ): Effect.fn.Return<A, E | E2 | SecretStoreAdmissionError, R | R2 | FileSystem.FileSystem> {
+  ): Effect.fn.Return<
+    A,
+    E | E2 | E3 | SecretStoreAdmissionError,
+    R | R2 | R3 | FileSystem.FileSystem
+  > {
     const stateStatus = probeStateDirectoryStatus(input.stateDir);
     if (stateStatus === "not_directory") {
       return yield* new SecretStoreAdmissionError({
@@ -276,6 +281,17 @@ export const withManagedHomeAdmission = Effect.fn("SecretStoreAdmission.withMana
         busyTimeoutMs: input.busyTimeoutMs,
         ...(input.createIfMissing === undefined ? {} : { createIfMissing: input.createIfMissing }),
       }).pipe(Effect.flatMap(use)),
+    ).pipe(
+      Effect.catchIf(
+        (error): error is SecretStoreAdmissionError =>
+          input.onLockMissing !== undefined &&
+          error instanceof SecretStoreAdmissionError &&
+          error.reason === "lock_missing",
+        () =>
+          checkLegacyLayoutReadOnly(input.baseDir, input.stateDir).pipe(
+            Effect.andThen(input.onLockMissing!),
+          ),
+      ),
     );
   },
 );

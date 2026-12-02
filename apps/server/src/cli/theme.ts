@@ -22,6 +22,7 @@ import * as Schema from "effect/Schema";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerConfig from "../config.ts";
 import {
   MAX_THEME_FILE_BYTES,
@@ -198,6 +199,9 @@ const resolveThemePaths = Effect.fn(function* (explicitBaseDir: Option.Option<st
     if (yield* hasLiveServer(devPaths.serverRuntimeStatePath)) derivedPaths = devPaths;
   }
   return {
+    baseDir,
+    stateDir: derivedPaths.stateDir,
+    serverRuntimeStatePath: derivedPaths.serverRuntimeStatePath,
     settingsPath: derivedPaths.settingsPath,
     themesDir: derivedPaths.environmentThemesDir,
   };
@@ -469,35 +473,53 @@ const themeSetCommand = Command.make("set", {
         target.startsWith("~");
       const targetIsFile =
         looksLikePath && (yield* fs.exists(target).pipe(Effect.orElseSucceed(() => false)));
-      let themeId: string;
-      let revertPublish: Effect.Effect<void> = Effect.void;
-      let cleanupPublish: Effect.Effect<void> = Effect.void;
-      if (targetIsFile) {
-        yield* readSettingsObject(paths.settingsPath);
-        const published = yield* publishThemeFile({
-          themesDir: paths.themesDir,
-          filePath: target,
-          explicitId: flags.id,
-        });
-        themeId = published.themeId;
-        revertPublish = published.revert;
-        cleanupPublish = published.cleanup;
-      } else if (looksLikePath) {
+      if (!targetIsFile && looksLikePath) {
         return yield* new ThemeFileUnreadableError({ filePath: target });
-      } else if (isEnvironmentThemeId(target)) {
-        const known = yield* resolvableThemeIds(paths.themesDir);
-        if (!known.includes(target)) {
-          return yield* new ThemeIdUnknownError({ themeId: target, known });
-        }
-        themeId = target;
-      } else {
+      }
+      if (!targetIsFile && !isEnvironmentThemeId(target)) {
         return yield* new ThemeIdInvalidError({ themeId: target });
       }
 
-      yield* writeDefaultTheme({ settingsPath: paths.settingsPath, themeId }).pipe(
-        Effect.onError(() => revertPublish),
+      const themeId = yield* SecretStoreAdmission.withManagedHomeAdmission(
+        {
+          baseDir: paths.baseDir,
+          stateDir: paths.stateDir,
+          mode: "shared",
+          busyTimeoutMs: 250,
+          createIfMissing: true,
+          bootstrapRuntimeStatePath: paths.serverRuntimeStatePath,
+        },
+        () =>
+          Effect.gen(function* () {
+            let resolvedThemeId: string;
+            let revertPublish: Effect.Effect<void> = Effect.void;
+            let cleanupPublish: Effect.Effect<void> = Effect.void;
+            if (targetIsFile) {
+              yield* readSettingsObject(paths.settingsPath);
+              const published = yield* publishThemeFile({
+                themesDir: paths.themesDir,
+                filePath: target,
+                explicitId: flags.id,
+              });
+              resolvedThemeId = published.themeId;
+              revertPublish = published.revert;
+              cleanupPublish = published.cleanup;
+            } else {
+              const known = yield* resolvableThemeIds(paths.themesDir);
+              if (!known.includes(target)) {
+                return yield* new ThemeIdUnknownError({ themeId: target, known });
+              }
+              resolvedThemeId = target;
+            }
+
+            yield* writeDefaultTheme({
+              settingsPath: paths.settingsPath,
+              themeId: resolvedThemeId,
+            }).pipe(Effect.onError(() => revertPublish));
+            yield* cleanupPublish;
+            return resolvedThemeId;
+          }),
       );
-      yield* cleanupPublish;
       yield* Console.log(
         targetIsFile
           ? `Published ${target} as "${themeId}" and set it as the environment theme.\n`
@@ -512,7 +534,17 @@ const themeClearCommand = Command.make("clear", { baseDir: baseDirFlag }).pipe(
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       const paths = yield* resolveThemePaths(flags.baseDir);
-      yield* writeDefaultTheme({ settingsPath: paths.settingsPath, themeId: "" });
+      yield* SecretStoreAdmission.withManagedHomeAdmission(
+        {
+          baseDir: paths.baseDir,
+          stateDir: paths.stateDir,
+          mode: "shared",
+          busyTimeoutMs: 250,
+          createIfMissing: true,
+          bootstrapRuntimeStatePath: paths.serverRuntimeStatePath,
+        },
+        () => writeDefaultTheme({ settingsPath: paths.settingsPath, themeId: "" }),
+      );
       yield* Console.log(`Environment theme cleared in ${paths.settingsPath}.\n`);
     }),
   ),
@@ -523,15 +555,29 @@ const themeShowCommand = Command.make("show", { baseDir: baseDirFlag }).pipe(
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       const paths = yield* resolveThemePaths(flags.baseDir);
-      const { settings } = yield* readSettingsObject(paths.settingsPath);
-      const defaultTheme =
-        typeof settings.defaultTheme === "string" && settings.defaultTheme.length > 0
-          ? settings.defaultTheme
-          : null;
-
-      const published = (yield* readPublishedThemes(paths.themesDir))
-        .map((theme) => theme.id)
-        .toSorted();
+      const readShow = Effect.gen(function* () {
+        const { settings } = yield* readSettingsObject(paths.settingsPath);
+        const defaultTheme =
+          typeof settings.defaultTheme === "string" && settings.defaultTheme.length > 0
+            ? settings.defaultTheme
+            : null;
+        const published = (yield* readPublishedThemes(paths.themesDir))
+          .map((theme) => theme.id)
+          .toSorted();
+        return { defaultTheme, published };
+      });
+      const { defaultTheme, published } = yield* SecretStoreAdmission.withManagedHomeAdmission(
+        {
+          baseDir: paths.baseDir,
+          stateDir: paths.stateDir,
+          mode: "shared",
+          busyTimeoutMs: 250,
+          createIfMissing: false,
+          onAbsent: readShow,
+          onLockMissing: readShow,
+        },
+        () => readShow,
+      );
 
       yield* Console.log(
         defaultTheme === null

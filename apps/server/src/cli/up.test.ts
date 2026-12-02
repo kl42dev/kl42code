@@ -544,6 +544,158 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         expect(fencedUpErr._tag).toBe("SecretStoreAdmissionError");
       }),
   );
+
+  it.effect(
+    "rechecks admission after restart confirmation before committing LAN settings and holds no lease during the prompt",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-up-prompt-recheck-", {
+          createStateDir: true,
+        });
+        const serviceEnv = `${fixture.baseDir}/service.env`;
+        yield* fs.writeFileString(serviceEnv, "T3CODE_LAN=false\n");
+        const initLock = acquireLayoutLock(fixture.stateDir, {
+          mode: "shared",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        initLock.release();
+
+        let prompted = false;
+        let exclusiveAtPrompt = false;
+        let restarted = false;
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(
+            BootService.BootService,
+            BootService.BootService.of({
+              status: Effect.succeed({ ...SERVICE, installed: true, current: true }),
+              withStopped: (operation) => operation,
+              restart: Effect.sync(() => {
+                restarted = true;
+                return "restarted" as const;
+              }),
+              install: () => Effect.die("current service must not reinstall"),
+              uninstall: Effect.succeed(false),
+            }),
+          ),
+        );
+
+        yield* asTerminal;
+        const fencingTerminal = Terminal.make({
+          columns: Effect.succeed(80),
+          rows: Effect.succeed(24),
+          size: Queue.unbounded<Terminal.Size, Cause.Done>(),
+          readInput: Effect.gen(function* () {
+            prompted = true;
+            // Prove no layout lease is held while waiting on interactive confirmation.
+            const probe = acquireLayoutLock(fixture.stateDir, {
+              mode: "exclusive",
+              busyTimeoutMs: 0,
+              createIfMissing: false,
+            });
+            probe.release();
+            exclusiveAtPrompt = true;
+            // Plant a restore fence while the user is answering the prompt.
+            yield* fs.writeFileString(
+              `${fixture.stateDir}/environment-restore-journal.json`,
+              '{"version":1}\n',
+            );
+            const input = yield* Queue.unbounded<Terminal.UserInput, Cause.Done>();
+            yield* Queue.offer(input, {
+              input: Option.some("y"),
+              key: { name: "y", ctrl: false, meta: false, shift: false },
+            });
+            return input;
+          }),
+          readLine: Effect.succeed("y"),
+          display: () => Effect.void,
+        });
+
+        const failure = yield* Command.runWith(upCommand, { version: packageJson.version })([
+          "--base-dir",
+          fixture.baseDir,
+          "--lan",
+        ]).pipe(
+          Effect.provideService(Terminal.Terminal, fencingTerminal),
+          Effect.provide(
+            Layer.mergeAll(
+              fixture.hostLayer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+          Effect.flip,
+        );
+
+        expect(prompted).toBe(true);
+        expect(exclusiveAtPrompt).toBe(true);
+        expect(restarted).toBe(false);
+        expect(yield* fs.readFileString(serviceEnv)).toBe("T3CODE_LAN=false\n");
+        expect(failure._tag).toBe("SecretStoreAdmissionError");
+      }),
+  );
+
+  it.effect(
+    "rechecks admission before rolling back service.env when restart fails and a fence appeared",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-up-rollback-fence-", {
+          createStateDir: true,
+        });
+        const serviceEnv = `${fixture.baseDir}/service.env`;
+        yield* fs.writeFileString(serviceEnv, "T3CODE_LAN=false\n");
+        const initLock = acquireLayoutLock(fixture.stateDir, {
+          mode: "shared",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        initLock.release();
+
+        let restarts = 0;
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(
+            BootService.BootService,
+            BootService.BootService.of({
+              status: Effect.succeed({ ...SERVICE, installed: true, current: true }),
+              withStopped: (operation) => operation,
+              restart: Effect.gen(function* () {
+                restarts += 1;
+                // Plant a fence during the failed restart so rollback must refuse to touch service.env.
+                yield* fs.writeFileString(
+                  `${fixture.stateDir}/environment-restore-journal.json`,
+                  '{"version":1}\n',
+                );
+                return yield* new BootService.BootServiceCommandError({ step: "restart" });
+              }),
+              install: () => Effect.die("current service must not reinstall"),
+              uninstall: Effect.succeed(false),
+            }),
+          ),
+        );
+
+        const failure = yield* Command.runWith(upCommand, { version: packageJson.version })([
+          "--base-dir",
+          fixture.baseDir,
+          "--lan",
+          "--yes",
+        ]).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              fixture.hostLayer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+          Effect.flip,
+        );
+
+        expect(restarts).toBe(1);
+        expect(yield* fs.readFileString(serviceEnv)).toBe("T3CODE_LAN=true\n");
+        expect(failure._tag).toBe("SecretStoreAdmissionError");
+      }),
+  );
 });
 
 it("rewrites only the named service.env keys and keeps the user's lines", () => {

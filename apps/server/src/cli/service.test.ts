@@ -11,6 +11,8 @@ import { Command } from "effect/cli";
 import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { resolveHostCliCommand } from "./invocation.ts";
 import { serviceCommand } from "./service.ts";
@@ -319,5 +321,107 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       expect(uninstalls).toEqual(input.removed);
       expect(output).toContain(input.otherHome ? "--base-dir '/home/me/.t3'" : "Removed");
     }),
+  );
+
+  it.effect(
+    "reconcileService gates service.env writes under short admission and closes the lease before install",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-service-reconcile-admit-", {
+          createStateDir: true,
+        });
+        const serviceEnv = `${fixture.baseDir}/service.env`;
+        const initLock = acquireLayoutLock(fixture.stateDir, {
+          mode: "shared",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        initLock.release();
+
+        // 1. If a fence appears before reconcileService writes service.env, refuse without writing or installing.
+        let installCalled = false;
+        const fencedService = BootService.BootService.of({
+          ...makeTestService({ ...status, installed: false, current: false }).service,
+          status: Effect.gen(function* () {
+            yield* fs.writeFileString(
+              `${fixture.stateDir}/environment-restore-journal.json`,
+              '{"version":1}\n',
+            );
+            return { ...status, installed: false, current: false };
+          }),
+          install: () =>
+            Effect.sync(() => {
+              installCalled = true;
+              return {
+                program: ["/test/t3/runtime/versions/1.0.0/t3", "__service-launcher"],
+                baseDir: fixture.baseDir,
+                unitPath: status.unitPath,
+                logPath: status.logPath,
+              };
+            }),
+        });
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(BootService.BootService, fencedService),
+        );
+        const failure = yield* Command.runWith(serviceCommand, { version: packageJson.version })([
+          "install",
+          "--base-dir",
+          fixture.baseDir,
+        ]).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              fixture.hostLayer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+          Effect.flip,
+        );
+        expect(failure._tag).toBe("SecretStoreAdmissionError");
+        expect(installCalled).toBe(false);
+        expect(yield* fs.exists(serviceEnv)).toBe(false);
+
+        // 2. After clearing the fence, service.env is written and the layout lease is released before install runs.
+        yield* fs.remove(`${fixture.stateDir}/environment-restore-journal.json`);
+        let exclusiveDuringInstall = false;
+        const healthyService = BootService.BootService.of({
+          ...makeTestService({ ...status, installed: false, current: false }).service,
+          install: () =>
+            Effect.sync(() => {
+              const probe = acquireLayoutLock(fixture.stateDir, {
+                mode: "exclusive",
+                busyTimeoutMs: 0,
+                createIfMissing: false,
+              });
+              probe.release();
+              exclusiveDuringInstall = true;
+              return {
+                program: ["/test/t3/runtime/versions/1.0.0/t3", "__service-launcher"],
+                baseDir: fixture.baseDir,
+                unitPath: status.unitPath,
+                logPath: status.logPath,
+              };
+            }),
+        });
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(BootService.BootService, healthyService),
+        );
+        yield* Command.runWith(serviceCommand, { version: packageJson.version })([
+          "install",
+          "--base-dir",
+          fixture.baseDir,
+        ]).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              fixture.hostLayer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+        expect(exclusiveDuringInstall).toBe(true);
+        expect(yield* fs.readFileString(serviceEnv)).toBe("T3CODE_LAN=false\n");
+      }),
   );
 });

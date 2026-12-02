@@ -10,6 +10,7 @@ import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { upsertServiceEnv } from "../cloud/serviceEnv.ts";
 import * as ServiceProtection from "../cloud/serviceProtection.ts";
@@ -37,8 +38,7 @@ export type ServiceReconcileResult =
       readonly plan: BootService.BootServicePlan;
     };
 
-/** `service.env` under `baseDir`, parsed as the service launcher parses it. */
-export const readServiceEnv = Effect.fn("cli.service.read_env")(function* (baseDir: string) {
+const readServiceEnvRaw = Effect.fn("cli.service.read_env_raw")(function* (baseDir: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = (yield* Path.Path).join(baseDir, SERVICE_ENV_FILE);
   const contents = (yield* fs.exists(path)) ? yield* fs.readFileString(path) : "";
@@ -48,16 +48,62 @@ export const readServiceEnv = Effect.fn("cli.service.read_env")(function* (baseD
   return { path, contents, entries: Object.fromEntries(entries) };
 });
 
+/** `service.env` under `baseDir`, parsed as the service launcher parses it. */
+export const readServiceEnv = Effect.fn("cli.service.read_env")(function* (baseDir: string) {
+  const derivedPaths = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+  const read = readServiceEnvRaw(baseDir);
+  return yield* SecretStoreAdmission.withManagedHomeAdmission(
+    {
+      baseDir,
+      stateDir: derivedPaths.stateDir,
+      mode: "shared",
+      busyTimeoutMs: 250,
+      createIfMissing: false,
+      onAbsent: read,
+      onLockMissing: read,
+    },
+    () => read,
+  );
+});
+
+const updateServiceEnv = Effect.fn("cli.service.update_env")(function* (
+  baseDir: string,
+  selectEntries: (
+    entries: Readonly<Record<string, string>>,
+  ) => Readonly<Record<string, string | undefined>> | undefined,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const derivedPaths = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+  return yield* SecretStoreAdmission.withManagedHomeAdmission(
+    {
+      baseDir,
+      stateDir: derivedPaths.stateDir,
+      mode: "shared",
+      busyTimeoutMs: 250,
+      createIfMissing: true,
+      bootstrapRuntimeStatePath: derivedPaths.serverRuntimeStatePath,
+    },
+    () =>
+      Effect.gen(function* () {
+        const current = yield* readServiceEnvRaw(baseDir);
+        const entries = selectEntries(current.entries);
+        if (entries !== undefined) {
+          const next = upsertServiceEnv(current.contents, entries);
+          if (next !== current.contents) {
+            yield* fs.makeDirectory(baseDir, { recursive: true });
+            yield* fs.writeFileString(current.path, next);
+          }
+        }
+        return { previousEntries: current.entries };
+      }),
+  );
+});
+
 export const writeServiceEnv = Effect.fn("cli.service.write_env")(function* (
   baseDir: string,
   entries: Readonly<Record<string, string | undefined>>,
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const current = yield* readServiceEnv(baseDir);
-  const next = upsertServiceEnv(current.contents, entries);
-  if (next === current.contents) return;
-  yield* fs.makeDirectory(baseDir, { recursive: true });
-  yield* fs.writeFileString(current.path, next);
+  return yield* updateServiceEnv(baseDir, () => entries);
 });
 
 export const reconcileService = Effect.fn("cli.service.reconcile")(function* (options?: {
@@ -79,10 +125,11 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
   }
   if (status.supported && !status.installed) {
     // A new service listens on this machine only, until `t3 up` opens the local network.
-    const { entries } = yield* readServiceEnv(baseDir);
-    if (entries.T3CODE_LAN === undefined && entries.T3CODE_HOST === undefined) {
-      yield* writeServiceEnv(baseDir, { T3CODE_LAN: "false" });
-    }
+    yield* updateServiceEnv(baseDir, (entries) =>
+      entries.T3CODE_LAN === undefined && entries.T3CODE_HOST === undefined
+        ? { T3CODE_LAN: "false" }
+        : undefined,
+    );
   }
   if (
     status.installedVersion !== undefined &&
