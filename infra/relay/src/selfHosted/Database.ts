@@ -222,6 +222,7 @@ const assertServingRole = Effect.fn("wsConnect.database.assertServingRole")(func
        AND pg_catalog.has_schema_privilege('public', 'USAGE')
        AND pg_catalog.has_schema_privilege('drizzle', 'USAGE')
        AND pg_catalog.has_table_privilege('drizzle.__drizzle_migrations', 'SELECT')
+       AND pg_catalog.has_sequence_privilege('drizzle.__drizzle_migrations_id_seq', 'SELECT')
        AND pg_catalog.has_sequence_privilege('public.ws_vault_audit_events_event_id_seq', 'USAGE')
        AND pg_catalog.has_sequence_privilege('public.ws_vault_audit_events_event_id_seq', 'SELECT')
        AND NOT EXISTS (

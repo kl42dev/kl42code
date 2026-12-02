@@ -148,6 +148,7 @@ const grantRuntime = Effect.fn("VaultDatabaseFixture.grantRuntime")(function* (
 ) {
   yield* sql`GRANT USAGE ON SCHEMA public, drizzle TO ${sql(group)}`;
   yield* sql`GRANT SELECT ON drizzle.__drizzle_migrations TO ${sql(group)}`;
+  yield* sql`GRANT SELECT ON SEQUENCE drizzle.__drizzle_migrations_id_seq TO ${sql(group)}`;
   yield* sql`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${sql(group)}`;
   yield* sql`GRANT USAGE, SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq TO ${sql(group)}`;
 });
@@ -784,6 +785,38 @@ if (nativePostgresPort !== undefined) {
     expect(result.output).toContain(message);
     expect(result.output).not.toContain("Unexpected HTTP listen attempt");
   }
+
+  it.live("dumps the exported relay snapshot with the serving grants", () =>
+    Effect.gen(function* () {
+      const { sql, group, role, database, directory } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`;
+          const [row] = yield* sql<{ snapshot: string }>`SELECT pg_export_snapshot() AS snapshot`;
+          const dump = NodeChildProcess.spawnSync(
+            "pg_dump",
+            [
+              "-Fc",
+              "--no-owner",
+              "--no-privileges",
+              "--no-password",
+              `--snapshot=${row!.snapshot}`,
+              "--file=/dev/null",
+              "--host=127.0.0.1",
+              `--port=${nativePostgresPort}`,
+              `--username=${role}`,
+              `--dbname=${database}`,
+            ],
+            { cwd: directory, env: { PATH: fixturePath }, encoding: "utf8" },
+          );
+          expect(dump.stderr).toBe("");
+          expect(dump.status).toBe(0);
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
 
   it.live(
     "requires explicit migration by the database owner and keeps old admin commands DDL-free",

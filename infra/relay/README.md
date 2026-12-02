@@ -97,6 +97,7 @@ REVOKE CREATE ON SCHEMA public, drizzle FROM PUBLIC;
 GRANT CONNECT ON DATABASE ws_connect TO ws_connect_runtime;
 GRANT USAGE ON SCHEMA public, drizzle TO ws_connect_runtime;
 GRANT SELECT ON drizzle.__drizzle_migrations TO ws_connect_runtime;
+GRANT SELECT ON SEQUENCE drizzle.__drizzle_migrations_id_seq TO ws_connect_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ws_connect_runtime;
 GRANT USAGE, SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq TO ws_connect_runtime;
 ```
