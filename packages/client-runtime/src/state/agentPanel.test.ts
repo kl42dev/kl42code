@@ -896,20 +896,36 @@ describe("selectAgentPanel", () => {
       }
     });
 
-    it("uses the thread selection and an unknown threshold for linked Claude launch evidence", () => {
-      const panel = selectAgentPanel({
-        projection: resetWithClaudeLaunch(knownClaudeLaunch),
-        environmentLabel: "Claude",
-        connection: "linked",
-      })!;
-      expect(panel.session.selection).toEqual(targetSelection);
-      expect(panel.context.autoCompactThreshold).toBeNull();
-      expect(panel.context.meterMarkers).toEqual([]);
-      const copy = presentAgentPanel(panel, "en", mFallback);
-      expect(copy.contextRows.some((row) => row.id === "threshold")).toBe(false);
-      expect(copy.contextPolicy?.badgeLabel).toContain("Status unknown");
-      expect(copy.contextPolicy?.activeAppliedNote).toBeNull();
-    });
+    it.each(["matching", "different"] as const)(
+      "uses an unknown threshold for linked Claude evidence with a %s thread instance",
+      (instance) => {
+        const projection = resetWithClaudeLaunch(knownClaudeLaunch);
+        const panel = selectAgentPanel({
+          projection: {
+            ...projection,
+            thread: {
+              ...projection.thread,
+              modelSelection:
+                instance === "matching"
+                  ? targetSelection
+                  : {
+                      instanceId: ProviderInstanceId.make("claude-other"),
+                      model: "other-instance-model",
+                    },
+            },
+          },
+          environmentLabel: "Claude",
+          connection: "linked",
+        })!;
+        expect(panel.session.selection).toEqual(instance === "matching" ? targetSelection : null);
+        expect(panel.context.autoCompactThreshold).toBeNull();
+        expect(panel.context.meterMarkers).toEqual([]);
+        const copy = presentAgentPanel(panel, "en", mFallback);
+        expect(copy.contextRows.some((row) => row.id === "threshold")).toBe(false);
+        expect(copy.contextPolicy?.badgeLabel).toContain("Status unknown");
+        expect(copy.contextPolicy?.activeAppliedNote).toBeNull();
+      },
+    );
 
     it("renders provider defaults after a legacy decoder drops the Claude launch marker", () => {
       const projection = resetWithClaudeLaunch(unknownClaudeLaunch);

@@ -4,6 +4,7 @@ import {
   ChatAttachmentId,
   ChatFileAttachment,
   CommandId,
+  type ContextPolicyBinding,
   type ContextPolicySnapshot,
   MessageId,
   NodeId,
@@ -3537,16 +3538,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
-      const providerInstanceId = ProviderInstanceId.make("codex");
-      const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
-      const basis = { modelSelection, windowTokens: 200_000 };
       const revision = CommandId.make("cmd:context-policy-failed");
-      const policy: ContextPolicySnapshot = {
-        key: { source: "thread", revision },
-        threadRevision: revision,
-        basis,
-        resolution: { status: "ready", target: { mode: "threshold", atTokens: 60_000 } },
-      };
       const runCase = (
         key: string,
         attachmentGeneration: string,
@@ -3554,9 +3546,24 @@ it.effect(
           readonly currentRevision?: CommandId;
           readonly currentTokens?: number;
           readonly clearUsageOnError?: boolean;
+          readonly claudeLaunch?: NonNullable<ContextPolicyBinding["claudeLaunch"]>;
         },
-      ) =>
-        captureRootRunTermination({
+      ) => {
+        const providerDriver =
+          options?.claudeLaunch === undefined ? driver : ProviderDriverKind.make("claudeAgent");
+        const providerInstanceId = ProviderInstanceId.make(providerDriver);
+        const modelSelection = {
+          instanceId: providerInstanceId,
+          model: options?.claudeLaunch?.modelSelection?.model ?? "gpt-5.4",
+        };
+        const basis = { modelSelection, windowTokens: 200_000 };
+        const policy: ContextPolicySnapshot = {
+          key: { source: "thread", revision },
+          threadRevision: revision,
+          basis,
+          resolution: { status: "ready", target: { mode: "threshold", atTokens: 60_000 } },
+        };
+        return captureRootRunTermination({
           key,
           shouldFinalizeRun: () => Effect.succeed(true),
           events: () => Stream.never,
@@ -3566,12 +3573,12 @@ it.effect(
           providerThread: (ids) =>
             ({
               id: ids.providerThreadId,
-              driver,
+              driver: providerDriver,
               providerInstanceId,
               providerSessionId: ProviderSessionId.make(`session:${key}`),
               appThreadId: ids.threadId,
               ownerNodeId: null,
-              nativeThreadRef: { driver, nativeId: "native-1", strength: "strong" },
+              nativeThreadRef: { driver: providerDriver, nativeId: "native-1", strength: "strong" },
               nativeConversationHeadRef: null,
               status: "active",
               firstRunOrdinal: 1,
@@ -3601,6 +3608,9 @@ it.effect(
                   status: "applied",
                   target: { mode: "threshold", atTokens: options?.currentTokens ?? 30_000 },
                 },
+                ...(options?.claudeLaunch === undefined
+                  ? {}
+                  : { claudeLaunch: options.claudeLaunch }),
               },
               contextPolicyNegotiation: {
                 attachment: {
@@ -3620,7 +3630,7 @@ it.effect(
               turnInput.providerThread;
             return Effect.fail(
               new ProviderAdapter.ProviderAdapterTurnStartError({
-                driver,
+                driver: providerDriver,
                 threadId: turnInput.threadId,
                 providerThreadId: turnInput.providerThread.id,
                 runId: turnInput.runId,
@@ -3644,6 +3654,7 @@ it.effect(
             );
           },
         });
+      };
 
       const valid = yield* runCase("start-failure:binding-failed", "gen-current");
       const validPersisted = valid.finalEvents.find(
@@ -3675,6 +3686,25 @@ it.effect(
         assert.isDefined(stalePersisted.payload.contextPolicyNegotiation);
         assert.equal(stalePersisted.payload.contextUsage?.maxTokens, 200_000);
       }
+
+      const claudeLaunch = {
+        state: "confirmed",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        },
+        thresholdTokens: 30_000,
+      } as const;
+      const claude = yield* runCase("start-failure:retains-claude-launch", "gen-current", {
+        claudeLaunch,
+        clearUsageOnError: true,
+      });
+      const claudePersisted = claude.finalEvents.find(
+        (event) => event.type === "provider-thread.updated",
+      );
+      assert(claudePersisted?.type === "provider-thread.updated");
+      assert.deepEqual(claudePersisted.payload.contextPolicyBinding?.claudeLaunch, claudeLaunch);
+      assert.equal(claudePersisted.payload.contextUsage?.maxTokens, 200_000);
     }),
 );
 
@@ -4425,6 +4455,7 @@ function captureRootRunTermination(input: {
 }) {
   return Effect.gen(function* () {
     const ids = backgroundScenarioIds(input.key);
+    const providerThread = input.providerThread?.(ids);
     const afterCommit: Effect.Effect<void>[] = [];
     // The rows the provider's events stored, which the run reads back when its runtime is lost.
     const stored = {
@@ -4449,7 +4480,8 @@ function captureRootRunTermination(input: {
         };
         return input.settleStored?.(work) ?? work;
       });
-    const providerInstanceId = ProviderInstanceId.make("codex");
+    const providerInstanceId =
+      providerThread?.providerInstanceId ?? ProviderInstanceId.make("codex");
     const runningSubagent = makeRunOwnedSubagentFixture({
       ids,
       providerInstanceId,
@@ -4565,7 +4597,7 @@ function captureRootRunTermination(input: {
         appThread: rootAppThread(ids.threadId),
         providerSessionId: ProviderSessionId.make(`session:${input.key}`),
         session: {
-          driver,
+          driver: providerThread?.driver ?? driver,
           events: Stream.empty,
           subscribeEvents: Effect.succeed({
             events:
@@ -4619,7 +4651,7 @@ function captureRootRunTermination(input: {
           id: CheckpointScopeId.make(`checkpoint-scope:${input.key}`),
         } as OrchestrationV2CheckpointScope,
         providerThread:
-          input.providerThread?.(ids) ??
+          providerThread ??
           ({
             id: ids.providerThreadId,
             driver,

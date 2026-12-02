@@ -411,6 +411,90 @@ const dispatchPrompt = (
   );
 
 describe("Claude legacy idle compaction suppression", () => {
+  it.effect.each([
+    { name: "retained Claude", selection: claudeSelection, driver: claudeDriver, retained: true },
+    { name: "ordinary Claude", selection: claudeSelection, driver: claudeDriver, retained: false },
+    { name: "another provider", selection: omlxSelection, driver: omlxDriver, retained: false },
+  ])("admits the right baseline snapshot for $name after clearing the project policy", (scenario) =>
+    withClaudeHarness(`policy-admission:${scenario.name}`, {}, (harness) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("admission-thread");
+        yield* harness.createThread(threadId, scenario.selection);
+        yield* harness.settings.updateSettings({
+          projectContextDefaults: {
+            [harness.projectId]: {
+              contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 80_000 } },
+            },
+          },
+        });
+        yield* dispatchPrompt(threadId, "admission-initial", "First turn", {
+          dispatchMode: "start_immediately",
+          modelSelection: scenario.selection,
+        });
+        yield* worker.drain();
+        yield* harness.completeLatestTurn(threadId, scenario.driver);
+
+        if (scenario.retained) {
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          const [providerThread] = projection.providerThreads;
+          const nativeThreadId = providerThread?.nativeThreadRef?.nativeId;
+          const key = projection.runs[0]?.contextPolicy?.key;
+          assert(providerThread?.providerSessionId && nativeThreadId && key);
+          assert.equal(key.source, "project");
+          const bound = yield* sink.updateClaudeLaunchBinding({
+            eventId: EventId.make("installed-launch-window"),
+            threadId,
+            occurredAt: yield* DateTime.now,
+            binding: {
+              key,
+              attachment: {
+                providerSessionId: providerThread.providerSessionId,
+                providerThreadId: providerThread.id,
+                nativeThreadId,
+                generation: "launch-generation",
+              },
+              epoch: 1,
+              basis: { modelSelection: scenario.selection, windowTokens: 200_000 },
+              result: { status: "applied", target: { mode: "threshold", atTokens: 80_000 } },
+              claudeLaunch: {
+                state: "confirmed",
+                modelSelection: scenario.selection,
+                thresholdTokens: 80_000,
+              },
+            },
+          });
+          assert.equal(bound.length, 1);
+        }
+
+        yield* harness.settings.updateSettings({
+          projectContextDefaults: { [harness.projectId]: { contextPolicy: null } },
+        });
+        yield* dispatchPrompt(threadId, "admission-baseline", "Next turn", {
+          dispatchMode: "start_immediately",
+          modelSelection: scenario.selection,
+        });
+        yield* worker.drain();
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === MessageId.make("msg:admission-baseline"),
+        );
+        assert.isDefined(run);
+        assert.deepEqual(
+          run?.contextPolicy,
+          scenario.retained
+            ? {
+                key: { source: "baseline" },
+                basis: { modelSelection: scenario.selection },
+                resolution: { status: "ready", target: { mode: "defaults" } },
+              }
+            : undefined,
+        );
+      }),
+    ),
+  );
+
   it.effect(
     "acknowledges mobile outbox tagged onReturn as a no-op under Off, runs the real prompt, keeps explicit untagged /compact available, and restores after reset",
     () =>

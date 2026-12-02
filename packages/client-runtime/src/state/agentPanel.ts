@@ -1115,16 +1115,16 @@ export function selectAgentPanel(
   const instanceId = active?.providerInstanceId ?? thread.modelSelection.instanceId;
   const provider = config?.providers.find((entry) => entry.instanceId === instanceId);
   const reportedSelection = active?.nativeMetadata?.modelSelection;
+  const threadSelection =
+    thread.modelSelection.instanceId === instanceId ? thread.modelSelection : null;
   const selection =
     claudeLaunch !== undefined
       ? claudeLaunch.launch === null
-        ? thread.modelSelection
+        ? threadSelection
         : claudeLaunch.launch.modelSelection
       : reportedSelection?.instanceId === instanceId
         ? reportedSelection
-        : thread.modelSelection.instanceId === instanceId
-          ? thread.modelSelection
-          : null;
+        : threadSelection;
   const model = provider?.models.find((entry) => entry.slug === selection?.model);
 
   const session = {
