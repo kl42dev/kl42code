@@ -14,7 +14,6 @@ import {
   EnvironmentId,
 } from "@t3tools/contracts";
 import {
-  SkillOperationId,
   SkillOperationRefusalReason,
   SkillOperationRequestId,
   SkillOperationTargetIdentity,
@@ -47,6 +46,7 @@ import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import * as Executor from "./SkillOperationExecutor.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import * as Reviews from "./SkillOperationReviews.ts";
+import * as Startup from "./SkillOperationStartup.ts";
 
 const ENV_ID = EnvironmentId.make("env-executor-test");
 const SESSION_1 = AuthSessionId.make("session-exec-1");
@@ -272,6 +272,7 @@ const makeHarness = Effect.fn("SkillOperationExecutor.testHarness")(function* (
     : Journal.layer;
 
   const fullLayer = Executor.layer.pipe(
+    Layer.provideMerge(Startup.layer),
     Layer.provideMerge(
       Layer.mergeAll(
         journalLayer,
@@ -1458,277 +1459,6 @@ describe("SkillOperationExecutor", () => {
   );
 
   it.effect(
-    "runs startup classification once, spawns no worker on empty startup (even on unsupported host), checks leftovers first, rejects pending postimages, normalizes continuable without replay, and handles unavailable worker/storage",
-    () =>
-      Effect.gen(function* () {
-        // 1. Empty startup on unsupported host (win32 / ia32) spawns no worker and settles ready.
-        const workerEvents: Array<Worker.SkillMutationWorkerEvent> = [];
-        yield* Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const root = yield* fs.realPath(
-            yield* fs.makeTempDirectoryScoped({ prefix: "t3-exec-empty-win-" }),
-          );
-          const sqlLayer = Layer.effectDiscard(runMigrations()).pipe(
-            Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
-          );
-          const layer = Executor.layer.pipe(
-            Layer.provideMerge(
-              Layer.mergeAll(
-                Journal.layer,
-                Reviews.layer,
-                Worker.layer,
-                Layer.succeed(Worker.SkillMutationWorkerConfig, {
-                  onEvent: (ev) => workerEvents.push(ev),
-                }),
-                Layer.succeed(HostProcess.Platform, "win32"),
-                Layer.succeed(HostProcess.Architecture, "ia32"),
-                Layer.succeed(HostProcess.ExecutablePath, process.execPath),
-                Layer.succeed(HostProcess.IsExecutable, false),
-              ),
-            ),
-            Layer.provideMerge(
-              Layer.mergeAll(
-                sqlLayer,
-                ServerConfig.layerTest(root, path.join(root, "t3")),
-                PlatformNodeCrypto.layer,
-              ).pipe(Layer.provideMerge(NodeServices.layer)),
-            ),
-          );
-          yield* Effect.gen(function* () {
-            const ex = yield* Executor.SkillOperationExecutor;
-            const rep = yield* ex.classifyOnStart();
-            assert.deepStrictEqual(rep, { readiness: "ready", outcomes: [] });
-            assert.strictEqual(yield* ex.readiness, "ready");
-            assert.strictEqual(yield* ex.awaitReady, "ready");
-          }).pipe(Effect.provide(layer));
-        });
-        assert.lengthOf(workerEvents, 0);
-
-        // 2. Startup classification matrix + once-only guarantee.
-        const observedByOp = new Map<string, ReadonlyArray<string | null>>();
-        const leftoversByOp = new Map<
-          string,
-          ReadonlyArray<{ operationId: SkillOperationId; kind: "stage" }>
-        >();
-        const failLeftoversFor = new Set<string>();
-        const safePartialOps = new Set<string>();
-        const observeStepsCalls = new Map<string, number>();
-        let classifyCalls = 0;
-
-        const h = yield* makeHarness({
-          worker: {
-            dispatch: (job) => {
-              if (job.op !== "listLeftovers")
-                return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }));
-              const tag = "leaf" in job.proof ? job.proof.leaf : "setup";
-              if (failLeftoversFor.has(tag))
-                return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }));
-              return Effect.succeed(leftoversByOp.get(tag) ?? []);
-            },
-          },
-          wrapJournal: (real) => ({
-            ...real,
-            classifyOnStart: (obs) => {
-              classifyCalls += 1;
-              return real.classifyOnStart(obs);
-            },
-          }),
-          startupInspectors: {
-            setup: {
-              proveTargets: (op) => Effect.succeed([fakeProof(op.opId)]),
-              observeSteps: (op) =>
-                Effect.sync(() => {
-                  observeStepsCalls.set(op.opId, (observeStepsCalls.get(op.opId) ?? 0) + 1);
-                  return observedByOp.get(op.opId) ?? null;
-                }),
-              isSafePartialPrefix: (op) => safePartialOps.has(op.opId),
-            },
-          },
-        });
-
-        const seedPending = (
-          req: string,
-          steps: ReadonlyArray<{ preimage: string; postimage: string; undo: Uint8Array | null }>,
-          related?: { readonly opId: SkillOperationId; readonly purpose: "undo" | "repair" },
-        ) =>
-          h.journal.reserve(
-            {
-              issuerSessionId: SESSION_1,
-              requestId: SkillOperationRequestId.make(req),
-              targetIdentity: SkillOperationTargetIdentity.make(
-                `environment:.agents/skills:${req}`,
-              ),
-              kind: "setup",
-              preconditionDigest: DIGEST_1,
-              plan: {
-                executorVersion: 1,
-                reviewIdDigest: `sha256:${"a".repeat(64)}`,
-                direction: related?.purpose ?? "forward",
-                operationClass: "filesystem",
-                action: "setup",
-                plan: { req },
-              },
-              steps,
-            },
-            {
-              projectId: null,
-              claims: [defaultClaim(req)],
-              ...(related ? { related } : {}),
-              checkLive: Effect.succeed(true),
-            },
-          );
-
-        // (a) Pending with matching preimage -> conflict.
-        const opPre = (yield* seedPending("start-pre", [
-          { preimage: "pre-0", postimage: "post-0", undo: null },
-        ])).operation;
-        observedByOp.set(opPre.opId, ["pre-0"]);
-
-        // (b) Pending matching ONLY postimage (journal's visiblePrefix alone would allow continuable!) -> repair-required!
-        const opPost = (yield* seedPending("start-post", [
-          { preimage: "pre-0", postimage: "post-0", undo: null },
-        ])).operation;
-        observedByOp.set(opPost.opId, ["post-0"]);
-
-        // (c) Attributed leftover -> listLeftovers runs FIRST, observeSteps NEVER called -> repair-required!
-        const opLeftover = (yield* seedPending("start-leftover", [
-          { preimage: "pre-0", postimage: "post-0", undo: null },
-        ])).operation;
-        leftoversByOp.set(opLeftover.opId, [{ operationId: opLeftover.opId, kind: "stage" }]);
-        observedByOp.set(opLeftover.opId, ["pre-0"]);
-
-        // (d) Unavailable worker during listLeftovers -> repair-required, latch STILL settles ready!
-        const opUnavail = (yield* seedPending("start-unavail", [
-          { preimage: "pre-0", postimage: "post-0", undo: null },
-        ])).operation;
-        failLeftoversFor.add(opUnavail.opId);
-
-        // (e) Continuable with safe marked prefix (step 0 done, step 1 pending matching preimage) -> partial (NO replay!).
-        const opPartial = (yield* seedPending("start-partial", [
-          { preimage: "pre-0", postimage: "post-0", undo: null },
-          { preimage: "pre-1", postimage: "post-1", undo: null },
-        ])).operation;
-        yield* h.journal.markStepDone(opPartial.opId, 0, absentReceipt);
-        observedByOp.set(opPartial.opId, ["post-0", "pre-1"]);
-        safePartialOps.add(opPartial.opId);
-
-        // (f) Continuable with unsafe marked prefix -> repair-required (NO replay!).
-        const opUnsafePartial = (yield* seedPending("start-unsafe", [
-          { preimage: "pre-0", postimage: "post-0", undo: null },
-          { preimage: "pre-1", postimage: "post-1", undo: null },
-        ])).operation;
-        yield* h.journal.markStepDone(opUnsafePartial.opId, 0, absentReceipt);
-        observedByOp.set(opUnsafePartial.opId, ["post-0", "pre-1"]);
-
-        // (g) Continuable with corrupted/missing undo evidence -> repair-required, latch STILL settles ready!
-        const opBadUndo = (yield* seedPending("start-bad-undo", [
-          {
-            preimage: "pre-0",
-            postimage: "post-0",
-            undo: new TextEncoder().encode("will-corrupt"),
-          },
-          { preimage: "pre-1", postimage: "post-1", undo: null },
-        ])).operation;
-        yield* h.journal.markStepDone(opBadUndo.opId, 0, absentReceipt);
-        observedByOp.set(opBadUndo.opId, ["post-0", "pre-1"]);
-        safePartialOps.add(opBadUndo.opId);
-        // Remove private undo archive on disk so verifyUndo fails on startup.
-        const pathSvc = yield* Path.Path;
-        const fsSvc = yield* FileSystem.FileSystem;
-        yield* fsSvc.remove(
-          pathSvc.join(h.baseDir, "userdata", "library", "undo", "v1", opBadUndo.opId, "0.bin"),
-        );
-
-        // (h) Continuable complete Undo op (crashed after final markStepDone, before finish + recordUndo) -> applied + recordUndo!
-        const opSource = (yield* seedPending("start-undo-src", [
-          { preimage: "pre-0", postimage: "post-0", undo: null },
-        ])).operation;
-        yield* h.journal.markStepDone(opSource.opId, 0, absentReceipt);
-        yield* h.journal.finish(opSource.opId, "applied");
-        const opUndoComplete = (yield* seedPending(
-          "start-undo-done",
-          [{ preimage: "u-pre-0", postimage: "u-post-0", undo: null }],
-          { opId: opSource.opId, purpose: "undo" },
-        )).operation;
-        yield* h.journal.markStepDone(opUndoComplete.opId, 0, absentReceipt);
-        observedByOp.set(opUndoComplete.opId, ["u-post-0"]);
-
-        // Run classifyOnStart concurrently twice + sequentially once -> journal.classifyOnStart runs ONCE!
-        const [repA, repB] = yield* Effect.all(
-          [h.executor.classifyOnStart(), h.executor.classifyOnStart()],
-          { concurrency: "unbounded" },
-        );
-        const repC = yield* h.executor.classifyOnStart();
-        assert.strictEqual(classifyCalls, 1);
-        assert.strictEqual(repA.readiness, "ready");
-        assert.deepStrictEqual(repB, repA);
-        assert.deepStrictEqual(repC, repA);
-        assert.strictEqual(yield* h.executor.awaitReady, "ready");
-
-        const byId = new Map(repA.outcomes.map((o) => [o.opId, o.status]));
-        assert.strictEqual(byId.get(opPre.opId), "conflict");
-        assert.strictEqual(byId.get(opPost.opId), "repair-required");
-        assert.strictEqual(byId.get(opLeftover.opId), "repair-required");
-        assert.strictEqual(observeStepsCalls.get(opLeftover.opId) ?? 0, 0);
-        assert.strictEqual(byId.get(opUnavail.opId), "repair-required");
-        assert.strictEqual(byId.get(opPartial.opId), "partial");
-        assert.strictEqual(byId.get(opUnsafePartial.opId), "repair-required");
-        assert.strictEqual(byId.get(opBadUndo.opId), "repair-required");
-        assert.strictEqual(byId.get(opUndoComplete.opId), "applied");
-
-        const srcAfter = yield* h.journal.findById(opSource.opId, { includePaths: false });
-        assert.strictEqual(srcAfter?.undoneByOpId, opUndoComplete.opId);
-
-        // 3. Storage failure during classifyOnStart settles latch unavailable and preserves rows/claims/inverses.
-        let failClassifySql = false;
-        const hErr = yield* makeHarness({
-          wrapJournal: (real) => ({
-            ...real,
-            classifyOnStart: (obs) =>
-              failClassifySql
-                ? Effect.fail(sqlFailure("startup storage failure"))
-                : real.classifyOnStart(obs),
-          }),
-        });
-        const opKept = (yield* hErr.journal.reserve(
-          {
-            issuerSessionId: SESSION_1,
-            requestId: SkillOperationRequestId.make("req-start-sql-err"),
-            targetIdentity: TARGET_1,
-            kind: "setup",
-            preconditionDigest: DIGEST_1,
-            plan: { kept: true },
-            steps: [
-              {
-                preimage: "pre-0",
-                postimage: "post-0",
-                undo: new TextEncoder().encode("kept-undo"),
-              },
-            ],
-          },
-          { projectId: null, claims: [defaultClaim("kept")], checkLive: Effect.succeed(true) },
-        )).operation;
-        failClassifySql = true;
-        const errRep = yield* hErr.executor.classifyOnStart();
-        assert.deepStrictEqual(errRep, { readiness: "unavailable", outcomes: [] });
-        assert.strictEqual(yield* hErr.executor.readiness, "unavailable");
-        assert.strictEqual(yield* hErr.executor.awaitReady, "unavailable");
-        const keptRow = yield* hErr.journal.findByRequest(
-          SESSION_1,
-          SkillOperationRequestId.make("req-start-sql-err"),
-        );
-        assert.strictEqual(keptRow?.status, "pending");
-        const keptClaims = yield* hErr.sql<{ count: number }>`
-          SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${opKept.opId}
-        `;
-        assert.strictEqual(keptClaims[0]?.count, 1);
-        const keptUndo = yield* hErr.journal.readUndo(opKept.opId, "filesystem", "continuation");
-        assert.strictEqual(new TextDecoder().decode(keptUndo.preimages[0]!), "kept-undo");
-      }).pipe(Effect.provide(runLayer)),
-  );
-
-  it.effect(
     "stop closes admission, settles accepted in-flight step without starting next step, and preserves row/archive on SQL failure",
     () =>
       Effect.gen(function* () {
@@ -2401,209 +2131,6 @@ describe("SkillOperationExecutor", () => {
   );
 
   it.effect(
-    "does not strand the once-only startup latch if the first starter is interrupted at handoff",
-    () =>
-      Effect.gen(function* () {
-        const cut1 = makeProbeScheduler();
-        let starterId1: number | undefined;
-        let getterFired1 = false;
-        let getterOnStarter1 = false;
-        let classifyCalls1 = 0;
-
-        const h1 = yield* makeHarness({
-          config: {
-            get startupInspectors() {
-              if (!getterFired1) {
-                getterFired1 = true;
-                const runningId = cut1.lastRunningFiberId();
-                getterOnStarter1 = starterId1 !== undefined && runningId === starterId1;
-                cut1.armNextYield(runningId);
-              }
-              return {};
-            },
-          },
-          wrapJournal: (real) => ({
-            ...real,
-            classifyOnStart: (obs) => {
-              classifyCalls1 += 1;
-              return real.classifyOnStart(obs);
-            },
-          }),
-        });
-
-        const f1 = yield* Effect.forkScoped(
-          Effect.withFiber((fiber) => {
-            starterId1 = fiber.id;
-            return h1.executor.classifyOnStart();
-          }).pipe(Effect.provideService(Scheduler.Scheduler, cut1.scheduler)),
-        );
-        yield* Effect.addFinalizer(() => cut1.release);
-        yield* Deferred.await(cut1.paused);
-        const fInt1 = yield* Effect.forkScoped(Fiber.interrupt(f1), { startImmediately: true });
-        yield* cut1.release;
-        yield* Fiber.join(fInt1);
-
-        assert.isTrue(getterOnStarter1);
-        yield* h1.executor.stop();
-        const ready = yield* h1.executor.awaitReady;
-
-        // After `stop()`, a second classification call must resolve immediately and never hang.
-        const f2 = yield* Effect.forkScoped(h1.executor.classifyOnStart(), {
-          startImmediately: true,
-        });
-        assert.isDefined(f2.pollUnsafe());
-        const second = yield* Fiber.join(f2);
-        assert.strictEqual(second.readiness, ready);
-
-        // Without `stop()`, interrupting the starter at the same handoff still lets the
-        // server-scoped classification finish once and settle readiness to `ready`.
-        const cut2 = makeProbeScheduler();
-        let starterId2: number | undefined;
-        let getterFired2 = false;
-        let getterOnStarter2 = false;
-        let classifyCalls2 = 0;
-
-        const h2 = yield* makeHarness({
-          config: {
-            get startupInspectors() {
-              if (!getterFired2) {
-                getterFired2 = true;
-                const runningId = cut2.lastRunningFiberId();
-                getterOnStarter2 = starterId2 !== undefined && runningId === starterId2;
-                cut2.armNextYield(runningId);
-              }
-              return {};
-            },
-          },
-          wrapJournal: (real) => ({
-            ...real,
-            classifyOnStart: (obs) => {
-              classifyCalls2 += 1;
-              return real.classifyOnStart(obs);
-            },
-          }),
-        });
-        const f3 = yield* Effect.forkScoped(
-          Effect.withFiber((fiber) => {
-            starterId2 = fiber.id;
-            return h2.executor.classifyOnStart();
-          }).pipe(Effect.provideService(Scheduler.Scheduler, cut2.scheduler)),
-        );
-        yield* Effect.addFinalizer(() => cut2.release);
-        yield* Deferred.await(cut2.paused);
-        const fInt2 = yield* Effect.forkScoped(Fiber.interrupt(f3), { startImmediately: true });
-        yield* cut2.release;
-        yield* Fiber.join(fInt2);
-
-        assert.isTrue(getterOnStarter2);
-        assert.strictEqual(yield* h2.executor.awaitReady, "ready");
-        const rep2 = yield* h2.executor.classifyOnStart();
-        assert.deepStrictEqual(rep2, { readiness: "ready", outcomes: [] });
-        assert.strictEqual(classifyCalls2, 1);
-        assert.isAtMost(classifyCalls1, 1);
-      }).pipe(Effect.provide(runLayer)),
-  );
-
-  it.effect("publishes the startup slot before another caller can fork classification", () =>
-    Effect.gen(function* () {
-      const cut = makeProbeScheduler();
-      const firstEntered = Deferred.makeUnsafe<void>();
-      const releaseFirst = yield* makeGate();
-      let classifications = 0;
-
-      const h = yield* makeHarness({
-        wrapJournal: (journal) => ({
-          ...journal,
-          classifyOnStart: (observe) =>
-            Effect.suspend(() => {
-              classifications += 1;
-              const classify = journal.classifyOnStart(observe);
-              return classifications === 1
-                ? Deferred.succeed(firstEntered, undefined).pipe(
-                    Effect.andThen(Deferred.await(releaseFirst)),
-                    Effect.andThen(classify),
-                  )
-                : classify;
-            }),
-        }),
-      });
-
-      const first = yield* Effect.forkScoped(
-        cut.pauseParentAfterFork.pipe(
-          Effect.andThen(h.executor.classifyOnStart()),
-          Effect.provideService(Scheduler.Scheduler, cut.scheduler),
-        ),
-        { startImmediately: true },
-      );
-      yield* Effect.addFinalizer(() => cut.release);
-      yield* Deferred.await(cut.paused);
-      yield* Deferred.await(firstEntered);
-      const second = yield* Effect.forkScoped(h.executor.classifyOnStart(), {
-        startImmediately: true,
-      });
-      yield* Deferred.succeed(releaseFirst, undefined);
-      yield* cut.release;
-
-      assert.deepStrictEqual(yield* Fiber.join(first), { readiness: "ready", outcomes: [] });
-      assert.deepStrictEqual(yield* Fiber.join(second), { readiness: "ready", outcomes: [] });
-      assert.strictEqual(classifications, 1);
-    }).pipe(Effect.provide(runLayer)),
-  );
-
-  it.effect("stop sees the startup task at the fork handoff", () =>
-    Effect.gen(function* () {
-      const cut = makeProbeScheduler();
-      const entered = Deferred.makeUnsafe<void>();
-      const release = yield* makeGate();
-      let exited = false;
-
-      const h = yield* makeHarness({
-        wrapJournal: (journal) => ({
-          ...journal,
-          classifyOnStart: (observe) =>
-            Deferred.succeed(entered, undefined).pipe(
-              Effect.andThen(Deferred.await(release)),
-              Effect.andThen(journal.classifyOnStart(observe)),
-              Effect.ensuring(
-                Effect.sync(() => {
-                  exited = true;
-                }),
-              ),
-            ),
-        }),
-      });
-
-      const starter = yield* Effect.forkScoped(
-        cut.pauseParentAfterFork.pipe(
-          Effect.andThen(h.executor.classifyOnStart()),
-          Effect.provideService(Scheduler.Scheduler, cut.scheduler),
-        ),
-        { startImmediately: true },
-      );
-      yield* Effect.addFinalizer(() => cut.release);
-      yield* Deferred.await(cut.paused);
-      yield* Deferred.await(entered);
-      yield* h.executor.stop();
-      const exitedByStop = exited;
-      const readyAfterStop = yield* h.executor.awaitReady;
-      yield* Deferred.succeed(release, undefined);
-      yield* cut.release;
-
-      const first = yield* Fiber.join(starter);
-      const second = yield* h.executor.classifyOnStart();
-      assert.deepStrictEqual(
-        { exitedByStop, readyAfterStop, first: first.readiness, second: second.readiness },
-        {
-          exitedByStop: true,
-          readyAfterStop: "unavailable",
-          first: "unavailable",
-          second: "unavailable",
-        },
-      );
-    }).pipe(Effect.provide(runLayer)),
-  );
-
-  it.effect(
     "does not claim the review or call seal when stop completes during the under-permit lookup",
     () =>
       Effect.gen(function* () {
@@ -3169,165 +2696,117 @@ describe("SkillOperationExecutor", () => {
       }).pipe(Effect.provide(runLayer)),
   );
 
-  it.live(
-    "exercises a test action calling the real worker observe and startup listLeftovers on a supported host",
-    () =>
-      Effect.gen(function* () {
-        const [platform, arch] = yield* Effect.all([
-          HostProcess.Platform,
-          HostProcess.Architecture,
-        ]);
-        if (!WorkerMain.isSupportedWorkerHost(platform, arch)) return;
+  it.live("exercises a test action calling the real worker observe on a supported host", () =>
+    Effect.gen(function* () {
+      const [platform, arch] = yield* Effect.all([HostProcess.Platform, HostProcess.Architecture]);
+      if (!WorkerMain.isSupportedWorkerHost(platform, arch)) return;
 
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const root = yield* fs.realPath(
-          yield* fs.makeTempDirectoryScoped({ prefix: "t3-exec-real-worker-" }),
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-exec-real-worker-" }),
+      );
+      const checkout = path.join(root, "checkout");
+      const agents = path.join(checkout, ".agents");
+      const parent = path.join(agents, "skills");
+      NodeFS.mkdirSync(parent, { recursive: true });
+      const dir = (p: string) => {
+        const st = NodeFS.lstatSync(p, { bigint: true });
+        return { path: p, identity: { dev: st.dev, ino: st.ino } };
+      };
+      const makeRealProof = (leaf: string): ProvedTarget => ({
+        rootKind: ".agents/skills",
+        boundary: dir(checkout),
+        parents: [dir(agents), dir(parent)],
+        parent: dir(parent),
+        leaf,
+        entry: { kind: "absent" },
+        sourceDefinition: null,
+        projectId: null,
+        checkoutKey: null,
+        git: { kind: "none", reason: "environment" },
+        projectWideLink: "unavailable",
+        operationClasses: ["filesystem"],
+        targetIdentity: SkillOperationTargetIdentity.make(`environment:.agents/skills:${leaf}`),
+        observedAt: "obs-real",
+      });
+
+      const baseDir = path.join(root, "t3");
+      const dbPath = path.join(root, "statev2.sqlite");
+      const sqlLayer = Layer.effectDiscard(runMigrations()).pipe(
+        Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })),
+      );
+      const realBaseDeps = Layer.mergeAll(
+        sqlLayer,
+        ServerConfig.layerTest(root, baseDir),
+        PlatformNodeCrypto.layer,
+      ).pipe(Layer.provideMerge(NodeServices.layer));
+      const realLayer = Executor.layer.pipe(
+        Layer.provideMerge(Startup.layer),
+        Layer.provideMerge(
+          Layer.mergeAll(
+            Journal.layer,
+            Reviews.layer,
+            Worker.layer,
+            Layer.succeed(HostProcess.Platform, platform),
+            Layer.succeed(HostProcess.Architecture, arch),
+            Layer.succeed(HostProcess.ExecutablePath, process.execPath),
+            Layer.succeed(HostProcess.IsExecutable, false),
+          ),
+        ),
+        Layer.provideMerge(realBaseDeps),
+      );
+
+      yield* Effect.gen(function* () {
+        const ex = yield* Executor.SkillOperationExecutor;
+        const reviews = yield* Reviews.SkillOperationReviews;
+        const worker = yield* Worker.SkillMutationWorker;
+
+        yield* ex.classifyOnStart();
+
+        // Execute a 1-step test action calling the real worker's observe on a non-conflicting leaf.
+        const proof = makeRealProof("observed-skill");
+        const observedTarget = SkillOperationTargetIdentity.make(
+          "environment:.agents/skills:observed-skill",
         );
-        const checkout = path.join(root, "checkout");
-        const agents = path.join(checkout, ".agents");
-        const parent = path.join(agents, "skills");
-        NodeFS.mkdirSync(parent, { recursive: true });
-        const dir = (p: string) => {
-          const st = NodeFS.lstatSync(p, { bigint: true });
-          return { path: p, identity: { dev: st.dev, ino: st.ino } };
-        };
-        const makeRealProof = (leaf: string): ProvedTarget => ({
-          rootKind: ".agents/skills",
-          boundary: dir(checkout),
-          parents: [dir(agents), dir(parent)],
-          parent: dir(parent),
-          leaf,
-          entry: { kind: "absent" },
-          sourceDefinition: null,
-          projectId: null,
-          checkoutKey: null,
-          git: { kind: "none", reason: "environment" },
-          projectWideLink: "unavailable",
-          operationClasses: ["filesystem"],
-          targetIdentity: SkillOperationTargetIdentity.make(`environment:.agents/skills:${leaf}`),
-          observedAt: "obs-real",
+        const rev = yield* issueReview(reviews, {
+          evidence: { targetIdentity: observedTarget, version: "v1" },
         });
-
-        const baseDir = path.join(root, "t3");
-        const dbPath = path.join(root, "statev2.sqlite");
-        const sqlLayer = Layer.effectDiscard(runMigrations()).pipe(
-          Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })),
-        );
-        const realBaseDeps = Layer.mergeAll(
-          sqlLayer,
-          ServerConfig.layerTest(root, baseDir),
-          PlatformNodeCrypto.layer,
-        ).pipe(Layer.provideMerge(NodeServices.layer));
-        const realLayer = Executor.layer.pipe(
-          Layer.provideMerge(
-            Layer.mergeAll(
-              Journal.layer,
-              Reviews.layer,
-              Worker.layer,
-              Layer.succeed(HostProcess.Platform, platform),
-              Layer.succeed(HostProcess.Architecture, arch),
-              Layer.succeed(HostProcess.ExecutablePath, process.execPath),
-              Layer.succeed(HostProcess.IsExecutable, false),
-              Layer.succeed(Executor.SkillOperationExecutorConfig, {
-                startupInspectors: {
-                  setup: {
-                    proveTargets: () => Effect.succeed([makeRealProof("leftover-skill")]),
-                    observeSteps: () => Effect.succeed(["pre-0"]),
+        const result = yield* ex.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: rev.reviewId,
+          requestId: SkillOperationRequestId.make("req-real-observe"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                targetIdentity: observedTarget,
+                claims: [defaultClaim("observed-skill")],
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      worker
+                        .observe(proof)
+                        .pipe(
+                          Effect.map((img) =>
+                            img.kind === "absent"
+                              ? { kind: "done" as const, receipt: absentReceipt }
+                              : { kind: "conflict" as const, reason: "occupied" },
+                          ),
+                        ),
                   },
-                },
+                ],
               }),
             ),
-          ),
-          Layer.provideMerge(realBaseDeps),
-        );
-
-        // Seed a pending op AND create a real attributed stage leftover directory on disk.
-        const seeded = yield* Effect.gen(function* () {
-          const journal = yield* Journal.SkillOperationJournal;
-          return yield* journal.reserve(
-            {
-              issuerSessionId: SESSION_1,
-              requestId: SkillOperationRequestId.make("req-real-leftover"),
-              targetIdentity: TARGET_1,
-              kind: "setup",
-              preconditionDigest: DIGEST_1,
-              plan: {
-                executorVersion: 1,
-                reviewIdDigest: `sha256:${"b".repeat(64)}`,
-                direction: "forward",
-                operationClass: "filesystem",
-                action: "setup",
-                plan: { real: true },
-              },
-              steps: [{ preimage: "pre-0", postimage: "post-0", undo: null }],
-            },
-            {
-              projectId: null,
-              claims: [defaultClaim("leftover-skill")],
-              checkLive: Effect.succeed(true),
-            },
-          );
-        }).pipe(Effect.provide(Journal.layer.pipe(Layer.provide(realBaseDeps))));
-        NodeFS.mkdirSync(path.join(checkout, `.t3-skill-stage-${seeded.operation.opId}`), {
-          mode: 0o700,
         });
-
-        yield* Effect.gen(function* () {
-          const ex = yield* Executor.SkillOperationExecutor;
-          const reviews = yield* Reviews.SkillOperationReviews;
-          const worker = yield* Worker.SkillMutationWorker;
-
-          // Real worker listLeftovers detects the real .t3-skill-stage-<opId> directory -> repair-required!
-          const startReport = yield* ex.classifyOnStart();
-          assert.strictEqual(startReport.readiness, "ready");
-          assert.deepStrictEqual(startReport.outcomes, [
-            { opId: seeded.operation.opId, status: "repair-required" },
-          ]);
-
-          // Execute a 1-step test action calling the real worker's observe on a non-conflicting leaf.
-          const proof = makeRealProof("observed-skill");
-          const observedTarget = SkillOperationTargetIdentity.make(
-            "environment:.agents/skills:observed-skill",
-          );
-          const rev = yield* issueReview(reviews, {
-            evidence: { targetIdentity: observedTarget, version: "v1" },
-          });
-          const result = yield* ex.execute({
-            session: ordinarySession(),
-            environmentId: ENV_ID,
-            reviewId: rev.reviewId,
-            requestId: SkillOperationRequestId.make("req-real-observe"),
-            operationClass: "filesystem",
-            direction: "forward",
-            seal: () =>
-              Effect.succeed(
-                makeSimplePlan({
-                  targetIdentity: observedTarget,
-                  claims: [defaultClaim("observed-skill")],
-                  steps: [
-                    {
-                      preimage: "pre-0",
-                      postimage: "post-0",
-                      undo: null,
-                      run: () =>
-                        worker
-                          .observe(proof)
-                          .pipe(
-                            Effect.map((img) =>
-                              img.kind === "absent"
-                                ? { kind: "done" as const, receipt: absentReceipt }
-                                : { kind: "conflict" as const, reason: "occupied" },
-                            ),
-                          ),
-                    },
-                  ],
-                }),
-              ),
-          });
-          assert.strictEqual(result.receipt, "reserved");
-          assert.strictEqual(result.operation.status, "applied");
-        }).pipe(Effect.provide(realLayer));
-      }).pipe(Effect.provide(runLayer)),
+        assert.strictEqual(result.receipt, "reserved");
+        assert.strictEqual(result.operation.status, "applied");
+      }).pipe(Effect.provide(realLayer));
+    }).pipe(Effect.provide(runLayer)),
   );
 });

@@ -245,6 +245,7 @@ import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
 import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
+import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
@@ -461,8 +462,9 @@ const layerLowerSkillsCore = Layer.mergeAll(
 
 // One lower Skills layer built after server ownership and below GitManager, TaskFolders,
 // StorageCleanup, and orchestration.
-export const layerLowerSkills = SkillOperationExecutor.layerReadiness.pipe(
+export const layerLowerSkills = SkillOperationStartup.layerReadiness.pipe(
   Layer.provideMerge(SkillOperationExecutor.layer),
+  Layer.provideMerge(SkillOperationStartup.layer),
   Layer.provideMerge(layerLowerSkillsCore),
 );
 
