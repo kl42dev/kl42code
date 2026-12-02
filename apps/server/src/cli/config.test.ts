@@ -39,6 +39,7 @@ import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.
 import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
 import {
   acquireIsolatedHomeFixture,
+  buildSanitizedChildEnv,
   makeIsolatedServerConfig,
 } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerConfig from "../config.ts";
@@ -1561,7 +1562,64 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           yield* fs.symlink(internalStateTarget, linkFixture.stateDir);
           const internalLinkConfig = yield* makeIsolatedServerConfig(linkFixture);
           expect(internalLinkConfig.stateDir).toBe(linkFixture.stateDir);
+          expect(linkFixture.childEnv().T3CODE_HOME).toBe(linkFixture.baseDir);
+
+          expect(() => fixture.childEnv()).toThrow();
+          expect(() => danglingFixture.childEnv()).toThrow();
+
+          const escapedHomeLink = NodePath.join(linkFixture.fixtureRoot, "escaped-home-link");
+          yield* fs.symlink(outsideBase, escapedHomeLink);
+          expect(() => linkFixture.childEnv({ T3CODE_HOME: `${escapedHomeLink} ` })).toThrow();
+          expect(() => linkFixture.childEnv({ T3CODE_HOME: ` ${linkFixture.baseDir}` })).toThrow();
+          expect(() =>
+            linkFixture.childEnv({
+              T3CODE_TRACE_FILE: `${NodePath.join(linkFixture.fixtureRoot, "allowed.trace.ndjson")} `,
+            }),
+          ).toThrow();
+          expect(() => linkFixture.childEnv({ HOME: `${linkFixture.homeDir} ` })).toThrow();
         }
+      }),
+  );
+
+  it.effect(
+    "refuses malformed raw paths in public isolation validators before filesystem canonicalization",
+    () =>
+      Effect.gen(function* () {
+        using canonicalize = vi.spyOn(NodeFS.realpathSync, "native");
+
+        expect(() =>
+          ServerConfig.assertDisposableCanonicalPath("/tmp/t3-invalid/../escape", "baseDir"),
+        ).toThrow("must be normalized");
+        expect(() =>
+          ServerConfig.assertDisposableCanonicalPath("relative/baseDir", "baseDir"),
+        ).toThrow("must be absolute");
+        expect(() =>
+          ServerConfig.assertIsolatedCanonicalPath(
+            "/tmp/t3-valid-root",
+            "/tmp/t3-valid-root/../escape",
+          ),
+        ).toThrow("must be normalized");
+        expect(() =>
+          ServerConfig.assertIsolatedCanonicalPath("/tmp/t3-valid-root", "relative/candidate"),
+        ).toThrow("must be absolute");
+        expect(() =>
+          buildSanitizedChildEnv({
+            fixtureRoot: "/tmp/t3-valid-root",
+            extra: { T3CODE_HOME: "/tmp/t3-valid-root/base " },
+          }),
+        ).toThrow();
+        expect(() =>
+          buildSanitizedChildEnv({
+            fixtureRoot: "/tmp/t3-valid-root",
+            extra: { T3CODE_HOME: "/tmp/t3-valid-root/../escape" },
+          }),
+        ).toThrow("must be normalized");
+        const badConfigExit = yield* makeIsolatedServerConfig(
+          { fixtureRoot: "/tmp/t3-valid-root", baseDir: "/tmp/t3-valid-root/base" },
+          { serverTracePath: "/tmp/t3-valid-root/../escape" },
+        ).pipe(Effect.exit);
+        expect(Exit.isFailure(badConfigExit)).toBe(true);
+        expect(canonicalize).not.toHaveBeenCalled();
       }),
   );
 });
