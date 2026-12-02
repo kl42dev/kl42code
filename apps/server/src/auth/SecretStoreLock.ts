@@ -273,7 +273,7 @@ const publishNewLockFile = (
     const initDb = new NodeSqlite.DatabaseSync(tempPath);
     try {
       initDb.exec(
-        `PRAGMA journal_mode = DELETE; PRAGMA user_version = ${SQLITE_LOCK_USER_VERSION};`,
+        `PRAGMA busy_timeout = 0; PRAGMA journal_mode = DELETE; PRAGMA user_version = ${SQLITE_LOCK_USER_VERSION};`,
       );
       const journalModeRow = initDb.prepare("PRAGMA journal_mode").get() as
         | { readonly journal_mode?: unknown }

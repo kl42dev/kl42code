@@ -1359,13 +1359,14 @@ it.live(
 );
 
 it.effect(
-  "uses 250 ms busy_timeout for foreground CLI storage and 0 ms for config preload probes",
+  "uses 250 ms busy_timeout for foreground CLI storage, 0 ms for config preload probes, and explicit 0 ms on the private lock initializer",
   () =>
     Effect.gen(function* () {
       const fixture = yield* acquireIsolatedHomeFixture("t3-lock-busy-budget-", {
         createStateDir: true,
       });
       const busyTimeouts: number[] = [];
+      const initSqlCalls: string[] = [];
       const origExec = NodeSqlite.DatabaseSync.prototype.exec;
       using _execSpy = vi
         .spyOn(NodeSqlite.DatabaseSync.prototype, "exec")
@@ -1374,11 +1375,16 @@ it.effect(
           if (match) {
             busyTimeouts.push(Number(match[1]));
           }
+          if (sql.includes("PRAGMA journal_mode = DELETE")) {
+            initSqlCalls.push(sql);
+          }
           return origExec.call(this, sql);
         });
 
-      // Preload probe via resolveCliAuthConfig uses 0 ms.
+      // Preload probe via resolveCliAuthConfig on a fresh home publishes the lock with explicit
+      // 0 ms private initializer timeout and acquires its layout probe with 0 ms.
       busyTimeouts.length = 0;
+      initSqlCalls.length = 0;
       yield* resolveCliAuthConfig(
         {
           baseDir: Option.some(fixture.baseDir),
@@ -1393,7 +1399,15 @@ it.effect(
           ),
         ),
       );
-      assert.deepEqual(busyTimeouts, [0], "settings preload probe must use 0 ms busy_timeout");
+      assert.isTrue(
+        initSqlCalls.length > 0 &&
+          initSqlCalls.every((sql) => sql.includes("PRAGMA busy_timeout = 0;")),
+        `expected private lock initializer to set PRAGMA busy_timeout = 0 explicitly, saw ${JSON.stringify(initSqlCalls)}`,
+      );
+      assert.isTrue(
+        busyTimeouts.length > 0 && busyTimeouts.every((ms) => ms === 0),
+        `settings preload probe and private lock initializer must use 0 ms busy_timeout, saw ${JSON.stringify(busyTimeouts)}`,
+      );
 
       // Foreground standalone ServerSecretStore uses 250 ms.
       busyTimeouts.length = 0;

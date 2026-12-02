@@ -66,7 +66,7 @@ const STATE_DIR_OWNED_EXIT_CODE = 78;
 const SECRET_STORE_MAINTENANCE_EXIT_CODE = 79;
 const STATE_DIR_OWNER_POLL_MS = 30_000;
 const MAINTENANCE_PARK_KEEPALIVE_MS = 60 * 60_000;
-const DATABASE_REPLACEMENT_LAYOUT_BUSY_TIMEOUT_MS = 250;
+const DATABASE_REPLACEMENT_LAYOUT_BUSY_TIMEOUT_MS = 0;
 
 type TerminalStatus = "committed" | "rolled-back" | "failed";
 type ChildRole = "active" | "trial";
