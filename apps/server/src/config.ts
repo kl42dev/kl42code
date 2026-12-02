@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off - Real-home guard checks OS user info for test fixtures.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
@@ -5,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as LogLevel from "effect/LogLevel";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -183,6 +189,39 @@ export const deriveServerPaths = Effect.fn(function* (
   };
 });
 
+/**
+ * Create only the checked state directory with owner-only permissions before home admission.
+ * Does not create logs, attachments, worktrees, or run attachment sweeps.
+ */
+export const ensureMinimalStateDirectory = Effect.fn("ServerConfig.ensureMinimalStateDirectory")(
+  function* (stateDir: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const existing = yield* fs.lstat(stateDir).pipe(
+      Effect.asSome,
+      Effect.catchIf(
+        (cause) => cause.reason._tag === "NotFound",
+        () => Effect.succeedNone,
+      ),
+    );
+    if (Option.isNone(existing)) {
+      yield* fs.makeDirectory(stateDir, { recursive: true, mode: 0o700 });
+      yield* fs
+        .chmod(stateDir, 0o700)
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not restrict state directory permissions.", { cause }),
+          ),
+        );
+      return;
+    }
+    if (existing.value.type !== "Directory") {
+      return yield* Effect.fail(
+        new Error(`State directory path ${stateDir} exists and is not a directory.`),
+      );
+    }
+  },
+);
+
 export const ensureServerDirectories = Effect.fn(function* (derivedPaths: ServerDerivedPaths) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -226,6 +265,36 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   }
 });
 
+const assertDisposableTestBaseDir = (baseDir: string): void => {
+  const realHomeT3 = (() => {
+    const resolved = NodePath.resolve(NodeOS.userInfo().homedir, ".t3");
+    try {
+      return NodeFS.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  })();
+  const candidate = (() => {
+    const resolved = NodePath.resolve(baseDir);
+    try {
+      return NodeFS.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  })();
+  const relativeFromLive = NodePath.relative(realHomeT3, candidate);
+  const insideLive =
+    relativeFromLive === "" ||
+    (relativeFromLive !== ".." &&
+      !relativeFromLive.startsWith(`..${NodePath.sep}`) &&
+      !NodePath.isAbsolute(relativeFromLive));
+  if (insideLive) {
+    throw new Error(
+      `ServerConfig.layerTest refuses live T3 home path ${candidate} (under ${realHomeT3}).`,
+    );
+  }
+};
+
 const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
   cwd: string,
   baseDirOrPrefix: string | { readonly prefix: string },
@@ -238,6 +307,7 @@ const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
       : // macOS temp dirs live under the /var -> /private/var symlink; storage cleanup's
         // symlink guards compare resolved paths, so generated test dirs must be real paths.
         yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: baseDirOrPrefix.prefix }));
+  assertDisposableTestBaseDir(baseDir);
   const derivedPaths = yield* deriveServerPaths(baseDir, devUrl);
   yield* ensureServerDirectories(derivedPaths);
 

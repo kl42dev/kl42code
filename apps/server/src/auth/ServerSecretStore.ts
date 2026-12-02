@@ -11,6 +11,8 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
+import * as ServerOwnership from "../serverOwnership.ts";
+import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 
 const secretStoreErrorContext = {
   resource: Schema.String,
@@ -165,23 +167,29 @@ export class ServerSecretStore extends Context.Service<
   }
 >()("t3/auth/ServerSecretStore") {}
 
-/** @public */
-export const makeForDirectory = Effect.fn("ServerSecretStore.makeForDirectory")(function* (
+const ensureLegacySecretsDirectory = Effect.fn("ServerSecretStore.ensureLegacySecretsDirectory")(
+  function* (directory: string) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    yield* fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 });
+    yield* fileSystem.chmod(directory, 0o700).pipe(
+      Effect.mapError(
+        (cause) =>
+          new SecretStoreSecureError({
+            resource: `secrets directory ${directory}`,
+            cause,
+          }),
+      ),
+    );
+  },
+);
+
+const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirectoryStore")(function* (
   directory: string,
 ) {
   const crypto = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  yield* fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 });
-  yield* fileSystem.chmod(directory, 0o700).pipe(
-    Effect.mapError(
-      (cause) =>
-        new SecretStoreSecureError({
-          resource: `secrets directory ${directory}`,
-          cause,
-        }),
-    ),
-  );
+  yield* ensureLegacySecretsDirectory(directory);
 
   // Some names carry text from outside the server; one with a separator would leave the directory.
   const resolveSecretPath = (name: string): Effect.Effect<string, SecretStoreNameError> =>
@@ -388,8 +396,116 @@ export const makeForDirectory = Effect.fn("ServerSecretStore.makeForDirectory")(
   });
 });
 
-export const make = Effect.flatMap(ServerConfig.ServerConfig, ({ secretsDir }) =>
-  makeForDirectory(secretsDir),
-);
+/**
+ * Private legacy archive-staging constructor. Requires an already-checked directory
+ * strictly contained inside an archive-owned staging root; never use for a live T3 home.
+ */
+export const makeForArchiveStagingDirectory = Effect.fn(
+  "ServerSecretStore.makeForArchiveStagingDirectory",
+)(function* (input: { readonly archiveStageRoot: string; readonly secretsDir: string }) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const rootStat = yield* fileSystem.lstat(input.archiveStageRoot);
+  if (rootStat.type !== "Directory") {
+    return yield* new SecretStoreSecureError({
+      resource: `archive staging root ${input.archiveStageRoot}`,
+      cause: new Error("Archive staging root must be a non-symlink directory."),
+    });
+  }
+  const canonicalRoot = yield* fileSystem.realPath(input.archiveStageRoot);
+  const resolvedSecrets = path.resolve(input.secretsDir);
+  const relative = path.relative(canonicalRoot, resolvedSecrets);
+  if (
+    relative === "" ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    return yield* new SecretStoreSecureError({
+      resource: `archive staging secrets directory ${input.secretsDir}`,
+      cause: new Error("Archive staging secrets directory must stay inside its staging root."),
+    });
+  }
+  const existing = yield* fileSystem.lstat(resolvedSecrets).pipe(
+    Effect.asSome,
+    Effect.catchIf(
+      (cause) => cause.reason._tag === "NotFound",
+      () => Effect.succeedNone,
+    ),
+  );
+  if (Option.isSome(existing) && existing.value.type !== "Directory") {
+    return yield* new SecretStoreSecureError({
+      resource: `archive staging secrets directory ${resolvedSecrets}`,
+      cause: new Error("Archive staging secrets entry must be a non-symlink directory."),
+    });
+  }
+  return yield* makeLegacyDirectoryStore(resolvedSecrets);
+});
+
+export const make = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  const inherited = yield* Effect.serviceOption(SecretStoreAdmission.SecretStoreLayoutLease);
+  if (Option.isSome(inherited)) {
+    yield* SecretStoreAdmission.assertInheritedLayoutAdmission(inherited.value, {
+      baseDir: config.baseDir,
+      stateDir: config.stateDir,
+    });
+    return yield* makeLegacyDirectoryStore(config.secretsDir);
+  }
+
+  const stateStatus = SecretStoreAdmission.probeStateDirectoryStatus(config.stateDir);
+  if (stateStatus === "not_directory" || stateStatus === "error") {
+    return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
+      reason: "unsafe_layout",
+      baseDir: config.baseDir,
+      stateDir: config.stateDir,
+    });
+  }
+
+  if (stateStatus === "absent") {
+    // Direct fresh store bootstrap: minimal state dir, owner -> shared layout, prepare root, close both.
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* ServerConfig.ensureMinimalStateDirectory(config.stateDir).pipe(
+          Effect.mapError(
+            (cause) =>
+              new SecretStoreAdmission.SecretStoreAdmissionError({
+                reason: "unsafe_layout",
+                baseDir: config.baseDir,
+                stateDir: config.stateDir,
+                cause,
+              }),
+          ),
+        );
+        yield* ServerOwnership.holdServerOwnershipLock(config.serverRuntimeStatePath);
+        yield* SecretStoreAdmission.acquireLayoutAdmission({
+          baseDir: config.baseDir,
+          stateDir: config.stateDir,
+          mode: "shared",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        yield* ensureLegacySecretsDirectory(config.secretsDir);
+      }),
+    );
+    yield* SecretStoreAdmission.acquireLayoutAdmission({
+      baseDir: config.baseDir,
+      stateDir: config.stateDir,
+      mode: "shared",
+      busyTimeoutMs: 0,
+      createIfMissing: false,
+    });
+    return yield* makeLegacyDirectoryStore(config.secretsDir);
+  }
+
+  yield* SecretStoreAdmission.acquireLayoutAdmission({
+    baseDir: config.baseDir,
+    stateDir: config.stateDir,
+    mode: "shared",
+    busyTimeoutMs: 0,
+    createIfMissing: true,
+  });
+  return yield* makeLegacyDirectoryStore(config.secretsDir);
+});
 
 export const layer = Layer.effect(ServerSecretStore, make);

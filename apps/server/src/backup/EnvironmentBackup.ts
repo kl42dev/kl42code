@@ -477,7 +477,10 @@ const make = Effect.gen(function* () {
         if (scrubbed !== contents) yield* fs.writeFileString(serviceEnv, scrubbed);
       }
       const secretsDir = path.join(stage, BACKUP_SECRETS);
-      const secrets = yield* ServerSecretStore.makeForDirectory(secretsDir);
+      const secrets = yield* ServerSecretStore.makeForArchiveStagingDirectory({
+        archiveStageRoot: stage,
+        secretsDir,
+      });
       const names = (yield* fs.readDirectory(secretsDir))
         .filter((file) => file.endsWith(".bin"))
         .map((file) => file.slice(0, -".bin".length));
