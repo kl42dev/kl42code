@@ -6474,7 +6474,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.provide(services)),
     );
 
-    it.effect.each([
+    it.effect.each<{
+      readonly name: string;
+      readonly qualifiedEndpoint?: string;
+      readonly baseUrl?: string;
+      readonly includeRecheck?: boolean;
+      readonly recheckApiProvider?: string | undefined;
+      readonly selectedModel?: string;
+      readonly windowTokens?: number;
+      readonly expectedApplied: boolean;
+    }>([
       {
         name: "normalized default route applies",
         baseUrl: "https://API.ANTHROPIC.COM:443/",
@@ -6495,17 +6504,119 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         baseUrl: "http://api.anthropic.com",
         expectedApplied: false,
       },
+      {
+        name: "first-party qualified turn resolving to custom endpoint parks",
+        qualifiedEndpoint: "https://api.anthropic.com",
+        baseUrl: "https://proxy.example.test",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to normalized A applies",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://PROXY.EXAMPLE.TEST:443/",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: true,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to first-party parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to custom endpoint B parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://other.example.test",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to prefix subpath parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test/v1",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified model alias absent from row parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        selectedModel: "vendor-alias-model",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified window absent from row parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        windowTokens: 500_000,
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A without route evidence or recheck parks instead of accepting undefined provider",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A with undefined recheck apiProvider parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test",
+        includeRecheck: true,
+        recheckApiProvider: undefined,
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A with gateway recheck apiProvider parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test",
+        includeRecheck: true,
+        recheckApiProvider: "gateway",
+        expectedApplied: false,
+      },
     ])(
       "applies the same normalized route check at turn time ($name)",
-      ({ baseUrl, expectedApplied }) =>
+      ({
+        qualifiedEndpoint,
+        baseUrl,
+        includeRecheck,
+        recheckApiProvider,
+        selectedModel,
+        windowTokens,
+        expectedApplied,
+      }) =>
         Effect.gen(function* () {
+          const endpoint = qualifiedEndpoint ?? qualification.endpoint;
+          const isCustomEndpoint = endpoint !== qualification.endpoint;
+          const modelSelection =
+            selectedModel === undefined
+              ? CLAUDE_TEST_MODEL_SELECTION
+              : { ...CLAUDE_TEST_MODEL_SELECTION, model: selectedModel, options: [] };
           const harness = yield* makeWakeHarnessWithOptions({
             settings: {
               ...DEFAULT_CLAUDE_SETTINGS,
-              launchArgs: `--settings ${JSON.stringify(JSON.stringify({ env: { ANTHROPIC_BASE_URL: baseUrl } }))}`,
+              ...(baseUrl === undefined
+                ? {}
+                : {
+                    launchArgs: `--settings ${JSON.stringify(JSON.stringify({ env: { ANTHROPIC_BASE_URL: baseUrl } }))}`,
+                  }),
             },
-            contextPolicyQualification: Effect.succeed(qualification),
-            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+            contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+            ...(includeRecheck === true
+              ? { recheckContextPolicyApiProvider: () => Effect.succeed(recheckApiProvider) }
+              : {}),
+            readContextPolicy: () =>
+              Effect.succeed({
+                ...enabled(modelSelection.model, 133_000, 100_000),
+                ...(isCustomEndpoint ? { apiProvider: "firstParty" } : {}),
+              }),
           });
           const now = yield* DateTime.now;
           yield* harness.runtime.startTurn(
@@ -6514,8 +6625,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               now,
               1,
               policy(1, fixed(100_000), {
-                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-                windowTokens: 200_000,
+                modelSelection,
+                windowTokens: windowTokens ?? 200_000,
               }),
             ),
           );
@@ -6732,6 +6843,78 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           );
           yield* result(liveVertexHarness, 1);
           assert.deepEqual(binding(liveVertexHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 2e. Custom endpoint with matching route evidence applies with apiProvider: "firstParty"
+          // readback, and parks if live readback omits apiProvider (undefined) or reports gateway.
+          const proxyEndpoint = "https://proxy.example.test";
+          yield* fileSystem.writeFileString(
+            path.join(repoRoot, ".claude", "settings.local.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: proxyEndpoint } }),
+          );
+          const proxyQualification = {
+            ...qualification,
+            endpoint: proxyEndpoint,
+            route: {
+              normalizedEndpoint: proxyEndpoint,
+              apiProvider: "firstParty",
+              usesCloudBackendEnv: false,
+              cwd: leafCwd,
+            },
+          };
+          let proxyRechecks = 0;
+          const proxyLiveAppliedHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed(proxyQualification),
+            recheckContextPolicyApiProvider: () =>
+              Effect.sync(() => {
+                proxyRechecks += 1;
+                return "firstParty";
+              }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+          });
+          yield* proxyLiveAppliedHarness.runtime.startTurn(
+            turn(proxyLiveAppliedHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(proxyLiveAppliedHarness, 1);
+          assert.equal(proxyRechecks, 0);
+          assert.equal(launchWindow(proxyLiveAppliedHarness.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(proxyLiveAppliedHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          const proxyMissingReadbackProviderHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed(proxyQualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* proxyMissingReadbackProviderHarness.runtime.startTurn(
+            turn(proxyMissingReadbackProviderHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(proxyMissingReadbackProviderHarness, 1);
+          assert.deepEqual(binding(proxyMissingReadbackProviderHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          const proxyGatewayReadbackHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed(proxyQualification),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "gateway" }),
+          });
+          yield* proxyGatewayReadbackHarness.runtime.startTurn(
+            turn(proxyGatewayReadbackHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(proxyGatewayReadbackHarness, 1);
+          assert.deepEqual(binding(proxyGatewayReadbackHarness)?.result, {
             status: "parked",
             reason: "unsupportedThreshold",
           });

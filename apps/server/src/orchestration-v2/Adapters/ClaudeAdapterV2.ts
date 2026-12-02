@@ -1,4 +1,5 @@
 import {
+  CLAUDE_FIRST_PARTY_ENDPOINT,
   ClaudeBypassSettings,
   ClaudeSettingsLaunchArgError,
   claudeSdkBypassSettings,
@@ -417,6 +418,7 @@ interface ClaudeContextPolicyPlan {
   readonly qualification?: ClaudeContextPolicyModelQualification;
   readonly launchWindow?: string;
   readonly observedApiProvider?: string;
+  readonly requireReadbackApiProvider?: boolean;
 }
 
 const CLAUDE_MANAGED_FAMILY_PATTERN = /(?:^|[.-])claude-(opus|sonnet|haiku|fable)(?:-|$)/;
@@ -14271,6 +14273,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ) {
               return { identity, resolution: { status: "parked", reason: "unsupportedThreshold" } };
             }
+            const isCustomEndpoint = qualification.endpoint !== CLAUDE_FIRST_PARTY_ENDPOINT;
             let observedApiProvider: string | undefined;
             if (CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent) {
               const evidence = qualification.route;
@@ -14281,7 +14284,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 evidence.normalizedEndpoint === turnRoute.normalizedEndpoint &&
                 evidence.usesCloudBackendEnv === turnRoute.usesCloudBackendEnv &&
                 evidence.launchSettingsDigest === turnRoute.launchSettingsDigest;
-              let requireFirstParty = false;
+              let requireFirstParty = isCustomEndpoint;
               if (evidenceMatchesTurn) {
                 observedApiProvider = evidence.apiProvider;
                 requireFirstParty = true;
@@ -14298,7 +14301,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                         environment,
                         providerFlagSettings,
                       });
-              } else if (evidence !== undefined) {
+              } else if (evidence !== undefined || isCustomEndpoint) {
                 return {
                   identity,
                   resolution: { status: "parked", reason: "unsupportedThreshold" },
@@ -14335,6 +14338,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               identity,
               resolution,
               ...(observedApiProvider === undefined ? {} : { observedApiProvider }),
+              ...(CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent && isCustomEndpoint
+                ? { requireReadbackApiProvider: true }
+                : {}),
               qualification: {
                 cliVersion: qualification.cliVersion,
                 reserveTokens: qualification.reserveTokens,
@@ -14399,8 +14405,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             if (
               CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent &&
-              readback?.apiProvider !== undefined &&
-              readback.apiProvider !== "firstParty"
+              readback !== undefined &&
+              (plan.requireReadbackApiProvider === true
+                ? readback.apiProvider !== "firstParty"
+                : readback.apiProvider !== undefined && readback.apiProvider !== "firstParty")
             ) {
               result = { status: "parked", reason: "unsupportedThreshold" };
             } else if (
@@ -14422,7 +14430,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               result = { status: "failed", reason: "bindingFailed" };
             }
           }
-          if (plan.observedApiProvider !== undefined && live.observedApiProvider === undefined) {
+          if (
+            plan.observedApiProvider !== undefined &&
+            live.observedApiProvider === undefined &&
+            result.status !== "parked"
+          ) {
             live.observedApiProvider = plan.observedApiProvider;
           }
           live.contextPolicyBinding = {

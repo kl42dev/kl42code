@@ -8,13 +8,52 @@ import * as NodeUtil from "node:util";
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 
 const reserveTokens = 33_000;
-const cliBinary = process.env.T3_CLAUDE_QUALIFICATION_BINARY;
 const modelPattern = /^claude-haiku-(?:4-5(?:-20251001)?|5-5)(?:\[1m\])?$/u;
 const safeIdentifier = /^[\w.:[\]-]{1,120}$/u;
 const acknowledgement = "Reply with exactly OK.";
 
 // @effect-diagnostics-next-line extendsNativeError:off -- This diagnostic stays in the standalone CLI's Promise boundary.
 class QualificationError extends Error {}
+
+function normalizeClaudeApiEndpoint(baseUrl: string): string | null {
+  const trimmed = baseUrl.trim();
+  if (trimmed.length === 0) return null;
+  const url = URL.parse(trimmed);
+  if (
+    url === null ||
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.hostname.length === 0 ||
+    url.username.length > 0 ||
+    url.password.length > 0 ||
+    url.search.length > 0 ||
+    url.hash.length > 0
+  ) {
+    return null;
+  }
+  const pathname = url.pathname.replace(/\/+$/, "");
+  return `${url.protocol}//${url.host}${pathname}`;
+}
+
+function resolveCustomEndpoint(
+  env: NodeJS.ProcessEnv,
+): { readonly normalizedEndpoint: string; readonly apiKeyHelper: string } | undefined {
+  const rawBaseUrl = env.T3_CLAUDE_QUALIFICATION_BASE_URL;
+  const rawApiKeyHelper = env.T3_CLAUDE_QUALIFICATION_API_KEY_HELPER;
+  if (rawBaseUrl === undefined && rawApiKeyHelper === undefined) return undefined;
+  if (rawBaseUrl === undefined || rawApiKeyHelper === undefined) {
+    throw new QualificationError(
+      "Set both T3_CLAUDE_QUALIFICATION_BASE_URL and T3_CLAUDE_QUALIFICATION_API_KEY_HELPER together, or leave both unset.",
+    );
+  }
+  const normalizedEndpoint = normalizeClaudeApiEndpoint(rawBaseUrl);
+  const apiKeyHelper = rawApiKeyHelper.trim();
+  if (normalizedEndpoint === null || apiKeyHelper.length === 0) {
+    throw new QualificationError(
+      "T3_CLAUDE_QUALIFICATION_BASE_URL must be a valid http(s) URL without credentials, query, or fragment, and T3_CLAUDE_QUALIFICATION_API_KEY_HELPER must be non-empty.",
+    );
+  }
+  return { normalizedEndpoint, apiKeyHelper };
+}
 
 function log(file: string, data: object): void {
   NodeFS.appendFileSync(file, `${JSON.stringify(data)}\n`, { mode: 0o600 });
@@ -29,7 +68,13 @@ function integer(value: string | undefined, maximum: number): number | undefined
   return number;
 }
 
-function preflight(binary: string, cwd: string, env: NodeJS.ProcessEnv, file: string) {
+function preflight(
+  binary: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  file: string,
+  endpoint: string | undefined,
+) {
   const call = (...args: string[]) =>
     NodeChildProcess.spawnSync(binary, args, {
       cwd,
@@ -42,7 +87,13 @@ function preflight(binary: string, cwd: string, env: NodeJS.ProcessEnv, file: st
   const versionCheck = call("--version");
   const version = /^\s*(\d+\.\d+\.\d+)\s+\(Claude Code\)\s*$/u.exec(versionCheck.stdout ?? "")?.[1];
   if (versionCheck.status !== 0 || version === undefined) {
-    log(file, { binary, version: null, versionExitCode: versionCheck.status, turns: 0 });
+    log(file, {
+      binary,
+      ...(endpoint === undefined ? {} : { endpoint }),
+      version: null,
+      versionExitCode: versionCheck.status,
+      turns: 0,
+    });
     throw new QualificationError("Could not verify the Claude Code version.");
   }
 
@@ -54,10 +105,15 @@ function preflight(binary: string, cwd: string, env: NodeJS.ProcessEnv, file: st
   } catch {
     // Status output can contain account data. Retain only the fields below.
   }
-  const apiProvider = status.apiProvider === "firstParty" ? "firstParty" : null;
+  const reportedProvider = typeof status.apiProvider === "string" ? status.apiProvider : undefined;
+  const apiProvider =
+    reportedProvider !== undefined && safeIdentifier.test(reportedProvider)
+      ? reportedProvider
+      : null;
   const loggedIn = status.loggedIn === true;
   log(file, {
     binary,
+    ...(endpoint === undefined ? {} : { endpoint }),
     version,
     authExitCode: check.status,
     oauthEnvironmentSupplied: env.CLAUDE_CODE_OAUTH_TOKEN !== undefined,
@@ -65,9 +121,11 @@ function preflight(binary: string, cwd: string, env: NodeJS.ProcessEnv, file: st
     apiProvider,
     turns: 0,
   });
-  if (check.status !== 0 || !loggedIn || apiProvider === null) {
+  if (check.status !== 0 || !loggedIn || apiProvider !== "firstParty") {
     throw new QualificationError(
-      "Isolated Claude Code authentication did not confirm a first-party login.",
+      endpoint === undefined
+        ? "Isolated Claude Code authentication did not confirm a first-party login."
+        : "Isolated Claude Code authentication did not confirm the configured endpoint route.",
     );
   }
   return version;
@@ -76,6 +134,7 @@ function preflight(binary: string, cwd: string, env: NodeJS.ProcessEnv, file: st
 async function measure(input: {
   binary: string;
   version: string;
+  endpoint: string | undefined;
   cwd: string;
   env: NodeJS.ProcessEnv;
   file: string;
@@ -88,11 +147,13 @@ async function measure(input: {
   persist?: boolean;
 }): Promise<void> {
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
-  const { binary, version, cwd, env, file, model, modelWindow, launchWindow, sessionId } = input;
+  const { binary, version, endpoint, cwd, env, file, model, modelWindow, launchWindow, sessionId } =
+    input;
   const record = (data: object) => log(file, data);
   const expectedThreshold = launchWindow === undefined ? null : launchWindow - reserveTokens;
   record({
     event: "start",
+    ...(endpoint === undefined ? {} : { endpoint }),
     version,
     model,
     modelWindow,
@@ -122,7 +183,7 @@ async function measure(input: {
         persistSession: input.persist === true,
         abortController,
         tools: [],
-        settingSources: [],
+        settingSources: endpoint === undefined ? [] : ["user"],
         strictMcpConfig: true,
         maxTurns: 1,
         settings: {
@@ -285,6 +346,7 @@ async function main(): Promise<void> {
       reset: { type: "boolean" },
     },
   });
+  const cliBinary = process.env.T3_CLAUDE_QUALIFICATION_BINARY;
   const [directory] = positionals;
   if (
     cliBinary === undefined ||
@@ -296,6 +358,7 @@ async function main(): Promise<void> {
       "Set T3_CLAUDE_QUALIFICATION_BINARY to an absolute path and pass a new output directory.",
     );
   }
+  const customEndpoint = resolveCustomEndpoint(process.env);
   const binary = NodeFS.realpathSync(cliBinary);
   const model = values.model;
   const modelWindow = integer(values["model-window"], 1_000_000);
@@ -331,6 +394,20 @@ async function main(): Promise<void> {
   const cwd = NodePath.join(output, "workspace");
   const tmp = NodePath.join(output, "tmp");
   for (const path of [home, config, cwd, tmp]) NodeFS.mkdirSync(path, { mode: 0o700 });
+  if (customEndpoint !== undefined) {
+    NodeFS.writeFileSync(
+      NodePath.join(config, "settings.json"),
+      `${JSON.stringify(
+        {
+          apiKeyHelper: customEndpoint.apiKeyHelper,
+          env: { ANTHROPIC_BASE_URL: customEndpoint.normalizedEndpoint },
+        },
+        null,
+        2,
+      )}\n`,
+      { mode: 0o600 },
+    );
+  }
   const env = {
     PATH: "/usr/bin:/bin",
     HOME: home,
@@ -341,11 +418,12 @@ async function main(): Promise<void> {
     DISABLE_AUTOUPDATER: "1",
     DISABLE_TELEMETRY: "1",
     DISABLE_ERROR_REPORTING: "1",
-    ...(process.env.CLAUDE_CODE_OAUTH_TOKEN === undefined
-      ? {}
-      : { CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN }),
+    ...(customEndpoint === undefined && process.env.CLAUDE_CODE_OAUTH_TOKEN !== undefined
+      ? { CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN }
+      : {}),
   };
-  const version = preflight(binary, cwd, env, NodePath.join(output, "preflight.jsonl"));
+  const endpoint = customEndpoint?.normalizedEndpoint;
+  const version = preflight(binary, cwd, env, NodePath.join(output, "preflight.jsonl"), endpoint);
   if (model === undefined || modelWindow === undefined) return;
 
   const prompts =
@@ -359,7 +437,7 @@ async function main(): Promise<void> {
           ).join("")}`,
           acknowledgement,
         ];
-  const common = { binary, version, cwd, env, model, modelWindow, prompts };
+  const common = { binary, version, endpoint, cwd, env, model, modelWindow, prompts };
   const sessionId = NodeCrypto.randomUUID();
   const probes = [
     measure({

@@ -1794,21 +1794,29 @@ describe("gateway preset capabilities in ProviderInstanceRegistry", () => {
 });
 
 it.effect(
-  "qualifies Claude context policy only for positive first-party routes produced by the snapshot producer",
+  "qualifies Claude context policy only for verified first-party or custom routes produced by the snapshot producer",
   () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const version = "2.1.321";
-      const verified = new Map([
-        [
-          version,
-          {
-            reserveTokens: 33_000,
-            models: new Map([["claude-sonnet-4-6", new Set([200_000])]]),
-          },
-        ],
-      ]);
+      const firstPartyRow = {
+        cliVersion: version,
+        endpoint: CLAUDE_FIRST_PARTY_ENDPOINT,
+        reserveTokens: 33_000,
+        models: new Map([["claude-sonnet-4-6", new Set([200_000])]]),
+      };
+      const verified = [firstPartyRow];
+      const customEndpoint = "https://proxy.example.test";
+      const customRow = {
+        cliVersion: version,
+        endpoint: customEndpoint,
+        reserveTokens: 33_000,
+        models: new Map([["claude-sonnet-4-6", new Set([200_000])]]),
+      };
+      const customVerified = [customRow];
+      const pathScopedEndpoint = "https://proxy.example.test/anthropic";
+      const pathScopedVerified = [{ ...customRow, endpoint: pathScopedEndpoint }];
       const encoder = new TextEncoder();
       const versionSpawner = Layer.succeed(
         ChildProcessSpawner.ChildProcessSpawner,
@@ -2156,6 +2164,181 @@ it.effect(
           expect(snapshot.auth.type).not.toBe(testCase.expectAuthTypeNot);
         }
         expect(qualifyClaudeContextPolicy(snapshot, verified), testCase.name).toBeUndefined();
+      }
+
+      // Custom endpoint qualification: requires exact normalized endpoint, matching CLI version,
+      // no cloud-backend selector, and positive apiProvider: "firstParty".
+      const proxyHomeSnapshot = yield* produceSnapshot({
+        homeSettingsJson: {
+          apiKeyHelper: "/bin/true",
+          env: { ANTHROPIC_BASE_URL: customEndpoint },
+        },
+        capabilities: {
+          apiProvider: "firstParty",
+          tokenSource: "none",
+          apiKeySource: "apiKeyHelper",
+        },
+      });
+      expect(qualifyClaudeContextPolicy(proxyHomeSnapshot)).toBeUndefined();
+      expect(qualifyClaudeContextPolicy(proxyHomeSnapshot, verified)).toBeUndefined();
+      expect(qualifyClaudeContextPolicy(directSubscription, customVerified)).toBeUndefined();
+      expect(qualifyClaudeContextPolicy(proxyHomeSnapshot, customVerified)).toMatchObject({
+        cliVersion: version,
+        endpoint: customEndpoint,
+        reserveTokens: 33_000,
+        route: {
+          normalizedEndpoint: customEndpoint,
+          apiProvider: "firstParty",
+          usesCloudBackendEnv: false,
+        },
+      });
+
+      const proxyNormalizedSnapshot = yield* produceSnapshot({
+        homeSettingsJson: {
+          apiKeyHelper: "/bin/true",
+          env: { ANTHROPIC_BASE_URL: "https://PROXY.EXAMPLE.TEST:443/" },
+        },
+        capabilities: {
+          apiProvider: "firstParty",
+          tokenSource: "none",
+          apiKeySource: "apiKeyHelper",
+        },
+      });
+      expect(qualifyClaudeContextPolicy(proxyNormalizedSnapshot, customVerified)?.endpoint).toBe(
+        customEndpoint,
+      );
+
+      const proxyInstanceEndpointSnapshot = yield* produceSnapshot({
+        settings: {
+          endpointUrl: "https://PROXY.EXAMPLE.TEST:443/",
+          endpointCredentialKind: "apiKey",
+          endpointCredential: Redacted.make("fake-proxy-key"),
+        },
+        capabilities: { isolatesHomeAccount: true, apiProvider: "firstParty" },
+      });
+      expect(
+        qualifyClaudeContextPolicy(proxyInstanceEndpointSnapshot, customVerified)?.endpoint,
+      ).toBe(customEndpoint);
+
+      // Combined table resolves each snapshot strictly to its own endpoint row.
+      const combinedVerified = [
+        { ...firstPartyRow, reserveTokens: 33_000 },
+        { ...customRow, reserveTokens: 40_000 },
+      ];
+      expect(qualifyClaudeContextPolicy(directSubscription, combinedVerified)).toMatchObject({
+        endpoint: CLAUDE_FIRST_PARTY_ENDPOINT,
+        reserveTokens: 33_000,
+      });
+      expect(qualifyClaudeContextPolicy(proxyHomeSnapshot, combinedVerified)).toMatchObject({
+        endpoint: customEndpoint,
+        reserveTokens: 40_000,
+      });
+
+      // Stale CLI version lapses qualification on a custom endpoint.
+      expect(
+        qualifyClaudeContextPolicy({ ...proxyHomeSnapshot, version: "2.1.322" }, customVerified),
+      ).toBeUndefined();
+
+      // Path-scoped custom endpoint matches exact normalized path only.
+      const pathScopedMatch = yield* produceSnapshot({
+        homeSettingsJson: {
+          apiKeyHelper: "/bin/true",
+          env: { ANTHROPIC_BASE_URL: "https://PROXY.EXAMPLE.TEST:443/anthropic/" },
+        },
+        capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+      });
+      expect(qualifyClaudeContextPolicy(pathScopedMatch, pathScopedVerified)?.endpoint).toBe(
+        pathScopedEndpoint,
+      );
+      expect(qualifyClaudeContextPolicy(proxyHomeSnapshot, pathScopedVerified)).toBeUndefined();
+      const pathScopedSubpath = yield* produceSnapshot({
+        homeSettingsJson: {
+          apiKeyHelper: "/bin/true",
+          env: { ANTHROPIC_BASE_URL: "https://proxy.example.test/anthropic/v1" },
+        },
+        capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+      });
+      expect(qualifyClaudeContextPolicy(pathScopedSubpath, pathScopedVerified)).toBeUndefined();
+
+      const customRejectedCases: ReadonlyArray<{
+        readonly name: string;
+        readonly settings?: Partial<ClaudeSettings>;
+        readonly homeSettingsJson?: Record<string, unknown>;
+        readonly env?: NodeJS.ProcessEnv;
+        readonly capabilities: Partial<ClaudeCapabilitiesProbe>;
+      }> = [
+        {
+          name: "custom endpoint prefix/subpath mismatch",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://proxy.example.test/v1" } },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint subdomain mismatch",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://sub.proxy.example.test" } },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint scheme mismatch",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "http://proxy.example.test" } },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint port mismatch",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://proxy.example.test:8443" } },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint with query string",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://proxy.example.test?foo=bar" } },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint missing apiProvider",
+          homeSettingsJson: {
+            apiKeyHelper: "/bin/true",
+            env: { ANTHROPIC_BASE_URL: customEndpoint },
+          },
+          capabilities: { tokenSource: "none", apiKeySource: "apiKeyHelper" },
+        },
+        {
+          name: "custom endpoint with gateway apiProvider",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: customEndpoint } },
+          capabilities: { apiProvider: "gateway", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint with bedrock apiProvider",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: customEndpoint } },
+          capabilities: { apiProvider: "bedrock", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint with vertex apiProvider",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: customEndpoint } },
+          capabilities: { apiProvider: "vertex", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint with foundry apiProvider",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: customEndpoint } },
+          capabilities: { apiProvider: "foundry", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint with CLAUDE_CODE_USE_BEDROCK selector",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: customEndpoint } },
+          env: { CLAUDE_CODE_USE_BEDROCK: "1" },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint with CLAUDE_CODE_USE_GATEWAY selector",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: customEndpoint } },
+          settings: {
+            launchArgs: `--settings '{"env":{"CLAUDE_CODE_USE_GATEWAY":"1"}}'`,
+          },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
+      ];
+
+      for (const testCase of customRejectedCases) {
+        const snapshot = yield* produceSnapshot(testCase);
+        expect(qualifyClaudeContextPolicy(snapshot, customVerified), testCase.name).toBeUndefined();
       }
 
       // Nested working directory: repo-root .claude/settings.local.json must outrank lower-precedence
