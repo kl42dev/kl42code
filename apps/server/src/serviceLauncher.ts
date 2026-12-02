@@ -707,6 +707,73 @@ export async function readServiceState(filePath: string): Promise<ServiceState> 
   return state;
 }
 
+type PendingServiceUpdateState =
+  | {
+      readonly kind: "update_pending";
+      readonly updateId: string;
+      readonly fromVersion: string;
+      readonly targetVersion: string;
+    }
+  | {
+      readonly kind: "rollback_pending";
+      readonly updateId: string;
+      readonly fromVersion?: string;
+      readonly targetVersion?: string;
+    }
+  | {
+      readonly kind: "unreadable_state";
+      readonly statePath: string;
+      readonly cause: unknown;
+    };
+
+/**
+ * Read-only inspection of the launcher's persisted update and rollback state for `baseDir`.
+ * Returns a record whenever a subsequent service start could resume a pending trial or rollback.
+ */
+export async function readPendingServiceUpdateState(
+  baseDir: string,
+): Promise<PendingServiceUpdateState | undefined> {
+  const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
+  let state: ServiceState | undefined;
+  try {
+    state = await readServiceState(statePath);
+  } catch (cause) {
+    if (!(cause instanceof Error && "code" in cause && cause.code === "ENOENT")) {
+      return { kind: "unreadable_state", statePath, cause };
+    }
+  }
+
+  if (state?.update?.status === "pending") {
+    const pending = state.update;
+    const restorePending = await databaseRestorePending(baseDir, pending).catch(() => true);
+    return {
+      kind: restorePending ? "rollback_pending" : "update_pending",
+      updateId: pending.id,
+      fromVersion: pending.fromVersion,
+      targetVersion: pending.targetVersion,
+    };
+  }
+
+  const backupRoot = NodePath.join(baseDir, "runtime", "db-backup");
+  let entries: ReadonlyArray<string>;
+  try {
+    entries = await NodeFSP.readdir(backupRoot);
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
+      return undefined;
+    }
+    return { kind: "unreadable_state", statePath: backupRoot, cause };
+  }
+  for (const entry of entries) {
+    const markerPath = NodePath.join(backupRoot, entry, RESTORE_MARKER);
+    const exists = await pathExists(markerPath).catch(() => true);
+    if (exists) {
+      return { kind: "rollback_pending", updateId: entry };
+    }
+  }
+  return undefined;
+}
+
 // An older coordinator can write protocol 2 beside a newer runtime. Adopt
 // only its install record, in memory: rewriting it outside the selection lock
 // could replace state a concurrent install wrote after this read.

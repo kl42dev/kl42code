@@ -26,6 +26,7 @@ import { skippedV2MigrationEntries } from "../persistence/Migrations.ts";
 import { reconciledV2PreviewHistory } from "../persistence/reconcileV2PreviewMigration.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import { readPendingServiceUpdateState } from "../serviceLauncher.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import {
@@ -63,11 +64,19 @@ class EnvironmentBackupError extends Schema.TaggedError<
     "manifest",
     "target",
     "live",
+    "pending_update",
     "occupied",
     "schema",
     "publish",
     "rollback",
   ]),
+  baseDir: Schema.optional(Schema.String),
+  pendingUpdateKind: Schema.optional(
+    Schema.Literals(["update_pending", "rollback_pending", "unreadable_state"]),
+  ),
+  pendingUpdateId: Schema.optional(Schema.String),
+  pendingUpdateFromVersion: Schema.optional(Schema.String),
+  pendingUpdateTargetVersion: Schema.optional(Schema.String),
   migrationId: Schema.optional(Schema.Int),
   rollbackPath: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.Defect()),
@@ -84,6 +93,22 @@ class EnvironmentBackupError extends Schema.TaggedError<
         return "Could not prepare the restore target. Check its permissions, disk space, and directory layout.";
       case "live":
         return "A T3 Code server owns this home or its recorded process is still alive. Stop the server before restoring.";
+      case "pending_update": {
+        const baseFlag = this.baseDir === undefined ? "" : ` --base-dir ${this.baseDir}`;
+        if (this.pendingUpdateKind === "unreadable_state") {
+          return `Could not read the background service update state under ${this.baseDir ?? "this T3 home"}/runtime. Resolve the service state before restoring.`;
+        }
+        const versionDetail =
+          this.pendingUpdateFromVersion !== undefined &&
+          this.pendingUpdateTargetVersion !== undefined
+            ? ` (${this.pendingUpdateFromVersion} -> ${this.pendingUpdateTargetVersion})`
+            : "";
+        const updateLabel = `update ${this.pendingUpdateId ?? "unknown"}${versionDetail}`;
+        if (this.pendingUpdateKind === "rollback_pending") {
+          return `This T3 home has an unresolved service update rollback for ${updateLabel} that could overwrite a restored database on the next start. Start the service to let the rollback finish (or resolve it with \`t3 update${baseFlag}\`), stop the service again, and then retry the restore.`;
+        }
+        return `This T3 home has a pending service update for ${updateLabel} that could snapshot or roll back the database on the next start. Start the service to let the update finish or roll back (or resolve it with \`t3 update${baseFlag}\`), stop the service again, and then retry the restore.`;
+      }
       case "occupied":
         return "This T3 home already contains state. Use --replace to move it into a rollback folder before restoring.";
       case "schema":
@@ -639,6 +664,25 @@ const make = Effect.gen(function* () {
         busyTimeoutMs: 250,
         createIfMissing: true,
       });
+      const pendingUpdate = yield* Effect.promise(() => readPendingServiceUpdateState(baseDir));
+      if (pendingUpdate !== undefined) {
+        return yield* new EnvironmentBackupError({
+          reason: "pending_update",
+          baseDir,
+          pendingUpdateKind: pendingUpdate.kind,
+          ...(pendingUpdate.kind === "unreadable_state"
+            ? { cause: pendingUpdate.cause }
+            : {
+                pendingUpdateId: pendingUpdate.updateId,
+                ...(pendingUpdate.fromVersion === undefined
+                  ? {}
+                  : { pendingUpdateFromVersion: pendingUpdate.fromVersion }),
+                ...(pendingUpdate.targetVersion === undefined
+                  ? {}
+                  : { pendingUpdateTargetVersion: pendingUpdate.targetVersion }),
+              }),
+        });
+      }
       const existing = yield* existingState(baseDir, input.replace);
       const staged = yield* stageOnTargetVolume(stage, baseDir);
       return yield* publish(baseDir, staged, existing, input.replace);

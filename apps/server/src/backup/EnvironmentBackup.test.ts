@@ -5,7 +5,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, expect, it } from "@effect/vitest";
+import { assert, expect, it, vi } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Digest from "effect/crypto/Digest";
@@ -33,7 +33,9 @@ import * as ServerConfig from "../config.ts";
 import * as PackageLibrary from "../library/PackageLibrary.ts";
 import { BUILD_MIGRATION_HEAD } from "../persistence/databaseMigrationHead.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import { SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import { Launcher, readServiceState, writeServiceState } from "../serviceLauncher.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -1318,6 +1320,172 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           ),
         );
         assert.isTrue(yield* fs.exists(secretStoreLockPath(freshTarget.stateDir)));
+      }),
+  );
+
+  it.effect(
+    "refuses backup restore when a service update is pending or a rollback is unresolved, preserves preimages, and survives restart once resolved",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup();
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const targetFixture = yield* acquireIsolatedHomeFixture("t3-backup-pending-update-", {
+          createStateDir: true,
+        });
+        const targetDatabase = path.join(targetFixture.baseDir, BACKUP_DATABASE);
+        const backupDir = path.join(
+          targetFixture.baseDir,
+          "runtime",
+          "db-backup",
+          "qa2-interrupted",
+        );
+        const statePath = path.join(targetFixture.baseDir, "runtime", "service-state.json");
+        const options = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+
+        const putCanary = (dbPath: string, value: string) =>
+          Effect.scoped(
+            openDb(dbPath).pipe(
+              Effect.map((db) => {
+                db.exec("CREATE TABLE IF NOT EXISTS qa2_restore_marker(value TEXT)");
+                db.exec("DELETE FROM qa2_restore_marker");
+                db.prepare("INSERT INTO qa2_restore_marker VALUES (?)").run(value);
+              }),
+            ),
+          );
+        const readCanary = (dbPath: string) =>
+          Effect.scoped(
+            openDb(dbPath, true).pipe(
+              Effect.map(
+                (db) =>
+                  (
+                    db.prepare("SELECT value FROM qa2_restore_marker").get() as
+                      | { readonly value?: string }
+                      | undefined
+                  )?.value,
+              ),
+            ),
+          );
+
+        yield* putCanary(fixture.dbPath, "from verified archive");
+        yield* backup.create({ ...options, baseDir: fixture.baseDir, includeAttachments: false });
+        yield* fs.makeDirectory(path.dirname(targetDatabase), { recursive: true });
+        yield* fs.makeDirectory(backupDir, { recursive: true });
+        yield* putCanary(targetDatabase, "old live");
+        yield* putCanary(path.join(backupDir, "database"), "old pending launcher snapshot");
+        yield* fs.writeFileString(path.join(backupDir, ".restore-pending"), "");
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+            update: {
+              id: "qa2-interrupted",
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              dbPath: targetDatabase,
+              status: "pending",
+            },
+          }),
+        );
+
+        // 1. Unresolved rollback refuses restore --replace before mutating anything and preserves both preimages and markers.
+        const rollbackErr = yield* backup
+          .restore({
+            ...options,
+            baseDir: targetFixture.baseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(targetFixture.hostLayer), Effect.flip);
+        assert.equal(rollbackErr._tag, "EnvironmentBackupError");
+        assert.propertyVal(rollbackErr, "reason", "pending_update");
+        assert.include(rollbackErr.message, "qa2-interrupted");
+        assert.include(rollbackErr.message, "1.0.0 -> 1.1.0");
+        assert.include(rollbackErr.message, "t3 update");
+        assert.equal(yield* readCanary(targetDatabase), "old live");
+        assert.equal(
+          yield* readCanary(path.join(backupDir, "database")),
+          "old pending launcher snapshot",
+        );
+        assert.isTrue(yield* fs.exists(path.join(backupDir, ".restore-pending")));
+        const stateAfterRefusal = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(stateAfterRefusal.update?.status, "pending");
+
+        // 2. Pending update without .restore-pending also refuses restore --replace without touching live DB.
+        yield* fs.remove(path.join(backupDir, ".restore-pending"));
+        const pendingErr = yield* backup
+          .restore({
+            ...options,
+            baseDir: targetFixture.baseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(targetFixture.hostLayer), Effect.flip);
+        assert.equal(pendingErr._tag, "EnvironmentBackupError");
+        assert.propertyVal(pendingErr, "reason", "pending_update");
+        assert.include(pendingErr.message, "qa2-interrupted");
+        assert.equal(yield* readCanary(targetDatabase), "old live");
+
+        // 3. Re-arm .restore-pending, let the launcher resolve the rollback cleanly, then restore --replace
+        //    succeeds and a subsequent launcher restart preserves the restored archive database.
+        yield* fs.writeFileString(path.join(backupDir, ".restore-pending"), "");
+        const fallbackDir = path.join(targetFixture.baseDir, "runtime", "versions", "1.0.0");
+        yield* fs.makeDirectory(fallbackDir, { recursive: true });
+        yield* fs.writeFileString(path.join(fallbackDir, ".install-complete"), "1.0.0\n");
+        const entry = path.join(fallbackDir, "t3");
+        yield* fs.writeFileString(entry, `#!${process.execPath}\nprocess.exit(79);\n`);
+        yield* fs.chmod(entry, 0o755);
+
+        const runLauncherUntilParked = Effect.scoped(
+          Effect.gen(function* () {
+            const parked = Promise.withResolvers<void>();
+            yield* Effect.acquireRelease(
+              Effect.sync(() =>
+                vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+                  if (String(chunk).includes("Parking without changing the database")) {
+                    parked.resolve();
+                  }
+                  return true;
+                }),
+              ),
+              (spy) => Effect.sync(() => spy.mockRestore()),
+            );
+            const launcher = new Launcher(
+              targetFixture.baseDir,
+              yield* Effect.promise(() => readServiceState(statePath)),
+            );
+            const running = launcher.run();
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(async () => {
+                await launcher.stop("SIGTERM");
+                await running.catch(() => undefined);
+              }),
+            );
+            yield* Effect.promise(() => Promise.race([parked.promise, running]));
+          }),
+        );
+
+        yield* runLauncherUntilParked;
+        assert.equal(yield* readCanary(targetDatabase), "old pending launcher snapshot");
+        assert.equal(
+          (yield* Effect.promise(() => readServiceState(statePath))).update?.status,
+          "failed",
+        );
+
+        // Now restore --replace succeeds and survives a subsequent launcher restart.
+        yield* backup
+          .restore({
+            ...options,
+            baseDir: targetFixture.baseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(targetFixture.hostLayer));
+        assert.equal(yield* readCanary(targetDatabase), "from verified archive");
+
+        yield* runLauncherUntilParked;
+        assert.equal(yield* readCanary(targetDatabase), "from verified archive");
       }),
   );
 });
