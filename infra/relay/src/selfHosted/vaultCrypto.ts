@@ -292,7 +292,10 @@ export function openVaultItem(
       (row.valueNonce?.byteLength !== nonceBytes ||
         row.valueCiphertext === undefined ||
         row.valueCiphertext.byteLength <= tagBytes ||
-        row.valueCiphertext.byteLength > maximumValueBytes + tagBytes))
+        row.valueCiphertext.byteLength > maximumValueBytes + tagBytes ||
+        Buffer.from(row.dekNonce).equals(row.metaNonce) ||
+        Buffer.from(row.dekNonce).equals(row.valueNonce) ||
+        Buffer.from(row.metaNonce).equals(row.valueNonce)))
   ) {
     return { ok: false, reason: "row_format" } as const;
   }

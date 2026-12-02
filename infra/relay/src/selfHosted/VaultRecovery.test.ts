@@ -565,6 +565,7 @@ function independentItem(
   metadata = JSON.stringify(metadataFixture),
   values = JSON.stringify(valueFixture),
   coordinates = itemCoordinates,
+  [wrapNonceByte, metadataNonceByte, valueNonceByte]: readonly [number, number, number] = [1, 2, 3],
 ) {
   const dek = NodeCrypto.createSecretKey(Buffer.alloc(32, 13));
   function seal(
@@ -583,14 +584,14 @@ function independentItem(
   }
   const { spaceId, itemId, version, kekId } = coordinates;
   const scope = [spaceId, itemId, version] as const;
-  const wrap = seal(key, dek.export(), ["t3-vault-dek/v1", ...scope, kekId], 1);
+  const wrap = seal(key, dek.export(), ["t3-vault-dek/v1", ...scope, kekId], wrapNonceByte);
   const meta = seal(
     dek,
     metadata === "INVALID_UTF8" ? Buffer.from([255]) : Buffer.from(metadata),
     ["t3-vault/v1", ...scope, "meta"],
-    2,
+    metadataNonceByte,
   );
-  const value = seal(dek, Buffer.from(values), ["t3-vault/v1", ...scope, "value"], 3);
+  const value = seal(dek, Buffer.from(values), ["t3-vault/v1", ...scope, "value"], valueNonceByte);
   return {
     ...coordinates,
     dekNonce: wrap.nonce,
@@ -618,6 +619,24 @@ describe("authenticated item envelope decision", () => {
   } = envelope;
   const fields = metadataFixture.fields;
   it.each([
+    {
+      name: "reused metadata and value nonce",
+      envelope: independentItem(key, undefined, undefined, itemCoordinates, [1, 2, 2]),
+      mode: "full",
+      expected: "row_format",
+    },
+    {
+      name: "reused wrap and metadata nonce",
+      envelope: independentItem(key, undefined, undefined, itemCoordinates, [1, 1, 3]),
+      mode: "full",
+      expected: "row_format",
+    },
+    {
+      name: "reused wrap and value nonce",
+      envelope: independentItem(key, undefined, undefined, itemCoordinates, [1, 2, 1]),
+      mode: "full",
+      expected: "row_format",
+    },
     { name: "valid full envelope", envelope, mode: "full", expected: undefined },
     {
       name: "metadata without value columns",
@@ -798,7 +817,7 @@ describe("authenticated item envelope decision", () => {
   ] as const)("$name", ({ envelope, mode, expected }) => {
     const decision = openVaultItem(envelope, key, mode);
     if (expected !== undefined) {
-      expect(decision).toEqual({ ok: false, reason: expected });
+      expect(decision.ok ? { ok: true } : decision).toEqual({ ok: false, reason: expected });
     } else {
       expect(decision.ok && decision.metadata.title === metadataFixture.title).toBe(true);
       expect(
