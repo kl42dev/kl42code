@@ -197,6 +197,7 @@ import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Schedule from "effect/Schedule";
+import * as Scheduler from "effect/Scheduler";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -15755,38 +15756,40 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
           );
           let readerStarted = false;
+          let readerEnded = false;
           const readMessages = Effect.suspend(() => {
             readerStarted = true;
             return consumeMessages;
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {
+                readerEnded = true;
                 forgetClearedClaudeLaunchSession(context);
                 openClaudeLaunchQueries.delete(context);
               }).pipe(Effect.andThen(Deferred.succeed(closed, undefined))),
             ),
           );
+          const publishQuery = Effect.gen(function* () {
+            const preventSchedulerYield = yield* Scheduler.PreventSchedulerYield;
+            yield* Effect.gen(function* () {
+              yield* readMessages.pipe(
+                Effect.interruptible,
+                Effect.provideService(Scheduler.PreventSchedulerYield, preventSchedulerYield),
+                Effect.forkIn(sessionScope, { startImmediately: true }),
+              );
+              if (!readerStarted || readerEnded)
+                return yield* new ProviderAdapter.ProviderAdapterSessionStoppedError({
+                  driver: CLAUDE_PROVIDER,
+                });
+              yield* Ref.set(queryContext, context);
+              if (context.claudeLaunch !== undefined) openClaudeLaunchQueries.add(context);
+              openedQuery = context;
+            }).pipe(Effect.provideService(Scheduler.PreventSchedulerYield, true));
+            if (context.claudeLaunch !== undefined) yield* publishClaudeLaunchBinding(context);
+          }).pipe(Effect.uninterruptible);
           yield* sdkMessageLock.withPermits(1)(
             queryTransitionLock.withPermits(1)(
-              preparePublication.pipe(
-                Effect.andThen(
-                  Effect.gen(function* () {
-                    yield* readMessages.pipe(
-                      Effect.interruptible,
-                      Effect.forkIn(sessionScope, { startImmediately: true }),
-                    );
-                    if (!readerStarted)
-                      return yield* new ProviderAdapter.ProviderAdapterSessionStoppedError({
-                        driver: CLAUDE_PROVIDER,
-                      });
-                    yield* Ref.set(queryContext, context);
-                    if (context.claudeLaunch !== undefined) openClaudeLaunchQueries.add(context);
-                    openedQuery = context;
-                    if (context.claudeLaunch !== undefined)
-                      yield* publishClaudeLaunchBinding(context);
-                  }).pipe(Effect.uninterruptible),
-                ),
-              ),
+              preparePublication.pipe(Effect.andThen(publishQuery)),
             ),
           );
           return { live: context };

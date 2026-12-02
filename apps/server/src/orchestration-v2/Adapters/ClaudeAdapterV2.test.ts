@@ -82,6 +82,7 @@ import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Scheduler from "effect/Scheduler";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -4651,6 +4652,113 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ProviderAdapter.ProviderAdapterSessionStoppedError,
           );
           assert.isUndefined(binding(harness));
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each(["ordinary", "qualified"] as const)(
+      "keeps the %s Claude query unpublished when its reader ends during the fork",
+      (kind) =>
+        Effect.gen(function* () {
+          const testScope = yield* Effect.scope;
+          const sessionScope = yield* Scope.make();
+          const observed: {
+            publisher?: Fiber.Fiber<unknown, unknown>;
+            publisherPreventsYield?: boolean;
+            readerPreventsYield?: boolean;
+            closing?: Fiber.Fiber<void>;
+            launchQueries?: ReadonlySet<unknown>;
+          } = {};
+          let closeCalls = 0;
+          const harness = yield* makeWakeHarnessWithOptions({
+            sessionScope,
+            observeReaderStart: Effect.gen(function* () {
+              const publisher = observed.publisher;
+              assert(publisher !== undefined);
+              observed.publisherPreventsYield = publisher.getRef(Scheduler.PreventSchedulerYield);
+              observed.readerPreventsYield = yield* Scheduler.PreventSchedulerYield;
+              observed.closing = yield* Scope.close(sessionScope, Exit.void).pipe(
+                Effect.forkIn(testScope, { startImmediately: true }),
+              );
+            }),
+            close: (queue) =>
+              Effect.sync(() => {
+                closeCalls += 1;
+              }).pipe(Effect.andThen(Queue.shutdown(queue))),
+            ...(kind === "qualified"
+              ? {
+                  contextPolicyQualification: Effect.succeed(qualification),
+                  readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+                }
+              : {}),
+          });
+          const now = yield* DateTime.now;
+          const planned = turn(
+            harness,
+            now,
+            1,
+            policy(1, fixed(100_000), {
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              windowTokens: 200_000,
+            }),
+          );
+          const {
+            contextPolicy: _policy,
+            contextPolicyAttachment: _attachment,
+            ...ordinary
+          } = planned;
+
+          const deleteFromSet = Set.prototype.delete;
+          using _observeLaunchQueries = vi
+            .spyOn(Set.prototype, "delete")
+            .mockImplementation(function (this: Set<unknown>, value: unknown) {
+              if (
+                typeof value === "object" &&
+                value !== null &&
+                "closed" in value &&
+                "query" in value &&
+                "nativeThreadId" in value &&
+                value.nativeThreadId === WAKE_NATIVE_SESSION
+              )
+                observed.launchQueries = this;
+              return deleteFromSet.call(this, value);
+            });
+          const outcome = yield* Effect.withFiber((publisher) => {
+            observed.publisher = publisher;
+            return harness.runtime.startTurn(kind === "qualified" ? planned : ordinary);
+          }).pipe(Effect.provideService(Scheduler.PreventSchedulerYield, false), Effect.result);
+          assert(observed.closing !== undefined);
+          yield* Fiber.join(observed.closing);
+          const lookup = yield* harness.runtime
+            .mcpApps!.listTools({
+              providerThread: harness.providerThread,
+              server: "fixture",
+            })
+            .pipe(Effect.result);
+          assert.deepEqual(
+            {
+              outcome: outcome._tag,
+              closeCalls,
+              offers: harness.offeredQueryIndices,
+              lookupError: lookup._tag === "Failure" ? lookup.failure._tag : undefined,
+              launchQueries: observed.launchQueries?.size,
+            },
+            {
+              outcome: "Failure",
+              closeCalls: 1,
+              offers: [],
+              lookupError: "ProviderAdapterSessionStoppedError",
+              launchQueries: 0,
+            },
+          );
+          assert(outcome._tag === "Failure");
+          assert.instanceOf(outcome.failure, ProviderAdapter.ProviderAdapterTurnStartError);
+          assert.instanceOf(
+            outcome.failure.cause,
+            ProviderAdapter.ProviderAdapterSessionStoppedError,
+          );
+          assert.isUndefined(binding(harness));
+          assert.isTrue(observed.publisherPreventsYield);
+          assert.isFalse(observed.readerPreventsYield);
         }).pipe(Effect.provide(services)),
     );
 
