@@ -405,7 +405,7 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
     const normalizedRoot = path.resolve(canonicalRoot);
     const specs = new Set<string>();
     for (const subpath of protectedSubpathsWithin(normalizedRoot)) {
-      specs.add(`:(exclude)${subpath}`);
+      specs.add(`:(exclude,literal)${subpath}`);
     }
     const relStateDir = relativePosixWithin(path, normalizedRoot, stateDir.path);
     if (relStateDir !== null) {
