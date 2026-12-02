@@ -8176,7 +8176,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ): AcpPermissionDisposition => {
                 if (
                   baseDecision !== "allow" ||
-                  (kind !== "edit" && kind !== "delete" && kind !== "move") ||
                   (route.policy.runtimeMode === "full-access" &&
                     unknownRecord(route.policy.sandboxPolicy)?.type !== "workspaceWrite") ||
                   selectAutoApprovedPermissionOption(answerableParams) === undefined
@@ -8195,7 +8194,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     );
                   }
                 }
-                const move = kind === "move";
+                const effectiveKind = kind ?? tracked?.kind;
+                if (
+                  effectiveKind !== "edit" &&
+                  effectiveKind !== "delete" &&
+                  effectiveKind !== "move"
+                )
+                  return baseDecision;
+                const move = effectiveKind === "move";
                 return overlay(
                   baseDecision,
                   [

@@ -11117,13 +11117,14 @@ describe("AcpAdapterV2", () => {
       readonly toolCall: Partial<EffectAcpSchema.RequestPermissionRequest["toolCall"]>;
       readonly tracked?: Partial<EffectAcpSchema.RequestPermissionRequest["toolCall"]>;
       readonly child?: boolean;
+      readonly kindless?: boolean;
       readonly options?: EffectAcpSchema.RequestPermissionRequest["options"];
       readonly expected: string | null;
     };
 
     const verifyEditPermissions = Effect.fnUntraced(function* (
       permissionCases: (workspace: string) => ReadonlyArray<PermissionCase>,
-      runtimeMode: "auto-accept-edits" | "full-access" = "auto-accept-edits",
+      runtimeMode: "auto-accept-edits" | "auto" | "full-access" = "auto-accept-edits",
       policyOverrides: { readonly approvalPolicy?: string; readonly sandboxPolicy?: unknown } = {},
     ) {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -11232,7 +11233,11 @@ describe("AcpAdapterV2", () => {
         const permission = yield* permissionHandler!(
           {
             sessionId,
-            toolCall: { kind: "edit", ...row.toolCall, toolCallId },
+            toolCall: {
+              ...(row.kindless ? {} : { kind: "edit" as const }),
+              ...row.toolCall,
+              toolCallId,
+            },
             options: row.options ?? [
               { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
               { optionId: "reject-once", name: "Reject once", kind: "reject_once" },
@@ -11363,6 +11368,30 @@ describe("AcpAdapterV2", () => {
           expected: "ask",
         },
       ]).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect(
+      "uses tracked edit kind only for the metadata overlay on kindless ACP child requests",
+      () =>
+        verifyEditPermissions(
+          () => [
+            {
+              child: true,
+              kindless: true,
+              toolCall: {},
+              tracked: { kind: "edit", locations: [{ path: "notes.txt" }] },
+              expected: "allow-once",
+            },
+            {
+              child: true,
+              kindless: true,
+              toolCall: {},
+              tracked: { kind: "edit", locations: [{ path: ".git/config" }] },
+              expected: "ask",
+            },
+          ],
+          "auto",
+        ).pipe(Effect.provide(layerTest)),
     );
 
     it.effect("keeps unrestricted ACP Full access approvals", () =>
