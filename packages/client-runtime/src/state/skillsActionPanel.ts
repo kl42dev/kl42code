@@ -3,9 +3,13 @@ import type { SkillsResolvedLaunch } from "../skillsManager.ts";
 import type { Authorization } from "./skillsAuthority.ts";
 import type { SkillsOwner, SkillsRowView } from "./skillsManager.ts";
 import type { SkillsDetail } from "./skillsManagerTypes.ts";
+import type { SkillsFileOpenEvidence } from "./skillsFileActions.ts";
 
 export type PanelDetail =
-  | Exclude<SkillsDetail, { kind: "package" | "checkout" | "pull" | "publish" }>
+  | Exclude<SkillsDetail, { kind: "inventory" | "package" | "checkout" | "pull" | "publish" }>
+  | (Omit<Extract<SkillsDetail, { kind: "inventory" }>, "openFile"> & {
+      readonly fileOpenEvidence?: SkillsFileOpenEvidence;
+    })
   | Omit<Extract<SkillsDetail, { kind: "package" }>, "tools">
   | Omit<Extract<SkillsDetail, { kind: "checkout" }>, "lockAction" | "lockDiagnostic">
   | Omit<Extract<SkillsDetail, { kind: "pull" }>, "spaceLabel">

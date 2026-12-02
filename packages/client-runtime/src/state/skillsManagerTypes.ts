@@ -10,6 +10,7 @@ import type {
   SkillInventoryRow,
   SkillReadFileResult,
   SkillS0EditContext,
+  ThreadId,
   ThreadInstructionsReadResult,
 } from "@t3tools/contracts";
 import type {
@@ -58,6 +59,7 @@ export type PinScope = "thread" | "project" | "environment" | "driver";
 
 export interface SkillsManagerLaunchContext extends SkillsLaunchContext {
   readonly connectScope?: ConnectRegistryScope;
+  readonly fileViewer?: SkillsFileViewer;
 }
 
 export type SkillsConnectToolsLaunch =
@@ -94,6 +96,7 @@ export type SkillsDetail =
       readonly validUtf8?: boolean | null;
       readonly observations?: SkillInventoryRow["observations"];
       readonly displayPath?: string;
+      readonly openFile: SkillsFileOpenOffer | null;
       readonly cleanupTarget?: SkillsPinTarget | null;
       readonly reread?: SkillsCapability;
     }
@@ -121,7 +124,7 @@ export type SkillsDetail =
       readonly tools?: SkillsCapability;
       readonly selected?: SkillsSelectedComponents;
       readonly selectionEdits?: Readonly<
-        Record<SkillsSelectionIntent | "commit" | "discard", SkillsCapability>
+        Record<SkillsSelectionEditIntent | "commit" | "discard", SkillsCapability>
       >;
       readonly removeSelectionEntries?: readonly (LibrarySelectionEntry & {
         readonly remove: SkillsCapability;
@@ -129,6 +132,7 @@ export type SkillsDetail =
       readonly review?: {
         readonly entries: readonly LibrarySelectionEntry[];
         readonly preview: LibrarySelectionPreview;
+        readonly target: SkillsTargetId;
       };
     }
   | {
@@ -346,6 +350,39 @@ export function skillCapability(reason?: SkillsUnavailable | null): SkillsCapabi
 }
 
 export type SkillsTargetId = string & { readonly __skillsTarget: unique symbol };
+
+export type SkillsLocalToolsReopen = {
+  readonly capability: SkillsCapability;
+  readonly packageId: LibraryPackageId;
+  readonly revisionId: LibraryRevisionId;
+  readonly displayName: string;
+};
+
+export type SkillsFileViewer = "none" | "thread" | "thread-and-draft";
+
+export type SkillsFileOpenOfferId = string & { readonly __skillsFileOpenOffer: unique symbol };
+
+export type SkillsFileOpenOffer = {
+  readonly id: SkillsFileOpenOfferId;
+  readonly viewer: "thread" | "draft";
+  readonly capability: SkillsCapability;
+};
+
+export type SkillsFileOpenTarget =
+  | {
+      readonly kind: "thread";
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+      readonly path: string;
+    }
+  | {
+      readonly kind: "draft";
+      readonly environmentId: EnvironmentId;
+      readonly projectId: ProjectId;
+      readonly cwd: string;
+      readonly path: string;
+    };
+
 export interface SkillsDraftTarget {
   readonly id: SkillsTargetId;
   readonly environmentId: EnvironmentId;
@@ -424,11 +461,16 @@ export interface SkillsManagerSource extends SkillsSourceView {
   readonly retry: SkillsCapability;
 }
 
+export type SkillsTabCount =
+  | { readonly kind: "pins"; readonly value: number }
+  | { readonly kind: "loaded"; readonly value: number; readonly more?: true };
+
 export interface SkillsTabOption {
   readonly id: SkillsTab;
   readonly available: boolean;
   readonly selected: boolean;
   readonly select: SkillsCapability;
+  readonly count: SkillsTabCount | null;
 }
 
 export interface SkillsLocalPackageFilterEdit {
@@ -521,6 +563,7 @@ export type SkillsCreationPathPrecision =
   | "server-relative";
 
 export type SkillsSelectionIntent = "component" | "whole" | "remove-component" | "remove-package";
+export type SkillsSelectionEditIntent = SkillsSelectionIntent | "clear";
 export type SkillsSelectedComponents =
   | { readonly kind: "none" | "whole" }
   | { readonly kind: "components"; readonly ids: readonly LibraryComponentId[] };
@@ -569,12 +612,13 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
   }[];
   readonly fileReceipt: SkillsFileReceipt | null;
   readonly toolsTarget: SkillsPackageTarget | null;
+  readonly reopenLocalTools: SkillsLocalToolsReopen | null;
   readonly controls: Readonly<Record<SkillsControlName, SkillsCapability>>;
   readonly pinEditors: readonly (SkillsPinTarget & { readonly open: SkillsCapability })[];
   readonly pinEdits: SkillsPinEdits;
   readonly filePins: readonly SkillsInventoryPin[];
   readonly localSelectionEdits: Readonly<
-    Record<SkillsSelectionIntent | "commit" | "discard", SkillsCapability>
+    Record<SkillsSelectionEditIntent | "commit" | "discard", SkillsCapability>
   >;
   readonly emptyReason:
     | "signed-out"
@@ -652,7 +696,7 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
     name: string,
   ): string | null;
   previewSelection(entries: readonly LibrarySelectionEntry[]): Promise<SkillsResult>;
-  previewSelectionIntent(intent: SkillsSelectionIntent): Promise<SkillsResult>;
+  previewSelectionIntent(intent: SkillsSelectionEditIntent): Promise<SkillsResult>;
   previewRemoveSelection(
     entry: Pick<LibrarySelectionEntry, "packageId" | "revisionId">,
   ): Promise<SkillsResult>;
@@ -665,4 +709,9 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
   removeRevision(ref: ConnectSkillsActionRef): Promise<SkillsResult>;
   retryTeams(): void;
   canUsePackageTools: CommandCheck;
+}
+
+export interface SkillsManagerParityAdapter extends SkillsManagerAdapter {
+  reopenLocalTools(): SkillsResult;
+  openInventoryFile(offerId: SkillsFileOpenOfferId): SkillsResult<SkillsFileOpenTarget>;
 }

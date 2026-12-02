@@ -15,6 +15,7 @@ import {
 import type { createSkillsPinEdits } from "./skillsPinEdits.ts";
 import type { createSkillsSelectionActions } from "./skillsSelectionActions.ts";
 import type { SkillsSources } from "./skillsSources.ts";
+import type { SkillsDeliveryRow } from "./skillsSourceRows.ts";
 
 type Reason = SkillsUnavailable | null;
 type Describer<A extends (...args: never[]) => { describe: unknown }> = Pick<
@@ -51,12 +52,13 @@ export function createSkillsDetailProjection({
     editing: SkillsPinsView | null,
     writeLock: SkillsCapability,
     remote: (ref: SkillsConnectActions["ref"]) => SkillsConnectActions,
+    deliveryRow: SkillsDeliveryRow,
   ): SkillsDetail | null {
     switch (current?.kind) {
       case "pins":
         return visible ? pins.describe(editing ?? current, pinBlocked()) : current;
       case "inventory":
-        return files.describe(current);
+        return files.describe(current, deliveryRow);
       case "checkout":
         return checkout.describe(current, writeLock);
       case "local":

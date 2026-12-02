@@ -24124,6 +24124,155 @@
       ]
     ]
   },
+  "parityDefaults": {
+    "tabCount": null,
+    "deliveryBadge": null,
+    "reopenLocalTools": null,
+    "openFile": null,
+    "clear": { "enabled": false, "reason": "not-applicable" }
+  },
+  "paritySnapshots": {
+    "tabCounts": {
+      "base": "coalesced",
+      "changes": [
+        ["/tabs/0/count", { "kind": "pins", "value": 0 }],
+        ["/tabs/1/count", { "kind": "pins", "value": 1 }],
+        ["/tabs/2/count", { "kind": "pins", "value": 2 }],
+        ["/tabs/3/count", { "kind": "loaded", "value": 0 }],
+        ["/tabs/4/count", { "kind": "loaded", "value": 1, "more": true }]
+      ]
+    },
+    "deliveredInventory": {
+      "base": "inventory",
+      "changes": [
+        ["/tabs/0/count", { "kind": "pins", "value": 1 }],
+        ["/rows/0/deliveryBadge", "delivered-by-t3"],
+        ["/detail/row/deliveryBadge", "delivered-by-t3"],
+        ["/pins", { "source": "thread", "configured": ["review"], "effective": ["review"] }],
+        ["/launch/thread/activePromptSkills", ["review"]],
+        ["/rows/0/pin/pinned", true],
+        ["/detail/observations/0/instanceId", "claudeAgent"],
+        ["/detail/observations/0/driver", "claudeAgent"],
+        ["/detail/observations/0/foreignRank", 0]
+      ]
+    },
+    "localToolsReopen": {
+      "base": "savedWorktree",
+      "changes": [
+        [
+          "/reopenLocalTools",
+          {
+            "packageId": "review-kit",
+            "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "displayName": "Review Kit",
+            "capability": { "enabled": true, "reason": null }
+          }
+        ]
+      ]
+    },
+    "clearSelection": {
+      "base": "local",
+      "changes": [
+        [
+          "/detail/selection/entries",
+          [
+            {
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        ],
+        [
+          "/detail/checkout/locked",
+          [
+            {
+              "packageId": "review-kit",
+              "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        ],
+        ["/detail/selected", { "kind": "whole" }],
+        ["/detail/selectionEdits/clear", { "enabled": true, "reason": null }],
+        ["/localSelectionEdits/clear", { "enabled": true, "reason": null }]
+      ]
+    },
+    "clearSelectionReview": {
+      "base": "localReviewReady",
+      "changes": [
+        [
+          "/detail/selection/entries",
+          [
+            {
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        ],
+        [
+          "/detail/checkout/locked",
+          [
+            {
+              "packageId": "review-kit",
+              "revisionId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        ],
+        ["/detail/selected", { "kind": "whole" }],
+        ["/detail/review/entries", []],
+        ["/detail/removeSelectionEntries", []],
+        ["/detail/selectionEdits/clear", { "enabled": false, "reason": "not-selected" }],
+        ["/localSelectionEdits/clear", { "enabled": false, "reason": "not-selected" }]
+      ]
+    },
+    "threadOpenFile": {
+      "base": "heldFilePath",
+      "changes": [
+        ["/context/fileViewer", "thread"],
+        [
+          "/detail/openFile",
+          {
+            "id": "fixture-thread-file",
+            "viewer": "thread",
+            "capability": { "enabled": true, "reason": null }
+          }
+        ]
+      ]
+    },
+    "draftOpenFile": {
+      "base": "heldFilePath",
+      "changes": [
+        ["/context/savedThreadId", null],
+        ["/context/draftProjectId", "project"],
+        ["/context/fileViewer", "thread-and-draft"],
+        ["/launch/kind", "project"],
+        ["/launch/thread", null],
+        ["/launch/checkout", "registered"],
+        ["/launch/cwd", "/registered"],
+        ["/launch/inventoryTarget", { "kind": "project", "projectId": "project" }],
+        ["/tab", "project"],
+        ["/tabs/0/selected", false],
+        ["/tabs/0/available", false],
+        ["/tabs/0/select", { "enabled": false, "reason": "needs-thread" }],
+        ["/tabs/1/selected", true],
+        [
+          "/target/id",
+          "[\"host\",\"project\",{\"kind\":\"project\",\"projectId\":\"project\"},\"project\",\"/registered\",\"registered\",\"/registered\",\"codex\",\"project\",null]"
+        ],
+        ["/target/checkout", { "kind": "registered", "path": "/registered" }],
+        ["/rows/0/ref/target", { "kind": "project", "projectId": "project" }],
+        ["/detail/row/ref/target", { "kind": "project", "projectId": "project" }],
+        ["/detail/cleanupTarget/scope", "project"],
+        [
+          "/detail/openFile",
+          {
+            "id": "fixture-draft-file",
+            "viewer": "draft",
+            "capability": { "enabled": true, "reason": null }
+          }
+        ]
+      ]
+    }
+  },
   "results": {
     "lockChanged": {
       "ok": false,

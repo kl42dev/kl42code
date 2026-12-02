@@ -53,7 +53,12 @@ import {
   type SkillsManagerSnapshot,
   type SkillsResult,
 } from "./skillsManager.ts";
-import { skillsManagerFixture, skillsManagerFixtureResults } from "./skillsManager.fixture.ts";
+import {
+  skillsManagerFixture,
+  skillsManagerFixtureResults,
+  skillsManagerParityFixture,
+  withSkillsParityFixtureDefaults,
+} from "./skillsManager.fixture.ts";
 import { skillsUnavailableReasons, skillsOperationFailures } from "./skillsManagerTypes.ts";
 
 type Inputs = Parameters<typeof createSkillsShellAdapter>[0];
@@ -140,7 +145,7 @@ const fake =
 
 function setup(
   options: {
-    readonly context?: SkillsLaunchContext;
+    readonly context?: Inputs["context"];
     readonly old?: boolean;
     readonly capabilities?: Partial<ServerConfig>;
     readonly grants?: readonly AuthEnvironmentScope[];
@@ -958,6 +963,29 @@ describe("Skills guarded actions", () => {
 
 describe("the shared shell fixture", () => {
   it("keeps authorized provenance and immutable snapshots across the handoff cases", () => {
+    expect(skillsManagerFixture.savedWorktree.tabs.every(({ count }) => count === null)).toBe(true);
+    expect(skillsManagerFixture.inventory.detail).toMatchObject({
+      openFile: null,
+      row: { deliveryBadge: null },
+    });
+    expect(skillsManagerParityFixture.tabCounts.tabs.map(({ count }) => count)).toEqual([
+      { kind: "pins", value: 0 },
+      { kind: "pins", value: 1 },
+      { kind: "pins", value: 2 },
+      { kind: "loaded", value: 0 },
+      { kind: "loaded", value: 1, more: true },
+    ]);
+    expect(skillsManagerParityFixture.deliveredInventory).toMatchObject({
+      rows: [{ deliveryBadge: "delivered-by-t3" }],
+      detail: { kind: "inventory", row: { deliveryBadge: "delivered-by-t3" } },
+    });
+    expect(skillsManagerParityFixture.clearSelectionReview.detail).toMatchObject({
+      review: { target: skillsManagerParityFixture.clearSelectionReview.target.id, entries: [] },
+    });
+    expect(skillsManagerParityFixture.draftOpenFile.detail).toMatchObject({
+      row: { ref: { target: { kind: "project", projectId: project } } },
+      openFile: { viewer: "draft", capability: { enabled: true } },
+    });
     const fixture = skillsManagerFixture;
     expect(fixture.savedWorktree.launch.checkout).toBe("worktree");
     expect(fixture.groupPicker.launch.choices).toHaveLength(2);
@@ -1409,6 +1437,16 @@ describe("Skills shell contracts", () => {
       replies: { setActivePrompts: fake(undefined) },
     });
     h.open();
+    expect(
+      h.adapter
+        .getSnapshot()
+        .tabs.slice(0, 3)
+        .map(({ count }) => count),
+    ).toEqual([
+      { kind: "pins", value: 0 },
+      { kind: "pins", value: 0 },
+      { kind: "pins", value: 0 },
+    ]);
     await h.adapter.openPins("thread");
     expect(h.adapter.getSnapshot().detail).toMatchObject({
       kind: "pins",
@@ -1429,6 +1467,72 @@ describe("Skills shell contracts", () => {
       threadId: thread,
       skillNames: ["keep"],
     });
+  });
+
+  it("counts each pin scope from its own held inheritance without refreshing the catalog", async () => {
+    const driver = ProviderDriverKind.make("codex");
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      activePromptsEnabled: true,
+      defaultActivePromptSkills: ["machine"],
+      projectSettingsOverrides: {
+        [project]: {
+          defaultActivePromptSkills: ["project", "common"],
+          activePromptSkillsByDriver: { [driver]: ["harness", "common", "review"] },
+        },
+      },
+    };
+    using h = setup({ capabilities: { settings, providers: [creatableProvider("codex")] } });
+    const pins = () =>
+      h.adapter
+        .getSnapshot()
+        .tabs.slice(0, 3)
+        .map(({ count }) => count);
+    const counts = (...values: number[]) => values.map((value) => ({ kind: "pins", value }));
+    expect(pins()).toEqual([null, null, null]);
+    h.open();
+    await h.when(({ sources }) => sources.every(({ status }) => status !== "loading"));
+    expect(pins()).toEqual(counts(3, 3, 1));
+    const calls = h.names();
+    h.registry.set(h.projection, {
+      ...held,
+      thread: { ...held.thread!, activePromptSkills: [] },
+    });
+    expect(pins()).toEqual(counts(0, 3, 1));
+    h.registry.set(h.projection, {
+      ...held,
+      thread: { ...held.thread!, activePromptSkills: ["review", "other"] },
+    });
+    expect(pins()).toEqual(counts(2, 3, 1));
+    expect(h.names()).toEqual(calls);
+
+    const environment = h.envs(host);
+    const before = h.registry.get(environment);
+    h.registry.set(environment, { ...before, config: { ...before.config!, providers: [] } });
+    expect(pins()).toEqual([{ kind: "pins", value: 2 }, null, { kind: "pins", value: 1 }]);
+    h.registry.set(environment, {
+      ...before,
+      config: {
+        ...before.config!,
+        providers: [],
+        settings: { ...settings, activePromptsEnabled: false },
+      },
+    });
+    expect(pins()).toEqual(counts(0, 0, 0));
+    h.registry.set(environment, before);
+
+    h.adapter.setSuspended(true);
+    h.registry.set(environment, { ...before, authorization: null });
+    expect(pins()).toEqual(counts(2, 3, 1));
+    h.adapter.setSuspended(false);
+    expect(pins()).toEqual([null, null, null]);
+
+    h.registry.set(environment, before);
+    h.registry.set(h.projection, { ...held, groupProjectIds: [project] });
+    h.adapter.setContext({ ...context, savedThreadId: null, requestedTab: "project" });
+    expect(pins()).toEqual([null, null, { kind: "pins", value: 1 }]);
+    h.adapter.selectProject(project);
+    expect(pins()).toEqual([null, { kind: "pins", value: 2 }, { kind: "pins", value: 1 }]);
   });
 
   it("matches configured keys against the held inventory through a search", async () => {
@@ -1863,6 +1967,203 @@ it("shows the configured fallback at each pins scope, even under a driver overri
 });
 
 describe("Skills Local revision details", () => {
+  it("clears the saved selection through its own review and leaves the worktree lock alone", async () => {
+    const saved = [{ packageId, revisionId }];
+    const locked = [{ packageId, revisionId: `sha256:${"b".repeat(64)}` as LibraryRevisionId }];
+    const effectiveLock = { ...checkoutPin, selection: locked, status: "ready", locked };
+    const editableSelection = { ...localSelection, entries: saved };
+    let previewGeneration = editableSelection.generation;
+    let commitIsStale = true;
+    const firstPreview = Promise.withResolvers<void>();
+    using h = setupSuspend({
+      replies: {
+        getSelection: fake(editableSelection),
+        inspectCheckout: fake(effectiveLock),
+        previewSelection: () =>
+          Effect.promise(async () => {
+            await firstPreview.promise;
+            return {
+              projectId: project,
+              baseGeneration: previewGeneration,
+              conflicts: [],
+              changes: [],
+              locked: [],
+            };
+          }),
+        commitSelection: () =>
+          commitIsStale
+            ? Effect.fail(new LibraryOperationError({ reason: "selection-stale" }))
+            : Effect.succeed({ ...editableSelection, generation: 8, entries: [] }),
+      },
+    });
+    h.adapter.setTab("library");
+    h.open();
+    h.adapter.openDetail((await h.when(({ rows }) => rows[0]?.ref.kind === "local")).rows[0]!.ref);
+    await h.when(({ detail }) => detail?.kind === "local");
+    const clear = () => h.adapter.getSnapshot().localSelectionEdits.clear;
+    const detail = () => h.adapter.getSnapshot().detail;
+    expect(clear()).toEqual({ enabled: true, reason: null });
+    const pending = h.adapter.previewSelectionIntent("clear");
+    expect(clear()).toEqual({ enabled: false, reason: "busy" });
+    await expect(h.adapter.previewSelectionIntent("clear")).resolves.toEqual({
+      ok: false,
+      error: "busy",
+    });
+    expect(h.names().filter((name) => name === "previewSelection")).toHaveLength(1);
+    firstPreview.resolve();
+    await expect(pending).resolves.toMatchObject({ ok: true });
+    expect(h.counts.at(-1)).toMatchObject({
+      name: "previewSelection",
+      request: { input: { projectId: project, entries: [] } },
+    });
+    expect(detail()).toMatchObject({
+      kind: "local",
+      selection: { entries: saved },
+      checkout: { locked },
+      review: {
+        entries: [],
+        preview: { baseGeneration: 7 },
+        target: h.adapter.getSnapshot().target.id,
+      },
+      selectionEdits: { clear: { enabled: false, reason: "not-selected" } },
+    });
+    const calls = h.names();
+    await expect(h.adapter.previewSelectionIntent("clear")).resolves.toMatchObject({ ok: false });
+    h.adapter.discardSelectionReview();
+    expect(h.names()).toEqual(calls);
+    expect(clear()?.enabled).toBe(true);
+    expect(detail()).not.toHaveProperty("review");
+
+    previewGeneration = 6;
+    await expect(h.adapter.previewSelectionIntent("clear")).resolves.toEqual({
+      ok: false,
+      error: "stale",
+    });
+    expect(detail()).not.toHaveProperty("review");
+    previewGeneration = 7;
+    async function reviewTarget() {
+      await expect(h.adapter.previewSelectionIntent("clear")).resolves.toMatchObject({ ok: true });
+      const current = detail();
+      if (current?.kind !== "local" || !current.review) throw new Error("Expected a Local review");
+      return current.review.target;
+    }
+    await expect(h.adapter.commitSelection(await reviewTarget())).resolves.toEqual({
+      ok: false,
+      error: "selection-stale",
+    });
+    expect(detail()).toMatchObject({ selection: { entries: saved }, checkout: { locked } });
+    commitIsStale = false;
+    await expect(h.adapter.commitSelection(await reviewTarget())).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(h.counts.at(-1)).toMatchObject({
+      name: "commitSelection",
+      request: {
+        environmentId: host,
+        input: { projectId: project, entries: [], expectedGeneration: 7 },
+      },
+    });
+    expect(detail()).toMatchObject({
+      selection: { entries: [], generation: 8 },
+      checkout: { locked },
+    });
+    expect(clear()).toEqual({ enabled: false, reason: "not-selected" });
+    await expect(h.adapter.previewSelectionIntent("clear")).resolves.toMatchObject({ ok: false });
+    expect(h.names()).not.toContain("writeCheckoutLock");
+  });
+
+  it("reopens only the exact closed Local tools revision across search and nested detail changes", async () => {
+    const older = `sha256:${"b".repeat(64)}` as LibraryRevisionId;
+    const summaries = [revisionId, older].map((id) => ({
+      ...localSummary,
+      revisionId: id,
+      kind: "skill",
+      skillName: "Same skill name",
+    }));
+    const linkedHeld = { ...held.projects[0]!, environmentId: linked };
+    let missing = false;
+    using h = setupSuspend({
+      held: { ...held, projects: [...held.projects, linkedHeld] },
+      replies: {
+        listLibrarySkillSummaries: fake({ status: "ready", items: summaries, nextCursor: null }),
+        readRevision: () =>
+          missing
+            ? Effect.fail(new LibraryOperationError({ reason: "revision-unavailable" }))
+            : Effect.succeed({ summary: localSummary, components: [] }),
+      },
+    });
+    const adapter = h.adapter;
+    const shortcut = () => adapter.getSnapshot().reopenLocalTools;
+    adapter.setTab("library");
+    h.open();
+    const { rows } = await h.when(({ rows }) => rows.length === 2);
+    const [current, previous] = rows;
+    adapter.openPackageTools(previous!.ref);
+    await adapter.openCheckout(true);
+    adapter.closeDetail();
+    expect(shortcut()).toBeNull();
+    expect(adapter.getSnapshot().toolsTarget).toEqual({ kind: "local", ref: previous!.ref });
+    adapter.closePackageTools();
+    expect(shortcut()).toEqual(skillsManagerParityFixture.localToolsReopen.reopenLocalTools);
+    adapter.setQuery("unrelated");
+    expect(adapter.getSnapshot().rows).toHaveLength(0);
+    expect(adapter.reopenLocalTools()).toMatchObject({ ok: true });
+    expect(adapter.getSnapshot().toolsTarget).toEqual({ kind: "local", ref: previous!.ref });
+    adapter.closeDetail();
+    expect(shortcut()?.revisionId).toBe(older);
+    adapter.openLocalTools();
+    adapter.closePackageTools();
+    expect(shortcut()).toBeNull();
+
+    adapter.openPackageTools(current!.ref);
+    adapter.closePackageTools();
+    h.close();
+    expect(shortcut()).toBeNull();
+    expect(adapter.reopenLocalTools()).toEqual({ ok: false, error: "hidden" });
+    h.open();
+    await h.when(({ sources }) =>
+      sources.some(({ id, status }) => id === "local" && status === "ready"),
+    );
+    expect(shortcut()?.revisionId).toBe(revisionId);
+    adapter.setSuspended(true);
+    expect(adapter.reopenLocalTools()).toEqual({ ok: false, error: "suspended" });
+    adapter.setSuspended(false);
+    await h.when(({ sources }) =>
+      sources.some(({ id, status }) => id === "local" && status === "ready"),
+    );
+    expect(shortcut()?.revisionId).toBe(revisionId);
+    const environment = h.envs(host);
+    const before = h.registry.get(environment);
+    h.registry.set(environment, { ...before, authorization: null });
+    expect(shortcut()).toBeNull();
+    h.registry.set(environment, before);
+    await h.when(({ sources }) =>
+      sources.some(({ id, status }) => id === "local" && status === "ready"),
+    );
+    expect(shortcut()).toBeNull();
+    adapter.setQuery("");
+    const local = adapter.getSnapshot().rows[0]!.ref;
+    adapter.openPackageTools(local);
+    adapter.closePackageTools();
+    missing = true;
+    adapter.openDetail(local);
+    await h.when(({ detail }) => detail?.kind === "error");
+    expect(shortcut()).toBeNull();
+
+    adapter.openPackageTools(local);
+    adapter.closePackageTools();
+    adapter.setContext({
+      ...context,
+      environmentId: linked,
+      savedThreadId: null,
+      draftProjectId: project,
+      requestedTab: "library",
+    });
+    await h.when(({ rows }) => rows[0]?.ref.kind === "local");
+    expect(shortcut()).toBeNull();
+    expect(adapter.reopenLocalTools()).toMatchObject({ ok: false });
+  });
+
   it("keeps the saved selection separate from the inspected worktree lock", async () => {
     const summary = {
       packageId,
@@ -3628,7 +3929,10 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
     "pull",
   ]);
   expectShellFixtureCoverage(fixture, results);
-  expect(fixture).toEqual(skillsManagerFixture);
+  expect(new Set(Object.keys(fixture))).toEqual(new Set(Object.keys(skillsManagerFixture)));
+  for (const [key, state] of Object.entries(skillsManagerFixture)) {
+    expect(withSkillsParityFixtureDefaults(fixture[key]!), key).toEqual(state);
+  }
   expect(results).toEqual(skillsManagerFixtureResults);
 });
 
@@ -3706,11 +4010,72 @@ it("can reveal a selected scope's held rows beyond a combined Connect window", (
   h.adapter.setTeamScopes([team]);
   h.open();
   expect(h.adapter.getSnapshot().rows).toHaveLength(1000);
+  expect(h.adapter.getSnapshot().tabs.find(({ id }) => id === "connect")?.count).toEqual({
+    kind: "loaded",
+    value: 1400,
+  });
   expect(h.adapter.getSnapshot().rows.some(({ name }) => name === "Team 699")).toBe(false);
   h.adapter.loadMore(team);
   expect(h.adapter.getSnapshot().rows).toHaveLength(1000);
   expect(h.adapter.getSnapshot().rows.some(({ name }) => name === "Team 699")).toBe(true);
   expect(h.loadMore).not.toHaveBeenCalled();
+});
+
+it("counts the eligible loaded windows before search and excludes shifted rows", async () => {
+  const personal = space("private", "head-cursor");
+  const teamSpace = space(team);
+  const connected = {
+    account,
+    spaces: [personal, teamSpace],
+    teamsStatus: "ready",
+    evictionGeneration: 0,
+  } as const;
+  const items = Array.from({ length: 1_001 }, (_, index) => ({
+    ...localSummary,
+    kind: "skill",
+    componentId: `local-${index}` as LibraryComponentId,
+    skillName: `Local ${index}`,
+  }));
+  using h = setup({
+    connect: connected,
+    replies: {
+      listLibrarySkillSummaries: ({ input }) =>
+        Effect.succeed({
+          status: "ready",
+          items: input && "packageId" in (input as object) ? [items[0], items[0]] : items,
+          nextCursor: null,
+        }),
+    },
+  });
+  const count = (id: "library" | "connect") =>
+    h.adapter.getSnapshot().tabs.find((tab) => tab.id === id)?.count;
+  h.adapter.setTab("library");
+  h.adapter.setTeamScopes([team]);
+  h.open();
+  await h.when(({ sources }) =>
+    sources.some(({ id, status }) => id === "local" && status === "ready"),
+  );
+  expect(count("library")).toEqual({ kind: "loaded", value: 1000, more: true });
+  expect(count("connect")).toEqual({ kind: "loaded", value: 1, more: true });
+  const tabs = h.adapter.getSnapshot().tabs;
+  const calls = h.names();
+  h.adapter.setQuery("no matching entries");
+  expect(h.adapter.getSnapshot().rows).toHaveLength(0);
+  expect(h.adapter.getSnapshot().tabs).toBe(tabs);
+  expect(h.names()).toEqual(calls);
+  expect(h.loadMore).not.toHaveBeenCalled();
+  h.adapter.setQuery("");
+  h.adapter.loadMore("local");
+  expect(count("library")).toEqual({ kind: "loaded", value: 1 });
+  h.publishConnect({ ...connected, spaces: [{ ...personal, stale: true }, teamSpace] });
+  expect(count("connect")).toEqual({ kind: "loaded", value: 1 });
+  h.adapter.setTeamScope(team, false);
+  expect(count("connect")).toBeNull();
+  h.adapter.setLocalPackageFilter(packageId);
+  await h.when(({ sources }) =>
+    sources.some(({ id, status }) => id === "local" && status === "ready"),
+  );
+  expect(count("library")).toEqual({ kind: "loaded", value: 1 });
 });
 
 const localSummary = {

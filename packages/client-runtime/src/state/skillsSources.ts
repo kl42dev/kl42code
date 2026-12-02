@@ -25,6 +25,8 @@ import type {
 } from "./connectRegistry.ts";
 import {
   createSkillsLaneRows,
+  createSkillsDeliveryRows,
+  createSkillsLoadedCounts,
   connectSpaceLabel,
   fileRecovery,
   hasMore,
@@ -38,6 +40,7 @@ import {
   type Row,
 } from "./skillsSourceRows.ts";
 import { failure, type SkillsUnavailable } from "./skillsManagerTypes.ts";
+import type { LocalRef } from "./skillsManagerTypes.ts";
 import { localPackageFilterReason, projectSkillsSources } from "./skillsSourceSnapshot.ts";
 
 export const invalidCursor = (tag: string) =>
@@ -51,6 +54,8 @@ export function createSkillsSources(
   connectConfigured: () => boolean = () => true,
 ) {
   const lanes = new Map<SkillsSourceId, Lane>();
+  const loadedCount = createSkillsLoadedCounts();
+  const deliveryRows = createSkillsDeliveryRows();
   const proofs = new Map<
     string,
     {
@@ -351,6 +356,7 @@ export function createSkillsSources(
       const resolved = target()!;
       const cwd = resolved.kind === "environment" ? null : launch.cwd;
       const held = localActivePromptCatalog(config?.providers ?? [], cwd);
+      l.heldCatalog = held;
       l.progress = { mode: "held", reason: "held" };
       l.state = held.instances.some(({ status }) => status === "pending" || status === "failed")
         ? "partial"
@@ -451,8 +457,8 @@ export function createSkillsSources(
               revisions
                 .slice(0, 1)
                 .filter((r) => !filter || r.packageId === filter)
-                .map((r) =>
-                  makeRow(
+                .map((r) => ({
+                  ...makeRow(
                     {
                       kind: "local",
                       environmentId,
@@ -465,7 +471,8 @@ export function createSkillsSources(
                     null,
                     ["package"],
                   ),
-                ),
+                  localPackageName: r.name,
+                })),
             ),
           );
         } else {
@@ -487,19 +494,22 @@ export function createSkillsSources(
             l,
             page.items.map((r) => {
               const componentId = r.kind === "skill" ? r.componentId : null;
-              return makeRow(
-                {
-                  kind: "local",
-                  environmentId,
-                  packageId: r.packageId,
-                  revisionId: r.revisionId,
-                  componentId,
-                },
-                [r.packageId, r.revisionId, componentId, r.packageName],
-                r.kind === "skill" ? r.skillName : (r.packageName ?? r.packageId),
-                r.kind === "skill" ? r.description : null,
-                r.kind === "skill" ? [] : [r.status],
-              );
+              return {
+                ...makeRow(
+                  {
+                    kind: "local",
+                    environmentId,
+                    packageId: r.packageId,
+                    revisionId: r.revisionId,
+                    componentId,
+                  },
+                  [r.packageId, r.revisionId, componentId, r.packageName],
+                  r.kind === "skill" ? r.skillName : (r.packageName ?? r.packageId),
+                  r.kind === "skill" ? r.description : null,
+                  r.kind === "skill" ? [] : [r.status],
+                ),
+                localPackageName: r.packageName,
+              };
             }),
           );
         }
@@ -695,6 +705,20 @@ export function createSkillsSources(
       );
     },
     retryTeamsReason,
+    localRevisionName(ref: LocalRef) {
+      const local = lanes.get("local");
+      return local && !local.stale
+        ? local.rows.find(
+            ({ view }) =>
+              view.ref.kind === "local" &&
+              view.ref.environmentId === ref.environmentId &&
+              view.ref.packageId === ref.packageId &&
+              view.ref.revisionId === ref.revisionId,
+          )?.localPackageName
+        : undefined;
+    },
+    deliveryRows: (instanceId: SkillsView["launch"]["instanceId"], pins: readonly string[]) =>
+      deliveryRows(lanes.get("inventory"), instanceId, pins),
     inventoryEvidence: () => inventoryEvidence(lanes.get("inventory")),
     fileRecovery: (ref: Extract<SkillsRowRef, { kind: "inventory" }>) =>
       fileRecovery(lanes.get("inventory"), auth, ref),
@@ -876,6 +900,9 @@ export function createSkillsSources(
         surfaceReason: surfaceReason(),
         connectReason,
         scopeReason,
+        loadedCount,
+        canCountLocal: (lane) =>
+          auth.allows(lane.progress.mode === "skills" ? "listLibrarySkillSummaries" : "list"),
       }),
   };
 }

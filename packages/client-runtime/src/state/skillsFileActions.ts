@@ -1,8 +1,12 @@
 import {
   activePromptLexicalCopyId,
+  activePromptManagedSkillKind,
   activePromptSkillKey,
+  type ActivePromptReadSkillInput,
+  type ActivePromptReadSkillResult,
   type ProviderDriverKind,
 } from "@t3tools/contracts";
+import { isAbsolutePath, isNetworkPath, workspaceRelativeFilePath } from "@t3tools/shared/path";
 import {
   activePromptCopyMatchesFilePath,
   unpinsAfterActivePromptDelete,
@@ -10,18 +14,27 @@ import {
 import { transitionSkillsPanel, type ActionPanel, type Detail } from "./skillsActionPanel.ts";
 import type { SkillsPanelOpen } from "./skillsActions.ts";
 import type { SkillsActionRun } from "./skillsActionRuns.ts";
-import type { SkillsAuthority } from "./skillsAuthority.ts";
+import type { Authorization, SkillsAuthority } from "./skillsAuthority.ts";
 import { invalidCursor, type SkillsSources } from "./skillsSources.ts";
-import { inventoryCopyIdentity, isSkillName, makeRow } from "./skillsSourceRows.ts";
-import type { SkillsView } from "./skillsManager.ts";
+import {
+  inventoryCopyIdentity,
+  isSkillName,
+  makeRow,
+  type SkillsDeliveryRow,
+} from "./skillsSourceRows.ts";
+import type { SkillsRowRef, SkillsView } from "./skillsManager.ts";
 import { configuredPins, pinTarget, type createSkillsPinEdits } from "./skillsPinEdits.ts";
 import {
   skillCapability,
   failure,
   type SkillsFileReceipt,
+  type SkillsFileOpenOffer,
+  type SkillsFileOpenOfferId,
+  type SkillsFileOpenTarget,
+  type SkillsFileViewer,
   type SkillsCreatedCopy,
   type SkillsCreatedCopyRef,
-  type SkillsManagerAdapter,
+  type SkillsManagerParityAdapter,
   type SkillsTargetId,
   type SkillsUnavailable,
 } from "./skillsManagerTypes.ts";
@@ -38,6 +51,32 @@ const fileCommands = {
   save: "writeActivePromptSkill",
   delete: "deleteActivePromptSkill",
 } as const;
+
+type InventoryRef = Extract<SkillsRowRef, { kind: "inventory" }>;
+type FileViewerTarget = {
+  [Kind in SkillsFileOpenTarget["kind"]]: Omit<
+    Extract<SkillsFileOpenTarget, { kind: Kind }>,
+    "path"
+  >;
+}[SkillsFileOpenTarget["kind"]];
+type FileRead = {
+  readonly kind: "legacy" | "created";
+  readonly input: ActivePromptReadSkillInput;
+  readonly ref: InventoryRef;
+  readonly socket: Authorization["socket"];
+  readonly route: Authorization["route"];
+  readonly signal: AbortSignal;
+  readonly target: SkillsTargetId;
+  readonly viewer: SkillsFileViewer;
+};
+export type SkillsFileOpenEvidence = FileRead & {
+  readonly path: string;
+  readonly fileId: string | undefined;
+};
+
+let nextFileOpenOfferId = 0;
+const viewerAbsolutePath = (path: string) =>
+  isAbsolutePath(path) && !/^[a-z]:$/i.test(path) && !path.includes("\0");
 
 export function createSkillsFileActions({
   read,
@@ -68,6 +107,129 @@ export function createSkillsFileActions({
   targetId: () => SkillsTargetId;
   publishReceipt: (receipt: SkillsFileReceipt) => void;
 }) {
+  const issuedCreatedCopies = new WeakSet<SkillsCreatedCopyRef>();
+  const offers = new WeakMap<SkillsFileOpenEvidence, SkillsFileOpenOffer>();
+
+  function viewerTarget(ref: InventoryRef, cwd: string | null): FileViewerTarget | null {
+    const { visible, context, launch, tab } = read();
+    const mode = context.fileViewer ?? "none";
+    const { environmentId } = context;
+    if (
+      !visible ||
+      mode === "none" ||
+      tab === "environment" ||
+      context.isScratch ||
+      !cwd ||
+      cwd !== launch.cwd ||
+      !viewerAbsolutePath(cwd) ||
+      ref.environmentId !== environmentId
+    )
+      return null;
+    if (
+      launch.kind === "thread" &&
+      launch.thread &&
+      ref.target.kind === "thread" &&
+      launch.thread.threadId === ref.target.threadId &&
+      context.savedThreadId === ref.target.threadId
+    )
+      return { kind: "thread", environmentId, threadId: ref.target.threadId };
+    if (
+      mode === "thread-and-draft" &&
+      context.savedThreadId === null &&
+      launch.kind === "project" &&
+      launch.checkout === "registered" &&
+      ref.target.kind === "project" &&
+      launch.project?.projectId === ref.target.projectId &&
+      context.draftProjectId === ref.target.projectId
+    )
+      return { kind: "draft", environmentId, projectId: ref.target.projectId, cwd };
+    return null;
+  }
+
+  function beginFileRead(
+    kind: FileRead["kind"],
+    input: ActivePromptReadSkillInput,
+    ref: InventoryRef,
+    signal: AbortSignal,
+  ): FileRead | null {
+    if (!viewerTarget(ref, input.cwd)) return null;
+    const authority = auth.fileReadAuthority(kind, input);
+    return (
+      authority && {
+        kind,
+        input,
+        ref,
+        signal,
+        target: targetId(),
+        viewer: read().context.fileViewer ?? "none",
+        socket: authority.socket,
+        route: authority.route,
+      }
+    );
+  }
+
+  function checkedFile(read: FileRead | null, value: ActivePromptReadSkillResult) {
+    const path = value.filePath;
+    if (
+      !read ||
+      read.signal.aborted ||
+      !value.found ||
+      value.truncated ||
+      value.rawContent === null ||
+      activePromptManagedSkillKind(value) ||
+      !samePin(value.name, read.input.skillName) ||
+      !path ||
+      !viewerAbsolutePath(path) ||
+      (isNetworkPath(path) && workspaceRelativeFilePath(path, read.input.cwd) === null)
+    )
+      return {};
+    return {
+      fileOpenEvidence: { ...read, path, fileId: value.fileId } satisfies SkillsFileOpenEvidence,
+    };
+  }
+
+  function checkedOpen(value: Detail<"inventory">) {
+    const owner = panel();
+    const evidence = value.fileOpenEvidence;
+    if (
+      !owner ||
+      owner.detail !== value ||
+      owner.state.kind !== "current" ||
+      !evidence ||
+      evidence.signal.aborted ||
+      evidence.signal !== owner.controller.signal ||
+      value.status !== "found" ||
+      value.truncated ||
+      value.row.ref !== evidence.ref ||
+      evidence.viewer !== read().context.fileViewer ||
+      evidence.target !== targetId() ||
+      (evidence.kind === "legacy" && sources.row(evidence.ref)?.legacy?.input !== evidence.input)
+    )
+      return null;
+    const authority = auth.fileReadAuthority(evidence.kind, evidence.input);
+    if (authority?.socket !== evidence.socket || authority.route !== evidence.route) return null;
+    const viewer = viewerTarget(evidence.ref, evidence.input.cwd);
+    if (!viewer) return null;
+    const target: SkillsFileOpenTarget = { ...viewer, path: evidence.path };
+    const capability = skillCapability(blocked() ?? (auth.allowsFileViewer() ? null : "denied"));
+    return { evidence, target, capability };
+  }
+
+  function fileOffer(value: Detail<"inventory">): SkillsFileOpenOffer | null {
+    const checked = checkedOpen(value);
+    if (!checked) return null;
+    const { evidence, target, capability } = checked;
+    const existing = offers.get(evidence);
+    if (existing?.capability === capability) return existing;
+    const offer = {
+      id: existing?.id ?? (String(++nextFileOpenOfferId) as SkillsFileOpenOfferId),
+      viewer: target.kind,
+      capability,
+    };
+    offers.set(evidence, offer);
+    return offer;
+  }
+
   function receiptTarget(name: string, personal = false): ReceiptTarget {
     const { launch, tab } = read();
     const project = personal || tab === "environment" ? null : launch.project;
@@ -116,27 +278,25 @@ export function createSkillsFileActions({
   ): Promise<Detail<"inventory">> {
     const { input, filePath, scope } = createdCopyRef;
     const { context, launch, tab } = read();
+    const copyId = activePromptLexicalCopyId(filePath);
+    const provenance = scope === "project" ? "workspace" : "user";
+    const ref: InventoryRef = {
+      kind: "inventory",
+      environmentId: context.environmentId,
+      target:
+        tab === "environment"
+          ? { kind: "environment" }
+          : (launch.inventoryTarget ?? { kind: "environment" }),
+      snapshotId: "created",
+      copyId,
+    };
+    const fileRead = issuedCreatedCopies.has(createdCopyRef)
+      ? beginFileRead("created", input, ref, signal)
+      : null;
     const value = await auth.readCreatedCopy(input, signal);
     if (!value.found || value.filePath?.replaceAll("\\", "/") !== filePath.replaceAll("\\", "/"))
       throw { reason: "missing-copy" };
-    const copyId = activePromptLexicalCopyId(filePath);
-    const provenance = scope === "project" ? "workspace" : "user";
-    const row = makeRow(
-      {
-        kind: "inventory",
-        environmentId: context.environmentId,
-        target:
-          tab === "environment"
-            ? { kind: "environment" }
-            : (launch.inventoryTarget ?? { kind: "environment" }),
-        snapshotId: "created",
-        copyId,
-      },
-      [copyId],
-      value.name,
-      value.description,
-      [provenance],
-    );
+    const row = makeRow(ref, [copyId], value.name, value.description, [provenance]);
     return {
       kind: "inventory",
       row: row.view,
@@ -146,6 +306,7 @@ export function createSkillsFileActions({
       content: value.rawContent,
       displayPath: filePath,
       truncated: value.truncated,
+      ...checkedFile(fileRead, value),
       binding:
         !value.truncated && !value.managed && value.fileId && value.revision
           ? {
@@ -177,6 +338,10 @@ export function createSkillsFileActions({
       observations: item?.observations ?? [],
     } as const;
     if (row.legacy && auth.allows("readActivePromptSkill", row.legacy.input)) {
+      const fileRead =
+        !row.legacy.copy.managed && row.legacy.copy.scope !== "system"
+          ? beginFileRead("legacy", row.legacy.input, ref, signal)
+          : null;
       const value = await auth.call("readActivePromptSkill", row.legacy.input, signal);
       const found =
         value.found &&
@@ -208,6 +373,7 @@ export function createSkillsFileActions({
         content: found ? value.rawContent : null,
         truncated: value.truncated,
         binding,
+        ...(found && checkedFile(fileRead, value)),
       };
     }
     if (
@@ -331,16 +497,17 @@ export function createSkillsFileActions({
       const { name, discovered, filePath, ...value } = result.value;
       const ref =
         discovered && filePath && isSkillName(name)
-          ? {
+          ? Object.freeze({
               target: identity,
-              input: { instanceId: input.instanceId, cwd, skillName: name },
+              input: Object.freeze({ instanceId: input.instanceId, cwd, skillName: name }),
               filePath,
               scope: input.scope,
-            }
+            })
           : null;
       const createdCopy: SkillsCreatedCopy = ref
         ? { kind: "discovered", ref, open: skillCapability(createdCopyReadReason(ref)) }
         : { kind: "not-discovered-yet" };
+      if (ref) issuedCreatedCopies.add(ref);
       publishReceipt({ kind: "created", ...captured, name, discovered, pin, createdCopy });
       if (read().visible && read().context === context && identity === targetId())
         sources.retry("inventory");
@@ -355,6 +522,16 @@ export function createSkillsFileActions({
       return open(["inventory"], undefined, { kind: "created-copy", ref }, (signal) =>
         readCreatedInventory(ref, signal),
       );
+    },
+    openInventoryFile(offerId) {
+      const { visible, suspended } = read();
+      if (!visible) return { ok: false, error: suspended ? "suspended" : "hidden" } as const;
+      const value = panel()?.detail;
+      const current = value?.kind === "inventory" && checkedOpen(value);
+      if (!current || offers.get(current.evidence)?.id !== offerId) return stale;
+      if (!current.capability.enabled)
+        return { ok: false, error: current.capability.reason } as const;
+      return { ok: true, value: current.target } as const;
     },
     async saveFile(content, targetIdentity) {
       if (targetIdentity !== targetId()) return changedTarget;
@@ -380,14 +557,22 @@ export function createSkillsFileActions({
             receipt,
           )
           .catch(conflict("save", p, value, target));
-        if (panel() === p && !receipt.aborted)
+        if (panel() === p && !receipt.aborted) {
+          const { fileOpenEvidence, ...detail } = value;
+          // The S0 save checks the file ID and writes in place. Its reply only carries the path.
+          const keepEvidence =
+            fileOpenEvidence?.fileId === fileId && fileOpenEvidence.path === saved.filePath;
           p.detail = {
-            ...value,
+            ...detail,
             content,
             displayPath: saved.filePath,
             copyIdentity: { ...value.copyIdentity, path: saved.filePath },
             binding: { ...binding, revision: saved.revision },
+            ...(keepEvidence && { fileOpenEvidence }),
           };
+          if (fileOpenEvidence && !keepEvidence && canAct())
+            transitionSkillsPanel(p, { kind: "invalidate" });
+        }
       });
       if (result.ok) publishReceipt({ kind: "saved", ...target });
       return result;
@@ -499,8 +684,13 @@ export function createSkillsFileActions({
       return result;
     },
   } satisfies Pick<
-    SkillsManagerAdapter,
-    "createSkill" | "openCreatedSkill" | "saveFile" | "deleteFile" | "rereadFile"
+    SkillsManagerParityAdapter,
+    | "createSkill"
+    | "openCreatedSkill"
+    | "openInventoryFile"
+    | "saveFile"
+    | "deleteFile"
+    | "rereadFile"
   >;
 
   return {
@@ -509,10 +699,13 @@ export function createSkillsFileActions({
     readCreatedInventory,
     createdCopyReadReason,
     pinAfterCreate,
-    describe(value: Detail<"inventory">) {
+    describe(value: Detail<"inventory">, deliveryRow: SkillsDeliveryRow) {
       const scope = pins.current();
+      const { fileOpenEvidence: _evidence, ...detail } = value;
       return {
-        ...value,
+        ...detail,
+        row: panel()?.state.kind === "current" ? deliveryRow(value.row) : value.row,
+        openFile: fileOffer(value),
         cleanupTarget: scope
           ? { scope: scope.scope, ...(scope.driver && { driver: scope.driver }) }
           : null,

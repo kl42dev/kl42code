@@ -5,6 +5,7 @@ import {
   ActivePromptSkillName,
   activePromptSkillKey,
   type ActivePromptCatalogCopy,
+  type ActivePromptListSkillsResult,
   type ActivePromptReadSkillInput,
   type ProviderDriverKind,
   type ProviderInstanceId,
@@ -12,6 +13,7 @@ import {
 } from "@t3tools/contracts";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import * as Schema from "effect/Schema";
+import { activePromptCatalogChoices } from "../providerSkills.ts";
 import type { SkillsAuthority } from "./skillsAuthority.ts";
 import type {
   SkillsRowRef,
@@ -25,7 +27,11 @@ import type {
   ConnectSkillsSpace,
 } from "./connectRegistry.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
-import type { SkillsConnectSpaceLabel, SkillsCopyIdentity } from "./skillsManagerTypes.ts";
+import type {
+  SkillsConnectSpaceLabel,
+  SkillsCopyIdentity,
+  SkillsTabCount,
+} from "./skillsManagerTypes.ts";
 
 export type Row = {
   readonly view: SkillsRowView;
@@ -33,6 +39,7 @@ export type Row = {
   readonly inventory?: SkillInventoryRow;
   readonly pinKey?: string;
   readonly legacy?: { copy: ActivePromptCatalogCopy; input: ActivePromptReadSkillInput };
+  readonly localPackageName?: string | null;
   readonly package?: {
     readonly source: ConnectSkillsScopeRef;
     readonly packageId: LibraryPackageId;
@@ -78,6 +85,7 @@ export const makeRow = (
     description: description?.slice(0, 256).replace(/[\uD800-\uDBFF]$/u, "") || null,
     badges,
     chips,
+    deliveryBadge: null,
   },
   search: [name, description?.slice(0, 256), ...keys].join("\n").toLowerCase(),
 });
@@ -92,6 +100,7 @@ export type Lane = {
   state: SkillsSourceStatus;
   progress: SkillsSourceProgress;
   stamp?: string;
+  heldCatalog?: ActivePromptListSkillsResult;
   job?: AbortController;
 };
 export const lane = (): Lane => ({
@@ -106,6 +115,143 @@ export const lane = (): Lane => ({
 export const hasMore = (l: Lane) => Boolean(l.tail.length || l.heads.size || l.cursor);
 export const isSkillName = Schema.is(ActivePromptSkillName);
 export const WINDOW = 1000;
+
+export function createSkillsLoadedCounts() {
+  type Loaded = Extract<SkillsTabCount, { kind: "loaded" }>;
+  const cached: Partial<
+    Record<"library" | "connect", { rows: readonly (readonly Row[])[]; count: Loaded }>
+  > = {};
+  return (tab: "library" | "connect", lanes: readonly Lane[]): Loaded | null => {
+    if (!lanes.length) {
+      delete cached[tab];
+      return null;
+    }
+    const previous = cached[tab];
+    const more = lanes.some(hasMore) ? true : undefined;
+    const sameRows =
+      previous &&
+      lanes.length === previous.rows.length &&
+      lanes.every((lane, index) => lane.rows === previous.rows[index]);
+    if (sameRows && previous.count.more === more) return previous.count;
+    const rows = sameRows ? previous.rows : lanes.map((lane) => lane.rows);
+    const value = sameRows
+      ? previous.count.value
+      : new Set(rows.flatMap((rows) => rows.map(({ view }) => view.id))).size;
+    const count: Loaded = { kind: "loaded", value, ...(more && { more }) };
+    cached[tab] = { rows, count };
+    return count;
+  };
+}
+
+const completeInventoryLane = (lane: Lane | undefined): lane is Lane =>
+  lane !== undefined &&
+  lane.state === "ready" &&
+  !lane.stale &&
+  !lane.job &&
+  !hasMore(lane) &&
+  lane.shifted === 0;
+
+function exactDeliveryRows(lane: Lane, instanceId: ProviderInstanceId, pins: readonly string[]) {
+  const catalog = lane.heldCatalog;
+  if (lane.progress.mode === "held" && catalog) {
+    if (
+      !catalog.instances.some((instance) => instance.instanceId === instanceId) ||
+      catalog.instances.some(({ status }) => status !== "ready" && status !== "unsupported")
+    )
+      return [];
+    const choices = activePromptCatalogChoices({ pinned: pins, catalog, instanceId });
+    const copies = new Map(
+      choices.flatMap(({ pinned, name, delivery, copy }) =>
+        pinned && copy && delivery === "elsewhere" ? [[activePromptSkillKey(name), copy.id]] : [],
+      ),
+    );
+    return lane.rows.filter(
+      ({ legacy, pinKey }) =>
+        legacy && pinKey && copies.get(activePromptSkillKey(pinKey)) === legacy.copy.id,
+    );
+  }
+  const inventory = lane.progress.inventory;
+  if (
+    inventory?.coverage !== "held" ||
+    inventory.checkout === "worktree-missing" ||
+    inventory.checkout === "held" ||
+    !inventory.instances.some(
+      (instance) =>
+        instance.instanceId === instanceId &&
+        (instance.status === "held" || instance.status === "unsupported"),
+    ) ||
+    inventory.instances.some(({ status }) => status === "stale" || status === "unavailable")
+  )
+    return [];
+  const effective = new Set(pins.map(activePromptSkillKey));
+  const own = new Set<string>();
+  const winners = new Map<string, Row | null>();
+  for (const row of lane.rows) {
+    for (const observation of row.inventory?.observations ?? []) {
+      if (observation.pinKey === null) continue;
+      const key = activePromptSkillKey(observation.pinKey);
+      if (!effective.has(key)) continue;
+      if (observation.instanceId === instanceId) {
+        if (observation.resolution === "winner" || observation.resolution === "disabled")
+          own.add(key);
+      } else if (
+        observation.enabled &&
+        observation.resolution === "winner" &&
+        observation.foreignRank === 0
+      ) {
+        const previous = winners.get(key);
+        if (previous === undefined) winners.set(key, row);
+        else if (previous?.inventory?.copyId !== row.inventory?.copyId) winners.set(key, null);
+      }
+    }
+  }
+  const copyIds = new Set(
+    [...winners].flatMap(([key, row]) =>
+      row?.inventory?.kind === "file" &&
+      row.inventory.identityMode === "canonical" &&
+      row.inventory.state === "active" &&
+      !own.has(key)
+        ? [row.inventory.copyId]
+        : [],
+    ),
+  );
+  return lane.rows.filter(({ inventory }) => inventory && copyIds.has(inventory.copyId));
+}
+
+export type SkillsDeliveryRow = (row: SkillsRowView) => SkillsRowView;
+const baseRow: SkillsDeliveryRow = (row) => row;
+
+export function createSkillsDeliveryRows() {
+  let cached:
+    | {
+        readonly rows: readonly Row[];
+        readonly instanceId: ProviderInstanceId;
+        readonly pins: readonly string[];
+        readonly project: SkillsDeliveryRow;
+      }
+    | undefined;
+  return (
+    lane: Lane | undefined,
+    instanceId: ProviderInstanceId | undefined,
+    pins: readonly string[],
+  ) => {
+    if (!instanceId || !pins.length || !completeInventoryLane(lane)) {
+      cached = undefined;
+      return baseRow;
+    }
+    if (cached?.rows === lane.rows && cached.instanceId === instanceId && cached.pins === pins)
+      return cached.project;
+    const badges = new Map<SkillsRowView, SkillsRowView>(
+      exactDeliveryRows(lane, instanceId, pins).map(({ view }) => [
+        view,
+        { ...view, deliveryBadge: "delivered-by-t3" },
+      ]),
+    );
+    const project: SkillsDeliveryRow = (row) => badges.get(row) ?? row;
+    cached = { rows: lane.rows, instanceId, pins, project };
+    return project;
+  };
+}
 
 export function reuseProjectedArray<A, B>(
   input: readonly A[],
@@ -148,16 +294,7 @@ export function pinKeysForRow(
 
 const inventoryKeys = new WeakMap<readonly Row[], ReadonlySet<string>>();
 export function inventoryEvidence(l: Lane | undefined) {
-  if (
-    !l ||
-    l.progress.mode !== "skills" ||
-    l.state !== "ready" ||
-    l.stale ||
-    l.job ||
-    hasMore(l) ||
-    l.shifted
-  )
-    return null;
+  if (!completeInventoryLane(l) || l.progress.mode !== "skills") return null;
   const cached = inventoryKeys.get(l.rows);
   if (cached) return cached;
   const keys = new Set(
