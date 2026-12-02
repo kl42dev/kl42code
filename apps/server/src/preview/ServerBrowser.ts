@@ -369,7 +369,7 @@ interface ServerTab {
   readonly openerTabId: string | undefined;
 
   readonly downloads: Array<ServerDownload>;
-  uploadStageDir: string | null;
+  readonly uploadStageDirs: Set<string>;
   uploadStageCleanup: Promise<void>;
   fileChooser: {
     readonly id: string;
@@ -1211,7 +1211,7 @@ const make = Effect.gen(function* () {
       profileId: snapshot.profileId,
       openerTabId: adopted?.openerTabId,
       downloads: [],
-      uploadStageDir: null,
+      uploadStageDirs: new Set(),
       uploadStageCleanup: Promise.resolve(),
       fileChooser: null,
       dialog: null,
@@ -1276,6 +1276,12 @@ const make = Effect.gen(function* () {
       });
       await cdp.send("Page.enable");
     }
+    // CDP Page.frameNavigated fires only when a new document commits, never on pushState/replaceState/hash changes.
+    cdp.on("Page.frameNavigated", (event) => {
+      if (!event.frame.parentId) {
+        void clearUploadStage(tab);
+      }
+    });
     // Playwright's `request.frame()` throws for a request issued before its frame exists, and a
     // throw from a page listener is uncaught, so such a request is not a main-frame navigation.
     const isMainNavigation = (request: { isNavigationRequest(): boolean; frame(): unknown }) => {
@@ -1323,7 +1329,6 @@ const make = Effect.gen(function* () {
         });
       }
       if (frame === page.mainFrame()) {
-        void clearUploadStage(tab);
         // Same-document navigations (SPA routes) fire no load event.
         if (!tab.loading) void reportLoaded(tab);
       }
@@ -1473,9 +1478,10 @@ const make = Effect.gen(function* () {
     return removal;
   };
   const clearUploadStage = (tab: ServerTab): Promise<void> => {
-    const dir = tab.uploadStageDir;
-    tab.uploadStageDir = null;
-    const removal = removeUploadStageDir(dir);
+    if (tab.uploadStageDirs.size === 0) return Promise.resolve();
+    const dirs = [...tab.uploadStageDirs];
+    tab.uploadStageDirs.clear();
+    const removal = Promise.all(dirs.map((dir) => removeUploadStageDir(dir))).then(constVoid);
     tab.uploadStageCleanup = tab.uploadStageCleanup.then(() => removal);
     return removal;
   };
@@ -1757,7 +1763,6 @@ const make = Effect.gen(function* () {
       });
     if (input.paths.length === 0) {
       if (await ServerBrowserPage.setInputFiles(tab.page, input, [])) {
-        await clearUploadStage(tab);
         return undefined;
       }
       const open = tab.fileChooser;
@@ -1768,7 +1773,6 @@ const make = Effect.gen(function* () {
             "No file picker is open. Click the page's upload control first, or pass the file input's locator.",
         });
       if (tab.fileChooser === open) closeFileChooser(tab);
-      await clearUploadStage(tab);
       return undefined;
     }
     const batchStageDir = NodePath.join(uploadStageRoot, NodeCrypto.randomUUID());
@@ -1786,12 +1790,8 @@ const make = Effect.gen(function* () {
           await removeUploadStageDir(batchStageDir);
           return;
         }
-        const previousStageDir = tab.uploadStageDir;
-        tab.uploadStageDir = batchStageDir;
+        tab.uploadStageDirs.add(batchStageDir);
         adopted = true;
-        if (previousStageDir !== null) {
-          await removeUploadStageDir(previousStageDir);
-        }
       };
       if (await ServerBrowserPage.setInputFiles(tab.page, input, stagedPaths)) {
         await adoptBatch();
