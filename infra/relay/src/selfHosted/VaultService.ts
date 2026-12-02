@@ -163,12 +163,26 @@ const ownerFilter = (owner: VaultOwner) =>
 const findSpaceOwner = Effect.fn("wsConnect.vaultService.findOwner")(function* (
   db: RelayDb.RelayDb["Service"],
   spaceId: string,
+  actorId: string,
 ) {
   // The selector is a lookup only. The authorized owner is rechecked when locking the space.
   const [row] = yield* db
     .select({ kind: spaces.kind, ownerUserId: spaces.ownerUserId, teamId: spaces.teamId })
     .from(spaces)
-    .where(eq(spaces.spaceId, spaceId));
+    .where(
+      and(
+        eq(spaces.spaceId, spaceId),
+        or(
+          eq(spaces.ownerUserId, actorId),
+          exists(
+            db
+              .select({ teamId: members.teamId })
+              .from(members)
+              .where(and(eq(members.teamId, spaces.teamId), eq(members.userId, actorId))),
+          ),
+        ),
+      ),
+    );
   if (row?.kind === "private" && row.ownerUserId !== null) {
     return { kind: "private", ownerUserId: row.ownerUserId } as const;
   }
@@ -338,7 +352,7 @@ export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(functio
                         : command.input.space,
                     )
                   : "spaceId" in command
-                    ? findSpaceOwner(db, command.spaceId)
+                    ? findSpaceOwner(db, command.spaceId, actor.userId)
                     : Effect.undefined;
               const scope = yield* resolveVaultAuthority(
                 authority,

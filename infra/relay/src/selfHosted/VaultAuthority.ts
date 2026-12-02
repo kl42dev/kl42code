@@ -1,8 +1,8 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import * as Effect from "effect/Effect";
 
 import * as RelayDb from "../db.ts";
-import type { wsConnectTeamMembers } from "../persistence/wsConnectTeamSchema.ts";
+import { wsConnectTeamMembers } from "../persistence/wsConnectTeamSchema.ts";
 import { wsVaultAccounts, type wsVaultState } from "../persistence/wsConnectVaultSchema.ts";
 import type { LockedAccount } from "./AdminGuard.ts";
 import { lockActiveMembership } from "./LegacyTeam.ts";
@@ -80,6 +80,7 @@ export type VaultAuthorityInput = {
   readonly admittedIncarnation: string | null;
   readonly action: VaultAction;
   readonly target:
+    | "unresolved"
     | Extract<VaultOwner, { kind: "private" }>
     | (Extract<VaultOwner, { kind: "team" }> & {
         readonly active: boolean;
@@ -97,6 +98,7 @@ type AuthorityRefusal =
 
 export type VaultAuthorityDecision =
   | VaultOwner
+  | { readonly kind: "resolve_scope" }
   | { readonly kind: "status"; readonly admitted: boolean }
   | { readonly kind: "spaces"; readonly actorId: string }
   | { readonly kind: "installation" }
@@ -124,6 +126,7 @@ export function decideVaultAuthority({
   if (action === "read_installation_audit") {
     return actor.role === "admin" ? { kind: "installation" } : deny("forbidden");
   }
+  if (target === "unresolved") return { kind: "resolve_scope" };
   if (target?.kind === "private" && target.ownerUserId === actor.userId) return target;
   if (target?.kind !== "team" || !target.active || target.role === undefined) {
     return deny("not_found");
@@ -161,18 +164,20 @@ function vaultAvailability(
   return ringMatches ? undefined : "vault_unavailable";
 }
 
+function matchesKeyWitness(state: VaultState, ring: VaultRing) {
+  return (
+    ring.generation === state.kekGeneration &&
+    ring.activeKeyId === state.activeKekId &&
+    ring.keys.has(ring.activeKeyId)
+  );
+}
+
 export function vaultAvailabilityUnderLock(
   selection: VaultAuthoritySelection,
   state: VaultState,
   ring: VaultRing,
 ) {
-  return vaultAvailability(
-    state,
-    selectedMode(selection, state),
-    ring.generation === state.kekGeneration &&
-      ring.activeKeyId === state.activeKekId &&
-      ring.keys.has(ring.activeKeyId),
-  );
+  return vaultAvailability(state, selectedMode(selection, state), matchesKeyWitness(state, ring));
 }
 
 export const resolveVaultAuthority = Effect.fn("wsConnect.vaultAuthority.resolve")(function* <E, R>(
@@ -198,7 +203,30 @@ export const resolveVaultAuthority = Effect.fn("wsConnect.vaultAuthority.resolve
       })
     : stored;
 
+  const facts = {
+    state,
+    actor,
+    action,
+    admittedIncarnation,
+    mode: selectedMode(selection, state),
+    ringMatches: matchesKeyWitness(state, ring),
+  };
+  const preliminary = decideVaultAuthority({ ...facts, target: "unresolved" });
+  if (preliminary.kind !== "resolve_scope") return preliminary;
+
   const owner = yield* readOwner;
+  if (owner?.kind === "team" && action === "create") {
+    const [membership] = yield* db
+      .select({ role: wsConnectTeamMembers.role })
+      .from(wsConnectTeamMembers)
+      .where(
+        and(
+          eq(wsConnectTeamMembers.teamId, owner.teamId),
+          eq(wsConnectTeamMembers.userId, actor.userId),
+        ),
+      );
+    if (!membership) return decideVaultAuthority({ ...facts, target: undefined });
+  }
   const membership =
     owner?.kind === "team"
       ? yield* lockActiveMembership(db, actor.userId, owner.teamId)
@@ -207,16 +235,5 @@ export const resolveVaultAuthority = Effect.fn("wsConnect.vaultAuthority.resolve
     owner?.kind === "team"
       ? { ...owner, active: membership !== undefined, role: membership?.role }
       : owner;
-  return decideVaultAuthority({
-    state,
-    actor,
-    action,
-    target,
-    mode: selectedMode(selection, state),
-    admittedIncarnation,
-    ringMatches:
-      ring.generation === state.kekGeneration &&
-      ring.activeKeyId === state.activeKekId &&
-      ring.keys.has(ring.activeKeyId),
-  });
+  return decideVaultAuthority({ ...facts, target });
 });

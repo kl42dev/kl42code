@@ -846,3 +846,84 @@ databaseTest("decides lifecycle and key witness before credential refusal", () =
     expect(yield* status()).toMatchObject({ failure: { code: "not_found", absent: true } });
   }).pipe(Effect.scoped, withDatabase),
 );
+
+databaseTest("matches absent and foreign scope statements without touching foreign locks", () =>
+  Effect.gen(function* () {
+    const { db, teams, admin, member, admit, service } = yield* makeFixture();
+    const active = yield* teams.createTeam(admin.accessToken, { name: "Foreign active" });
+    const archived = yield* teams.createTeam(admin.accessToken, { name: "Foreign archived" });
+    yield* service.execute(admin.accessToken, { action: "create", input: createInput });
+    const privateId = yield* privateSpaceId(db, admin.account.userId);
+    yield* service.execute(admin.accessToken, {
+      action: "create",
+      input: { ...createInput, itemId: secondaryId, space: { kind: "team", teamId: active.id } },
+    });
+    yield* service.execute(admin.accessToken, {
+      action: "create",
+      input: { ...createInput, itemId: thirdId, space: { kind: "team", teamId: archived.id } },
+    });
+    yield* teams.setArchived(admin.accessToken, archived.id, true);
+    const [activeSpace] = yield* db.$client<{
+      space_id: string;
+    }>`SELECT space_id FROM ws_vault_spaces WHERE team_id = ${active.id}`;
+    const [archivedSpace] = yield* db.$client<{
+      space_id: string;
+    }>`SELECT space_id FROM ws_vault_spaces WHERE team_id = ${archived.id}`;
+    const capture = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+      Effect.gen(function* () {
+        const statements: Array<string> = [];
+        const result = yield* operation.pipe(
+          Effect.result,
+          Effect.provideService(Statement.CurrentTransformer, (statement) =>
+            Effect.sync(() => {
+              statements.push(statement.compile()[0]);
+              return statement;
+            }),
+          ),
+        );
+        return { result, statements };
+      });
+    const get = (spaceId: string) =>
+      service.execute(member.accessToken, { action: "get_item", spaceId, itemId: primaryId });
+    const waiting = yield* capture(get(activeSpace!.space_id));
+    expect(waiting.result).toMatchObject({ failure: { code: "vault_not_admitted" } });
+    yield* admit(member.account.userId);
+    const absent = yield* capture(get(previousIncarnation));
+    for (const [label, spaceId] of [
+      ["private", privateId],
+      ["archived", archivedSpace!.space_id],
+      ["active", activeSpace!.space_id],
+    ] as const) {
+      const probe = yield* capture(get(spaceId));
+      expect(probe.result).toMatchObject({ failure: { code: "not_found" } });
+      expect(probe.statements, label).toEqual(absent.statements);
+    }
+    const create = (teamId: string) =>
+      service.execute(member.accessToken, {
+        action: "create",
+        input: { ...createInput, space: { kind: "team", teamId } },
+      });
+    const missingCreate = yield* capture(create(previousIncarnation));
+    const foreignCreate = yield* capture(create(active.id));
+    expect(foreignCreate.result).toMatchObject({ failure: { code: "not_found" } });
+    expect(foreignCreate.statements).toEqual(missingCreate.statements);
+    expect(waiting.statements).toEqual(absent.statements.slice(0, -1));
+    expect(
+      absent.statements.some((statement) => statement.includes('from "ws_connect_teams"')),
+    ).toBe(false);
+    expect(
+      foreignCreate.statements.some((statement) => statement.includes('from "ws_connect_teams"')),
+    ).toBe(false);
+
+    if (native) {
+      const rename = yield* atStatement(
+        teams.rename(admin.accessToken, active.id, "Foreign renamed"),
+        (statement) => statement.startsWith('insert into "ws_connect_audit_events"'),
+      );
+      const outsider = yield* capture(get(activeSpace!.space_id));
+      expect(outsider.result).toMatchObject({ failure: { code: "not_found" } });
+      yield* rename.release;
+      yield* rename.done;
+    }
+  }).pipe(Effect.scoped, withDatabase),
+);
