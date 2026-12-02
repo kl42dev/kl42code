@@ -911,6 +911,21 @@ if (nativePostgresPort !== undefined) {
       }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
+  it.live("reports missing drizzle schema access as a migration ownership problem", () =>
+    Effect.gen(function* () {
+      const { run, owner, administer } = yield* nativeRelay();
+      yield* migrateThrough(previousVaultMigration);
+      administer(`
+        ALTER SCHEMA drizzle OWNER TO CURRENT_USER;
+        REVOKE USAGE ON SCHEMA drizzle FROM "${owner}";
+      `);
+      expectRefused(
+        run(["migrate"], owner),
+        "The WS Connect maintenance database owner must own the drizzle schema and relay objects.",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
   it.live("rejects owner, inherited DDL and membership even when the ledger matches", () =>
     Effect.gen(function* () {
       const { sql, run, owner, database, group, role, administer } = yield* nativeRelay();

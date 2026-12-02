@@ -94,6 +94,10 @@ const servingRoleError = new DatabasePreflightError({
 const servingGrantsError = new DatabasePreflightError({
   message: "The WS Connect role is missing required PostgreSQL serving grants.",
 });
+const migrationOwnershipError = new DatabasePreflightError({
+  message:
+    "The WS Connect maintenance database owner must own the drizzle schema and relay objects.",
+});
 
 const supportedMigrations = Effect.fn("wsConnect.database.supportedMigrations")(function* () {
   const path = yield* Path.Path;
@@ -118,14 +122,16 @@ const supportedMigrations = Effect.fn("wsConnect.database.supportedMigrations")(
 
 const checkLedger = Effect.fn("wsConnect.database.checkLedger")(function* (
   files: ReadonlyArray<MigrationMeta>,
-  allowPrefix: boolean,
+  phase: "serving" | "beforeMigration" | "afterMigration",
 ) {
+  const allowPrefix = phase === "beforeMigration";
+  const permissionError = phase === "serving" ? servingGrantsError : migrationOwnershipError;
   const { $client: sql } = yield* RelayDb.RelayDb;
   const [ledger] = yield* sql<{ present: boolean }>`
     SELECT pg_catalog.to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS present
   `.pipe(
     Effect.mapError((error) =>
-      error.reason._tag === "AuthorizationError" ? servingGrantsError : ledgerError,
+      error.reason._tag === "AuthorizationError" ? permissionError : ledgerError,
     ),
   );
   if (!ledger?.present) {
@@ -137,7 +143,7 @@ const checkLedger = Effect.fn("wsConnect.database.checkLedger")(function* (
     ORDER BY id LIMIT ${files.length + 1}
   `.pipe(
     Effect.mapError((error) =>
-      error.reason._tag === "AuthorizationError" ? servingGrantsError : ledgerError,
+      error.reason._tag === "AuthorizationError" ? permissionError : ledgerError,
     ),
   );
 
@@ -274,7 +280,7 @@ const assertServingRole = Effect.fn("wsConnect.database.assertServingRole")(func
 export const assertMigrationLedger = Effect.fn("wsConnect.database.assertMigrationLedger")(
   function* () {
     const { files } = yield* supportedMigrations();
-    yield* checkLedger(files, false);
+    yield* checkLedger(files, "serving");
   },
 );
 
@@ -294,9 +300,9 @@ const runMigrations = Effect.fn("wsConnect.database.migrate")(function* (require
       yield* db.$client`SET LOCAL statement_timeout = '0'`;
       yield* db.$client`SET LOCAL search_path = public`;
       yield* db.$client`SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('ws-connect:migrations', 0))`;
-      yield* checkLedger(files, true);
+      yield* checkLedger(files, "beforeMigration");
       yield* drizzleMigrate(db, { migrationsFolder: directory });
-      yield* checkLedger(files, false);
+      yield* checkLedger(files, "afterMigration");
     }),
   );
 });
