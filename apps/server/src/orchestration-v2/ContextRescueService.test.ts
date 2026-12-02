@@ -91,6 +91,7 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as ThreadTasksService from "./ThreadTasksService.ts";
+import { buildLargeSnapcompactTurn } from "./testkit/LargeSnapcompactTurn.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import {
   ingestRealOmpTurns,
@@ -6144,17 +6145,6 @@ effectIt.effect(
 
       // 2. Per-format size bounds end-to-end with real Seeds.layer + ContextRescueService:
       //    > 1 MiB (<= 6 MiB) Snapcompact frames seed AND > 1 MiB (<= 2 MiB) Promotion history seed.
-      let prng = 0x5eed_cafe;
-      const nextChar = () => {
-        prng = (Math.imul(prng, 1_664_525) + 1_013_904_223) >>> 0;
-        return String.fromCharCode(33 + (prng % 94));
-      };
-      const denseLines = Array.from({ length: 374 }, (_, row) => {
-        const prefix = `r${row}:`;
-        let body = prefix;
-        while (body.length < 133) body += nextChar();
-        return body;
-      }).join("\n");
       const largeFramesMethods = Seeds.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
@@ -6182,9 +6172,9 @@ effectIt.effect(
       yield* Effect.gen(function* () {
         const service = yield* ContextRescue.ContextRescueService;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const { threadId } = yield* ingestRealOmpRescueThread("e2e-large-frames", {
-          first: "default",
-          assistantText: denseLines,
+        const { threadId } = yield* ingestRealOmpTurns({
+          name: "e2e-large-frames",
+          turns: [yield* Effect.promise(buildLargeSnapcompactTurn)],
         });
         const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
         const reserved = yield* service.start(
