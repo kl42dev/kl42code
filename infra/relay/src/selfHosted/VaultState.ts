@@ -286,7 +286,7 @@ export const verifyExceptionKey = Effect.fn("wsConnect.vaultState.verifyExceptio
             "The Vault keyring does not match the database. Verify the matching escrow before serving.",
         });
       }
-      return ring;
+      return { ring, expectedIncarnation: state.restoreIncarnation };
     }),
   );
 });

@@ -242,17 +242,34 @@ function vaultAvailability(
   return ringMatches ? undefined : "vault_unavailable";
 }
 
+export interface VaultServingWitness {
+  readonly ring: VaultRing;
+  readonly expectedIncarnation?: string | undefined;
+}
+
+function matchesServingWitness(state: VaultState, witness: VaultServingWitness): boolean {
+  return (
+    (witness.expectedIncarnation === undefined ||
+      witness.expectedIncarnation === state.restoreIncarnation) &&
+    matchesKeyWitness(state, witness.ring)
+  );
+}
+
 export function vaultAvailabilityUnderLock(
   selection: VaultAuthoritySelection,
   state: VaultState,
-  ring: VaultRing,
+  witness: VaultServingWitness,
 ) {
-  return vaultAvailability(state, selectedMode(selection, state), matchesKeyWitness(state, ring));
+  return vaultAvailability(
+    state,
+    selectedMode(selection, state),
+    matchesServingWitness(state, witness),
+  );
 }
 
 export const resolveVaultAuthority = Effect.fn("wsConnect.vaultAuthority.resolve")(function* <E, R>(
   selection: VaultAuthoritySelection,
-  ring: VaultRing,
+  witness: VaultServingWitness,
   state: VaultState,
   actor: LockedAccount,
   action: VaultAction,
@@ -279,7 +296,7 @@ export const resolveVaultAuthority = Effect.fn("wsConnect.vaultAuthority.resolve
     action,
     admittedIncarnation,
     mode: selectedMode(selection, state),
-    ringMatches: matchesKeyWitness(state, ring),
+    ringMatches: matchesServingWitness(state, witness),
   };
   const preliminary = decideVaultAuthority({ ...facts, target: "unresolved" });
   if (preliminary.kind !== "resolve_scope") return preliminary;

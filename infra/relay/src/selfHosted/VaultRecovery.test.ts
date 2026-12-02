@@ -1485,7 +1485,7 @@ Server.prototype.listen = function (options, callback) {
         publish();
         yield* Effect.scoped(
           Effect.gen(function* () {
-            const { login, vault } = yield* start();
+            const { capabilities, login, vault } = yield* start();
             expect((yield* vault(WS_CONNECT_VAULT_PATHS.status, unverified)).status).toBe(401);
             const { accessToken } = yield* login(verifiedPassword);
             const status = yield* vault(WS_CONNECT_VAULT_PATHS.status, accessToken);
@@ -1545,6 +1545,17 @@ Server.prototype.listen = function (options, callback) {
                 input: { expectedVersion: 2 },
               })).status,
             ).toBe(204);
+
+            expect(yield* capabilities).toHaveProperty("vaultV1", true);
+            administer(`
+              UPDATE ws_vault_state SET restore_incarnation = '${previousIncarnation}';
+              UPDATE ws_vault_accounts SET admitted_incarnation = '${previousIncarnation}'
+                WHERE admitted_incarnation IS NOT NULL;
+            `);
+            const stale = yield* vault(WS_CONNECT_VAULT_PATHS.status, accessToken);
+            expect.soft(stale.status).toBe(503);
+            expect.soft(yield* stale.json).toEqual({ code: "vault_unavailable" });
+            expect(yield* capabilities).not.toHaveProperty("vaultV1");
           }),
         );
       }).pipe(

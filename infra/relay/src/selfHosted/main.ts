@@ -179,12 +179,12 @@ function vaultCommandError(error: { readonly _tag: string; readonly message?: st
 
 const verifyVaultKey = Effect.gen(function* () {
   const { liveFile, signerFile } = yield* vaultPaths;
-  const ring = yield* VaultState.verifyExceptionKey(liveFile, signerFile);
+  const witness = yield* VaultState.verifyExceptionKey(liveFile, signerFile);
   const status =
-    ring === undefined
+    witness === undefined
       ? yield* VaultKeyring.verify(liveFile, signerFile)
-      : { generation: ring.generation.toString(), activeKeyId: ring.activeKeyId };
-  return { ring, status };
+      : { generation: witness.ring.generation.toString(), activeKeyId: witness.ring.activeKeyId };
+  return { witness, status };
 }).pipe(Effect.mapError(vaultCommandError));
 
 const readPassword = Effect.fn("wsConnect.cli.readAdminPassword")(function* () {
@@ -343,12 +343,12 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
     Effect.andThen(
       Effect.scoped(
         Effect.gen(function* () {
-          const { ring } = yield* verifyVaultKey;
+          const { witness } = yield* verifyVaultKey;
           const vault =
-            ring === undefined
+            witness === undefined
               ? undefined
               : {
-                  ring,
+                  ...witness,
                   authority: {},
                   ...(yield* requireVaultTransport(trustedProxy)),
                 };

@@ -39,6 +39,7 @@ import {
   vaultAvailabilityUnderLock,
   type VaultAuthoritySelection,
   type VaultOwner,
+  type VaultServingWitness,
   type VaultSpaceScope,
 } from "./VaultAuthority.ts";
 import {
@@ -59,9 +60,8 @@ export class VaultServiceError extends Schema.TaggedError<
   absent: Schema.optionalKey(Schema.Boolean),
 }) {}
 
-export interface VaultServiceOptions {
+export interface VaultServiceOptions extends VaultServingWitness {
   readonly authority: VaultAuthoritySelection;
-  readonly ring: VaultRing;
 }
 
 type SpaceTarget = { readonly spaceId: string };
@@ -324,17 +324,19 @@ const readAudit = Effect.fn("wsConnect.vaultService.readAudit")(function* (
 export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(function* ({
   authority,
   ring,
+  expectedIncarnation,
 }: VaultServiceOptions) {
   const db = yield* RelayDb.RelayDb;
   const auth = yield* LocalAuth.LocalAuth;
   const pruner = yield* VaultAudit.makeVaultAuditPruner(db);
 
+  const witness = { ring, expectedIncarnation };
   const checkAvailability = VaultState.withLockedState("share", (state) =>
-    Effect.succeed(vaultAvailabilityUnderLock(authority, state, ring)),
+    Effect.succeed(vaultAvailabilityUnderLock(authority, state, witness)),
   ).pipe(Effect.provideService(RelayDb.RelayDb, db));
 
   const requireServed = (state: Parameters<typeof vaultAvailabilityUnderLock>[1]) => {
-    const code = vaultAvailabilityUnderLock(authority, state, ring);
+    const code = vaultAvailabilityUnderLock(authority, state, witness);
     if (code === undefined) return Effect.void;
     return Effect.fail(
       new VaultServiceError({
@@ -368,7 +370,7 @@ export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(functio
                     : Effect.undefined;
               const scope = yield* resolveVaultAuthority(
                 authority,
-                ring,
+                witness,
                 vaultState,
                 actor,
                 command.action,

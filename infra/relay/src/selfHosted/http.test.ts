@@ -1646,15 +1646,21 @@ describe("WS Connect Vault loopback HTTP", () => {
       Effect.gen(function* () {
         const { auth, db, vault, authorization } = yield* makeVaultHttpFixture();
         yield* db.$client`UPDATE ws_vault_state SET authority_mode = 'exception'`;
+        const [startup] = yield* db.$client<{ incarnation: string }>`
+          SELECT restore_incarnation AS incarnation FROM ws_vault_state
+        `;
+        if (!startup) return yield* Effect.die("Missing Vault state fixture");
         const observed = yield* Ref.make<ReadonlyArray<string>>([]);
         const port = yield* startLoopback({
           trustedProxy,
-          vault: { ...vault, authority: {} },
+          vault: { ...vault, authority: {}, expectedIncarnation: startup.incarnation },
         }).pipe(
           Effect.provideService(Statement.CurrentTransformer, (statement) =>
-            Ref.update(observed, (statements) => [...statements, statement.compile()[0]]).pipe(
-              Effect.as(statement),
-            ),
+            statement.compile()[0].includes("DELETE FROM ws_vault_audit_events")
+              ? Effect.succeed(statement)
+              : Ref.update(observed, (statements) => [...statements, statement.compile()[0]]).pipe(
+                  Effect.as(statement),
+                ),
           ),
         );
         yield* auth.awaitAuditCleanup;
@@ -1687,6 +1693,21 @@ describe("WS Connect Vault loopback HTTP", () => {
         const queries = yield* Ref.getAndSet(observed, []);
         expect(queries).toHaveLength(1);
         expect(queries[0]).toMatch(/ws_vault_state.*for share/isu);
+        const readStatus = sendLoopback(port, vaultPaths.status, {
+          headers: { ...vaultHeader, authorization },
+        });
+        expect((yield* readStatus).status).toBe(200);
+        expect(yield* Ref.getAndSet(observed, [])).toHaveLength(5);
+        yield* db.$client`UPDATE ws_vault_state SET restore_incarnation = gen_random_uuid()`;
+        expect((yield* discover).body).toBe(legacyCapabilities);
+        expect(yield* Ref.getAndSet(observed, [])).toHaveLength(1);
+        const replaced = yield* readStatus;
+        expect([replaced.status, JSON.parse(replaced.body)]).toEqual([
+          503,
+          { code: "vault_unavailable" },
+        ]);
+        expect(yield* Ref.getAndSet(observed, [])).toHaveLength(1);
+        yield* db.$client`UPDATE ws_vault_state SET restore_incarnation = ${startup.incarnation}`;
         yield* db.$client`UPDATE ws_vault_state SET kek_generation = 2`;
         expect((yield* discover).body).toBe(legacyCapabilities);
         const stale = yield* sendLoopback(port, vaultPaths.status, {
