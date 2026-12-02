@@ -1573,6 +1573,37 @@ describe("WS Connect Vault loopback HTTP", () => {
     }).pipe(Effect.scoped, withDatabase),
   );
 
+  it.live("isolates normalized Vault aliases and serves only canonical routes", () =>
+    Effect.gen(function* () {
+      const { vault, authorization } = yield* makeVaultHttpFixture();
+      for (const options of [{ trustedProxy }, { trustedProxy, vault }]) {
+        const port = yield* startLoopback(options);
+        for (const path of [
+          "/v1/ws-connect/./vault/status",
+          "/v1/ws-connect/x/../vault/status",
+          "/v1;a=1/ws-connect/vault/status",
+          "/v1/ws-connect;a=1/vault/status",
+          "/v1/ws-connect/%2e/vault/status",
+          vaultPaths.status + "/",
+          vaultPaths.status + ";view=1",
+        ]) {
+          for (const method of ["GET", "OPTIONS"]) {
+            const response = yield* sendLoopback(port, path, {
+              method,
+              headers: { ...vaultHeader, authorization, "access-control-request-method": "GET" },
+            });
+            expect(response.status, path).toBe(404);
+            expect(response.headers["access-control-allow-origin"]).not.toBe("*");
+          }
+        }
+        const ordinary = yield* sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, {
+          headers: vaultHeader,
+        });
+        expect(ordinary.headers["access-control-allow-origin"]).toBe("*");
+      }
+    }).pipe(Effect.scoped, withDatabase),
+  );
+
   it.live("uses socket header occurrences and the actual peer for methods and preflights", () =>
     Effect.gen(function* () {
       const { vault, authorization } = yield* makeVaultHttpFixture();

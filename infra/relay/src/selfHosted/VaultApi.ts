@@ -126,23 +126,35 @@ export interface VaultApiOptions extends VaultServiceOptions {
 }
 
 const vaultPrefix = /^\/+v1\/+ws-connect\/+vault(?:[/#?;\\]|$)/iu;
-const escapeOrBackslash = /[%\\]/u;
-const queryOrFragment = /[?#]/u;
+const pathEnd = /[?#]/u;
+const pathAlias = /[%\\;]|\/\/|(?:^|\/)\.{1,2}(?:\/|$)/u;
+
+function requestPath(url: string) {
+  const end = url.search(pathEnd);
+  return end === -1 ? url : url.slice(0, end);
+}
 
 export function isVaultPath(url: string): boolean {
-  if (vaultPrefix.test(url)) return true;
-  const escaped = url.search(escapeOrBackslash);
-  if (escaped === -1) return false;
-  const query = url.search(queryOrFragment);
-  if (query !== -1 && escaped > query) return false;
-  const path = query === -1 ? url : url.slice(0, query);
-  return vaultPrefix.test(
-    path
-      .replace(/%([0-9a-f]{2})/giu, (_escape, byte: string) =>
-        String.fromCharCode(parseInt(byte, 16)),
-      )
-      .replaceAll("\\", "/"),
-  );
+  const path = requestPath(url);
+  if (vaultPrefix.test(path)) return true;
+  if (!pathAlias.test(path)) return false;
+  const decoded = path
+    .replace(/%([0-9a-f]{2})/giu, (_escape, byte: string) =>
+      String.fromCharCode(parseInt(byte, 16)),
+    )
+    .replaceAll("\\", "/");
+  const segments: Array<string> = [];
+  for (const rawSegment of decoded.split("/")) {
+    const segment = rawSegment.split(";", 1)[0];
+    if (segment === "..") segments.pop();
+    else if (segment && segment !== ".") segments.push(segment);
+  }
+  return vaultPrefix.test(`/${segments.join("/")}`);
+}
+
+function hasCanonicalPath(url: string) {
+  const path = requestPath(url);
+  return path === path.toLowerCase() && !path.endsWith("/") && !pathAlias.test(path);
 }
 
 export const absentVault = HttpServerResponse.empty({
@@ -389,8 +401,10 @@ const makeVaultHandler = Effect.fn("wsConnect.vaultApi.routes")(function* (
         ? withoutAction(vaultError("not_found"))
         : mapVaultError(error),
   );
-  return Effect.flatMap(HttpServerRequest.HttpServerRequest, ({ method }) =>
-    method === "OPTIONS" || isVaultMethod(method) ? handle : withoutAction(vaultError("not_found")),
+  return Effect.flatMap(HttpServerRequest.HttpServerRequest, ({ method, url }) =>
+    hasCanonicalPath(url) && (method === "OPTIONS" || isVaultMethod(method))
+      ? handle
+      : withoutAction(vaultError("not_found")),
   );
 });
 
