@@ -976,6 +976,14 @@ it.effect("resolves a branch's base once while its refs and branch config are un
       yield* driver.statusDetailsLocal(cwd);
       assert.equal(lookups(), 0);
 
+      // A subdirectory of the same worktree shares the worktree's cached base resolution.
+      const subdir = `${cwd}/nested`;
+      yield* (yield* FileSystem.FileSystem).makeDirectory(subdir);
+      yield* driver.statusDetailsLocal(subdir);
+      yield* driver.getReviewDiffPreview({ cwd: subdir, trackedOnly: true });
+      assert.equal(lookups(), 0);
+      yield* (yield* FileSystem.FileSystem).remove(subdir, { recursive: true });
+
       yield* git(cwd, ["config", "branch.feature/x.t3-merge-base-ref", "refs/heads/main"]);
       yield* driver.statusDetailsLocal(cwd);
       assert.equal(lookups(), 1);
