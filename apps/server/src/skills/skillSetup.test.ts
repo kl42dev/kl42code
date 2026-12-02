@@ -689,4 +689,85 @@ describe("skillSetup", () => {
         assert.strictEqual(stopResult.operation.steps[1]?.state, "pending");
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "settles an explicit conflict at zero marked steps via cumulative observation so live settlement matches startup recovery (R-63)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+        const destination = { kind: "registered", projectId: PRIMARY_PROJECT_ID } as const;
+
+        for (const failFinish of [true, false]) {
+          let repository = "";
+          const fixture = yield* makeSetupHarness({
+            wrapJournal: (base) => ({
+              ...base,
+              reserve: (input, admission) =>
+                Effect.tap(base.reserve(input, admission), () =>
+                  Effect.sync(() => {
+                    NodeFS.mkdirSync(`${repository}/.agents`);
+                  }),
+                ),
+              finish: (opId, status, details) =>
+                failFinish
+                  ? Effect.fail(makeSqlFailure("exit before finish"))
+                  : base.finish(opId, status, details),
+            }),
+          });
+          repository = fixture.repository;
+
+          const preview = yield* fixture.setup.previewSetup({
+            session,
+            destination,
+            environmentId: TEST_ENVIRONMENT_ID,
+            includeClaudeAlias: false,
+          });
+          assert.strictEqual(preview.status, "ready");
+          if (preview.status !== "ready") return;
+
+          const requestId = SkillOperationRequestId.make("req-r63-zero-step-conflict");
+          const applyExit = yield* Effect.exit(
+            fixture.setup.applySetup({
+              session,
+              environmentId: TEST_ENVIRONMENT_ID,
+              reviewId: preview.reviewId,
+              requestId,
+            }),
+          );
+
+          let reader = fixture;
+          if (failFinish) {
+            assert.isTrue(Exit.isFailure(applyExit));
+            reader = yield* makeSetupHarness({
+              root: fixture.root,
+              home: fixture.home,
+              repository,
+              dbPath: fixture.dbPath,
+              baseDir: fixture.baseDir,
+              skipStart: true,
+            });
+            const startup = yield* reader.startup.classifyOnStart();
+            assert.deepStrictEqual(
+              startup.outcomes.map((item) => item.status),
+              ["repair-required"],
+            );
+          } else {
+            assert.isTrue(Exit.isSuccess(applyExit));
+          }
+
+          const operation = yield* reader.journal.findByRequest(PRIMARY_SESSION_ID, requestId);
+          assert.strictEqual(operation?.steps[0]?.state, "pending");
+          const claims = yield* reader.sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims
+            WHERE op_id = ${operation?.opId ?? ""}
+          `;
+          assert.deepStrictEqual(
+            [operation?.status, claims[0]?.count],
+            ["repair-required", 1],
+            failFinish ? "startup recovery" : "live settlement",
+          );
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

@@ -4737,4 +4737,141 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         assert.isTrue(provedHarness.dispatches.some((job) => job.op === "listLeftovers"));
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "settles explicit and worker-returned conflicts via observation at zero recorded steps while keeping pre-dispatch shortcuts (R-63)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Worker-returned conflict at step 0 observes disk: drift -> repair-required with claim kept; unchanged -> conflict with claim released.
+        for (const observedImage of ["drifted-0", "pre-0"] as const) {
+          const workerConflictHarness = yield* makeHarness();
+          yield* workerConflictHarness.executor.classifyOnStart();
+          const review = yield* issueReview(workerConflictHarness.reviews);
+          const result = yield* workerConflictHarness.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: review.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r63-worker-conflict-${observedImage}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  observer: {
+                    proveTargets: () => Effect.succeed([fakeProof()]),
+                    observeSteps: () => Effect.succeed([observedImage]),
+                  },
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () =>
+                        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "conflict" })),
+                    },
+                  ],
+                }),
+              ),
+          });
+          const claims = yield* workerConflictHarness.sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims
+            WHERE op_id = ${result.operation.opId}
+          `;
+          const expected =
+            observedImage === "pre-0"
+              ? { status: "conflict", claims: 0 }
+              : { status: "repair-required", claims: 1 };
+          assert.deepStrictEqual(
+            { status: result.operation.status, claims: claims[0]?.count ?? -1 },
+            expected,
+          );
+          assert.isTrue(workerConflictHarness.dispatches.some((job) => job.op === "listLeftovers"));
+        }
+
+        // 2. Explicit step conflict at step 0 observes disk: drift -> repair-required with claim kept; unchanged -> conflict with claim released.
+        for (const observedImage of ["drifted-0", "pre-0"] as const) {
+          const stepConflictHarness = yield* makeHarness();
+          yield* stepConflictHarness.executor.classifyOnStart();
+          const review = yield* issueReview(stepConflictHarness.reviews);
+          const result = yield* stepConflictHarness.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: review.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r63-step-conflict-${observedImage}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  observer: {
+                    proveTargets: () => Effect.succeed([fakeProof()]),
+                    observeSteps: () => Effect.succeed([observedImage]),
+                  },
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () => Effect.succeed({ kind: "conflict" as const, reason: "exists" }),
+                    },
+                  ],
+                }),
+              ),
+          });
+          const claims = yield* stepConflictHarness.sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims
+            WHERE op_id = ${result.operation.opId}
+          `;
+          const expected =
+            observedImage === "pre-0"
+              ? { status: "conflict", claims: 0 }
+              : { status: "repair-required", claims: 1 };
+          assert.deepStrictEqual(
+            { status: result.operation.status, claims: claims[0]?.count ?? -1 },
+            expected,
+          );
+          assert.isTrue(stepConflictHarness.dispatches.some((job) => job.op === "listLeftovers"));
+        }
+
+        // 3. Positively unsent pre-dispatch failures still settle conflict at step 0 with zero worker dispatches.
+        for (const reason of ["message-too-large", "invalid-job", "unsupported"] as const) {
+          const preDispatchHarness = yield* makeHarness();
+          yield* preDispatchHarness.executor.classifyOnStart();
+          const review = yield* issueReview(preDispatchHarness.reviews);
+          const result = yield* preDispatchHarness.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: review.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r63-predispatch-${reason}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () => Effect.fail(new Worker.SkillMutationWorkerError({ reason })),
+                    },
+                  ],
+                }),
+              ),
+          });
+          const claims = yield* preDispatchHarness.sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims
+            WHERE op_id = ${result.operation.opId}
+          `;
+          assert.deepStrictEqual(
+            {
+              status: result.operation.status,
+              claims: claims[0]?.count,
+              dispatches: preDispatchHarness.dispatches.map((job) => job.op),
+            },
+            { status: "conflict", claims: 0, dispatches: [] },
+          );
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

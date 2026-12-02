@@ -156,12 +156,7 @@ type AdmissionDecision =
   | { readonly kind: "joined"; readonly owner: ActiveOperationOwner }
   | { readonly kind: "started"; readonly owner: ActiveOperationOwner };
 
-const PRE_DISPATCH_WORKER_REASONS = new Set([
-  "message-too-large",
-  "invalid-job",
-  "unsupported",
-  "conflict",
-]);
+const PRE_DISPATCH_WORKER_REASONS = new Set(["message-too-large", "invalid-job", "unsupported"]);
 
 const REVIEW_ERROR_REASON: Record<
   Reviews.SkillOperationReviewError["reason"],
@@ -496,7 +491,7 @@ const make = Effect.gen(function* () {
             error.reason === "worker-lost" || error.reason === "result-undeliverable";
           if (PRE_DISPATCH_WORKER_REASONS.has(error.reason)) {
             failureStatus = yield* settlePrefixFailure(true);
-          } else if (isDeliveryLost && completedSteps === 0) {
+          } else if (error.reason === "conflict" || (isDeliveryLost && completedSteps === 0)) {
             failureStatus = yield* settlePrefixFailure(false);
           }
         }
@@ -506,7 +501,7 @@ const make = Effect.gen(function* () {
       const stepOutcome = stepResult.success;
       if (stepOutcome.kind !== "done") {
         const failureStatus: SkillOps.SkillOperationFinishedStatus =
-          stepOutcome.kind === "conflict" ? yield* settlePrefixFailure(true) : "repair-required";
+          stepOutcome.kind === "conflict" ? yield* settlePrefixFailure(false) : "repair-required";
         return yield* finishOperation(failureStatus, stepOutcome.reason);
       }
 
