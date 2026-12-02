@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
+set +a
 umask 077
+
+# Keep connection inputs as shell variables until the selected helper is launched.
+while IFS= read -r name; do
+  case "$name" in
+    PATH|HOME|TMPDIR|TERM|XDG_CONFIG_HOME|XDG_RUNTIME_DIR) ;;
+    *) export -n "$name" ;;
+  esac
+done < <(compgen -e)
+while IFS= read -r name; do
+  export -fn "$name"
+done < <(compgen -A function)
+export LC_ALL=C
 
 usage() {
   cat <<'USAGE'
@@ -9,8 +22,10 @@ Usage:
   ws-connect-backup.sh verify ARCHIVE (--identity-file FILE | --passphrase-file FILE)
   ws-connect-backup.sh restore ARCHIVE (--identity-file FILE | --passphrase-file FILE) [--force] [--purge-sessions]
 
-Backup and restore use WS_CONNECT_DATABASE_URL and WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE.
-Backup also requires WS_CONNECT_TEAM_HOST_ISSUER. Verify works without database settings.
+Backup uses WS_CONNECT_BACKUP_DATABASE_URL and WS_CONNECT_TEAM_HOST_ISSUER.
+Restore uses WS_CONNECT_RESTORE_DATABASE_URL. If set, WS_CONNECT_DATABASE_URL
+identifies the live database that restore must avoid. Both backup and restore use
+WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE. Verify works without database settings.
 Use psql and pg_dump for backup, or psql and pg_restore for restore, with the same
 PostgreSQL major version as the server. Verify reports the archive's PostgreSQL versions.
 Use an age recipient file for unattended backups and the matching identity file for recovery.
@@ -18,10 +33,11 @@ Passphrase mode requires expect and an owner-only regular file containing one pa
 of up to 512 bytes.
 Put all options before -- when passing an archive name that starts with a dash.
 
-Stop the relay before restoring into an empty database and keep it stopped until restore succeeds.
---force permits replacing an existing signing key.
-Use --purge-sessions after an incident or when restoring an older snapshot that may revive sessions.
-Older snapshots can also re-enable disabled accounts or bring back old passwords.
+Restore into an empty quarantine database owned by a non-superuser maintenance
+login. Revoke CONNECT from PUBLIC and all other serving logins. Use a separate
+private signing key directory and keep the quarantine offline after restore.
+--force permits replacing its existing signing key. Restored authority is always
+revoked. --purge-sessions is accepted for compatibility.
 USAGE
 }
 
@@ -53,7 +69,6 @@ recipient_file=
 identity_file=
 passphrase_file=
 force=false
-purge=false
 parse_options=true
 while (( $# > 0 )); do
   if [[ "$parse_options" == true ]]; then
@@ -84,7 +99,7 @@ while (( $# > 0 )); do
         ;;
       --force|--purge-sessions)
         [[ "$operation" == restore ]] || die "$1 is for restore."
-        if [[ "$1" == --force ]]; then force=true; else purge=true; fi
+        if [[ "$1" == --force ]]; then force=true; fi
         shift
         continue
         ;;
@@ -108,7 +123,7 @@ else
   [[ -n "$age_key_file" && -f "$age_key_file" ]] || die "Supply an age key file or a passphrase file."
 fi
 
-for tool in age node tar; do
+for tool in age node tar df; do
   command -v "$tool" >/dev/null || die "Missing required tool: $tool."
 done
 if [[ "$operation" != verify ]]; then
@@ -136,8 +151,29 @@ run_child() {
   return "$child_status"
 }
 
+backup_command() {
+  case "$1" in
+    backup)
+      export WS_CONNECT_BACKUP_DATABASE_URL WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE
+      export WS_CONNECT_TEAM_HOST_ISSUER WS_CONNECT_HOST WS_CONNECT_PORT WS_CONNECT_TRUSTED_PROXY_IP
+      ;;
+    restore)
+      export WS_CONNECT_RESTORE_DATABASE_URL WS_CONNECT_DATABASE_URL
+      export WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE WS_CONNECT_VAULT_KEY_FILE
+      ;;
+    check-postgres)
+      if [[ "$2" == backup ]]; then
+        export WS_CONNECT_BACKUP_DATABASE_URL
+      else
+        export WS_CONNECT_RESTORE_DATABASE_URL WS_CONNECT_DATABASE_URL
+      fi
+      ;;
+  esac
+  exec node "$helper" "$@"
+}
+
 backup_helper() {
-  run_child node "$helper" "$@"
+  run_child backup_command "$@"
 }
 
 cleanup() {
@@ -157,7 +193,9 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-tmp_root=${TMPDIR:-/tmp}
+default_tmp_root=/tmp
+if [[ "$OSTYPE" == darwin* ]]; then default_tmp_root=/private/tmp; fi
+tmp_root=${TMPDIR:-$default_tmp_root}
 [[ "$tmp_root" != -* ]] || die "TMPDIR must not start with a dash."
 tmp_root=$(absolute_path "$tmp_root")
 if [[ -n "$passphrase_file" ]]; then
@@ -178,22 +216,33 @@ fi
 if [[ "$operation" != verify ]]; then
   backup_helper check-postgres "$operation"
 fi
-work=$(mktemp -d "$tmp_root/ws-connect-backup.XXXXXXXX")
+work=$(backup_command make-work "$tmp_root")
+[[ -n "$work" ]] || die "Could not create a private temporary work directory."
+export TMPDIR="$work"
 
 age_with_passphrase() {
   WS_CONNECT_BACKUP_AGE_FLAG=$1 \
     WS_CONNECT_BACKUP_AGE_INPUT=$2 \
     WS_CONNECT_BACKUP_AGE_OUTPUT=$3 \
-    run_child expect -N -n /dev/fd/3 \
-      < <(node "$helper" read-passphrase "$passphrase_file") 2>/dev/null 3<<'EXPECT'
+    WS_CONNECT_BACKUP_PASSPHRASE_FILE=$passphrase_file \
+    run_child expect -N -n /dev/fd/3 </dev/null 2>/dev/null 3<<'EXPECT'
 log_user 0
-fconfigure stdin -encoding utf-8 -translation lf
-set passphrase [read stdin]
-if {$passphrase eq ""} {exit 1}
+file lstat $env(WS_CONNECT_BACKUP_PASSPHRASE_FILE) info
+if {$info(type) ne "file" || ($info(mode) & 077) != 0 || $info(size) > 514} {exit 1}
+set credential [open $env(WS_CONNECT_BACKUP_PASSPHRASE_FILE) r]
+fconfigure $credential -encoding utf-8 -translation lf
+set passphrase [read $credential 515]
+close $credential
+regsub {\r?\n$} $passphrase {} passphrase
+if {$passphrase eq "" || [regexp {[[:cntrl:]]} $passphrase]} {exit 1}
 
 set stty_init "-echo"
 set flag $env(WS_CONNECT_BACKUP_AGE_FLAG)
-spawn -noecho age $flag --output $env(WS_CONNECT_BACKUP_AGE_OUTPUT) -- $env(WS_CONNECT_BACKUP_AGE_INPUT)
+set input $env(WS_CONNECT_BACKUP_AGE_INPUT)
+set output $env(WS_CONNECT_BACKUP_AGE_OUTPUT)
+unset env(WS_CONNECT_BACKUP_AGE_FLAG) env(WS_CONNECT_BACKUP_AGE_INPUT) env(WS_CONNECT_BACKUP_AGE_OUTPUT)
+unset env(WS_CONNECT_BACKUP_PASSPHRASE_FILE)
+spawn -noecho age $flag --output $output -- $input
 set age_pid [exp_pid]
 trap {
   catch {exec kill -TERM $age_pid}
@@ -237,10 +286,10 @@ encrypt_archive() {
 
 check_archive_members() {
   local payload=$1 listing="$work/member-list"
-  run_child env LC_ALL=C tar -tzf "$payload" >"$listing" 2>/dev/null || die "Invalid backup archive."
+  run_child tar -tzf "$payload" >"$listing" 2>/dev/null || die "Invalid backup archive."
   [[ "$(LC_ALL=C sort "$listing")" == $'config.env\ndatabase.pgdump\nmanifest.json\nsigning-key.pem' ]] ||
     die "A backup archive must contain exactly four regular members."
-  run_child env LC_ALL=C tar -tvzf "$payload" >"$listing" 2>/dev/null || die "Invalid backup archive."
+  run_child tar -tvzf "$payload" >"$listing" 2>/dev/null || die "Invalid backup archive."
   [[ "$(cut -c1 "$listing" | tr -d '\n')" == ---- ]] ||
     die "A backup archive must contain exactly four regular members."
   COPYFILE_DISABLE=1 run_child tar -xzf "$payload" --no-same-owner --no-same-permissions --no-acls --no-xattrs \
@@ -283,6 +332,6 @@ case "$operation" in
     stage=$(mktemp -d "$key_parent/.ws-connect-key.XXXXXXXX") ||
       die "Could not create a private signing key staging directory."
     decrypt_and_check_members
-    backup_helper restore "$work" "$stage/signing-key.pem" "$force" "$purge"
+    backup_helper restore "$work" "$stage/signing-key.pem" "$force"
     ;;
 esac

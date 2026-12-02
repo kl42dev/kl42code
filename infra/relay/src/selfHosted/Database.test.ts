@@ -877,7 +877,7 @@ if (nativePostgresPort !== undefined) {
           cwd: relayRoot,
           env: {
             ...offlineEnvironment,
-            WS_CONNECT_DATABASE_URL: databaseUrl,
+            WS_CONNECT_BACKUP_DATABASE_URL: databaseUrl,
             WS_CONNECT_TEAM_HOST_ISSUER: "https://relay.example.test",
             WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: signer,
           },
