@@ -11,7 +11,12 @@ import {
   openSkillTreeNative,
   type SkillTreeNative,
 } from "../skills/skillTreeNative.ts";
-import { MediaFileOpenError, openCheckedDirectory, type OpenMediaFileGuard } from "./MediaFile.ts";
+import {
+  MediaFileKernelPlatform,
+  MediaFileOpenError,
+  openCheckedDirectory,
+  type OpenMediaFileGuard,
+} from "./MediaFile.ts";
 
 const errnoCodeOf = (cause: unknown): string | undefined =>
   cause instanceof Error && "code" in cause && typeof cause.code === "string"
@@ -240,6 +245,61 @@ export const createExclusiveFileInCheckedDirectory = Effect.fn(
     },
   );
   return outcome.status === "ok" ? { status: outcome.value } : outcome;
+});
+
+/** Stats a leaf entry without following symlinks relative to a held, proved parent directory descriptor. */
+export const statInCheckedDirectory = Effect.fn("statInCheckedDirectory")(function* (
+  canonicalPath: string,
+  options: { readonly guard?: OpenMediaFileGuard | undefined } = {},
+) {
+  if (options.guard !== undefined && options.guard.isProtectedCanonicalPath(canonicalPath)) {
+    return { status: "refused" } as const;
+  }
+  const platform = yield* MediaFileKernelPlatform;
+  const architecture = HostProcess.Architecture.defaultValue();
+  if (platform === "win32") return { status: "unsupported" } as const;
+
+  const parentPath = NodePath.dirname(canonicalPath);
+  if (parentPath === canonicalPath) {
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const rootDir = yield* openCheckedDirectory(canonicalPath, { guard: options.guard });
+        if (rootDir === null) return { status: "refused" } as const;
+        return {
+          status: "ok",
+          stat: {
+            kind: "directory" as const,
+            size: rootDir.info.size,
+            dev: rootDir.info.dev,
+            ino: rootDir.info.ino,
+            mtime: rootDir.info.mtimeNs,
+          },
+        } as const;
+      }),
+    );
+  }
+
+  const leafName = NodePath.basename(canonicalPath);
+  if (!isSafeLeafName(leafName)) return { status: "refused" } as const;
+
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const parent = yield* openCheckedDirectory(parentPath, { guard: options.guard });
+      if (parent === null) return { status: "refused" } as const;
+      return yield* Effect.try({
+        try: () => {
+          const ran = runWithSkillTreeNative(platform, architecture, (native) => {
+            const stat = native.statAt(parent.handle.fd, leafName);
+            if (stat === null) return { status: "missing" } as const;
+            if (stat.kind === "link") return { status: "refused" } as const;
+            return { status: "ok", stat } as const;
+          });
+          return ran.status === "unsupported" ? ran : ran.value;
+        },
+        catch: (cause) => new MediaFileOpenError({ path: canonicalPath, cause }),
+      });
+    }),
+  );
 });
 
 /** Unlinks a file or empty directory relative to a held, proved parent directory descriptor. */

@@ -84,6 +84,14 @@ const isRefusedOpenErrno = (code: string | undefined): boolean =>
 const isPermissionErrno = (code: string | undefined): boolean =>
   code === "EACCES" || code === "EPERM";
 
+// Platforms with a descriptor proof: Darwin (O_NOFOLLOW_ANY), Linux/Android (O_NOFOLLOW + /proc/self/fd),
+// and Windows (pathname/lstat fallback). Every other platform fails closed.
+const isSupportedKernelPlatform = (platform: NodeJS.Platform): boolean =>
+  platform === "darwin" || platform === "linux" || platform === "android" || platform === "win32";
+
+const usesProcFdReadback = (platform: NodeJS.Platform): boolean =>
+  platform === "linux" || platform === "android";
+
 // macOS XNU rejects O_NOFOLLOW | O_NOFOLLOW_ANY with EINVAL; O_NOFOLLOW_ANY rejects both leaf and ancestor links.
 const noFollowFlagsForPlatform = (platform: NodeJS.Platform): number =>
   (platform === "darwin" ? DARWIN_O_NOFOLLOW_ANY : (NodeFS.constants.O_NOFOLLOW ?? 0)) |
@@ -123,7 +131,10 @@ const verifyOpenedDescriptor = async (
 ): Promise<OpenMediaFile | null> => {
   let accepted = false;
   try {
-    if (platform === "linux") {
+    if (!isSupportedKernelPlatform(platform)) {
+      return null;
+    }
+    if (usesProcFdReadback(platform)) {
       let procTarget: string;
       try {
         procTarget = await NodeFSP.readlink(`/proc/self/fd/${handle.fd}`);
@@ -168,6 +179,9 @@ export const openMediaFile = Effect.fn("openMediaFile")(function* (
     return null;
   }
   const platform = yield* MediaFileKernelPlatform;
+  if (!isSupportedKernelPlatform(platform)) {
+    return null;
+  }
   return yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: async (): Promise<OpenMediaFile | null> => {
@@ -198,6 +212,9 @@ export const openCheckedDirectory = Effect.fn("openCheckedDirectory")(function* 
     return null;
   }
   const platform = yield* MediaFileKernelPlatform;
+  if (!isSupportedKernelPlatform(platform)) {
+    return null;
+  }
   return yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: async (): Promise<OpenMediaFile | null> => {
@@ -260,6 +277,9 @@ export const openWritableMediaFile = Effect.fn("openWritableMediaFile")(function
     return null;
   }
   const platform = yield* MediaFileKernelPlatform;
+  if (!isSupportedKernelPlatform(platform)) {
+    return null;
+  }
   return yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: async (): Promise<OpenWritableMediaFile | null> => {

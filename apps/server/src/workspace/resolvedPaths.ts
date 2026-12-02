@@ -45,14 +45,24 @@ export const realPathThroughExisting = Effect.fn("ResolvedPaths.realPathThroughE
   },
 );
 
+const isAscii = (value: string): boolean => {
+  for (let index = 0; index < value.length; index += 1) {
+    if (value.charCodeAt(index) > 0x7f) return false;
+  }
+  return true;
+};
+
+const foldPathCaseAndNfc = (value: string): string =>
+  (isAscii(value) ? value : value.normalize("NFC")).toLowerCase();
+
 export function isWithinExactRoot(
   path: Path.Path,
   candidate: string,
   root: string,
   foldCaseAndNfc = false,
 ): boolean {
-  const lhs = foldCaseAndNfc ? candidate.normalize("NFC").toLowerCase() : candidate;
-  const rhs = foldCaseAndNfc ? root.normalize("NFC").toLowerCase() : root;
+  const lhs = foldCaseAndNfc ? foldPathCaseAndNfc(candidate) : candidate;
+  const rhs = foldCaseAndNfc ? foldPathCaseAndNfc(root) : root;
   return lhs === rhs || lhs.startsWith(rhs.endsWith(path.sep) ? rhs : rhs + path.sep);
 }
 

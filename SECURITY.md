@@ -91,26 +91,37 @@ outcome, size and time checks before it can confirm cancellation.
     `/dev/fd` and Linux `/proc/self/fd`, `/proc/thread-self/fd`), whether
     directly, via symlinks, or by racing a workspace path between check and
     open. Known limits of this boundary:
-    - **Names, not link aliases:** protection is enforced on canonical names and
-      kernel no-follow descriptors (Darwin `O_NOFOLLOW_ANY`; Linux `O_NOFOLLOW`
-      with exact `/proc/self/fd/<fd>` verification), with directory mutations
-      bound to held, proved parent descriptors. Hard-link aliases to protected
-      files require already being able to name and link them (the same-OS-user
-      P3 class) and are not scanned by inode. Ordinary hard-linked workspace
-      files remain allowed; HTML page renders retain their single-link rule.
-    - **Listing and search by directory:** directory browse, listing, search,
-      folder scans, and preview revision stats refuse protected roots as
-      missing, omit protected child directories, and pass Git exclude pathspecs
-      where protected roots lie beneath a search root; they do not perform
-      per-member descriptor proofs or post-hoc result filtering.
+    - **Names, case/normalization, and link aliases:** protection is enforced on
+      canonical names and kernel no-follow descriptors (Darwin `O_NOFOLLOW_ANY`;
+      Linux and Android `O_NOFOLLOW` with exact `/proc/self/fd/<fd>` read-back),
+      with directory mutations and non-openable metadata/classification stats
+      bound to held, proved parent descriptors. On Darwin and Windows,
+      protected-name matching always folds case and normalizes to NFC regardless
+      of caller spelling; a case-variant sibling on a case-sensitive APFS volume
+      is intentionally over-protected. Hard-link aliases to protected files
+      require already being able to name and link them (the same-OS-user P3
+      class) and are not scanned by inode. Ordinary hard-linked workspace files
+      remain allowed; HTML page renders retain their single-link rule.
+    - **Listing and search:** directory browse, listing, folder scans, and
+      preview revision stats refuse protected roots as missing and omit
+      protected child directories. Workspace path and content search check every
+      result against the protected-path view before it leaves the index service;
+      that result check is the guarantee regardless of `.gitignore` or `.ignore`
+      rules. The native search index is used only while every protected root
+      beneath the search root is ignored by the index's own rules (checked at
+      creation and at every refresh); otherwise name search falls back to a
+      pruning scan and content search falls back to Git grep with exclude
+      pathspecs (or reports content search unavailable in a non-Git workspace).
     - **Git operations:** Git's own reads of a work tree are outside the
       descriptor proof (working-tree diff expansion uses it). When a protected
-      root lies inside a registered work tree, review preview's temporary index
-      and checkpoint staging pass Git exclude pathspecs for protected roots
-      beneath that work tree.
-    - **Windows unqualified:** Windows retains pathname and stat fallback checks
-      and is not qualified for the POSIX no-follow descriptor or held-parent
-      guarantees.
+      root lies inside a registered work tree, review preview's temporary index,
+      checkpoint staging, stage-all commits (`prepareCommitContext` / `commit`),
+      and commit-message staged patches pass Git exclude pathspecs for protected
+      roots beneath that work tree.
+    - **Windows and unsupported platforms:** Windows retains pathname and stat
+      fallback checks and is not qualified for the POSIX no-follow descriptor or
+      held-parent guarantees. Non-Windows platforms without a descriptor proof
+      fail closed on checked opens.
 
 ## Intended, not vulnerabilities
 

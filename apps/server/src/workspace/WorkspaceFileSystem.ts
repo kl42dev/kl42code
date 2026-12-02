@@ -22,7 +22,10 @@ import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 
-import { createExclusiveFileInCheckedDirectory } from "../assets/CheckedDirectory.ts";
+import {
+  createExclusiveFileInCheckedDirectory,
+  statInCheckedDirectory,
+} from "../assets/CheckedDirectory.ts";
 import { openMediaFile, openWritableMediaFile, readMediaFileHeader } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
@@ -199,23 +202,37 @@ export const make = Effect.gen(function* () {
       return null;
     }
 
-    const inspectNonOpenedEntry = async (
-      allowRegularFile: boolean,
-    ): Promise<FilesystemEntryMetadata | null> => {
-      try {
-        if ((await NodeFSP.realpath(canonicalPath)) !== canonicalPath) return null;
-        if (guard.isProtectedCanonicalPath(canonicalPath)) return null;
-        const stat = await NodeFSP.lstat(canonicalPath, { bigint: true });
-        if (stat.isSymbolicLink()) return null;
-        if (stat.isDirectory()) return { kind: "directory" };
-        if (stat.isFile()) {
-          return allowRegularFile ? { kind: "file", byteLength: Number(stat.size) } : null;
+    const inspectNonOpenedEntry = Effect.fnUntraced(function* (allowRegularFile: boolean) {
+      const checked = yield* statInCheckedDirectory(canonicalPath, { guard }).pipe(
+        Effect.orElseSucceed(() => ({ status: "refused" }) as const),
+      );
+      if (checked.status === "ok") {
+        if (checked.stat.kind === "directory") return { kind: "directory" as const };
+        if (checked.stat.kind === "file") {
+          return allowRegularFile
+            ? ({ kind: "file", byteLength: Number(checked.stat.size) } as const)
+            : null;
         }
-        return { kind: "other" };
-      } catch {
-        return null;
+        return { kind: "other" as const };
       }
-    };
+      if (checked.status !== "unsupported") return null;
+
+      return yield* Effect.promise(async (): Promise<FilesystemEntryMetadata | null> => {
+        try {
+          if ((await NodeFSP.realpath(canonicalPath)) !== canonicalPath) return null;
+          if (guard.isProtectedCanonicalPath(canonicalPath)) return null;
+          const stat = await NodeFSP.lstat(canonicalPath, { bigint: true });
+          if (stat.isSymbolicLink()) return null;
+          if (stat.isDirectory()) return { kind: "directory" };
+          if (stat.isFile()) {
+            return allowRegularFile ? { kind: "file", byteLength: Number(stat.size) } : null;
+          }
+          return { kind: "other" };
+        } catch {
+          return null;
+        }
+      });
+    });
 
     const wantsMime = path.extname(expandedPath) === "";
     return yield* Effect.scoped(
@@ -227,13 +244,13 @@ export const make = Effect.gen(function* () {
               ? (openedResult.failure.cause as { code?: unknown }).code
               : undefined;
           if (code === "EACCES" || code === "EPERM") {
-            return yield* Effect.promise(() => inspectNonOpenedEntry(true));
+            return yield* inspectNonOpenedEntry(true);
           }
           return null;
         }
         const opened = openedResult.success;
         if (opened === null) {
-          return yield* Effect.promise(() => inspectNonOpenedEntry(false));
+          return yield* inspectNonOpenedEntry(false);
         }
         const byteLength = Number(opened.info.size);
         let mimeType: string | undefined;
@@ -291,6 +308,35 @@ export const make = Effect.gen(function* () {
     }
   };
 
+  const isProtectedOrDanglingTarget = Effect.fnUntraced(function* (candidatePath: string) {
+    if (yield* guard.isProtectedPath(candidatePath)) return true;
+    let cursor = candidatePath;
+    for (let hops = 0; hops < 40; hops += 1) {
+      const next = yield* Effect.promise(async () => {
+        const tail: Array<string> = [];
+        let ancestor = cursor;
+        for (;;) {
+          const stat = await NodeFSP.lstat(ancestor).catch(() => null);
+          if (stat !== null) {
+            if (!stat.isSymbolicLink()) return null;
+            const linkTarget = await NodeFSP.readlink(ancestor).catch(() => null);
+            if (linkTarget === null) return null;
+            const resolvedLink = path.resolve(path.dirname(ancestor), linkTarget);
+            return tail.length === 0 ? resolvedLink : path.join(resolvedLink, ...tail);
+          }
+          const parent = path.dirname(ancestor);
+          if (parent === ancestor) return null;
+          tail.unshift(path.basename(ancestor));
+          ancestor = parent;
+        }
+      });
+      if (next === null) return false;
+      cursor = next;
+      if (yield* guard.isProtectedPath(cursor)) return true;
+    }
+    return false;
+  });
+
   /**
    * Workspace-relative paths must stay inside the root, symlinks included. An
    * absolute or `~/` path reads a host file in place, such as a report an agent
@@ -335,7 +381,10 @@ export const make = Effect.gen(function* () {
           (error) => (error.cause as NodeJS.ErrnoException).code === "ENOENT",
           (error) =>
             Effect.gen(function* () {
-              if (!isNetworkPath(absolutePath) && (yield* guard.isProtectedPath(absolutePath))) {
+              if (
+                !isNetworkPath(absolutePath) &&
+                (yield* isProtectedOrDanglingTarget(absolutePath))
+              ) {
                 return input.allowMissing === true
                   ? null
                   : yield* new WorkspacePaths.WorkspacePathOutsideRootError({
@@ -428,7 +477,36 @@ export const make = Effect.gen(function* () {
           operation: "realpath-target",
           cause,
         }),
-    });
+    }).pipe(
+      Effect.catchIf(
+        (error) => (error.cause as NodeJS.ErrnoException).code === "ENOENT",
+        (error) =>
+          Effect.gen(function* () {
+            if (yield* isProtectedOrDanglingTarget(target.absolutePath)) {
+              if (input.allowMissing === true) {
+                return { protectedMissing: true as const };
+              }
+              return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+              });
+            }
+            return yield* error;
+          }),
+      ),
+    );
+    if ("protectedMissing" in resolved) {
+      return { relativePath: target.relativePath, realTargetPath: null };
+    }
+    if (guard.isProtectedCanonicalPath(resolved.realTargetPath)) {
+      if (input.allowMissing === true) {
+        return { relativePath: target.relativePath, realTargetPath: null };
+      }
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    }
     if (!isInsideRealRoot(realWorkspaceRoot, resolved.realTargetPath)) {
       return yield* new WorkspaceFilePathEscapeError({
         workspaceRoot: input.cwd,
@@ -487,16 +565,24 @@ export const make = Effect.gen(function* () {
         );
         if (opened === "absent") return absentResult;
         if (opened === null) {
-          const nonFile = yield* Effect.promise(async () => {
-            try {
-              if ((await NodeFSP.realpath(realTargetPath)) !== realTargetPath) return false;
-              if (guard.isProtectedCanonicalPath(realTargetPath)) return false;
-              const stat = await NodeFSP.lstat(realTargetPath, { bigint: true });
-              return !stat.isFile() && !stat.isSymbolicLink();
-            } catch {
-              return false;
-            }
-          });
+          const checked = yield* statInCheckedDirectory(realTargetPath, { guard }).pipe(
+            Effect.orElseSucceed(() => ({ status: "refused" }) as const),
+          );
+          const nonFile =
+            checked.status === "ok"
+              ? checked.stat.kind !== "file"
+              : checked.status === "unsupported"
+                ? yield* Effect.promise(async () => {
+                    try {
+                      if ((await NodeFSP.realpath(realTargetPath)) !== realTargetPath) return false;
+                      if (guard.isProtectedCanonicalPath(realTargetPath)) return false;
+                      const stat = await NodeFSP.lstat(realTargetPath, { bigint: true });
+                      return !stat.isFile() && !stat.isSymbolicLink();
+                    } catch {
+                      return false;
+                    }
+                  })
+                : false;
           if (nonFile) {
             return yield* new WorkspacePathNotFileError({
               workspaceRoot: input.cwd,

@@ -718,7 +718,9 @@ it.effect("a failed file write keeps the value, so the request can retry", () =>
           const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
           const name = ref.slice("secret-ref:".length);
           // A non-empty directory where the partial file goes makes the write fail.
-          const partial = path.join(fixture.stateDir, "secret-request-files", `${name}.partial`);
+          const filesDir = path.join(fixture.stateDir, "secret-request-files");
+          yield* fs.makeDirectory(filesDir, { recursive: true, mode: 0o700 });
+          const partial = path.join(filesDir, `${name}.partial`);
           yield* fs.makeDirectory(path.join(partial, "block"), { recursive: true });
           const failed = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
           assert.equal(failed.reason, "store_failed");
@@ -729,6 +731,53 @@ it.effect("a failed file write keeps the value, so the request can retry", () =>
       { delivery: "file", directory, serverConfig },
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "refuses a group- or world-writable delivery directory with an actionable error and never tightens it",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-unsafe-dir-");
+      const directory = serverConfig.secretsDir;
+      const filesDir = path.join(fixture.stateDir, "secret-request-files");
+      yield* fs.makeDirectory(filesDir, { recursive: true });
+      yield* Effect.promise(() => NodeFSP.chmod(filesDir, 0o775));
+
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            yield* service.answer({
+              threadId,
+              turnItemId,
+              answer: { type: "save", secret: "cf_token" },
+            });
+            const saveError = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
+            assert.equal(saveError.reason, "store_failed");
+            assert.include(saveError.message, filesDir);
+            assert.match(saveError.message, /owned by the current user/i);
+            assert.match(saveError.message, /not writable by group or others/i);
+
+            const pastedError = yield* service
+              .savePasted({
+                threadId,
+                requestNamespace: "mcp",
+                requestKey: "req-unsafe-dir",
+                value: "pasted_token",
+              })
+              .pipe(Effect.flip);
+            assert.equal(pastedError.reason, "store_failed");
+            assert.include(pastedError.message, filesDir);
+            assert.match(pastedError.message, /owned by the current user/i);
+            assert.match(pastedError.message, /not writable by group or others/i);
+          }),
+        { delivery: "file", directory, serverConfig },
+      );
+
+      // The refusal must never silently tighten a directory someone else could write.
+      assert.equal((yield* Effect.promise(() => NodeFSP.stat(filesDir))).mode & 0o777, 0o775);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("a file is not delivered while its stored copy cannot be removed", () =>
@@ -999,25 +1048,30 @@ it.effect(
             assert.equal(yield* fs.readFileString(deliveredPasted), "legacy-pasted-token");
             assert.isFalse(yield* fs.exists(path.join(relocatedDir, pastedName)));
 
-            // Advance clock past TTL inside the running service (before any sweep runs):
-            // expired legacy file must NOT be honored.
-            yield* TestClock.setTime(BASE_TEST_TIME_MS + SECRET_FILE_TTL_MS + 1);
+            // Expire the legacy file's mtime inside the running service (without advancing the
+            // hourly sweep timer): expired legacy file must NOT be honored.
+            const expiredTimeSec = (BASE_TEST_TIME_MS - SECRET_FILE_TTL_MS - 5000) / 1000;
+            NodeFS.utimesSync(legacySavedPath, expiredTimeSec, expiredTimeSec);
             const expiredRetry = yield* service
               .saveToFile({ threadId, turnItemId })
               .pipe(Effect.flip);
             assert.equal(expiredRetry.reason, "ref_unavailable");
-            yield* TestClock.setTime(BASE_TEST_TIME_MS);
           }),
         { delivery: "file", directory: legacySecretsDir, serverConfig },
       );
 
       // Expired legacy files are never returned; savePasted writes fresh to relocated dir.
-      const expiredTimeSec = (BASE_TEST_TIME_MS - SECRET_FILE_TTL_MS - 5000) / 1000;
-      NodeFS.utimesSync(legacySavedPath, expiredTimeSec, expiredTimeSec);
-      NodeFS.utimesSync(legacyPastedPath, expiredTimeSec, expiredTimeSec);
       yield* withService(
         ({ service }) =>
           Effect.gen(function* () {
+            const expiredTimeSec = (BASE_TEST_TIME_MS - SECRET_FILE_TTL_MS - 5000) / 1000;
+            NodeFS.writeFileSync(legacySavedPath, "legacy-saved-token", { mode: 0o600 });
+            NodeFS.chmodSync(legacySavedPath, 0o600);
+            NodeFS.utimesSync(legacySavedPath, expiredTimeSec, expiredTimeSec);
+            NodeFS.writeFileSync(legacyPastedPath, "legacy-pasted-token", { mode: 0o600 });
+            NodeFS.chmodSync(legacyPastedPath, 0o600);
+            NodeFS.utimesSync(legacyPastedPath, expiredTimeSec, expiredTimeSec);
+
             const failed = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
             assert.equal(failed.reason, "ref_unavailable");
 

@@ -36,7 +36,7 @@ import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@t3tools/share
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
 import {
-  makeServerInternalPathGuardForDirs,
+  makeServerInternalPathGuardForConfig,
   type ServerInternalPathGuard,
 } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
@@ -664,11 +664,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const vcsProcess = yield* VcsProcess.VcsProcess;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const internalPathGuard = Option.isSome(serverConfig)
-    ? yield* makeServerInternalPathGuardForDirs({
-        baseDir: serverConfig.value.baseDir,
-        stateDir: serverConfig.value.stateDir,
-        secretsDir: serverConfig.value.secretsDir,
-      })
+    ? yield* makeServerInternalPathGuardForConfig(serverConfig.value)
     : undefined;
   const canonicalCwd = yield* Effect.promise(() =>
     NodeFSP.realpath(cwd).catch(() => path.resolve(cwd)),

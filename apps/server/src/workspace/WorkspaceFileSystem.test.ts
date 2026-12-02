@@ -25,7 +25,12 @@ import { vi } from "vite-plus/test";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFSP>();
-  return { ...actual, realpath: vi.fn(actual.realpath), open: vi.fn(actual.open) };
+  return {
+    ...actual,
+    realpath: vi.fn(actual.realpath),
+    open: vi.fn(actual.open),
+    lstat: vi.fn(actual.lstat),
+  };
 });
 
 const injectShortReads = Effect.fn("injectShortReads")(function* (target: string) {
@@ -1103,7 +1108,8 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             exists: false,
           });
 
-          // Required reads return the same WorkspacePathOutsideRootError for existing and missing protected paths.
+          // Required reads return the same WorkspacePathOutsideRootError for existing and missing protected paths
+          // whether addressed by absolute path or relative to a root containing the protected directory.
           const existingRequired = yield* workspaceFileSystem
             .readFile({ cwd, relativePath: existingSecret })
             .pipe(Effect.flip);
@@ -1112,6 +1118,90 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             .pipe(Effect.flip);
           expect(existingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
           expect(missingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+          const relExistingRequired = yield* workspaceFileSystem
+            .readFile({ cwd: config.stateDir, relativePath: "secrets/existing.bin" })
+            .pipe(Effect.flip);
+          const relMissingRequired = yield* workspaceFileSystem
+            .readFile({ cwd: config.stateDir, relativePath: "secrets/missing.bin" })
+            .pipe(Effect.flip);
+          expect(relExistingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+          expect(relMissingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+          const relExistingOptional = yield* workspaceFileSystem.readFile({
+            cwd: config.stateDir,
+            relativePath: "secrets/existing.bin",
+            allowMissing: true,
+          });
+          const relMissingOptional = yield* workspaceFileSystem.readFile({
+            cwd: config.stateDir,
+            relativePath: "secrets/missing.bin",
+            allowMissing: true,
+          });
+          expect(relExistingOptional).toEqual({
+            relativePath: "secrets/existing.bin",
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+          expect(relMissingOptional).toEqual({
+            relativePath: "secrets/missing.bin",
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+
+          // Symlinks pointing to existing vs missing protected targets also answer identically.
+          yield* fileSystem.symlink(existingSecret, path.join(cwd, "link-existing-secret"));
+          yield* fileSystem.symlink(missingSecret, path.join(cwd, "link-missing-secret"));
+          const linkExistingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: "link-existing-secret" })
+            .pipe(Effect.flip);
+          const linkMissingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: "link-missing-secret" })
+            .pipe(Effect.flip);
+          expect(linkExistingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+          expect(linkMissingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+          const absLinkExistingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: path.join(cwd, "link-existing-secret") })
+            .pipe(Effect.flip);
+          const absLinkMissingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: path.join(cwd, "link-missing-secret") })
+            .pipe(Effect.flip);
+          expect(absLinkExistingRequired).toBeInstanceOf(
+            WorkspacePaths.WorkspacePathOutsideRootError,
+          );
+          expect(absLinkMissingRequired).toBeInstanceOf(
+            WorkspacePaths.WorkspacePathOutsideRootError,
+          );
+
+          const linkExistingOptional = yield* workspaceFileSystem.readFile({
+            cwd,
+            relativePath: "link-existing-secret",
+            allowMissing: true,
+          });
+          const linkMissingOptional = yield* workspaceFileSystem.readFile({
+            cwd,
+            relativePath: "link-missing-secret",
+            allowMissing: true,
+          });
+          expect(linkExistingOptional).toEqual({
+            relativePath: "link-existing-secret",
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+          expect(linkMissingOptional).toEqual({
+            relativePath: "link-missing-secret",
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
 
           // Relative containment failure does not leak the resolved host path in its message.
           const escapeError = yield* workspaceFileSystem
@@ -1273,6 +1363,72 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             (yield* Effect.promise(() => NodeFSP.stat(path.join(cwd, "src", "new")))).mode & 0o777;
           expect(srcMode).toBe(baselineMode);
           expect(nestedMode).toBe(baselineMode);
+        }),
+    );
+
+    it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
+      "blocks parent swap in getMetadata EACCES fallback via held proved parent statAt (P3-1)",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const subDir = path.join(cwd, "sub");
+          const parkedDir = path.join(cwd, "sub-parked");
+          const secretsDir = path.join(config.stateDir, "secrets");
+          yield* fileSystem.makeDirectory(subDir, { recursive: true });
+          yield* fileSystem.makeDirectory(secretsDir, { recursive: true });
+
+          const lockedFile = path.join(subDir, "locked.bin");
+          const protectedFile = path.join(secretsDir, "locked.bin");
+          yield* fileSystem.writeFileString(lockedFile, "0123456789");
+          yield* fileSystem.writeFileString(protectedFile, "X".repeat(4242));
+          const canonicalSubDir = yield* fileSystem.realPath(subDir);
+          const canonicalLockedFile = yield* fileSystem.realPath(lockedFile);
+          yield* Effect.promise(() => NodeFSP.chmod(lockedFile, 0o000));
+
+          const native = yield* Effect.promise(() =>
+            vi.importActual<typeof NodeFSP>("node:fs/promises"),
+          );
+          let swapped = false;
+          const doSwap = async () => {
+            if (swapped) return;
+            swapped = true;
+            await native.rename(subDir, parkedDir);
+            await native.symlink(secretsDir, subDir);
+          };
+          const lstatSpy = vi.mocked(NodeFSP.lstat).mockImplementation(async (target, ...rest) => {
+            if (String(target) === canonicalLockedFile) {
+              await doSwap();
+            }
+            return native.lstat(target, ...(rest as []));
+          });
+          const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+            if (String(target) === canonicalSubDir) {
+              await doSwap();
+            }
+            return native.open(target, ...rest);
+          });
+          const cleanup = Effect.suspend(() =>
+            Effect.gen(function* () {
+              lstatSpy.mockReset().mockImplementation(native.lstat);
+              openSpy.mockReset().mockImplementation(native.open);
+              if (swapped) {
+                yield* fileSystem.remove(subDir, { force: true }).pipe(Effect.ignore);
+                yield* fileSystem.rename(parkedDir, subDir).pipe(Effect.ignore);
+              }
+              yield* Effect.promise(() => NodeFSP.chmod(lockedFile, 0o600)).pipe(Effect.ignore);
+            }),
+          );
+
+          const metadata = yield* workspaceFileSystem
+            .getMetadata({ paths: [lockedFile] })
+            .pipe(Effect.ensuring(cleanup));
+
+          expect(swapped).toBe(true);
+          expect(metadata.entries).toEqual([null]);
         }),
     );
   });

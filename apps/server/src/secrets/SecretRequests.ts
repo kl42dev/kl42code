@@ -332,13 +332,15 @@ const fsyncDirectoryAsync = async (
   }
 };
 
+const isSecretRequestError = Schema.is(SecretRequestError);
+
 const ensureOwnerOnlyDirectoryAsync = async (
   directoryPath: string,
   platform: NodeJS.Platform,
 ): Promise<void> => {
   const probe = await probeDirectoryNotSymlink(directoryPath);
   if (probe === "symlink" || probe === "special_file" || probe === "unreadable") {
-    throw new Error(`Refusing unsafe secret files directory (${probe}): ${directoryPath}`);
+    throw new SecretRequestError({ reason: "store_failed", unsafeDirectory: directoryPath });
   }
   const created = probe === "absent";
   if (created) {
@@ -346,11 +348,15 @@ const ensureOwnerOnlyDirectoryAsync = async (
   }
   const verified = await NodeFSP.lstat(directoryPath, { bigint: true });
   if (verified.isSymbolicLink() || !verified.isDirectory()) {
-    throw new Error(`Secret files directory is not a genuine directory: ${directoryPath}`);
+    throw new SecretRequestError({ reason: "store_failed", unsafeDirectory: directoryPath });
   }
   const uid = currentPosixUid(platform);
   if (uid !== undefined && verified.uid !== uid) {
-    throw new Error(`Secret files directory is not owned by the current user: ${directoryPath}`);
+    throw new SecretRequestError({ reason: "store_failed", unsafeDirectory: directoryPath });
+  }
+  if (!created && platform !== "win32" && Number(verified.mode & 0o022n) !== 0) {
+    // Keep the refusal; never silently tighten a directory another user or group could write.
+    throw new SecretRequestError({ reason: "store_failed", unsafeDirectory: directoryPath });
   }
   if (platform !== "win32") {
     await NodeFSP.chmod(directoryPath, 0o700);
@@ -1114,7 +1120,10 @@ const make = Effect.gen(function* () {
             await ensureOwnerOnlyDirectoryAsync(dir, platform);
             await removeStalePartialIfRegularAsync(partial, platform);
           },
-          catch: (cause) => new SecretRequestError({ reason: "store_failed", cause }),
+          catch: (cause) =>
+            isSecretRequestError(cause)
+              ? cause
+              : new SecretRequestError({ reason: "store_failed", cause }),
         });
 
         let handle: NodeFSP.FileHandle | undefined;
@@ -1189,7 +1198,10 @@ const make = Effect.gen(function* () {
       );
       if (parentState === "absent") return undefined;
       if (parentState !== "ok") {
-        return yield* new SecretRequestError({ reason: "store_failed" });
+        return yield* new SecretRequestError({
+          reason: "store_failed",
+          unsafeDirectory: legacyFilesDir,
+        });
       }
       const legacyFile = path.join(legacyFilesDir, fileName);
       const probe = yield* Effect.promise(() =>
@@ -1212,7 +1224,10 @@ const make = Effect.gen(function* () {
         verifyManagedDirectoryAsync(filesDir, platform),
       );
       if (parentState === "unsafe") {
-        return yield* new SecretRequestError({ reason: "store_failed" });
+        return yield* new SecretRequestError({
+          reason: "store_failed",
+          unsafeDirectory: filesDir,
+        });
       }
       if (parentState === "absent") return false;
       const existing = yield* Effect.promise(() =>
@@ -1220,7 +1235,10 @@ const make = Effect.gen(function* () {
       );
       if (parentState === "needs_tighten") {
         if (existing.status === "absent") return false;
-        return yield* new SecretRequestError({ reason: "store_failed" });
+        return yield* new SecretRequestError({
+          reason: "store_failed",
+          unsafeDirectory: filesDir,
+        });
       }
       if (existing.status === "live") {
         yield* Effect.tryPromise({

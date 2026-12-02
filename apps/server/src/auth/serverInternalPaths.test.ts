@@ -779,3 +779,65 @@ it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "
       assert.equal(yield* fs.readFileString(path.join(parkedVictim, "keep.txt")), "local");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "uses /proc/self/fd read-back on android and fails closed on unsupported platforms (P3-2)",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-l2-platform-policy-" });
+      const file = path.join(root, "ordinary.txt");
+      yield* fs.writeFileString(file, "hello");
+      const canonicalFile = yield* Effect.promise(() => NodeFSP.realpath(file));
+      const canonicalRoot = yield* Effect.promise(() => NodeFSP.realpath(root));
+
+      // 1. android uses /proc/self/fd read-back (exact match accepts; mismatch refuses).
+      let readlinkResult: string | Error = canonicalFile;
+      let readlinkCalls = 0;
+      const readlinkSpy = vi.spyOn(NodeFSP, "readlink").mockImplementation((async (
+        target: string,
+      ) => {
+        if (target.startsWith("/proc/self/fd/")) {
+          readlinkCalls += 1;
+          if (readlinkResult instanceof Error) throw readlinkResult;
+          return readlinkResult;
+        }
+        throw Object.assign(new Error("unexpected readlink"), { code: "EINVAL" });
+      }) as typeof NodeFSP.readlink);
+
+      try {
+        const androidOk = yield* Effect.scoped(openMediaFile(canonicalFile)).pipe(
+          Effect.provideService(MediaFileKernelPlatform, "android"),
+        );
+        assert.isNotNull(androidOk);
+        assert.equal(readlinkCalls, 1);
+
+        readlinkResult = path.join(canonicalRoot, "swapped.txt");
+        const androidMismatch = yield* Effect.scoped(openMediaFile(canonicalFile)).pipe(
+          Effect.provideService(MediaFileKernelPlatform, "android"),
+        );
+        assert.isNull(androidMismatch);
+        assert.equal(readlinkCalls, 2);
+
+        // 2. Unsupported platforms (e.g., freebsd) fail closed across all checked opens.
+        assert.isNull(
+          yield* Effect.scoped(openMediaFile(canonicalFile)).pipe(
+            Effect.provideService(MediaFileKernelPlatform, "freebsd"),
+          ),
+        );
+        assert.isNull(
+          yield* Effect.scoped(openCheckedDirectory(canonicalRoot)).pipe(
+            Effect.provideService(MediaFileKernelPlatform, "freebsd"),
+          ),
+        );
+        assert.isNull(
+          yield* Effect.scoped(openWritableMediaFile(canonicalFile)).pipe(
+            Effect.provideService(MediaFileKernelPlatform, "freebsd"),
+          ),
+        );
+      } finally {
+        readlinkSpy.mockRestore();
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

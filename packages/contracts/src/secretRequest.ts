@@ -74,12 +74,17 @@ export class SecretRequestError extends Schema.TaggedError<SecretRequestError>()
     reason: SecretRequestFailureReason,
     /** The secret provider a `reference_unreadable` answer named. */
     provider: Schema.optionalKey(Schema.String),
+    /** A secret delivery directory refused because of ownership, symlink, or group/other write permissions. */
+    unsafeDirectory: Schema.optionalKey(Schema.String),
     cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {
   override get message(): string {
     if (this.reason === "reference_unreadable" && this.provider !== undefined) {
       return `Could not read the secret from the secret provider "${this.provider}". Unlock it and try again, or enter the value.`;
+    }
+    if (this.reason === "store_failed" && this.unsafeDirectory !== undefined) {
+      return `Refusing to use secret delivery directory "${this.unsafeDirectory}": it must be a directory owned by the current user and not writable by group or others.`;
     }
     return SECRET_REQUEST_FAILURE_MESSAGES[this.reason];
   }

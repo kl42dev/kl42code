@@ -9,7 +9,7 @@ import * as Schema from "effect/Schema";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { makeServerInternalPathGuardForDirs } from "../auth/serverInternalPaths.ts";
+import { makeServerInternalPathGuardForConfig } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 
 export class WorkspaceRootNotExistsError extends Schema.TaggedError<WorkspaceRootNotExistsError>()(
@@ -112,11 +112,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const internalPathGuard = Option.isSome(serverConfig)
-    ? yield* makeServerInternalPathGuardForDirs({
-        baseDir: serverConfig.value.baseDir,
-        stateDir: serverConfig.value.stateDir,
-        secretsDir: serverConfig.value.secretsDir,
-      })
+    ? yield* makeServerInternalPathGuardForConfig(serverConfig.value)
     : undefined;
 
   const statWorkspaceRoot = Effect.fn("WorkspacePaths.statWorkspaceRoot")(function* (
