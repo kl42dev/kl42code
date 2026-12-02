@@ -323,6 +323,10 @@ describe("SkillMutationWorker", () => {
             assert.strictEqual(copyErr.reason, "unsupported");
             assert.strictEqual(obsErr.reason, "unsupported");
             assert.strictEqual(listErr.reason, "unsupported");
+            assert.deepStrictEqual(
+              [copyErr.unsent, obsErr.unsent, listErr.unsent],
+              [true, true, true],
+            );
           }).pipe(
             Effect.provide(Layer.fresh(Worker.layer)),
             Effect.provideService(HostProcess.Platform, platform),
@@ -771,9 +775,10 @@ describe("SkillMutationWorker", () => {
             ...fx.proof("huge-meta"),
             extraBlob: "x".repeat(WorkerMain.SKILL_WORKER_MAX_METADATA_BYTES + 1),
           } as ProvedTarget;
-          assert.strictEqual(
-            (yield* Effect.flip(worker.observe(hugeMetaProof))).reason,
-            "message-too-large",
+          const hugeMetaError = yield* Effect.flip(worker.observe(hugeMetaProof));
+          assert.deepStrictEqual(
+            { reason: hugeMetaError.reason, unsent: hugeMetaError.unsent },
+            { reason: "message-too-large", unsent: true },
           );
           assert.strictEqual(
             (yield* Effect.flip(
@@ -1241,5 +1246,204 @@ describe("SkillMutationWorker", () => {
           assert.strictEqual(badParentSpawns, 0);
         }),
       ),
+  );
+
+  it.live(
+    "runs Setup creation, observation, and reversal methods in one reused child with umask 027",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const temp = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-worker-setup-" }),
+          );
+          const root = path.join(temp, "checkout");
+          const agents = path.join(root, ".agents");
+          const skills = path.join(agents, "skills");
+          const claude = path.join(root, ".claude");
+          const aliasPath = path.join(claude, "skills");
+          NodeFS.mkdirSync(root, { recursive: true });
+          const dir = (pathname: string) => {
+            const stat = NodeFS.lstatSync(pathname, { bigint: true });
+            return { path: pathname, identity: { dev: stat.dev, ino: stat.ino } };
+          };
+          const setupProof = (): ProvedSetupParents => ({
+            boundary: dir(root),
+            parents: [
+              NodeFS.existsSync(agents) ? dir(agents) : null,
+              NodeFS.existsSync(skills) ? dir(skills) : null,
+            ],
+            targetIdentity: SkillOperationTargetIdentity.make("setup-worker-target"),
+          });
+
+          const executable = yield* HostProcess.ExecutablePath;
+          const isExecutable = yield* HostProcess.IsExecutable;
+          const baseLaunch = Worker.resolveSkillMutationWorkerLaunch({ executable, isExecutable });
+          const events: Array<Worker.SkillMutationWorkerEvent> = [];
+
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const first = yield* worker.createSetupParent(setupProof(), [null, null]);
+            assert.isNotNull(first[0]);
+            assert.isNull(first[1]);
+            assert.strictEqual(NodeFS.lstatSync(agents).mode & 0o777, 0o750);
+
+            const second = yield* worker.createSetupParent(setupProof(), first);
+            assert.isNotNull(second[1]);
+            assert.strictEqual(NodeFS.lstatSync(skills).mode & 0o777, 0o750);
+
+            const claudeId = yield* worker.createSetupClaudeParent(setupProof(), second);
+            assert.strictEqual(NodeFS.lstatSync(claude).mode & 0o777, 0o750);
+
+            const alias = yield* worker.createSetupClaudeAlias(setupProof(), second, claudeId);
+            assert.strictEqual(alias.kind, "link");
+            assert.strictEqual(alias.target, "../.agents/skills");
+            assert.strictEqual(NodeFS.readlinkSync(aliasPath), "../.agents/skills");
+
+            const observed = yield* worker.observeSetup(setupProof(), { includeClaude: true });
+            assert.strictEqual(observed.agents.kind, "directory");
+            assert.strictEqual(observed.agentsSkills.kind, "directory");
+            assert.strictEqual(observed.claude.kind, "directory");
+            assert.strictEqual(observed.claudeSkills.kind, "link");
+
+            const sentinel = path.join(skills, "keep.txt");
+            NodeFS.writeFileSync(sentinel, "preserve");
+            const usedErr = yield* Effect.flip(
+              worker.removeSetupDirectory(setupProof(), "agents-skills", second[1]!),
+            );
+            assert.strictEqual(usedErr.reason, "conflict");
+            assert.strictEqual(NodeFS.readFileSync(sentinel, "utf8"), "preserve");
+            NodeFS.unlinkSync(sentinel);
+
+            assert.deepStrictEqual(
+              yield* worker.removeSetupClaudeAlias(setupProof(), claudeId, alias),
+              ABSENT,
+            );
+            assert.deepStrictEqual(
+              yield* worker.removeSetupDirectory(setupProof(), "claude", claudeId),
+              ABSENT,
+            );
+            assert.deepStrictEqual(
+              yield* worker.removeSetupDirectory(setupProof(), "agents-skills", second[1]!),
+              ABSENT,
+            );
+            assert.deepStrictEqual(
+              yield* worker.removeSetupDirectory(setupProof(), "agents", first[0]!),
+              ABSENT,
+            );
+
+            const afterRemoval = yield* worker.observeSetup(setupProof(), { includeClaude: true });
+            assert.deepStrictEqual(afterRemoval.agents, ABSENT);
+            assert.deepStrictEqual(afterRemoval.agentsSkills, ABSENT);
+            assert.deepStrictEqual(afterRemoval.claude, ABSENT);
+            assert.deepStrictEqual(afterRemoval.claudeSkills, ABSENT);
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () => ({
+                command: "/bin/sh",
+                args: [
+                  "-c",
+                  'umask 027 && exec "$@"',
+                  "sh",
+                  baseLaunch.command,
+                  ...baseLaunch.args,
+                ],
+                cwd: baseLaunch.cwd,
+                env: baseLaunch.env,
+              }),
+              onEvent: (event) => events.push(event),
+            }),
+          );
+
+          const spawns = events.filter((event) => event.type === "spawn");
+          const settled = events.filter((event) => event.type === "settled");
+          assert.lengthOf(spawns, 1);
+          assert.strictEqual(spawns[0]!.copyMaskProbes, 1);
+          assert.isTrue(settled.length >= 10);
+          for (const event of settled) {
+            assert.strictEqual(event.copyMaskProbes, 1);
+          }
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.live("rejects malformed Setup worker jobs before spawn and propagates child mask errors", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        if (!(yield* isPosixHost)) return;
+        const fx = yield* makeFixture();
+        const oversizedProof: ProvedSetupParents = {
+          boundary: { path: `/${"a".repeat(4_100)}`, identity: { dev: 1n, ino: 2n } },
+          parents: [null, null],
+          targetIdentity: SkillOperationTargetIdentity.make("setup-oversized"),
+        };
+
+        let spawns = 0;
+        yield* Effect.gen(function* () {
+          const worker = yield* Worker.SkillMutationWorker;
+          const tooLarge = yield* Effect.flip(
+            worker.createSetupParent(oversizedProof, [null, null]),
+          );
+          assert.strictEqual(tooLarge.reason, "message-too-large");
+          const invalidTarget = yield* Effect.flip(
+            worker.dispatch({
+              op: "removeSetupDirectory",
+              proof: fx.setupProof(),
+              target: "invalid" as "agents",
+              expected: { dev: 1n, ino: 2n },
+            }),
+          );
+          assert.strictEqual(invalidTarget.reason, "invalid-job");
+        }).pipe(
+          Effect.provide(Layer.fresh(Worker.layer)),
+          Effect.provideService(Worker.SkillMutationWorkerConfig, {
+            onEvent: (event) => {
+              if (event.type === "spawn") spawns += 1;
+            },
+          }),
+        );
+        assert.strictEqual(spawns, 0);
+
+        // When the child's umask probe fails at startup, Setup directory creation fails with io.
+        const executable = yield* HostProcess.ExecutablePath;
+        const isExecutable = yield* HostProcess.IsExecutable;
+        const baseLaunch = Worker.resolveSkillMutationWorkerLaunch({ executable, isExecutable });
+        const workerMainUrl = NodeURL.pathToFileURL(
+          fx.path.resolve(NodeURL.fileURLToPath(import.meta.url), "../skillMutationWorkerMain.ts"),
+        ).href;
+        yield* Effect.gen(function* () {
+          const worker = yield* Worker.SkillMutationWorker;
+          const neutralErr = yield* Effect.flip(
+            worker.createSetupParent({ ...fx.setupProof(), parents: [null, null] }, [null, null]),
+          );
+          assert.strictEqual(neutralErr.reason, "io");
+          const fullSetup = fx.setupProof();
+          const claudeErr = yield* Effect.flip(
+            worker.createSetupClaudeParent(fullSetup, [
+              fullSetup.parents[0]!.identity,
+              fullSetup.parents[1]!.identity,
+            ]),
+          );
+          assert.strictEqual(claudeErr.reason, "io");
+        }).pipe(
+          Effect.provide(Layer.fresh(Worker.layer)),
+          Effect.provideService(Worker.SkillMutationWorkerConfig, {
+            launch: () => ({
+              command: baseLaunch.command,
+              args: [
+                "--input-type=module",
+                "-e",
+                `const { runSkillMutationWorker } = await import(${JSON.stringify(workerMainUrl)}); await runSkillMutationWorker({ readCopyMask: () => { throw new Error("umask failed"); } });`,
+              ],
+              cwd: baseLaunch.cwd,
+              env: baseLaunch.env,
+            }),
+          }),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+    ),
   );
 });

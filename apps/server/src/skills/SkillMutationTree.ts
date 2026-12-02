@@ -59,7 +59,34 @@ type Entry =
       readonly kind: "file" | "directory" | "special";
       readonly identity: SkillTreeIdentity;
     };
-type SetupImage = readonly [SkillTreeIdentity | null, SkillTreeIdentity | null];
+export type SetupImage = readonly [SkillTreeIdentity | null, SkillTreeIdentity | null];
+export type SetupDirectoryTarget = "agents" | "agents-skills" | "claude";
+export type SetupDirectoryObservation =
+  | { readonly kind: "absent" }
+  | {
+      readonly kind: "directory";
+      readonly identity: SkillTreeIdentity;
+      readonly mode: number;
+      readonly empty: boolean;
+      readonly hasOtherEntries: boolean;
+    }
+  | {
+      readonly kind: "unexpected";
+      readonly entryKind: "file" | "link" | "special" | "cross-device" | "nested-repository";
+    };
+export type SetupAliasObservation =
+  | Entry
+  | {
+      readonly kind: "unexpected";
+      readonly entryKind: "cross-device";
+    };
+export type SetupObservation = {
+  readonly boundary: SkillTreeIdentity;
+  readonly agents: SetupDirectoryObservation;
+  readonly agentsSkills: SetupDirectoryObservation;
+  readonly claude: SetupDirectoryObservation;
+  readonly claudeSkills: SetupAliasObservation;
+};
 type TreePreimage = Pick<SkillTreeImage, "identity" | "digest">;
 type CopyFile = { readonly path: string; readonly bytes: Uint8Array; readonly executable: boolean };
 type CopyPlan = {
@@ -82,6 +109,29 @@ export class SkillMutationTree extends Context.Service<
       proof: ProvedSetupParents,
       expected: SetupImage,
     ) => Mutation<SetupImage>;
+    readonly createSetupClaudeParent: (
+      proof: ProvedSetupParents,
+      expected: SetupImage,
+    ) => Mutation<SkillTreeIdentity>;
+    readonly createSetupClaudeAlias: (
+      proof: ProvedSetupParents,
+      expected: SetupImage,
+      claudeParent: SkillTreeIdentity,
+    ) => Mutation<Link>;
+    readonly removeSetupClaudeAlias: (
+      proof: ProvedSetupParents,
+      claudeParent: SkillTreeIdentity,
+      expected: Link,
+    ) => Mutation<Absent>;
+    readonly removeSetupDirectory: (
+      proof: ProvedSetupParents,
+      target: SetupDirectoryTarget,
+      expected: SkillTreeIdentity,
+    ) => Mutation<Absent>;
+    readonly observeSetup: (
+      proof: ProvedSetupParents,
+      options?: { readonly includeClaude?: boolean },
+    ) => Mutation<SetupObservation>;
     readonly placeLink: (
       proof: ProvedTarget,
       expected: Absent,
@@ -157,6 +207,9 @@ function failure(caught: unknown, changed = false): SkillMutationTreeError {
 
 const identity = ({ dev, ino }: SkillTreeIdentity) => ({ dev, ino });
 const setupNames = [".agents", "skills"] as const;
+const CLAUDE_DIRECTORY_NAME = ".claude";
+const CLAUDE_SKILLS_NAME = "skills";
+const CLAUDE_ALIAS_TARGET = "../.agents/skills";
 const slotNamePattern = /^\.t3-skill-(stage|quarantine|swap)-([a-f0-9]{32})$/u;
 const isOperationId = Schema.is(SkillOperationId);
 
@@ -205,6 +258,147 @@ function newDirectory(
   if (observed?.kind !== "directory" || (observed.mode & ~0o2000) !== 0o700) conflict();
   const fd = holdDirectory(held, parent, name, observed, device, scope);
   return { fd, identity: identity(observed) };
+}
+
+function newSetupDirectory(
+  held: Held,
+  parent: number,
+  name: string,
+  device: bigint,
+  mask: number,
+  requiresWritableChild: boolean,
+) {
+  const { native } = held;
+  const targetPermissions = 0o777 & ~mask;
+  const requiredOwnerBits = requiresWritableChild ? 0o700 : 0o500;
+  if ((targetPermissions & requiredOwnerBits) !== requiredOwnerBits) {
+    conflict();
+  }
+  // Fixed-name mkdirat returns no inode, leaving a checkout-local replacement window before statAt within the held checkout.
+  native.mkdir(parent, name);
+  held.changed = true;
+  const observed = native.statAt(parent, name);
+  if (
+    observed?.kind !== "directory" ||
+    (observed.mode & ~0o2700) !== 0 ||
+    (observed.mode & 0o500) !== 0o500
+  ) {
+    conflict();
+  }
+  const fd = holdDirectory(held, parent, name, observed, device);
+  const createdStat = native.stat(fd);
+  const inheritedSgid = createdStat.mode & 0o2000;
+  native.chmod(fd, inheritedSgid | targetPermissions);
+  native.sync(fd);
+  native.sync(parent);
+  const after = native.statAt(parent, name);
+  if (
+    after?.kind !== "directory" ||
+    !sameIdentity(observed, after) ||
+    (after.mode & ~0o2000) !== targetPermissions ||
+    (inheritedSgid !== 0 && (after.mode & 0o2000) !== inheritedSgid)
+  ) {
+    conflict();
+  }
+  rejectRepository(native, fd);
+  return { fd, identity: identity(observed) };
+}
+
+function verifySetupParentsMatch(proof: ProvedSetupParents, expected: SetupImage) {
+  for (const [index, proved] of proof.parents.entries()) {
+    const before = expected[index] ?? null;
+    if (
+      proved === null ? before !== null : before === null || !sameIdentity(proved.identity, before)
+    ) {
+      conflict();
+    }
+  }
+}
+
+function inspectSetupLeafDirectory(
+  native: SkillTreeNative,
+  parent: number,
+  name: string,
+  device: bigint,
+): SetupDirectoryObservation {
+  const observed = native.statAt(parent, name);
+  if (observed === null) {
+    return absent;
+  }
+  if (observed.kind !== "directory") {
+    return { kind: "unexpected", entryKind: observed.kind };
+  }
+  if (observed.dev !== device) {
+    return { kind: "unexpected", entryKind: "cross-device" };
+  }
+  using scope = new DisposableStack();
+  const fd = holdDescriptor(native, native.openDirectory(parent, name), scope);
+  if (!sameIdentity(native.stat(fd), observed)) {
+    conflict();
+  }
+  if (native.statAt(fd, ".git") !== null) {
+    return { kind: "unexpected", entryKind: "nested-repository" };
+  }
+  let empty = true;
+  for (const _entryName of native.names(fd)) {
+    empty = false;
+    break;
+  }
+  return {
+    kind: "directory",
+    identity: identity(observed),
+    mode: observed.mode,
+    empty,
+    hasOtherEntries: !empty,
+  };
+}
+
+function inspectSetupParentAndChild<Child extends { readonly kind: string }>(
+  native: SkillTreeNative,
+  root: number,
+  name: string,
+  childName: string,
+  device: bigint,
+  inspectChild: (parentFd: number) => Child,
+  absentChild: Child,
+): { readonly parent: SetupDirectoryObservation; readonly child: Child } {
+  const observed = native.statAt(root, name);
+  if (observed === null) {
+    return { parent: absent, child: absentChild };
+  }
+  if (observed.kind !== "directory") {
+    return { parent: { kind: "unexpected", entryKind: observed.kind }, child: absentChild };
+  }
+  if (observed.dev !== device) {
+    return { parent: { kind: "unexpected", entryKind: "cross-device" }, child: absentChild };
+  }
+  using scope = new DisposableStack();
+  const fd = holdDescriptor(native, native.openDirectory(root, name), scope);
+  if (!sameIdentity(native.stat(fd), observed)) {
+    conflict();
+  }
+  if (native.statAt(fd, ".git") !== null) {
+    return { parent: { kind: "unexpected", entryKind: "nested-repository" }, child: absentChild };
+  }
+  const child = inspectChild(fd);
+  const childPresent = child.kind !== "absent";
+  let hasOtherEntries = false;
+  for (const entryName of native.names(fd)) {
+    if (entryName !== childName) {
+      hasOtherEntries = true;
+      break;
+    }
+  }
+  return {
+    parent: {
+      kind: "directory",
+      identity: identity(observed),
+      mode: observed.mode,
+      empty: !hasOtherEntries && !childPresent,
+      hasOtherEntries,
+    },
+    child,
+  };
 }
 
 function readEntry(native: SkillTreeNative, parent: number, leaf: string): Entry {
@@ -518,29 +712,226 @@ const make = Effect.gen(function* () {
   ) {
     return yield* atRoot(proof, (held, _root, parent) => {
       const { native } = held;
-      for (const [index, proved] of proof.parents.entries()) {
-        const before = expected[index] ?? null;
-        if (
-          proved === null
-            ? before !== null
-            : before === null || !sameIdentity(proved.identity, before)
-        )
-          conflict();
-      }
+      verifySetupParentsMatch(proof, expected);
       const index = expected[0] === null ? 0 : 1;
       if (expected[1] !== null) conflict();
+      const mask = resolveCopyMask(configuredMask ?? readCopyMask());
       const name = setupNames[index];
       expectAbsent(native, parent, name);
-      const created = newDirectory(held, parent, name, proof.boundary.identity.dev);
-      native.sync(created.fd);
-      native.sync(parent);
-      const after = native.statAt(parent, name);
-      if (after?.kind !== "directory" || !sameIdentity(created.identity, after)) conflict();
-      rejectRepository(native, created.fd);
+      const created = newSetupDirectory(
+        held,
+        parent,
+        name,
+        proof.boundary.identity.dev,
+        mask,
+        index === 0,
+      );
       if (index === 0) expectAbsent(native, created.fd, "skills");
       return index === 0
         ? ([created.identity, null] as const)
         : ([expected[0], created.identity] as const);
+    });
+  });
+
+  const createSetupClaudeParent = Effect.fn("SkillMutationTree.createSetupClaudeParent")(function* (
+    proof: ProvedSetupParents,
+    expected: SetupImage,
+  ) {
+    return yield* atRoot(proof, (held, root) => {
+      const { native } = held;
+      verifySetupParentsMatch(proof, expected);
+      if (expected[0] === null || expected[1] === null) {
+        conflict();
+      }
+      const mask = resolveCopyMask(configuredMask ?? readCopyMask());
+      expectAbsent(native, root, CLAUDE_DIRECTORY_NAME);
+      const created = newSetupDirectory(
+        held,
+        root,
+        CLAUDE_DIRECTORY_NAME,
+        proof.boundary.identity.dev,
+        mask,
+        true,
+      );
+      expectAbsent(native, created.fd, CLAUDE_SKILLS_NAME);
+      return created.identity;
+    });
+  });
+
+  const createSetupClaudeAlias = Effect.fn("SkillMutationTree.createSetupClaudeAlias")(function* (
+    proof: ProvedSetupParents,
+    expected: SetupImage,
+    claudeParent: SkillTreeIdentity,
+  ) {
+    return yield* run((held) => {
+      const root = holdBoundary(held, proof.boundary);
+      const device = proof.boundary.identity.dev;
+      verifySetupParentsMatch(proof, expected);
+      if (
+        expected[0] === null ||
+        expected[1] === null ||
+        proof.parents[0] === null ||
+        proof.parents[1] === null
+      ) {
+        conflict();
+      }
+      const agentsFd = holdDirectory(held, root, setupNames[0], proof.parents[0].identity, device);
+      const skillsFd = holdDirectory(
+        held,
+        agentsFd,
+        setupNames[1],
+        proof.parents[1].identity,
+        device,
+      );
+      const claudeFd = holdDirectory(held, root, CLAUDE_DIRECTORY_NAME, claudeParent, device);
+      return () => {
+        const { native } = held;
+        rejectRepository(native, agentsFd);
+        rejectRepository(native, skillsFd);
+        rejectRepository(native, claudeFd);
+        expectAbsent(native, claudeFd, CLAUDE_SKILLS_NAME);
+        // Fixed-name symlinkat returns no inode, leaving a checkout-local replacement window before readLink within the held checkout.
+        native.symlink(CLAUDE_ALIAS_TARGET, claudeFd, CLAUDE_SKILLS_NAME);
+        held.changed = true;
+        const created = readLink(native, claudeFd, CLAUDE_SKILLS_NAME, CLAUDE_ALIAS_TARGET);
+        native.sync(claudeFd);
+        const after = readLink(native, claudeFd, CLAUDE_SKILLS_NAME, CLAUDE_ALIAS_TARGET);
+        if (!sameEntry(created, after)) {
+          conflict();
+        }
+        return after;
+      };
+    });
+  });
+
+  const removeSetupClaudeAlias = Effect.fn("SkillMutationTree.removeSetupClaudeAlias")(function* (
+    proof: ProvedSetupParents,
+    claudeParent: SkillTreeIdentity,
+    expected: Link,
+  ) {
+    return yield* run((held) => {
+      const root = holdBoundary(held, proof.boundary);
+      const device = proof.boundary.identity.dev;
+      const claudeFd = holdDirectory(held, root, CLAUDE_DIRECTORY_NAME, claudeParent, device);
+      return () => {
+        const { native } = held;
+        rejectRepository(native, claudeFd);
+        if (
+          expected.kind !== "link" ||
+          expected.target !== CLAUDE_ALIAS_TARGET ||
+          expected.identity.dev !== device
+        ) {
+          conflict();
+        }
+        if (!sameEntry(readEntry(native, claudeFd, CLAUDE_SKILLS_NAME), expected)) {
+          conflict();
+        }
+        // Fixed-name unlinkat checks identity separately from unlinking, leaving a checkout-local non-directory replacement window within the held checkout.
+        native.unlink(claudeFd, CLAUDE_SKILLS_NAME, "file");
+        held.changed = true;
+        native.sync(claudeFd);
+        expectAbsent(native, claudeFd, CLAUDE_SKILLS_NAME);
+        return absent;
+      };
+    });
+  });
+
+  const removeSetupDirectory = Effect.fn("SkillMutationTree.removeSetupDirectory")(function* (
+    proof: ProvedSetupParents,
+    target: SetupDirectoryTarget,
+    expected: SkillTreeIdentity,
+  ) {
+    return yield* run((held) => {
+      const root = holdBoundary(held, proof.boundary);
+      const device = proof.boundary.identity.dev;
+      let parent = root;
+      let name: string;
+      if (target === "agents-skills") {
+        if (proof.parents[0] === null) {
+          conflict();
+        }
+        parent = holdDirectory(held, root, setupNames[0], proof.parents[0].identity, device);
+        name = setupNames[1];
+      } else {
+        name = target === "agents" ? setupNames[0] : CLAUDE_DIRECTORY_NAME;
+      }
+      return () => {
+        const { native } = held;
+        if (parent !== root) {
+          rejectRepository(native, parent);
+        }
+        if (expected.dev !== device) {
+          conflict();
+        }
+        const observed = native.statAt(parent, name);
+        if (observed?.kind !== "directory" || !sameIdentity(observed, expected)) {
+          conflict();
+        }
+        {
+          using scope = new DisposableStack();
+          const targetFd = holdDirectory(held, parent, name, expected, device, scope);
+          for (const _entryName of native.names(targetFd)) {
+            conflict();
+          }
+        }
+        const beforeUnlink = native.statAt(parent, name);
+        if (beforeUnlink?.kind !== "directory" || !sameIdentity(beforeUnlink, expected)) {
+          conflict();
+        }
+        // Fixed-name unlinkat(AT_REMOVEDIR) checks identity separately from unlinking, leaving a checkout-local empty-directory replacement window while the kernel preserves non-empty directories.
+        native.unlink(parent, name, "directory");
+        held.changed = true;
+        native.sync(parent);
+        expectAbsent(native, parent, name);
+        return absent;
+      };
+    });
+  });
+
+  const observeSetup = Effect.fn("SkillMutationTree.observeSetup")(function* (
+    proof: ProvedSetupParents,
+    options?: { readonly includeClaude?: boolean },
+  ) {
+    return yield* atBoundary(proof, (held, root) => {
+      const { native } = held;
+      const device = proof.boundary.identity.dev;
+      const neutral = inspectSetupParentAndChild<SetupDirectoryObservation>(
+        native,
+        root,
+        setupNames[0],
+        setupNames[1],
+        device,
+        (agentsFd) => inspectSetupLeafDirectory(native, agentsFd, setupNames[1], device),
+        absent,
+      );
+      let claude: SetupDirectoryObservation = absent;
+      let claudeSkills: SetupAliasObservation = absent;
+      if (options?.includeClaude) {
+        const inspectedClaude = inspectSetupParentAndChild<SetupAliasObservation>(
+          native,
+          root,
+          CLAUDE_DIRECTORY_NAME,
+          CLAUDE_SKILLS_NAME,
+          device,
+          (claudeFd) => {
+            const entry = readEntry(native, claudeFd, CLAUDE_SKILLS_NAME);
+            if (entry.kind !== "absent" && entry.identity.dev !== device) {
+              return { kind: "unexpected", entryKind: "cross-device" };
+            }
+            return entry;
+          },
+          absent,
+        );
+        claude = inspectedClaude.parent;
+        claudeSkills = inspectedClaude.child;
+      }
+      return {
+        boundary: identity(proof.boundary.identity),
+        agents: neutral.parent,
+        agentsSkills: neutral.child,
+        claude,
+        claudeSkills,
+      } satisfies SetupObservation;
     });
   });
 
@@ -803,6 +1194,11 @@ const make = Effect.gen(function* () {
 
   return SkillMutationTree.of({
     createSetupParent,
+    createSetupClaudeParent,
+    createSetupClaudeAlias,
+    removeSetupClaudeAlias,
+    removeSetupDirectory,
+    observeSetup,
     placeLink,
     replaceLink,
     removeLink,

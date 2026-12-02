@@ -82,6 +82,36 @@ const SetupProofS = Struct({
   boundary: DirS,
   parents: Schema.Tuple([NullOr(DirS), NullOr(DirS)]),
 });
+const SetupImageS = Schema.Tuple([NullOr(IdS), NullOr(IdS)]);
+const SetupDirectoryTargetS = Lits(["agents", "agents-skills", "claude"]);
+const LinkS = Struct({ kind: Lit("link"), target: Str, identity: IdS });
+const SetupDirectoryObservationS = Union([
+  AbsentS,
+  Struct({
+    kind: Lit("directory"),
+    identity: IdS,
+    mode: Int,
+    empty: Schema.Boolean,
+    hasOtherEntries: Schema.Boolean,
+  }),
+  Struct({
+    kind: Lit("unexpected"),
+    entryKind: Lits(["file", "link", "special", "cross-device", "nested-repository"]),
+  }),
+]);
+const SetupAliasObservationS = Union([
+  AbsentS,
+  LinkS,
+  Struct({ kind: Lits(["file", "directory", "special"]), identity: IdS }),
+  Struct({ kind: Lit("unexpected"), entryKind: Lit("cross-device") }),
+]);
+const SetupObservationS = Struct({
+  boundary: IdS,
+  agents: SetupDirectoryObservationS,
+  agentsSkills: SetupDirectoryObservationS,
+  claude: SetupDirectoryObservationS,
+  claudeSkills: SetupAliasObservationS,
+});
 const AnyProofS = Union([TargetProofS, SetupProofS]);
 const CopyPlanS = Struct({
   descriptorDigest: Digest,
@@ -96,6 +126,27 @@ const JobS = Union([
   Struct({ op: Lit("restore"), ...TargetOp, expected: AbsentS, quarantined: PreS }),
   Struct({ op: Lit("discard"), proof: AnyProofS, expected: PreS, operationId: OpId }),
   Struct({ op: Lit("listLeftovers"), proof: AnyProofS }),
+  Struct({ op: Lit("createSetupParent"), proof: SetupProofS, expected: SetupImageS }),
+  Struct({ op: Lit("createSetupClaudeParent"), proof: SetupProofS, expected: SetupImageS }),
+  Struct({
+    op: Lit("createSetupClaudeAlias"),
+    proof: SetupProofS,
+    expected: SetupImageS,
+    claudeParent: IdS,
+  }),
+  Struct({
+    op: Lit("removeSetupClaudeAlias"),
+    proof: SetupProofS,
+    claudeParent: IdS,
+    expected: LinkS,
+  }),
+  Struct({
+    op: Lit("removeSetupDirectory"),
+    proof: SetupProofS,
+    target: SetupDirectoryTargetS,
+    expected: IdS,
+  }),
+  Struct({ op: Lit("observeSetup"), proof: SetupProofS, includeClaude: opt(Schema.Boolean) }),
 ]);
 const EnvelopeS = Struct({ type: Lit("job"), id: Pos, job: Schema.Unknown });
 const SerializedErrorS = Struct({
@@ -118,7 +169,7 @@ const TreeImageS = Struct({
 });
 const ObserveResultS = Union([
   AbsentS,
-  Struct({ kind: Lit("link"), target: Str, identity: IdS }),
+  LinkS,
   Struct({ kind: Lits(["file", "directory", "special"]), identity: IdS }),
   TreeImageS,
 ]);
@@ -140,7 +191,10 @@ export type SkillMutationWorkerSerializedError = SerErr;
 export type SkillMutationWorkerMessage = typeof WorkerMessageS.Type;
 export type SkillMutationWorkerResult =
   | typeof ObserveResultS.Type
-  | ReadonlyArray<typeof SlotS.Type>;
+  | ReadonlyArray<typeof SlotS.Type>
+  | typeof SetupImageS.Type
+  | typeof IdS.Type
+  | typeof SetupObservationS.Type;
 
 const decodeJobS = dec(JobS);
 const decodeEnvS = dec(EnvelopeS);
@@ -152,6 +206,12 @@ const RESULT_DECODERS = {
   observe: dec(ObserveResultS),
   discard: dec(AbsentS),
   listLeftovers: dec(Arr(SlotS)),
+  createSetupParent: dec(SetupImageS),
+  createSetupClaudeParent: dec(IdS),
+  createSetupClaudeAlias: dec(LinkS),
+  removeSetupClaudeAlias: dec(AbsentS),
+  removeSetupDirectory: dec(AbsentS),
+  observeSetup: dec(SetupObservationS),
 } as const;
 
 const isObsError = Schema.is(SkillTreeObservationError);
@@ -214,7 +274,8 @@ export function decodeWorkerJob(
   if (
     tooLong(p.boundary.path) ||
     p.parents.some((d) => d !== null && tooLong(d.path)) ||
-    (isTarget(p) && (tooLong(p.parent.path) || tooLong(p.leaf)))
+    (isTarget(p) && (tooLong(p.parent.path) || tooLong(p.leaf))) ||
+    (job.op === "removeSetupClaudeAlias" && tooLong(job.expected.target))
   )
     return TOO_LARGE;
   if (job.op !== "publishCopy") return { ok: true, job };
@@ -275,6 +336,20 @@ const runJobInChild = (t: TreeSvc, j: Job): Effect.Effect<SkillMutationWorkerRes
   if (j.op === "restore") return t.restore(toT(j.proof), j.expected, j.operationId, j.quarantined);
   if (j.op === "discard") return t.discard(toP(j.proof), j.expected, j.operationId);
   if (j.op === "listLeftovers") return t.listLeftovers(toP(j.proof));
+  if (j.op === "createSetupParent") return t.createSetupParent(toS(j.proof), j.expected);
+  if (j.op === "createSetupClaudeParent")
+    return t.createSetupClaudeParent(toS(j.proof), j.expected);
+  if (j.op === "createSetupClaudeAlias")
+    return t.createSetupClaudeAlias(toS(j.proof), j.expected, j.claudeParent);
+  if (j.op === "removeSetupClaudeAlias")
+    return t.removeSetupClaudeAlias(toS(j.proof), j.claudeParent, j.expected);
+  if (j.op === "removeSetupDirectory")
+    return t.removeSetupDirectory(toS(j.proof), j.target, j.expected);
+  if (j.op === "observeSetup")
+    return t.observeSetup(
+      toS(j.proof),
+      j.includeClaude === undefined ? undefined : { includeClaude: j.includeClaude },
+    );
   return isTarget(j.proof)
     ? j.slot === undefined
       ? t.observe(toT(j.proof))
@@ -282,15 +357,19 @@ const runJobInChild = (t: TreeSvc, j: Job): Effect.Effect<SkillMutationWorkerRes
     : t.observe(toS(j.proof), j.slot as WorkerRootSlot);
 };
 
-export async function runSkillMutationWorker(options?: { readonly maxReplyBytes?: number }) {
+export async function runSkillMutationWorker(options?: {
+  readonly maxReplyBytes?: number;
+  readonly readCopyMask?: () => number;
+}) {
   if (typeof process.send !== "function") return void (process.exitCode = 1);
   const maxReplyBytes = options?.maxReplyBytes ?? SKILL_WORKER_MAX_REPLY_BYTES;
+  const readMask = options?.readCopyMask ?? Tree.readCopyMask;
   let maskError: SerErr | undefined;
   let tree: TreeSvc | null = null;
   if (isSupportedWorkerHost(process.platform, process.arch)) {
     let copyMask: number | undefined;
     try {
-      copyMask = Tree.readCopyMask();
+      copyMask = readMask();
     } catch (caught) {
       maskError = serErr("io", caught);
     }
@@ -316,7 +395,11 @@ export async function runSkillMutationWorker(options?: { readonly maxReplyBytes?
       const decoded = decodeWorkerJob(env.value.job);
       if (!decoded.ok) return replyErr(id, { reason: decoded.reason });
       if (tree === null) return replyErr(id, { reason: "unsupported" });
-      if (decoded.job.op === "publishCopy" && maskError) return replyErr(id, maskError);
+      const requiresCopyMask =
+        decoded.job.op === "publishCopy" ||
+        decoded.job.op === "createSetupParent" ||
+        decoded.job.op === "createSetupClaudeParent";
+      if (requiresCopyMask && maskError) return replyErr(id, maskError);
       inFlight = true;
       send({ type: "started", id }, () => {
         // Flush the started frame before synchronous native FFI work blocks this child's event loop.

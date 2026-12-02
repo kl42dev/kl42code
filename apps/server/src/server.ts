@@ -238,6 +238,16 @@ import * as ProcessGroupMetrics from "./resourceTelemetry/ProcessGroupMetrics.ts
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as AntigravityUsage from "./provider/Drivers/AntigravityUsage.ts";
 import * as SkillInventory from "./provider/SkillInventory.ts";
+import * as GitSkillExcludes from "./skills/GitSkillExcludes.ts";
+import * as SkillMutationSource from "./skills/SkillMutationSource.ts";
+import * as SkillMutationTarget from "./skills/SkillMutationTarget.ts";
+import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
+import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
+import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
+import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
+import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
+import * as SkillSetup from "./skills/skillSetup.ts";
+import * as SkillSetupRecovery from "./skills/skillSetupRecovery.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
@@ -441,6 +451,43 @@ const layerPlatformServices = DocumentText.layer.pipe(
 );
 
 const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.layerConfig));
+
+const layerLowerSkillsCore = Layer.mergeAll(
+  SkillOperationJournal.layer,
+  SkillOperationReviews.layer,
+  SkillMutationWorker.layer,
+  SkillMutationTarget.layer,
+  GitSkillExcludes.layer,
+).pipe(
+  Layer.provide(Layer.mergeAll(ProjectStore.layer, ProjectionStoreV2.layer, TaskFolderStore.layer)),
+);
+
+const layerLowerSkillsConfig = Layer.effect(
+  SkillOperationStartup.SkillOperationExecutorConfig,
+  Effect.gen(function* () {
+    const existing = yield* SkillOperationStartup.SkillOperationExecutorConfig;
+    const setupObserver = yield* SkillSetupRecovery.makeSetupStartupObserver;
+    return {
+      ...existing,
+      startupInspectors: {
+        setup: setupObserver,
+        ...existing.startupInspectors,
+      },
+    };
+  }),
+);
+
+// One lower Skills layer built after server ownership and below GitManager, TaskFolders,
+// StorageCleanup, and orchestration.
+export const layerLowerSkills = Layer.mergeAll(
+  SkillOperationStartup.layerReadiness,
+  SkillSetup.layer,
+).pipe(
+  Layer.provideMerge(SkillOperationExecutor.layer),
+  Layer.provideMerge(SkillOperationStartup.layer),
+  Layer.provide(layerLowerSkillsConfig),
+  Layer.provideMerge(layerLowerSkillsCore),
+);
 
 const layerVcsDriverRegistry = VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer));
 
@@ -820,7 +867,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(layerGit),
   Layer.provideMerge(layerVcs),
   Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
-  Layer.provideMerge(layerPersistence),
+  Layer.provideMerge(layerLowerSkills.pipe(Layer.provideMerge(layerPersistence))),
   Layer.provideMerge(Layer.mergeAll(Keybindings.layer, UsageLimitSources.layer)),
   Layer.provideMerge(ProviderRegistry.layer),
   Layer.provideMerge(
@@ -936,6 +983,16 @@ export const layerThreadTasksForRoutes = Layer.fresh(ThreadTaskStopService.layer
   Layer.provide(Layer.effect(ThreadTaskProviderStopIssuer, ThreadTaskProviderStopIssuer)),
 );
 
+// Share one server-wide queue and 16-entry inventory snapshot cache across WS RPCs and source proofs.
+const layerSkillInventory = SkillInventory.layer.pipe(
+  Layer.provide(Layer.merge(ProjectionStoreV2.layer, TaskFolderStore.layer)),
+);
+
+/** Upper Skills layer built above orchestration and the environment, sharing one inventory. */
+export const layerUpperSkills = SkillMutationSource.layer.pipe(
+  Layer.provideMerge(layerSkillInventory),
+);
+
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
@@ -966,14 +1023,8 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer.pipe(
       Layer.provide(
-        Layer.merge(
-          ThreadToolsService.layer.pipe(
-            Layer.provide(Layer.merge(ProjectionStoreV2.layer, McpCatalogEvidence.layer)),
-          ),
-          // Share one server-wide queue and 16-entry inventory snapshot cache across WS connections.
-          SkillInventory.layer.pipe(
-            Layer.provide(Layer.merge(ProjectionStoreV2.layer, TaskFolderStore.layer)),
-          ),
+        ThreadToolsService.layer.pipe(
+          Layer.provide(Layer.merge(ProjectionStoreV2.layer, McpCatalogEvidence.layer)),
         ),
       ),
     ),
@@ -998,7 +1049,7 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(RemoteComposerStopService.layer),
   // Links agents ask for: shown in a thread from /mcp, answered over WebSocket.
   Layer.provide(PeerLinkRequests.layer),
-  Layer.provide(layerLibraryManagement),
+  Layer.provide(Layer.merge(layerLibraryManagement, layerUpperSkills)),
   // Share the service so HTTP/WS clients single-flight reads and invalidate each other's cached patches.
   Layer.provide(layerPullRequestService),
   Layer.provide(layerThreadIssueService),

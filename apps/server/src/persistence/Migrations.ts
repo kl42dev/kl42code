@@ -125,6 +125,7 @@ import Migration0125 from "./Migrations/125_ProviderThreadContextPolicyBindingEp
 import Migration0127 from "./Migrations/127_ContextRescue.ts";
 import Migration0128 from "./Migrations/128_RescueHistoryIndexes.ts";
 import Migration0129 from "./Migrations/129_SkillOperationJournal.ts";
+import Migration0130 from "./Migrations/130_SkillOperationClaims.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -246,6 +247,7 @@ const migrationEntries = [
   [127, "ContextRescue", Migration0127],
   [128, "RescueHistoryIndexes", Migration0128],
   [129, "SkillOperationJournal", Migration0129],
+  [130, "SkillOperationClaims", Migration0130],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

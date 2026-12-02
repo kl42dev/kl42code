@@ -8,14 +8,8 @@ import {
   AuthOrchestrationReadScope,
   AuthSessionId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ThreadId,
   type OrchestrationV2AppThread,
-  type ServerProvider,
-  type ServerProviderSkill,
-  type SkillInventoryPage,
-  type SkillInventoryTarget,
   type TaskFolder,
 } from "@t3tools/contracts";
 import { SkillOperationRequestId } from "@t3tools/contracts/skillOperations";
@@ -32,9 +26,6 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
-import * as ActivePrompts from "../provider/ActivePrompts.ts";
-import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
-import * as Inventory from "../provider/SkillInventory.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
@@ -52,19 +43,6 @@ const SESSION = {
   authority: "ordinary",
 } as const;
 const AT = "2026-11-30T12:00:00.000Z";
-const heldProvider = (skills: ReadonlyArray<ServerProviderSkill>): ServerProvider => ({
-  installed: true,
-  enabled: true,
-  status: "ready",
-  auth: { status: "authenticated" },
-  instanceId: ProviderInstanceId.make("codex"),
-  driver: ProviderDriverKind.make("codex"),
-  checkedAt: AT,
-  version: null,
-  models: [],
-  slashCommands: [],
-  skills: [...skills],
-});
 
 const git = (cwd: string, ...args: string[]) =>
   NodeChildProcess.execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
@@ -81,12 +59,6 @@ const git = (cwd: string, ...args: string[]) =>
     },
   }).trim();
 
-const sourceRef = (page: SkillInventoryPage, row = page.rows[0]!) => ({
-  snapshotId: page.snapshotId,
-  copyId: row.copyId,
-  aliasId: row.aliases[0]!.aliasId,
-});
-
 const expectRefusal = Effect.fn(function* (
   proof: Effect.Effect<unknown, { readonly reason: string }>,
   reason: string,
@@ -94,6 +66,23 @@ const expectRefusal = Effect.fn(function* (
   const result = yield* Effect.result(proof);
   assert.strictEqual(result._tag === "Failure" ? result.failure.reason : "accepted", reason);
 });
+
+function overrideProcessEnv(overrides: Record<string, string>): () => void {
+  const saved = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(overrides)) {
+    saved.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  return () => {
+    for (const [key, previous] of saved) {
+      if (previous === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = previous;
+      }
+    }
+  };
+}
 
 const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessInput) => void) {
   const fs = yield* FileSystem.FileSystem;
@@ -130,13 +119,11 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
       deletedAt: null,
     } as OrchestrationV2AppThread | null,
     task: null as TaskFolder | null,
-    providers: [] as ReadonlyArray<ServerProvider>,
   };
   const storeReads = { project: 0, thread: 0 };
   const deps = Layer.mergeAll(
     ServerConfig.layerTest(root, baseDir),
     Layer.succeed(HostProcess.HomeDirectory, home),
-    Layer.succeed(HostProcess.Environment, { HOME: home }),
     Layer.succeed(HostProcess.Platform, platform),
     Layer.mock(ProjectStore.ProjectStoreV2)({
       get: (id) =>
@@ -156,16 +143,6 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
       findContaining: (cwd) =>
         Effect.sync(() => (cwd.startsWith(rows.task?.root ?? "\0") ? rows.task : null)),
     }),
-    Layer.mock(ProviderRegistry)({
-      getProviders: Effect.sync(() => rows.providers),
-      workspaceSkillInventory: (input) =>
-        Effect.succeed(
-          input.cwd === null
-            ? { outcome: "unsupported" }
-            : { outcome: "current", snapshot: undefined },
-        ),
-    }),
-    ActivePrompts.layerEmpty,
     inspectGit === undefined
       ? VcsProcess.layer
       : Layer.effect(
@@ -178,17 +155,8 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
           ),
         ).pipe(Layer.provide(VcsProcess.layer)),
   );
-  const inventory = Inventory.layer.pipe(Layer.provide(deps));
-  const snapshot = Effect.fn(function* (
-    target: SkillInventoryTarget = { kind: "project", projectId: PROJECT },
-  ) {
-    const inventory = yield* Inventory.SkillInventory;
-    return yield* inventory.listInventory({ target, refresh: true }, SESSION);
-  });
   const use = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    effect.pipe(
-      Effect.provide(Target.layer.pipe(Layer.provideMerge(inventory), Layer.provideMerge(deps))),
-    );
+    effect.pipe(Effect.provide(Target.layer.pipe(Layer.provideMerge(deps))));
   const neutral = (cwd: string) => path.join(cwd, ".agents", "skills");
   const skill = Effect.fn(function* (cwd: string, leaf: string) {
     const dir = path.join(neutral(cwd), leaf);
@@ -224,7 +192,6 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
     storeReads,
     use,
     neutral,
-    snapshot,
     skill,
     init,
     worktree,
@@ -232,7 +199,7 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
 });
 
 it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget", (it) => {
-  it.effect("requires live read scopes and an ordinary destination route for both entries", () =>
+  it.effect("requires live read scopes and an ordinary destination route", () =>
     Effect.gen(function* () {
       const fx = yield* fixture();
       yield* fx.use(
@@ -247,16 +214,6 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               (yield* Effect.flip(
                 proofs.proveDestination({ ...SESSION, authority }, ENVIRONMENT, "a"),
               )).reason,
-              reason,
-            );
-            const ref = {
-              snapshotId: "0".repeat(32),
-              copyId: "0".repeat(32),
-              aliasId: "0".repeat(32),
-            };
-            assert.strictEqual(
-              (yield* Effect.flip(proofs.proveSource({ ...SESSION, authority }, ref, ENVIRONMENT)))
-                .reason,
               reason,
             );
           }
@@ -307,34 +264,6 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           yield* fx.fs.makeDirectory(fx.neutral(scratch), { recursive: true });
           fx.rows.project = { ...project, workspaceRoot: scratch };
           yield* expectRefusal(proofs.proveDestination(SESSION, CHECKOUT, "a"), "scratch");
-        }),
-      );
-    }),
-  );
-
-  it.effect("reproves recorded root identity and reports deletion between proofs as changed", () =>
-    Effect.gen(function* () {
-      const fx = yield* fixture();
-      yield* fx.init(fx.repo);
-      const { cwd } = yield* fx.worktree("proof");
-      yield* fx.skill(cwd, "a");
-      yield* fx.use(
-        Effect.gen(function* () {
-          const proofs = yield* Target.SkillMutationTarget;
-          const page = yield* fx.snapshot({ kind: "thread", threadId: THREAD });
-          const ref = sourceRef(page);
-          const before = yield* proofs.proveSource(SESSION, ref, CHECKOUT);
-          assert.deepStrictEqual(before.operationClasses, ["filesystem"]);
-          const old = fx.path.join(fx.root, "old");
-          yield* fx.fs.rename(fx.repo, old);
-          yield* fx.fs.makeDirectory(fx.repo);
-          yield* fx.fs.rename(fx.path.join(old, ".git"), fx.path.join(fx.repo, ".git"));
-          yield* expectRefusal(proofs.proveSource(SESSION, ref, CHECKOUT), "changed");
-          fx.rows.project = null;
-          const after = yield* Effect.result(proofs.proveSource(SESSION, ref, CHECKOUT));
-          const comparison = proofs.sameTarget(before, after);
-          assert(comparison._tag === "Failure");
-          assert.strictEqual(comparison.failure.reason, "changed");
         }),
       );
     }),
@@ -507,110 +436,9 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
       }),
   );
 
-  it.effect("uses the same physical key through the tracked Claude root and the neutral root", () =>
+  it.effect("refuses unauthorized links into materialized state", () =>
     Effect.gen(function* () {
       const fx = yield* fixture();
-      yield* fx.init(fx.repo);
-      const direct = yield* fx.skill(fx.repo, "alias");
-      const claude = fx.path.join(fx.repo, ".claude");
-      yield* fx.fs.makeDirectory(claude);
-      const link = fx.path.join(claude, "skills");
-      yield* fx.fs.symlink("../.agents/skills", link);
-      const providerPath = fx.path.join(link, "alias", "SKILL.md");
-      fx.rows.providers = [
-        heldProvider([{ name: "alias", path: providerPath, enabled: true, scope: "user" }]),
-      ];
-
-      yield* fx.use(
-        Effect.gen(function* () {
-          const proofs = yield* Target.SkillMutationTarget;
-          const page = yield* fx.snapshot();
-          const row = page.rows[0]!;
-          assert.lengthOf(row.aliases, 2);
-          const refs = row.aliases.map(({ aliasId }) => ({
-            snapshotId: page.snapshotId,
-            copyId: row.copyId,
-            aliasId,
-          }));
-          const alternate = [];
-          for (const ref of refs) {
-            const bound = yield* Inventory.readSkillMutationBinding(SESSION, ref);
-            if (bound.lexicalPath === providerPath) alternate.push(ref);
-          }
-          assert.lengthOf(alternate, 1);
-          yield* expectRefusal(proofs.proveSource(SESSION, alternate[0]!, REGISTERED), "symlink");
-          git(fx.repo, "add", "--", ".claude/skills");
-          git(fx.repo, "commit", "-qm", "Track Claude alias");
-          const targets = yield* Effect.forEach(refs, (ref) =>
-            proofs.proveSource(SESSION, ref, REGISTERED),
-          );
-          const first = targets[0]!;
-          assert.strictEqual(first.parent.path, fx.path.dirname(direct));
-          assert.strictEqual(targets[1]!.targetIdentity, first.targetIdentity);
-          assert.strictEqual(proofs.sameTarget(first, targets[1]!)._tag, "Success");
-
-          yield* fx.fs.writeFileString(fx.path.join(direct, "SKILL.md"), "edited in place");
-          const reproof = yield* proofs.proveSource(SESSION, refs[0]!, REGISTERED);
-          assert.strictEqual(reproof.targetIdentity, first.targetIdentity);
-          assert.strictEqual(proofs.sameTarget(first, reproof)._tag, "Success");
-          const wrong = yield* Effect.flip(proofs.proveSource(SESSION, refs[0]!, CHECKOUT));
-          assert.strictEqual(wrong.reason, "wrong-checkout");
-          yield* fx.fs.writeFileString(fx.path.join(claude, ".git"), "gitdir: outside");
-          yield* expectRefusal(
-            proofs.proveSource(SESSION, alternate[0]!, REGISTERED),
-            "unowned-repository",
-          );
-        }),
-      );
-    }),
-  );
-
-  it.effect("refuses all protected classifications even from a neutral alias", () =>
-    Effect.gen(function* () {
-      const fx = yield* fixture();
-      const protectedSkills: ServerProviderSkill[] = [];
-      const scopes = ["system", "admin", "managed", "plugin", "account-synced", "trash"];
-      for (const scope of scopes) {
-        const dir = yield* fx.skill(fx.repo, scope);
-        const alias = fx.path.join(fx.root, scope);
-        yield* fx.fs.symlink(dir, alias);
-        protectedSkills.push({
-          name: scope,
-          path: fx.path.join(alias, "SKILL.md"),
-          enabled: true,
-          scope,
-        });
-      }
-      fx.rows.providers = [heldProvider(protectedSkills)];
-      yield* fx.use(
-        Effect.gen(function* () {
-          const proofs = yield* Target.SkillMutationTarget;
-          const page = yield* fx.snapshot();
-          assert.lengthOf(page.rows, scopes.length);
-          for (const row of page.rows) {
-            assert.lengthOf(row.aliases, 2);
-            for (const { aliasId } of row.aliases) {
-              const error = yield* Effect.flip(
-                proofs.proveSource(
-                  SESSION,
-                  { snapshotId: page.snapshotId, copyId: row.copyId, aliasId },
-                  REGISTERED,
-                ),
-              );
-              assert.strictEqual(error.reason, "protected");
-            }
-          }
-        }),
-      );
-    }),
-  );
-
-  it.effect("refuses alternate parents and unauthorized links into materialized state", () =>
-    Effect.gen(function* () {
-      const fx = yield* fixture();
-      const foreign = fx.path.join(fx.repo, ".custom", "skills", "alternate");
-      yield* fx.fs.makeDirectory(foreign, { recursive: true });
-      yield* fx.fs.writeFileString(fx.path.join(foreign, "SKILL.md"), "foreign");
       yield* fx.use(
         Effect.gen(function* () {
           const config = yield* ServerConfig.ServerConfig;
@@ -627,35 +455,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           yield* fx.fs.writeFileString(fx.path.join(library, "SKILL.md"), "managed");
           const arbitrary = fx.path.join(fx.neutral(fx.repo), "arbitrary");
           yield* fx.fs.symlink(library, arbitrary);
-          fx.rows.providers = [
-            heldProvider([
-              {
-                name: "alternate",
-                path: fx.path.join(foreign, "SKILL.md"),
-                enabled: true,
-                scope: "user",
-              },
-              {
-                name: "arbitrary",
-                path: fx.path.join(arbitrary, "SKILL.md"),
-                enabled: true,
-                scope: "user",
-              },
-            ]),
-          ];
-          const page = yield* fx.snapshot();
           const proofs = yield* Target.SkillMutationTarget;
-          for (const [name, reason] of [
-            ["alternate", "alternate-parent"],
-            ["arbitrary", "protected"],
-          ] as const) {
-            const row = page.rows.find((row) => row.name === name)!;
-            const ref = sourceRef(page, row);
-            assert.strictEqual(
-              (yield* Effect.flip(proofs.proveSource(SESSION, ref, REGISTERED))).reason,
-              reason,
-            );
-          }
           yield* expectRefusal(
             proofs.proveDestination(SESSION, REGISTERED, "arbitrary"),
             "symlink",
@@ -818,7 +618,6 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         yield* fx.use(
           Effect.gen(function* () {
             const proofs = yield* Target.SkillMutationTarget;
-            const page = yield* fx.snapshot();
             if (component === ".agents")
               yield* fx.fs.symlink("missing", fx.path.join(nested, ".git"));
             else yield* fx.init(nested);
@@ -828,10 +627,6 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               component.endsWith("example") ? "example" : "new",
             );
             yield* expectRefusal(dest, "unowned-repository");
-            yield* expectRefusal(
-              proofs.proveSource(SESSION, sourceRef(page), REGISTERED),
-              "unowned-repository",
-            );
           }),
         );
       }),
@@ -1138,127 +933,492 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
     }),
   );
 
-  it.effect("isolates and bounds the Git index process", () =>
+  it.effect("keeps lower Skills transitive imports clear of upper services and runtime", () =>
     Effect.gen(function* () {
-      const reads: VcsProcess.VcsProcessInput[] = [];
-      const fx = yield* fixture((input) => reads.push(input));
-      yield* fx.init(fx.repo);
-      yield* fx.skill(fx.repo, "alias");
-      const claude = fx.path.join(fx.repo, ".claude");
-      yield* fx.fs.makeDirectory(claude);
-      yield* fx.fs.symlink("../.agents/skills", fx.path.join(claude, "skills"));
-      git(fx.repo, "add", "--", ".claude/skills");
-      const file = fx.path.join(claude, "skills", "alias", "SKILL.md");
-      fx.rows.providers = [
-        heldProvider([{ name: "alias", path: file, enabled: true, scope: "user" }]),
-      ];
-      yield* fx.use(
-        Effect.gen(function* () {
-          const proofs = yield* Target.SkillMutationTarget;
-          const { snapshotId, rows } = yield* fx.snapshot();
-          const row = rows[0]!;
-          for (const { aliasId } of row.aliases) {
-            const ref = { snapshotId, copyId: row.copyId, aliasId };
-            if ((yield* Inventory.readSkillMutationBinding(SESSION, ref)).lexicalPath === file) {
-              yield* proofs.proveSource(SESSION, ref, REGISTERED);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const skillsDir = yield* path.fromFileUrl(new URL(".", import.meta.url));
+      const serverSrc = path.resolve(skillsDir, "..");
+
+      const stripComments = (source: string) => {
+        let out = "";
+        let quote: string | null = null;
+        for (let i = 0; i < source.length; i += 1) {
+          const ch = source[i]!;
+          const next = source[i + 1];
+          if (quote !== null) {
+            out += ch;
+            if (ch === "\\") {
+              if (next !== undefined) {
+                out += next;
+                i += 1;
+              }
+            } else if (ch === quote) {
+              quote = null;
             }
+            continue;
           }
-          assert.lengthOf(reads, 1);
-          const request = reads[0]!;
-          const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
-          assert.deepStrictEqual(
-            [
-              request.env?.GIT_CONFIG_GLOBAL,
-              request.env?.GIT_CONFIG_NOSYSTEM,
-              request.args.includes(`core.hooksPath=${nullDevice}`),
-              request.timeoutMs,
-              request.outputMode,
-            ],
-            [nullDevice, "1", true, 5_000, "error"],
+          if (ch === '"' || ch === "'" || ch === "`") {
+            quote = ch;
+            out += ch;
+          } else if (ch === "/" && next === "/") {
+            while (i < source.length && source[i] !== "\n") i += 1;
+            out += "\n";
+          } else if (ch === "/" && next === "*") {
+            i += 2;
+            while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+            i += 1;
+            out += " ";
+          } else {
+            out += ch;
+          }
+        }
+        return out;
+      };
+
+      const relativeSpecifiers = (source: string) => {
+        const clean = stripComments(source);
+        const found: string[] = [];
+        const pattern =
+          /\b(?:import|export)\s+(?:type\s+)?[^;]*?\bfrom\s*["'](\.[^"']+)["']|\bimport\s*["'](\.[^"']+)["']|\b(?:import|require)\s*\(\s*["'`](\.[^"'`$]+)["'`]\s*\)/gu;
+        for (const match of clean.matchAll(pattern)) {
+          const spec = match[1] ?? match[2] ?? match[3];
+          if (spec !== undefined) found.push(spec);
+        }
+        return found;
+      };
+      assert.deepStrictEqual(relativeSpecifiers("await import(`./a.ts`); require('./b.ts')"), [
+        "./a.ts",
+        "./b.ts",
+      ]);
+
+      const resolveImport = Effect.fn(function* (fromFile: string, spec: string) {
+        const base = path.resolve(path.dirname(fromFile), spec);
+        const candidates = [
+          base,
+          `${base}.ts`,
+          `${base}.tsx`,
+          `${base}.mts`,
+          path.join(base, "index.ts"),
+          ...(base.endsWith(".js") ? [`${base.slice(0, -3)}.ts`] : []),
+        ];
+        for (const candidate of candidates) {
+          if (yield* fs.exists(candidate)) {
+            const info = yield* fs.stat(candidate);
+            if (info.type === "File") return candidate;
+          }
+        }
+        return null;
+      });
+
+      const transitiveImports = Effect.fn(function* (entryFile: string) {
+        const seen = new Set<string>();
+        const queue = [entryFile];
+        while (queue.length > 0) {
+          const current = queue.shift()!;
+          if (seen.has(current)) continue;
+          seen.add(current);
+          if (!current.endsWith(".ts") && !current.endsWith(".tsx") && !current.endsWith(".mts"))
+            continue;
+          const content = yield* fs.readFileString(current);
+          for (const spec of relativeSpecifiers(content)) {
+            const resolved = yield* resolveImport(current, spec);
+            if (resolved !== null && !seen.has(resolved)) queue.push(resolved);
+          }
+        }
+        return new Set(
+          [...seen].map((file) => path.relative(serverSrc, file).split(path.sep).join("/")),
+        );
+      });
+
+      const forbidden = [
+        "provider/SkillInventory.ts",
+        "provider/ActivePrompts.ts",
+        "git/GitManager.ts",
+        "workspace/TaskFolders.ts",
+        "project/ProjectService.ts",
+        "skills/SkillMutationSource.ts",
+        "orchestration-v2/runtimeLayer.ts",
+        "orchestration-v2/Orchestrator.ts",
+        "orchestration-v2/EffectWorker.ts",
+        "orchestration-v2/ProviderSessionManager.ts",
+        "orchestration-v2/RunExecutionService.ts",
+        "orchestration-v2/ThreadManagementService.ts",
+        "orchestration-v2/ThreadLaunchService.ts",
+        "server.ts",
+        "ws.ts",
+      ] as const;
+
+      for (const lowerEntry of [
+        "SkillMutationTarget.ts",
+        "SkillOperationJournal.ts",
+        "SkillOperationObservation.ts",
+        "SkillOperationStartup.ts",
+        "SkillOperationExecutor.ts",
+        "skillOperationClaims.ts",
+        "skillSetupRecovery.ts",
+        "skillSetupForward.ts",
+        "skillSetupUndo.ts",
+        "skillSetup.ts",
+        "SkillMutationWorker.ts",
+        "GitSkillExcludes.ts",
+      ] as const) {
+        const reachable = yield* transitiveImports(path.join(skillsDir, lowerEntry));
+        for (const blocked of forbidden) {
+          assert.isFalse(
+            reachable.has(blocked),
+            `${lowerEntry} must not transitively import ${blocked}`,
           );
-        }),
+        }
+        assert.deepStrictEqual(
+          [...reachable].filter((file) => file.startsWith("orchestration-v2/Adapters/")),
+          [],
+          `${lowerEntry} must not transitively import orchestration adapters`,
+        );
+      }
+
+      const targetReachable = yield* transitiveImports(
+        path.join(skillsDir, "SkillMutationTarget.ts"),
       );
+      assert.isTrue(targetReachable.has("workspace/TaskFolderStore.ts"));
+      assert.isTrue(targetReachable.has("orchestration-v2/ProjectStore.ts"));
+      assert.isTrue(targetReachable.has("orchestration-v2/ProjectionStore.ts"));
+      assert.isTrue(targetReachable.has("vcs/VcsProcess.ts"));
+
+      // Control: the same walker sees the upper modules from SkillMutationSource.
+      const sourceReachable = yield* transitiveImports(
+        path.join(skillsDir, "SkillMutationSource.ts"),
+      );
+      assert.isTrue(sourceReachable.has("provider/SkillInventory.ts"));
+      assert.isTrue(sourceReachable.has("provider/ActivePrompts.ts"));
+      assert.isTrue(sourceReachable.has("skills/SkillMutationTarget.ts"));
     }),
   );
 
   it.effect(
-    "proves personal rows from environment, project and thread snapshots only with environment intent",
+    "proveSetup inspects neutral parents, worktree exclusion, subdirectory no-Git, and Claude alias / Git state",
     () =>
       Effect.gen(function* () {
-        const fx = yield* fixture();
-        yield* fx.skill(fx.home, "personal");
-        yield* fx.skill(fx.repo, "workspace");
+        const gitCalls: VcsProcess.VcsProcessInput[] = [];
+        const fx = yield* fixture((input) => gitCalls.push(input));
+        yield* fx.init(fx.repo);
+        yield* fx.fs.remove(fx.path.join(fx.repo, ".agents"), { recursive: true });
+
         yield* fx.use(
           Effect.gen(function* () {
             const proofs = yield* Target.SkillMutationTarget;
-            const keys = [];
-            for (const [target, intent] of [
-              [ENVIRONMENT, ENVIRONMENT],
-              [{ kind: "project", projectId: PROJECT }, REGISTERED],
-              [{ kind: "thread", threadId: THREAD }, CHECKOUT],
-            ] as const) {
-              const page = yield* fx.snapshot(target);
-              const ref = sourceRef(
-                page,
-                page.rows.find((row) => row.provenance === "neutral")!,
-              );
-              const proved = yield* proofs.proveSource(SESSION, ref, ENVIRONMENT);
-              keys.push(proved.targetIdentity);
-              if (intent.kind !== "environment") {
-                yield* expectRefusal(proofs.proveSource(SESSION, ref, intent), "alternate-parent");
-                const workspace = page.rows.find((row) => row.provenance === "workspace")!;
-                yield* expectRefusal(
-                  proofs.proveSource(SESSION, sourceRef(page, workspace), ENVIRONMENT),
-                  "wrong-checkout",
-                );
-              }
-              const other = { ...SESSION, sessionId: AuthSessionId.make("session-b") };
-              yield* expectRefusal(
-                proofs.proveSource(other, ref, ENVIRONMENT),
-                "snapshot-mismatch",
-              );
+
+            // Environment neutral proof includes filesystem class.
+            const envProof = yield* proofs.proveSetup(SESSION, ENVIRONMENT);
+            assert.strictEqual(envProof.scope, "environment");
+            assert.deepStrictEqual(envProof.operationClasses, ["filesystem"]);
+            assert.strictEqual(envProof.projectId, null);
+            assert.strictEqual(envProof.claude, null);
+
+            // Registered owned-Git checkout with Claude inspection.
+            const regEmpty = yield* proofs.proveSetup(SESSION, REGISTERED, { includeClaude: true });
+            assert.strictEqual(regEmpty.scope, "registered");
+            assert.deepStrictEqual(regEmpty.operationClasses, ["filesystem"]);
+            assert.strictEqual(regEmpty.git.kind, "owned");
+            assert.strictEqual(regEmpty.workspaceRoot, fx.repo);
+            assert.deepStrictEqual(regEmpty.parents, [null, null]);
+            assert.isNotNull(regEmpty.claude);
+            assert.strictEqual(regEmpty.claude.parent, null);
+            assert.strictEqual(regEmpty.claude.alias.kind, "absent");
+            assert.deepStrictEqual(regEmpty.claude.git, {
+              kind: "checked",
+              coreSymlinks: true,
+              indexStatus: "absent",
+              headPresent: false,
+            });
+
+            // core.symlinks = false is reported; malformed value fails closed.
+            git(fx.repo, "config", "core.symlinks", "false");
+            const symlinksOff = yield* proofs.proveSetup(SESSION, REGISTERED, {
+              includeClaude: true,
+            });
+            assert.strictEqual(symlinksOff.claude?.git.kind, "checked");
+            if (symlinksOff.claude?.git.kind === "checked") {
+              assert.strictEqual(symlinksOff.claude.git.coreSymlinks, false);
             }
-            assert.strictEqual(new Set(keys).size, 1);
-            fx.rows.project = { ...fx.rows.project!, workspaceRoot: fx.home };
-            const overlapping = sourceRef(yield* fx.snapshot());
+            git(fx.repo, "config", "core.symlinks", "not-a-bool");
             yield* expectRefusal(
-              proofs.proveSource(SESSION, overlapping, REGISTERED),
-              "alternate-parent",
+              proofs.proveSetup(SESSION, REGISTERED, { includeClaude: true }),
+              "unreadable",
             );
+            git(fx.repo, "config", "--unset", "core.symlinks");
+
+            // Symlink .claude is refused without following.
+            const claudeDir = fx.path.join(fx.repo, ".claude");
+            const outside = fx.path.join(fx.root, "outside-claude");
+            yield* fx.fs.makeDirectory(outside);
+            yield* fx.fs.symlink(outside, claudeDir);
+            yield* expectRefusal(
+              proofs.proveSetup(SESSION, REGISTERED, { includeClaude: true }),
+              "symlink",
+            );
+            // Neutral-only proveSetup does not inspect .claude.
+            const neutralOnly = yield* proofs.proveSetup(SESSION, REGISTERED);
+            assert.strictEqual(neutralOnly.claude, null);
+            yield* fx.fs.remove(claudeDir);
+
+            // .claude/.git is refused as unowned-repository.
+            yield* fx.fs.makeDirectory(claudeDir);
+            yield* fx.fs.makeDirectory(fx.path.join(claudeDir, ".git"));
+            yield* expectRefusal(
+              proofs.proveSetup(SESSION, REGISTERED, { includeClaude: true }),
+              "unowned-repository",
+            );
+            yield* fx.fs.remove(fx.path.join(claudeDir, ".git"), { recursive: true });
+
+            // Conflicting real directory at .claude/skills.
+            const claudeSkills = fx.path.join(claudeDir, "skills");
+            yield* fx.fs.makeDirectory(claudeSkills);
+            const conflictDir = yield* proofs.proveSetup(SESSION, REGISTERED, {
+              includeClaude: true,
+            });
+            assert.strictEqual(conflictDir.claude?.alias.kind, "conflict-directory");
+            yield* fx.fs.remove(claudeSkills, { recursive: true });
+
+            // Foreign symlink at .claude/skills.
+            yield* fx.fs.symlink("../other/skills", claudeSkills);
+            const foreign = yield* proofs.proveSetup(SESSION, REGISTERED, { includeClaude: true });
+            assert.strictEqual(foreign.claude?.alias.kind, "foreign-link");
+            yield* fx.fs.remove(claudeSkills);
+
+            // Untracked matching symlink, then tracked matching (dangling because .agents/skills is absent!).
+            yield* fx.fs.symlink("../.agents/skills", claudeSkills);
+            const untracked = yield* proofs.proveSetup(SESSION, REGISTERED, {
+              includeClaude: true,
+            });
+            assert.strictEqual(untracked.claude?.alias.kind, "untracked-match");
+            git(fx.repo, "add", "--", ".claude/skills");
+            const tracked = yield* proofs.proveSetup(SESSION, REGISTERED, { includeClaude: true });
+            assert.strictEqual(tracked.claude?.alias.kind, "tracked-match");
             assert.strictEqual(
-              (yield* proofs.proveSource(SESSION, overlapping, ENVIRONMENT)).targetIdentity,
-              keys[0],
+              tracked.claude?.git.kind === "checked" ? tracked.claude.git.indexStatus : null,
+              "matching-alias",
+            );
+
+            // Committed then staged deletion leaves headPresent: true while disk & index are absent.
+            git(fx.repo, "commit", "-qm", "Track claude alias");
+            git(fx.repo, "rm", "-q", "--", ".claude/skills");
+            const stagedDelete = yield* proofs.proveSetup(SESSION, REGISTERED, {
+              includeClaude: true,
+            });
+            assert.strictEqual(stagedDelete.claude?.alias.kind, "absent");
+            assert.deepStrictEqual(stagedDelete.claude?.git, {
+              kind: "checked",
+              coreSymlinks: true,
+              indexStatus: "absent",
+              headPresent: true,
+            });
+
+            // Staged incompatible alias (file at .claude/skills).
+            yield* fx.fs.makeDirectory(claudeDir, { recursive: true });
+            yield* fx.fs.writeFileString(claudeSkills, "not a link");
+            git(fx.repo, "add", "--", ".claude/skills");
+            const stagedFile = yield* proofs.proveSetup(SESSION, REGISTERED, {
+              includeClaude: true,
+            });
+            assert.strictEqual(stagedFile.claude?.alias.kind, "wrong-type");
+            assert.strictEqual(
+              stagedFile.claude?.git.kind === "checked" ? stagedFile.claude.git.indexStatus : null,
+              "incompatible",
+            );
+
+            // Worktree checkout has empty operationClasses and skips Claude/Git proof even if .claude is a file.
+            const worktree = fx.path.join(fx.root, "wt-setup");
+            git(fx.repo, "worktree", "add", "-q", "-b", "wt-setup-branch", worktree);
+            yield* fx.fs.remove(fx.path.join(worktree, ".claude"), {
+              recursive: true,
+              force: true,
+            });
+            yield* fx.fs.writeFileString(fx.path.join(worktree, ".claude"), "not a directory");
+            fx.rows.thread = { ...fx.rows.thread!, worktreePath: worktree };
+            const gitCallsBeforeWorktree = gitCalls.length;
+            const wtProof = yield* proofs.proveSetup(SESSION, CHECKOUT, { includeClaude: true });
+            assert.strictEqual(wtProof.scope, "worktree");
+            assert.deepStrictEqual(wtProof.operationClasses, []);
+            assert.deepStrictEqual(wtProof.parents, [null, null]);
+            assert.isNull(wtProof.claude);
+            assert.strictEqual(gitCalls.length, gitCallsBeforeWorktree);
+
+            // Registered subdirectory of an outer repo has git: none and never invokes Git.
+            const sub = fx.path.join(fx.repo, "packages", "sub");
+            yield* fx.fs.makeDirectory(sub, { recursive: true });
+            fx.rows.project = { ...fx.rows.project!, workspaceRoot: sub };
+            const gitCallsBefore = gitCalls.length;
+            const subProof = yield* proofs.proveSetup(SESSION, REGISTERED, { includeClaude: true });
+            assert.strictEqual(subProof.git.kind, "none");
+            assert.strictEqual(subProof.claude?.git.kind, "not-applicable");
+            assert.strictEqual(gitCalls.length, gitCallsBefore);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "proveSetupRecovery verifies recorded boundary and target identity without a session",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.fs.remove(fx.path.join(fx.repo, ".agents"), { recursive: true });
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            const initial = yield* proofs.proveSetup(SESSION, REGISTERED);
+            const recovered = yield* proofs.proveSetupRecovery({
+              kind: "registered",
+              projectId: PROJECT,
+              boundaryIdentity: initial.boundary.identity,
+              targetIdentity: initial.targetIdentity,
+            });
+            assert.strictEqual(recovered.boundary.path, initial.boundary.path);
+            assert.deepStrictEqual(recovered.boundary.identity, initial.boundary.identity);
+            assert.strictEqual(recovered.targetIdentity, initial.targetIdentity);
+
+            // Wrong boundary identity fails closed.
+            yield* expectRefusal(
+              proofs.proveSetupRecovery({
+                kind: "registered",
+                projectId: PROJECT,
+                boundaryIdentity: {
+                  dev: initial.boundary.identity.dev,
+                  ino: initial.boundary.identity.ino + 1n,
+                },
+                targetIdentity: initial.targetIdentity,
+              }),
+              "changed",
+            );
+
+            // Deleted project fails closed.
+            fx.rows.project = { ...fx.rows.project!, deletedAt: AT };
+            yield* expectRefusal(
+              proofs.proveSetupRecovery({
+                kind: "registered",
+                projectId: PROJECT,
+                boundaryIdentity: initial.boundary.identity,
+                targetIdentity: initial.targetIdentity,
+              }),
+              "target-unavailable",
             );
           }),
         );
       }),
   );
 
-  it.effect.each([
-    "definition inode replaced",
-    "ancestor swapped with definition inode preserved",
-  ] as const)("rejects a stale source when its %s", (change) =>
-    Effect.gen(function* () {
-      const fx = yield* fixture();
-      const skill = yield* fx.skill(fx.repo, "a");
-      const file = fx.path.join(skill, "SKILL.md");
-      yield* fx.use(
-        Effect.gen(function* () {
-          const proofs = yield* Target.SkillMutationTarget;
-          const ref = sourceRef(yield* fx.snapshot());
-          yield* proofs.proveSource(SESSION, ref, REGISTERED);
-          if (change === "definition inode replaced") {
-            yield* fx.fs.rename(file, fx.path.join(fx.root, "old-file"));
-            yield* fx.fs.writeFileString(file, "replacement");
-          } else {
-            const old = fx.path.join(fx.root, "old-parent");
-            yield* fx.fs.rename(fx.neutral(fx.repo), old);
-            yield* fx.fs.makeDirectory(skill, { recursive: true });
-            yield* fx.fs.link(fx.path.join(old, "a", "SKILL.md"), file);
-          }
-          yield* expectRefusal(proofs.proveSource(SESSION, ref, REGISTERED), "changed");
-        }),
-      );
-    }),
+  it.effect(
+    "isolates ownership Git reads from global config and includes while scrubbing ambient config and protocols",
+    () =>
+      Effect.gen(function* () {
+        const gitCalls: VcsProcess.VcsProcessInput[] = [];
+        const fx = yield* fixture((input) => gitCalls.push(input));
+        yield* fx.init(fx.repo);
+        yield* fx.fs.remove(fx.path.join(fx.repo, ".agents"), { recursive: true });
+
+        // Ensure no local core.symlinks key exists in .git/config, and attach an external include setting core.symlinks=false.
+        NodeChildProcess.spawnSync("git", [
+          "-C",
+          fx.repo,
+          "config",
+          "--local",
+          "--unset-all",
+          "core.symlinks",
+        ]);
+        const globalConfigPath = fx.path.join(fx.root, "global.gitconfig");
+        const includedConfigPath = fx.path.join(fx.root, "included.gitconfig");
+        yield* fx.fs.writeFileString(globalConfigPath, "[core]\n\tsymlinks = false\n");
+        yield* fx.fs.writeFileString(includedConfigPath, "[core]\n\tsymlinks = false\n");
+        git(fx.repo, "config", "--local", "include.path", includedConfigPath);
+
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            overrideProcessEnv({
+              GIT_CONFIG_GLOBAL: globalConfigPath,
+              GIT_CONFIG_PARAMETERS: "'core.symlinks=false'",
+            }),
+          ),
+          (restore) => Effect.sync(restore),
+        );
+
+        const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            gitCalls.length = 0;
+
+            const isolated = yield* proofs.proveSetup(SESSION, REGISTERED, { includeClaude: true });
+            assert.deepStrictEqual(isolated.claude?.git, {
+              kind: "checked",
+              coreSymlinks: true,
+              indexStatus: "absent",
+              headPresent: false,
+            });
+
+            const ownershipCalls = gitCalls.filter((call) =>
+              call.operation.startsWith("SkillMutationTarget.readGit"),
+            );
+            assert.isAtLeast(ownershipCalls.length, 3);
+            for (const call of ownershipCalls) {
+              assert.isTrue(
+                call.args.includes("core.fsmonitor=false"),
+                `${call.operation} disables fsmonitor`,
+              );
+              assert.isTrue(
+                call.args.includes(`core.hooksPath=${nullDevice}`),
+                `${call.operation} disables hooks`,
+              );
+              assert.isTrue(
+                call.args.includes("core.pager=cat"),
+                `${call.operation} disables pager`,
+              );
+              assert.strictEqual(call.env?.GIT_CONFIG_GLOBAL, nullDevice, call.operation);
+              assert.strictEqual(call.env?.GIT_CONFIG_NOSYSTEM, "1", call.operation);
+              assert.strictEqual(call.env?.GIT_OPTIONAL_LOCKS, "0", call.operation);
+              assert.strictEqual(call.env?.GIT_NO_LAZY_FETCH, "1", call.operation);
+              assert.strictEqual(call.env?.GIT_ALLOW_PROTOCOL, "", call.operation);
+              assert.strictEqual(call.env?.GIT_TERMINAL_PROMPT, "0", call.operation);
+              assert.strictEqual(call.env?.GIT_PAGER, "cat", call.operation);
+              assert.strictEqual(call.env?.PAGER, "cat", call.operation);
+              assert.isTrue(
+                "GIT_CONFIG" in (call.env ?? {}) && call.env?.GIT_CONFIG === undefined,
+                `${call.operation} scrubs GIT_CONFIG`,
+              );
+              assert.isTrue(
+                "GIT_CONFIG_PARAMETERS" in (call.env ?? {}) &&
+                  call.env?.GIT_CONFIG_PARAMETERS === undefined,
+                `${call.operation} scrubs GIT_CONFIG_PARAMETERS`,
+              );
+              assert.isTrue(
+                "GIT_CONFIG_COUNT" in (call.env ?? {}) && call.env?.GIT_CONFIG_COUNT === undefined,
+                `${call.operation} scrubs GIT_CONFIG_COUNT`,
+              );
+              assert.isTrue(
+                "GIT_EXTERNAL_DIFF" in (call.env ?? {}) &&
+                  call.env?.GIT_EXTERNAL_DIFF === undefined,
+                `${call.operation} scrubs GIT_EXTERNAL_DIFF`,
+              );
+            }
+
+            const coreSymlinksCall = ownershipCalls.find(
+              (call) => call.operation === "SkillMutationTarget.readGitCoreSymlinks",
+            );
+            assert.isDefined(coreSymlinksCall);
+            assert.isTrue(coreSymlinksCall?.args.includes("--local"));
+            assert.isTrue(coreSymlinksCall?.args.includes("--no-includes"));
+
+            // Local core.symlinks = false is still honored.
+            git(fx.repo, "config", "--local", "core.symlinks", "false");
+            const localFalse = yield* proofs.proveSetup(SESSION, REGISTERED, {
+              includeClaude: true,
+            });
+            assert.strictEqual(
+              localFalse.claude?.git.kind === "checked" ? localFalse.claude.git.coreSymlinks : null,
+              false,
+            );
+          }),
+        );
+      }),
   );
 });
