@@ -1,10 +1,12 @@
 import {
+  CLAUDE_FIRST_PARTY_ENDPOINT,
   ClaudeBypassSettings,
   ClaudeSettingsLaunchArgError,
   claudeSdkBypassSettings,
   claudeSdkLaunchArgSettings,
   claudeWorkspaceSettingsFilesByPrecedence,
   decodeClaudeBypassSettings,
+  findClaudeCustomEndpointPinBlocker,
   isClaudeContextPolicyRouteQualified,
   isClaudeEnvTruthy,
   isolatesClaudeHomeAccount,
@@ -417,6 +419,22 @@ interface ClaudeContextPolicyPlan {
   readonly qualification?: ClaudeContextPolicyModelQualification;
   readonly launchWindow?: string;
   readonly observedApiProvider?: string;
+  readonly verifiedEndpoint?: string;
+}
+
+function isCustomContextPolicyPlan(plan: ClaudeContextPolicyPlan): boolean {
+  return (
+    plan.verifiedEndpoint !== undefined && plan.verifiedEndpoint !== CLAUDE_FIRST_PARTY_ENDPOINT
+  );
+}
+
+function claudePinnedContextPolicyEndpoint(
+  plan: ClaudeContextPolicyPlan | undefined,
+): string | undefined {
+  if (plan?.launchWindow === undefined || !isCustomContextPolicyPlan(plan)) {
+    return undefined;
+  }
+  return plan.verifiedEndpoint;
 }
 
 const CLAUDE_MANAGED_FAMILY_PATTERN = /(?:^|[.-])claude-(opus|sonnet|haiku|fable)(?:-|$)/;
@@ -473,6 +491,23 @@ function hasManagedModelAutoCompactWindow(
     }
   }
   return false;
+}
+
+function managedSettingsRestrictContextPolicy(
+  managed: Effect.Success<ReturnType<typeof readClaudeManagedContextSettings>>,
+  catalog: ClaudeModelCatalog,
+  apiModelId: string,
+  selectedModel: string,
+): boolean {
+  return (
+    managed.policyHelper !== undefined ||
+    managed.autoCompactEnabled === false ||
+    managed.autoCompactWindow !== undefined ||
+    hasManagedModelAutoCompactWindow(managed.modelSettings, catalog, apiModelId, selectedModel) ||
+    managed.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW !== undefined ||
+    isClaudeEnvTruthy(managed.env?.DISABLE_COMPACT) ||
+    isClaudeEnvTruthy(managed.env?.DISABLE_AUTO_COMPACT)
+  );
 }
 
 function matchesClaudeRootModel(reported: string, apiModelId: string): boolean {
@@ -2792,6 +2827,8 @@ export function makeClaudeQueryOptions(input: {
   /** Route Claude Code's internal tier aliases (haiku/sonnet/opus/subagent) to the selected model. */
   readonly pinTierModelsToSelected?: boolean;
   readonly providerFlagSettings?: ClaudeProviderFlagSettings;
+  /** Pin `ANTHROPIC_BASE_URL` in flag settings when applying a custom-endpoint context policy row. */
+  readonly pinnedEndpoint?: string;
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
@@ -2880,7 +2917,8 @@ export function makeClaudeQueryOptions(input: {
       aliasOverrideEnv === undefined &&
       tierOverrideEnv === undefined &&
       providerFlagSettings === undefined &&
-      autoCompactWindow === undefined) ||
+      autoCompactWindow === undefined &&
+      input.pinnedEndpoint === undefined) ||
     typeof compactQuerySettings === "string"
       ? compactQuerySettings
       : ({
@@ -2897,6 +2935,10 @@ export function makeClaudeQueryOptions(input: {
             ...(autoCompactWindow === undefined
               ? {}
               : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: autoCompactWindow }),
+            // Flag settings outrank process.env and every file tier for ANTHROPIC_BASE_URL.
+            ...(input.pinnedEndpoint === undefined
+              ? {}
+              : { ANTHROPIC_BASE_URL: input.pinnedEndpoint }),
             ...(input.toolSearchOverride === undefined
               ? {}
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
@@ -5775,6 +5817,7 @@ interface ClaudeLiveQueryContext {
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
   readonly contextPolicyLaunchWindow?: string;
+  readonly contextPolicyPinnedEndpoint?: string;
   contextPolicyBinding?: ContextPolicyBinding;
   contextPolicyQualification?: ClaudeContextPolicyModelQualification;
   contextPolicyWindow?: { readonly model: string; readonly tokens: number };
@@ -14235,21 +14278,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               return { identity, resolution: { status: "pending", reason: "sessionCheck" } };
             }
             if (
-              managed.policyHelper !== undefined ||
-              managed.autoCompactEnabled === false ||
-              managed.autoCompactWindow !== undefined ||
-              hasManagedModelAutoCompactWindow(
-                managed.modelSettings,
+              managedSettingsRestrictContextPolicy(
+                managed,
                 catalog,
                 selection.apiModelId,
                 turn.modelSelection.model,
-              ) ||
-              managed.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW !== undefined ||
-              isClaudeEnvTruthy(managed.env?.DISABLE_COMPACT) ||
-              isClaudeEnvTruthy(managed.env?.DISABLE_AUTO_COMPACT)
+              )
             ) {
               return { identity, resolution: { status: "parked", reason: "managedRestriction" } };
             }
+            const isClaudeDriver = CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent;
             const turnRoute = yield* readClaudeContextPolicyRoute({
               config: adapterOptions.settings,
               environment,
@@ -14257,6 +14295,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               launchSettings,
               providerFlagSettings,
               managedEnv: managed.env,
+              strictCustomEndpoint: isClaudeDriver,
             }).pipe(
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(Path.Path, path),
@@ -14271,8 +14310,31 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ) {
               return { identity, resolution: { status: "parked", reason: "unsupportedThreshold" } };
             }
+            const isCustomEndpoint =
+              isClaudeDriver && qualification.endpoint !== CLAUDE_FIRST_PARTY_ENDPOINT;
             let observedApiProvider: string | undefined;
-            if (CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent) {
+            if (isClaudeDriver) {
+              if (isCustomEndpoint) {
+                const pinBlocker = yield* findClaudeCustomEndpointPinBlocker({
+                  config: adapterOptions.settings,
+                  environment,
+                  cwd: cwd ?? undefined,
+                  launchSettings,
+                  providerFlagSettings,
+                  managedEnv: managed.env,
+                }).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                  Effect.provideService(Path.Path, path),
+                  Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+                  Effect.provideService(HostProcess.Platform, hostPlatform),
+                );
+                if (pinBlocker !== undefined) {
+                  return {
+                    identity,
+                    resolution: { status: "parked", reason: "unsupportedThreshold" },
+                  };
+                }
+              }
               const evidence = qualification.route;
               const turnCwd = cwd ?? undefined;
               const evidenceMatchesTurn =
@@ -14281,12 +14343,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 evidence.normalizedEndpoint === turnRoute.normalizedEndpoint &&
                 evidence.usesCloudBackendEnv === turnRoute.usesCloudBackendEnv &&
                 evidence.launchSettingsDigest === turnRoute.launchSettingsDigest;
-              let requireFirstParty = false;
               if (evidenceMatchesTurn) {
                 observedApiProvider = evidence.apiProvider;
-                requireFirstParty = true;
               } else if (adapterOptions.recheckContextPolicyApiProvider !== undefined) {
-                requireFirstParty = true;
+                const recheckProviderFlagSettings = isCustomEndpoint
+                  ? {
+                      ...providerFlagSettings,
+                      env: {
+                        ...providerFlagSettings?.env,
+                        ANTHROPIC_BASE_URL: qualification.endpoint,
+                      },
+                    }
+                  : providerFlagSettings;
                 observedApiProvider =
                   observationLive !== null &&
                   observationLive.settingsCwd === cwd &&
@@ -14296,14 +14364,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     : yield* adapterOptions.recheckContextPolicyApiProvider(cwd, {
                         launchSettings,
                         environment,
-                        providerFlagSettings,
+                        providerFlagSettings: recheckProviderFlagSettings,
                       });
-              } else if (evidence !== undefined) {
-                return {
-                  identity,
-                  resolution: { status: "parked", reason: "unsupportedThreshold" },
-                };
               }
+              const requireFirstParty =
+                isCustomEndpoint ||
+                evidence !== undefined ||
+                adapterOptions.recheckContextPolicyApiProvider !== undefined;
               if (
                 requireFirstParty &&
                 !isClaudeContextPolicyRouteQualified({
@@ -14335,6 +14402,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               identity,
               resolution,
               ...(observedApiProvider === undefined ? {} : { observedApiProvider }),
+              ...(isClaudeDriver ? { verifiedEndpoint: qualification.endpoint } : {}),
               qualification: {
                 cliVersion: qualification.cliVersion,
                 reserveTokens: qualification.reserveTokens,
@@ -14378,9 +14446,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? previous
               : undefined;
           let result: ContextPolicyBinding["result"];
+          const plannedPinnedEndpoint = claudePinnedContextPolicyEndpoint(plan);
+          const launchMatchesLive =
+            plan.launchWindow === live.contextPolicyLaunchWindow &&
+            plannedPinnedEndpoint === live.contextPolicyPinnedEndpoint;
           if (resolution.status !== "ready") {
             result = resolution;
-          } else if (plan.launchWindow !== live.contextPolicyLaunchWindow) {
+          } else if (!launchMatchesLive) {
             result = { status: "pending", reason: "safeSession" };
           } else if (resolution.target.mode === "defaults") {
             result = { status: "applied", target: resolution.target };
@@ -14399,8 +14471,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             if (
               CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent &&
-              readback?.apiProvider !== undefined &&
-              readback.apiProvider !== "firstParty"
+              readback !== undefined &&
+              (isCustomContextPolicyPlan(plan)
+                ? readback.apiProvider !== "firstParty"
+                : readback.apiProvider !== undefined && readback.apiProvider !== "firstParty")
             ) {
               result = { status: "parked", reason: "unsupportedThreshold" };
             } else if (
@@ -14422,16 +14496,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               result = { status: "failed", reason: "bindingFailed" };
             }
           }
-          if (plan.observedApiProvider !== undefined && live.observedApiProvider === undefined) {
+          if (
+            plan.observedApiProvider !== undefined &&
+            live.observedApiProvider === undefined &&
+            (!isCustomContextPolicyPlan(plan) || result.status !== "parked")
+          ) {
             live.observedApiProvider = plan.observedApiProvider;
           }
           live.contextPolicyBinding = {
             ...identity,
             epoch: ++nextBindingEpoch,
             result,
-            ...(previousApplied !== undefined &&
-            result.status !== "applied" &&
-            plan.launchWindow !== live.contextPolicyLaunchWindow
+            ...(previousApplied !== undefined && result.status !== "applied" && !launchMatchesLive
               ? { previousApplied }
               : {}),
           };
@@ -14635,7 +14711,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (reusable !== null) {
             const policyNeedsReopen =
               initialContextPolicyPlan !== undefined &&
-              initialContextPolicyPlan.launchWindow !== reusable.contextPolicyLaunchWindow;
+              (initialContextPolicyPlan.launchWindow !== reusable.contextPolicyLaunchWindow ||
+                claudePinnedContextPolicyEndpoint(initialContextPolicyPlan) !==
+                  reusable.contextPolicyPinnedEndpoint);
             if (!policyNeedsReopen || (yield* hasContextPolicyReopenBlockers(reusable))) {
               return yield* reuseQuery(reusable, initialContextPolicyPlan);
             }
@@ -14681,7 +14759,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               compiledSelection.queryIdentity === initialSelection.queryIdentity &&
               Equal.equals(launchArgSettings, reusable.launchArgSettings) &&
               (contextPolicyPlan === undefined ||
-                contextPolicyPlan.launchWindow === reusable.contextPolicyLaunchWindow)
+                (contextPolicyPlan.launchWindow === reusable.contextPolicyLaunchWindow &&
+                  claudePinnedContextPolicyEndpoint(contextPolicyPlan) ===
+                    reusable.contextPolicyPinnedEndpoint))
             ) {
               return yield* reuseQuery(reusable, initialContextPolicyPlan);
             }
@@ -14741,76 +14821,89 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const initialDialogOwner = turnInput.appThread;
           let openedQuery: ClaudeLiveQueryContext | null = null;
           const onUserDialog = makeOnUserDialog(initialDialogOwner, () => openedQuery);
-          const queryOptions = makeClaudeQueryOptions({
-            driver: CLAUDE_PROVIDER,
-            activePromptsHook: makeClaudeActivePromptsHook(activePrompts),
-            modelSelection: turnInput.modelSelection,
-            modelCatalog: catalog,
-            nativeThreadId,
-            title: turnInput.appThread.title,
-            resume: shouldResume,
-            ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
-            cwd: turnInput.runtimePolicy.cwd,
-            ...(turnInput.runtimePolicy.workspace === undefined
-              ? {}
-              : { workspace: turnInput.runtimePolicy.workspace }),
-            attachmentsDir,
-            settings:
-              contextPolicyPlan?.launchWindow === undefined
-                ? adapterOptions.settings
-                : { ...adapterOptions.settings, autoCompactWindow: contextPolicyPlan.launchWindow },
-            // Delegated threads have no one typing, so they never ask for suggestions.
-            promptSuggestions:
-              !isDelegatedAppThread(turnInput.appThread) && (yield* promptSuggestionsEnabled),
-            ...(launchArgSettings === undefined
-              ? {}
-              : { sdkSettings: claudeSdkLaunchArgSettings(launchArgSettings) }),
-            environment: claudeQueryEnvironment(
-              environment,
-              turnInput.appThread,
-              turnInput.appThread.lineage.relationshipToParent === "subagent"
-                ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
-                : undefined,
-              shouldResume,
-            ),
-            ...(library === undefined
-              ? {}
-              : {
-                  library,
-                  libraryCliVersion:
-                    library.plugins.length > 0
-                      ? yield* adapterOptions.libraryCliVersion ?? Effect.succeed(null)
-                      : null,
-                }),
-            tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
-            ...(mcpOverrides.allowedTools === undefined
-              ? {}
-              : { allowedTools: mcpOverrides.allowedTools }),
-            ...(mcpOverrides.mcpServers === undefined
-              ? {}
-              : { mcpServers: mcpOverrides.mcpServers }),
-            deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
-            linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled ?? false,
-            permissionMode: queryPolicy.permissionMode,
-            ...(queryPolicy.allowDangerouslySkipPermissions === undefined
-              ? {}
-              : {
-                  allowDangerouslySkipPermissions: queryPolicy.allowDangerouslySkipPermissions,
-                }),
-            canUseTool,
-            onUserDialog,
-            onElicitation,
-            onStop,
-            supportedDialogKinds: ["resume_return"],
-            ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
-            ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
-            ...(adapterOptions.pinTierModelsToSelected === true
-              ? { pinTierModelsToSelected: true }
-              : {}),
-            ...(providerFlagSettings === undefined
-              ? {}
-              : { providerFlagSettings: providerFlagSettings }),
-          });
+          let pinnedEndpoint = claudePinnedContextPolicyEndpoint(contextPolicyPlan);
+          const usePromptSuggestions =
+            !isDelegatedAppThread(turnInput.appThread) && (yield* promptSuggestionsEnabled);
+          const subagentPromptCacheTtl =
+            turnInput.appThread.lineage.relationshipToParent === "subagent"
+              ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
+              : undefined;
+          const resolvedLibraryCliVersion =
+            library === undefined
+              ? undefined
+              : library.plugins.length > 0
+                ? yield* adapterOptions.libraryCliVersion ?? Effect.succeed(null)
+                : null;
+          const buildQueryOptions = (
+            launchWindow: string | undefined,
+            endpointPin: string | undefined,
+          ) =>
+            makeClaudeQueryOptions({
+              driver: CLAUDE_PROVIDER,
+              activePromptsHook: makeClaudeActivePromptsHook(activePrompts),
+              modelSelection: turnInput.modelSelection,
+              modelCatalog: catalog,
+              nativeThreadId,
+              title: turnInput.appThread.title,
+              resume: shouldResume,
+              ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
+              cwd: turnInput.runtimePolicy.cwd,
+              ...(turnInput.runtimePolicy.workspace === undefined
+                ? {}
+                : { workspace: turnInput.runtimePolicy.workspace }),
+              attachmentsDir,
+              settings:
+                launchWindow === undefined
+                  ? adapterOptions.settings
+                  : { ...adapterOptions.settings, autoCompactWindow: launchWindow },
+              // Delegated threads have no one typing, so they never ask for suggestions.
+              promptSuggestions: usePromptSuggestions,
+              ...(launchArgSettings === undefined
+                ? {}
+                : { sdkSettings: claudeSdkLaunchArgSettings(launchArgSettings) }),
+              environment: claudeQueryEnvironment(
+                environment,
+                turnInput.appThread,
+                subagentPromptCacheTtl,
+                shouldResume,
+              ),
+              ...(library === undefined
+                ? {}
+                : {
+                    library,
+                    libraryCliVersion: resolvedLibraryCliVersion ?? null,
+                  }),
+              tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
+              ...(mcpOverrides.allowedTools === undefined
+                ? {}
+                : { allowedTools: mcpOverrides.allowedTools }),
+              ...(mcpOverrides.mcpServers === undefined
+                ? {}
+                : { mcpServers: mcpOverrides.mcpServers }),
+              deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
+              linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled ?? false,
+              permissionMode: queryPolicy.permissionMode,
+              ...(queryPolicy.allowDangerouslySkipPermissions === undefined
+                ? {}
+                : {
+                    allowDangerouslySkipPermissions: queryPolicy.allowDangerouslySkipPermissions,
+                  }),
+              canUseTool,
+              onUserDialog,
+              onElicitation,
+              onStop,
+              supportedDialogKinds: ["resume_return"],
+              ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
+              ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
+              ...(adapterOptions.pinTierModelsToSelected === true
+                ? { pinTierModelsToSelected: true }
+                : {}),
+              ...(providerFlagSettings === undefined
+                ? {}
+                : { providerFlagSettings: providerFlagSettings }),
+              ...(endpointPin === undefined ? {} : { pinnedEndpoint: endpointPin }),
+            });
+          let queryOptions = buildQueryOptions(contextPolicyPlan?.launchWindow, pinnedEndpoint);
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
             .pipe(Effect.orElseSucceed(() => turnInput.runtimePolicy.cwd));
@@ -14821,32 +14914,80 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             facts: undefined,
           });
           let trustedPlugins: ProviderCapabilityInventory["plugins"] | undefined;
-          const openQueryRuntime = queryRunner.open({
-            threadId: turnInput.threadId,
-            providerSessionId: input.providerSessionId,
-            options: queryOptions,
-            ...(redactDiagnostics === undefined ? {} : { redactDiagnostics }),
-            onCapabilityObservation: (kind, observation) =>
-              Effect.sync(() => {
-                const cwd = turnInput.runtimePolicy.cwd;
-                if (!cwd) return;
-                const cached = inventories.get(cwd);
-                if (kind === "plugins") trustedPlugins = observation;
-                const current =
-                  cached?.identity === inventoryIdentity
-                    ? cached.inventory
-                    : unknownCapabilityInventory();
-                inventories.delete(cwd);
-                inventories.set(cwd, {
-                  identity: inventoryIdentity,
-                  inventory: { ...current, [kind]: observation },
-                  ...(cached?.identity !== inventoryIdentity || cached.tools === undefined
-                    ? {}
-                    : { tools: cached.tools }),
-                });
-                if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
-              }),
-            ...(turnInput.resume ? { resume: true } : {}),
+          const openQueryRuntime = Effect.gen(function* () {
+            // Re-read managed settings inside the gate for custom rows so a policy rollout during
+            // the wait cannot outrank the pin on launch.
+            if (pinnedEndpoint !== undefined && contextPolicyPlan !== undefined) {
+              const latestManaged = yield* readManagedContextSettings(
+                turnInput.runtimePolicy.cwd,
+              ).pipe(Effect.orElseSucceed(() => undefined));
+              const latestManagedRestriction =
+                latestManaged !== undefined &&
+                managedSettingsRestrictContextPolicy(
+                  latestManaged,
+                  catalog,
+                  compiledSelection.apiModelId,
+                  turnInput.modelSelection.model,
+                );
+              const latestPinBlocker =
+                latestManaged === undefined
+                  ? "policySettings:unreadable"
+                  : latestManagedRestriction
+                    ? undefined
+                    : yield* findClaudeCustomEndpointPinBlocker({
+                        config: adapterOptions.settings,
+                        environment,
+                        cwd: turnInput.runtimePolicy.cwd ?? undefined,
+                        launchSettings: launchArgSettings,
+                        providerFlagSettings,
+                        managedEnv: latestManaged.env,
+                      }).pipe(
+                        Effect.provideService(FileSystem.FileSystem, fileSystem),
+                        Effect.provideService(Path.Path, path),
+                        Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+                        Effect.provideService(HostProcess.Platform, hostPlatform),
+                      );
+              if (latestManagedRestriction || latestPinBlocker !== undefined) {
+                pinnedEndpoint = undefined;
+                contextPolicyPlan = {
+                  identity: contextPolicyPlan.identity,
+                  resolution: {
+                    status: "parked",
+                    reason: latestManagedRestriction
+                      ? "managedRestriction"
+                      : "unsupportedThreshold",
+                  },
+                };
+                queryOptions = buildQueryOptions(undefined, undefined);
+              }
+            }
+            return yield* queryRunner.open({
+              threadId: turnInput.threadId,
+              providerSessionId: input.providerSessionId,
+              options: queryOptions,
+              ...(redactDiagnostics === undefined ? {} : { redactDiagnostics }),
+              onCapabilityObservation: (kind, observation) =>
+                Effect.sync(() => {
+                  const cwd = turnInput.runtimePolicy.cwd;
+                  if (!cwd) return;
+                  const cached = inventories.get(cwd);
+                  if (kind === "plugins") trustedPlugins = observation;
+                  const current =
+                    cached?.identity === inventoryIdentity
+                      ? cached.inventory
+                      : unknownCapabilityInventory();
+                  inventories.delete(cwd);
+                  inventories.set(cwd, {
+                    identity: inventoryIdentity,
+                    inventory: { ...current, [kind]: observation },
+                    ...(cached?.identity !== inventoryIdentity || cached.tools === undefined
+                      ? {}
+                      : { tools: cached.tools }),
+                  });
+                  if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
+                }),
+              ...(turnInput.resume ? { resume: true } : {}),
+            });
           });
           // The SDK spawns the CLI per turn, so only the open waits for a provider update.
           const querySession = yield* adapterOptions.installationGate === undefined
@@ -14864,6 +15005,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ...(contextPolicyPlan?.launchWindow === undefined
                     ? {}
                     : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: contextPolicyPlan.launchWindow }),
+                  ...(pinnedEndpoint === undefined ? {} : { ANTHROPIC_BASE_URL: pinnedEndpoint }),
                 };
           const flagEnvironment = secretFlagEnvironment ?? openedFlagEnvironment;
           if (secretFlagEnvironment !== undefined) {
@@ -14898,6 +15040,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(contextPolicyPlan?.launchWindow === undefined
               ? {}
               : { contextPolicyLaunchWindow: contextPolicyPlan.launchWindow }),
+            ...(pinnedEndpoint === undefined
+              ? {}
+              : { contextPolicyPinnedEndpoint: pinnedEndpoint }),
             dialogOwner: initialDialogOwner,
             selection: compiledSelection,
             flagEnvironment,

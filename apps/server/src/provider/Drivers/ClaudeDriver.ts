@@ -1,5 +1,4 @@
 import {
-  CLAUDE_FIRST_PARTY_ENDPOINT,
   isClaudeContextPolicyRouteQualified,
   isolatesClaudeHomeAccount,
   readClaudeEndpointStatus,
@@ -137,44 +136,36 @@ export const CLAUDE_CONTEXT_FILES: DriverContextFilesDeclaration = {
   sizeLimit: { kind: "unknown" },
 };
 
+export type VerifiedClaudeContextPolicy = Omit<ClaudeContextPolicyQualification, "route">;
+
 // Populate only after the installed-version gate proves the actual trigger, reserve, and reset.
-const verifiedClaudeContextPolicies: ReadonlyMap<
-  string,
-  Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
-> = new Map();
+const verifiedClaudeContextPolicies: ReadonlyArray<VerifiedClaudeContextPolicy> = [];
 
 export function qualifyClaudeContextPolicy(
   snapshot: ProviderSnapshot,
-  verified: ReadonlyMap<
-    string,
-    Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
-  > = verifiedClaudeContextPolicies,
+  verified: ReadonlyArray<VerifiedClaudeContextPolicy> = verifiedClaudeContextPolicies,
 ): ClaudeContextPolicyQualification | undefined {
-  const endpoint = CLAUDE_FIRST_PARTY_ENDPOINT;
   const cliVersion = snapshot.version;
+  const route = snapshot.contextPolicyRoute;
   if (
     !snapshot.enabled ||
     !snapshot.installed ||
     snapshot.status !== "ready" ||
     cliVersion === null ||
-    !isClaudeContextPolicyRouteQualified({
-      route: snapshot.contextPolicyRoute,
-      expectedEndpoint: endpoint,
-      requireFirstPartyApiProvider: true,
-    })
+    route === undefined ||
+    route.normalizedEndpoint === null
   )
     return undefined;
-  const match = verified.get(cliVersion);
-  return match === undefined
-    ? undefined
-    : {
-        cliVersion,
-        endpoint,
-        ...(snapshot.contextPolicyRoute === undefined
-          ? {}
-          : { route: snapshot.contextPolicyRoute }),
-        ...match,
-      };
+  const match = verified.find(
+    (row) =>
+      row.cliVersion === cliVersion &&
+      isClaudeContextPolicyRouteQualified({
+        route,
+        expectedEndpoint: row.endpoint,
+        requireFirstPartyApiProvider: true,
+      }),
+  );
+  return match === undefined ? undefined : { ...match, route };
 }
 
 export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.Path> = {

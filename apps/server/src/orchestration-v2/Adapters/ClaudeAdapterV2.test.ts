@@ -4048,6 +4048,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
     ) => NonNullable<ClaudeAdapterV2.ClaudeAgentSdkQuerySession["readContextPolicy"]>;
     readonly resolveSettings?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["resolveSettings"];
+    readonly installationGate?: ClaudeAdapterV2.ClaudeAdapterV2Options["installationGate"];
     readonly observeThreadTools?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeThreadTools"];
     readonly observeConfiguredThreadTools?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeConfiguredThreadTools"];
     readonly readThreadContextPolicy?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["readThreadContextPolicy"];
@@ -4131,6 +4132,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ? { providerFlagSettings: options.providerFlagSettings }
           : {}),
         ...(options?.driver ? { driver: options.driver } : {}),
+        ...(options?.installationGate === undefined
+          ? {}
+          : { installationGate: options.installationGate }),
         continuationRequests: {
           offer: (request) =>
             Effect.sync(() => {
@@ -4470,6 +4474,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       typeof options?.settings === "object"
         ? options.settings.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW
         : undefined;
+    const pinnedBaseUrl = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) =>
+      typeof options?.settings === "object" ? options.settings.env?.ANTHROPIC_BASE_URL : undefined;
     const enabled = (apiModel: string, window: number, threshold: number) => ({
       cliVersion: version,
       model: apiModel,
@@ -5059,6 +5065,50 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               event.attachment.providerThreadId === harness.providerThread.id,
           );
           assert.isDefined(activeInvalidation);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "keeps a qualified oMLX row with an unsuccessful readback on base behavior without Claude custom-route pinning",
+      () =>
+        Effect.gen(function* () {
+          const modelSelection = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "fixture-omlx",
+            options: [],
+          };
+          const endpoint = "http://omlx.invalid:8000";
+          const rawFlagEndpoint = `${endpoint}/`;
+          const harness = yield* makeWakeHarnessWithOptions({
+            driver: T3_INSTRUCTION_DRIVERS.omlx,
+            modelCatalog: Effect.succeed({ models: [] }),
+            pinTierModelsToSelected: true,
+            providerFlagSettings: { env: { ANTHROPIC_BASE_URL: rawFlagEndpoint } },
+            contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+            readContextPolicy: () =>
+              Effect.succeed(enabled(modelSelection.model, 133_000, 117_000)),
+          });
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              yield* DateTime.now,
+              1,
+              policy(1, fixed(100_000), {
+                modelSelection,
+                windowTokens: 200_000,
+              }),
+            ),
+          );
+          yield* result(harness, 1);
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.lengthOf(harness.offeredMessages, 1);
+          assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+          // Claude custom-route pinning must not overwrite oMLX's providerFlagSettings endpoint.
+          assert.equal(pinnedBaseUrl(harness.getOpenedOptions()), rawFlagEndpoint);
+          assert.deepEqual(binding(harness)?.result, {
+            status: "failed",
+            reason: "bindingFailed",
+          });
         }).pipe(Effect.provide(services)),
     );
 
@@ -6474,7 +6524,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.provide(services)),
     );
 
-    it.effect.each([
+    it.effect.each<{
+      readonly name: string;
+      readonly qualifiedEndpoint?: string;
+      readonly baseUrl?: string;
+      readonly includeRecheck?: boolean;
+      readonly recheckApiProvider?: string | undefined;
+      readonly selectedModel?: string;
+      readonly windowTokens?: number;
+      readonly expectedApplied: boolean;
+    }>([
       {
         name: "normalized default route applies",
         baseUrl: "https://API.ANTHROPIC.COM:443/",
@@ -6495,17 +6554,151 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         baseUrl: "http://api.anthropic.com",
         expectedApplied: false,
       },
+      {
+        name: "first-party qualified turn resolving to custom endpoint parks",
+        qualifiedEndpoint: "https://api.anthropic.com",
+        baseUrl: "https://proxy.example.test",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to normalized A applies",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://PROXY.EXAMPLE.TEST:443/",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: true,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to double trailing slash parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test//",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to empty query delimiter parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test?",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to empty fragment delimiter parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test#",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to trailing backslash parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test\\",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to first-party parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to custom endpoint B parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://other.example.test",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified turn resolving to prefix subpath parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test/v1",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified model alias absent from row parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        selectedModel: "vendor-alias-model",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A qualified window absent from row parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test",
+        includeRecheck: true,
+        recheckApiProvider: "firstParty",
+        windowTokens: 500_000,
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A without route evidence or recheck parks instead of accepting undefined provider",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test",
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A with undefined recheck apiProvider parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test",
+        includeRecheck: true,
+        recheckApiProvider: undefined,
+        expectedApplied: false,
+      },
+      {
+        name: "custom endpoint A with gateway recheck apiProvider parks",
+        qualifiedEndpoint: "https://proxy.example.test",
+        baseUrl: "https://proxy.example.test",
+        includeRecheck: true,
+        recheckApiProvider: "gateway",
+        expectedApplied: false,
+      },
     ])(
       "applies the same normalized route check at turn time ($name)",
-      ({ baseUrl, expectedApplied }) =>
+      ({
+        qualifiedEndpoint,
+        baseUrl,
+        includeRecheck,
+        recheckApiProvider,
+        selectedModel,
+        windowTokens,
+        expectedApplied,
+      }) =>
         Effect.gen(function* () {
+          const endpoint = qualifiedEndpoint ?? qualification.endpoint;
+          const isCustomEndpoint = endpoint !== qualification.endpoint;
+          const modelSelection =
+            selectedModel === undefined
+              ? CLAUDE_TEST_MODEL_SELECTION
+              : { ...CLAUDE_TEST_MODEL_SELECTION, model: selectedModel, options: [] };
           const harness = yield* makeWakeHarnessWithOptions({
             settings: {
               ...DEFAULT_CLAUDE_SETTINGS,
-              launchArgs: `--settings ${JSON.stringify(JSON.stringify({ env: { ANTHROPIC_BASE_URL: baseUrl } }))}`,
+              ...(baseUrl === undefined
+                ? {}
+                : {
+                    launchArgs: `--settings ${JSON.stringify(JSON.stringify({ env: { ANTHROPIC_BASE_URL: baseUrl } }))}`,
+                  }),
             },
-            contextPolicyQualification: Effect.succeed(qualification),
-            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+            contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+            ...(includeRecheck === true
+              ? { recheckContextPolicyApiProvider: () => Effect.succeed(recheckApiProvider) }
+              : {}),
+            readContextPolicy: () =>
+              Effect.succeed({
+                ...enabled(modelSelection.model, 133_000, 100_000),
+                ...(isCustomEndpoint ? { apiProvider: "firstParty" } : {}),
+              }),
           });
           const now = yield* DateTime.now;
           yield* harness.runtime.startTurn(
@@ -6514,14 +6707,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               now,
               1,
               policy(1, fixed(100_000), {
-                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-                windowTokens: 200_000,
+                modelSelection,
+                windowTokens: windowTokens ?? 200_000,
               }),
             ),
           );
           yield* result(harness, 1);
           if (expectedApplied) {
             assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+            if (isCustomEndpoint) {
+              assert.equal(pinnedBaseUrl(harness.getOpenedOptions()), endpoint);
+            }
             assert.deepEqual(binding(harness)?.result, {
               status: "applied",
               target: { mode: "threshold", atTokens: 100_000 },
@@ -6732,6 +6928,78 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           );
           yield* result(liveVertexHarness, 1);
           assert.deepEqual(binding(liveVertexHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 2e. Custom endpoint with matching route evidence applies with apiProvider: "firstParty"
+          // readback, and parks if live readback omits apiProvider (undefined) or reports gateway.
+          const proxyEndpoint = "https://proxy.example.test";
+          yield* fileSystem.writeFileString(
+            path.join(repoRoot, ".claude", "settings.local.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: proxyEndpoint } }),
+          );
+          const proxyQualification = {
+            ...qualification,
+            endpoint: proxyEndpoint,
+            route: {
+              normalizedEndpoint: proxyEndpoint,
+              apiProvider: "firstParty",
+              usesCloudBackendEnv: false,
+              cwd: leafCwd,
+            },
+          };
+          let proxyRechecks = 0;
+          const proxyLiveAppliedHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed(proxyQualification),
+            recheckContextPolicyApiProvider: () =>
+              Effect.sync(() => {
+                proxyRechecks += 1;
+                return "firstParty";
+              }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+          });
+          yield* proxyLiveAppliedHarness.runtime.startTurn(
+            turn(proxyLiveAppliedHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(proxyLiveAppliedHarness, 1);
+          assert.equal(proxyRechecks, 0);
+          assert.equal(launchWindow(proxyLiveAppliedHarness.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(proxyLiveAppliedHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          const proxyMissingReadbackProviderHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed(proxyQualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* proxyMissingReadbackProviderHarness.runtime.startTurn(
+            turn(proxyMissingReadbackProviderHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(proxyMissingReadbackProviderHarness, 1);
+          assert.deepEqual(binding(proxyMissingReadbackProviderHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          const proxyGatewayReadbackHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed(proxyQualification),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "gateway" }),
+          });
+          yield* proxyGatewayReadbackHarness.runtime.startTurn(
+            turn(proxyGatewayReadbackHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(proxyGatewayReadbackHarness, 1);
+          assert.deepEqual(binding(proxyGatewayReadbackHarness)?.result, {
             status: "parked",
             reason: "unsupportedThreshold",
           });
@@ -7567,6 +7835,593 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               : [],
           );
           assert.equal(turnThresholds.at(-1), 137_000);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "pins the custom row endpoint in flag settings so file-tier disagreement still routes to the row while leaving first-party unpinned",
+      () =>
+        Effect.gen(function* () {
+          if (yield* HostProcess.isWindows) return;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-custom-pin-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          const repoRoot = path.join(baseDir, "repo");
+          const leafCwd = path.join(repoRoot, "packages", "leaf");
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(repoRoot, ".git"), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(repoRoot, ".claude"), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(leafCwd, ".claude"), { recursive: true });
+
+          const rowEndpoint = "https://proxy.example.test";
+          const homeEnv = { ANTHROPIC_BASE_URL: "https://fallback.example.test" };
+          const leafProjectEnv = { ANTHROPIC_BASE_URL: "https://other.example.test" };
+          yield* fileSystem.writeFileString(
+            path.join(homeDir, "settings.json"),
+            JSON.stringify({ env: homeEnv }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(leafCwd, ".claude", "settings.json"),
+            JSON.stringify({ env: leafProjectEnv }),
+          );
+          // Ancestor repo local settings match row A (T3 reads it because it skips the CLI's
+          // ownership check, whereas Claude Code skips an unowned ancestor and falls back to leaf).
+          yield* fileSystem.writeFileString(
+            path.join(repoRoot, ".claude", "settings.local.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://PROXY.EXAMPLE.TEST:443/" } }),
+          );
+
+          const leafPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: leafCwd,
+          });
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const customHarness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: homeDir },
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              endpoint: rowEndpoint,
+              route: {
+                normalizedEndpoint: rowEndpoint,
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: leafCwd,
+              },
+            }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+          });
+          yield* customHarness.runtime.startTurn(turn(customHarness, now, 1, desired, leafPolicy));
+          yield* result(customHarness, 1);
+
+          const opened = customHarness.getOpenedOptions();
+          const openedFlagEnv =
+            typeof opened?.settings === "object" && opened.settings !== null
+              ? opened.settings.env
+              : undefined;
+          assert.equal(launchWindow(opened), "133000");
+          assert.equal(pinnedBaseUrl(opened), rowEndpoint);
+          // Native CLI precedence when ancestor localSettings is skipped:
+          // userSettings < projectSettings (leaf) < flagSettings (T3's pin).
+          const nativeEffectiveEnv = {
+            ...homeEnv,
+            ...leafProjectEnv,
+            ...openedFlagEnv,
+          };
+          assert.equal(nativeEffectiveEnv.ANTHROPIC_BASE_URL, rowEndpoint);
+          assert.deepEqual(binding(customHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          // Control: first-party rows are not pinned in flag settings.
+          const firstPartyCwd = path.join(baseDir, "first-party");
+          yield* fileSystem.makeDirectory(firstPartyCwd, { recursive: true });
+          const firstPartyHome = path.join(baseDir, "first-party-home");
+          yield* fileSystem.makeDirectory(firstPartyHome, { recursive: true });
+          const firstPartyHarness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: firstPartyHome },
+            environment: { HOME: firstPartyHome },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: firstPartyCwd,
+              },
+            }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* firstPartyHarness.runtime.startTurn(
+            turn(
+              firstPartyHarness,
+              now,
+              1,
+              desired,
+              ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: firstPartyCwd,
+              }),
+            ),
+          );
+          yield* result(firstPartyHarness, 1);
+          assert.equal(launchWindow(firstPartyHarness.getOpenedOptions()), "133000");
+          assert.isUndefined(pinnedBaseUrl(firstPartyHarness.getOpenedOptions()));
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each<{
+      readonly name: string;
+      readonly managedEnv?: Readonly<Record<string, string>>;
+      readonly extraEnv?: NodeJS.ProcessEnv;
+      readonly homeSettingsEnv?: Readonly<Record<string, string>>;
+      readonly launchArgs?: string;
+      readonly expectedApplied?: boolean;
+    }>([
+      {
+        name: "managed settings sets ANTHROPIC_BASE_URL (different)",
+        managedEnv: { ANTHROPIC_BASE_URL: "https://managed.example.test" },
+      },
+      {
+        name: "managed settings sets ANTHROPIC_BASE_URL (same endpoint still outranks pin)",
+        managedEnv: { ANTHROPIC_BASE_URL: "https://proxy.example.test" },
+      },
+      {
+        name: "managed settings sets CLAUDE_CODE_USE_BEDROCK",
+        managedEnv: { CLAUDE_CODE_USE_BEDROCK: "1" },
+      },
+      {
+        name: "ANTHROPIC_UNIX_SOCKET in process env",
+        extraEnv: { ANTHROPIC_UNIX_SOCKET: "/tmp/claude-proxy.sock" },
+      },
+      {
+        name: "ANTHROPIC_UNIX_SOCKET whitespace-only in process env blocks (raw JS truthy in Ae)",
+        extraEnv: { ANTHROPIC_UNIX_SOCKET: "   " },
+      },
+      {
+        name: "ANTHROPIC_UNIX_SOCKET empty string in process env does not block",
+        extraEnv: { ANTHROPIC_UNIX_SOCKET: "" },
+        expectedApplied: true,
+      },
+      {
+        name: "ANTHROPIC_UNIX_SOCKET in user settings.json",
+        homeSettingsEnv: { ANTHROPIC_UNIX_SOCKET: "/tmp/claude-proxy.sock" },
+      },
+      {
+        name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET in process env",
+        extraEnv: { CLAUDE_CODE_RUNNER_MODEL_SOCKET: "/tmp/runner-model.sock" },
+      },
+      {
+        name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET whitespace-only in process env does not block (trimmed L.str() in CLI)",
+        extraEnv: { CLAUDE_CODE_RUNNER_MODEL_SOCKET: "   " },
+        expectedApplied: true,
+      },
+      {
+        name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET empty string in process env does not block",
+        extraEnv: { CLAUDE_CODE_RUNNER_MODEL_SOCKET: "" },
+        expectedApplied: true,
+      },
+      {
+        name: "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST in process env",
+        extraEnv: { CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" },
+      },
+      {
+        name: "CLAUDE_CODE_HOST_AUTH_ENV_VAR in process env",
+        extraEnv: { CLAUDE_CODE_HOST_AUTH_ENV_VAR: "ANTHROPIC_AUTH_TOKEN" },
+      },
+      {
+        name: "CLAUDE_CODE_HOST_AUTH_ENV_VAR whitespace-only in process env blocks (raw JS truthy in W)",
+        extraEnv: { CLAUDE_CODE_HOST_AUTH_ENV_VAR: "   " },
+      },
+      {
+        name: "CLAUDE_CODE_HOST_AUTH_ENV_VAR empty string in process env does not block",
+        extraEnv: { CLAUDE_CODE_HOST_AUTH_ENV_VAR: "" },
+        expectedApplied: true,
+      },
+      {
+        name: "CLAUDE_CODE_ENTRYPOINT=claude-desktop in process env",
+        extraEnv: { CLAUDE_CODE_ENTRYPOINT: "claude-desktop" },
+      },
+      {
+        name: "CLAUDE_CODE_ENVIRONMENT_KIND=byoc in process env",
+        extraEnv: { CLAUDE_CODE_ENVIRONMENT_KIND: "byoc" },
+      },
+      {
+        name: "CLAUDE_CODE_REMOTE_TOOLS_PIN_STORED_LOGIN in process env",
+        extraEnv: { CLAUDE_CODE_REMOTE_TOOLS_PIN_STORED_LOGIN: "1" },
+      },
+      {
+        name: "CLAUDE_CODE_REMOTE in process env",
+        extraEnv: { CLAUDE_CODE_REMOTE: "true" },
+      },
+      {
+        name: "--setting-sources launch flag",
+        launchArgs: "--setting-sources local",
+      },
+      {
+        name: "--managed-settings launch flag",
+        launchArgs: `--managed-settings '{"env":{}}'`,
+      },
+      {
+        name: "--managed-settings-in-initialize launch flag",
+        launchArgs: "--managed-settings-in-initialize",
+      },
+      {
+        name: "--bare launch flag",
+        launchArgs: "--bare",
+      },
+      {
+        name: "--project-config-root launch flag",
+        launchArgs: "--project-config-root /tmp/other-root",
+      },
+      {
+        name: "--autocompact launch flag",
+        launchArgs: "--autocompact 150000",
+      },
+      {
+        name: "--sdk-url launch flag",
+        launchArgs: "--sdk-url https://sdk.example.test",
+      },
+      {
+        name: "--initialize-fields=settings launch flag",
+        launchArgs: "--initialize-fields=settings",
+      },
+      {
+        name: "--initialize-fields settings (space-separated) launch flag",
+        launchArgs: "--initialize-fields settings",
+      },
+      {
+        name: "--initialize-fields comma-list containing settings",
+        launchArgs: "--initialize-fields=disallowedTools,settings",
+      },
+      {
+        name: "repeated --initialize-fields where final occurrence names settings blocks",
+        launchArgs: "--initialize-fields=disallowedTools --initialize-fields=settings",
+      },
+      {
+        name: "repeated --initialize-fields where final occurrence omits settings does not block",
+        launchArgs: "--initialize-fields=settings --initialize-fields=disallowedTools",
+        expectedApplied: true,
+      },
+      {
+        name: "--initialize-fields=settings inside --append-system-prompt value does not block",
+        launchArgs: "--append-system-prompt '--initialize-fields=settings'",
+        expectedApplied: true,
+      },
+      {
+        name: "--initialize-fields without settings does not block",
+        launchArgs: "--initialize-fields=disallowedTools",
+        expectedApplied: true,
+      },
+    ])(
+      "refuses custom-route qualification when a source outranks the pin, changes transport, or carries an irreconcilable flag ($name)",
+      ({ managedEnv, extraEnv, homeSettingsEnv, launchArgs, expectedApplied = false }) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-pin-refusal-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          const turnCwd = path.join(baseDir, "workspace");
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          yield* fileSystem.makeDirectory(turnCwd, { recursive: true });
+          const rowEndpoint = "https://proxy.example.test";
+          yield* fileSystem.writeFileString(
+            path.join(homeDir, "settings.json"),
+            JSON.stringify({
+              env: { ANTHROPIC_BASE_URL: rowEndpoint, ...homeSettingsEnv },
+            }),
+          );
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const harness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              homePath: homeDir,
+              ...(launchArgs === undefined ? {} : { launchArgs }),
+            },
+            environment: { HOME: homeDir, ...extraEnv },
+            ...(managedEnv === undefined
+              ? {}
+              : {
+                  resolveSettings: async () => ({
+                    effective: { env: managedEnv },
+                    provenance: {},
+                    sources: [{ source: "managed", settings: { env: managedEnv } }],
+                  }),
+                }),
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              endpoint: rowEndpoint,
+              route: {
+                normalizedEndpoint: rowEndpoint,
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: turnCwd,
+              },
+            }),
+            recheckContextPolicyApiProvider: () => Effect.succeed("firstParty"),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+          });
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              now,
+              1,
+              desired,
+              ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: turnCwd,
+              }),
+            ),
+          );
+          yield* result(harness, 1);
+          if (expectedApplied) {
+            assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+            assert.equal(pinnedBaseUrl(harness.getOpenedOptions()), rowEndpoint);
+            assert.deepEqual(binding(harness)?.result, {
+              status: "applied",
+              target: { mode: "threshold", atTokens: 100_000 },
+            });
+          } else {
+            assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+            assert.isUndefined(pinnedBaseUrl(harness.getOpenedOptions()));
+            assert.deepEqual(binding(harness)?.result, {
+              status: "parked",
+              reason: "unsupportedThreshold",
+            });
+          }
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "scopes the parked provider-cache guard to custom routes across two successive turns",
+      () =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const runTwoTurns = (input: {
+            readonly endpoint: string;
+            readonly launchArgs?: string;
+          }) =>
+            Effect.gen(function* () {
+              let recheckCalls = 0;
+              const harness = yield* makeWakeHarnessWithOptions({
+                freshQueueOnReopen: true,
+                close: Queue.shutdown,
+                ...(input.launchArgs === undefined
+                  ? {}
+                  : { settings: { ...DEFAULT_CLAUDE_SETTINGS, launchArgs: input.launchArgs } }),
+                contextPolicyQualification: Effect.succeed({
+                  ...qualification,
+                  endpoint: input.endpoint,
+                  models: new Map([[model, new Set([200_000])]]),
+                  route: {
+                    normalizedEndpoint: input.endpoint,
+                    apiProvider: "firstParty",
+                    usesCloudBackendEnv: false,
+                  },
+                }),
+                recheckContextPolicyApiProvider: () =>
+                  Effect.sync(() => {
+                    recheckCalls += 1;
+                    return recheckCalls === 1 ? "firstParty" : undefined;
+                  }),
+                readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+              });
+
+              // Turn 1: recheck succeeds positively, then parks on an unqualified 500K window
+              // without running readback, while background work holds the query for Turn 2.
+              yield* harness.runtime.startTurn(
+                turn(
+                  harness,
+                  now,
+                  1,
+                  policy(1, fixed(100_000), {
+                    modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                    windowTokens: 500_000,
+                  }),
+                ),
+              );
+              yield* harness.offerAndWait(wakeTaskStarted);
+              yield* result(harness, 1);
+              assert.equal(recheckCalls, 1);
+              assert.deepEqual(binding(harness)?.result, {
+                status: "parked",
+                reason: "unsupportedThreshold",
+              });
+
+              // Turn 2: qualified 200K window restored while the query is reused; a second recheck
+              // returns undefined (transient miss).
+              yield* harness.runtime.startTurn(
+                turn(
+                  harness,
+                  now,
+                  2,
+                  policy(2, fixed(100_000), {
+                    modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                    windowTokens: 200_000,
+                  }),
+                ),
+              );
+              yield* result(harness, 2);
+              return { recheckCalls, turn2Result: binding(harness)?.result };
+            });
+
+          // First-party keeps the old cache write on parked Turn 1 so Turn 2 reuses the observation.
+          const firstParty = yield* runTwoTurns({ endpoint: "https://api.anthropic.com" });
+          assert.equal(firstParty.recheckCalls, 1);
+          assert.deepEqual(firstParty.turn2Result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+
+          // Custom route retains the cache guard on parked Turn 1 so Turn 2 rechecks and parks on miss.
+          const customEndpoint = "https://proxy.example.test";
+          const custom = yield* runTwoTurns({
+            endpoint: customEndpoint,
+            launchArgs: `--settings ${JSON.stringify(JSON.stringify({ env: { ANTHROPIC_BASE_URL: customEndpoint } }))}`,
+          });
+          assert.equal(custom.recheckCalls, 2);
+          assert.deepEqual(custom.turn2Result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "rechecks custom-route managed policy inside the installation gate immediately before open while leaving first-party untouched",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-gate-policy-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          const turnCwd = path.join(baseDir, "workspace");
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          yield* fileSystem.makeDirectory(turnCwd, { recursive: true });
+
+          const rowEndpoint = "https://proxy.example.test";
+          yield* fileSystem.writeFileString(
+            path.join(homeDir, "settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: rowEndpoint } }),
+          );
+
+          let managedOverrideActive = false;
+          const harness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              homePath: homeDir,
+            },
+            environment: { HOME: homeDir },
+            resolveSettings: async () =>
+              managedOverrideActive
+                ? {
+                    effective: {
+                      env: { ANTHROPIC_BASE_URL: "https://managed-b.example.test" },
+                    },
+                    provenance: {},
+                    sources: [
+                      {
+                        source: "managed",
+                        settings: {
+                          env: { ANTHROPIC_BASE_URL: "https://managed-b.example.test" },
+                        },
+                      },
+                    ],
+                  }
+                : {
+                    effective: { env: {} },
+                    provenance: {},
+                    sources: [],
+                  },
+            installationGate: ProviderInstallationGate.ProviderInstallationGate.of({
+              execute: (_instanceId, effect) =>
+                Effect.sync(() => {
+                  // Simulate managed policy landing while the turn waits on the installation gate.
+                  managedOverrideActive = true;
+                }).pipe(Effect.andThen(effect)),
+              executeSharedRoot: () => Effect.die("unused"),
+              update: () => Effect.die("unused"),
+              updateSharedRoot: () => Effect.die("unused"),
+            }),
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              endpoint: rowEndpoint,
+              route: {
+                normalizedEndpoint: rowEndpoint,
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: turnCwd,
+              },
+            }),
+            recheckContextPolicyApiProvider: () => Effect.succeed("firstParty"),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+          });
+
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              now,
+              1,
+              desired,
+              ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: turnCwd,
+              }),
+            ),
+          );
+          yield* result(harness, 1);
+
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+          assert.isUndefined(pinnedBaseUrl(harness.getOpenedOptions()));
+          assert.deepEqual(binding(harness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // First-party control: the installation-gate managed recheck is custom-route only.
+          let firstPartyResolveCalls = 0;
+          let firstPartyGateEntered = false;
+          let firstPartyResolveCallsInsideGate = 0;
+          const firstPartyHarness = yield* makeWakeHarnessWithOptions({
+            resolveSettings: async () => {
+              firstPartyResolveCalls += 1;
+              if (firstPartyGateEntered) firstPartyResolveCallsInsideGate += 1;
+              return { effective: { env: {} }, provenance: {}, sources: [] };
+            },
+            installationGate: ProviderInstallationGate.ProviderInstallationGate.of({
+              execute: (_instanceId, effect) =>
+                Effect.sync(() => {
+                  firstPartyGateEntered = true;
+                }).pipe(Effect.andThen(effect)),
+              executeSharedRoot: () => Effect.die("unused"),
+              update: () => Effect.die("unused"),
+              updateSharedRoot: () => Effect.die("unused"),
+            }),
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              endpoint: "https://api.anthropic.com",
+            }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+          });
+          yield* firstPartyHarness.runtime.startTurn(turn(firstPartyHarness, now, 1, desired));
+          yield* result(firstPartyHarness, 1);
+          assert.isAbove(firstPartyResolveCalls, 0);
+          assert.equal(firstPartyResolveCallsInsideGate, 0);
+          assert.equal(launchWindow(firstPartyHarness.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(firstPartyHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
         }).pipe(Effect.provide(services)),
     );
   });
