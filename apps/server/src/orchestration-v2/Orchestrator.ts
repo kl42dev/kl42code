@@ -3999,7 +3999,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           failedRun?.id === endedRunId &&
           failedRun.workspacePreparation?.type === "worktree" &&
           projection.thread.worktreePath === null) ||
-        worktreeSetupPending(projection);
+        orchestrationV2WorktreePending(projection.thread.worktreePath, projection.runs);
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       const projectOverride =
         settings.projectSettingsOverrides[projection.thread.projectId]?.providerInstances?.[

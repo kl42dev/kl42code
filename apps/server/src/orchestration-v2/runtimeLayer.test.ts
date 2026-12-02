@@ -14449,6 +14449,7 @@ it.effect.each([
   ["scratch failed immediately before adoption", "existing_worktree", "failed", false],
   ["scratch interrupted immediately before adoption", "existing_worktree", "interrupted", false],
   ["scratch failed before later work and adoption", "existing_worktree", "failed", true],
+  ["new worktree failed before later work and return to main", "worktree", "failed", true],
 ] as const)(
   "drains the queue after workspace changes — %s",
   ([_name, strategy, settlement, movedOn]) =>
