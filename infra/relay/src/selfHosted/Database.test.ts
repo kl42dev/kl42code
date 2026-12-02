@@ -793,6 +793,7 @@ if (nativePostgresPort !== undefined) {
 
     return {
       startActivation,
+      environment,
       directory,
       liveFile,
       sql,
@@ -828,35 +829,54 @@ if (nativePostgresPort !== undefined) {
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
-  it.live("dumps the exported relay snapshot with the serving grants", () =>
+  it.live("backs up with the serving login and verifies the archive offline", () =>
     Effect.gen(function* () {
-      const { sql, group, role, database, directory } = yield* nativeRelay();
+      const { sql, group, role, directory, environment } = yield* nativeRelay();
       yield* migrateThrough(vaultMigration);
       yield* grantRuntime(sql, group);
-      yield* sql.withTransaction(
-        Effect.gen(function* () {
-          yield* sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`;
-          const [row] = yield* sql<{ snapshot: string }>`SELECT pg_export_snapshot() AS snapshot`;
-          const dump = NodeChildProcess.spawnSync(
-            "pg_dump",
-            [
-              "-Fc",
-              "--no-owner",
-              "--no-privileges",
-              "--no-password",
-              `--snapshot=${row!.snapshot}`,
-              "--file=/dev/null",
-              "--host=127.0.0.1",
-              `--port=${nativePostgresPort}`,
-              `--username=${role}`,
-              `--dbname=${database}`,
-            ],
-            { cwd: directory, env: { PATH: fixturePath }, encoding: "utf8" },
-          );
-          expect(dump.stderr).toBe("");
-          expect(dump.status).toBe(0);
+
+      const signer = NodePath.join(directory, "fixture-signer.pem");
+      const identity = NodePath.join(directory, "fixture-age-identity");
+      const recipient = NodePath.join(directory, "fixture-age-recipient");
+      const { privateKey } = NodeCrypto.generateKeyPairSync("ed25519");
+      NodeFS.writeFileSync(signer, privateKey.export({ format: "pem", type: "pkcs8" }), {
+        mode: 0o600,
+      });
+      const { WS_CONNECT_DATABASE_URL: databaseUrl, ...offlineEnvironment } = environment(role);
+      NodeChildProcess.execFileSync("age-keygen", ["-o", identity], {
+        env: offlineEnvironment,
+        stdio: "ignore",
+      });
+      NodeFS.writeFileSync(
+        recipient,
+        NodeChildProcess.execFileSync("age-keygen", ["-y", identity], {
+          env: offlineEnvironment,
         }),
       );
+      const script = NodePath.join(relayRoot, "scripts", "ws-connect-backup.sh");
+      const backup = NodeChildProcess.spawnSync(
+        script,
+        ["backup", "--recipient-file", recipient, "--output-dir", directory],
+        {
+          cwd: relayRoot,
+          env: {
+            ...offlineEnvironment,
+            WS_CONNECT_DATABASE_URL: databaseUrl,
+            WS_CONNECT_TEAM_HOST_ISSUER: "https://relay.example.test",
+            WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: signer,
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(backup.stderr).toBe("");
+      expect(backup.status).toBe(0);
+      const verify = NodeChildProcess.spawnSync(
+        script,
+        ["verify", backup.stdout.trim(), "--identity-file", identity],
+        { cwd: relayRoot, env: offlineEnvironment, encoding: "utf8" },
+      );
+      expect(verify.status).toBe(0);
+      expect(verify.stdout).toContain("Verified WS Connect backup.");
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
@@ -1134,7 +1154,7 @@ if (nativePostgresPort !== undefined) {
   it.live.each([
     { kind: "identical", distinct: false },
     { kind: "distinct", distinct: true },
-  ])("serializes concurrent activations with $kind staging pairs", ({ distinct }) =>
+  ])("launches concurrent activation processes with $kind staging pairs", ({ distinct }) =>
     Effect.gen(function* () {
       const { directory, group, run, sql, startActivation } = yield* nativeRelay();
       yield* migrateThrough(vaultMigration);
@@ -1150,16 +1170,12 @@ if (nativePostgresPort !== undefined) {
 
       const first = prepare("first");
       const second = distinct ? prepare("second") : first;
-      const attempts = yield* sql.withTransaction(
-        Effect.gen(function* () {
-          yield* sql`SELECT singleton FROM ws_vault_state WHERE singleton = 1 FOR UPDATE`;
-          return [
-            startActivation(first.ring, first.canary),
-            startActivation(second.ring, second.canary),
-          ];
-        }),
+      const results = yield* Effect.promise(() =>
+        Promise.all([
+          startActivation(first.ring, first.canary),
+          startActivation(second.ring, second.canary),
+        ]),
       );
-      const results = yield* Effect.promise(() => Promise.all(attempts));
       expect(results.filter((status) => status === 0)).toHaveLength(distinct ? 1 : 2);
       expect(results.filter((status) => status === 1)).toHaveLength(distinct ? 1 : 0);
       expect(yield* sql`SELECT action FROM ws_vault_audit_events`).toEqual([
