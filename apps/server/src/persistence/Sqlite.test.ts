@@ -515,10 +515,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
         const reentryErr = yield* Effect.void.pipe(
           Effect.provide(
             SqlitePersistence.layerCliStorage("ordinary", {
-              onBeforeReentry: fs.writeFileString(
-                NodePath.join(reentryConfig.stateDir, "environment-restore-journal.json"),
-                '{"version":1}\n',
-              ),
+              onBeforeReentry: fs
+                .writeFileString(
+                  NodePath.join(reentryConfig.stateDir, "environment-restore-journal.json"),
+                  '{"version":1}\n',
+                )
+                .pipe(Effect.orDie),
             }).pipe(Layer.provide(ServerConfig.layer(reentryConfig))),
           ),
           Effect.flip,

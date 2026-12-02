@@ -808,26 +808,37 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
             lan: Option.some(false),
           }).pipe(Effect.provide(preloadLayer), Effect.flip);
           assert.equal(preloadError._tag, "ServerSecretStoreMaintenanceError");
-          assert.equal(
-            preloadError[Runtime.errorExitCode],
-            SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
+          if (preloadError._tag === "ServerSecretStoreMaintenanceError") {
+            assert.equal(
+              preloadError[Runtime.errorExitCode],
+              SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
+            );
+          }
+          const serveError = yield* Command.runWith(CliServer.serveCommand, {
+            version: "0.0.0-test",
+          })(["--base-dir", fixture.baseDir, "--port", "3773", "--host", "127.0.0.1"]).pipe(
+            Effect.provide(preloadLayer),
+            Effect.flip,
           );
-          for (const command of [CliServer.serveCommand, CliServer.startCommand] as const) {
-            const cmdError = yield* Command.runWith(command, { version: "0.0.0-test" })([
-              "--base-dir",
-              fixture.baseDir,
-              "--port",
-              "3773",
-              "--host",
-              "127.0.0.1",
-            ]).pipe(Effect.provide(preloadLayer), Effect.flip);
-            assert.equal(cmdError._tag, "ServerSecretStoreMaintenanceError");
-            if (cmdError._tag === "ServerSecretStoreMaintenanceError") {
-              assert.equal(
-                cmdError[Runtime.errorExitCode],
-                SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
-              );
-            }
+          assert.equal(serveError._tag, "ServerSecretStoreMaintenanceError");
+          if (serveError._tag === "ServerSecretStoreMaintenanceError") {
+            assert.equal(
+              serveError[Runtime.errorExitCode],
+              SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
+            );
+          }
+          const startError = yield* Command.runWith(CliServer.startCommand, {
+            version: "0.0.0-test",
+          })(["--base-dir", fixture.baseDir, "--port", "3773", "--host", "127.0.0.1"]).pipe(
+            Effect.provide(preloadLayer),
+            Effect.flip,
+          );
+          assert.equal(startError._tag, "ServerSecretStoreMaintenanceError");
+          if (startError._tag === "ServerSecretStoreMaintenanceError") {
+            assert.equal(
+              startError[Runtime.errorExitCode],
+              SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
+            );
           }
           assert.isTrue(yield* fs.exists(files.request));
         }),

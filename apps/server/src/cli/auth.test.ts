@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command, GlobalFlag } from "effect/cli";
@@ -57,6 +58,22 @@ const fakeProcessRunnerLayer = Layer.mock(ProcessRunner.ProcessRunner)({
 });
 
 const runCli = (args: ReadonlyArray<string>) => Command.runWith(cli, { version: "0.0.0" })(args);
+
+const testDeviceMeta = { deviceType: "desktop" as const, label: "Test Device" };
+
+const dropFetch: typeof globalThis.fetch = () =>
+  Promise.reject(
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+    }),
+  );
+
+const unreachableFetch: typeof globalThis.fetch = () =>
+  Promise.reject(
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+    }),
+  );
 
 const withAuth = Effect.fn(function* <A, E>(
   fixture: { readonly fixtureRoot: string; readonly baseDir: string },
@@ -149,12 +166,6 @@ it.layer(layerCliRuntime)("cli auth, pair, and thread admission", (it) => {
 
         // 2. Uncertain connected send (socket drop after connect) fails with RunningServerNoReplyError
         //    and NEVER falls back to local revocation.
-        const dropFetch: typeof globalThis.fetch = () =>
-          Promise.reject(
-            new TypeError("fetch failed", {
-              cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
-            }),
-          );
         const noReplyErr = yield* runCli([
           "auth",
           "session",
@@ -167,7 +178,7 @@ it.layer(layerCliRuntime)("cli auth, pair, and thread admission", (it) => {
           Effect.provideService(FetchHttpClient.Fetch, dropFetch),
           Effect.flip,
         );
-        assert.equal(noReplyErr._tag, "RunningServerNoReplyError");
+        assert.isTrue(Predicate.isTagged(noReplyErr, "RunningServerNoReplyError"));
         // Target session is still active because local fallback did NOT run.
         const sessionsAfterDrop = yield* withAuth(fixture, (auth) => auth.listSessions());
         assert.isTrue(
@@ -191,13 +202,6 @@ it.layer(layerCliRuntime)("cli auth, pair, and thread admission", (it) => {
           yield* runMigrations({ toMigrationInclusive: pendingId });
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: config.dbPath })));
         yield* writeLiveRuntimeRecord(fixture.stateDir, { ownerId: "stopped-server" });
-
-        const unreachableFetch: typeof globalThis.fetch = () =>
-          Promise.reject(
-            new TypeError("fetch failed", {
-              cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
-            }),
-          );
 
         yield* runCli([
           "auth",
@@ -249,9 +253,12 @@ it.layer(layerCliRuntime)("cli auth, pair, and thread admission", (it) => {
               requireApproval: true,
             });
             yield* auth
-              .exchangeBootstrapCredentialForAccessToken(credA.credential, undefined, undefined, {
-                proofKeyThumbprint: deviceA,
-              })
+              .exchangeBootstrapCredentialForAccessToken(
+                credA.credential,
+                undefined,
+                testDeviceMeta,
+                { proofKeyThumbprint: deviceA },
+              )
               .pipe(Effect.ignore);
           }),
         );
@@ -293,7 +300,7 @@ it.layer(layerCliRuntime)("cli auth, pair, and thread admission", (it) => {
                     .exchangeBootstrapCredentialForAccessToken(
                       credB.credential,
                       undefined,
-                      undefined,
+                      testDeviceMeta,
                       { proofKeyThumbprint: deviceB },
                     )
                     .pipe(Effect.ignore);
@@ -333,9 +340,12 @@ it.layer(layerCliRuntime)("cli auth, pair, and thread admission", (it) => {
               requireApproval: true,
             });
             yield* auth
-              .exchangeBootstrapCredentialForAccessToken(credA.credential, undefined, undefined, {
-                proofKeyThumbprint: deviceA,
-              })
+              .exchangeBootstrapCredentialForAccessToken(
+                credA.credential,
+                undefined,
+                testDeviceMeta,
+                { proofKeyThumbprint: deviceA },
+              )
               .pipe(Effect.ignore);
           }),
         );
@@ -356,7 +366,7 @@ it.layer(layerCliRuntime)("cli auth, pair, and thread admission", (it) => {
                   .exchangeBootstrapCredentialForAccessToken(
                     credB.credential,
                     undefined,
-                    undefined,
+                    testDeviceMeta,
                     { proofKeyThumbprint: deviceB },
                   )
                   .pipe(Effect.ignore);
@@ -557,7 +567,7 @@ it.layer(layerCliRuntime)("cli auth, pair, and thread admission", (it) => {
             Effect.provideService(FetchHttpClient.Fetch, envFetch),
             Effect.flip,
           );
-          assert.equal(err._tag, "SecretStoreAdmissionError");
+          assert.isTrue(Predicate.isTagged(err, "SecretStoreAdmissionError"));
         }
       }),
   );

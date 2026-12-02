@@ -80,8 +80,8 @@ const runAccessChange = Effect.fn("auth.runAccessChange")(function* <A, E, R, E2
       ),
     ),
   }).pipe(
-    Effect.provide(ServerConfig.layer(config)),
-    Effect.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
+    Effect.provideService(ServerConfig.ServerConfig, config),
+    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
   );
 });
 
@@ -239,9 +239,12 @@ const verificationCodeArgument = Argument.String("code").pipe(
   Argument.withDescription("The code the device shows, such as `K7QM-2XFD`."),
 );
 
-export const runConnectDeviceApprove = Effect.fn("auth.runConnectDeviceApprove")(function* (
+export const runConnectDeviceApprove = Effect.fn("auth.runConnectDeviceApprove")(function* <
+  E = never,
+  R = never,
+>(
   flags: CliAuthLocationFlags & { readonly code: string },
-  options?: { readonly onAfterPreLookup?: Effect.Effect<void, unknown> },
+  options?: { readonly onAfterPreLookup?: Effect.Effect<void, E, R> },
 ) {
   // Pre-lookup in its own closed admitted scope so no layout lease stays open into changeState.
   const preLookupMatched = yield* runWithEnvironmentAuth(flags, (environmentAuth) =>
@@ -297,9 +300,12 @@ const connectDeviceApproveCommand = Command.make("approve", {
   Command.withHandler((flags) => runConnectDeviceApprove(flags)),
 );
 
-export const runConnectDeviceRevoke = Effect.fn("auth.runConnectDeviceRevoke")(function* (
+export const runConnectDeviceRevoke = Effect.fn("auth.runConnectDeviceRevoke")(function* <
+  E = never,
+  R = never,
+>(
   flags: CliAuthLocationFlags & { readonly code: string },
-  options?: { readonly onAfterPreLookup?: Effect.Effect<void, unknown> },
+  options?: { readonly onAfterPreLookup?: Effect.Effect<void, E, R> },
 ) {
   // Pre-lookup in its own closed admitted scope so no layout lease stays open into changeState.
   const preLookup = yield* runWithEnvironmentAuth(flags, (environmentAuth) =>

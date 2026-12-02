@@ -23,6 +23,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as References from "effect/References";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -57,6 +58,25 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
 const runCli = (args: ReadonlyArray<string>) =>
   Command.runWith(cli, { version: "0.0.0" })(args).pipe(Effect.provide(layerCliRuntime));
+
+const makeRefusedFetch = (): typeof globalThis.fetch => () =>
+  Promise.reject(
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+    }),
+  );
+
+const makeDropPostFetch =
+  (onPost: () => void): typeof globalThis.fetch =>
+  async (_input, init) => {
+    if (init?.method === "POST") {
+      onPost();
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+      });
+    }
+    return Response.json({ projects: [], updatedAt: "2026-01-01T00:00:00.000Z" });
+  };
 
 const makeConfig = (baseDir: string) =>
   Effect.gen(function* () {
@@ -631,12 +651,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
               ownerId: "dead-owner",
             },
           });
-          const unreachableFetch: typeof globalThis.fetch = () =>
-            Promise.reject(
-              new TypeError("fetch failed", {
-                cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
-              }),
-            );
+          const unreachableFetch = makeRefusedFetch();
           yield* runCli([
             "project",
             "add",
@@ -685,15 +700,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
             },
           });
           let postSeen = false;
-          const dropAfterConnect: typeof globalThis.fetch = async (_input, init) => {
-            if (init?.method === "POST") {
-              postSeen = true;
-              throw new TypeError("fetch failed", {
-                cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
-              });
-            }
-            return Response.json({ projects: [], updatedAt: "2026-01-01T00:00:00.000Z" });
-          };
+          const dropAfterConnect = makeDropPostFetch(() => {
+            postSeen = true;
+          });
           const noReplyErr = yield* runCli([
             "project",
             "add",
@@ -708,7 +717,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
             Effect.flip,
           );
           assert.isTrue(postSeen);
-          assert.equal(noReplyErr._tag, "RunningServerNoReplyError");
+          assert.isTrue(Predicate.isTagged(noReplyErr, "RunningServerNoReplyError"));
           assert.deepEqual((yield* readProjects(uncertainFixture.baseDir)).projects, []);
 
           // 3. Fenced home refuses project mutation before touching DB.
@@ -728,7 +737,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
             "--base-dir",
             fencedFixture.baseDir,
           ]).pipe(Effect.provide(fencedFixture.hostLayer), Effect.flip);
-          assert.equal(fencedErr._tag, "SecretStoreAdmissionError");
+          assert.isTrue(Predicate.isTagged(fencedErr, "SecretStoreAdmissionError"));
           assert.isFalse(yield* fs.exists(NodePath.join(fencedFixture.stateDir, "statev2.sqlite")));
         }),
     );

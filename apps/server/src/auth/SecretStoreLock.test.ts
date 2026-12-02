@@ -34,6 +34,16 @@ const lockModuleUrl = new URL("./SecretStoreLock.ts", import.meta.url).href;
 const currentPlatform = HostProcess.Platform.defaultValue();
 const isPosix = currentPlatform === "darwin" || currentPlatform === "linux";
 
+const captureLockError = (fn: () => unknown): SecretStoreLockError => {
+  try {
+    fn();
+  } catch (error) {
+    assert.instanceOf(error, SecretStoreLockError);
+    return error as SecretStoreLockError;
+  }
+  assert.fail("Expected SecretStoreLockError");
+};
+
 interface LockHelperProcess {
   readonly child: NodeChildProcess.ChildProcess;
   readonly send: (command: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -222,18 +232,14 @@ it.live(
           assert.equal(statsBoth.closeCount - statsBefore.closeCount, 0);
 
           // In-process exclusive conflicts immediately without opening a second handle.
-          let conflictError: unknown;
-          try {
+          const conflictError = captureLockError(() =>
             acquireLayoutLock(fixture.stateDir, {
               mode: "exclusive",
               busyTimeoutMs: 0,
               createIfMissing: false,
-            });
-          } catch (error) {
-            conflictError = error;
-          }
-          assert.instanceOf(conflictError, SecretStoreLockError);
-          assert.equal((conflictError as SecretStoreLockError).reason, "busy");
+            }),
+          );
+          assert.equal(conflictError.reason, "busy");
           assert.equal(getLayoutLockRegistryStatsForTest().openCount - statsBefore.openCount, 1);
 
           // Closing the second shared lease keeps the underlying handle and POSIX lock alive.
@@ -341,18 +347,14 @@ it.live(
         createStateDir: true,
       });
       // createIfMissing: false reports lock_missing without writing anything.
-      let missingErr: unknown;
-      try {
+      const missingErr = captureLockError(() =>
         acquireLayoutLock(fixture.stateDir, {
           mode: "shared",
           busyTimeoutMs: 0,
           createIfMissing: false,
-        });
-      } catch (error) {
-        missingErr = error;
-      }
-      assert.instanceOf(missingErr, SecretStoreLockError);
-      assert.equal((missingErr as SecretStoreLockError).reason, "lock_missing");
+        }),
+      );
+      assert.equal(missingErr.reason, "lock_missing");
       assert.deepEqual(NodeFS.readdirSync(fixture.stateDir), []);
 
       const helperA = yield* acquireHelper(fixture);
@@ -428,18 +430,14 @@ it.live("releases the lock when a holding subprocess exits on SIGTERM or SIGKILL
       assert.equal(acquired.ok, true);
 
       // Parent fails exclusive while helper lives.
-      let busyErr: unknown;
-      try {
+      const busyErr = captureLockError(() =>
         acquireLayoutLock(fixture.stateDir, {
           mode: "exclusive",
           busyTimeoutMs: 0,
           createIfMissing: false,
-        });
-      } catch (error) {
-        busyErr = error;
-      }
-      assert.instanceOf(busyErr, SecretStoreLockError);
-      assert.equal((busyErr as SecretStoreLockError).reason, "busy");
+        }),
+      );
+      assert.equal(busyErr.reason, "busy");
 
       // Kill helper with signal and wait for kernel exit.
       yield* Effect.promise(() => helper.killAndWait(signal));
@@ -470,18 +468,14 @@ it.effect(
       });
       try {
         for (const mode of ["shared", "exclusive"] as const) {
-          let err: unknown;
-          try {
+          const err = captureLockError(() =>
             acquireLayoutLock(fixture.stateDir, {
               mode,
               busyTimeoutMs: 0,
               createIfMissing: false,
-            });
-          } catch (error) {
-            err = error;
-          }
-          assert.instanceOf(err, SecretStoreLockError);
-          assert.equal((err as SecretStoreLockError).reason, "busy");
+            }),
+          );
+          assert.equal(err.reason, "busy");
         }
         assert.equal(getLayoutLockRegistryStatsForTest().openCount - statsBefore.openCount, 1);
 
@@ -495,27 +489,17 @@ it.effect(
         NodeFS.renameSync(replacementPath, lockPath);
 
         // assertHeld detects identity change and further admission is fenced without opening the new inode.
-        let heldErr: unknown;
-        try {
-          exclusive.assertHeld(fixture.stateDir);
-        } catch (error) {
-          heldErr = error;
-        }
-        assert.instanceOf(heldErr, SecretStoreLockError);
-        assert.equal((heldErr as SecretStoreLockError).reason, "unsafe_lock");
+        const heldErr = captureLockError(() => exclusive.assertHeld(fixture.stateDir));
+        assert.equal(heldErr.reason, "unsafe_lock");
 
-        let fencedErr: unknown;
-        try {
+        const fencedErr = captureLockError(() =>
           acquireLayoutLock(fixture.stateDir, {
             mode: "shared",
             busyTimeoutMs: 0,
             createIfMissing: false,
-          });
-        } catch (error) {
-          fencedErr = error;
-        }
-        assert.instanceOf(fencedErr, SecretStoreLockError);
-        assert.equal((fencedErr as SecretStoreLockError).reason, "unsafe_lock");
+          }),
+        );
+        assert.equal(fencedErr.reason, "unsafe_lock");
         assert.equal(getLayoutLockRegistryStatsForTest().openCount - statsBefore.openCount, 1);
       } finally {
         exclusive.release();
@@ -525,35 +509,27 @@ it.effect(
       if (isPosix) {
         const lockPath = secretStoreLockPath(fixture.stateDir);
         NodeFS.chmodSync(lockPath, 0o644);
-        let modeErr: unknown;
-        try {
+        const modeErr = captureLockError(() =>
           acquireLayoutLock(fixture.stateDir, {
             mode: "shared",
             busyTimeoutMs: 0,
             createIfMissing: false,
-          });
-        } catch (error) {
-          modeErr = error;
-        }
-        assert.instanceOf(modeErr, SecretStoreLockError);
-        assert.equal((modeErr as SecretStoreLockError).reason, "unsafe_lock");
+          }),
+        );
+        assert.equal(modeErr.reason, "unsafe_lock");
 
         NodeFS.unlinkSync(lockPath);
         const symlinkTarget = NodePath.join(fixture.fixtureRoot, "real-target");
         NodeFS.writeFileSync(symlinkTarget, "", { mode: 0o600 });
         NodeFS.symlinkSync(symlinkTarget, lockPath);
-        let symlinkErr: unknown;
-        try {
+        const symlinkErr = captureLockError(() =>
           acquireLayoutLock(fixture.stateDir, {
             mode: "shared",
             busyTimeoutMs: 0,
             createIfMissing: false,
-          });
-        } catch (error) {
-          symlinkErr = error;
-        }
-        assert.instanceOf(symlinkErr, SecretStoreLockError);
-        assert.equal((symlinkErr as SecretStoreLockError).reason, "unsafe_lock");
+          }),
+        );
+        assert.equal(symlinkErr.reason, "unsafe_lock");
       }
     }).pipe(Effect.scoped),
 );
@@ -823,10 +799,9 @@ it.effect(
         Effect.flip,
       );
       assert.equal(fenced._tag, "SecretStoreAdmissionError");
-      assert.equal(
-        (fenced as SecretStoreAdmission.SecretStoreAdmissionError).reason,
-        "restore_journal",
-      );
+      if (fenced._tag === "SecretStoreAdmissionError") {
+        assert.equal(fenced.reason, "restore_journal");
+      }
       assert.isFalse(NodeFS.existsSync(NodePath.join(fixtureB.stateDir, "secrets")));
 
       // Expired witness fails before touching records.
@@ -854,10 +829,9 @@ it.effect(
         Effect.flip,
       );
       assert.equal(expiredErr._tag, "SecretStoreAdmissionError");
-      assert.equal(
-        (expiredErr as SecretStoreAdmission.SecretStoreAdmissionError).reason,
-        "unsafe_lock",
-      );
+      if (expiredErr._tag === "SecretStoreAdmissionError") {
+        assert.equal(expiredErr.reason, "unsafe_lock");
+      }
 
       // Two independent ServerSecretStore.layer builds share one underlying handle on the same inode.
       const statsIndependent = getLayoutLockRegistryStatsForTest();

@@ -75,7 +75,7 @@ export class ServerReclaimReadiness extends Context.Service<
   {
     readonly markReady: Effect.Effect<void>;
   }
->()("t3/serverReclaimReadiness") {}
+>()("t3/serverRuntimeStartup/ServerReclaimReadiness") {}
 
 export class ServerRuntimeStartup extends Context.Service<
   ServerRuntimeStartup,

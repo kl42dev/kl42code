@@ -12,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as LogLevel from "effect/LogLevel";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
@@ -215,9 +216,13 @@ export const ensureMinimalStateDirectory = Effect.fn("ServerConfig.ensureMinimal
       return;
     }
     if (existing.value.type !== "Directory") {
-      return yield* Effect.fail(
-        new Error(`State directory path ${stateDir} exists and is not a directory.`),
-      );
+      return yield* PlatformError.systemError({
+        _tag: "Unknown",
+        module: "FileSystem",
+        method: "makeDirectory",
+        pathOrDescriptor: stateDir,
+        description: `State directory path ${stateDir} exists and is not a directory.`,
+      });
     }
   },
 );

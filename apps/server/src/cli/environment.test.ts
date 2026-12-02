@@ -11,6 +11,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
@@ -182,7 +183,7 @@ it.effect(
           Effect.provide(fenced.hostLayer),
           Effect.flip,
         );
-        expect(fencedErr._tag).toBe("SecretStoreAdmissionError");
+        expect(Predicate.isTagged(fencedErr, "SecretStoreAdmissionError")).toBe(true);
         expect(yield* fs.exists(fencedConfig.environmentIdPath)).toBe(false);
         expect(yield* fs.exists(fencedConfig.dbPath)).toBe(false);
       }),

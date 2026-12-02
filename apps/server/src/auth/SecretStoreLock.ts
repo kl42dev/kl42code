@@ -18,6 +18,7 @@ export type LayoutLockMode = "shared" | "exclusive";
 
 export type SecretStoreLockErrorReason = "busy" | "lock_missing" | "unsafe_lock" | "lock_io";
 
+// @effect-diagnostics-next-line extendsNativeError:off -- Pure Node lock core runs before Effect runtime initialization.
 export class SecretStoreLockError extends Error {
   readonly _tag = "SecretStoreLockError" as const;
   readonly reason: SecretStoreLockErrorReason;
@@ -127,13 +128,13 @@ const currentProcessUid = (): number | undefined =>
       ? process.getuid()
       : undefined;
 
-const failLock = (
+function failLock(
   reason: SecretStoreLockErrorReason,
   stateDir: string,
   lockPath: string,
   message: string,
   cause?: unknown,
-): never => {
+): never {
   throw new SecretStoreLockError({
     reason,
     stateDir,
@@ -141,7 +142,7 @@ const failLock = (
     message,
     ...(cause === undefined ? {} : { cause }),
   });
-};
+}
 
 const resolveExistingStateDir = (stateDir: string, createIfMissing: boolean): string => {
   const initialLockPath = secretStoreLockPath(stateDir);
