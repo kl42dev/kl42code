@@ -39,17 +39,17 @@ const replace = {
   value: "  replace fixture ",
 } as const;
 const newField = { op: "new", label: "New", type: "text", value: "" } as const;
-const editRequest = { kind: "edit", input: { ...edit, fields: [keep] } } as const;
+const editRequest = { action: "edit", input: { ...edit, fields: [keep] } } as const;
 const archiveRequest = {
-  kind: "set_archive",
+  action: "set_archive",
   input: { action: "archive", expectedVersion: 3 },
 } as const;
 const restoreRequest = {
-  kind: "set_archive",
+  action: "set_archive",
   input: { action: "restore", expectedVersion: 3 },
 } as const;
-const revealRequest = { kind: "reveal", input: { fieldId: "f_1", expectedVersion: 3 } } as const;
-const purgeRequest = { kind: "purge", input: { expectedVersion: 3 } } as const;
+const revealRequest = { action: "reveal", input: { fieldId: "f_1", expectedVersion: 3 } } as const;
+const purgeRequest = { action: "purge", input: { expectedVersion: 3 } } as const;
 const maximumVersion = 2_147_483_647;
 
 describe("Vault item transitions", () => {
@@ -126,7 +126,11 @@ describe("Vault item transitions", () => {
           fields: Array.from({ length: 16 }, (_, index) =>
             index < 5
               ? { ...keep, id: `f_${index + 1}` }
-              : { ...replace, id: `f_${index + 1}`, value: "\u0001".repeat(4096) },
+              : {
+                  ...replace,
+                  id: `f_${index + 1}`,
+                  value: index < 10 ? "\u0001".repeat(4096) : "a",
+                },
           ),
         },
       },
@@ -141,7 +145,7 @@ describe("Vault item transitions", () => {
   it("allocates sequential fields and version one at create", () => {
     expect(
       decideVaultItemTransition(undefined, {
-        kind: "create",
+        action: "create",
         input: {
           space: { kind: "private" },
           itemId,
@@ -165,7 +169,7 @@ describe("Vault item transitions", () => {
 
   it("orders keep, replace and new, preserves types and never recycles omitted IDs", () => {
     const changed = decideVaultItemTransition(active, {
-      kind: "edit",
+      action: "edit",
       input: { ...edit, fields: [newField, replace, keep] },
     });
     expect(changed).toEqual({

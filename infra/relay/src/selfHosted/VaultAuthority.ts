@@ -5,6 +5,8 @@ import * as RelayDb from "../db.ts";
 import type { wsConnectTeamMembers } from "../persistence/wsConnectTeamSchema.ts";
 import { wsVaultAccounts, type wsVaultState } from "../persistence/wsConnectVaultSchema.ts";
 import type { LockedAccount } from "./AdminGuard.ts";
+import { lockActiveMembership } from "./LegacyTeam.ts";
+import type { VaultRing } from "./vaultKeyFiles.ts";
 
 export const resetRestoredAccounts = Effect.fn("wsConnect.vaultAuthority.resetRestoredAccounts")(
   function* () {
@@ -131,3 +133,71 @@ export function decideVaultAuthority({
   }
   return { kind: "team", teamId: target.teamId };
 }
+
+export type VaultSpaceScope = VaultOwner & { readonly spaceId: string };
+
+type VaultState = typeof wsVaultState.$inferSelect;
+type VaultMode = VaultState["authorityMode"];
+
+export interface VaultAuthoritySelection {
+  readonly selectMode?: (stored: VaultMode) => VaultMode;
+  readonly selectAdmission?: (input: {
+    readonly userId: string;
+    readonly restoreIncarnation: string;
+    readonly stored: string | null;
+  }) => string | null;
+}
+
+function selectedMode(selection: VaultAuthoritySelection, state: VaultState): VaultMode {
+  return selection.selectMode?.(state.authorityMode) ?? state.authorityMode;
+}
+
+export function servesVault(selection: VaultAuthoritySelection, state: VaultState) {
+  return state.lifecycle === "ready" && selectedMode(selection, state) === "exception";
+}
+
+export const resolveVaultAuthority = Effect.fn("wsConnect.vaultAuthority.resolve")(function* <E, R>(
+  selection: VaultAuthoritySelection,
+  ring: VaultRing,
+  state: VaultState,
+  actor: LockedAccount,
+  action: VaultAction,
+  readOwner: Effect.Effect<VaultOwner | undefined, E, R>,
+) {
+  const db = yield* RelayDb.RelayDb;
+  const [account] = yield* db
+    .select({ admittedIncarnation: wsVaultAccounts.admittedIncarnation })
+    .from(wsVaultAccounts)
+    .where(eq(wsVaultAccounts.userId, actor.userId))
+    .for("share");
+  const stored = account?.admittedIncarnation ?? null;
+  const admittedIncarnation = selection.selectAdmission
+    ? selection.selectAdmission({
+        userId: actor.userId,
+        restoreIncarnation: state.restoreIncarnation,
+        stored,
+      })
+    : stored;
+
+  const owner = yield* readOwner;
+  const membership =
+    owner?.kind === "team"
+      ? yield* lockActiveMembership(db, actor.userId, owner.teamId)
+      : undefined;
+  const target =
+    owner?.kind === "team"
+      ? { ...owner, active: membership !== undefined, role: membership?.role }
+      : owner;
+  return decideVaultAuthority({
+    state,
+    actor,
+    action,
+    target,
+    mode: selectedMode(selection, state),
+    admittedIncarnation,
+    ringMatches:
+      ring.generation === state.kekGeneration &&
+      ring.activeKeyId === state.activeKekId &&
+      ring.keys.has(ring.activeKeyId),
+  });
+});
