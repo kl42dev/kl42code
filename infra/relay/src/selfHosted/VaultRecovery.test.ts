@@ -1486,18 +1486,22 @@ it.effect("refuses a ring file changed at the final installation lock", () =>
   ),
 );
 
-it.effect("refuses a symlinked plan", () =>
+it.effect.each(["file", "parent"] as const)("refuses a plan with a symlinked %s", (linked) =>
   withRecovery(
     Effect.gen(function* () {
       const fixture = yield* restore();
       yield* fixture.writePlan();
-      const alias = fixture.path.join(fixture.directory, "alias.json");
-      yield* fixture.fs.symlink(fixture.planFile, alias);
+      const alias = fixture.path.join(fixture.directory, "alias");
+      yield* fixture.fs.symlink(linked === "file" ? fixture.planFile : fixture.directory, alias);
+      const planFile =
+        linked === "file"
+          ? alias
+          : fixture.path.join(alias, fixture.path.basename(fixture.planFile));
       const result = yield* Effect.result(
         asQuarantine(
           VaultRecovery.reconcile({
             ...recoveryOptions,
-            planFile: alias,
+            planFile,
           }),
         ),
       );

@@ -256,8 +256,8 @@ Drop an abandoned quarantine database after inspecting it.
 
 3. Compare the backup inventory to current account, closure, Team roster, and
    item history. Prepare an owned regular UTF-8 JSON plan of at most 16 MiB.
-   Keep the file free of symlinks and group or other write access. Use canonical
-   lowercase UUIDs. Include the following members exactly once.
+   Keep the file free of symlinks and group or other write access. Use its real
+   path without symlinked parent directories. Use canonical lowercase UUIDs. Include the following members exactly once.
 
    | Member               | Contents                                                                                            |
    | -------------------- | --------------------------------------------------------------------------------------------------- |
@@ -323,7 +323,8 @@ unset owner_password
 The account must be an enabled installation administrator. The command replaces
 its password and revokes its sessions and invitations in one transaction. If
 you run this command in a fenced restore, use the quarantine login. A plain
-reset clears the account's verification and the current reconciliation receipt.
+reset clears the account's verification. It also clears the current
+reconciliation receipt during a fenced restore.
 Use `vault-recover-account` after independently verifying the owner when you
 need reconciliation evidence.
 
