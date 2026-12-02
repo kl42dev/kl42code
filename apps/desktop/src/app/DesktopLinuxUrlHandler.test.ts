@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -492,7 +493,7 @@ interface ThemeIconRun {
   readonly onIconCacheRefresh?: Effect.Effect<void>;
 }
 
-const registerWithRealFileSystem = (run: ThemeIconRun) =>
+const registerThemeIcons = (run: ThemeIconRun) =>
   Effect.gen(function* () {
     const handler = yield* DesktopLinuxUrlHandler.DesktopLinuxUrlHandler;
     yield* handler.register;
@@ -604,7 +605,131 @@ const themeIconFixture = (source: Uint8Array) =>
 const iconCacheRuns = (run: ThemeIconRun) =>
   run.commands.filter(({ command }) => command === "gtk-update-icon-cache").length;
 
-it.layer(NodeServices.layer)("DesktopLinuxUrlHandler theme icons", (it) => {
+// Linux freedesktop icon themes are case-sensitive (`com.t3tools.t3code.png` and
+// `com.t3tools.T3Code.png` are distinct files), so model a case-sensitive POSIX filesystem
+// rather than depending on the host volume's case sensitivity.
+const makeCaseSensitiveFileSystemLayer = () =>
+  Layer.unwrap(
+    Effect.map(Path.Path, (posixPath) => {
+      const directories = new Set<string>(["/", "/tmp"]);
+      const files = new Map<string, { bytes: Uint8Array; mtimeMs: number }>();
+      let tempSeq = 0;
+      let nextMtimeMs = (1_600_000_000 + 1_000) * 1_000;
+      const normalize = (target: string) => posixPath.normalize(target).replace(/\/+$/u, "") || "/";
+      const notFound = (method: string, target: string) =>
+        PlatformError.systemError({
+          _tag: "NotFound",
+          module: "FileSystem",
+          method,
+          pathOrDescriptor: target,
+        });
+      const ensureDir = (
+        dir: string,
+        recursive: boolean,
+      ): Effect.Effect<void, PlatformError.PlatformError> =>
+        Effect.suspend(() => {
+          const normalized = normalize(dir);
+          if (directories.has(normalized)) return Effect.void;
+          if (recursive) {
+            let current = normalized;
+            const toAdd: string[] = [];
+            while (!directories.has(current)) {
+              toAdd.push(current);
+              const parent = normalize(posixPath.dirname(current));
+              if (parent === current) break;
+              current = parent;
+            }
+            for (const entry of toAdd) directories.add(entry);
+            return Effect.void;
+          }
+          const parent = normalize(posixPath.dirname(normalized));
+          if (!directories.has(parent)) return Effect.fail(notFound("makeDirectory", dir));
+          directories.add(normalized);
+          return Effect.void;
+        });
+      const writeBytes = (target: string, bytes: Uint8Array) =>
+        Effect.suspend(() => {
+          const normalized = normalize(target);
+          const parent = normalize(posixPath.dirname(normalized));
+          if (!directories.has(parent)) return Effect.fail(notFound("writeFile", target));
+          files.set(normalized, { bytes: new Uint8Array(bytes), mtimeMs: ++nextMtimeMs });
+          return Effect.void;
+        });
+
+      return FileSystem.layerNoop({
+        makeTempDirectoryScoped: (options) =>
+          Effect.sync(() => {
+            const dir = normalize(`/tmp/${options?.prefix ?? "tmp"}${++tempSeq}`);
+            directories.add(dir);
+            return dir;
+          }),
+        makeDirectory: (dir, options) => ensureDir(dir, options?.recursive === true),
+        exists: (target) =>
+          Effect.sync(() => {
+            const normalized = normalize(target);
+            return files.has(normalized) || directories.has(normalized);
+          }),
+        readDirectory: (dir) =>
+          Effect.suspend(() => {
+            const normalized = normalize(dir);
+            if (!directories.has(normalized)) return Effect.fail(notFound("readDirectory", dir));
+            const prefix = normalized === "/" ? "/" : `${normalized}/`;
+            const entries = new Set<string>();
+            for (const candidate of [...files.keys(), ...directories]) {
+              if (!candidate.startsWith(prefix)) continue;
+              const rest = candidate.slice(prefix.length);
+              if (rest.length > 0 && !rest.includes("/")) entries.add(rest);
+            }
+            return Effect.succeed([...entries]);
+          }),
+        readFile: (target) =>
+          Effect.suspend(() => {
+            const entry = files.get(normalize(target));
+            return entry
+              ? Effect.succeed(new Uint8Array(entry.bytes))
+              : Effect.fail(notFound("readFile", target));
+          }),
+        readFileString: (target) =>
+          Effect.suspend(() => {
+            const entry = files.get(normalize(target));
+            return entry
+              ? Effect.succeed(new TextDecoder().decode(entry.bytes))
+              : Effect.fail(notFound("readFileString", target));
+          }),
+        writeFile: writeBytes,
+        writeFileString: (target, content) => writeBytes(target, new TextEncoder().encode(content)),
+        stat: (target) =>
+          Effect.suspend(() => {
+            const normalized = normalize(target);
+            const file = files.get(normalized);
+            if (file) {
+              return Effect.succeed({
+                type: "File",
+                size: BigInt(file.bytes.byteLength) as FileSystem.File.Info["size"],
+                mtime: Option.some(DateTime.toDateUtc(DateTime.makeUnsafe(file.mtimeMs))),
+              } as FileSystem.File.Info);
+            }
+            if (directories.has(normalized)) {
+              return Effect.succeed({
+                type: "Directory",
+                size: 0n as FileSystem.File.Info["size"],
+                mtime: Option.some(DateTime.toDateUtc(DateTime.makeUnsafe(nextMtimeMs))),
+              } as FileSystem.File.Info);
+            }
+            return Effect.fail(notFound("stat", target));
+          }),
+        utimes: (target, _atime, mtime) =>
+          Effect.suspend(() => {
+            const entry = files.get(normalize(target));
+            if (!entry) return Effect.fail(notFound("utimes", target));
+            entry.mtimeMs = mtime instanceof Date ? mtime.getTime() : mtime * 1000;
+            return Effect.void;
+          }),
+      });
+    }),
+  ).pipe(Layer.provideMerge(Path.layer));
+
+it.layer(makeCaseSensitiveFileSystemLayer())("DesktopLinuxUrlHandler theme icons", (it) => {
   it.effect("installs both app id spellings without creating an icon cache", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -613,7 +738,7 @@ it.layer(NodeServices.layer)("DesktopLinuxUrlHandler theme icons", (it) => {
       const fixture = yield* themeIconFixture(icon);
       const run: ThemeIconRun = { root: fixture.root, commands: [] };
 
-      yield* registerWithRealFileSystem(run);
+      yield* registerThemeIcons(run);
       assert.deepEqual([...(yield* fileSystem.readDirectory(fixture.appsDir))].sort(), [
         "com.t3tools.T3Code.png",
         "com.t3tools.t3code.png",
@@ -624,7 +749,7 @@ it.layer(NodeServices.layer)("DesktopLinuxUrlHandler theme icons", (it) => {
         yield* fileSystem.utimes(target, fixture.pastSeconds, fixture.pastSeconds);
       }
 
-      yield* registerWithRealFileSystem(run);
+      yield* registerThemeIcons(run);
       for (const name of ["com.t3tools.t3code", "com.t3tools.T3Code"]) {
         const info = yield* fileSystem.stat(path.join(fixture.appsDir, `${name}.png`));
         assert.equal(Option.getOrThrow(info.mtime).getTime(), fixture.pastSeconds * 1000);
@@ -653,8 +778,8 @@ it.layer(NodeServices.layer)("DesktopLinuxUrlHandler theme icons", (it) => {
         onIconCacheRefresh: fixture.rewriteCache,
       };
 
-      yield* registerWithRealFileSystem(run);
-      yield* registerWithRealFileSystem(run);
+      yield* registerThemeIcons(run);
+      yield* registerThemeIcons(run);
 
       assert.deepEqual([...(yield* fileSystem.readFile(lower))], [1, 2, 3]);
       const upperInfo = yield* fileSystem.stat(upper);
@@ -680,7 +805,7 @@ it.layer(NodeServices.layer)("DesktopLinuxUrlHandler theme icons", (it) => {
       const future = fixture.pastSeconds + 10 * 365 * 24 * 60 * 60;
       yield* fileSystem.utimes(fixture.cachePath, future, future);
 
-      yield* registerWithRealFileSystem(run);
+      yield* registerThemeIcons(run);
 
       assert.isTrue(yield* fileSystem.exists(path.join(fixture.appsDir, "com.t3tools.T3Code.png")));
       assert.equal(iconCacheRuns(run), 1);
@@ -692,7 +817,7 @@ it.layer(NodeServices.layer)("DesktopLinuxUrlHandler theme icons", (it) => {
       const fixture = yield* themeIconFixture(new Uint8Array([1, 2, 3]));
       yield* fixture.seedCache;
       const failing: ThemeIconRun = { root: fixture.root, commands: [], iconCacheExitCode: 1 };
-      yield* registerWithRealFileSystem(failing);
+      yield* registerThemeIcons(failing);
       assert.equal(iconCacheRuns(failing), 1);
       assert.deepEqual(failing.commands.map(({ command }) => command).slice(1), [
         "update-desktop-database",
@@ -704,8 +829,8 @@ it.layer(NodeServices.layer)("DesktopLinuxUrlHandler theme icons", (it) => {
         commands: [],
         onIconCacheRefresh: fixture.rewriteCache,
       };
-      yield* registerWithRealFileSystem(recovering);
-      yield* registerWithRealFileSystem(recovering);
+      yield* registerThemeIcons(recovering);
+      yield* registerThemeIcons(recovering);
       assert.equal(iconCacheRuns(recovering), 1);
     }),
   );
@@ -714,7 +839,7 @@ it.layer(NodeServices.layer)("DesktopLinuxUrlHandler theme icons", (it) => {
     Effect.gen(function* () {
       const fixture = yield* themeIconFixture(new Uint8Array([1, 2, 3]));
       const missingSource: ThemeIconRun = { root: fixture.root, commands: [], sourceMissing: true };
-      yield* registerWithRealFileSystem(missingSource);
+      yield* registerThemeIcons(missingSource);
       assert.deepEqual(
         missingSource.commands.map(({ command }) => command),
         ["update-desktop-database", "xdg-mime"],
@@ -726,7 +851,7 @@ it.layer(NodeServices.layer)("DesktopLinuxUrlHandler theme icons", (it) => {
         commands: [],
         iconCacheSpawnFails: true,
       };
-      yield* registerWithRealFileSystem(missingTool);
+      yield* registerThemeIcons(missingTool);
       assert.deepEqual(
         missingTool.commands.map(({ command }) => command),
         ["gtk-update-icon-cache", "update-desktop-database", "xdg-mime"],
