@@ -13,7 +13,7 @@ import {
 } from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import type { ProviderContextPolicyRoute } from "@t3tools/provider-core/server/snapshot";
-import { parseCliArgs, tokenizeCliArgs } from "@t3tools/shared/cliArgs";
+import { parseCliArgs } from "@t3tools/shared/cliArgs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { deepMerge } from "@t3tools/shared/Struct";
@@ -515,27 +515,6 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
   },
 );
 
-function hasInitializeFieldsSettingsFlag(launchArgs: string | undefined): boolean {
-  const tokens = tokenizeCliArgs(launchArgs);
-  for (let index = 0; index < tokens.length && tokens[index] !== "--"; index++) {
-    const token = tokens[index]!;
-    let value: string | undefined;
-    if (token.startsWith("--initialize-fields=")) {
-      value = token.slice("--initialize-fields=".length);
-    } else if (token === "--initialize-fields") {
-      const next = tokens[index + 1];
-      if (next !== undefined && !next.startsWith("--")) {
-        value = next;
-        index += 1;
-      }
-    }
-    if (value !== undefined && value.split(",").includes("settings")) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /**
  * Checks whether a turn can safely pin a custom row's `ANTHROPIC_BASE_URL` in Claude Code's
  * `flagSettings` tier (`options.settings.env`). Returns the blocking CLI identifier when any
@@ -555,8 +534,9 @@ export const findClaudeCustomEndpointPinBlocker = Effect.fn("findClaudeCustomEnd
     for (const flag of CLAUDE_IRRECONCILABLE_PIN_LAUNCH_FLAGS) {
       if (flag in parsedFlags) return `--${flag}`;
     }
-    // Claude Code 2.1.332 (`jn`) refuses `--initialize-fields=settings` when `--settings` is passed.
-    if (hasInitializeFieldsSettingsFlag(input.config.launchArgs)) {
+    // Check the effective value forwarded to the SDK; Claude Code 2.1.332 (`jn`) refuses `settings` with `--settings`.
+    const initializeFields = parsedFlags["initialize-fields"];
+    if (typeof initializeFields === "string" && initializeFields.split(",").includes("settings")) {
       return "--initialize-fields=settings";
     }
 

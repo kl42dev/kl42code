@@ -8085,8 +8085,18 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         launchArgs: "--initialize-fields=disallowedTools,settings",
       },
       {
-        name: "repeated --initialize-fields where an earlier occurrence names settings",
+        name: "repeated --initialize-fields where final occurrence names settings blocks",
+        launchArgs: "--initialize-fields=disallowedTools --initialize-fields=settings",
+      },
+      {
+        name: "repeated --initialize-fields where final occurrence omits settings does not block",
         launchArgs: "--initialize-fields=settings --initialize-fields=disallowedTools",
+        expectedApplied: true,
+      },
+      {
+        name: "--initialize-fields=settings inside --append-system-prompt value does not block",
+        launchArgs: "--append-system-prompt '--initialize-fields=settings'",
+        expectedApplied: true,
       },
       {
         name: "--initialize-fields without settings does not block",
