@@ -13,9 +13,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import {
+  evaluateSafePartialPrefix,
   isSqlError,
   logSettlementWarning,
-  observeOperation,
+  observeOperationOutcome,
   prepareFinishDetails,
   type SkillJournalOperation,
   type SkillOperationJournalFailure,
@@ -118,14 +119,12 @@ const make = Effect.gen(function* () {
     innerPlan?: Schema.Json,
     inspector?: SkillOperationObserver,
   ) {
-    const isSafePartial =
-      innerPlan !== undefined &&
-      inspector?.isSafePartialPrefix?.(operation, visibleSteps, innerPlan) === true;
+    const partialSafety = evaluateSafePartialPrefix(inspector, operation, visibleSteps, innerPlan);
 
     let status: SkillOps.SkillOperationFinishedStatus;
     if (visibleSteps === operation.steps.length) {
       status = "applied";
-    } else if (isSafePartial) {
+    } else if (partialSafety === "safe") {
       status = "partial";
     } else {
       status = "repair-required";
@@ -133,7 +132,9 @@ const make = Effect.gen(function* () {
 
     const preparedDetails = yield* prepareFinishDetails(
       journal,
-      inspector?.buildFinishDetails?.(operation, status, visibleSteps),
+      inspector?.buildFinishDetails
+        ? () => inspector.buildFinishDetails!(operation, status, visibleSteps)
+        : undefined,
     );
     if (status !== "applied" || operation.undoOfOpId === null) {
       return yield* Effect.as(journal.finish(operation.opId, status, preparedDetails), status);
@@ -159,7 +160,10 @@ const make = Effect.gen(function* () {
     const decodedPlans = new Map<SkillOps.SkillOperationId, Schema.Json>();
     const outcomes: Array<SkillOperationStartupOutcome> = [];
     const classifications = yield* journal.classifyOnStart((operation) =>
-      observeOperation(worker, operation, startupInspectors[operation.kind], decodedPlans),
+      Effect.map(
+        observeOperationOutcome(worker, operation, startupInspectors[operation.kind], decodedPlans),
+        (observation) => (observation.kind === "proved" ? observation.images : null),
+      ),
     );
 
     for (const classification of classifications) {

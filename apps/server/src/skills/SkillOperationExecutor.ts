@@ -26,7 +26,7 @@ import {
   decodeOperationEnvelope,
   isSqlError,
   logSettlementWarning,
-  observeOperation,
+  observeOperationOutcome,
   prepareFinishDetails,
   proveOperationUnchanged,
   SkillOperationExecutorError,
@@ -451,15 +451,13 @@ const make = Effect.gen(function* () {
     status: SkillOps.SkillOperationFinishedStatus,
     completedSteps: number,
     reason?: string,
-  ) => {
-    let raw: Journal.SkillFinishDetails | undefined;
-    try {
-      raw = observer?.buildFinishDetails?.(operation, status, completedSteps, reason);
-    } catch {
-      raw = undefined;
-    }
-    return prepareFinishDetails(journal, raw);
-  };
+  ) =>
+    prepareFinishDetails(
+      journal,
+      observer?.buildFinishDetails
+        ? () => observer.buildFinishDetails!(operation, status, completedSteps, reason)
+        : undefined,
+    );
 
   const attemptFinish = Effect.fnUntraced(function* (
     opId: SkillOps.SkillOperationId,
@@ -555,7 +553,8 @@ const make = Effect.gen(function* () {
         );
         if (
           observer !== undefined &&
-          (yield* observeOperation(worker, candidateOperation, observer)) === null
+          (yield* observeOperationOutcome(worker, candidateOperation, observer)).kind ===
+            "inconclusive"
         ) {
           return { reason: "postimage-mismatch", unsent: false } satisfies ForwardDiagnosis;
         }

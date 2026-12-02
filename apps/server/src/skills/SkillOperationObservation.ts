@@ -1,7 +1,7 @@
 import * as SkillOps from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
-import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as SqlError from "effect/sql/SqlError";
 
@@ -107,14 +107,27 @@ export function isSqlError(error: unknown): error is SqlError.SqlError {
   );
 }
 
+export type SkillOperationObservationResult =
+  | {
+      readonly kind: "proved";
+      readonly images: readonly (string | null)[];
+      readonly innerPlan: Schema.Json;
+    }
+  | { readonly kind: "inconclusive" };
+
 export function prepareFinishDetails(
   journal: Journal.SkillOperationJournal["Service"],
-  rawFinishDetails?: Journal.SkillFinishDetails,
+  buildDetails?: Journal.SkillFinishDetails | (() => Journal.SkillFinishDetails | undefined),
 ): Effect.Effect<Journal.PreparedFinishDetails | undefined, never> {
-  if (!rawFinishDetails) {
+  if (!buildDetails) {
     return Effect.undefined;
   }
-  return Effect.orElseSucceed(journal.prepareFinishDetails(rawFinishDetails), () => undefined);
+  return Effect.exit(
+    Effect.suspend(() => {
+      const raw = typeof buildDetails === "function" ? buildDetails() : buildDetails;
+      return raw === undefined ? Effect.undefined : journal.prepareFinishDetails(raw);
+    }),
+  ).pipe(Effect.map((exit) => (Exit.isSuccess(exit) ? exit.value : undefined)));
 }
 
 export function logSettlementWarning(
@@ -151,44 +164,83 @@ function verifyObservedSteps(
   return observedImages;
 }
 
+export function evaluateSafePartialPrefix(
+  observer: SkillOperationObserver | undefined,
+  operation: SkillJournalOperation,
+  completedSteps: number,
+  innerPlan: Schema.Json | undefined,
+): "safe" | "unsafe" | "inconclusive" {
+  if (innerPlan === undefined || observer?.isSafePartialPrefix === undefined) {
+    return "unsafe";
+  }
+  try {
+    return observer.isSafePartialPrefix(operation, completedSteps, innerPlan) ? "safe" : "unsafe";
+  } catch {
+    return "inconclusive";
+  }
+}
+
 // Untraced helpers below share the enclosing classifyOnStart, execute, or COMMIT-cut span.
+// Every observer and worker exit (typed error, throw, defect, internal interrupt) maps to
+// explicit "inconclusive" so both live settlement and start-up fail closed to repair-required (R-79).
+export const observeOperationOutcome = Effect.fnUntraced(function* (
+  worker: Worker.SkillMutationWorker["Service"],
+  operation: SkillJournalOperation,
+  observer?: SkillOperationObserver,
+  decodedPlans?: Map<SkillOps.SkillOperationId, Schema.Json>,
+): Effect.fn.Return<SkillOperationObservationResult, never> {
+  if (!observer) {
+    return { kind: "inconclusive" };
+  }
+  const envelope = decodeOperationEnvelope(operation.planJson);
+  if (Option.isNone(envelope)) {
+    return { kind: "inconclusive" };
+  }
+  const innerPlan = envelope.value.plan;
+  decodedPlans?.set(operation.opId, innerPlan);
+
+  const targetsExit = yield* Effect.exit(
+    Effect.suspend(() => observer.proveTargets(operation, innerPlan)),
+  );
+  if (Exit.isFailure(targetsExit) || targetsExit.value === null || targetsExit.value.length === 0) {
+    return { kind: "inconclusive" };
+  }
+  const targets = targetsExit.value;
+
+  for (const proof of targets) {
+    const listedExit = yield* Effect.exit(
+      Effect.suspend(() => worker.dispatch({ op: "listLeftovers", proof })),
+    );
+    if (
+      Exit.isFailure(listedExit) ||
+      !Array.isArray(listedExit.value) ||
+      listedExit.value.some((slot) => slot.operationId === operation.opId)
+    ) {
+      return { kind: "inconclusive" };
+    }
+  }
+
+  const observedExit = yield* Effect.exit(
+    Effect.suspend(() => observer.observeSteps(operation, targets, innerPlan)),
+  );
+  if (Exit.isFailure(observedExit)) {
+    return { kind: "inconclusive" };
+  }
+  const verified = verifyObservedSteps(operation, observedExit.value);
+  if (verified === null) {
+    return { kind: "inconclusive" };
+  }
+  return { kind: "proved", images: verified, innerPlan };
+});
+
 export const observeOperation = Effect.fnUntraced(function* (
   worker: Worker.SkillMutationWorker["Service"],
   operation: SkillJournalOperation,
   observer?: SkillOperationObserver,
   decodedPlans?: Map<SkillOps.SkillOperationId, Schema.Json>,
 ) {
-  if (!observer) {
-    return null;
-  }
-  const envelope = decodeOperationEnvelope(operation.planJson);
-  if (Option.isNone(envelope)) {
-    return null;
-  }
-  const innerPlan = envelope.value.plan;
-  decodedPlans?.set(operation.opId, innerPlan);
-
-  const targets = yield* Effect.orElseSucceed(
-    observer.proveTargets(operation, innerPlan),
-    () => null,
-  );
-  if (targets === null || targets.length === 0) {
-    return null;
-  }
-  for (const proof of targets) {
-    const listed = yield* Effect.result(worker.dispatch({ op: "listLeftovers", proof }));
-    if (Result.isFailure(listed) || !Array.isArray(listed.success)) {
-      return null;
-    }
-    if (listed.success.some((slot) => slot.operationId === operation.opId)) {
-      return null;
-    }
-  }
-  const observedImages = yield* Effect.orElseSucceed(
-    observer.observeSteps(operation, targets, innerPlan),
-    () => null,
-  );
-  return verifyObservedSteps(operation, observedImages);
+  const result = yield* observeOperationOutcome(worker, operation, observer, decodedPlans);
+  return result.kind === "proved" ? result.images : null;
 });
 
 export function proveOperationUnchanged(
@@ -197,8 +249,9 @@ export function proveOperationUnchanged(
   observer?: SkillOperationObserver,
 ): Effect.Effect<boolean, never> {
   return Effect.map(
-    observeOperation(worker, operation, observer),
-    (observed) => observed !== null && operation.steps.every((step) => step.state === "pending"),
+    observeOperationOutcome(worker, operation, observer),
+    (observation) =>
+      observation.kind === "proved" && operation.steps.every((step) => step.state === "pending"),
   );
 }
 
@@ -207,21 +260,16 @@ export const classifyObservedLivePrefix = Effect.fnUntraced(function* (
   operation: SkillJournalOperation,
   observer?: SkillOperationObserver,
 ): Effect.fn.Return<SkillOps.SkillOperationFinishedStatus, never> {
-  const decodedPlans = new Map<SkillOps.SkillOperationId, Schema.Json>();
-  const observed = yield* observeOperation(worker, operation, observer, decodedPlans);
-  if (observed === null) {
+  const observation = yield* observeOperationOutcome(worker, operation, observer);
+  if (observation.kind === "inconclusive") {
     return "repair-required";
   }
   const completedSteps = operation.steps.filter((step) => step.state === "done").length;
   if (completedSteps === 0) {
     return "conflict";
   }
-  const innerPlan = decodedPlans.get(operation.opId);
-  if (
-    innerPlan !== undefined &&
-    observer?.isSafePartialPrefix?.(operation, completedSteps, innerPlan) === true
-  ) {
-    return "partial";
-  }
-  return "repair-required";
+  return evaluateSafePartialPrefix(observer, operation, completedSteps, observation.innerPlan) ===
+    "safe"
+    ? "partial"
+    : "repair-required";
 });
