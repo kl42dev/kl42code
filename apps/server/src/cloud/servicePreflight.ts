@@ -1,8 +1,10 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Infers the legacy preflight state directory from its SQLite path.
 import * as NodePath from "node:path";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { hostShellWord } from "../cli/invocation.ts";
 import { BUILD_MIGRATION_HEAD, recordedMigrations } from "../persistence/databaseMigrationHead.ts";
 import { skippedV2Migrations } from "../persistence/Migrations.ts";
 import { reconciledV2PreviewHistory } from "../persistence/reconcileV2PreviewMigration.ts";
@@ -31,26 +33,38 @@ import {
 } from "./serviceArtifactProbe.ts";
 import {
   acquireLiveServiceLayout,
+  findBlockingServiceUpdateFence,
   physicalServiceDatabaseDirectory,
   readServiceLayout,
   serviceLayoutMessage,
-  serviceUpdateFenceBlocks,
 } from "./serviceLayoutAdmission.ts";
 import {
   isSupportedLauncherProtocol,
   SERVICE_LAUNCHER_PROTOCOL,
   type SupportedLauncherProtocol,
 } from "./serviceProtocol.ts";
+import { ServiceUpdateFenceReadError } from "./serviceUpdateFence.ts";
+
+const layoutRefusal = (
+  admission: Extract<ReturnType<typeof acquireLiveServiceLayout>, { ok: false }>,
+  platform: NodeJS.Platform,
+) =>
+  serviceLayoutMessage(
+    admission.reason,
+    "path" in admission ? admission.path : undefined,
+    "launcherBaseDir" in admission ? hostShellWord(platform, admission.launcherBaseDir) : undefined,
+  );
 
 export function runServicePreflight(input: {
   readonly databasePath: string;
   readonly stateDir?: string;
+  readonly platform: NodeJS.Platform;
   readonly launcherProtocol: number;
   readonly version?: string;
   readonly updateId?: string | undefined;
 }): ServicePreflightResult {
   const version = input.version ?? packageJson.version;
-  const { launcherProtocol } = input;
+  const { launcherProtocol, platform } = input;
   if (!isSupportedLauncherProtocol(launcherProtocol)) {
     return {
       status: "blocked",
@@ -67,17 +81,30 @@ export function runServicePreflight(input: {
   }
 
   const stateDir = input.stateDir ?? NodePath.dirname(input.databasePath);
-  let physicalDir: string;
+  const blocked = (reason: string) => ({ status: "blocked", version, reason }) as const;
   try {
-    physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
-  } catch {
-    return { status: "blocked", version, reason: serviceLayoutMessage("database-target-unproved") };
-  }
-  if (
-    serviceUpdateFenceBlocks(stateDir, input.updateId) ||
-    (physicalDir !== stateDir && serviceUpdateFenceBlocks(physicalDir, input.updateId))
-  ) {
-    return { status: "blocked", version, reason: serviceLayoutMessage("service_update_pending") };
+    const physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
+    const stateFence = findBlockingServiceUpdateFence(stateDir, input.updateId);
+    const physicalFence =
+      physicalDir === stateDir
+        ? undefined
+        : findBlockingServiceUpdateFence(physicalDir, input.updateId);
+    const fence = stateFence ?? physicalFence;
+    if (fence !== undefined) {
+      return blocked(
+        serviceLayoutMessage(
+          "service_update_pending",
+          undefined,
+          hostShellWord(platform, fence.launcherBaseDir),
+        ),
+      );
+    }
+  } catch (cause) {
+    return blocked(
+      cause instanceof ServiceUpdateFenceReadError
+        ? cause.message
+        : serviceLayoutMessage("database-target-unproved"),
+    );
   }
   const layout = readServiceLayout(stateDir);
   if (layout !== "legacy") {
@@ -89,14 +116,18 @@ export function runServicePreflight(input: {
       ? acquireLiveServiceLayout(stateDir, input.databasePath)
       : undefined;
   if (admission?.ok === false) {
-    return { status: "blocked", version, reason: serviceLayoutMessage(admission.reason) };
+    return blocked(layoutRefusal(admission, platform));
   }
   let recorded: ReturnType<typeof recordedMigrations>;
   try {
     admission?.assertHeld();
     recorded = recordedMigrations(input.databasePath);
-  } catch {
-    return { status: "blocked", version, reason: serviceLayoutMessage("database-target-unproved") };
+  } catch (cause) {
+    return blocked(
+      cause instanceof ServiceUpdateFenceReadError
+        ? cause.message
+        : serviceLayoutMessage("database-target-unproved"),
+    );
   } finally {
     admission?.release();
   }
@@ -145,6 +176,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     readonly legacyLauncherProtocol?: SupportedLauncherProtocol;
   }) {
     const step = "running the staged service preflight";
+    const platform = yield* HostProcess.Platform;
     const blocked = (reason: string) =>
       new PinnedRuntimePreflightBlockedError({ version: input.targetVersion, reason });
     const admission = yield* Effect.acquireRelease(
@@ -154,7 +186,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
           if (admission.ok) admission.release();
         }),
     );
-    if (!admission.ok) return yield* blocked(serviceLayoutMessage(admission.reason));
+    if (!admission.ok) return yield* blocked(layoutRefusal(admission, platform));
     const stateDir = yield* Effect.try({
       try: () => physicalServiceDatabaseDirectory(input.stateDir, input.databasePath),
       catch: () => blocked(serviceLayoutMessage("database-target-unproved")),
@@ -227,7 +259,12 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     yield* Effect.try({
       try: admission.assertHeld,
       catch: (cause) =>
-        new PinnedRuntimeInstallError({ step: "verifying the live secret-store layout", cause }),
+        cause instanceof ServiceUpdateFenceReadError
+          ? blocked(cause.message)
+          : new PinnedRuntimeInstallError({
+              step: "verifying the live secret-store layout",
+              cause,
+            }),
     });
     if (preflight.status === "blocked") return yield* blocked(preflight.reason);
   },

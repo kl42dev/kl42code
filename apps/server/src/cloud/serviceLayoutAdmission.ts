@@ -20,27 +20,19 @@ export function physicalServiceDatabaseDirectory(stateDir: string, databasePath:
   }
 }
 
-function hasForeignUpdateFence(
+export function findBlockingServiceUpdateFence(
   stateDir: string,
   updateId?: string,
   launcherBaseDir?: string,
-): boolean {
-  return serviceDatabaseDirectories(stateDir).some((directory) => {
-    const fence = readServiceUpdateFence(directory);
-    return (
-      fence !== undefined &&
-      fence.updateId !== updateId &&
-      fence.launcherBaseDir !== launcherBaseDir
+) {
+  return serviceDatabaseDirectories(stateDir)
+    .map(readServiceUpdateFence)
+    .find(
+      (fence) =>
+        fence !== undefined &&
+        fence.updateId !== updateId &&
+        fence.launcherBaseDir !== launcherBaseDir,
     );
-  });
-}
-
-export function serviceUpdateFenceBlocks(stateDir: string, updateId?: string): boolean {
-  try {
-    return hasForeignUpdateFence(stateDir, updateId);
-  } catch {
-    return true;
-  }
 }
 
 export function readServiceLayout(stateDir: string) {
@@ -80,12 +72,20 @@ export function acquireServiceLayout(
   }
 }
 
-export function serviceLayoutMessage(reason: string, path?: string): string {
+export function serviceLayoutMessage(
+  reason: string,
+  path?: string,
+  baseDirArgument?: string,
+): string {
   if (reason === "update-fence-unreadable" && path !== undefined) {
     return `Could not read the service update fence at ${path} (${reason}). Check its permissions and contents.`;
   }
   if (reason === "service_update_pending") {
-    return "A service update of this T3 home is in progress. Run `t3 service status --base-dir <home>` to see its state and recovery steps.";
+    const status =
+      baseDirArgument === undefined
+        ? "`t3 service status` for the T3 home that owns the database"
+        : `\`t3 service status --base-dir ${baseDirArgument}\``;
+    return `A service update owns this database. Run ${status} to see its state and recovery steps.`;
   }
   return `This T3 home cannot start or change its background service while secret-store admission is blocked (${reason}). Stop T3 Code for this home, resolve the maintenance condition, then restart the service.`;
 }
@@ -97,7 +97,7 @@ export function acquireLiveServiceLayout(
   launcherBaseDir?: string,
 ) {
   const assertFenceAbsent = () => {
-    if (hasForeignUpdateFence(stateDir, undefined, launcherBaseDir)) {
+    if (findBlockingServiceUpdateFence(stateDir, undefined, launcherBaseDir) !== undefined) {
       throw new Error("A service update owns this database.");
     }
   };
@@ -111,8 +111,13 @@ export function acquireLiveServiceLayout(
     }
   };
   try {
-    if (hasForeignUpdateFence(stateDir, undefined, launcherBaseDir)) {
-      return { ok: false, reason: "service_update_pending" } as const;
+    const fence = findBlockingServiceUpdateFence(stateDir, undefined, launcherBaseDir);
+    if (fence !== undefined) {
+      return {
+        ok: false,
+        reason: "service_update_pending",
+        launcherBaseDir: fence.launcherBaseDir,
+      } as const;
     }
     const resolved = resolveStateDirectory(stateDir);
     const databaseDirectory = resolveDatabaseDirectory();

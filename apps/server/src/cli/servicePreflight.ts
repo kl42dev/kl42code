@@ -20,11 +20,13 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
   Command.withHandler(
     Effect.fn(function* ({ databasePath, launcherProtocol, stateDir }) {
       const environment = yield* HostProcess.Environment;
+      const platform = yield* HostProcess.Platform;
       const launcher = yield* ServiceLauncherHostProcess;
       yield* Console.log(
         yield* Effect.sync(() =>
           preflightJson({
             databasePath,
+            platform,
             launcherProtocol,
             updateId: launcher.connected ? environment[SERVICE_PREFLIGHT_UPDATE_ID_ENV] : undefined,
             ...(Option.isNone(stateDir) ? {} : { stateDir: stateDir.value }),

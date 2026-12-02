@@ -18,6 +18,7 @@ import * as Schema from "effect/Schema";
 
 import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
 
+import { hostShellWord } from "../cli/invocation.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireLiveServiceLayout, serviceLayoutMessage } from "./serviceLayoutAdmission.ts";
 import {
@@ -1182,6 +1183,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               serviceLayoutMessage(
                 admission.reason,
                 "path" in admission ? admission.path : undefined,
+                "launcherBaseDir" in admission
+                  ? hostShellWord(platform, admission.launcherBaseDir)
+                  : undefined,
               ),
             ),
       (admission) =>
@@ -1789,7 +1793,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           serviceDatabaseDirectories(stateDir).some(
             (directory) => readServiceUpdateFence(directory)?.launcherBaseDir === launcherBaseDir,
           ),
-        catch: () => admissionFailure(serviceLayoutMessage("service_update_pending")),
+        catch: (cause) =>
+          admissionFailure(
+            cause instanceof ServiceUpdateFenceReadError
+              ? cause.message
+              : serviceLayoutMessage("database-target-unproved"),
+          ),
       });
       const verifyRuntime = yield* Effect.gen(function* () {
         if (("update" in selected && selected.update?.status === "pending") || ownsFence)
@@ -1827,7 +1836,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               yield* verifyRuntime;
               yield* Effect.try({
                 try: assertHeld,
-                catch: () => admissionFailure(serviceLayoutMessage("layout-changed")),
+                catch: (cause) =>
+                  isBootServiceAdmissionError(cause)
+                    ? cause
+                    : admissionFailure(serviceLayoutMessage("layout-changed")),
               });
             }),
           launcherBaseDir,

@@ -1730,6 +1730,57 @@ process.disconnect();
       }),
   );
 
+  it.effect.each([
+    ["restart", false],
+    ["restart", true],
+    ["install", false],
+    ["install", true],
+  ] as const)(
+    "reports the physical path of an unreadable fence on %s (during preflight: %s)",
+    ([operation, duringPreflight]) =>
+      Effect.gen(function* () {
+        const { baseDir, fs, service, control } = yield* makeHarness();
+        const path = yield* Path.Path;
+        yield* service.install();
+        const stateDir = path.join(baseDir, "userdata");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        const fence = path.join(yield* fs.realPath(stateDir), ".service-update-pending");
+        const corrupt = fs.writeFileString(fence, "{bad-json").pipe(Effect.orDie);
+        if (duringPreflight) control.duringPreflight = corrupt;
+        else yield* corrupt;
+
+        const refused =
+          operation === "install"
+            ? yield* service.install().pipe(Effect.flip)
+            : yield* service.restart.pipe(Effect.flip);
+        expect(refused._tag).toBe("BootServiceAdmissionError");
+        expect(refused.message).toContain("update-fence-unreadable");
+        expect(refused.message).toContain(fence);
+      }),
+  );
+
+  it.effect("names the owning home when a foreign fence blocks restart and install", () =>
+    Effect.gen(function* () {
+      const { baseDir, fs, service } = yield* makeHarness();
+      const path = yield* Path.Path;
+      yield* service.install();
+      const stateDir = path.join(baseDir, "userdata");
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const ownerDir = path.join(path.dirname(baseDir), "launcher owner's home");
+      yield* fs.makeDirectory(ownerDir);
+      yield* fs.writeFileString(
+        path.join(stateDir, ".service-update-pending"),
+        JSON.stringify({ launcherBaseDir: ownerDir, updateId: "pending" }),
+      );
+      const command = `t3 service status --base-dir ${hostShellWord("linux", ownerDir)}`;
+
+      const refusedRestart = yield* service.restart.pipe(Effect.flip);
+      const refusedInstall = yield* service.install().pipe(Effect.flip);
+      expect(refusedRestart.message).toContain(command);
+      expect(refusedInstall.message).toContain(command);
+    }),
+  );
+
   it.effect("restart and install leave a service that serves another T3 home alone", () =>
     Effect.gen(function* () {
       const { service, fs, baseDir, commands, makeService } = yield* makeHarness();
