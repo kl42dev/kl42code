@@ -15,10 +15,7 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type { PackageLibrary } from "../library/PackageLibrary.ts";
-import {
-  planSkillMaterialization,
-  type LibraryMaterializeRef,
-} from "../library/librarySkillMaterializationPlan.ts";
+import type { LibraryMaterializeRef } from "../library/librarySkillMaterializationPlan.ts";
 import type * as Excludes from "./GitSkillExcludes.ts";
 import {
   requireSkillMutationAuthority,
@@ -27,7 +24,6 @@ import {
   type SkillMutationTarget,
   type SkillMutationTargetError,
 } from "./SkillMutationTarget.ts";
-import type { SkillMutationTree } from "./SkillMutationTree.ts";
 import type * as Worker from "./SkillMutationWorker.ts";
 import type * as Executor from "./SkillOperationExecutor.ts";
 import { SkillOperationExecutorError } from "./SkillOperationObservation.ts";
@@ -38,11 +34,12 @@ import type {
   SkillPlacementStoreError,
 } from "./SkillPlacementStore.ts";
 import {
-  computeRawCopyFingerprint,
-  estimateCopyUndoArchiveBytes,
-  type CopyProvenanceFileInput,
-  type CopyProvenanceKind,
-} from "./skillCopyProvenance.ts";
+  buildCopyPacket,
+  prepareCopyPacketForReview,
+  type CopyPacketFailureReason,
+  type PreparedCopyPacket,
+} from "./skillCopyPacket.ts";
+import { computeRawCopyFingerprint, type CopyProvenanceKind } from "./skillCopyProvenance.ts";
 import {
   COPY_STRICT_SCHEMA,
   CopyInstallDestinationSchema,
@@ -61,6 +58,7 @@ import {
   type CopyInstallPersistedPlan,
   type CopyInstallStepKind,
 } from "./skillCopyRecovery.ts";
+import { buildCopyInstallSteps } from "./skillCopySteps.ts";
 import { planSkillExcludeEdit } from "./skillGitPaths.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import {
@@ -73,16 +71,6 @@ import { WORKTREE_PARENT_MISSING_GUIDANCE } from "./skillSetupForward.ts";
 import type { SkillTreeImage } from "./skillTreeObservation.ts";
 
 const PREVIEW_SAMPLE_STAGE_SLOT = `.t3-skill-stage-${"0".repeat(32)}`;
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
-type CopyPlan = Parameters<SkillMutationTree["Service"]["publishCopy"]>[3];
-
-function decodeUtf8Strict(bytes: Uint8Array): string | null {
-  try {
-    return utf8Decoder.decode(bytes);
-  } catch {
-    return null;
-  }
-}
 
 const CopyInstallReviewMetadataSchema = Schema.Struct({
   copyReviewVersion: Schema.Literal(1),
@@ -129,21 +117,11 @@ function decodeCopyInstallReviewMetadata(value: unknown): Option.Option<CopyInst
 
 export type CopyInstallRefusalReason =
   | SkillMutationTargetError["reason"]
+  | CopyPacketFailureReason
   | "unsupported-platform"
   | "target-occupied"
   | "target-conflict"
   | "physical-conflict"
-  | "revision-not-found"
-  | "revision-corrupt"
-  | "library-storage-error"
-  | "component-not-found"
-  | "not-skill"
-  | "unsupported-layout"
-  | "unsafe-path"
-  | "limit"
-  | "invalid-frontmatter"
-  | "invalid-input"
-  | "worker-unavailable"
   | "git-exclude-unavailable"
   | "git-exclude-ineffective"
   | "session-capacity"
@@ -234,19 +212,6 @@ export interface CopyInstallDependencies {
   readonly placementStore: SkillPlacementStore["Service"];
 }
 
-interface PreparedCopyPacket {
-  readonly copyPlan: CopyPlan;
-  readonly provenanceKind: CopyProvenanceKind;
-  readonly portableDigest: string | null;
-  readonly descriptorDigest: LibraryContentDigest;
-  readonly fileCount: number;
-  readonly totalBytes: number;
-  readonly executableCount: number;
-  readonly undoEstimatedBytes: number;
-  readonly undoLimitBytes: number;
-  readonly undoAvailable: boolean;
-}
-
 function sameStringArray(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
   if (left.length !== right.length) {
     return false;
@@ -274,115 +239,6 @@ function copyInstallPreconditionDigest(input: {
 }): string {
   return copySha256Hex(JSON.stringify(["t3-skill-copy-install-precondition:v1", input]));
 }
-
-function mapLibraryReadError(error: { readonly _tag: string }): CopyInstallRefusalReason {
-  switch (error._tag) {
-    case "LibraryRevisionNotFoundError":
-      return "revision-not-found";
-    case "LibraryRevisionCorruptError":
-      return "revision-corrupt";
-    case "LibraryRevisionFileNotFoundError":
-      return "unsupported-layout";
-    default:
-      return "library-storage-error";
-  }
-}
-
-const buildCopyPacket = Effect.fn("skillCopy.buildCopyPacket")(function* (
-  deps: Pick<CopyInstallDependencies, "library" | "worker">,
-  ref: LibraryMaterializeRef,
-  spaceHint: string | undefined,
-): Effect.fn.Return<PreparedCopyPacket, CopyInstallRefusalReason> {
-  const opened = yield* deps.library
-    .openRevision({
-      packageId: ref.packageId,
-      revisionId: ref.revisionId,
-    })
-    .pipe(Effect.mapError(mapLibraryReadError));
-
-  const component = opened.revision.components.find((entry) => entry.id === ref.componentId);
-  if (component === undefined) {
-    return yield* Effect.fail("component-not-found" as const);
-  }
-  if (component.kind !== "skill") {
-    return yield* Effect.fail("not-skill" as const);
-  }
-  const skillMdPackagePath = `${component.path}/SKILL.md`;
-  if (!opened.revision.files.some((file) => file.path === skillMdPackagePath)) {
-    return yield* Effect.fail("unsupported-layout" as const);
-  }
-
-  const rawSkillMdBytes = yield* opened
-    .readFile(skillMdPackagePath)
-    .pipe(Effect.mapError(mapLibraryReadError));
-  const skillMdText = decodeUtf8Strict(rawSkillMdBytes);
-  if (skillMdText === null) {
-    return yield* Effect.fail("invalid-frontmatter" as const);
-  }
-
-  const planned = planSkillMaterialization({
-    revision: opened.revision,
-    componentId: ref.componentId,
-    skillMdText,
-  });
-  if (!planned.ok) {
-    return yield* Effect.fail(planned.reason);
-  }
-
-  const inputFiles: Array<CopyProvenanceFileInput> = [];
-  for (const plannedFile of planned.plan.files) {
-    const bytes =
-      plannedFile.relativePath === "SKILL.md"
-        ? rawSkillMdBytes
-        : yield* opened
-            .readFile(plannedFile.descriptor.path)
-            .pipe(Effect.mapError(mapLibraryReadError));
-    inputFiles.push({
-      path: plannedFile.relativePath,
-      bytes,
-      executable: plannedFile.descriptor.executable,
-    });
-  }
-
-  // Provenance transformation and whole-tree digest assembly run off the main loop in the worker.
-  const prepared = yield* deps.worker
-    .prepareCopy({
-      packageId: ref.packageId,
-      revisionId: ref.revisionId,
-      componentId: ref.componentId,
-      ...(spaceHint === undefined ? {} : { spaceHint }),
-      files: inputFiles,
-    })
-    .pipe(Effect.mapError(() => "worker-unavailable" as const));
-
-  if (!prepared.ok) {
-    return yield* Effect.fail(prepared.reason);
-  }
-
-  const finalFiles = inputFiles.map((file) =>
-    file.path === "SKILL.md" ? { ...file, bytes: prepared.skillMdBytes } : file,
-  );
-  const executableCount = finalFiles.filter((file) => file.executable).length;
-  const undoEstimate = estimateCopyUndoArchiveBytes(
-    finalFiles.map((file) => ({ path: file.path, size: file.bytes.byteLength })),
-  );
-
-  return {
-    copyPlan: {
-      descriptorDigest: prepared.descriptorDigest,
-      files: finalFiles,
-    },
-    provenanceKind: prepared.provenanceKind,
-    portableDigest: prepared.portableDigest,
-    descriptorDigest: prepared.descriptorDigest,
-    fileCount: prepared.fileCount,
-    totalBytes: prepared.totalBytes,
-    executableCount,
-    undoEstimatedBytes: undoEstimate.estimatedBytes,
-    undoLimitBytes: undoEstimate.limitBytes,
-    undoAvailable: undoEstimate.undoAvailable,
-  };
-});
 
 function toExecutorError(
   reason: SkillOperationExecutorError["reason"],
@@ -641,6 +497,236 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
   };
 });
 
+const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
+  deps: CopyInstallDependencies,
+  input: CopyInstallApplyInput,
+  claimedReview: Parameters<Executor.SkillOperationExecuteRequest["seal"]>[0],
+  packet: PreparedCopyPacket,
+  observer: ReturnType<typeof makeCopyInstallObserver>,
+): Effect.fn.Return<Executor.SkillOperationSealedPlan, SkillOperationExecutorError> {
+  if (claimedReview.action !== "install-copy") {
+    return yield* toExecutorError("review-invalid");
+  }
+  const decoded = decodeCopyInstallReviewMetadata(claimedReview.evidence.metadata);
+  if (Option.isNone(decoded)) {
+    return yield* toExecutorError("review-invalid");
+  }
+  const meta = decoded.value;
+
+  const proved = yield* deps.targets
+    .proveDestination(input.session, meta.destination, meta.leaf, { observeLink: true })
+    .pipe(Effect.mapError((error) => toExecutorError("changed", error)));
+  if (
+    proved.targetIdentity !== claimedReview.evidence.targetIdentity ||
+    proved.entry.kind !== "absent" ||
+    !hasExactNeutralParentPath(proved.boundary.path, proved.parent.path) ||
+    !matchesCopySerializedIdentity(proved.boundary.identity, meta.boundaryIdentity) ||
+    proved.parents.length !== meta.parentIdentities.length ||
+    !proved.parents.every((parent, index) =>
+      matchesCopySerializedIdentity(parent.identity, meta.parentIdentities[index]!),
+    ) ||
+    (proved.workspaceRoot ?? null) !== meta.workspaceRoot ||
+    proved.checkoutKey !== meta.checkoutKey ||
+    !proved.operationClasses.includes("filesystem")
+  ) {
+    return yield* toExecutorError("changed");
+  }
+  if (proved.git.kind !== meta.git.kind) {
+    return yield* toExecutorError("changed");
+  }
+  if (proved.git.kind === "owned" && meta.git.kind === "owned") {
+    if (
+      !matchesCopySerializedIdentity(proved.git.commonDir.identity, meta.git.commonDirIdentity) ||
+      !matchesCopySerializedIdentity(proved.git.gitDir.identity, meta.git.gitDirIdentity)
+    ) {
+      return yield* toExecutorError("changed");
+    }
+    const inspected = yield* deps.excludes
+      .inspect({
+        target: proved,
+        environmentId: input.environmentId,
+      })
+      .pipe(Effect.mapError((error) => toExecutorError("changed", error)));
+    if (
+      inspected.status !== "ok" ||
+      inspected.blockPresent !== meta.git.initialBlockPresent ||
+      inspected.blockDigest !== meta.git.initialBlockDigest ||
+      !sameStringArray(inspected.managedLeaves, meta.git.managedLinkLeaves)
+    ) {
+      return yield* toExecutorError("changed");
+    }
+  } else if (
+    proved.git.kind === "none" &&
+    meta.git.kind === "none" &&
+    proved.git.reason !== meta.git.reason
+  ) {
+    return yield* toExecutorError("changed");
+  }
+
+  const scopeKind = meta.scope === "environment" ? "environment" : "project";
+  const ownedRootId = skillPhysicalRootKey({
+    boundaryIdentity: proved.boundary.identity,
+    rootFamily: "neutral",
+  });
+  const leafKey = skillLeafKey(meta.leaf);
+  const vacancy = yield* deps.placementStore
+    .checkFreshCopySlotVacant({
+      scopeKind,
+      projectId: proved.projectId,
+      checkoutKey: proved.checkoutKey,
+      rootKind: ".agents/skills",
+      ownedRootId,
+      leafKey,
+    })
+    .pipe(
+      Effect.mapError((error) =>
+        error._tag === "SkillPlacementStoreError"
+          ? mapPlacementStoreFailure(error)
+          : toExecutorError("storage-error", error),
+      ),
+    );
+  if (vacancy.kind !== "vacant") {
+    return yield* toExecutorError("target-conflict");
+  }
+
+  const persistedPlan: CopyInstallPersistedPlan = {
+    copyVersion: 1,
+    mode: "install-copy",
+    destination: meta.destination,
+    scope: meta.scope,
+    checkoutKey: meta.checkoutKey,
+    workspaceRoot: meta.workspaceRoot,
+    rootKind: ".agents/skills",
+    leaf: meta.leaf,
+    boundaryIdentity: meta.boundaryIdentity,
+    parentIdentities: meta.parentIdentities,
+    packageId: meta.packageId,
+    revisionId: meta.revisionId,
+    componentId: meta.componentId,
+    provenanceKind: meta.provenanceKind,
+    portableDigest: meta.portableDigest,
+    descriptorDigest: meta.descriptorDigest,
+    fileCount: meta.fileCount,
+    totalBytes: meta.totalBytes,
+    git: meta.git,
+    steps: meta.steps,
+  };
+  const stepImages = copyInstallStepImages(persistedPlan);
+  const recoveryLocator = buildCopyRecoveryLocator(persistedPlan, proved.targetIdentity);
+  let publishedImage: SkillTreeImage | null = null;
+  const steps = yield* buildCopyInstallSteps(deps, {
+    environmentId: input.environmentId,
+    proved,
+    leaf: meta.leaf,
+    git: meta.git,
+    steps: persistedPlan.steps,
+    stepImages,
+    recoveryLocator,
+    copyPlan: packet.copyPlan,
+    onPublished: (image) => {
+      publishedImage = image;
+    },
+  });
+
+  const realizationCheckoutKey =
+    meta.scope === "environment" ? "environment" : (meta.checkoutKey ?? "registered");
+  const checkoutLocator: SkillCheckoutLocator = {
+    version: 1,
+    scope: meta.scope,
+    projectId: proved.projectId,
+    threadId: meta.destination.kind === "checkout" ? meta.destination.threadId : null,
+    checkoutKey: realizationCheckoutKey,
+    workspaceRoot: meta.workspaceRoot,
+    rootKind: ".agents/skills",
+    boundary: {
+      path: proved.boundary.path,
+      identity: serializeCopyIdentity(proved.boundary.identity),
+    },
+    parents: proved.parents.map((parent) => ({
+      path: parent.path,
+      identity: serializeCopyIdentity(parent.identity),
+    })),
+    parent: {
+      path: proved.parent.path,
+      identity: serializeCopyIdentity(proved.parent.identity),
+    },
+    git:
+      proved.git.kind === "owned"
+        ? {
+            kind: "owned",
+            commonDir: {
+              path: proved.git.commonDir.path,
+              identity: serializeCopyIdentity(proved.git.commonDir.identity),
+            },
+            gitDir: {
+              path: proved.git.gitDir.path,
+              identity: serializeCopyIdentity(proved.git.gitDir.identity),
+            },
+          }
+        : {
+            kind: "none",
+            reason: proved.git.reason,
+          },
+  };
+
+  const claims = buildSkillRootClaims({
+    scope: meta.scope,
+    projectId: proved.projectId,
+    checkoutKey: proved.checkoutKey,
+    boundaryIdentity: proved.boundary.identity,
+    rootFamilies: ["neutral"],
+    leafKey,
+  });
+  const checkLive = composeProjectLiveCheck(
+    deps.sql,
+    proved.projectId,
+    meta.workspaceRoot,
+    input.checkLive,
+  );
+
+  return {
+    kind: "install-copy",
+    targetIdentity: proved.targetIdentity,
+    preconditionDigest: meta.preconditionDigest,
+    operationClasses: ["filesystem"],
+    projectId: proved.projectId,
+    claims,
+    plan: persistedPlan,
+    steps,
+    ...(checkLive === undefined ? {} : { checkLive }),
+    observer,
+    commitApplied: Effect.fn("skillCopy.commitApplied")(function* (opId) {
+      if (publishedImage === null) {
+        return yield* toExecutorError("storage-error");
+      }
+      const installedFingerprint = computeRawCopyFingerprint(publishedImage);
+      yield* deps.placementStore
+        .insertCopyPlacement({
+          scopeKind,
+          projectId: proved.projectId,
+          placementCheckoutKey: meta.scope === "environment" ? null : meta.checkoutKey,
+          realizationCheckoutKey,
+          rootKind: ".agents/skills",
+          leaf: meta.leaf,
+          packageId: meta.packageId,
+          revisionId: meta.revisionId,
+          componentId: meta.componentId,
+          installedFingerprint,
+          treeFingerprint: publishedImage.digest,
+          entryIdentity: publishedImage.identity,
+          ownedRootId,
+          checkoutLocator,
+          lastOperationId: opId,
+        })
+        .pipe(
+          Effect.catchTags({
+            SkillPlacementStoreError: (error) => Effect.fail(mapPlacementStoreFailure(error)),
+          }),
+        );
+    }),
+  } satisfies Executor.SkillOperationSealedPlan;
+});
+
 export const applyCopyInstall = Effect.fn("skillCopy.applyCopyInstall")(function* (
   deps: CopyInstallDependencies,
   input: CopyInstallApplyInput,
@@ -650,38 +736,6 @@ export const applyCopyInstall = Effect.fn("skillCopy.applyCopyInstall")(function
     targets: deps.targets,
     excludes: deps.excludes,
     worker: deps.worker,
-  });
-
-  const preparePacketForMetadata = Effect.fn("skillCopy.preparePacketForMetadata")(function* (
-    meta: CopyInstallReviewMetadata,
-  ): Effect.fn.Return<PreparedCopyPacket, SkillOperationExecutorError> {
-    const packetResult = yield* Effect.result(
-      buildCopyPacket(
-        deps,
-        {
-          packageId: meta.packageId,
-          revisionId: meta.revisionId,
-          componentId: meta.componentId,
-        },
-        meta.spaceHint,
-      ),
-    );
-    if (Result.isFailure(packetResult)) {
-      return yield* toExecutorError(
-        packetResult.failure === "worker-unavailable" ? "placement-unavailable" : "changed",
-      );
-    }
-    const packet = packetResult.success;
-    if (
-      packet.descriptorDigest !== meta.descriptorDigest ||
-      packet.provenanceKind !== meta.provenanceKind ||
-      packet.portableDigest !== meta.portableDigest ||
-      packet.fileCount !== meta.fileCount ||
-      packet.totalBytes !== meta.totalBytes
-    ) {
-      return yield* toExecutorError("changed");
-    }
-    return packet;
   });
 
   return yield* deps.executor.execute({
@@ -699,349 +753,26 @@ export const applyCopyInstall = Effect.fn("skillCopy.applyCopyInstall")(function
       if (Option.isNone(decoded)) {
         return yield* toExecutorError("review-invalid");
       }
-      preparedPacket = yield* preparePacketForMetadata(decoded.value);
-    }),
-    seal: Effect.fn("skillCopy.apply.seal")(function* (claimedReview) {
-      if (claimedReview.action !== "install-copy") {
-        return yield* toExecutorError("review-invalid");
-      }
-      const decoded = decodeCopyInstallReviewMetadata(claimedReview.evidence.metadata);
-      if (Option.isNone(decoded)) {
-        return yield* toExecutorError("review-invalid");
-      }
       const meta = decoded.value;
-      const packet = preparedPacket ?? (yield* preparePacketForMetadata(meta));
-
-      const proved = yield* deps.targets
-        .proveDestination(input.session, meta.destination, meta.leaf, { observeLink: true })
-        .pipe(Effect.mapError((error) => toExecutorError("changed", error)));
-      if (
-        proved.targetIdentity !== claimedReview.evidence.targetIdentity ||
-        proved.entry.kind !== "absent" ||
-        !hasExactNeutralParentPath(proved.boundary.path, proved.parent.path) ||
-        !matchesCopySerializedIdentity(proved.boundary.identity, meta.boundaryIdentity) ||
-        proved.parents.length !== meta.parentIdentities.length ||
-        !proved.parents.every((parent, index) =>
-          matchesCopySerializedIdentity(parent.identity, meta.parentIdentities[index]!),
-        ) ||
-        (proved.workspaceRoot ?? null) !== meta.workspaceRoot ||
-        proved.checkoutKey !== meta.checkoutKey ||
-        !proved.operationClasses.includes("filesystem")
-      ) {
-        return yield* toExecutorError("changed");
-      }
-      if (proved.git.kind !== meta.git.kind) {
-        return yield* toExecutorError("changed");
-      }
-      if (proved.git.kind === "owned" && meta.git.kind === "owned") {
-        if (
-          !matchesCopySerializedIdentity(
-            proved.git.commonDir.identity,
-            meta.git.commonDirIdentity,
-          ) ||
-          !matchesCopySerializedIdentity(proved.git.gitDir.identity, meta.git.gitDirIdentity)
-        ) {
-          return yield* toExecutorError("changed");
-        }
-        const inspected = yield* deps.excludes
-          .inspect({
-            target: proved,
-            environmentId: input.environmentId,
-          })
-          .pipe(Effect.mapError((error) => toExecutorError("changed", error)));
-        if (
-          inspected.status !== "ok" ||
-          inspected.blockPresent !== meta.git.initialBlockPresent ||
-          inspected.blockDigest !== meta.git.initialBlockDigest ||
-          !sameStringArray(inspected.managedLeaves, meta.git.managedLinkLeaves)
-        ) {
-          return yield* toExecutorError("changed");
-        }
-      } else if (
-        proved.git.kind === "none" &&
-        meta.git.kind === "none" &&
-        proved.git.reason !== meta.git.reason
-      ) {
-        return yield* toExecutorError("changed");
-      }
-
-      const scopeKind = meta.scope === "environment" ? "environment" : "project";
-      const ownedRootId = skillPhysicalRootKey({
-        boundaryIdentity: proved.boundary.identity,
-        rootFamily: "neutral",
-      });
-      const leafKey = skillLeafKey(meta.leaf);
-      const vacancy = yield* deps.placementStore
-        .checkFreshCopySlotVacant({
-          scopeKind,
-          projectId: proved.projectId,
-          checkoutKey: proved.checkoutKey,
-          rootKind: ".agents/skills",
-          ownedRootId,
-          leafKey,
-        })
-        .pipe(
-          Effect.mapError((error) =>
-            error._tag === "SkillPlacementStoreError"
-              ? mapPlacementStoreFailure(error)
-              : toExecutorError("storage-error", error),
-          ),
-        );
-      if (vacancy.kind !== "vacant") {
-        return yield* toExecutorError("target-conflict");
-      }
-
-      const persistedPlan: CopyInstallPersistedPlan = {
-        copyVersion: 1,
-        mode: "install-copy",
-        destination: meta.destination,
-        scope: meta.scope,
-        checkoutKey: meta.checkoutKey,
-        workspaceRoot: meta.workspaceRoot,
-        rootKind: ".agents/skills",
-        leaf: meta.leaf,
-        boundaryIdentity: meta.boundaryIdentity,
-        parentIdentities: meta.parentIdentities,
-        packageId: meta.packageId,
-        revisionId: meta.revisionId,
-        componentId: meta.componentId,
+      preparedPacket = yield* prepareCopyPacketForReview(deps, {
+        ref: {
+          packageId: meta.packageId,
+          revisionId: meta.revisionId,
+          componentId: meta.componentId,
+        },
+        ...(meta.spaceHint === undefined ? {} : { spaceHint: meta.spaceHint }),
         provenanceKind: meta.provenanceKind,
         portableDigest: meta.portableDigest,
         descriptorDigest: meta.descriptorDigest,
         fileCount: meta.fileCount,
         totalBytes: meta.totalBytes,
-        git: meta.git,
-        steps: meta.steps,
-      };
-      const stepImages = copyInstallStepImages(persistedPlan);
-      const recoveryLocator = buildCopyRecoveryLocator(persistedPlan, proved.targetIdentity);
-      let publishedImage: SkillTreeImage | null = null;
-      const steps: Array<Executor.SkillOperationStep> = [];
-
-      for (let index = 0; index < persistedPlan.steps.length; index += 1) {
-        const stepKind = persistedPlan.steps[index]!;
-        const image = stepImages[index]!;
-
-        if (stepKind === "ensure-git-exclude") {
-          const ownedGitMeta = meta.git;
-          if (ownedGitMeta.kind !== "owned") {
-            return yield* toExecutorError("invalid-plan");
-          }
-          steps.push({
-            preimage: image.preimage,
-            postimage: image.postimage,
-            undo: null,
-            run: Effect.fn("skillCopy.step.ensureGitExclude")(function* (opId) {
-              const stageSlot = `.t3-skill-stage-${opId}`;
-              const outcome = yield* deps.excludes
-                .sync({
-                  target: proved,
-                  environmentId: input.environmentId,
-                  rules: {
-                    managedLinkLeaves: ownedGitMeta.managedLinkLeaves,
-                    slotsInUse: true,
-                  },
-                  verifyPaths: [stageSlot],
-                })
-                .pipe(Effect.mapError((error) => toExecutorError("invalid-plan", error)));
-
-              if (outcome.status === "effective") {
-                if (
-                  !outcome.blockPresent ||
-                  outcome.blockDigest !== ownedGitMeta.expectedBlockDigest
-                ) {
-                  return outcome.changed
-                    ? { kind: "repair-required" as const, reason: "git-exclude-drift" }
-                    : { kind: "conflict" as const, reason: "git-exclude-changed" };
-                }
-                return {
-                  kind: "done" as const,
-                  receipt: {
-                    version: 1 as const,
-                    kind: "git-exclude" as const,
-                    blockPresent: true,
-                    ruleDigest: outcome.blockDigest as LibraryContentDigest,
-                  },
-                };
-              }
-              if (outcome.status === "busy") {
-                return { kind: "conflict" as const, reason: "git-exclude-busy" };
-              }
-              if (outcome.status === "ineffective") {
-                return outcome.changed
-                  ? { kind: "repair-required" as const, reason: "git-exclude-ineffective" }
-                  : { kind: "conflict" as const, reason: "git-exclude-ineffective" };
-              }
-              if (outcome.status === "unavailable") {
-                return outcome.changed
-                  ? { kind: "repair-required" as const, reason: "git-exclude-unavailable" }
-                  : { kind: "conflict" as const, reason: "git-exclude-unavailable" };
-              }
-              return { kind: "conflict" as const, reason: "git-exclude-unavailable" };
-            }),
-          });
-          continue;
-        }
-
-        const needsPrePublishExcludeRevalidation =
-          meta.git.kind === "owned" && persistedPlan.steps.length === 1;
-        steps.push({
-          preimage: image.preimage,
-          postimage: image.postimage,
-          undo: null,
-          run: Effect.fn("skillCopy.step.publishCopy")(function* (opId) {
-            if (needsPrePublishExcludeRevalidation && meta.git.kind === "owned") {
-              const stageSlot = `.t3-skill-stage-${opId}`;
-              const inspected = yield* deps.excludes
-                .inspect({
-                  target: proved,
-                  environmentId: input.environmentId,
-                  verifyPaths: [stageSlot],
-                })
-                .pipe(Effect.mapError((error) => toExecutorError("invalid-plan", error)));
-              if (
-                inspected.status !== "ok" ||
-                !inspected.blockPresent ||
-                !inspected.hasReservedSlotRules ||
-                inspected.blockDigest !== meta.git.expectedBlockDigest ||
-                inspected.verification?.status !== "effective"
-              ) {
-                return { kind: "conflict" as const, reason: "git-exclude-changed" };
-              }
-            }
-
-            const freshProofResult = yield* Effect.result(
-              deps.targets.proveDestinationRecovery(recoveryLocator, meta.leaf),
-            );
-            if (Result.isFailure(freshProofResult)) {
-              return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
-            }
-            const freshProof = freshProofResult.success;
-            if (
-              freshProof.entry.kind !== "absent" ||
-              !hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)
-            ) {
-              return { kind: "conflict" as const, reason: "target-occupied" };
-            }
-
-            const published = yield* deps.worker.publishCopy(
-              freshProof,
-              { kind: "absent" },
-              opId,
-              packet.copyPlan,
-            );
-            publishedImage = published;
-            return {
-              kind: "done" as const,
-              receipt: {
-                version: 1 as const,
-                kind: "tree" as const,
-                identity: serializeCopyIdentity(published.identity),
-                contentModeDigest: published.digest,
-                descriptorDigest: published.descriptorDigest,
-              },
-            };
-          }),
-        });
-      }
-
-      const realizationCheckoutKey =
-        meta.scope === "environment" ? "environment" : (meta.checkoutKey ?? "registered");
-      const checkoutLocator: SkillCheckoutLocator = {
-        version: 1,
-        scope: meta.scope,
-        projectId: proved.projectId,
-        threadId: meta.destination.kind === "checkout" ? meta.destination.threadId : null,
-        checkoutKey: realizationCheckoutKey,
-        workspaceRoot: meta.workspaceRoot,
-        rootKind: ".agents/skills",
-        boundary: {
-          path: proved.boundary.path,
-          identity: serializeCopyIdentity(proved.boundary.identity),
-        },
-        parents: proved.parents.map((parent) => ({
-          path: parent.path,
-          identity: serializeCopyIdentity(parent.identity),
-        })),
-        parent: {
-          path: proved.parent.path,
-          identity: serializeCopyIdentity(proved.parent.identity),
-        },
-        git:
-          proved.git.kind === "owned"
-            ? {
-                kind: "owned",
-                commonDir: {
-                  path: proved.git.commonDir.path,
-                  identity: serializeCopyIdentity(proved.git.commonDir.identity),
-                },
-                gitDir: {
-                  path: proved.git.gitDir.path,
-                  identity: serializeCopyIdentity(proved.git.gitDir.identity),
-                },
-              }
-            : {
-                kind: "none",
-                reason: proved.git.reason,
-              },
-      };
-
-      const claims = buildSkillRootClaims({
-        scope: meta.scope,
-        projectId: proved.projectId,
-        checkoutKey: proved.checkoutKey,
-        boundaryIdentity: proved.boundary.identity,
-        rootFamilies: ["neutral"],
-        leafKey,
       });
-      const checkLive = composeProjectLiveCheck(
-        deps.sql,
-        proved.projectId,
-        meta.workspaceRoot,
-        input.checkLive,
-      );
-
-      return {
-        kind: "install-copy",
-        targetIdentity: proved.targetIdentity,
-        preconditionDigest: meta.preconditionDigest,
-        operationClasses: ["filesystem"],
-        projectId: proved.projectId,
-        claims,
-        plan: persistedPlan,
-        steps,
-        ...(checkLive === undefined ? {} : { checkLive }),
-        observer,
-        commitApplied: Effect.fn("skillCopy.commitApplied")(function* (opId) {
-          if (publishedImage === null) {
-            return yield* toExecutorError("storage-error");
-          }
-          const installedFingerprint = computeRawCopyFingerprint(publishedImage);
-          yield* deps.placementStore
-            .insertCopyPlacement({
-              scopeKind,
-              projectId: proved.projectId,
-              placementCheckoutKey: meta.scope === "environment" ? null : meta.checkoutKey,
-              realizationCheckoutKey,
-              rootKind: ".agents/skills",
-              leaf: meta.leaf,
-              packageId: meta.packageId,
-              revisionId: meta.revisionId,
-              componentId: meta.componentId,
-              installedFingerprint,
-              treeFingerprint: publishedImage.digest,
-              entryIdentity: publishedImage.identity,
-              ownedRootId,
-              checkoutLocator,
-              lastOperationId: opId,
-            })
-            .pipe(
-              Effect.catchTags({
-                SkillPlacementStoreError: (error) => Effect.fail(mapPlacementStoreFailure(error)),
-              }),
-            );
-        }),
-      } satisfies Executor.SkillOperationSealedPlan;
+    }),
+    seal: Effect.fn("skillCopy.apply.seal")(function* (claimedReview) {
+      if (preparedPacket === null) {
+        return yield* toExecutorError("review-invalid");
+      }
+      return yield* sealCopyInstall(deps, input, claimedReview, preparedPacket, observer);
     }),
   });
 });
