@@ -282,6 +282,9 @@ const userView = (
 const digestToken = (token: string) => NodeCrypto.createHash("sha256").update(token).digest("hex");
 const randomCredential = () => NodeCrypto.randomBytes(32).toString("base64url");
 type InvitationCredential = "code" | "ticket";
+type InvitationLookupStage = Exclude<VaultAuthority.InvitationStage, "issue">;
+const invitationCredential = (stage: InvitationLookupStage): InvitationCredential =>
+  stage === "redeem" ? "code" : "ticket";
 const digestInvitationCredential = (kind: InvitationCredential, value: string) =>
   digestToken(`ws-connect/activation/${kind}:${value}`);
 const invalidInvitationCredential = (kind: InvitationCredential) =>
@@ -917,9 +920,15 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     return yield* withAccountSession(
       token,
       { lock: "update", ...("userId" in input && { subjectId: input.userId }) },
-      ({ actor, subject }) =>
+      ({ actor, subject, vaultState }) =>
         Effect.gen(function* () {
           yield* requireInstallationAdmin(actor);
+          const decision = VaultAuthority.decideRemoteInvitation(
+            vaultState,
+            input.purpose,
+            "issue",
+          );
+          if (decision !== "allow") return yield* new LocalAuthError({ code: decision });
           let account: Pick<LockedAccount, keyof typeof userColumns | "state"> | undefined =
             subject;
           if ("username" in input) {
@@ -1028,17 +1037,13 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     );
   }, persisted("revokeInvitation"));
 
-  const lookupInvitation = Effect.fn("wsConnect.auth.lookupInvitation")(function* (
-    kind: InvitationCredential,
-    digest: string,
-    invitationId?: string,
-  ) {
+  const invitationQuery = (kind: InvitationCredential, digest: string, invitationId?: string) => {
     const digestColumn = kind === "code" ? invitations.codeDigest : invitations.ticketDigest;
     const usable =
       kind === "code"
         ? and(isNull(invitations.redeemedAt), gt(invitations.expiresAt, timeOfStatement))
         : gt(invitations.ticketExpiresAt, timeOfStatement);
-    const [row] = yield* db
+    return db
       .select({
         invitationId: invitations.invitationId,
         userId: invitations.userId,
@@ -1053,7 +1058,6 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
             ? eq(digestColumn, digest)
             : eq(invitations.invitationId, invitationId),
           usable,
-          VaultState.ordinaryTrafficAvailable(db),
           or(
             and(eq(invitations.purpose, "activate"), eq(wsConnectUsers.state, "pending")),
             and(
@@ -1065,48 +1069,87 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
           ),
         ),
       );
+  };
+
+  const lookupInvitation = Effect.fn("wsConnect.auth.lookupInvitation")(function* (
+    stage: InvitationLookupStage,
+    digest: string,
+    locked?: { readonly state: LockedSessionAccounts["vaultState"]; readonly invitationId: string },
+  ) {
+    const kind = invitationCredential(stage);
+    const query = invitationQuery(kind, digest, locked?.invitationId);
+    let state: LockedSessionAccounts["vaultState"] | undefined;
+    let row: Effect.Success<typeof query>[number] | null | undefined;
+    if (locked) {
+      state = locked.state;
+      [row] = yield* query;
+    } else {
+      const stateQuery = VaultState.lockedStateQuery(db);
+      const [result] = yield* db
+        .with(stateQuery)
+        .select()
+        .from(stateQuery)
+        .leftJoinLateral(query.as("candidate"), eq(stateQuery.singleton, 1));
+      state = result?.locked_vault_state;
+      row = result?.candidate;
+    }
     const expected = row?.digest ? Buffer.from(row.digest, "hex") : Buffer.alloc(32);
     const supplied = Buffer.from(digest, "hex");
     if (
       expected.length !== supplied.length ||
       !NodeCrypto.timingSafeEqual(expected, supplied) ||
-      !row
+      !row ||
+      !state
     ) {
       return yield* invalidInvitationCredential(kind);
     }
+    const decision = VaultAuthority.decideRemoteInvitation(state, row.purpose, stage);
+    if (decision !== "allow") return yield* new LocalAuthError({ code: decision });
     return row;
   });
 
   const readInvitationCredential = Effect.fn("wsConnect.auth.readInvitationCredential")(function* (
-    kind: InvitationCredential,
+    stage: Exclude<InvitationLookupStage, "completion_commit">,
     credential: Secret,
   ) {
+    const kind = invitationCredential(stage);
     const value = Redacted.value(credential);
     if (!isAccessToken(value)) return yield* invalidInvitationCredential(kind);
     const digest = digestInvitationCredential(kind, value);
-    const invitation = yield* lookupInvitation(kind, digest);
-    return { invitationId: invitation.invitationId, userId: invitation.userId, digest };
+    const invitation = yield* db.$client.withTransaction(lookupInvitation(stage, digest));
+    return {
+      invitationId: invitation.invitationId,
+      userId: invitation.userId,
+      purpose: invitation.purpose,
+      digest,
+    };
   });
 
   const lockInvitationAccount = Effect.fn("wsConnect.auth.lockInvitationAccount")(function* (
-    kind: InvitationCredential,
-    candidate: {
-      readonly userId: string;
-      readonly invitationId: string;
-      readonly digest: string;
-    },
+    stage: "redeem" | "completion_commit",
+    candidate: Effect.Success<ReturnType<typeof readInvitationCredential>>,
   ) {
-    const account = yield* lockUser(candidate.userId);
-    const row = yield* lookupInvitation(kind, candidate.digest, candidate.invitationId);
-    if (!account || row.userId !== account.userId) return yield* invalidInvitationCredential(kind);
+    const [locked] = yield* lockServingUsers([candidate.userId], "update", userTableColumns);
+    if (!locked) return yield* invalidInvitationCredential(invitationCredential(stage));
+    const account = locked.locked_users;
+    const row = yield* lookupInvitation(stage, candidate.digest, {
+      state: locked.locked_vault_state,
+      invitationId: candidate.invitationId,
+    });
+    if (row.userId !== account.userId || row.purpose !== candidate.purpose) {
+      return yield* invalidInvitationCredential(invitationCredential(stage));
+    }
     return { account, purpose: row.purpose, invitationId: row.invitationId };
   });
 
   const redeemInvitation = Effect.fn("wsConnect.auth.redeemInvitation")(function* (code: Secret) {
-    const candidate = yield* readInvitationCredential("code", code);
+    const candidate = yield* readInvitationCredential("redeem", code);
     return yield* db.$client.withTransaction(
       Effect.gen(function* () {
-        const { account, purpose, invitationId } = yield* lockInvitationAccount("code", candidate);
+        const { account, purpose, invitationId } = yield* lockInvitationAccount(
+          "redeem",
+          candidate,
+        );
         const ticket = randomCredential();
         const [row] = yield* db
           .update(invitations)
@@ -1132,14 +1175,14 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
   }, persisted("redeemInvitation"));
 
   const authorizeActivation = Effect.fn("wsConnect.auth.authorizeActivation")(
-    (ticket: Secret) => readInvitationCredential("ticket", ticket),
+    (ticket: Secret) => readInvitationCredential("ticket_precheck", ticket),
     Effect.asVoid,
     persisted("authorizeActivation"),
   );
 
   const completeActivation = Effect.fn("wsConnect.auth.completeActivation")(
     function* (ticket: Secret, password: Secret, deviceLabel?: string) {
-      const candidate = yield* readInvitationCredential("ticket", ticket);
+      const candidate = yield* readInvitationCredential("completion_precheck", ticket);
       if (
         !isNewPassword(Redacted.value(password)) ||
         (deviceLabel !== undefined && !isDeviceLabel(deviceLabel))
@@ -1153,7 +1196,7 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
       const grant = yield* db.$client.withTransaction(
         Effect.gen(function* () {
           const { account, purpose, invitationId } = yield* lockInvitationAccount(
-            "ticket",
+            "completion_commit",
             candidate,
           );
           if (purpose === "reset") yield* VaultAuthority.replaceAccountAuthority(account.userId);

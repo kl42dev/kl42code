@@ -58,6 +58,7 @@ import { withSelfHostedPrincipal } from "./httpAuth.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import { activateTestUser } from "./testAccounts.ts";
 import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
+import * as Teams from "./Teams.ts";
 import { generateVaultKey, sealVaultCanary } from "./vaultCrypto.ts";
 import * as VaultState from "./VaultState.ts";
 import { makeVaultApi, readVaultBody } from "./VaultApi.ts";
@@ -1267,6 +1268,93 @@ describe("self-hosted HTTP routes", () => {
         403,
         "registry_space_forbidden",
       );
+
+      const { $client } = yield* RelayDb.RelayDb;
+      const adminBearer = Redacted.make(admin.accessToken);
+      const teamService = yield* Teams.Teams.pipe(Effect.provide(Teams.layer));
+      const activeTeam = yield* teamService.createTeam(adminBearer, {
+        name: "Restricted roster",
+        initialAdminUserId: user.userId,
+      });
+      const activeRoster = `${WS_CONNECT_TEAM_PATHS.teams}/${activeTeam.id}`;
+      const activeMember = `${activeRoster}/members/${admin.account.userId}`;
+      const secondTeam = yield* teamService.createTeam(adminBearer, {
+        name: "Previously active roster",
+        initialAdminUserId: user.userId,
+      });
+      yield* teamService.setArchived(adminBearer, secondTeam.id, true);
+      const { code } = yield* auth.issueInvitation(adminBearer, {
+        purpose: "reset",
+        userId: user.userId,
+      });
+      const { ticket } = yield* auth.redeemInvitation(code);
+      const countRosterWrite = (role: "admin" | "member") =>
+        Effect.gen(function* () {
+          const statements: Array<string> = [];
+          yield* teamService
+            .putMember(member.accessToken, activeTeam.id, admin.account.userId, { role })
+            .pipe(
+              Effect.provideService(Statement.CurrentTransformer, (statement) =>
+                Effect.sync(() => {
+                  statements.push(statement.compile()[0]);
+                  return statement;
+                }),
+              ),
+            );
+          return statements.length;
+        });
+      yield* VaultState.withLockedState("update", () =>
+        VaultState.activateFirstKey(sealVaultCanary(vaultKeyId, generateVaultKey())),
+      );
+      expect(yield* countRosterWrite("member")).toBe(9);
+      yield* teamService.removeMember(member.accessToken, activeTeam.id, admin.account.userId);
+
+      yield* $client`UPDATE ws_vault_state SET authority_mode = 'exception'`;
+      yield* check("PUT", activeMember, admin.accessToken, 403, "team_admin_required");
+      yield* check(
+        "PUT",
+        `${WS_CONNECT_TEAM_PATHS.teams}/${secondTeam.id}/members/${admin.account.userId}`,
+        admin.accessToken,
+        404,
+        "team_not_found",
+      );
+      yield* check(
+        "POST",
+        WS_CONNECT_AUTH_PATHS.completeActivation,
+        Redacted.value(ticket),
+        401,
+        "invalid_activation_ticket",
+      );
+      const teamAdminHeaders = {
+        authorization: `Bearer ${Redacted.value(member.accessToken)}`,
+      };
+      expect(
+        (yield* send(activeRoster, {
+          ...json({ name: "Renamed" }, teamAdminHeaders),
+          method: "PATCH",
+        })).status,
+      ).toBe(200);
+      expect(yield* countRosterWrite("admin")).toBe(9);
+      const remoteRecovery = yield* send(activeMember, {
+        ...json({ role: "admin", recovery: true }, adminHeaders),
+        method: "PUT",
+      });
+      expect
+        .soft([remoteRecovery.status, yield* Effect.promise(() => remoteRecovery.json())])
+        .toEqual([403, { code: "team_admin_required" }]);
+      const ordinary = yield* send(activeMember, {
+        ...json({ role: "member" }, adminHeaders),
+        method: "PUT",
+      });
+      expect(ordinary.status).toBe(200);
+      const legacyReset = yield* send(
+        WS_CONNECT_AUTH_PATHS.userPassword.replace(":userId", user.userId),
+        json({ newPassword: credentials.password }, adminHeaders),
+      );
+      expect([legacyReset.status, yield* Effect.promise(() => legacyReset.json())]).toEqual([
+        409,
+        { code: "invitation_required" },
+      ]);
     }).pipe(withDatabase),
   );
 

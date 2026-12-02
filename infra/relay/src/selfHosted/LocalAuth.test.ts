@@ -16,6 +16,8 @@ import * as VaultRecovery from "./VaultRecovery.ts";
 import { adminPasswordRecoveryMessage } from "./adminPasswordRecoveryMessage.ts";
 import { activateTestUser } from "./testAccounts.ts";
 import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
+import { generateVaultKey, sealVaultCanary } from "./vaultCrypto.ts";
+import * as VaultState from "./VaultState.ts";
 
 const initial = Redacted.make("test initial passphrase");
 const replacement = Redacted.make("test replacement passphrase");
@@ -31,6 +33,20 @@ const withDatabase = <A, E, R>(test: Effect.Effect<A, E, R>) =>
   );
 
 const makeAuth = Effect.service(LocalAuth.LocalAuth).pipe(Effect.provide(LocalAuth.layer));
+
+const withStatements = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const statements: Array<string> = [];
+    const result = yield* operation.pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement) =>
+        Effect.sync(() => {
+          statements.push(statement.compile()[0]);
+          return statement;
+        }),
+      ),
+    );
+    return { result, statements };
+  });
 
 const modeStates = {
   ordinary: { lifecycle: "ready", authorityMode: "disabled" },
@@ -76,9 +92,8 @@ describe("remote Team roster policy", () => {
     ["enabled", "recover", "member", "admin_required"],
     ["recovery", "recover", "admin", "team_admin_required"],
   ] as const)("%s %s by %s", (state, kind, role, expected) => {
-    expect(VaultAuthority.decideRosterWrite(role, { kind, state: modeStates[state] })).toBe(
-      expected,
-    );
+    const decision = VaultAuthority.decideRosterWrite(role, { kind, state: modeStates[state] });
+    expect(decision.kind === "refuse" ? decision.code : decision.kind).toBe(expected);
   });
 
   it.each([
@@ -89,13 +104,86 @@ describe("remote Team roster policy", () => {
     ["admin", undefined, "team_admin_required"],
     ["member", undefined, "team_not_found"],
   ] as const)("matches ordinary Team-admin scope for %s / %s", (role, teamRole, expected) => {
-    expect(VaultAuthority.decideRosterWrite(role, { kind: "team_role", role: teamRole })).toBe(
-      expected,
-    );
+    const decision = VaultAuthority.decideRosterWrite(role, { kind: "team_role", role: teamRole });
+    expect(decision.kind === "refuse" ? decision.code : decision.kind).toBe(expected);
   });
 });
 
 describe("LocalAuth", () => {
+  it.effect("refuses even valid remote reset credentials while retaining ordinary activation", () =>
+    withDatabase(
+      Effect.gen(function* () {
+        const auth = yield* makeAuth;
+        const { $client } = yield* RelayDb.RelayDb;
+        yield* VaultState.withLockedState("update", () =>
+          VaultState.activateFirstKey(
+            sealVaultCanary("00000000-0000-4000-8000-000000000022", generateVaultKey()),
+          ),
+        );
+        yield* auth.bootstrapAdmin(admin);
+        const { accessToken } = yield* auth.login(admin);
+        const first = yield* activateTestUser(auth, accessToken, member);
+        const second = yield* activateTestUser(auth, accessToken, {
+          ...member,
+          username: "other-member",
+        });
+        const issue = (userId: string) =>
+          auth.issueInvitation(accessToken, { purpose: "reset", userId });
+        const dormant = yield* withStatements(issue(first.account.userId));
+        const redeemed = yield* withStatements(auth.redeemInvitation(dormant.result.code));
+        const checked = yield* withStatements(auth.authorizeActivation(redeemed.result.ticket));
+        const resetGrant = yield* withStatements(
+          auth.completeActivation(redeemed.result.ticket, reset),
+        );
+        expect(
+          [dormant, redeemed, checked, resetGrant].map(({ statements }) => statements.length),
+        ).toEqual([7, 5, 1, 9]);
+        for (const stage of [redeemed, checked, resetGrant]) {
+          expect.soft(stage.statements[0]).toMatch(/ws_vault_state.*for share/isu);
+        }
+        expect(yield* auth.session(resetGrant.result.accessToken)).toMatchObject({
+          account: { userId: first.account.userId },
+        });
+        const { ticket } = yield* auth.redeemInvitation((yield* issue(first.account.userId)).code);
+        const { code } = yield* issue(second.account.userId);
+        const pending = yield* auth.issueInvitation(accessToken, {
+          purpose: "activate",
+          username: "pending-after-cut",
+        });
+
+        yield* $client`UPDATE ws_vault_state SET authority_mode = 'exception'`;
+        for (const [operation, refusal, statements] of [
+          [auth.authorizeActivation(ticket), "invalid_activation_ticket", 1],
+          [
+            auth.completeActivation(ticket, replacement).pipe(Effect.asVoid),
+            "invalid_activation_ticket",
+            1,
+          ],
+          [auth.redeemInvitation(code).pipe(Effect.asVoid), "invalid_invitation", 1],
+          [issue(second.account.userId).pipe(Effect.asVoid), "invitation_not_applicable", 4],
+        ] as const) {
+          const observed = yield* withStatements(Effect.result(operation));
+          expect.soft(observed.result).toMatchObject({ failure: { code: refusal } });
+          expect.soft(observed.statements).toHaveLength(statements);
+        }
+        yield* auth.session(resetGrant.result.accessToken);
+        expect(yield* $client`SELECT purpose FROM ws_connect_invitations ORDER BY purpose`).toEqual(
+          [{ purpose: "activate" }, { purpose: "reset" }, { purpose: "reset" }],
+        );
+
+        const activation = yield* auth.redeemInvitation(pending.code);
+        yield* auth.authorizeActivation(activation.ticket);
+        const activated = yield* auth.completeActivation(activation.ticket, replacement);
+        expect(yield* auth.session(activated.accessToken)).toMatchObject({
+          account: { username: "pending-after-cut" },
+        });
+        expect(
+          yield* $client`SELECT 1 FROM ws_vault_accounts WHERE user_id = ${activated.account.userId}`,
+        ).toEqual([]);
+      }),
+    ),
+  );
+
   if (realPostgres) {
     it.live(
       "holds the state share through the session write and rechecks a pending login after the fence",
@@ -728,19 +816,6 @@ describe("LocalAuth", () => {
           UPDATE ws_vault_state SET lifecycle = 'ready', kek_generation = 1,
             active_kek_id = '00000000-0000-4000-a000-000000000022'
         `;
-        const withStatements = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
-          Effect.gen(function* () {
-            const statements: Array<string> = [];
-            const result = yield* operation.pipe(
-              Effect.provideService(Statement.CurrentTransformer, (statement) =>
-                Effect.sync(() => {
-                  statements.push(statement.compile()[0]);
-                  return statement;
-                }),
-              ),
-            );
-            return { result, statements };
-          });
         const login = yield* withStatements(auth.login(admin));
         expect(login.statements).toHaveLength(3);
         expect(

@@ -1253,6 +1253,132 @@ if (nativePort !== undefined) {
       expect(audit()).toBe(`authority_enable:${operatorLabel}\nauthority_disable:${operatorLabel}`);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.live.each([
+    { stage: "issue", credential: "code", expected: "invalid_session" },
+    { stage: "redeem", credential: "code", expected: "invalid_invitation" },
+    { stage: "ticket", credential: "ticket", expected: "invalid_activation_ticket" },
+    { stage: "complete", credential: "ticket", expected: "invalid_activation_ticket" },
+    { stage: "login", credential: "code", expected: undefined },
+  ] as const)(
+    "rechecks a pending $stage across the native PostgreSQL enable cut",
+    ({ stage, credential, expected }) =>
+      withRecovery(
+        Effect.gen(function* () {
+          const fixture = yield* restore(true);
+          const { sql, auth } = fixture;
+          yield* sql`UPDATE ws_vault_state SET lifecycle = 'ready'`;
+          yield* fixture.recover("historical-admin");
+          yield* fixture.recover("verified-member");
+          const login = { username: "verified-member", password: newPassword };
+          const { accessToken } = yield* auth.login({
+            username: "historical-admin",
+            password: newPassword,
+          });
+          yield* auth.awaitAuditCleanup;
+          const issue = auth.issueInvitation(accessToken, { purpose: "reset", userId: memberId });
+          const { code } = yield* issue;
+          const token = credential === "code" ? code : (yield* auth.redeemInvitation(code)).ticket;
+          const changeMode = VaultRecovery.changeMode({
+            ...recoveryOptions,
+            command: "enable",
+            liveFile: fixture.ringFile,
+            signerFile: undefined,
+          });
+          const atStatement = yield* Deferred.make<void>();
+          const releaseStatement = yield* Deferred.make<void>();
+          if (stage === "ticket") {
+            const held = yield* sql
+              .withTransaction(
+                auth
+                  .authorizeActivation(token)
+                  .pipe(
+                    Effect.andThen(Deferred.succeed(atStatement, undefined)),
+                    Effect.andThen(Deferred.await(releaseStatement)),
+                  ),
+              )
+              .pipe(Effect.forkScoped);
+            yield* Effect.raceFirst(
+              Deferred.await(atStatement),
+              Fiber.join(held).pipe(
+                Effect.andThen(Effect.die("Ticket check did not reach the barrier.")),
+              ),
+            );
+            const blocked = yield* Effect.result(
+              sql`SELECT 1 FROM ws_vault_state FOR UPDATE NOWAIT`,
+            );
+            expect
+              .soft(blocked)
+              .toMatchObject({ failure: { reason: { cause: { code: "55P03" } } } });
+            const acquiringState = yield* Deferred.make<void>();
+            const enable = yield* asQuarantine(changeMode, (statement) =>
+              /from "ws_vault_state".*for update/isu.test(statement.compile()[0])
+                ? Deferred.succeed(acquiringState, undefined).pipe(Effect.as(statement))
+                : Effect.succeed(statement),
+            ).pipe(Effect.forkScoped);
+            yield* Effect.raceFirst(
+              Deferred.await(acquiringState),
+              Fiber.join(enable).pipe(
+                Effect.andThen(Effect.die("Enable did not reach its state lock.")),
+              ),
+            );
+            yield* Deferred.succeed(releaseStatement, undefined);
+            yield* Fiber.join(held);
+            yield* Fiber.join(enable);
+            expect(yield* Effect.result(auth.authorizeActivation(token))).toMatchObject({
+              failure: { code: expected },
+            });
+            return;
+          }
+
+          const operation = {
+            issue: issue.pipe(Effect.asVoid),
+            redeem: auth.redeemInvitation(token).pipe(Effect.asVoid),
+            complete: auth.completeActivation(token, noLongerUsedPassword).pipe(Effect.asVoid),
+            login: auth.login(login).pipe(Effect.asVoid),
+          }[stage];
+          const pending = yield* operation.pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) => {
+              const query = statement.compile()[0].toLowerCase();
+              const atCut =
+                stage === "issue"
+                  ? query.includes("pg_advisory_xact_lock")
+                  : query.includes("locked_vault_state") && query.includes("for update");
+              return atCut
+                ? Deferred.succeed(atStatement, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseStatement)),
+                    Effect.as(statement),
+                  )
+                : Effect.succeed(statement);
+            }),
+            Effect.result,
+            Effect.forkScoped,
+          );
+          yield* Effect.raceFirst(
+            Deferred.await(atStatement),
+            Fiber.join(pending).pipe(
+              Effect.andThen(Effect.die("Credential operation skipped its lock.")),
+            ),
+          );
+          yield* asQuarantine(changeMode).pipe(
+            Effect.ensuring(Deferred.succeed(releaseStatement, undefined)),
+          );
+          const outcome = yield* Fiber.join(pending);
+          if (expected !== undefined) {
+            expect(outcome).toMatchObject({ failure: { code: expected } });
+          } else {
+            expect(outcome._tag).toBe("Success");
+            expect(yield* sql`SELECT user_id FROM ws_connect_sessions`).toEqual([
+              { user_id: memberId },
+            ]);
+          }
+          expect(yield* sql`SELECT 1 FROM ws_connect_invitations`).toEqual([]);
+          expect(
+            yield* sql`SELECT 1 FROM ws_vault_accounts WHERE admitted_incarnation IS NOT NULL`,
+          ).toEqual([]);
+        }),
+      ),
+  );
 }
 
 it.effect(

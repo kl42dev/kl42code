@@ -435,7 +435,6 @@ const layerTeamRoutes = HttpRouter.use(
   Effect.fnUntraced(function* (router) {
     const teams = yield* Teams.Teams;
     const auth = yield* LocalAuth.LocalAuth;
-    const authenticated = authenticatedRequest(auth);
     const authenticatedAdmin = authenticatedRequest(auth, true);
     const paths = WS_CONNECT_TEAM_PATHS;
     yield* router.add(
@@ -485,9 +484,9 @@ const layerTeamRoutes = HttpRouter.use(
       "PATCH",
       paths.team,
       Effect.gen(function* () {
-        const { token, account } = yield* authenticated;
-        const { teamId } = yield* teamParams;
-        yield* teams.authorizeWrite(account, teamId, "rename");
+        const token = yield* readBearer;
+        const { teamId } = yield* teamParams.pipe(Effect.tapError(() => auth.session(token)));
+        yield* teams.authorizeWrite(token, teamId, "rename");
         const { name } = yield* renameTeamBody;
         const team = yield* teams.rename(token, teamId, name);
         return HttpServerResponse.jsonUnsafe({ team } satisfies WsConnectTeamResponse);
@@ -519,9 +518,11 @@ const layerTeamRoutes = HttpRouter.use(
       "PUT",
       paths.member,
       Effect.gen(function* () {
-        const { token, account } = yield* authenticated;
-        const { teamId, userId } = yield* teamMemberParams;
-        yield* teams.authorizeWrite(account, teamId, "roster");
+        const token = yield* readBearer;
+        const { teamId, userId } = yield* teamMemberParams.pipe(
+          Effect.tapError(() => auth.session(token)),
+        );
+        yield* teams.authorizeWrite(token, teamId, "roster");
         const input = yield* putTeamMemberBody;
         const member = yield* teams.putMember(token, teamId, userId, input);
         return HttpServerResponse.jsonUnsafe({ member } satisfies WsConnectTeamMemberResponse);

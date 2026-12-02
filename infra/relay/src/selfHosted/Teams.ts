@@ -27,6 +27,7 @@ import { type Failure, LocalAuthError, persisted } from "./AuthErrors.ts";
 import { appendAuditEvent, type AuditEvent } from "./AuditRecord.ts";
 import { activeLegacyTeam } from "./LegacyTeam.ts";
 import * as LocalAuth from "./LocalAuth.ts";
+import { decideRosterWrite } from "./VaultAuthority.ts";
 
 type Bearer = Redacted.Redacted<string>;
 type TeamActor = Pick<WsConnectAccount, "userId" | "role">;
@@ -55,7 +56,7 @@ export class Teams extends Context.Service<
     ) => Effect.Effect<WsConnectTeam, Failure>;
     readonly authorizeAdminRead: (actor: TeamActor, teamId: string) => Effect.Effect<void, Failure>;
     readonly authorizeWrite: (
-      actor: TeamActor,
+      token: Bearer,
       teamId: string,
       operation: TeamWrite,
     ) => Effect.Effect<void, Failure>;
@@ -325,12 +326,8 @@ const make = Effect.gen(function* () {
     const team = yield* getTeam(teamId, lock);
     if (team.archivedAt) return yield* new LocalAuthError({ code: "team_not_found" });
     const caller = yield* membership(teamId, actor.userId);
-    if (!caller && actor.role !== "admin") {
-      return yield* new LocalAuthError({ code: "team_not_found" });
-    }
-    if (caller?.role !== "admin") {
-      return yield* new LocalAuthError({ code: "team_admin_required" });
-    }
+    const decision = decideRosterWrite(actor.role, { kind: "team_role", role: caller?.role });
+    if (decision.kind === "refuse") return yield* new LocalAuthError({ code: decision.code });
     return team;
   });
 
@@ -341,15 +338,20 @@ const make = Effect.gen(function* () {
   );
 
   const authorizeWrite = Effect.fn("wsConnect.teams.authorizeWrite")(
-    function* (actor: TeamActor, teamId: string, operation: TeamWrite) {
-      // Roster recovery uses installation authority and can run on archived teams.
-      if (operation === "roster" && actor.role === "admin") {
-        yield* getTeam(teamId, "share");
-      } else {
-        yield* requireTeamAdmin(teamId, actor, "share");
-      }
-    },
-    db.$client.withTransaction,
+    (token: Bearer, teamId: string, operation: TeamWrite) =>
+      auth.withAccountSession(token, { lock: "share" }, ({ actor, vaultState }) =>
+        Effect.gen(function* () {
+          if (
+            operation === "roster" &&
+            decideRosterWrite(actor.role, { kind: "precheck", state: vaultState }).kind ===
+              "installation"
+          ) {
+            yield* getTeam(teamId, "share");
+          } else {
+            yield* requireTeamAdmin(teamId, actor, "share");
+          }
+        }),
+      ),
     persisted("authorizeTeamWrite"),
   );
 
@@ -533,9 +535,13 @@ const make = Effect.gen(function* () {
     return yield* auth.withAccountSession(
       token,
       { lock: "update", subjectId: userId },
-      ({ actor, subject }) =>
+      ({ actor, subject, vaultState }) =>
         Effect.gen(function* () {
-          if (input.recovery) yield* requireInstallationAdmin(actor);
+          if (input.recovery) {
+            const decision = decideRosterWrite(actor.role, { kind: "recover", state: vaultState });
+            if (decision.kind === "refuse")
+              return yield* new LocalAuthError({ code: decision.code });
+          }
           const team = input.recovery
             ? yield* getTeam(teamId, "update")
             : yield* requireTeamAdmin(teamId, actor, "update");

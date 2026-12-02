@@ -182,7 +182,10 @@ export function decideRemoteInvitation(
   purpose: "activate" | "reset",
   stage: InvitationStage,
 ) {
-  if (state.lifecycle !== "recovery" && (purpose !== "reset" || !restrictsRemoteRecovery(state))) {
+  if (
+    !restrictsRemoteRecovery(state) ||
+    (purpose === "activate" && state.lifecycle !== "recovery")
+  ) {
     return "allow";
   }
   if (stage === "issue") return "invitation_not_applicable";
@@ -198,18 +201,27 @@ type RosterCheck =
 
 export function decideRosterWrite(actorRole: LockedAccount["role"], check: RosterCheck) {
   if (check.kind === "team_role") {
-    if (check.role === "admin") return "allow";
-    return check.role === undefined && actorRole !== "admin"
-      ? "team_not_found"
-      : "team_admin_required";
+    if (check.role === "admin") return { kind: "allow" } as const;
+    return {
+      kind: "refuse",
+      code:
+        check.role === undefined && actorRole !== "admin"
+          ? "team_not_found"
+          : "team_admin_required",
+    } as const;
   }
   if (check.kind === "precheck") {
-    return actorRole === "admin" && !restrictsRemoteRecovery(check.state)
-      ? "installation"
-      : "require_team_admin";
+    return {
+      kind:
+        actorRole === "admin" && !restrictsRemoteRecovery(check.state)
+          ? "installation"
+          : "require_team_admin",
+    } as const;
   }
-  if (actorRole !== "admin") return "admin_required";
-  return restrictsRemoteRecovery(check.state) ? "team_admin_required" : "installation";
+  if (actorRole !== "admin") return { kind: "refuse", code: "admin_required" } as const;
+  return restrictsRemoteRecovery(check.state)
+    ? ({ kind: "refuse", code: "team_admin_required" } as const)
+    : ({ kind: "installation" } as const);
 }
 
 export interface VaultAuthoritySelection {
