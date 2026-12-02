@@ -8,8 +8,22 @@ import * as NodeUtil from "node:util";
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 
 const reserveTokens = 33_000;
+const defaultPromptTurns = 2;
+const minPromptTurns = 2;
+const maxPromptTurns = 12;
+const maxUserSends = 12;
 const modelPattern = /^claude-haiku-(?:4-5(?:-20251001)?|5-5)(?:\[1m\])?$/u;
 const safeIdentifier = /^[\w.:[\]-]{1,120}$/u;
+const knownApiProviders = new Set<string>([
+  "firstParty",
+  "bedrock",
+  "vertex",
+  "foundry",
+  "anthropicAws",
+  "anthropicGoogleCloud",
+  "mantle",
+  "gateway",
+]);
 const acknowledgement = "Reply with exactly OK.";
 
 // @effect-diagnostics-next-line extendsNativeError:off -- This diagnostic stays in the standalone CLI's Promise boundary.
@@ -59,13 +73,39 @@ function log(file: string, data: object): void {
   NodeFS.appendFileSync(file, `${JSON.stringify(data)}\n`, { mode: 0o600 });
 }
 
-function integer(value: string | undefined, maximum: number): number | undefined {
+function integer(value: string | undefined, maximum: number, minimum = 1): number | undefined {
   if (value === undefined) return undefined;
   const number = Number(value);
-  if (!/^\d+$/u.test(value) || !Number.isSafeInteger(number) || number < 1 || number > maximum) {
+  if (
+    !/^\d+$/u.test(value) ||
+    !Number.isSafeInteger(number) ||
+    number < minimum ||
+    number > maximum
+  ) {
     throw new QualificationError("Invalid numeric qualification argument.");
   }
   return number;
+}
+
+function buildFixturePrompts(records: number | undefined, turns: number): string[] {
+  if (records === undefined) return [];
+  const loadTurns = turns - 1;
+  const baseCount = Math.floor(records / loadTurns);
+  const remainder = records % loadTurns;
+  const prompts: string[] = [];
+  let offset = 0;
+  for (let turnIndex = 0; turnIndex < loadTurns; turnIndex++) {
+    const count = turnIndex === 0 ? baseCount + remainder : baseCount;
+    const body = Array.from(
+      { length: count },
+      (_, index) =>
+        `Fixture ${offset + index + 1}: amber north maple seven indigo west copper nine.\n`,
+    ).join("");
+    offset += count;
+    prompts.push(`${acknowledgement}\n\n${body}`);
+  }
+  prompts.push(acknowledgement);
+  return prompts;
 }
 
 function preflight(
@@ -105,11 +145,14 @@ function preflight(
   } catch {
     // Status output can contain account data. Retain only the fields below.
   }
-  const reportedProvider = typeof status.apiProvider === "string" ? status.apiProvider : undefined;
   const apiProvider =
-    reportedProvider !== undefined && safeIdentifier.test(reportedProvider)
-      ? reportedProvider
-      : null;
+    endpoint === undefined
+      ? status.apiProvider === "firstParty"
+        ? "firstParty"
+        : null
+      : typeof status.apiProvider === "string" && knownApiProviders.has(status.apiProvider)
+        ? status.apiProvider
+        : null;
   const loggedIn = status.loggedIn === true;
   log(file, {
     binary,
@@ -143,6 +186,7 @@ async function measure(input: {
   launchWindow: number | undefined;
   sessionId: string;
   prompts: readonly string[];
+  turns?: number | undefined;
   resume?: boolean;
   persist?: boolean;
 }): Promise<void> {
@@ -154,6 +198,7 @@ async function measure(input: {
   record({
     event: "start",
     ...(endpoint === undefined ? {} : { endpoint }),
+    ...(input.turns === undefined ? {} : { turns: input.turns }),
     version,
     model,
     modelWindow,
@@ -234,7 +279,10 @@ async function measure(input: {
     };
     const reportedProvider = init.account?.apiProvider;
     const apiProvider =
-      reportedProvider !== undefined && safeIdentifier.test(reportedProvider)
+      reportedProvider !== undefined &&
+      (endpoint === undefined
+        ? safeIdentifier.test(reportedProvider)
+        : knownApiProviders.has(reportedProvider))
         ? reportedProvider
         : null;
     const sdkVersion =
@@ -259,6 +307,7 @@ async function measure(input: {
       );
     }
 
+    let autoBoundaryTurn: number | undefined;
     for (const [index, content] of input.prompts.entries()) {
       const turn = index + 1;
       const message: SDKUserMessage = {
@@ -276,7 +325,10 @@ async function measure(input: {
         const frame = next.value;
         if (frame.type === "system" && frame.subtype === "compact_boundary") {
           const { trigger, pre_tokens, post_tokens } = frame.compact_metadata;
-          autoCompacted ||= trigger === "auto";
+          if (trigger === "auto") {
+            autoCompacted = true;
+            autoBoundaryTurn ??= turn;
+          }
           record({ event: "compact_boundary", turn, trigger, pre_tokens, post_tokens });
         }
         if (frame.type === "assistant" && frame.parent_tool_use_id === null) {
@@ -314,6 +366,17 @@ async function measure(input: {
         break;
       }
       await readback(`after-turn-${turn}`);
+      if (autoBoundaryTurn !== undefined && turn > autoBoundaryTurn) {
+        if (turn < input.prompts.length) {
+          record({
+            event: "complete",
+            stoppedAfterBoundary: true,
+            boundaryTurn: autoBoundaryTurn,
+            turn,
+          });
+        }
+        break;
+      }
     }
   } catch (error) {
     const reason = error instanceof QualificationError ? error.message : "Claude SDK query failed.";
@@ -343,6 +406,7 @@ async function main(): Promise<void> {
       "launch-window": { type: "string" },
       "peer-window": { type: "string" },
       records: { type: "string" },
+      turns: { type: "string" },
       reset: { type: "boolean" },
     },
   });
@@ -365,15 +429,26 @@ async function main(): Promise<void> {
   const launchWindow = integer(values["launch-window"], 1_000_001);
   const peerWindow = integer(values["peer-window"], 1_000_001);
   const records = integer(values.records, 50_000);
+  const explicitTurns = integer(values.turns, maxPromptTurns, minPromptTurns);
+  const turns = explicitTurns ?? defaultPromptTurns;
   if (
     model === undefined
       ? Object.keys(values).length > 0
       : !modelPattern.test(model) ||
         (modelWindow !== 200_000 && modelWindow !== 1_000_000) ||
-        (values.reset && records === undefined)
+        ((values.reset || explicitTurns !== undefined) && records === undefined)
   ) {
     throw new QualificationError(
-      "Select an exact Haiku model and expected window (200000 or 1000000). Reset needs seeded history.",
+      "Select an exact Haiku model and expected window (200000 or 1000000). Reset and turns need seeded history.",
+    );
+  }
+  if (records !== undefined && records < turns - 1) {
+    throw new QualificationError("Record count must be at least turns - 1.");
+  }
+  const sessionCount = peerWindow === undefined ? 1 : 2;
+  if (records !== undefined && sessionCount * turns > maxUserSends) {
+    throw new QualificationError(
+      `Paid probes allow at most ${maxUserSends} user sends across sessions.`,
     );
   }
   if (
@@ -426,18 +501,18 @@ async function main(): Promise<void> {
   const version = preflight(binary, cwd, env, NodePath.join(output, "preflight.jsonl"), endpoint);
   if (model === undefined || modelWindow === undefined) return;
 
-  const prompts =
-    records === undefined
-      ? []
-      : [
-          `${acknowledgement}\n\n${Array.from(
-            { length: records },
-            (_, index) =>
-              `Fixture ${index + 1}: amber north maple seven indigo west copper nine.\n`,
-          ).join("")}`,
-          acknowledgement,
-        ];
-  const common = { binary, version, endpoint, cwd, env, model, modelWindow, prompts };
+  const prompts = buildFixturePrompts(records, turns);
+  const common = {
+    binary,
+    version,
+    endpoint,
+    cwd,
+    env,
+    model,
+    modelWindow,
+    prompts,
+    ...(explicitTurns === undefined ? {} : { turns: explicitTurns }),
+  };
   const sessionId = NodeCrypto.randomUUID();
   const probes = [
     measure({
@@ -468,6 +543,7 @@ async function main(): Promise<void> {
       launchWindow: undefined,
       sessionId,
       prompts: [],
+      turns: undefined,
       resume: true,
       persist: true,
     });

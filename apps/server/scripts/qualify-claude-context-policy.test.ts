@@ -12,10 +12,15 @@ const PROBE_SCRIPT = new URL("./qualify-claude-context-policy.ts", import.meta.u
 function buildFakeClaudeStub(input: {
   readonly nodeExecutable: string;
   readonly logFile: string;
+  readonly promptsFile?: string;
   readonly authProvider?: string;
+  readonly initProvider?: string;
   readonly secretMarker?: string;
+  readonly boundaryOnTurn?: number;
+  readonly boundaryTrigger?: "auto" | "manual";
 }): string {
   const authProvider = input.authProvider ?? "firstParty";
+  const initProvider = input.initProvider ?? authProvider;
   const secretMarker = input.secretMarker ?? "";
   return `#!${input.nodeExecutable}
 import * as fs from "node:fs";
@@ -24,7 +29,10 @@ import * as readline from "node:readline";
 
 const args = process.argv.slice(2);
 const logFile = ${JSON.stringify(input.logFile)};
+const promptsFile = ${JSON.stringify(input.promptsFile ?? null)};
 const secretMarker = ${JSON.stringify(secretMarker)};
+const boundaryOnTurn = ${JSON.stringify(input.boundaryOnTurn ?? null)};
+const boundaryTrigger = ${JSON.stringify(input.boundaryTrigger ?? "auto")};
 fs.appendFileSync(
   logFile,
   JSON.stringify({
@@ -59,10 +67,106 @@ if (args[0] === "auth" && args[1] === "status") {
 if (secretMarker) {
   process.stderr.write("sdk-stderr: " + secretMarker + "\\n");
 }
+const sessionIdx = args.indexOf("--session-id");
+const sessionArg = args.find((arg) => arg.startsWith("--session-id="));
+const sessionId = sessionArg
+  ? sessionArg.slice("--session-id=".length)
+  : sessionIdx >= 0 && args[sessionIdx + 1]
+    ? args[sessionIdx + 1]
+    : "00000000-0000-4000-8000-000000000001";
+const settingsIdx = args.indexOf("--settings");
+const settingsArg = args.find((arg) => arg.startsWith("--settings="));
+const settingsRaw = settingsArg
+  ? settingsArg.slice("--settings=".length)
+  : settingsIdx >= 0
+    ? args[settingsIdx + 1]
+    : undefined;
+let launchWindow = 100000;
+if (settingsRaw) {
+  try {
+    const parsed = JSON.parse(settingsRaw);
+    if (typeof parsed.autoCompactWindow === "number") launchWindow = parsed.autoCompactWindow;
+  } catch {}
+}
+let userTurn = 0;
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
+  if (msg.type === "user") {
+    userTurn += 1;
+    const content = typeof msg.message?.content === "string" ? msg.message.content : "";
+    if (promptsFile) {
+      fs.appendFileSync(
+        promptsFile,
+        JSON.stringify({ sessionId, launchWindow, turn: userTurn, content }) + "\\n",
+      );
+    }
+    if (boundaryOnTurn === userTurn) {
+      process.stdout.write(
+        JSON.stringify({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: {
+            trigger: boundaryTrigger,
+            pre_tokens: 72000,
+            post_tokens: 12000,
+          },
+          uuid: "00000000-0000-4000-8000-000000000100",
+          session_id: sessionId,
+        }) + "\\n",
+      );
+    }
+    process.stdout.write(
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: null,
+        uuid: "00000000-0000-4000-8000-0000000002" + String(userTurn).padStart(2, "0"),
+        session_id: sessionId,
+        message: {
+          id: "msg_" + userTurn,
+          type: "message",
+          role: "assistant",
+          model: "claude-haiku-4-5",
+          content: [{ type: "text", text: "OK" }],
+          stop_reason: "end_turn",
+          usage: {
+            input_tokens: 1000 * userTurn,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            output_tokens: 2,
+          },
+        },
+      }) + "\\n",
+    );
+    process.stdout.write(
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        duration_ms: 10,
+        duration_api_ms: 5,
+        num_turns: 1,
+        result: "OK",
+        total_cost_usd: 0.001,
+        usage: { input_tokens: 1000 * userTurn, output_tokens: 2 },
+        modelUsage: {
+          "claude-haiku-4-5": {
+            contextWindow: 200000,
+            maxOutputTokens: 8192,
+            inputTokens: 1000 * userTurn,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            outputTokens: 2,
+            costUSD: 0.001,
+          },
+        },
+        uuid: "00000000-0000-4000-8000-0000000003" + String(userTurn).padStart(2, "0"),
+        session_id: sessionId,
+      }) + "\\n",
+    );
+    return;
+  }
   if (msg.type !== "control_request") return;
   const subtype = msg.request?.subtype;
   if (subtype === "initialize") {
@@ -79,7 +183,7 @@ rl.on("line", (line) => {
             models: [],
             output_style: "default",
             available_output_styles: ["default"],
-            account: { apiProvider: ${JSON.stringify(authProvider)} },
+            account: { apiProvider: ${JSON.stringify(initProvider)} },
           },
         },
       }) + "\\n",
@@ -95,10 +199,10 @@ rl.on("line", (line) => {
           request_id: msg.request_id,
           response: {
             model: "claude-haiku-4-5",
-            rawMaxTokens: 100000,
-            autoCompactThreshold: 67000,
+            rawMaxTokens: launchWindow,
+            autoCompactThreshold: launchWindow - 33000,
             isAutoCompactEnabled: true,
-            totalTokens: 0,
+            totalTokens: 1000 * userTurn,
           },
         },
       }) + "\\n",
@@ -146,6 +250,10 @@ const runProbe = (input: {
       stderr: Array.from(stderrChunks).join(""),
     };
   }).pipe(Effect.scoped);
+
+function extractFixtureNumbers(content: string): number[] {
+  return Array.from(content.matchAll(/^Fixture (\d+): /gmu), (match) => Number(match[1]));
+}
 
 describe("qualify-claude-context-policy probe", () => {
   it.live.each([
@@ -312,7 +420,7 @@ describe("qualify-claude-context-policy probe", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("keeps unset custom endpoint behaviour unchanged", () =>
+  it.live("keeps unset custom endpoint behaviour unchanged on success and refusal", () =>
     Effect.gen(function* () {
       if (yield* HostProcess.isWindows) return;
       const fs = yield* FileSystem.FileSystem;
@@ -360,44 +468,548 @@ describe("qualify-claude-context-policy probe", () => {
       );
       assert.isDefined(sdkCall);
       assert.include(sdkCall!.args, "--setting-sources=");
+
+      // Refusal with both custom-endpoint variables unset keeps legacy apiProvider: null serialization.
+      const gatewayStubPath = path.join(root, "fake-claude-gateway");
+      const gatewayLog = path.join(root, "gateway-invocations.jsonl");
+      const refusedDir = path.join(root, "refused");
+      yield* fs.writeFileString(
+        gatewayStubPath,
+        buildFakeClaudeStub({
+          nodeExecutable: process.execPath,
+          logFile: gatewayLog,
+          authProvider: "gateway",
+        }),
+      );
+      yield* fs.chmod(gatewayStubPath, 0o700);
+      const refused = yield* runProbe({
+        args: [refusedDir],
+        env: {
+          PATH: hostEnv.PATH,
+          T3_CLAUDE_QUALIFICATION_BINARY: gatewayStubPath,
+        },
+      });
+      assert.notEqual(refused.exitCode, 0);
+      const refusedRecord = JSON.parse(
+        (yield* fs.readFileString(path.join(refusedDir, "preflight.jsonl"))).trim(),
+      ) as Record<string, unknown>;
+      assert.isUndefined(refusedRecord.endpoint);
+      assert.isNull(refusedRecord.apiProvider);
+      assert.include(
+        refused.stderr,
+        "Isolated Claude Code authentication did not confirm a first-party login.",
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("records non-firstParty apiProvider in preflight.jsonl and fails closed", () =>
+  it.live(
+    "records allowlisted SDK apiProvider identifiers in the custom branch and omits unlisted strings on refusal",
+    () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-provider-" });
+        const hostEnv = yield* HostProcess.Environment;
+
+        // Allowlisted non-firstParty SDK identifier is recorded and fails closed.
+        const gatewayStub = path.join(root, "fake-claude-gateway");
+        const gatewayLog = path.join(root, "gateway.jsonl");
+        const gatewayOut = path.join(root, "out-gateway");
+        yield* fs.writeFileString(
+          gatewayStub,
+          buildFakeClaudeStub({
+            nodeExecutable: process.execPath,
+            logFile: gatewayLog,
+            authProvider: "gateway",
+          }),
+        );
+        yield* fs.chmod(gatewayStub, 0o700);
+        const gatewayRes = yield* runProbe({
+          args: [gatewayOut],
+          env: {
+            PATH: hostEnv.PATH,
+            T3_CLAUDE_QUALIFICATION_BINARY: gatewayStub,
+            T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+            T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+          },
+        });
+        assert.notEqual(gatewayRes.exitCode, 0);
+        const gatewayRecord = JSON.parse(
+          (yield* fs.readFileString(path.join(gatewayOut, "preflight.jsonl"))).trim(),
+        ) as Record<string, unknown>;
+        assert.equal(gatewayRecord.endpoint, "https://proxy.example.test");
+        assert.equal(gatewayRecord.apiProvider, "gateway");
+
+        // Unlisted provider string in preflight fails closed and is never recorded.
+        const unlistedToken = "unlisted-secret-provider-value";
+        const unlistedStub = path.join(root, "fake-claude-unlisted");
+        const unlistedLog = path.join(root, "unlisted.jsonl");
+        const unlistedOut = path.join(root, "out-unlisted");
+        yield* fs.writeFileString(
+          unlistedStub,
+          buildFakeClaudeStub({
+            nodeExecutable: process.execPath,
+            logFile: unlistedLog,
+            authProvider: unlistedToken,
+          }),
+        );
+        yield* fs.chmod(unlistedStub, 0o700);
+        const unlistedRes = yield* runProbe({
+          args: [unlistedOut],
+          env: {
+            PATH: hostEnv.PATH,
+            T3_CLAUDE_QUALIFICATION_BINARY: unlistedStub,
+            T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+            T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+          },
+        });
+        assert.notEqual(unlistedRes.exitCode, 0);
+        const unlistedRaw = yield* fs.readFileString(path.join(unlistedOut, "preflight.jsonl"));
+        assert.notInclude(unlistedRaw, unlistedToken);
+        assert.notInclude(unlistedRes.stderr, unlistedToken);
+        assert.isNull((JSON.parse(unlistedRaw.trim()) as Record<string, unknown>).apiProvider);
+
+        // Unlisted provider string in SDK initialize fails the paid gate and is never recorded.
+        const initUnlistedStub = path.join(root, "fake-claude-init-unlisted");
+        const initUnlistedLog = path.join(root, "init-unlisted.jsonl");
+        const initUnlistedOut = path.join(root, "out-init-unlisted");
+        yield* fs.writeFileString(
+          initUnlistedStub,
+          buildFakeClaudeStub({
+            nodeExecutable: process.execPath,
+            logFile: initUnlistedLog,
+            authProvider: "firstParty",
+            initProvider: unlistedToken,
+          }),
+        );
+        yield* fs.chmod(initUnlistedStub, 0o700);
+        const initUnlistedRes = yield* runProbe({
+          args: [
+            initUnlistedOut,
+            "--model",
+            "claude-haiku-4-5",
+            "--model-window",
+            "200000",
+            "--launch-window",
+            "100000",
+            "--records",
+            "4",
+          ],
+          env: {
+            PATH: hostEnv.PATH,
+            T3_CLAUDE_QUALIFICATION_BINARY: initUnlistedStub,
+            T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+            T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+          },
+        });
+        assert.notEqual(initUnlistedRes.exitCode, 0);
+        const primaryRaw = yield* fs.readFileString(path.join(initUnlistedOut, "primary.jsonl"));
+        assert.notInclude(primaryRaw, unlistedToken);
+        const initRecord = primaryRaw
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+          .find((entry) => entry.event === "initialize");
+        assert.isDefined(initRecord);
+        assert.isNull(initRecord!.apiProvider);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "splits --records evenly across --turns - 1 load turns with remainder on the first and keeps default --turns 2 byte-for-byte unchanged",
+    () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-split-" });
+        const hostEnv = yield* HostProcess.Environment;
+
+        // 1. Multi-turn split with remainder: 11 records across --turns 4 -> [5, 3, 3, 0].
+        const splitStub = path.join(root, "fake-claude-split");
+        const splitLog = path.join(root, "split-invocations.jsonl");
+        const splitPromptsFile = path.join(root, "split-prompts.jsonl");
+        const splitOut = path.join(root, "out-split");
+        yield* fs.writeFileString(
+          splitStub,
+          buildFakeClaudeStub({
+            nodeExecutable: process.execPath,
+            logFile: splitLog,
+            promptsFile: splitPromptsFile,
+          }),
+        );
+        yield* fs.chmod(splitStub, 0o700);
+        const splitRes = yield* runProbe({
+          args: [
+            splitOut,
+            "--model",
+            "claude-haiku-4-5",
+            "--model-window",
+            "200000",
+            "--launch-window",
+            "100000",
+            "--records",
+            "11",
+            "--turns",
+            "4",
+          ],
+          env: {
+            PATH: hostEnv.PATH,
+            T3_CLAUDE_QUALIFICATION_BINARY: splitStub,
+            T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+            T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+          },
+        });
+        assert.equal(splitRes.exitCode, 0, splitRes.stderr);
+        const splitPrompts = (yield* fs.readFileString(splitPromptsFile))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { turn: number; content: string });
+        assert.lengthOf(splitPrompts, 4);
+        assert.deepEqual(
+          splitPrompts.map((entry) => extractFixtureNumbers(entry.content)),
+          [[1, 2, 3, 4, 5], [6, 7, 8], [9, 10, 11], []],
+        );
+        for (const entry of splitPrompts.slice(0, 3)) {
+          assert.isTrue(entry.content.startsWith("Reply with exactly OK.\n\nFixture "));
+        }
+        assert.equal(splitPrompts[3]!.content, "Reply with exactly OK.");
+
+        const splitEvents = (yield* fs.readFileString(path.join(splitOut, "primary.jsonl")))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        assert.deepEqual(
+          splitEvents.filter((entry) => entry.event === "submit").map((entry) => entry.turn),
+          [1, 2, 3, 4],
+        );
+        assert.deepEqual(
+          splitEvents.filter((entry) => entry.event === "result").map((entry) => entry.turn),
+          [1, 2, 3, 4],
+        );
+        assert.deepEqual(
+          splitEvents.filter((entry) => entry.event === "summary").map((entry) => entry.point),
+          ["before-first-prompt", "after-turn-1", "after-turn-2", "after-turn-3", "after-turn-4"],
+        );
+        assert.isUndefined(splitEvents.find((entry) => entry.stoppedAfterBoundary === true));
+
+        // 2. Default (omitted --turns) is 2 turns byte-for-byte identical, with no extra stop record
+        // even when turn 1 reports an auto compact_boundary.
+        const defaultStub = path.join(root, "fake-claude-default");
+        const defaultLog = path.join(root, "default-invocations.jsonl");
+        const defaultPromptsFile = path.join(root, "default-prompts.jsonl");
+        const defaultOut = path.join(root, "out-default");
+        yield* fs.writeFileString(
+          defaultStub,
+          buildFakeClaudeStub({
+            nodeExecutable: process.execPath,
+            logFile: defaultLog,
+            promptsFile: defaultPromptsFile,
+            boundaryOnTurn: 1,
+            boundaryTrigger: "auto",
+          }),
+        );
+        yield* fs.chmod(defaultStub, 0o700);
+        const defaultRes = yield* runProbe({
+          args: [
+            defaultOut,
+            "--model",
+            "claude-haiku-4-5",
+            "--model-window",
+            "200000",
+            "--launch-window",
+            "100000",
+            "--records",
+            "5",
+          ],
+          env: {
+            PATH: hostEnv.PATH,
+            T3_CLAUDE_QUALIFICATION_BINARY: defaultStub,
+          },
+        });
+        assert.equal(defaultRes.exitCode, 0, defaultRes.stderr);
+        const defaultPrompts = (yield* fs.readFileString(defaultPromptsFile))
+          .trim()
+          .split("\n")
+          .map((line) => {
+            const parsed = JSON.parse(line) as { turn: number; content: string };
+            return { turn: parsed.turn, content: parsed.content };
+          });
+        assert.deepEqual(defaultPrompts, [
+          {
+            turn: 1,
+            content:
+              "Reply with exactly OK.\n\n" +
+              "Fixture 1: amber north maple seven indigo west copper nine.\n" +
+              "Fixture 2: amber north maple seven indigo west copper nine.\n" +
+              "Fixture 3: amber north maple seven indigo west copper nine.\n" +
+              "Fixture 4: amber north maple seven indigo west copper nine.\n" +
+              "Fixture 5: amber north maple seven indigo west copper nine.\n",
+          },
+          { turn: 2, content: "Reply with exactly OK." },
+        ]);
+        const defaultEvents = (yield* fs.readFileString(path.join(defaultOut, "primary.jsonl")))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        assert.isUndefined(defaultEvents[0]?.turns);
+        assert.isUndefined(defaultEvents.find((entry) => entry.stoppedAfterBoundary === true));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "stops sending once one further turn completes after an auto compact_boundary, and does not stop on manual boundaries",
+    () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-boundary-" });
+        const hostEnv = yield* HostProcess.Environment;
+
+        // Auto boundary on turn 2 of 6: completes turn 3, skips turns 4..6, writes stoppedAfterBoundary record.
+        const autoStub = path.join(root, "fake-claude-auto");
+        const autoLog = path.join(root, "auto-invocations.jsonl");
+        const autoPromptsFile = path.join(root, "auto-prompts.jsonl");
+        const autoOut = path.join(root, "out-auto");
+        yield* fs.writeFileString(
+          autoStub,
+          buildFakeClaudeStub({
+            nodeExecutable: process.execPath,
+            logFile: autoLog,
+            promptsFile: autoPromptsFile,
+            boundaryOnTurn: 2,
+            boundaryTrigger: "auto",
+          }),
+        );
+        yield* fs.chmod(autoStub, 0o700);
+        const autoRes = yield* runProbe({
+          args: [
+            autoOut,
+            "--model",
+            "claude-haiku-4-5",
+            "--model-window",
+            "200000",
+            "--launch-window",
+            "100000",
+            "--records",
+            "10",
+            "--turns",
+            "6",
+          ],
+          env: {
+            PATH: hostEnv.PATH,
+            T3_CLAUDE_QUALIFICATION_BINARY: autoStub,
+            T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+            T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+          },
+        });
+        assert.equal(autoRes.exitCode, 0, autoRes.stderr);
+        const autoPrompts = (yield* fs.readFileString(autoPromptsFile))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { turn: number });
+        assert.deepEqual(
+          autoPrompts.map((entry) => entry.turn),
+          [1, 2, 3],
+        );
+        const autoEvents = (yield* fs.readFileString(path.join(autoOut, "primary.jsonl")))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        const boundaryRecord = autoEvents.find((entry) => entry.event === "compact_boundary");
+        assert.deepEqual(boundaryRecord, {
+          event: "compact_boundary",
+          turn: 2,
+          trigger: "auto",
+          pre_tokens: 72000,
+          post_tokens: 12000,
+        });
+        assert.deepEqual(autoEvents.at(-2), {
+          event: "complete",
+          stoppedAfterBoundary: true,
+          boundaryTurn: 2,
+          turn: 3,
+        });
+        assert.equal(autoEvents.at(-1)?.event, "closed");
+
+        // Manual boundary on turn 2 of 5 does not stop early.
+        const manualStub = path.join(root, "fake-claude-manual");
+        const manualLog = path.join(root, "manual-invocations.jsonl");
+        const manualPromptsFile = path.join(root, "manual-prompts.jsonl");
+        const manualOut = path.join(root, "out-manual");
+        yield* fs.writeFileString(
+          manualStub,
+          buildFakeClaudeStub({
+            nodeExecutable: process.execPath,
+            logFile: manualLog,
+            promptsFile: manualPromptsFile,
+            boundaryOnTurn: 2,
+            boundaryTrigger: "manual",
+          }),
+        );
+        yield* fs.chmod(manualStub, 0o700);
+        const manualRes = yield* runProbe({
+          args: [
+            manualOut,
+            "--model",
+            "claude-haiku-4-5",
+            "--model-window",
+            "200000",
+            "--launch-window",
+            "100000",
+            "--records",
+            "8",
+            "--turns",
+            "5",
+          ],
+          env: {
+            PATH: hostEnv.PATH,
+            T3_CLAUDE_QUALIFICATION_BINARY: manualStub,
+            T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+            T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+          },
+        });
+        assert.equal(manualRes.exitCode, 0, manualRes.stderr);
+        const manualPrompts = (yield* fs.readFileString(manualPromptsFile))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { turn: number });
+        assert.deepEqual(
+          manualPrompts.map((entry) => entry.turn),
+          [1, 2, 3, 4, 5],
+        );
+        const manualEvents = (yield* fs.readFileString(path.join(manualOut, "primary.jsonl")))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        assert.isUndefined(manualEvents.find((entry) => entry.stoppedAfterBoundary === true));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.each([
+    {
+      name: "turns below 2",
+      extraArgs: ["--records", "10", "--turns", "1"],
+      expectedError: "Invalid numeric qualification argument.",
+    },
+    {
+      name: "turns above 12",
+      extraArgs: ["--records", "20", "--turns", "13"],
+      expectedError: "Invalid numeric qualification argument.",
+    },
+    {
+      name: "turns without records",
+      extraArgs: ["--turns", "4"],
+      expectedError: "Reset and turns need seeded history.",
+    },
+    {
+      name: "records smaller than turns - 1",
+      extraArgs: ["--records", "3", "--turns", "6"],
+      expectedError: "Record count must be at least turns - 1.",
+    },
+    {
+      name: "paired run exceeding 12 user sends",
+      extraArgs: ["--peer-window", "125000", "--records", "20", "--turns", "7"],
+      expectedError: "Paid probes allow at most 12 user sends across sessions.",
+    },
+  ])(
+    "refuses invalid --turns or over-budget combinations before launching ($name)",
+    ({ extraArgs, expectedError }) =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-limit-" });
+        const stubPath = path.join(root, "fake-claude");
+        const logFile = path.join(root, "invocations.jsonl");
+        const outputDir = path.join(root, "out");
+        yield* fs.writeFileString(
+          stubPath,
+          buildFakeClaudeStub({ nodeExecutable: process.execPath, logFile }),
+        );
+        yield* fs.chmod(stubPath, 0o700);
+
+        const hostEnv = yield* HostProcess.Environment;
+        const res = yield* runProbe({
+          args: [
+            outputDir,
+            "--model",
+            "claude-haiku-4-5",
+            "--model-window",
+            "200000",
+            "--launch-window",
+            "100000",
+            ...extraArgs,
+          ],
+          env: {
+            PATH: hostEnv.PATH,
+            T3_CLAUDE_QUALIFICATION_BINARY: stubPath,
+          },
+        });
+        assert.notEqual(res.exitCode, 0);
+        assert.include(res.stderr, expectedError);
+        assert.isFalse(yield* fs.exists(logFile), "stub binary must never be launched");
+        assert.isFalse(yield* fs.exists(outputDir), "output directory must not be created");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("allows a paired run at the 12-send limit (--turns 6 with --peer-window)", () =>
     Effect.gen(function* () {
       if (yield* HostProcess.isWindows) return;
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-gateway-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-pair6-" });
       const stubPath = path.join(root, "fake-claude");
       const logFile = path.join(root, "invocations.jsonl");
+      const promptsFile = path.join(root, "prompts.jsonl");
       const outputDir = path.join(root, "out");
       yield* fs.writeFileString(
         stubPath,
         buildFakeClaudeStub({
           nodeExecutable: process.execPath,
           logFile,
-          authProvider: "gateway",
+          promptsFile,
         }),
       );
       yield* fs.chmod(stubPath, 0o700);
 
       const hostEnv = yield* HostProcess.Environment;
       const res = yield* runProbe({
-        args: [outputDir],
+        args: [
+          outputDir,
+          "--model",
+          "claude-haiku-4-5",
+          "--model-window",
+          "200000",
+          "--launch-window",
+          "100000",
+          "--peer-window",
+          "125000",
+          "--records",
+          "10",
+          "--turns",
+          "6",
+        ],
         env: {
           PATH: hostEnv.PATH,
           T3_CLAUDE_QUALIFICATION_BINARY: stubPath,
-          T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
-          T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
         },
       });
-      assert.notEqual(res.exitCode, 0);
-      const preflightRecord = JSON.parse(
-        (yield* fs.readFileString(path.join(outputDir, "preflight.jsonl"))).trim(),
-      ) as Record<string, unknown>;
-      assert.equal(preflightRecord.endpoint, "https://proxy.example.test");
-      assert.equal(preflightRecord.apiProvider, "gateway");
+      assert.equal(res.exitCode, 0, res.stderr);
+      const primarySubmits = (yield* fs.readFileString(path.join(outputDir, "primary.jsonl")))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((entry) => entry.event === "submit");
+      const peerSubmits = (yield* fs.readFileString(path.join(outputDir, "peer.jsonl")))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((entry) => entry.event === "submit");
+      assert.lengthOf(primarySubmits, 6);
+      assert.lengthOf(peerSubmits, 6);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
