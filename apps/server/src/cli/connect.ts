@@ -30,7 +30,13 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
-import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientError,
+  HttpClientRequest,
+  HttpClientResponse,
+} from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
@@ -565,30 +571,29 @@ const CLOUD_CLI_REACHABILITY_TIMEOUT = Duration.seconds(30);
 const CLOUD_CLI_REACHABILITY_WAIT = Duration.seconds(60);
 const CLOUD_CLI_REACHABILITY_RETRY = Duration.seconds(5);
 
-/** Asks the running server to check T3 Connect now. `null` when no server answers; admission errors propagate. */
+const isUnavailableReachabilityTransport = (error: unknown): boolean =>
+  Cause.isTimeoutError(error) ||
+  (HttpClientError.isHttpClientError(error) && error.response === undefined);
+
+/**
+ * Asks the running server to check T3 Connect now. Returns `null` only when no live
+ * server is recorded or the bounded transport fails before an HTTP response; local
+ * storage/auth failures and typed remote errors propagate.
+ */
 const checkLiveReachability = Effect.fn("cloud.cli.check_live_reachability")(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const storage = yield* CloudCliStorage;
   const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
   if (Option.isNone(runtimeState)) return null;
-  const result = yield* Effect.exit(
-    storage.withLiveServerClient(runtimeState.value.origin, [AuthRelayReadScope], (client) =>
-      client.connect
-        .checkReachability({ headers: {} })
-        .pipe(Effect.timeout(CLOUD_CLI_REACHABILITY_TIMEOUT)),
-    ),
+  return yield* storage.withLiveServerClient(
+    runtimeState.value.origin,
+    [AuthRelayReadScope],
+    (client) =>
+      client.connect.checkReachability({ headers: {} }).pipe(
+        Effect.timeout(CLOUD_CLI_REACHABILITY_TIMEOUT),
+        Effect.catchIf(isUnavailableReachabilityTransport, () => Effect.succeed(null)),
+      ),
   );
-  if (Exit.isSuccess(result)) {
-    return result.value;
-  }
-  const failure = Cause.findErrorOption(result.cause);
-  if (Option.isSome(failure) && SecretStoreAdmission.isSecretStoreAdmissionError(failure.value)) {
-    return yield* failure.value;
-  }
-  if (Cause.hasInterrupts(result.cause)) {
-    return yield* Effect.interrupt;
-  }
-  return null;
 });
 
 function formatAlertBox(text: string): string {
@@ -609,36 +614,31 @@ function formatAlertBox(text: string): string {
  * Waits for the server that `t3 connect` just started to prove other devices
  * can reach it, so a broken tunnel fails setup instead of looking green.
  */
-export const waitForReachability = Effect.fn("cloud.cli.wait_for_reachability")(
-  function* (options?: { readonly onBeforeRetrySleep?: Effect.Effect<void> }) {
-    yield* Console.log("Checking T3 Connect...");
-    const deadline =
-      (yield* Clock.currentTimeMillis) + Duration.toMillis(CLOUD_CLI_REACHABILITY_WAIT);
-    let last: EnvironmentConnectReachability | null = null;
-    while (true) {
-      last = (yield* checkLiveReachability()) ?? last;
-      if (last?.status === "reachable") {
-        yield* Console.log("✓ T3 Connect is reachable.");
-        return;
-      }
-      if ((yield* Clock.currentTimeMillis) >= deadline) break;
-      if (options?.onBeforeRetrySleep !== undefined) {
-        yield* options.onBeforeRetrySleep;
-      }
-      yield* Effect.sleep(CLOUD_CLI_REACHABILITY_RETRY);
+export const waitForReachability = Effect.fn("cloud.cli.wait_for_reachability")(function* () {
+  yield* Console.log("Checking T3 Connect...");
+  const deadline =
+    (yield* Clock.currentTimeMillis) + Duration.toMillis(CLOUD_CLI_REACHABILITY_WAIT);
+  let last: EnvironmentConnectReachability | null = null;
+  while (true) {
+    last = (yield* checkLiveReachability()) ?? last;
+    if (last?.status === "reachable") {
+      yield* Console.log("✓ T3 Connect is reachable.");
+      return;
     }
-    yield* Console.error(
-      formatAlertBox(
-        last === null
-          ? "✕ Could not check T3 Connect\n  The T3 server on this machine did not answer.\n  Fix: run `t3 service status`, then `t3 connect status`."
-          : formatReachabilityFailure(last),
-      ),
-    );
-    yield* Effect.sync(() => {
-      process.exitCode = 1;
-    });
-  },
-);
+    if ((yield* Clock.currentTimeMillis) >= deadline) break;
+    yield* Effect.sleep(CLOUD_CLI_REACHABILITY_RETRY);
+  }
+  yield* Console.error(
+    formatAlertBox(
+      last === null
+        ? "✕ Could not check T3 Connect\n  The T3 server on this machine did not answer.\n  Fix: run `t3 service status`, then `t3 connect status`."
+        : formatReachabilityFailure(last),
+    ),
+  );
+  yield* Effect.sync(() => {
+    process.exitCode = 1;
+  });
+});
 
 type RelayUnlinkResult =
   | { readonly status: "not-authenticated" }

@@ -8,6 +8,7 @@ import * as NetService from "@t3tools/shared/Net";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { assert, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Console from "effect/Console";
 import * as Deferred from "effect/Deferred";
@@ -18,6 +19,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
@@ -140,7 +142,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
             const listening = NodeHttp.createServer((request, response) => {
               requests.push(`${request.method} ${request.url}`);
               response.writeHead(200, { "content-type": "application/json" });
-              response.end(JSON.stringify({ ok: true, endpointRuntimeStatus: null }));
+              response.end(
+                JSON.stringify(
+                  request.url === "/api/connect/reachability"
+                    ? {
+                        status: "reachable",
+                        checkedAt: "2026-01-01T00:00:00.000Z",
+                        readyConnections: 1,
+                        protocol: "quic",
+                      }
+                    : { ok: true, endpointRuntimeStatus: null },
+                ),
+              );
             });
             listening.listen(0, "127.0.0.1", () => resume(Effect.succeed(listening)));
           }),
@@ -402,20 +415,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
             Layer.provideMerge(ServerConfig.layer(config)),
           );
 
+          const baseClock = yield* Clock.Clock;
+          const clockWithRetryProbe = (onRetrySleep: Effect.Effect<void>): Clock.Clock => ({
+            ...baseClock,
+            sleep: (duration) =>
+              Duration.equals(duration, Duration.seconds(5))
+                ? onRetrySleep.pipe(Effect.andThen(baseClock.sleep(duration)))
+                : baseClock.sleep(duration),
+          });
+
           // Part A: contend during tick 1 request, succeed exclusive probe at retry-wait barrier, then succeed tick 2.
           const retryWaitReached = yield* Deferred.make<void>();
-          const fiberA = yield* waitForReachability({
-            onBeforeRetrySleep: Effect.gen(function* () {
-              const lease = acquireLayoutLock(fixture.stateDir, {
-                mode: "exclusive",
-                busyTimeoutMs: 0,
-                createIfMissing: false,
-              });
-              lease.release();
-              exclusiveSucceededAtRetryWait = true;
-              yield* Deferred.succeed(retryWaitReached, undefined);
-            }),
-          }).pipe(
+          const fiberA = yield* waitForReachability().pipe(
             Effect.provide(
               Layer.mergeAll(
                 storageLayer,
@@ -425,6 +436,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
               ),
             ),
             Effect.provideService(FetchHttpClient.Fetch, fetch),
+            Effect.provideService(
+              Clock.Clock,
+              clockWithRetryProbe(
+                Effect.gen(function* () {
+                  const lease = acquireLayoutLock(fixture.stateDir, {
+                    mode: "exclusive",
+                    busyTimeoutMs: 0,
+                    createIfMissing: false,
+                  });
+                  lease.release();
+                  exclusiveSucceededAtRetryWait = true;
+                  yield* Deferred.succeed(retryWaitReached, undefined);
+                }),
+              ),
+            ),
             Effect.forkChild,
           );
 
@@ -451,23 +477,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
               fix: "Wait a moment.",
             });
           };
-          const fiberB = yield* waitForReachability({
-            onBeforeRetrySleep: Effect.gen(function* () {
-              const lease = acquireLayoutLock(fixture.stateDir, {
-                mode: "exclusive",
-                busyTimeoutMs: 0,
-                createIfMissing: false,
-              });
-              lease.release();
-              yield* fs
-                .writeFileString(
-                  `${fixture.stateDir}/environment-restore-journal.json`,
-                  '{"version":1}\n',
-                )
-                .pipe(Effect.orDie);
-              yield* Deferred.succeed(fencePlanted, undefined);
-            }),
-          }).pipe(
+          const fiberB = yield* waitForReachability().pipe(
             Effect.provide(
               Layer.mergeAll(
                 storageLayer,
@@ -477,6 +487,26 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
               ),
             ),
             Effect.provideService(FetchHttpClient.Fetch, fetchB),
+            Effect.provideService(
+              Clock.Clock,
+              clockWithRetryProbe(
+                Effect.gen(function* () {
+                  const lease = acquireLayoutLock(fixture.stateDir, {
+                    mode: "exclusive",
+                    busyTimeoutMs: 0,
+                    createIfMissing: false,
+                  });
+                  lease.release();
+                  yield* fs
+                    .writeFileString(
+                      `${fixture.stateDir}/environment-restore-journal.json`,
+                      '{"version":1}\n',
+                    )
+                    .pipe(Effect.orDie);
+                  yield* Deferred.succeed(fencePlanted, undefined);
+                }),
+              ),
+            ),
             Effect.flip,
             Effect.forkChild,
           );
@@ -566,6 +596,169 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
           }).pipe(Effect.provide(installerLayer), Effect.flip);
           assert.isTrue(exclusiveAtInstaller);
           assert.equal(installErr._tag, "SecretStoreAdmissionError");
+        }),
+    );
+
+    it.effect(
+      "waitForReachability propagates local DB/storage and typed remote errors while treating only unavailable transport as absence",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const savedExitCode = process.exitCode;
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              process.exitCode = savedExitCode;
+            }),
+          );
+
+          const makeLiveFixture = (prefix: string) =>
+            Effect.gen(function* () {
+              const fixture = yield* acquireIsolatedHomeFixture(prefix, { createStateDir: true });
+              const config = yield* makeIsolatedServerConfig(fixture);
+              const state = yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port: 3_773,
+              });
+              yield* persistServerRuntimeState({
+                path: config.serverRuntimeStatePath,
+                state: { ...state, ownerId: "live-server" },
+              });
+              return { fixture, config };
+            });
+
+          const runReachability = (
+            fixture: Awaited<Effect.Success<ReturnType<typeof makeLiveFixture>>>["fixture"],
+            config: ServerConfig.ServerConfig["Service"],
+            fetchImpl: typeof globalThis.fetch,
+          ) =>
+            Effect.gen(function* () {
+              const storageLayer = makeCloudCliStorageLayer(config).pipe(
+                Layer.provideMerge(ServerConfig.layer(config)),
+              );
+              const fiber = yield* waitForReachability().pipe(
+                Effect.provide(
+                  Layer.mergeAll(
+                    storageLayer,
+                    fixture.hostLayer,
+                    Layer.fresh(TestConsole.layer),
+                    FetchHttpClient.layer,
+                  ),
+                ),
+                Effect.provideService(FetchHttpClient.Fetch, fetchImpl),
+                Effect.result,
+                Effect.forkChild,
+              );
+              for (let i = 0; i < 15; i++) {
+                yield* TestClock.adjust(Duration.seconds(5));
+              }
+              return yield* Fiber.join(fiber);
+            });
+
+          // 1. Pending DB propagates CliDatabaseNotReadyError instead of looking like an absent server.
+          const pending = yield* makeLiveFixture("t3-connect-reach-pending-");
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA journal_mode = WAL;`;
+            yield* runMigrations({ toMigrationInclusive: 81 });
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: pending.config.dbPath })));
+          const pendingResult = yield* runReachability(pending.fixture, pending.config, async () =>
+            Promise.reject(new Error("fetch must not run")),
+          );
+          assert.equal(pendingResult._tag, "Failure");
+          if (pendingResult._tag === "Failure") {
+            assert.equal(pendingResult.failure._tag, "CliDatabaseNotReadyError");
+          }
+
+          // 2. Corrupt DB propagates SqlError instead of looking like an absent server.
+          const corrupt = yield* makeLiveFixture("t3-connect-reach-corrupt-");
+          yield* fs.writeFileString(corrupt.config.dbPath, "not a sqlite database\n");
+          const corruptResult = yield* runReachability(corrupt.fixture, corrupt.config, async () =>
+            Promise.reject(new Error("fetch must not run")),
+          );
+          assert.equal(corruptResult._tag, "Failure");
+          if (corruptResult._tag === "Failure") {
+            assert.isTrue(SqlError.isSqlError(corruptResult.failure));
+          }
+
+          // 3. Typed remote HTTP error (401 Unauthorized) propagates instead of collapsing to null.
+          const remoteErr = yield* makeLiveFixture("t3-connect-reach-http-");
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA journal_mode = WAL;`;
+            yield* runMigrations();
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: remoteErr.config.dbPath })));
+          const remoteErrResult = yield* runReachability(
+            remoteErr.fixture,
+            remoteErr.config,
+            async () => new Response(JSON.stringify({ message: "Unauthorized" }), { status: 401 }),
+          );
+          assert.equal(remoteErrResult._tag, "Failure");
+
+          // 4. Genuine transport error (connection refused) is treated as absence, releases lease, and retries.
+          const transport = yield* makeLiveFixture("t3-connect-reach-transport-");
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA journal_mode = WAL;`;
+            yield* runMigrations();
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: transport.config.dbPath })));
+          let transportAttempts = 0;
+          let exclusiveDuringTransportRetry = false;
+          const retryReached = yield* Deferred.make<void>();
+          const baseClock = yield* Clock.Clock;
+          const transportClock: Clock.Clock = {
+            ...baseClock,
+            sleep: (duration) =>
+              Duration.equals(duration, Duration.seconds(5))
+                ? Effect.gen(function* () {
+                    const probe = acquireLayoutLock(transport.fixture.stateDir, {
+                      mode: "exclusive",
+                      busyTimeoutMs: 0,
+                      createIfMissing: false,
+                    });
+                    probe.release();
+                    exclusiveDuringTransportRetry = true;
+                    yield* Deferred.succeed(retryReached, undefined);
+                  }).pipe(Effect.andThen(baseClock.sleep(duration)))
+                : baseClock.sleep(duration),
+          };
+          const transportStorageLayer = makeCloudCliStorageLayer(transport.config).pipe(
+            Layer.provideMerge(ServerConfig.layer(transport.config)),
+          );
+          const transportFiber = yield* waitForReachability().pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                transportStorageLayer,
+                transport.fixture.hostLayer,
+                Layer.fresh(TestConsole.layer),
+                FetchHttpClient.layer,
+              ),
+            ),
+            Effect.provideService(Clock.Clock, transportClock),
+            Effect.provideService(FetchHttpClient.Fetch, async () => {
+              transportAttempts += 1;
+              if (transportAttempts === 1) {
+                throw Object.assign(new TypeError("fetch failed"), {
+                  cause: Object.assign(new Error("connect ECONNREFUSED"), {
+                    code: "ECONNREFUSED",
+                  }),
+                });
+              }
+              return Response.json({
+                status: "reachable",
+                checkedAt: "2026-01-01T00:00:05.000Z",
+                readyConnections: 2,
+                protocol: "quic",
+              });
+            }),
+            Effect.result,
+            Effect.forkChild,
+          );
+          yield* Deferred.await(retryReached);
+          assert.isTrue(exclusiveDuringTransportRetry);
+          yield* TestClock.adjust(Duration.seconds(5));
+          const transportResult = yield* Fiber.join(transportFiber);
+          assert.equal(transportResult._tag, "Success");
+          assert.equal(transportAttempts, 2);
         }),
     );
   },
