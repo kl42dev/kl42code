@@ -2996,7 +2996,7 @@ await runSkillMutationWorker({
                   Effect.gen(function* () {
                     markAttempts += 1;
                     yield* real.markStepDone(...args);
-                    if (cut === "sql") return yield* Effect.fail(sqlErr);
+                    if (cut === "sql") return yield* sqlErr;
                     if (cut === "defect") return yield* Effect.die(new Error("marker defect"));
                     return yield* Effect.interrupt;
                   }),
@@ -3117,7 +3117,7 @@ await runSkillMutationWorker({
                     if (isBeforeReadFault) {
                       readFault = true;
                     }
-                    return yield* Effect.fail(sqlErr);
+                    return yield* sqlErr;
                   }),
               }),
               wrapJournal: (real) => ({

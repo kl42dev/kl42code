@@ -5671,7 +5671,7 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
                   yield* real.reserve(...args);
                   yield* Deferred.succeed(reserveCommitted, undefined);
                   yield* Deferred.await(releaseReserve);
-                  return yield* Effect.fail(sqlFailure("lost reserve reply"));
+                  return yield* sqlFailure("lost reserve reply");
                 }),
               finish: (...args) =>
                 Effect.suspend(() => {
@@ -6024,7 +6024,7 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
                   Effect.gen(function* () {
                     const res = yield* real.markStepDone(opId, ord, receipt);
                     if (cut === "step-0-marker-rollback-mutated" && ord === 0) {
-                      return yield* Effect.fail(sqlFailure("marker rollback"));
+                      return yield* sqlFailure("marker rollback");
                     }
                     if (cut === "step-0-marker-lost-ack" && ord === 0) {
                       yield* sqlClient.afterCommit(
