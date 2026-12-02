@@ -77,6 +77,8 @@ type RevisionFileReadError =
 /** A verified revision record and reads of its member files. Held by the caller, not cached. */
 export interface LibraryOpenedRevision {
   readonly revision: LibraryPackageRevision;
+  /** Absolute directory storing verified CAS blobs (`<blobsDir>/<hex[0..2]>/<hex>`). */
+  readonly blobsDir: string;
   /** `path` must equal a member path exactly; bytes are returned only when size and SHA-256 match. */
   readonly readFile: (path: string) => Effect.Effect<Uint8Array, RevisionFileReadError>;
 }
@@ -810,7 +812,7 @@ const make = Effect.gen(function* () {
       }
       return blob.bytes;
     });
-    return { revision, readFile } satisfies LibraryOpenedRevision;
+    return { revision, blobsDir, readFile } satisfies LibraryOpenedRevision;
   });
 
   const readRevisionFile: PackageLibrary["Service"]["readRevisionFile"] = ({

@@ -113,14 +113,13 @@ const fail = (
 
 /**
  * Plans the exact, rebased file tree and deterministic tree digest for materializing one verified
- * skill component. Pure: reads no files and writes nothing.
+ * skill component from revision descriptors alone. Pure: reads no member bytes and writes nothing.
  */
-export function planSkillMaterialization(input: {
+export function planSkillMaterializationDescriptors(input: {
   readonly revision: LibraryPackageRevision;
   readonly componentId: LibraryComponentId;
-  readonly skillMdText: string;
 }): LibrarySkillMaterializationPlanResult {
-  const { revision, componentId, skillMdText } = input;
+  const { revision, componentId } = input;
   if (!isPackageId(revision.packageId) || !isRevisionId(revision.revisionId)) {
     return fail("unsafe-path", "Revision identity is not a portable identifier.");
   }
@@ -318,14 +317,6 @@ export function planSkillMaterialization(input: {
     return fail("unsupported-layout", "Skill directory is missing root SKILL.md.");
   }
 
-  const frontmatter = parseFrontmatter(skillMdText);
-  if (!frontmatter.ok) {
-    return fail("unsupported-layout", "SKILL.md frontmatter is missing or invalid YAML.");
-  }
-  if ("hooks" in frontmatter.fields) {
-    return fail("unsupported-layout", "SKILL.md contains disallowed embedded hooks.");
-  }
-
   const treeDigest = digestSkillFileDescriptors(
     selected.map(({ relativePath, descriptor }) => [
       relativePath,
@@ -349,4 +340,32 @@ export function planSkillMaterialization(input: {
       totalBytes,
     },
   };
+}
+
+/**
+ * Plans the exact, rebased file tree and deterministic tree digest for materializing one verified
+ * skill component. Pure: reads no files and writes nothing.
+ */
+export function planSkillMaterialization(input: {
+  readonly revision: LibraryPackageRevision;
+  readonly componentId: LibraryComponentId;
+  readonly skillMdText: string;
+}): LibrarySkillMaterializationPlanResult {
+  const planned = planSkillMaterializationDescriptors({
+    revision: input.revision,
+    componentId: input.componentId,
+  });
+  if (!planned.ok) {
+    return planned;
+  }
+
+  const frontmatter = parseFrontmatter(input.skillMdText);
+  if (!frontmatter.ok) {
+    return fail("unsupported-layout", "SKILL.md frontmatter is missing or invalid YAML.");
+  }
+  if ("hooks" in frontmatter.fields) {
+    return fail("unsupported-layout", "SKILL.md contains disallowed embedded hooks.");
+  }
+
+  return planned;
 }

@@ -4,17 +4,15 @@ import * as Result from "effect/Result";
 
 import type { PackageLibrary } from "../library/PackageLibrary.ts";
 import {
-  planSkillMaterialization,
+  planSkillMaterializationDescriptors,
   type LibraryMaterializeRef,
 } from "../library/librarySkillMaterializationPlan.ts";
-import type { SkillMutationTree } from "./SkillMutationTree.ts";
 import type * as Worker from "./SkillMutationWorker.ts";
 import { SkillOperationExecutorError } from "./SkillOperationObservation.ts";
-import type { CopyProvenanceFileInput, CopyProvenanceKind } from "./skillCopyProvenance.ts";
+import type { CopyProvenanceKind } from "./skillCopyProvenance.ts";
+import type { CopyLibraryPublishPlan, CopyLibrarySource } from "./skillMutationWorkerMain.ts";
 
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
-
-export type CopyPlan = Parameters<SkillMutationTree["Service"]["publishCopy"]>[3];
+export type CopyPlan = CopyLibraryPublishPlan;
 
 export type CopyPacketFailureReason =
   | "revision-not-found"
@@ -54,14 +52,6 @@ export interface ReviewedCopyPacketExpectation {
   readonly totalBytes: number;
 }
 
-function decodeUtf8Strict(bytes: Uint8Array): string | null {
-  try {
-    return utf8Decoder.decode(bytes);
-  } catch {
-    return null;
-  }
-}
-
 function mapLibraryReadError(error: { readonly _tag: string }): CopyPacketFailureReason {
   switch (error._tag) {
     case "LibraryRevisionNotFoundError":
@@ -87,73 +77,44 @@ export const buildCopyPacket = Effect.fn("skillCopyPacket.buildCopyPacket")(func
     })
     .pipe(Effect.mapError(mapLibraryReadError));
 
-  const component = opened.revision.components.find((entry) => entry.id === ref.componentId);
-  if (component === undefined) {
-    return yield* Effect.fail("component-not-found" as const);
-  }
-  if (component.kind !== "skill") {
-    return yield* Effect.fail("not-skill" as const);
-  }
-  const skillMdPackagePath = `${component.path}/SKILL.md`;
-  if (!opened.revision.files.some((file) => file.path === skillMdPackagePath)) {
-    return yield* Effect.fail("unsupported-layout" as const);
-  }
-
-  const rawSkillMdBytes = yield* opened
-    .readFile(skillMdPackagePath)
-    .pipe(Effect.mapError(mapLibraryReadError));
-  const skillMdText = decodeUtf8Strict(rawSkillMdBytes);
-  if (skillMdText === null) {
-    return yield* Effect.fail("invalid-frontmatter" as const);
-  }
-
-  const planned = planSkillMaterialization({
+  // R-73: validate all component, path, and size/count limits purely from descriptors before any read.
+  const planned = planSkillMaterializationDescriptors({
     revision: opened.revision,
     componentId: ref.componentId,
-    skillMdText,
   });
   if (!planned.ok) {
     return yield* Effect.fail(planned.reason);
   }
 
-  const inputFiles: Array<CopyProvenanceFileInput> = [];
-  for (const plannedFile of planned.plan.files) {
-    const bytes =
-      plannedFile.relativePath === "SKILL.md"
-        ? rawSkillMdBytes
-        : yield* opened
-            .readFile(plannedFile.descriptor.path)
-            .pipe(Effect.mapError(mapLibraryReadError));
-    inputFiles.push({
-      path: plannedFile.relativePath,
-      bytes,
-      executable: plannedFile.descriptor.executable,
-    });
-  }
+  const source: CopyLibrarySource = {
+    blobsDir: opened.blobsDir,
+    packageId: ref.packageId,
+    revisionId: ref.revisionId,
+    componentId: ref.componentId,
+    ...(spaceHint === undefined ? {} : { spaceHint }),
+    files: planned.plan.files.map(({ relativePath, descriptor }) => ({
+      path: relativePath,
+      sha256: descriptor.sha256,
+      size: descriptor.size,
+      executable: descriptor.executable,
+    })),
+  };
 
   const prepared = yield* deps.worker
-    .prepareCopy({
-      packageId: ref.packageId,
-      revisionId: ref.revisionId,
-      componentId: ref.componentId,
-      ...(spaceHint === undefined ? {} : { spaceHint }),
-      files: inputFiles,
-    })
+    .prepareCopy(source)
     .pipe(Effect.mapError(() => "worker-unavailable" as const));
 
   if (!prepared.ok) {
     return yield* Effect.fail(prepared.reason);
   }
 
-  const finalFiles = inputFiles.map((file) =>
-    file.path === "SKILL.md" ? { ...file, bytes: prepared.skillMdBytes } : file,
-  );
-  const executableCount = finalFiles.filter((file) => file.executable).length;
+  const executableCount = planned.plan.files.filter((file) => file.descriptor.executable).length;
 
   return {
     copyPlan: {
+      kind: "library",
       descriptorDigest: prepared.descriptorDigest,
-      files: finalFiles,
+      source,
     },
     provenanceKind: prepared.provenanceKind,
     portableDigest: prepared.portableDigest,

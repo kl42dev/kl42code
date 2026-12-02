@@ -594,6 +594,7 @@ describe("LibraryMaterializer", () => {
         const stubSvc = yield* buildStubService(hugeScope, config.baseDir, () =>
           Effect.succeed({
             revision: built.revision,
+            blobsDir: `${config.stateDir}/library/blobs/sha256`,
             readFile: () => {
               readFileCalled = true;
               return Effect.die("readFile must not run for >8 MiB SKILL.md");

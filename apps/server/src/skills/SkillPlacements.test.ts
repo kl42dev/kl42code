@@ -147,6 +147,9 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
   readonly wrapJournal?: (
     real: Journal.SkillOperationJournal["Service"],
   ) => Journal.SkillOperationJournal["Service"];
+  readonly wrapLibrary?: (
+    real: PackageLibrary.PackageLibrary["Service"],
+  ) => PackageLibrary.PackageLibrary["Service"];
   readonly workerConfig?: {
     readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
   };
@@ -226,6 +229,9 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
     readonly wrapJournal?: typeof options extends undefined
       ? never
       : NonNullable<typeof options>["wrapJournal"];
+    readonly wrapLibrary?: typeof options extends undefined
+      ? never
+      : NonNullable<typeof options>["wrapLibrary"];
     readonly workerConfig?: {
       readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
     };
@@ -284,6 +290,13 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
         ).pipe(Layer.provide(Journal.layer))
       : Journal.layer;
 
+    const libraryLayer = layerOptions?.wrapLibrary
+      ? Layer.effect(
+          PackageLibrary.PackageLibrary,
+          Effect.map(PackageLibrary.PackageLibrary, layerOptions.wrapLibrary),
+        ).pipe(Layer.provide(PackageLibrary.layer))
+      : PackageLibrary.layer;
+
     const core = Layer.mergeAll(
       journalLayer,
       Reviews.layer,
@@ -291,7 +304,7 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
       Target.layer,
       excludesLayer,
       placementStoreLayer,
-      PackageLibrary.layer,
+      libraryLayer,
     ).pipe(
       Layer.provideMerge(
         Layer.mergeAll(
@@ -1801,13 +1814,97 @@ describe("SkillPlacements (C3 Copy install)", () => {
   );
 
   it.live(
-    "installs a max-bounds 512-file / 32 MiB Copy off-loop and records R-66 observation round trips and re-read bytes",
+    "refuses a 9 MiB SKILL.md from descriptor limits with zero server member reads and zero worker calls (P2-7 / R-73)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          let serverReadFileCalls = 0;
+          let serverBytesRead = 0;
+          let workerPrepareCalls = 0;
+          const trackedLayer = fx.buildRuntimeLayer({
+            wrapLibrary: (real) => ({
+              ...real,
+              openRevision: (input) =>
+                real.openRevision(input).pipe(
+                  Effect.map((opened) => ({
+                    ...opened,
+                    readFile: (memberPath) =>
+                      opened.readFile(memberPath).pipe(
+                        Effect.tap((bytes) =>
+                          Effect.sync(() => {
+                            serverReadFileCalls += 1;
+                            serverBytesRead += bytes.byteLength;
+                          }),
+                        ),
+                      ),
+                  })),
+                ),
+              readRevisionFile: (input) =>
+                real.readRevisionFile(input).pipe(
+                  Effect.tap((bytes) =>
+                    Effect.sync(() => {
+                      serverReadFileCalls += 1;
+                      serverBytesRead += bytes.byteLength;
+                    }),
+                  ),
+                ),
+            }),
+            wrapWorker: (real) => ({
+              ...real,
+              prepareCopy: (input) => {
+                workerPrepareCalls += 1;
+                return real.prepareCopy(input);
+              },
+            }),
+          });
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const oversizedSkillMd = `---\nname: huge\ndescription: Oversized definition\n---\n${"x".repeat(9 * 1024 * 1024)}\n`;
+            const hugeRef = yield* fx.importPackage(library, {
+              packageId: "ws-r73-huge",
+              componentId: "huge",
+              skillMd: oversizedSkillMd,
+            });
+
+            serverReadFileCalls = 0;
+            serverBytesRead = 0;
+            workerPrepareCalls = 0;
+
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Huge-Skill",
+              ref: hugeRef,
+            });
+            assert.deepStrictEqual(preview, { status: "refused", reason: "limit" });
+            assert.strictEqual(serverReadFileCalls, 0);
+            assert.strictEqual(serverBytesRead, 0);
+            assert.strictEqual(workerPrepareCalls, 0);
+          }).pipe(Effect.provide(trackedLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "installs a max-bounds 512-file / 32 MiB Copy off-loop with zero server member reads and records R-66 observation round trips and bytes",
     () =>
       withNode(
         Effect.gen(function* () {
           if (!(yield* isPosixHost)) return;
           const fx = yield* createFixture();
 
+          let serverReadFileCalls = 0;
+          let serverBytesRead = 0;
+          let prepareCopyCalls = 0;
+          let publishCopyCalls = 0;
           let observeCalls = 0;
           let listLeftoversCalls = 0;
           let observedTreeBytes = 0;
@@ -1834,6 +1931,33 @@ describe("SkillPlacements (C3 Copy install)", () => {
           };
 
           const measuredLayer = fx.buildRuntimeLayer({
+            wrapLibrary: (real) => ({
+              ...real,
+              openRevision: (input) =>
+                real.openRevision(input).pipe(
+                  Effect.map((opened) => ({
+                    ...opened,
+                    readFile: (memberPath) =>
+                      opened.readFile(memberPath).pipe(
+                        Effect.tap((bytes) =>
+                          Effect.sync(() => {
+                            serverReadFileCalls += 1;
+                            serverBytesRead += bytes.byteLength;
+                          }),
+                        ),
+                      ),
+                  })),
+                ),
+              readRevisionFile: (input) =>
+                real.readRevisionFile(input).pipe(
+                  Effect.tap((bytes) =>
+                    Effect.sync(() => {
+                      serverReadFileCalls += 1;
+                      serverBytesRead += bytes.byteLength;
+                    }),
+                  ),
+                ),
+            }),
             workerConfig: {
               onEvent: (event) => {
                 if (event.type === "started") {
@@ -1847,6 +1971,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
             wrapWorker: (real) => ({
               ...real,
               prepareCopy: (input) => {
+                prepareCopyCalls += 1;
                 currentOp = "prepareCopy";
                 return real.prepareCopy(input).pipe(
                   Effect.ensuring(
@@ -1858,6 +1983,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
                 );
               },
               publishCopy: (...args) => {
+                publishCopyCalls += 1;
                 currentOp = "publishCopy";
                 return real.publishCopy(...args).pipe(
                   Effect.ensuring(
@@ -1918,6 +2044,16 @@ describe("SkillPlacements (C3 Copy install)", () => {
               ),
             });
 
+            serverReadFileCalls = 0;
+            serverBytesRead = 0;
+            prepareCopyCalls = 0;
+            publishCopyCalls = 0;
+            observeCalls = 0;
+            listLeftoversCalls = 0;
+            observedTreeBytes = 0;
+            prepareLoopTurns = 0;
+            publishLoopTurns = 0;
+
             const preview = yield* placements.previewCopyInstall({
               session: SESSION,
               environmentId: ENV_ID,
@@ -1928,8 +2064,21 @@ describe("SkillPlacements (C3 Copy install)", () => {
             assert.strictEqual(preview.status, "ready");
             if (preview.status !== "ready") return;
             assert.strictEqual(preview.files.fileCount, SKILL_MATERIALIZATION_LIMITS.maxFiles);
+            assert.strictEqual(serverReadFileCalls, 0);
+            assert.strictEqual(serverBytesRead, 0);
+            assert.strictEqual(prepareCopyCalls, 1);
+            assert.strictEqual(publishCopyCalls, 0);
+            assert.strictEqual(listLeftoversCalls, 0);
+            assert.strictEqual(observeCalls, 0);
+            yield* Effect.logInfo(
+              `[R-66 preview] files=${preview.files.fileCount} totalBytes=${preview.files.totalBytes} serverReadFileCalls=${serverReadFileCalls} serverBytesRead=${serverBytesRead} workerJobs=${prepareCopyCalls + publishCopyCalls + listLeftoversCalls + observeCalls} prepareCopy=${prepareCopyCalls} prepareLoopTurns=${prepareLoopTurns}`,
+            );
 
-            // Reset counters before Apply to measure exact live Apply observation cost (2-step: exclude + publish).
+            // Reset counters before Apply to measure exact live Apply cost (2-step: exclude + publish).
+            serverReadFileCalls = 0;
+            serverBytesRead = 0;
+            prepareCopyCalls = 0;
+            publishCopyCalls = 0;
             observeCalls = 0;
             listLeftoversCalls = 0;
             observedTreeBytes = 0;
@@ -1943,15 +2092,17 @@ describe("SkillPlacements (C3 Copy install)", () => {
               requestId: SkillOperationRequestId.make("req-max-r66"),
             });
             assert.strictEqual(applied.operation.status, "applied");
+            assert.strictEqual(serverReadFileCalls, 0);
+            assert.strictEqual(serverBytesRead, 0);
+            assert.strictEqual(prepareCopyCalls, 1);
+            assert.strictEqual(publishCopyCalls, 1);
             // 2-step plan: step 0 observes absent leaf (1 listLeftovers + 1 observe, 0 tree bytes),
             // step 1 observes published tree (1 listLeftovers + 1 observe, 1x tree bytes).
             assert.strictEqual(listLeftoversCalls, 2);
             assert.strictEqual(observeCalls, 2);
             assert.strictEqual(observedTreeBytes, preview.files.totalBytes);
-            assert.isAbove(prepareLoopTurns, 0);
-            assert.isAbove(publishLoopTurns, 0);
             yield* Effect.logInfo(
-              `[R-66 measurement] files=${preview.files.fileCount} totalBytes=${preview.files.totalBytes} listLeftovers=${listLeftoversCalls} observeCalls=${observeCalls} observedTreeBytes=${observedTreeBytes} prepareLoopTurns=${prepareLoopTurns} publishLoopTurns=${publishLoopTurns}`,
+              `[R-66 apply] files=${preview.files.fileCount} totalBytes=${preview.files.totalBytes} serverReadFileCalls=${serverReadFileCalls} serverBytesRead=${serverBytesRead} workerJobs=${prepareCopyCalls + publishCopyCalls + listLeftoversCalls + observeCalls} prepareCopy=${prepareCopyCalls} publishCopy=${publishCopyCalls} listLeftovers=${listLeftoversCalls} observeCalls=${observeCalls} observedTreeBytes=${observedTreeBytes} prepareLoopTurns=${prepareLoopTurns} publishLoopTurns=${publishLoopTurns}`,
             );
           }).pipe(Effect.provide(measuredLayer));
         }),

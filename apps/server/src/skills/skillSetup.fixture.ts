@@ -206,7 +206,9 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
         prepareCopy: () =>
           Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
         publishCopy: (proof, expected, operationId, plan) =>
-          ensureHost(tree.publishCopy(proof, expected, operationId, plan)),
+          "source" in plan
+            ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }))
+            : ensureHost(tree.publishCopy(proof, expected, operationId, plan)),
         observe: (...args) => ensureHost(tree.observe(...args)),
         createSetupParent: (proof, expected) => ensureHost(tree.createSetupParent(proof, expected)),
         createSetupClaudeParent: (proof, expected) =>

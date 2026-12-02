@@ -51,7 +51,7 @@ export interface CopyProvenanceFileInput {
   readonly executable: boolean;
 }
 
-export interface PrepareCopyProvenanceInput {
+interface PrepareCopyProvenanceInput {
   readonly packageId: LibraryPackageId;
   readonly revisionId: LibraryRevisionId;
   readonly componentId: LibraryComponentId;
@@ -61,13 +61,13 @@ export interface PrepareCopyProvenanceInput {
 
 export type CopyProvenanceKind = "frontmatter" | "db-only";
 
-export type PrepareCopyProvenanceFailureReason =
+type PrepareCopyProvenanceFailureReason =
   | "invalid-input"
   | "invalid-frontmatter"
   | "unsupported-layout"
   | "limit";
 
-export type PrepareCopyProvenanceResult =
+type PrepareCopyProvenanceResult =
   | {
       readonly ok: true;
       readonly provenanceKind: CopyProvenanceKind;

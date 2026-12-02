@@ -1,4 +1,7 @@
 // oxlint-disable t3code/no-global-process-runtime -- Dedicated child IPC entrypoint outside the server layer.
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Worker verifies Library CAS blobs directly off the server loop.
+import * as NodeFS from "node:fs";
+
 import {
   LibraryComponentId,
   LibraryContentDigest as Digest,
@@ -15,12 +18,10 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { parseFrontmatter } from "../library/libraryProjectionPlan.ts";
+import { sha256Digest } from "../library/libraryRevision.ts";
 import { SKILL_MATERIALIZATION_LIMITS as LIMITS } from "../library/librarySkillMaterializationPlan.ts";
-import {
-  prepareCopyProvenance,
-  type PrepareCopyProvenanceInput,
-  type PrepareCopyProvenanceResult,
-} from "./skillCopyProvenance.ts";
+import { prepareCopyProvenance, type CopyProvenanceFileInput } from "./skillCopyProvenance.ts";
 import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
 import * as Tree from "./SkillMutationTree.ts";
 import { isSkillTreeNativeError, SkillTreeNativeError } from "./skillTreeNative.ts";
@@ -127,14 +128,28 @@ const CopyPlanS = Struct({
   descriptorDigest: Digest,
   files: Arr(Struct({ path: Str, bytes: Schema.Uint8Array, executable: Schema.Boolean })),
 });
-const PrepareCopyInputS = Struct({
+const CopyLibraryFileDescriptorS = Struct({
+  path: Str,
+  sha256: Digest,
+  size: NonNeg,
+  executable: Schema.Boolean,
+});
+const CopyLibrarySourceS = Struct({
+  blobsDir: Str.check(Schema.isPattern(/^\/[^\0]*$/u)),
   packageId: LibraryPackageId,
   revisionId: LibraryRevisionId,
   componentId: LibraryComponentId,
   spaceHint: opt(Str),
-  files: Arr(Struct({ path: Str, bytes: Schema.Uint8Array, executable: Schema.Boolean })),
+  files: Arr(CopyLibraryFileDescriptorS),
 });
+const CopyLibraryPublishPlanS = Struct({
+  kind: Lit("library"),
+  descriptorDigest: Digest,
+  source: CopyLibrarySourceS,
+});
+const PublishCopyPlanS = Union([CopyPlanS, CopyLibraryPublishPlanS]);
 const PrepareCopyFailureReasonS = Lits([
+  "revision-corrupt",
   "invalid-input",
   "invalid-frontmatter",
   "unsupported-layout",
@@ -146,7 +161,6 @@ const PrepareCopyResultS = Union([
     provenanceKind: Lits(["frontmatter", "db-only"]),
     portableDigest: NullOr(Str),
     descriptorDigest: Digest,
-    skillMdBytes: Schema.Uint8Array,
     fileCount: NonNeg,
     totalBytes: NonNeg,
   }),
@@ -158,8 +172,8 @@ const PrepareCopyResultS = Union([
 ]);
 const TargetOp = { proof: TargetProofS, operationId: OpId };
 const JobS = Union([
-  Struct({ op: Lit("prepareCopy"), input: PrepareCopyInputS }),
-  Struct({ op: Lit("publishCopy"), ...TargetOp, expected: AbsentS, plan: CopyPlanS }),
+  Struct({ op: Lit("prepareCopy"), input: CopyLibrarySourceS }),
+  Struct({ op: Lit("publishCopy"), ...TargetOp, expected: AbsentS, plan: PublishCopyPlanS }),
   Struct({ op: Lit("observe"), proof: TargetProofS, slot: opt(SlotS) }),
   Struct({ op: Lit("observe"), proof: SetupProofS, slot: RootSlotS }),
   Struct({ op: Lit("quarantine"), ...TargetOp, expected: PreS }),
@@ -226,6 +240,11 @@ type TargetProof = typeof TargetProofS.Type;
 type SetupProof = typeof SetupProofS.Type;
 type Job = typeof JobS.Type;
 type SerErr = typeof SerializedErrorS.Type;
+type CopyLibraryFileDescriptor = typeof CopyLibraryFileDescriptorS.Type;
+export type CopyLibrarySource = typeof CopyLibrarySourceS.Type;
+export type CopyLibraryPublishPlan = typeof CopyLibraryPublishPlanS.Type;
+export type WorkerPublishCopyPlan = typeof PublishCopyPlanS.Type;
+export type PrepareCopyWorkerResult = typeof PrepareCopyResultS.Type;
 export type WorkerRootSlot = typeof RootSlotS.Type;
 export type SkillMutationWorkerJob = Job;
 export type SkillMutationWorkerSerializedError = SerErr;
@@ -236,7 +255,7 @@ export type SkillMutationWorkerResult =
   | typeof SetupImageS.Type
   | typeof IdS.Type
   | typeof SetupObservationS.Type
-  | PrepareCopyProvenanceResult;
+  | PrepareCopyWorkerResult;
 
 const decodeJobS = dec(JobS);
 const decodeEnvS = dec(EnvelopeS);
@@ -310,6 +329,194 @@ function estimateCopyImageBytes(files: ReadonlyArray<{ readonly path: string }>)
   return bytes;
 }
 
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function isCopyLibrarySourceWithinLimits(source: CopyLibrarySource): boolean {
+  if (
+    tooLong(source.blobsDir) ||
+    (source.spaceHint !== undefined && tooLong(source.spaceHint)) ||
+    source.files.length > LIMITS.maxFiles
+  ) {
+    return false;
+  }
+  let total = 0;
+  for (const file of source.files) {
+    if (
+      tooLong(file.path) ||
+      file.size > LIMITS.maxFileBytes ||
+      (total += file.size) > LIMITS.maxTotalBytes
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function readVerifiedLibraryBlob(
+  blobsDir: string,
+  descriptor: CopyLibraryFileDescriptor,
+): Uint8Array | null {
+  const hex = descriptor.sha256.slice("sha256:".length);
+  const baseDir = blobsDir.endsWith("/") ? blobsDir.slice(0, -1) : blobsDir;
+  const shardDir = `${baseDir}/${hex.slice(0, 2)}`;
+  const blobFile = `${shardDir}/${hex}`;
+  let fd = -1;
+  try {
+    const shardStat = NodeFS.lstatSync(shardDir);
+    if (!shardStat.isDirectory()) {
+      return null;
+    }
+    fd = NodeFS.openSync(
+      blobFile,
+      NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+    );
+    const stat = NodeFS.fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.size !== BigInt(descriptor.size)) {
+      return null;
+    }
+    // Sentinel byte catches growth after fstat, matching PackageLibrary.readStoredBlob.
+    const buffer = Buffer.allocUnsafe(descriptor.size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const count = NodeFS.readSync(fd, buffer, offset, buffer.length - offset, null);
+      if (count === 0) {
+        break;
+      }
+      offset += count;
+    }
+    if (offset !== descriptor.size) {
+      return null;
+    }
+    const bytes = buffer.subarray(0, descriptor.size);
+    if (sha256Digest(bytes) !== descriptor.sha256) {
+      return null;
+    }
+    return bytes;
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try {
+        NodeFS.closeSync(fd);
+      } catch {
+        // Ignore close failure on read-only descriptor.
+      }
+    }
+  }
+}
+
+function prepareCopyFromLibrarySource(source: CopyLibrarySource):
+  | {
+      readonly ok: true;
+      readonly summary: Extract<PrepareCopyWorkerResult, { readonly ok: true }>;
+      readonly finalFiles: ReadonlyArray<CopyProvenanceFileInput>;
+    }
+  | Extract<PrepareCopyWorkerResult, { readonly ok: false }> {
+  if (source.files.length === 0 || source.files.length > LIMITS.maxFiles) {
+    return { ok: false, reason: "limit", detail: "Copy file count exceeds supported bounds." };
+  }
+  let totalInputBytes = 0;
+  for (const descriptor of source.files) {
+    if (descriptor.size > LIMITS.maxFileBytes) {
+      return {
+        ok: false,
+        reason: "limit",
+        detail: `File '${descriptor.path}' exceeds 8 MiB limit.`,
+      };
+    }
+    totalInputBytes += descriptor.size;
+    if (totalInputBytes > LIMITS.maxTotalBytes) {
+      return { ok: false, reason: "limit", detail: "Total Copy payload exceeds 32 MiB limit." };
+    }
+  }
+
+  const verifiedFiles: Array<CopyProvenanceFileInput> = [];
+  let skillMdBytes: Uint8Array | null = null;
+  for (const descriptor of source.files) {
+    const bytes = readVerifiedLibraryBlob(source.blobsDir, descriptor);
+    if (bytes === null) {
+      return {
+        ok: false,
+        reason: "revision-corrupt",
+        detail: `Stored blob for '${descriptor.path}' is missing or failed verification.`,
+      };
+    }
+    verifiedFiles.push({
+      path: descriptor.path,
+      bytes,
+      executable: descriptor.executable,
+    });
+    if (descriptor.path === "SKILL.md") {
+      skillMdBytes = bytes;
+    }
+  }
+  if (skillMdBytes === null) {
+    return {
+      ok: false,
+      reason: "unsupported-layout",
+      detail: "Skill package is missing root SKILL.md.",
+    };
+  }
+
+  const hasBom =
+    skillMdBytes.byteLength >= 3 &&
+    skillMdBytes[0] === 0xef &&
+    skillMdBytes[1] === 0xbb &&
+    skillMdBytes[2] === 0xbf;
+  let skillMdText: string;
+  try {
+    skillMdText = STRICT_UTF8_DECODER.decode(hasBom ? skillMdBytes.subarray(3) : skillMdBytes);
+  } catch {
+    return {
+      ok: false,
+      reason: "invalid-frontmatter",
+      detail: "SKILL.md is not valid UTF-8.",
+    };
+  }
+  const frontmatter = parseFrontmatter(skillMdText);
+  if (!frontmatter.ok) {
+    return {
+      ok: false,
+      reason: "invalid-frontmatter",
+      detail: "SKILL.md frontmatter is missing or invalid YAML.",
+    };
+  }
+  if ("hooks" in frontmatter.fields) {
+    return {
+      ok: false,
+      reason: "unsupported-layout",
+      detail: "SKILL.md contains disallowed embedded hooks.",
+    };
+  }
+
+  const prepared = prepareCopyProvenance({
+    packageId: source.packageId,
+    revisionId: source.revisionId,
+    componentId: source.componentId,
+    ...(source.spaceHint === undefined ? {} : { spaceHint: source.spaceHint }),
+    files: verifiedFiles,
+  });
+  if (!prepared.ok) {
+    return prepared;
+  }
+
+  const finalFiles = verifiedFiles.map((file) =>
+    file.path === "SKILL.md" ? { ...file, bytes: prepared.skillMdBytes } : file,
+  );
+  return {
+    ok: true,
+    summary: {
+      ok: true,
+      provenanceKind: prepared.provenanceKind,
+      portableDigest: prepared.portableDigest,
+      descriptorDigest: prepared.descriptorDigest,
+      fileCount: prepared.fileCount,
+      totalBytes: prepared.totalBytes,
+    },
+    finalFiles,
+  };
+}
+
 export function decodeWorkerJob(
   raw: unknown,
 ): { readonly ok: true; readonly job: SkillMutationWorkerJob } | typeof TOO_LARGE | typeof BAD_JOB {
@@ -324,21 +531,7 @@ export function decodeWorkerJob(
   if (Option.isNone(decoded)) return BAD_JOB;
   const job = decoded.value;
   if (job.op === "prepareCopy") {
-    const { files, spaceHint } = job.input;
-    if (files.length > LIMITS.maxFiles || (spaceHint !== undefined && tooLong(spaceHint))) {
-      return TOO_LARGE;
-    }
-    let total = 0;
-    for (const f of files) {
-      const n = f.bytes.byteLength;
-      if (tooLong(f.path) || n > LIMITS.maxFileBytes || (total += n) > LIMITS.maxTotalBytes)
-        return TOO_LARGE;
-    }
-    const input: PrepareCopyProvenanceInput = {
-      ...job.input,
-      files: files.map((f) => ({ ...f, bytes: unpool(f.bytes) })),
-    };
-    return { ok: true, job: { op: "prepareCopy", input } };
+    return isCopyLibrarySourceWithinLimits(job.input) ? { ok: true, job } : TOO_LARGE;
   }
   const p = job.proof;
   if (
@@ -349,6 +542,15 @@ export function decodeWorkerJob(
   )
     return TOO_LARGE;
   if (job.op !== "publishCopy") return { ok: true, job };
+  if ("source" in job.plan) {
+    if (
+      !isCopyLibrarySourceWithinLimits(job.plan.source) ||
+      estimateCopyImageBytes(job.plan.source.files) > MAX_REPLY
+    ) {
+      return TOO_LARGE;
+    }
+    return { ok: true, job };
+  }
   const { descriptorDigest, files } = job.plan;
   if (files.length > LIMITS.maxFiles) return TOO_LARGE;
   let total = 0;
@@ -400,9 +602,28 @@ const send = (message: SkillMutationWorkerMessage, onSent?: () => void) => {
     process.exit(1);
   }
 };
-const runJobInChild = (t: TreeSvc, j: Job): Effect.Effect<SkillMutationWorkerResult, TreeErr> => {
-  if (j.op === "prepareCopy") return Effect.succeed(prepareCopyProvenance(j.input));
-  if (j.op === "publishCopy") return t.publishCopy(toT(j.proof), j.expected, j.operationId, j.plan);
+type ChildJobError = { readonly reason: TreeErr["reason"]; readonly cause?: unknown };
+const runJobInChild = (
+  t: TreeSvc,
+  j: Job,
+): Effect.Effect<SkillMutationWorkerResult, ChildJobError> => {
+  if (j.op === "prepareCopy") {
+    const prepared = prepareCopyFromLibrarySource(j.input);
+    return Effect.succeed(prepared.ok ? prepared.summary : prepared);
+  }
+  if (j.op === "publishCopy") {
+    if ("source" in j.plan) {
+      const prepared = prepareCopyFromLibrarySource(j.plan.source);
+      if (!prepared.ok || prepared.summary.descriptorDigest !== j.plan.descriptorDigest) {
+        return Effect.fail({ reason: "conflict" as const });
+      }
+      return t.publishCopy(toT(j.proof), j.expected, j.operationId, {
+        descriptorDigest: prepared.summary.descriptorDigest,
+        files: prepared.finalFiles,
+      });
+    }
+    return t.publishCopy(toT(j.proof), j.expected, j.operationId, j.plan);
+  }
   if (j.op === "quarantine") return t.quarantine(toT(j.proof), j.expected, j.operationId);
   if (j.op === "restore") return t.restore(toT(j.proof), j.expected, j.operationId, j.quarantined);
   if (j.op === "discard") return t.discard(toP(j.proof), j.expected, j.operationId);
