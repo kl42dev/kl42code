@@ -87,7 +87,7 @@ export type VaultItemState = {
   readonly version: number;
   readonly archived: boolean;
   readonly nextFieldOrdinal: bigint;
-  readonly payload: ItemPayload | undefined;
+  readonly payload: ItemPayload | "unopened" | undefined;
 };
 
 export type VaultItemChange =
@@ -114,6 +114,7 @@ type ItemWrite = {
 };
 
 type ItemDecision =
+  | { readonly kind: "open_payload" }
   | ItemWrite
   | { readonly kind: "purge"; readonly audit: "delete"; readonly version: number }
   | {
@@ -207,7 +208,10 @@ export function decideVaultItemTransition(
 
   const restoring = request.action === "set_archive" && request.input.action === "restore";
   if (row.archived !== restoring) return deny("invalid_state");
+  if (request.action !== "reveal" && row.version === WS_CONNECT_VAULT_LIMITS.version)
+    return deny("invalid_state");
   const { payload } = row;
+  if (payload === "unopened") return { kind: "open_payload" };
   if (!payload || !validCounter(payload.metadata, row.nextFieldOrdinal))
     return deny("vault_unavailable");
 
@@ -221,7 +225,6 @@ export function decideVaultItemTransition(
       result: { itemId: row.itemId, version: row.version, fieldId: field.id, value: field.value },
     };
   }
-  if (row.version === WS_CONNECT_VAULT_LIMITS.version) return deny("invalid_state");
   if (request.action === "edit") return decideEdit(row, payload, request.input);
   return boundedWrite({
     kind: "write",
@@ -344,26 +347,27 @@ export const applyVaultItemChange = Effect.fn("wsConnect.vaultItems.applyChange"
   const db = yield* RelayDb.RelayDb;
   const itemId = change.action === "create" ? change.input.itemId : change.itemId;
 
-  let current: VaultItemState | undefined;
-  if (change.action !== "create") {
-    const query = db
-      .select(fullColumns)
-      .from(items)
-      .where(itemScope(spaceId, itemId))
-      .for(change.action === "reveal" ? "share" : "update");
-    const [row] = yield* query;
-    if (row) {
-      current = {
-        itemId,
-        version: row.version,
-        archived: row.archivedAt !== null,
-        nextFieldOrdinal: row.nextFieldOrdinal,
-        payload: change.action === "purge" ? undefined : readPayload(row, ring),
-      };
-    }
-  }
-
-  const decision = decideVaultItemTransition(current, change);
+  const [row] =
+    change.action === "create"
+      ? []
+      : yield* db
+          .select(fullColumns)
+          .from(items)
+          .where(itemScope(spaceId, itemId))
+          .for(change.action === "reveal" ? "share" : "update");
+  const current: VaultItemState | undefined = row && {
+    itemId,
+    version: row.version,
+    archived: row.archivedAt !== null,
+    nextFieldOrdinal: row.nextFieldOrdinal,
+    payload: "unopened",
+  };
+  const preliminary = decideVaultItemTransition(current, change);
+  const decision =
+    preliminary.kind === "open_payload" && row && current
+      ? decideVaultItemTransition({ ...current, payload: readPayload(row, ring) }, change)
+      : preliminary;
+  if (decision.kind === "open_payload") return yield* Effect.die("Missing locked Vault payload.");
   if (decision.kind === "deny") return decision;
   const { audit, version } = decision;
   if (decision.kind === "reveal")

@@ -3,6 +3,7 @@ import {
   encodeVaultCursor,
   type WsConnectVaultCreateItem,
 } from "@t3tools/contracts/wsConnectVault";
+import { vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -21,6 +22,7 @@ import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
 import { decideVaultTransport, type VaultTransportInput } from "./VaultApi.ts";
 import { appendInstallationEvent } from "./VaultAudit.ts";
 import { generateVaultKey, sealVaultCanary } from "./vaultCrypto.ts";
+import * as VaultCrypto from "./vaultCrypto.ts";
 import { makeVaultService } from "./VaultService.ts";
 import * as VaultState from "./VaultState.ts";
 
@@ -925,5 +927,34 @@ databaseTest("matches absent and foreign scope statements without touching forei
       yield* rename.release;
       yield* rename.done;
     }
+  }).pipe(Effect.scoped, withDatabase),
+);
+
+databaseTest("leaves the envelope unopened on CAS and archive refusals", () =>
+  Effect.gen(function* () {
+    const { db, admin, service } = yield* makeFixture();
+    const token = admin.accessToken;
+    yield* service.execute(token, { action: "create", input: createInput });
+    const target = { spaceId: yield* privateSpaceId(db, admin.account.userId), itemId: primaryId };
+    using opener = vi.spyOn(VaultCrypto, "openVaultItem");
+    expect(
+      yield* Effect.result(
+        service.execute(token, {
+          action: "reveal",
+          ...target,
+          input: { expectedVersion: 2, fieldId: "f_1" },
+        }),
+      ),
+    ).toMatchObject({ failure: { code: "version_conflict" } });
+    expect(
+      yield* Effect.result(
+        service.execute(token, {
+          action: "set_archive",
+          ...target,
+          input: { expectedVersion: 1, action: "restore" },
+        }),
+      ),
+    ).toMatchObject({ failure: { code: "invalid_state" } });
+    expect(opener).toHaveBeenCalledTimes(0);
   }).pipe(Effect.scoped, withDatabase),
 );
