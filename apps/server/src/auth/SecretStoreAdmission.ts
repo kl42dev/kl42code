@@ -65,6 +65,8 @@ export class SecretStoreAdmissionError extends Schema.TaggedError<SecretStoreAdm
   }
 }
 
+export const isSecretStoreAdmissionError = Schema.is(SecretStoreAdmissionError);
+
 export class ServerSecretStoreMaintenanceError extends Schema.TaggedError<ServerSecretStoreMaintenanceError>()(
   "ServerSecretStoreMaintenanceError",
   {
@@ -101,7 +103,7 @@ export interface SecretStoreLayoutLeaseWitness {
 export class SecretStoreLayoutLease extends Context.Service<
   SecretStoreLayoutLease,
   SecretStoreLayoutLeaseWitness
->()("t3/auth/SecretStoreLayoutLease") {}
+>()("t3/auth/SecretStoreAdmission/SecretStoreLayoutLease") {}
 
 const mapLockError = (
   error: unknown,

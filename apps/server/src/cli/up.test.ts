@@ -16,6 +16,8 @@ import { Command } from "effect/cli";
 import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { upsertServiceEnv } from "../cloud/serviceEnv.ts";
 import { connectEnabled, planRoutes, statusCommand, upCommand } from "./up.ts";
@@ -420,6 +422,127 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
       });
       expect(yield* fs.readFileString(`${baseDir}/service.env`)).toBe(input.envAfter);
     }),
+  );
+
+  it.effect(
+    "holds no layout borrower at pre-restart or rollback restart barriers, leaves absent status home untouched, and refuses fenced homes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+
+        // 1. Fresh `t3 status --base-dir <absent>` reports defaults without creating stateDir or lock.
+        const freshFixture = yield* acquireIsolatedHomeFixture("t3-up-status-fresh-");
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(
+            BootService.BootService,
+            BootService.BootService.of({
+              status: Effect.succeed({ ...SERVICE, installed: false, current: false }),
+              withStopped: (operation) => operation,
+              restart: Effect.succeed("skipped" as const),
+              install: () => Effect.die("status must not install"),
+              uninstall: Effect.succeed(false),
+            }),
+          ),
+        );
+        yield* Command.runWith(statusCommand, { version: packageJson.version })([
+          "--base-dir",
+          freshFixture.baseDir,
+          "--json",
+        ]).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              freshFixture.hostLayer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+        expect(yield* fs.exists(freshFixture.stateDir)).toBe(false);
+
+        // 2. Pre-restart barrier AND manager error rollback second restart barrier hold zero layout borrowers.
+        const rollbackFixture = yield* acquireIsolatedHomeFixture("t3-up-rollback-barrier-", {
+          createStateDir: true,
+        });
+        yield* fs.writeFileString(`${rollbackFixture.baseDir}/service.env`, "T3CODE_LAN=false\n");
+        // Seed the lock file so exclusive probe checks active borrowers cleanly.
+        const initLock = acquireLayoutLock(rollbackFixture.stateDir, {
+          mode: "shared",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        initLock.release();
+        const exclusiveAtRestart: Array<boolean> = [];
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(
+            BootService.BootService,
+            BootService.BootService.of({
+              status: Effect.succeed({ ...SERVICE, installed: true, current: true }),
+              withStopped: (operation) => operation,
+              restart: Effect.gen(function* () {
+                const probe = acquireLayoutLock(rollbackFixture.stateDir, {
+                  mode: "exclusive",
+                  busyTimeoutMs: 0,
+                  createIfMissing: false,
+                });
+                probe.release();
+                exclusiveAtRestart.push(true);
+                if (exclusiveAtRestart.length === 1) {
+                  return yield* new BootService.BootServiceCommandError({ step: "restart" });
+                }
+                return "restarted" as const;
+              }),
+              install: () => Effect.die("current service must not reinstall"),
+              uninstall: Effect.succeed(false),
+            }),
+          ),
+        );
+        const rollbackExit = yield* Command.runWith(upCommand, { version: packageJson.version })([
+          "--base-dir",
+          rollbackFixture.baseDir,
+          "--lan",
+        ]).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              rollbackFixture.hostLayer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+          Effect.exit,
+        );
+        expect(rollbackExit._tag).toBe("Failure");
+        expect(exclusiveAtRestart).toEqual([true, true]);
+        expect(yield* fs.readFileString(`${rollbackFixture.baseDir}/service.env`)).toBe(
+          "T3CODE_LAN=false\n",
+        );
+
+        // 3. Fenced home refuses both `t3 status` and `t3 up` immediately.
+        const fencedFixture = yield* acquireIsolatedHomeFixture("t3-up-fenced-", {
+          createStateDir: true,
+        });
+        yield* fs.writeFileString(
+          `${fencedFixture.stateDir}/environment-restore-journal.json`,
+          '{"version":1}\n',
+        );
+        const fencedEnvLayer = Layer.mergeAll(
+          fencedFixture.hostLayer,
+          ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+          Layer.fresh(TestConsole.layer),
+        );
+        const fencedStatusErr = yield* Command.runWith(statusCommand, {
+          version: packageJson.version,
+        })(["--base-dir", fencedFixture.baseDir, "--json"]).pipe(
+          Effect.provide(fencedEnvLayer),
+          Effect.flip,
+        );
+        expect(fencedStatusErr._tag).toBe("SecretStoreAdmissionError");
+        const fencedUpErr = yield* Command.runWith(upCommand, { version: packageJson.version })([
+          "--base-dir",
+          fencedFixture.baseDir,
+          "--no-lan",
+        ]).pipe(Effect.provide(fencedEnvLayer), Effect.flip);
+        expect(fencedUpErr._tag).toBe("SecretStoreAdmissionError");
+      }),
   );
 });
 

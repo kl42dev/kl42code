@@ -20,10 +20,12 @@ import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import {
+  CloudCliStorage,
   connectSubcommands,
   disconnectCloud,
   headlessFlag,
   linkEnvironmentForConnect,
+  makeCloudCliStorageLayer,
   requireConnectAllowed,
   runCloudCommand,
   waitForReachability,
@@ -41,6 +43,7 @@ interface Setup {
   readonly connect: boolean | null;
   /** T3 Connect revoked the link; `t3 connect` links again. */
   readonly connectRevoked: boolean;
+  readonly priorPublishOnly: boolean;
   readonly lan: boolean;
   /** An installed service with no T3CODE_LAN or T3CODE_HOST keeps the old default: on. */
   readonly lanFromOldDefault: boolean;
@@ -68,23 +71,35 @@ const readSetup = Effect.fn("cli.up.read_setup")(function* () {
   const lan = yield* Config.Boolean("T3CODE_LAN")
     .pipe(Config.option)
     .parse(ConfigProvider.fromEnv({ env: entries }));
-  const secrets = yield* ServerSecretStore.ServerSecretStore;
-  const connectRevoked =
-    hasCloudPublicConfig && Option.isSome(yield* secrets.get(CLOUD_LINK_REVOKED));
-  const connect = hasCloudPublicConfig
-    ? connectEnabled({
-        cliDesired: yield* CliState.readCliDesiredCloudLink,
-        cliMode: yield* CliState.readCliDesiredLinkMode,
-        managedTunnel: Option.isSome(yield* secrets.get(CLOUD_ENDPOINT_RUNTIME_CONFIG)),
-        revoked: connectRevoked,
-      })
-    : null;
+  const storage = yield* CloudCliStorage;
+  const cloud = hasCloudPublicConfig
+    ? yield* storage.withExistingSecretStore(
+        Effect.gen(function* () {
+          const secrets = yield* ServerSecretStore.ServerSecretStore;
+          const connectRevoked = Option.isSome(yield* secrets.get(CLOUD_LINK_REVOKED));
+          const cliDesired = yield* CliState.readCliDesiredCloudLink;
+          const cliMode = yield* CliState.readCliDesiredLinkMode;
+          const managedTunnel = Option.isSome(yield* secrets.get(CLOUD_ENDPOINT_RUNTIME_CONFIG));
+          return {
+            connectRevoked,
+            connect: connectEnabled({
+              cliDesired,
+              cliMode,
+              managedTunnel,
+              revoked: connectRevoked,
+            }),
+            priorPublishOnly: cliDesired && cliMode === "publish_only",
+          };
+        }),
+      )
+    : { connectRevoked: false, connect: null, priorPublishOnly: false };
   // Another home's service doesn't read this home's service.env.
   const servesThisHome = service.installed && service.otherBaseDir === undefined;
   return {
     service,
-    connect,
-    connectRevoked,
+    connect: cloud.connect,
+    connectRevoked: cloud.connectRevoked,
+    priorPublishOnly: cloud.priorPublishOnly,
     lan: Option.getOrElse(lan, () => servesThisHome),
     lanFromOldDefault: Option.isNone(lan) && servesThisHome && entries.T3CODE_HOST === undefined,
     host: entries.T3CODE_HOST,
@@ -247,10 +262,8 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
 
   const current = { connect: before.connect === true, lan: before.lan };
   // A publish-only link is not "on", but a rollback must put it back.
-  const priorPublishOnly =
-    hasCloudPublicConfig &&
-    (yield* CliState.readCliDesiredCloudLink) &&
-    (yield* CliState.readCliDesiredLinkMode) === "publish_only";
+  const { priorPublishOnly } = before;
+  const storage = yield* CloudCliStorage;
   const plan = planRoutes({ ...before, installed: before.service.installed }, flags);
   const interactive = !flags.yes && interactiveTerminal();
   let routes = plan.routes;
@@ -350,7 +363,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
           !routes.connect || current.connect
             ? Effect.void
             : priorPublishOnly
-              ? CliState.setCliDesiredCloudLink(true, "publish_only")
+              ? storage.withSecretStore(CliState.setCliDesiredCloudLink(true, "publish_only"))
               : disconnectCloud({ clearAuthorization: false }).pipe(Effect.asVoid),
         ),
       )
@@ -546,10 +559,10 @@ export const statusCommand = Command.make("status", {
       const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
         quietLogs: flags.json,
       });
-      // Only what readSetup reads: no database, unlike the T3 Connect commands.
+      // Only what readSetup reads: no database and no resident store, unlike a live server.
       const setup = yield* readSetup().pipe(
         Effect.provide(
-          Layer.merge(CliService.layer(config), ServerSecretStore.layer).pipe(
+          Layer.merge(CliService.layer(config), makeCloudCliStorageLayer(config)).pipe(
             Layer.provideMerge(ServerConfig.layer(config)),
           ),
         ),

@@ -1,7 +1,9 @@
 import {
+  type AuthEnvironmentScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
   type EnvironmentConnectReachability,
+  type EnvironmentId,
   formatConnectReachable,
   type RelayClientInstallProgressEvent,
   type RelayClientInstallProgressStage,
@@ -13,6 +15,9 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
+import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
+import * as Mac from "effect/crypto/Mac";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -21,12 +26,14 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -49,6 +56,7 @@ import * as RelayTracing from "../cloud/relayTracing.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
+import * as ServerOwnership from "../serverOwnership.ts";
 import {
   isProcessAlive,
   readLiveServerRuntimeState,
@@ -58,6 +66,226 @@ import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import * as RunningServer from "./runningServer.ts";
 import { resolveHostCliHint } from "./invocation.ts";
 import * as CliService from "./service.ts";
+
+const absentReadOnlySecretStore = ServerSecretStore.ServerSecretStore.of({
+  has: Effect.fn("cloud.cli.absent_secret_store.has")(() => Effect.succeed(false)),
+  get: Effect.fn("cloud.cli.absent_secret_store.get")(() => Effect.succeedNone),
+  set: Effect.fn("cloud.cli.absent_secret_store.set")(() =>
+    Effect.die(new Error("Read-only absent secret store cannot write")),
+  ),
+  create: Effect.fn("cloud.cli.absent_secret_store.create")(() =>
+    Effect.die(new Error("Read-only absent secret store cannot create")),
+  ),
+  getOrCreateRandom: Effect.fn("cloud.cli.absent_secret_store.getOrCreateRandom")(() =>
+    Effect.die(new Error("Read-only absent secret store cannot create")),
+  ),
+  remove: Effect.fn("cloud.cli.absent_secret_store.remove")(() => Effect.void),
+});
+
+type LiveServerClientError =
+  | Layer.Error<typeof EnvironmentAuth.layerLiveRuntime>
+  | Effect.Error<ReturnType<typeof RunningServer.serverClient>>;
+
+export class CloudCliStorage extends Context.Service<
+  CloudCliStorage,
+  {
+    readonly withSecretStore: <A, E, R>(
+      use: Effect.Effect<A, E, R | ServerSecretStore.ServerSecretStore>,
+    ) => Effect.Effect<
+      A,
+      E | SecretStoreAdmission.SecretStoreAdmissionError | ServerSecretStore.SecretStoreError,
+      Exclude<R, ServerSecretStore.ServerSecretStore>
+    >;
+    readonly withExistingSecretStore: <A, E, R>(
+      use: Effect.Effect<A, E, R | ServerSecretStore.ServerSecretStore>,
+    ) => Effect.Effect<
+      A,
+      E | SecretStoreAdmission.SecretStoreAdmissionError | ServerSecretStore.SecretStoreError,
+      Exclude<R, ServerSecretStore.ServerSecretStore>
+    >;
+    readonly readEnvironmentId: Effect.Effect<
+      EnvironmentId,
+      | SecretStoreAdmission.SecretStoreAdmissionError
+      | ServerEnvironment.ServerEnvironmentIdPersistenceError
+    >;
+    readonly withLiveServerClient: <A, E, R>(
+      origin: string,
+      scopes: ReadonlyArray<AuthEnvironmentScope>,
+      use: (client: RunningServer.ServerClient) => Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E | LiveServerClientError, R>;
+  }
+>()("t3/cli/connect/CloudCliStorage") {}
+
+const makeCloudCliStorage = Effect.fn("cloud.cli.make_storage")(function* (
+  config: ServerConfig.ServerConfig["Service"],
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const random = yield* SecureRandom.SecureRandom;
+  const digest = yield* Digest.Digest;
+  const mac = yield* Mac.Mac;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const baseServices = Layer.mergeAll(
+    Layer.succeed(FileSystem.FileSystem, fs),
+    Layer.succeed(Path.Path, path),
+    Layer.succeed(SecureRandom.SecureRandom, random),
+    Layer.succeed(Digest.Digest, digest),
+    Layer.succeed(Mac.Mac, mac),
+    Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    ServerConfig.layer(config),
+  );
+
+  const runWithAdmittedStore = <A, E, R>(
+    use: Effect.Effect<A, E, R | ServerSecretStore.ServerSecretStore>,
+  ): Effect.Effect<
+    A,
+    E | SecretStoreAdmission.SecretStoreAdmissionError | ServerSecretStore.SecretStoreError,
+    Exclude<R, ServerSecretStore.ServerSecretStore>
+  > =>
+    Effect.scoped(
+      ServerSecretStore.make.pipe(
+        Effect.provide(baseServices),
+        Effect.mapError((error) =>
+          SecretStoreAdmission.isSecretStoreAdmissionError(error) ||
+          ServerSecretStore.isSecretStoreError(error)
+            ? error
+            : new SecretStoreAdmission.SecretStoreAdmissionError({
+                reason: "lock_io",
+                baseDir: config.baseDir,
+                stateDir: config.stateDir,
+                cause: error,
+              }),
+        ),
+        Effect.flatMap((secrets) =>
+          use.pipe(Effect.provideService(ServerSecretStore.ServerSecretStore, secrets)),
+        ),
+      ),
+    );
+
+  const withSecretStore: CloudCliStorage["Service"]["withSecretStore"] = (use) =>
+    runWithAdmittedStore(use);
+
+  const withExistingSecretStore: CloudCliStorage["Service"]["withExistingSecretStore"] = (use) =>
+    Effect.suspend(() => {
+      const stateStatus = SecretStoreAdmission.probeStateDirectoryStatus(config.stateDir);
+      if (stateStatus === "absent") {
+        return use.pipe(
+          Effect.provideService(ServerSecretStore.ServerSecretStore, absentReadOnlySecretStore),
+        );
+      }
+      if (stateStatus === "not_directory") {
+        return Effect.fail(
+          new SecretStoreAdmission.SecretStoreAdmissionError({
+            reason: "unsafe_layout",
+            baseDir: config.baseDir,
+            stateDir: config.stateDir,
+          }),
+        );
+      }
+      if (stateStatus === "error") {
+        return Effect.fail(
+          new SecretStoreAdmission.SecretStoreAdmissionError({
+            reason: "lock_io",
+            baseDir: config.baseDir,
+            stateDir: config.stateDir,
+          }),
+        );
+      }
+      return runWithAdmittedStore(use);
+    });
+
+  const readEnvironmentId: CloudCliStorage["Service"]["readEnvironmentId"] = Effect.gen(
+    function* () {
+      const stateStatus = SecretStoreAdmission.probeStateDirectoryStatus(config.stateDir);
+      if (stateStatus === "not_directory") {
+        return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
+          reason: "unsafe_layout",
+          baseDir: config.baseDir,
+          stateDir: config.stateDir,
+        });
+      }
+      if (stateStatus === "error") {
+        return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
+          reason: "lock_io",
+          baseDir: config.baseDir,
+          stateDir: config.stateDir,
+        });
+      }
+      if (stateStatus === "absent") {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* ServerConfig.ensureMinimalStateDirectory(config.stateDir).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new SecretStoreAdmission.SecretStoreAdmissionError({
+                    reason: "unsafe_layout",
+                    baseDir: config.baseDir,
+                    stateDir: config.stateDir,
+                    cause,
+                  }),
+              ),
+            );
+            yield* ServerOwnership.holdServerOwnershipLock(config.serverRuntimeStatePath).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new SecretStoreAdmission.SecretStoreAdmissionError({
+                    reason: cause._tag === "ServerAlreadyRunningError" ? "busy" : "lock_io",
+                    baseDir: config.baseDir,
+                    stateDir: config.stateDir,
+                    cause,
+                  }),
+              ),
+            );
+            yield* SecretStoreAdmission.acquireLayoutAdmission({
+              baseDir: config.baseDir,
+              stateDir: config.stateDir,
+              mode: "shared",
+              busyTimeoutMs: 0,
+              createIfMissing: true,
+            });
+          }),
+        );
+      }
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* SecretStoreAdmission.acquireLayoutAdmission({
+            baseDir: config.baseDir,
+            stateDir: config.stateDir,
+            mode: "shared",
+            busyTimeoutMs: 0,
+            createIfMissing: stateStatus !== "absent",
+          });
+          return yield* ServerEnvironment.ServerEnvironmentIdentity.pipe(
+            Effect.flatMap((identity) => identity.getEnvironmentId),
+            Effect.provide(ServerEnvironment.layerIdentity.pipe(Layer.provide(baseServices))),
+          );
+        }),
+      );
+    },
+  ).pipe(Effect.provide(baseServices));
+
+  const withLiveServerClient: CloudCliStorage["Service"]["withLiveServerClient"] = Effect.fn(
+    "cloud.cli.with_live_server_client",
+  )(function* (origin, scopes, use) {
+    return yield* Effect.gen(function* () {
+      const client = yield* RunningServer.serverClient(origin, scopes);
+      return yield* use(client);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(EnvironmentAuth.layerLiveRuntime.pipe(Layer.provide(baseServices))),
+    );
+  });
+
+  return CloudCliStorage.of({
+    withSecretStore,
+    withExistingSecretStore,
+    readEnvironmentId,
+    withLiveServerClient,
+  });
+});
+
+export const makeCloudCliStorageLayer = (config: ServerConfig.ServerConfig["Service"]) =>
+  Layer.effect(CloudCliStorage, makeCloudCliStorage(config));
 
 const jsonFlag = Flag.Boolean("json").pipe(
   Flag.withDescription("Emit JSON instead of human-readable output."),
@@ -307,6 +535,7 @@ type LiveCloudActionResult =
 
 const runLiveCloudUnlink = Effect.fn("cloud.cli.run_live_unlink")(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const storage = yield* CloudCliStorage;
   const runtimeState = yield* readPersistedServerRuntimeState(config.serverRuntimeStatePath);
   if (Option.isNone(runtimeState)) {
     return { status: "not-running" } satisfies LiveCloudActionResult;
@@ -317,15 +546,18 @@ const runLiveCloudUnlink = Effect.fn("cloud.cli.run_live_unlink")(function* () {
   }
 
   const result = yield* Effect.exit(
-    RunningServer.serverClient(runtimeState.value.origin, [AuthRelayWriteScope]).pipe(
-      Effect.flatMap((client) => client.connect.unlink({ headers: {} })),
-      Effect.timeout(CLOUD_CLI_LIVE_SERVER_TIMEOUT),
-      Effect.scoped,
+    storage.withLiveServerClient(runtimeState.value.origin, [AuthRelayWriteScope], (client) =>
+      client.connect.unlink({ headers: {} }).pipe(Effect.timeout(CLOUD_CLI_LIVE_SERVER_TIMEOUT)),
     ),
   );
-  return Exit.isSuccess(result)
-    ? ({ status: "succeeded" } satisfies LiveCloudActionResult)
-    : ({ status: "failed", cause: result.cause } satisfies LiveCloudActionResult);
+  if (Exit.isSuccess(result)) {
+    return { status: "succeeded" } satisfies LiveCloudActionResult;
+  }
+  const failure = Cause.findErrorOption(result.cause);
+  if (Option.isSome(failure) && SecretStoreAdmission.isSecretStoreAdmissionError(failure.value)) {
+    return yield* failure.value;
+  }
+  return { status: "failed", cause: result.cause } satisfies LiveCloudActionResult;
 });
 
 // One check probes the endpoint, the tunnel edge, and Tailscale, each with its own timeout.
@@ -333,17 +565,30 @@ const CLOUD_CLI_REACHABILITY_TIMEOUT = Duration.seconds(30);
 const CLOUD_CLI_REACHABILITY_WAIT = Duration.seconds(60);
 const CLOUD_CLI_REACHABILITY_RETRY = Duration.seconds(5);
 
-/** Asks the running server to check T3 Connect now. `null` when no server answers. */
+/** Asks the running server to check T3 Connect now. `null` when no server answers; admission errors propagate. */
 const checkLiveReachability = Effect.fn("cloud.cli.check_live_reachability")(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const storage = yield* CloudCliStorage;
   const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
   if (Option.isNone(runtimeState)) return null;
-  return yield* RunningServer.serverClient(runtimeState.value.origin, [AuthRelayReadScope]).pipe(
-    Effect.flatMap((client) => client.connect.checkReachability({ headers: {} })),
-    Effect.timeout(CLOUD_CLI_REACHABILITY_TIMEOUT),
-    Effect.scoped,
-    Effect.orElseSucceed(() => null),
+  const result = yield* Effect.exit(
+    storage.withLiveServerClient(runtimeState.value.origin, [AuthRelayReadScope], (client) =>
+      client.connect
+        .checkReachability({ headers: {} })
+        .pipe(Effect.timeout(CLOUD_CLI_REACHABILITY_TIMEOUT)),
+    ),
   );
+  if (Exit.isSuccess(result)) {
+    return result.value;
+  }
+  const failure = Cause.findErrorOption(result.cause);
+  if (Option.isSome(failure) && SecretStoreAdmission.isSecretStoreAdmissionError(failure.value)) {
+    return yield* failure.value;
+  }
+  if (Cause.hasInterrupts(result.cause)) {
+    return yield* Effect.interrupt;
+  }
+  return null;
 });
 
 function formatAlertBox(text: string): string {
@@ -364,31 +609,36 @@ function formatAlertBox(text: string): string {
  * Waits for the server that `t3 connect` just started to prove other devices
  * can reach it, so a broken tunnel fails setup instead of looking green.
  */
-export const waitForReachability = Effect.fn("cloud.cli.wait_for_reachability")(function* () {
-  yield* Console.log("Checking T3 Connect...");
-  const deadline =
-    (yield* Clock.currentTimeMillis) + Duration.toMillis(CLOUD_CLI_REACHABILITY_WAIT);
-  let last: EnvironmentConnectReachability | null = null;
-  while (true) {
-    last = (yield* checkLiveReachability()) ?? last;
-    if (last?.status === "reachable") {
-      yield* Console.log("✓ T3 Connect is reachable.");
-      return;
+export const waitForReachability = Effect.fn("cloud.cli.wait_for_reachability")(
+  function* (options?: { readonly onBeforeRetrySleep?: Effect.Effect<void> }) {
+    yield* Console.log("Checking T3 Connect...");
+    const deadline =
+      (yield* Clock.currentTimeMillis) + Duration.toMillis(CLOUD_CLI_REACHABILITY_WAIT);
+    let last: EnvironmentConnectReachability | null = null;
+    while (true) {
+      last = (yield* checkLiveReachability()) ?? last;
+      if (last?.status === "reachable") {
+        yield* Console.log("✓ T3 Connect is reachable.");
+        return;
+      }
+      if ((yield* Clock.currentTimeMillis) >= deadline) break;
+      if (options?.onBeforeRetrySleep !== undefined) {
+        yield* options.onBeforeRetrySleep;
+      }
+      yield* Effect.sleep(CLOUD_CLI_REACHABILITY_RETRY);
     }
-    if ((yield* Clock.currentTimeMillis) >= deadline) break;
-    yield* Effect.sleep(CLOUD_CLI_REACHABILITY_RETRY);
-  }
-  yield* Console.error(
-    formatAlertBox(
-      last === null
-        ? "✕ Could not check T3 Connect\n  The T3 server on this machine did not answer.\n  Fix: run `t3 service status`, then `t3 connect status`."
-        : formatReachabilityFailure(last),
-    ),
-  );
-  yield* Effect.sync(() => {
-    process.exitCode = 1;
-  });
-});
+    yield* Console.error(
+      formatAlertBox(
+        last === null
+          ? "✕ Could not check T3 Connect\n  The T3 server on this machine did not answer.\n  Fix: run `t3 service status`, then `t3 connect status`."
+          : formatReachabilityFailure(last),
+      ),
+    );
+    yield* Effect.sync(() => {
+      process.exitCode = 1;
+    });
+  },
+);
 
 type RelayUnlinkResult =
   | { readonly status: "not-authenticated" }
@@ -412,13 +662,13 @@ const logCloudDisconnectFailure = (
 
 const unlinkRelayEnvironment = Effect.fn("cloud.cli.unlink_relay_environment")(function* () {
   const tokens = yield* CliTokenManager.CloudCliTokenManager;
+  const storage = yield* CloudCliStorage;
   const token = yield* tokens.getExisting;
   if (Option.isNone(token)) {
     return { status: "not-authenticated" } satisfies RelayUnlinkResult;
   }
 
-  const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
-  const environmentId = yield* environment.getEnvironmentId;
+  const environmentId = yield* storage.readEnvironmentId;
   const relayUrl = yield* relayUrlConfig;
   const httpClient = yield* HttpClient.HttpClient;
   const response = yield* HttpClientRequest.delete(
@@ -489,10 +739,20 @@ const reportCloudDisconnectResults = Effect.fn("cloud.cli.report_disconnect_resu
 export const disconnectCloud = Effect.fn("cloud.cli.disconnect")(function* (options: {
   readonly clearAuthorization: boolean;
 }) {
-  yield* CliState.setCliDesiredCloudLink(false);
+  const storage = yield* CloudCliStorage;
+  yield* storage.withExistingSecretStore(CliState.setCliDesiredCloudLink(false));
   const liveResult = yield* runLiveCloudUnlink();
   const relayResult = yield* Effect.exit(unlinkRelayEnvironment());
-  yield* CliState.clearPersistedCloudLink;
+  if (Exit.isFailure(relayResult)) {
+    const relayErr = Cause.findErrorOption(relayResult.cause);
+    if (
+      Option.isSome(relayErr) &&
+      SecretStoreAdmission.isSecretStoreAdmissionError(relayErr.value)
+    ) {
+      return yield* relayErr.value;
+    }
+  }
+  yield* storage.withExistingSecretStore(CliState.clearPersistedCloudLink);
 
   if (options.clearAuthorization) {
     const tokens = yield* CliTokenManager.CloudCliTokenManager;
@@ -518,10 +778,9 @@ export const runCloudCommand = Effect.fn("cloud.cli.run_cloud_command")(function
   run: Effect.Effect<
     A,
     E,
-    | ServerSecretStore.ServerSecretStore
+    | CloudCliStorage
     | CliTokenManager.CloudCliTokenManager
     | RelayClient.RelayClient
-    | EnvironmentAuth.EnvironmentAuth
     | BootService.BootService
     | SecureRandom.SecureRandom
     | FileSystem.FileSystem
@@ -529,7 +788,6 @@ export const runCloudCommand = Effect.fn("cloud.cli.run_cloud_command")(function
     | HttpClient.HttpClient
     | Prompt.Environment
     | ServerConfig.ServerConfig
-    | ServerEnvironment.ServerEnvironmentIdentity
     | ManagedPolicy.ManagedPolicy
   >,
   options?: {
@@ -539,16 +797,26 @@ export const runCloudCommand = Effect.fn("cloud.cli.run_cloud_command")(function
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, options);
   const minimumLogLevel = options?.quietLogs ? "Error" : config.logLevel;
+  const layerStorage = makeCloudCliStorageLayer(config);
+  const layerTokenManager = Layer.unwrap(
+    Effect.gen(function* () {
+      const storage = yield* CloudCliStorage;
+      return CliTokenManager.layerWithSecretStoreRunner({
+        withSecretStore: (use) =>
+          storage.withSecretStore(ServerSecretStore.ServerSecretStore.pipe(Effect.flatMap(use))),
+        withExistingSecretStore: (use) =>
+          storage.withExistingSecretStore(
+            ServerSecretStore.ServerSecretStore.pipe(Effect.flatMap(use)),
+          ),
+      });
+    }),
+  ).pipe(Layer.provide(ExternalLauncher.layer));
   const layerRuntime = Layer.mergeAll(
-    ServerSecretStore.layer,
-    CliTokenManager.layer.pipe(
-      Layer.provide(ServerSecretStore.layer),
-      Layer.provide(ExternalLauncher.layer),
-    ),
+    layerStorage,
+    layerTokenManager.pipe(Layer.provide(layerStorage)),
     RelayClient.layerCloudflared({ baseDir: config.baseDir }),
-    EnvironmentAuth.layerRuntime,
     CliService.layer(config),
-    RelayTracing.layerHeadlessRelayClient.pipe(Layer.provide(ManagedPolicy.layer)),
+    RelayTracing.layerHeadlessRelayClient.pipe(Layer.provideMerge(ManagedPolicy.layer)),
   ).pipe(
     Layer.provideMerge(FetchHttpClient.layer),
     Layer.provideMerge(ServerConfig.layer(config)),
@@ -600,13 +868,20 @@ const linkEnvironmentForConnect = Effect.fn("cloud.cli.link_environment")(functi
   }
 
   const identity = yield* authorizeCli(options);
-  yield* CliState.setCliDesiredCloudLink(true, publishOnly ? "publish_only" : "managed");
-  if (yield* CliState.dropRevokedCloudLink) {
+  const storage = yield* CloudCliStorage;
+  const replacedRevoked = yield* storage.withSecretStore(
+    Effect.gen(function* () {
+      yield* CliState.setCliDesiredCloudLink(true, publishOnly ? "publish_only" : "managed");
+      const dropped = yield* CliState.dropRevokedCloudLink;
+      if (publishOnly) {
+        const secrets = yield* ServerSecretStore.ServerSecretStore;
+        yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, stringToBytes("true"));
+      }
+      return dropped;
+    }),
+  );
+  if (replacedRevoked) {
     yield* Console.log("Replacing the link T3 Connect revoked.");
-  }
-  if (publishOnly) {
-    const secrets = yield* ServerSecretStore.ServerSecretStore;
-    yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, stringToBytes("true"));
   }
   return { identity } as const;
 });
@@ -672,54 +947,71 @@ const connectStatusCommand = Command.make("status", {
     runCloudCommand(
       flags,
       Effect.gen(function* () {
-        const secrets = yield* ServerSecretStore.ServerSecretStore;
+        const storage = yield* CloudCliStorage;
         const relayClient = yield* RelayClient.RelayClient;
         const tokens = yield* CliTokenManager.CloudCliTokenManager;
-        const [
-          cliDesired,
-          managedTunnel,
-          cliAuthenticated,
-          relayCredential,
-          cloudUserId,
-          relayUrl,
-          publishAgentActivity,
-          revoked,
-          executable,
-          linkMode,
-        ] = yield* Effect.all(
-          [
-            CliState.readCliDesiredCloudLink,
-            secrets.get(CLOUD_ENDPOINT_RUNTIME_CONFIG),
-            tokens.hasCredential,
-            secrets.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
-            secrets.get(CLOUD_LINKED_USER_ID),
-            secrets.get(RELAY_URL_SECRET),
-            secrets.get(PUBLISH_AGENT_ACTIVITY_SECRET),
-            secrets.get(CLOUD_LINK_REVOKED),
-            relayClient.resolve,
-            CliState.readCliDesiredLinkMode,
-          ],
-          { concurrency: "unbounded" },
+        const executable = yield* relayClient.resolve;
+        const local = yield* storage.withExistingSecretStore(
+          Effect.gen(function* () {
+            const secrets = yield* ServerSecretStore.ServerSecretStore;
+            const [
+              cliDesired,
+              managedTunnel,
+              relayCredential,
+              cloudUserId,
+              relayUrl,
+              publishAgentActivity,
+              revoked,
+              linkMode,
+            ] = yield* Effect.all(
+              [
+                CliState.readCliDesiredCloudLink,
+                secrets.get(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+                secrets.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+                secrets.get(CLOUD_LINKED_USER_ID),
+                secrets.get(RELAY_URL_SECRET),
+                secrets.get(PUBLISH_AGENT_ACTIVITY_SECRET),
+                secrets.get(CLOUD_LINK_REVOKED),
+                CliState.readCliDesiredLinkMode,
+              ],
+              { concurrency: "unbounded" },
+            );
+            return {
+              cliDesired,
+              managedTunnel,
+              relayCredential,
+              cloudUserId,
+              relayUrl,
+              publishAgentActivity,
+              revoked,
+              linkMode,
+            };
+          }),
         );
+        const cliAuthenticated = yield* tokens.hasCredential;
         // A link made in the desktop, web, or mobile app saves the tunnel config but no CLI marker.
-        const desired = cliDesired || Option.isSome(managedTunnel);
+        const desired = local.cliDesired || Option.isSome(local.managedTunnel);
         // Such a link authorizes the environment with its relay credential, not a CLI sign-in.
-        const authenticated = cliAuthenticated || Option.isSome(relayCredential);
+        const authenticated = cliAuthenticated || Option.isSome(local.relayCredential);
         // A publish-only link has no tunnel for other devices to reach.
         const reachability =
-          desired && linkMode === "managed" ? yield* checkLiveReachability() : null;
+          desired && local.linkMode === "managed" ? yield* checkLiveReachability() : null;
         const status: CloudCliStatus = {
           desired,
           authenticated,
-          linked: Option.isSome(cloudUserId),
-          revoked: Option.isSome(cloudUserId) && Option.isSome(revoked),
-          cloudUserId: Option.isSome(cloudUserId) ? bytesToString(cloudUserId.value) : null,
-          relayUrl: Option.isSome(relayUrl) ? bytesToString(relayUrl.value) : null,
+          linked: Option.isSome(local.cloudUserId),
+          revoked: Option.isSome(local.cloudUserId) && Option.isSome(local.revoked),
+          cloudUserId: Option.isSome(local.cloudUserId)
+            ? bytesToString(local.cloudUserId.value)
+            : null,
+          relayUrl: Option.isSome(local.relayUrl) ? bytesToString(local.relayUrl.value) : null,
           publishAgentActivity: isAgentActivityPublishingEnabledValue(
-            Option.isSome(publishAgentActivity) ? bytesToString(publishAgentActivity.value) : null,
+            Option.isSome(local.publishAgentActivity)
+              ? bytesToString(local.publishAgentActivity.value)
+              : null,
           ),
           relayClient: executable,
-          linkMode,
+          linkMode: local.linkMode,
           reachability,
         };
         const commands = {
@@ -749,47 +1041,63 @@ const connectPublishCommand = Command.make("publish", {
     runCloudCommand(
       flags,
       Effect.gen(function* () {
-        const secrets = yield* ServerSecretStore.ServerSecretStore;
+        const storage = yield* CloudCliStorage;
         const tokens = yield* CliTokenManager.CloudCliTokenManager;
         const enabled = !flags.disable;
         if (enabled) yield* requireConnectAllowed;
-        yield* secrets.set(
-          PUBLISH_AGENT_ACTIVITY_SECRET,
-          stringToBytes(enabled ? "true" : "false"),
-        );
         if (!enabled) {
-          // Cancel unprovisioned publish-only links too, or the next start will recreate them.
-          // Managed links also serve the tunnel and must survive.
-          const linkedNow = Option.isSome(yield* secrets.get(CLOUD_LINKED_USER_ID));
-          if (!linkedNow && (yield* CliState.readCliDesiredLinkMode) === "publish_only") {
-            yield* CliState.setCliDesiredCloudLink(false);
+          const cancelledPending = yield* storage.withSecretStore(
+            Effect.gen(function* () {
+              const secrets = yield* ServerSecretStore.ServerSecretStore;
+              yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, stringToBytes("false"));
+              // Cancel unprovisioned publish-only links too, or the next start will recreate them.
+              // Managed links also serve the tunnel and must survive.
+              const linkedNow = Option.isSome(yield* secrets.get(CLOUD_LINKED_USER_ID));
+              if (!linkedNow && (yield* CliState.readCliDesiredLinkMode) === "publish_only") {
+                yield* CliState.setCliDesiredCloudLink(false);
+                return true;
+              }
+              return false;
+            }),
+          );
+          if (cancelledPending) {
             yield* Console.log("Cancelled the pending publish-only T3 Connect link.");
           }
           yield* Console.log("Publishing agent activity disabled.");
           return;
         }
 
+        const hasCredential = yield* tokens.hasCredential;
+        const publishState = yield* storage.withSecretStore(
+          Effect.gen(function* () {
+            const secrets = yield* ServerSecretStore.ServerSecretStore;
+            yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, stringToBytes("true"));
+            const linked = Option.isSome(yield* secrets.get(CLOUD_LINKED_USER_ID));
+            if (linked) return "linked" as const;
+            if (!hasCredential) return "needs_login" as const;
+            // A desired managed link already covers publishing and must not be downgraded.
+            if (yield* CliState.readCliDesiredCloudLink) return "already_pending" as const;
+            yield* CliState.setCliDesiredCloudLink(true, "publish_only");
+            return "created_publish_only" as const;
+          }),
+        );
         yield* Console.log("Publishing agent activity enabled.");
-        const linked = Option.isSome(yield* secrets.get(CLOUD_LINKED_USER_ID));
-        if (linked) {
+        if (publishState === "linked") {
           return;
         }
-
-        if (!(yield* tokens.hasCredential)) {
+        if (publishState === "needs_login") {
           const loginCommand = yield* resolveHostCliHint("connect login", flags.baseDir);
           yield* Console.log(
             `Run \`${loginCommand}\` first so this environment can be authorized to publish.`,
           );
           return;
         }
-        // A desired managed link already covers publishing and must not be downgraded.
-        if (yield* CliState.readCliDesiredCloudLink) {
+        if (publishState === "already_pending") {
           yield* Console.log(
             "A T3 Connect link is already pending. Start T3 to finish provisioning it; publishing starts once it links.",
           );
           return;
         }
-        yield* CliState.setCliDesiredCloudLink(true, "publish_only");
         yield* Console.log(
           "Restart T3 to finish authorizing this environment to publish (no managed tunnel is created).",
         );

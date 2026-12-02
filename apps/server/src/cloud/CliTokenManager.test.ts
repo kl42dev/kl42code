@@ -14,6 +14,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
@@ -342,6 +343,57 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         assert.instanceOf(result, CliTokenManager.CloudCliAuthorizationDeniedError);
         assert.lengthOf(tokenRequests(server.requests), 1);
       }),
+    );
+
+    it.effect(
+      "layerWithSecretStoreRunner propagates SecretStoreAdmissionError without triggering interactive login or returning none",
+      () =>
+        Effect.gen(function* () {
+          const admissionError = new SecretStoreAdmission.SecretStoreAdmissionError({
+            reason: "restore_journal",
+            baseDir: "/disposable/base",
+            stateDir: "/disposable/base/userdata",
+          });
+          let launchBrowserCalls = 0;
+          const managerLayer = CliTokenManager.layerWithSecretStoreRunner({
+            withSecretStore: () => Effect.fail(admissionError),
+            withExistingSecretStore: () => Effect.fail(admissionError),
+          }).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(
+                  HttpClient.HttpClient,
+                  HttpClient.make(() => Effect.die("HTTP must not run on admission refusal")),
+                ),
+                Layer.mock(ExternalLauncher.ExternalLauncher)({
+                  launchBrowser: () =>
+                    Effect.sync(() => {
+                      launchBrowserCalls += 1;
+                    }),
+                }),
+                NodeServices.layer,
+                NodeCrypto.layer,
+              ),
+            ),
+            Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromEnv({ env: TEST_ENV }))),
+          );
+
+          yield* Effect.gen(function* () {
+            const manager = yield* CliTokenManager.CloudCliTokenManager;
+            const getErr = yield* manager.get.pipe(Effect.flip);
+            const existingErr = yield* manager.getExisting.pipe(Effect.flip);
+            const hasErr = yield* manager.hasCredential.pipe(Effect.flip);
+            const storeErr = yield* manager
+              .store({ accessToken: "a", refreshToken: "r", expiresAtEpochMs: 9999999999999 })
+              .pipe(Effect.flip);
+            const clearErr = yield* manager.clear.pipe(Effect.flip);
+            for (const err of [getErr, existingErr, hasErr, storeErr, clearErr]) {
+              assert.equal(err._tag, "SecretStoreAdmissionError");
+            }
+          }).pipe(Effect.provide(managerLayer));
+
+          assert.equal(launchBrowserCalls, 0);
+        }),
     );
   },
 );
