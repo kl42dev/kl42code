@@ -42,13 +42,52 @@ function buildConflictPathspecQueries(
   return queries;
 }
 
+function ownershipSkillGitEnv(
+  git: SkillGitLocation,
+  nullDevice: string,
+  indexFile?: string,
+): NodeJS.ProcessEnv {
+  return {
+    ...hardenedSkillGitEnv(git, indexFile),
+    GIT_CONFIG_GLOBAL: nullDevice,
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+}
+
+function runOwnershipSkillGit(
+  vcs: VcsProcess["Service"],
+  nullDevice: string,
+  git: SkillGitLocation,
+  options: {
+    readonly operation: string;
+    readonly args: ReadonlyArray<string>;
+    readonly indexFile?: string;
+    readonly allowNonZeroExit?: boolean;
+    readonly maxOutputBytes: number;
+  },
+) {
+  return vcs
+    .run({
+      operation: options.operation,
+      command: "git",
+      cwd: git.repoRoot,
+      args: [...hardenedSkillGitArgs(git, nullDevice), ...options.args],
+      env: ownershipSkillGitEnv(git, nullDevice, options.indexFile),
+      ...(options.allowNonZeroExit ? { allowNonZeroExit: true } : {}),
+      timeoutMs: SKILL_GIT_READ_TIMEOUT_MS,
+      maxOutputBytes: options.maxOutputBytes,
+      outputMode: "error",
+    })
+    .pipe(Effect.mapError(() => "unreadable" as const));
+}
+
 export const makeReadSkillGitIndex = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
   const vcs = yield* VcsProcess;
   return Effect.fn("SkillMutationTarget.readGitIndex")(function* (
-    git: { readonly repoRoot: string; readonly gitDir: string; readonly commonDir: string },
+    git: SkillGitLocation,
     relative: string,
   ) {
     const segments = splitValidatedRelativePath(relative);
@@ -68,41 +107,12 @@ export const makeReadSkillGitIndex = Effect.gen(function* () {
     const chunks: Array<string> = [];
     let totalBytes = 0;
     for (const pathspecs of queries) {
-      const result = yield* vcs
-        .run({
-          operation: "SkillMutationTarget.readGitIndex",
-          command: "git",
-          cwd: git.repoRoot,
-          args: [
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            `core.hooksPath=${nullDevice}`,
-            `--git-dir=${git.gitDir}`,
-            `--work-tree=${git.repoRoot}`,
-            "ls-files",
-            "--stage",
-            "-z",
-            "--",
-            ...pathspecs,
-          ],
-          env: {
-            GIT_INDEX_FILE: index,
-            GIT_COMMON_DIR: git.commonDir,
-            GIT_OPTIONAL_LOCKS: "0",
-            GIT_NO_LAZY_FETCH: "1",
-            GIT_CONFIG_GLOBAL: nullDevice,
-            GIT_CONFIG_NOSYSTEM: "1",
-            GIT_LITERAL_PATHSPECS: undefined,
-            GIT_GLOB_PATHSPECS: undefined,
-            GIT_NOGLOB_PATHSPECS: undefined,
-            GIT_ICASE_PATHSPECS: undefined,
-          },
-          timeoutMs: 5_000,
-          maxOutputBytes: SKILL_GIT_SLOT_MAX_OUTPUT_BYTES,
-          outputMode: "error",
-        })
-        .pipe(Effect.mapError(() => "unreadable" as const));
+      const result = yield* runOwnershipSkillGit(vcs, nullDevice, git, {
+        operation: "SkillMutationTarget.readGitIndex",
+        args: ["ls-files", "--stage", "-z", "--", ...pathspecs],
+        indexFile: index,
+        maxOutputBytes: SKILL_GIT_SLOT_MAX_OUTPUT_BYTES,
+      });
       if (result.stdoutInvalidUtf8 || result.stdoutTruncated)
         return yield* Effect.fail("unreadable" as const);
       if (result.stdout !== "" && !result.stdout.endsWith("\0"))
@@ -125,40 +135,13 @@ export const makeReadSkillGitHead = Effect.gen(function* () {
   ) {
     const segments = splitValidatedRelativePath(relative);
     if (segments === null) return yield* Effect.fail("unreadable" as const);
-    const isolatedArgs = [
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      `core.hooksPath=${nullDevice}`,
-      `--git-dir=${git.gitDir}`,
-      `--work-tree=${git.repoRoot}`,
-    ];
-    const isolatedEnv: NodeJS.ProcessEnv = {
-      GIT_COMMON_DIR: git.commonDir,
-      GIT_OPTIONAL_LOCKS: "0",
-      GIT_NO_LAZY_FETCH: "1",
-      GIT_CONFIG_GLOBAL: nullDevice,
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_EXTERNAL_DIFF: undefined,
-      GIT_LITERAL_PATHSPECS: undefined,
-      GIT_GLOB_PATHSPECS: undefined,
-      GIT_NOGLOB_PATHSPECS: undefined,
-      GIT_ICASE_PATHSPECS: undefined,
-    };
     const runIsolated = (args: ReadonlyArray<string>) =>
-      vcs
-        .run({
-          operation: "SkillMutationTarget.readGitHead",
-          command: "git",
-          cwd: git.repoRoot,
-          args: [...isolatedArgs, ...args],
-          env: isolatedEnv,
-          allowNonZeroExit: true,
-          timeoutMs: 5_000,
-          maxOutputBytes: SKILL_GIT_SLOT_MAX_OUTPUT_BYTES,
-          outputMode: "error",
-        })
-        .pipe(Effect.mapError(() => "unreadable" as const));
+      runOwnershipSkillGit(vcs, nullDevice, git, {
+        operation: "SkillMutationTarget.readGitHead",
+        args,
+        allowNonZeroExit: true,
+        maxOutputBytes: SKILL_GIT_SLOT_MAX_OUTPUT_BYTES,
+      });
 
     const headTreeResult = yield* runIsolated(["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]);
     if (headTreeResult.stdoutInvalidUtf8 || headTreeResult.stdoutTruncated) {
@@ -226,25 +209,12 @@ export const makeReadSkillGitCoreSymlinks = Effect.gen(function* () {
   const nullDevice = platform === "win32" ? "NUL" : "/dev/null";
   const vcs = yield* VcsProcess;
   return Effect.fn("SkillMutationTarget.readGitCoreSymlinks")(function* (git: SkillGitLocation) {
-    const result = yield* vcs
-      .run({
-        operation: "SkillMutationTarget.readGitCoreSymlinks",
-        command: "git",
-        cwd: git.repoRoot,
-        args: [
-          ...hardenedSkillGitArgs(git, nullDevice),
-          "config",
-          "--type=bool",
-          "--get",
-          "core.symlinks",
-        ],
-        allowNonZeroExit: true,
-        env: hardenedSkillGitEnv(git),
-        timeoutMs: SKILL_GIT_READ_TIMEOUT_MS,
-        maxOutputBytes: 1024,
-        outputMode: "error",
-      })
-      .pipe(Effect.mapError(() => "unreadable" as const));
+    const result = yield* runOwnershipSkillGit(vcs, nullDevice, git, {
+      operation: "SkillMutationTarget.readGitCoreSymlinks",
+      args: ["config", "--local", "--no-includes", "--type=bool", "--get", "core.symlinks"],
+      allowNonZeroExit: true,
+      maxOutputBytes: 1024,
+    });
     if (result.stdoutInvalidUtf8 || result.stdoutTruncated) {
       return yield* Effect.fail("unreadable" as const);
     }

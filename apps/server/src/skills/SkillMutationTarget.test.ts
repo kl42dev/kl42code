@@ -67,6 +67,23 @@ const expectRefusal = Effect.fn(function* (
   assert.strictEqual(result._tag === "Failure" ? result.failure.reason : "accepted", reason);
 });
 
+function overrideProcessEnv(overrides: Record<string, string>): () => void {
+  const saved = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(overrides)) {
+    saved.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  return () => {
+    for (const [key, previous] of saved) {
+      if (previous === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = previous;
+      }
+    }
+  };
+}
+
 const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessInput) => void) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1277,6 +1294,120 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
                 targetIdentity: initial.targetIdentity,
               }),
               "target-unavailable",
+            );
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "isolates ownership Git reads from global config and includes while scrubbing ambient config and protocols",
+    () =>
+      Effect.gen(function* () {
+        const gitCalls: VcsProcess.VcsProcessInput[] = [];
+        const fx = yield* fixture((input) => gitCalls.push(input));
+        yield* fx.init(fx.repo);
+        yield* fx.fs.remove(fx.path.join(fx.repo, ".agents"), { recursive: true });
+
+        // Ensure no local core.symlinks key exists in .git/config, and attach an external include setting core.symlinks=false.
+        NodeChildProcess.spawnSync("git", [
+          "-C",
+          fx.repo,
+          "config",
+          "--local",
+          "--unset-all",
+          "core.symlinks",
+        ]);
+        const globalConfigPath = fx.path.join(fx.root, "global.gitconfig");
+        const includedConfigPath = fx.path.join(fx.root, "included.gitconfig");
+        yield* fx.fs.writeFileString(globalConfigPath, "[core]\n\tsymlinks = false\n");
+        yield* fx.fs.writeFileString(includedConfigPath, "[core]\n\tsymlinks = false\n");
+        git(fx.repo, "config", "--local", "include.path", includedConfigPath);
+
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            overrideProcessEnv({
+              GIT_CONFIG_GLOBAL: globalConfigPath,
+              GIT_CONFIG_PARAMETERS: "'core.symlinks=false'",
+            }),
+          ),
+          (restore) => Effect.sync(restore),
+        );
+
+        const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            gitCalls.length = 0;
+
+            const isolated = yield* proofs.proveSetup(SESSION, REGISTERED, { includeClaude: true });
+            assert.deepStrictEqual(isolated.claude?.git, {
+              kind: "checked",
+              coreSymlinks: true,
+              indexStatus: "absent",
+              headPresent: false,
+            });
+
+            const ownershipCalls = gitCalls.filter((call) =>
+              call.operation.startsWith("SkillMutationTarget.readGit"),
+            );
+            assert.isAtLeast(ownershipCalls.length, 3);
+            for (const call of ownershipCalls) {
+              assert.isTrue(
+                call.args.includes("core.fsmonitor=false"),
+                `${call.operation} disables fsmonitor`,
+              );
+              assert.isTrue(
+                call.args.includes(`core.hooksPath=${nullDevice}`),
+                `${call.operation} disables hooks`,
+              );
+              assert.isTrue(
+                call.args.includes("core.pager=cat"),
+                `${call.operation} disables pager`,
+              );
+              assert.strictEqual(call.env?.GIT_CONFIG_GLOBAL, nullDevice, call.operation);
+              assert.strictEqual(call.env?.GIT_CONFIG_NOSYSTEM, "1", call.operation);
+              assert.strictEqual(call.env?.GIT_OPTIONAL_LOCKS, "0", call.operation);
+              assert.strictEqual(call.env?.GIT_NO_LAZY_FETCH, "1", call.operation);
+              assert.strictEqual(call.env?.GIT_ALLOW_PROTOCOL, "", call.operation);
+              assert.strictEqual(call.env?.GIT_TERMINAL_PROMPT, "0", call.operation);
+              assert.strictEqual(call.env?.GIT_PAGER, "cat", call.operation);
+              assert.strictEqual(call.env?.PAGER, "cat", call.operation);
+              assert.isTrue(
+                "GIT_CONFIG" in (call.env ?? {}) && call.env?.GIT_CONFIG === undefined,
+                `${call.operation} scrubs GIT_CONFIG`,
+              );
+              assert.isTrue(
+                "GIT_CONFIG_PARAMETERS" in (call.env ?? {}) &&
+                  call.env?.GIT_CONFIG_PARAMETERS === undefined,
+                `${call.operation} scrubs GIT_CONFIG_PARAMETERS`,
+              );
+              assert.isTrue(
+                "GIT_CONFIG_COUNT" in (call.env ?? {}) && call.env?.GIT_CONFIG_COUNT === undefined,
+                `${call.operation} scrubs GIT_CONFIG_COUNT`,
+              );
+              assert.isTrue(
+                "GIT_EXTERNAL_DIFF" in (call.env ?? {}) &&
+                  call.env?.GIT_EXTERNAL_DIFF === undefined,
+                `${call.operation} scrubs GIT_EXTERNAL_DIFF`,
+              );
+            }
+
+            const coreSymlinksCall = ownershipCalls.find(
+              (call) => call.operation === "SkillMutationTarget.readGitCoreSymlinks",
+            );
+            assert.isDefined(coreSymlinksCall);
+            assert.isTrue(coreSymlinksCall?.args.includes("--local"));
+            assert.isTrue(coreSymlinksCall?.args.includes("--no-includes"));
+
+            // Local core.symlinks = false is still honored.
+            git(fx.repo, "config", "--local", "core.symlinks", "false");
+            const localFalse = yield* proofs.proveSetup(SESSION, REGISTERED, {
+              includeClaude: true,
+            });
+            assert.strictEqual(
+              localFalse.claude?.git.kind === "checked" ? localFalse.claude.git.coreSymlinks : null,
+              false,
             );
           }),
         );
