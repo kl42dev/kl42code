@@ -341,4 +341,6 @@ The environment procedure was checked with the source CLI on macOS. Windows,
 the packaged single-file executable, and restores across volumes remain
 unverified. Keep `TMPDIR` and the destination T3 home on the same filesystem for
 the environment drill. Relay archives cover the current database and signing key.
-Vault escrow-key backup and recovery will need a separate procedure when the vault ships.
+The [first Vault key procedure](#provision-the-first-vault-key) covers escrow backup, verification,
+and keyring restore. The escrow tool was exercised on macOS with real age identities.
+Linux x86_64 filesystem qualification is pending.
