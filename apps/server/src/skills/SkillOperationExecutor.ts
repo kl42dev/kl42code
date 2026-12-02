@@ -192,15 +192,14 @@ function executorError(
 function toJournalRefusal(
   error: SkillOperationJournalFailure,
   liveGuardFailure?: SkillOperationExecutorError | null,
-  opId?: SkillOps.SkillOperationId,
 ): SkillOperationExecutorError {
   if (isSqlError(error)) {
-    return executorError("storage-error", error, opId);
+    return executorError("storage-error", error);
   }
   if (error.reason === "invalid-transition" && liveGuardFailure) {
     return liveGuardFailure;
   }
-  return executorError(error.reason, error, opId);
+  return executorError(error.reason, error);
 }
 
 function toReviewRefusal(error: Reviews.SkillOperationReviewError): SkillOperationExecutorError {
@@ -328,6 +327,40 @@ function withStepDone(
   };
 }
 
+type ForwardDiagnosis = { readonly reason?: string | undefined; readonly unsent: boolean };
+
+function exitFailureCause(cause: Cause.Cause<unknown>): unknown {
+  return Option.getOrUndefined(Cause.findErrorOption(cause)) ?? Cause.squash(cause);
+}
+
+function diagnoseForwardExit(
+  exit: Exit.Exit<
+    ForwardDiagnosis,
+    | Worker.SkillMutationWorkerError
+    | SkillOperationExecutorError
+    | SkillOperationJournalFailure
+    | SkillOperationSettlementError
+  >,
+): ForwardDiagnosis {
+  if (Exit.isSuccess(exit)) {
+    return exit.value;
+  }
+  const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+  if (error === undefined) {
+    return {
+      reason: Cause.hasInterruptsOnly(exit.cause) ? "interrupted" : "defect",
+      unsent: false,
+    };
+  }
+  if (error._tag === "SkillMutationWorkerError") {
+    return {
+      reason: error.reason,
+      unsent: REFUSAL_WORKER_REASONS.has(error.reason) && error.unsent === true,
+    };
+  }
+  return { reason: isSqlError(error) ? "settlement-failed" : error.reason, unsent: false };
+}
+
 function isPlanValidForReview(
   direction: SkillOperationDirection,
   claimedReview: Reviews.ClaimedSkillOperationReview,
@@ -388,13 +421,64 @@ const make = Effect.gen(function* () {
       () => executorError("placement-unavailable"),
     );
 
+  const lookupReceipt = (request: SkillOperationExecuteRequest) =>
+    Effect.suspend(() => journal.findByRequest(request.session.sessionId, request.requestId));
+
   const findOperationByRequest = (
     request: SkillOperationExecuteRequest,
-    opId?: SkillOps.SkillOperationId,
   ): Effect.Effect<SkillJournalOperation | undefined, SkillOperationExecutorError> =>
-    Effect.mapError(journal.findByRequest(request.session.sessionId, request.requestId), (error) =>
-      toJournalRefusal(error, undefined, opId),
+    Effect.mapError(lookupReceipt(request), (error) => toJournalRefusal(error));
+
+  // One bound, full-exit receipt lookup for post-reserve settlement, reserve COMMIT-cut recovery,
+  // and R-59 pending-receipt refresh (R-77 / R-79).
+  const readBoundReceipt = Effect.fnUntraced(function* (
+    request: SkillOperationExecuteRequest,
+    opId: SkillOps.SkillOperationId,
+  ): Effect.fn.Return<SkillJournalOperation, SkillOperationExecutorError> {
+    const exit = yield* Effect.exit(lookupReceipt(request));
+    if (Exit.isFailure(exit)) {
+      return yield* executorError("storage-error", exitFailureCause(exit.cause), opId);
+    }
+    if (exit.value === undefined || exit.value.opId !== opId) {
+      return yield* executorError("storage-error", undefined, opId);
+    }
+    return exit.value;
+  });
+
+  const prepareOptionalDetails = (
+    observer: SkillOperationObserver | undefined,
+    operation: SkillJournalOperation,
+    status: SkillOps.SkillOperationFinishedStatus,
+    completedSteps: number,
+    reason?: string,
+  ) => {
+    let raw: Journal.SkillFinishDetails | undefined;
+    try {
+      raw = observer?.buildFinishDetails?.(operation, status, completedSteps, reason);
+    } catch {
+      raw = undefined;
+    }
+    return prepareFinishDetails(journal, raw);
+  };
+
+  const attemptFinish = Effect.fnUntraced(function* (
+    opId: SkillOps.SkillOperationId,
+    status: SkillOps.SkillOperationFinishedStatus,
+    preparedDetails: Journal.PreparedFinishDetails | undefined,
+    warningMessage: string,
+    sqlOnlyWarning: boolean,
+  ) {
+    const exit = yield* Effect.exit(
+      Effect.suspend(() => journal.finish(opId, status, preparedDetails)),
     );
+    if (Exit.isFailure(exit)) {
+      const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+      if (error !== undefined && (!sqlOnlyWarning || isSqlError(error))) {
+        yield* logSettlementWarning(warningMessage, error, opId);
+      }
+    }
+    return exit;
+  });
 
   const claimReview = (
     context: ExecutionRequestContext,
@@ -419,8 +503,7 @@ const make = Effect.gen(function* () {
     const checkLive: Effect.Effect<boolean, SqlError.SqlError> = Effect.gen(function* () {
       refusal = null;
       if (sealedPlan.checkLive) {
-        const isGrantLive = yield* sealedPlan.checkLive;
-        if (!isGrantLive) {
+        if (!(yield* sealedPlan.checkLive)) {
           refusal = executorError("stale-grant");
           return false;
         }
@@ -432,12 +515,11 @@ const make = Effect.gen(function* () {
       }
       return true;
     });
-    return {
-      checkLive,
-      refusal: () => refusal,
-    };
+    return { checkLive, refusal: () => refusal };
   };
 
+  // After the reservation, execution is strictly two phases: forward (run, prove, mark/apply)
+  // followed by one unconditional settle pass that owns every non-applied finish and every answer (R-79).
   const executeSteps = Effect.fnUntraced(function* (
     reservedOperation: SkillJournalOperation,
     sealedPlan: SkillOperationSealedPlan,
@@ -446,243 +528,149 @@ const make = Effect.gen(function* () {
   ) {
     const { opId } = reservedOperation;
     const observer = observerForPlan(sealedPlan);
-    const buildFinishDetails = observer?.buildFinishDetails;
-    let currentOperation = reservedOperation;
-    let completedSteps = 0;
 
-    const settlePrefixFailure = (
-      allowZeroConflictWithoutObserve: boolean,
-    ): Effect.Effect<SkillOps.SkillOperationFinishedStatus, never> =>
-      completedSteps === 0 && allowZeroConflictWithoutObserve
-        ? Effect.succeed("conflict")
-        : classifyObservedLivePrefix(worker, currentOperation, observer);
-
-    const handleTransactionFailure = (
-      error: SkillOperationJournalFailure | SkillOperationExecutorError,
-    ) =>
-      Effect.andThen(
-        isSqlError(error)
-          ? logSettlementWarning("Settlement SQL failed", error, opId)
-          : Effect.void,
-        Effect.fail(
-          error._tag === "SkillOperationExecutorError"
-            ? error
-            : toJournalRefusal(error, undefined, opId),
-        ),
-      );
-
-    const readReservedReceipt = (): Effect.Effect<
-      SkillJournalOperation,
-      SkillOperationExecutorError
-    > =>
-      findOperationByRequest(context.request, opId).pipe(
-        Effect.filterOrFail(
-          (persisted): persisted is SkillJournalOperation =>
-            persisted !== undefined && persisted.opId === opId,
-          () => executorError("storage-error", undefined, opId),
-        ),
-      );
-
-    const readReservedResult = (): Effect.Effect<
-      SkillOperationExecuteResult,
-      SkillOperationExecutorError
-    > => Effect.map(readReservedReceipt(), (operation) => ({ receipt: "reserved", operation }));
-
-    const finishOperation = (
-      status: SkillOps.SkillOperationFinishedStatus,
-      reason?: string,
-      operation: SkillJournalOperation = currentOperation,
-    ): Effect.Effect<SkillOperationExecuteResult, SkillOperationExecutorError> => {
-      const doneSteps = operation.steps.filter((step) => step.state === "done").length;
-      return prepareFinishDetails(
-        journal,
-        buildFinishDetails?.(operation, status, doneSteps, reason),
-      ).pipe(
-        Effect.tap(() =>
-          Effect.sync(() => {
-            owner.phase = "settling";
-          }),
-        ),
-        Effect.flatMap((preparedDetails) =>
-          Effect.catch(journal.finish(opId, status, preparedDetails), handleTransactionFailure),
-        ),
-        Effect.andThen(() => readReservedResult()),
-      );
-    };
-
-    for (let ordinal = 0; ordinal < sealedPlan.steps.length; ordinal += 1) {
-      if (stopping) {
-        return yield* finishOperation(yield* settlePrefixFailure(false), "stopped");
-      }
-
-      const stepExit = yield* Effect.exit(sealedPlan.steps[ordinal]!.run(opId, ordinal));
-      if (Exit.isFailure(stepExit)) {
-        const error = Option.getOrUndefined(Cause.findErrorOption(stepExit.cause));
-        const isPositivelyUnsent =
-          error?._tag === "SkillMutationWorkerError" &&
-          REFUSAL_WORKER_REASONS.has(error.reason) &&
-          error.unsent === true;
-        const reason =
-          error?.reason ??
-          (Cause.hasInterruptsOnly(stepExit.cause) ? "interrupted" : "step-defect");
-        return yield* finishOperation(yield* settlePrefixFailure(isPositivelyUnsent), reason);
-      }
-
-      const stepOutcome = stepExit.value;
-      if (stepOutcome.kind !== "done") {
-        return yield* finishOperation(yield* settlePrefixFailure(false), stepOutcome.reason);
-      }
-
-      const preparedReceipt = stepOutcome.receipt
-        ? yield* Effect.option(journal.prepareStepReceipt(stepOutcome.receipt))
-        : null;
-      if (preparedReceipt !== null && Option.isNone(preparedReceipt)) {
-        return yield* finishOperation("repair-required", "invalid-receipt");
-      }
-
-      const nextCompletedSteps = ordinal + 1;
-      const isLastStep = ordinal === sealedPlan.steps.length - 1;
-      const candidateOperation = withStepDone(
-        currentOperation,
-        ordinal,
-        stepOutcome.receipt ?? null,
-      );
-      let innerPlan: Schema.Json | undefined;
-      if (observer !== undefined) {
-        const decodedPlans = new Map<SkillOps.SkillOperationId, Schema.Json>();
-        const verified = yield* observeOperation(
-          worker,
-          candidateOperation,
-          observer,
-          decodedPlans,
-        );
-        if (verified === null) {
-          return yield* finishOperation("repair-required", "postimage-mismatch");
+    const runForward = Effect.fnUntraced(function* () {
+      let currentOperation = reservedOperation;
+      for (let ordinal = 0; ordinal < sealedPlan.steps.length; ordinal += 1) {
+        if (stopping) {
+          return { reason: "stopped", unsent: false } satisfies ForwardDiagnosis;
         }
-        innerPlan = decodedPlans.get(opId);
-      }
-
-      let terminalStatus: SkillOps.SkillOperationFinishedStatus | null = null;
-      if (isLastStep) {
-        terminalStatus = "applied";
-      } else if (stopping) {
-        terminalStatus =
-          innerPlan !== undefined &&
-          observer?.isSafePartialPrefix?.(candidateOperation, nextCompletedSteps, innerPlan) ===
-            true
-            ? "partial"
-            : "repair-required";
-      }
-
-      const finishReason = !isLastStep && stopping ? "stopped" : undefined;
-      const rawFinishDetails =
-        terminalStatus !== null
-          ? buildFinishDetails?.(
-              candidateOperation,
-              terminalStatus,
-              nextCompletedSteps,
-              finishReason,
-            )
-          : undefined;
-      const preparedDetails = rawFinishDetails
-        ? yield* Effect.option(journal.prepareFinishDetails(rawFinishDetails))
-        : null;
-
-      if (preparedDetails !== null && Option.isNone(preparedDetails)) {
-        return yield* finishOperation("repair-required", "invalid-finish-details");
-      }
-      if (terminalStatus !== null) {
-        owner.phase = "settling";
-      }
-
-      const settlementTransaction = Effect.gen(function* () {
-        yield* journal.markStepDone(
-          opId,
+        const stepOutcome = yield* Effect.suspend(() =>
+          sealedPlan.steps[ordinal]!.run(opId, ordinal),
+        );
+        if (stepOutcome.kind !== "done") {
+          return { reason: stepOutcome.reason, unsent: false } satisfies ForwardDiagnosis;
+        }
+        const preparedReceipt = stepOutcome.receipt
+          ? yield* Effect.option(journal.prepareStepReceipt(stepOutcome.receipt))
+          : null;
+        if (preparedReceipt !== null && Option.isNone(preparedReceipt)) {
+          return { reason: "invalid-receipt", unsent: false } satisfies ForwardDiagnosis;
+        }
+        const isLastStep = ordinal === sealedPlan.steps.length - 1;
+        const candidateOperation = withStepDone(
+          currentOperation,
           ordinal,
-          preparedReceipt !== null ? preparedReceipt.value : undefined,
+          stepOutcome.receipt ?? null,
         );
-        if (terminalStatus === null) {
-          return;
+        if (
+          observer !== undefined &&
+          (yield* observeOperation(worker, candidateOperation, observer)) === null
+        ) {
+          return { reason: "postimage-mismatch", unsent: false } satisfies ForwardDiagnosis;
         }
-        if (terminalStatus === "applied" && sealedPlan.commitApplied !== undefined) {
-          yield* sealedPlan.commitApplied(opId, candidateOperation);
+        const preparedDetails = isLastStep
+          ? yield* prepareOptionalDetails(observer, candidateOperation, "applied", ordinal + 1)
+          : undefined;
+        if (isLastStep) {
+          owner.phase = "settling";
         }
-        yield* journal.finish(
-          opId,
-          terminalStatus,
-          preparedDetails !== null ? preparedDetails.value : undefined,
+        yield* durable(
+          Effect.gen(function* () {
+            yield* journal.markStepDone(
+              opId,
+              ordinal,
+              preparedReceipt !== null ? preparedReceipt.value : undefined,
+            );
+            if (!isLastStep) {
+              return;
+            }
+            if (sealedPlan.commitApplied !== undefined) {
+              yield* sealedPlan.commitApplied(opId, candidateOperation);
+            }
+            yield* journal.finish(opId, "applied", preparedDetails);
+            if (sealedPlan.related?.purpose === "undo") {
+              yield* journal.recordUndo(sealedPlan.related.opId, opId);
+            }
+          }),
         );
-        if (terminalStatus === "applied" && sealedPlan.related?.purpose === "undo") {
-          yield* journal.recordUndo(sealedPlan.related.opId, opId);
-        }
-      });
-      const txExit = yield* Effect.exit(durable(settlementTransaction));
-      if (Exit.isFailure(txExit)) {
-        const txError = Option.getOrUndefined(Cause.findErrorOption(txExit.cause));
-        if (terminalStatus === null) {
-          return yield* txError === undefined || txError._tag === "SkillOperationSettlementError"
-            ? Effect.fail(
-                executorError("storage-error", txError ?? Cause.squash(txExit.cause), opId),
-              )
-            : handleTransactionFailure(txError);
-        }
-        if (txError !== undefined && isSqlError(txError)) {
-          yield* logSettlementWarning("Settlement SQL failed", txError, opId);
-        }
-        const persisted = yield* readReservedReceipt();
-        if (persisted.status !== "pending") {
-          return { receipt: "reserved" as const, operation: persisted };
-        }
-        const observedStatus = yield* classifyObservedLivePrefix(worker, persisted, observer);
-        const failureReason =
-          txError?._tag === "SkillOperationSettlementError"
-            ? txError.reason
-            : txError === undefined
-              ? Cause.hasInterruptsOnly(txExit.cause)
-                ? "settlement-interrupted"
-                : "settlement-defect"
-              : "settlement-failed";
-        return yield* finishOperation(observedStatus, failureReason, persisted);
+        currentOperation = candidateOperation;
       }
-      currentOperation = candidateOperation;
-      completedSteps = nextCompletedSteps;
-      if (terminalStatus !== null) {
-        return yield* readReservedResult();
+      return { unsent: false } satisfies ForwardDiagnosis;
+    });
+
+    const settleAfterForward = Effect.fnUntraced(function* (
+      diagnosis: ForwardDiagnosis,
+    ): Effect.fn.Return<SkillOperationExecuteResult, SkillOperationExecutorError> {
+      // 1. Read the receipt by request key, bound to the reserved opId.
+      const persisted = yield* readBoundReceipt(context.request, opId);
+      // 2. A terminal row is the answer.
+      if (persisted.status !== "pending") {
+        return { receipt: "reserved", operation: persisted };
+      }
+      // 3. Classify the persisted pending row (with R-63's zero-marker unsent shortcut) and try one finish.
+      const doneSteps = persisted.steps.filter((step) => step.state === "done").length;
+      const observedStatus: SkillOps.SkillOperationFinishedStatus =
+        doneSteps === 0 && diagnosis.unsent
+          ? "conflict"
+          : yield* classifyObservedLivePrefix(worker, persisted, observer);
+      const preparedDetails = yield* prepareOptionalDetails(
+        observer,
+        persisted,
+        observedStatus,
+        doneSteps,
+        diagnosis.reason,
+      );
+      owner.phase = "settling";
+      const finishExit = yield* attemptFinish(
+        opId,
+        observedStatus,
+        preparedDetails,
+        "Settlement SQL failed",
+        true,
+      );
+      // 4. Read the receipt again, bound, whether or not the finish reported success.
+      const settled = yield* readBoundReceipt(context.request, opId);
+      if (settled.status !== "pending") {
+        return { receipt: "reserved", operation: settled };
+      }
+      return yield* executorError(
+        "storage-error",
+        Exit.isFailure(finishExit) ? exitFailureCause(finishExit.cause) : undefined,
+        opId,
+      );
+    });
+
+    const forwardExit = yield* Effect.exit(runForward());
+    if (Exit.isFailure(forwardExit)) {
+      const forwardError = Option.getOrUndefined(Cause.findErrorOption(forwardExit.cause));
+      if (forwardError !== undefined && isSqlError(forwardError)) {
+        yield* logSettlementWarning("Settlement SQL failed", forwardError, opId);
       }
     }
-
-    return yield* finishOperation("repair-required");
+    return yield* settleAfterForward(diagnoseForwardExit(forwardExit));
   });
 
   const settleCommitCut = Effect.fnUntraced(function* (
     context: ExecutionRequestContext,
     sealedPlan: SkillOperationSealedPlan,
   ) {
-    const found = yield* Effect.orElseSucceed(
-      findOperationByRequest(context.request),
-      () => undefined,
-    );
+    const foundExit = yield* Effect.exit(lookupReceipt(context.request));
+    const found = Exit.isSuccess(foundExit) ? foundExit.value : undefined;
     if (!found || !matchesReservedOperation(found, context, sealedPlan)) {
       return undefined;
     }
-
     const observer = observerForPlan(sealedPlan);
     const unchanged = yield* proveOperationUnchanged(worker, found, observer);
     const status: SkillOps.SkillOperationFinishedStatus = unchanged
       ? "conflict"
       : "repair-required";
-    const reasonTag = unchanged ? "reserve-cut-unchanged" : "reserve-cut-ambiguous";
-    const preparedDetails = yield* prepareFinishDetails(
-      journal,
-      observer?.buildFinishDetails?.(found, status, 0, reasonTag),
+    const preparedDetails = yield* prepareOptionalDetails(
+      observer,
+      found,
+      status,
+      0,
+      unchanged ? "reserve-cut-unchanged" : "reserve-cut-ambiguous",
     );
-    const settled = yield* journal.finish(found.opId, status, preparedDetails).pipe(
-      Effect.andThen(() => findOperationByRequest(context.request, found.opId)),
-      Effect.catch((error) =>
-        Effect.as(logSettlementWarning("COMMIT-cut settlement failed", error, found.opId), found),
-      ),
+    yield* attemptFinish(
+      found.opId,
+      status,
+      preparedDetails,
+      "COMMIT-cut settlement failed",
+      false,
     );
-    return settled !== undefined && settled.opId === found.opId ? settled : found;
+    const rereadExit = yield* Effect.exit(readBoundReceipt(context.request, found.opId));
+    return Exit.isSuccess(rereadExit) ? rereadExit.value : found;
   });
 
   const awaitOwner = (
@@ -725,12 +713,9 @@ const make = Effect.gen(function* () {
         return yield* awaitOwner(liveMatch.owner, false);
       }
       // A receipt this call has read is its answer; only a fresher row of the same operation replaces it (R-59).
-      const refreshed = yield* Effect.orElseSucceed(
-        findOperationByRequest(context.request),
-        () => undefined,
-      );
-      if (refreshed !== undefined && refreshed.opId === existing.opId) {
-        return asExistingResult(refreshed);
+      const refreshedExit = yield* Effect.exit(readBoundReceipt(context.request, existing.opId));
+      if (Exit.isSuccess(refreshedExit)) {
+        return asExistingResult(refreshedExit.value);
       }
     }
     return asExistingResult(existing);
