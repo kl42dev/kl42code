@@ -71,6 +71,10 @@ function makeEnsureGitExcludeStep(
             slotsInUse: true,
           },
           verifyPaths: [stageSlot],
+          expectedPreimage: {
+            blockPresent: input.ownedGit.initialBlockPresent,
+            blockDigest: input.ownedGit.initialBlockDigest,
+          },
         })
         .pipe(Effect.mapError((error) => toExecutorError("invalid-plan", error)));
 
@@ -89,6 +93,9 @@ function makeEnsureGitExcludeStep(
             ruleDigest: outcome.blockDigest as LibraryContentDigest,
           },
         };
+      }
+      if (outcome.status === "conflict") {
+        return { kind: "conflict" as const, reason: "git-exclude-changed" };
       }
       if (outcome.status === "busy") {
         return { kind: "conflict" as const, reason: "git-exclude-busy" };
@@ -112,12 +119,10 @@ function makePublishCopyStep(
   deps: CopyInstallStepDependencies,
   input: {
     readonly environmentId: EnvironmentId;
-    readonly proved: ProvedTarget;
     readonly witness: SkillCheckoutWitness;
     readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
     readonly leaf: string;
     readonly git: CopyInstallGitPlan;
-    readonly needsPrePublishExcludeRevalidation: boolean;
     readonly copyPlan: CopyPlan;
     readonly image: CopyInstallStepImage;
     readonly onPublished: (image: SkillTreeImage) => void;
@@ -128,11 +133,28 @@ function makePublishCopyStep(
     postimage: input.image.postimage,
     undo: null,
     run: Effect.fn("skillCopySteps.publishCopy")(function* (opId) {
-      if (input.needsPrePublishExcludeRevalidation && input.git.kind === "owned") {
+      const freshProofResult = yield* Effect.result(
+        deps.targets.proveDestinationRecovery(input.witness, input.targetIdentity, input.leaf),
+      );
+      if (Result.isFailure(freshProofResult)) {
+        return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
+      }
+      const freshProof = freshProofResult.success;
+      if (
+        freshProof.entry.kind !== "absent" ||
+        !hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)
+      ) {
+        return { kind: "conflict" as const, reason: "target-occupied" };
+      }
+
+      // R-69: unified parent-side gate after fresh destination proof and before worker dispatch
+      // on both 1-step and 2-step Copy plans; a concurrent exclude or .gitignore edit after
+      // this check and before worker stage creation is an accepted limit.
+      if (input.git.kind === "owned") {
         const stageSlot = `.t3-skill-stage-${opId}`;
         const inspected = yield* deps.excludes
           .inspect({
-            target: input.proved,
+            target: freshProof,
             environmentId: input.environmentId,
             verifyPaths: [stageSlot],
           })
@@ -146,20 +168,6 @@ function makePublishCopyStep(
         ) {
           return { kind: "conflict" as const, reason: "git-exclude-changed" };
         }
-      }
-
-      const freshProofResult = yield* Effect.result(
-        deps.targets.proveDestinationRecovery(input.witness, input.targetIdentity, input.leaf),
-      );
-      if (Result.isFailure(freshProofResult)) {
-        return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
-      }
-      const freshProof = freshProofResult.success;
-      if (
-        freshProof.entry.kind !== "absent" ||
-        !hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)
-      ) {
-        return { kind: "conflict" as const, reason: "target-occupied" };
       }
 
       const published = yield* deps.worker.publishCopy(
@@ -209,12 +217,10 @@ export function buildCopyInstallSteps(
     built.push(
       makePublishCopyStep(deps, {
         environmentId: input.environmentId,
-        proved: input.proved,
         witness: input.witness,
         targetIdentity: input.targetIdentity,
         leaf: input.leaf,
         git: input.git,
-        needsPrePublishExcludeRevalidation: input.git.kind === "owned" && input.steps.length === 1,
         copyPlan: input.copyPlan,
         image,
         onPublished: input.onPublished,

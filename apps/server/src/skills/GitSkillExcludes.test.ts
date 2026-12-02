@@ -1589,4 +1589,65 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         ).toEqual({ status: "unavailable", stage: "parse" });
       }).pipe(Effect.provide(serviceLayer)),
   );
+
+  it.effect(
+    "sync checks expectedPreimage under flock and conflicts on both different and identical external blocks (R-69)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* repoFixture();
+        const excludes = yield* Excludes.GitSkillExcludes;
+
+        // First write a different block externally after caller observed no block.
+        const externalOther = [
+          `# BEGIN T3-SKILLS ${ENV_A}`,
+          "/.t3-skill-stage-*",
+          "/.t3-skill-quarantine-*",
+          "/.agents/skills/.t3-skill-swap-*",
+          "/.agents/skills/external-link",
+          `# END T3-SKILLS ${ENV_A}`,
+          "",
+        ].join("\n");
+        NodeFS.writeFileSync(fx.excludeFile, externalOther);
+
+        const diffOutcome = yield* excludes.sync({
+          target: fx.registeredTarget(),
+          environmentId: ENV_A,
+          rules: { managedLinkLeaves: [], slotsInUse: true },
+          verifyPaths: [STAGE_SLOT],
+          expectedPreimage: { blockPresent: false, blockDigest: null },
+        });
+        expect(diffOutcome.status).toBe("conflict");
+        if (diffOutcome.status === "conflict") {
+          expect(diffOutcome.changed).toBe(false);
+          expect(diffOutcome.blockPresent).toBe(true);
+        }
+        expect(NodeFS.readFileSync(fx.excludeFile, "utf8")).toBe(externalOther);
+
+        // Even when an external writer wrote the exact block we intended, expectedPreimage still conflicts.
+        const externalExact = [
+          `# BEGIN T3-SKILLS ${ENV_A}`,
+          "/.t3-skill-stage-*",
+          "/.t3-skill-quarantine-*",
+          "/.agents/skills/.t3-skill-swap-*",
+          `# END T3-SKILLS ${ENV_A}`,
+          "",
+        ].join("\n");
+        NodeFS.writeFileSync(fx.excludeFile, externalExact);
+
+        const exactOutcome = yield* excludes.sync({
+          target: fx.registeredTarget(),
+          environmentId: ENV_A,
+          rules: { managedLinkLeaves: [], slotsInUse: true },
+          verifyPaths: [STAGE_SLOT],
+          expectedPreimage: { blockPresent: false, blockDigest: null },
+        });
+        expect(exactOutcome.status).toBe("conflict");
+        if (exactOutcome.status === "conflict") {
+          expect(exactOutcome.changed).toBe(false);
+          expect(exactOutcome.blockPresent).toBe(true);
+        }
+        expect(NodeFS.readFileSync(fx.excludeFile, "utf8")).toBe(externalExact);
+      }).pipe(Effect.provide(serviceLayer)),
+  );
 });

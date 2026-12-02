@@ -62,11 +62,17 @@ type OwnedGitTarget = {
   readonly git: Extract<ProvedTarget["git"], { readonly kind: "owned" }>;
 };
 
+type GitSkillExcludePreimage = {
+  readonly blockPresent: boolean;
+  readonly blockDigest: string | null;
+};
+
 export type GitSkillExcludeSyncInput = {
   readonly target: GitSkillExcludeTarget;
   readonly environmentId: EnvironmentId;
   readonly rules: SkillExcludeRules;
   readonly verifyPaths: ReadonlyArray<string>;
+  readonly expectedPreimage?: GitSkillExcludePreimage;
 };
 
 export type GitSkillExcludeInspectInput = {
@@ -133,6 +139,12 @@ export type GitSkillExcludeOutcome =
       readonly blockDigest: string | null;
       readonly name: string;
       readonly obstruction: GitSkillExcludeObstruction;
+    }
+  | {
+      readonly status: "conflict";
+      readonly changed: false;
+      readonly blockPresent: boolean;
+      readonly blockDigest: string | null;
     }
   | {
       readonly status: "busy";
@@ -494,6 +506,12 @@ type UnderLockResult =
       readonly blockDigest: string | null;
       readonly managedLeaves: ReadonlyArray<string>;
     }
+  | {
+      readonly status: "conflict";
+      readonly changed: false;
+      readonly blockPresent: boolean;
+      readonly blockDigest: string | null;
+    }
   | { readonly status: "busy" }
   | {
       readonly status: "unavailable";
@@ -535,6 +553,52 @@ function extractManagedLeavesFromRules(
     leaves.add(unescaped);
   }
   return [...leaves].toSorted((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+}
+
+function inspectParsedExcludeBlock(
+  existingBytes: Uint8Array | null,
+  environmentId: EnvironmentId,
+): {
+  readonly blockPresent: boolean;
+  readonly blockDigest: string | null;
+  readonly hasReservedSlotRules: boolean;
+  readonly managedLeaves: ReadonlyArray<string>;
+} {
+  const parsed = parseSkillExcludeFile(existingBytes ?? new Uint8Array(0), environmentId);
+  if (!parsed.ok) {
+    throw new StageFailure({ stage: "parse" });
+  }
+  if (parsed.block === null) {
+    return {
+      blockPresent: false,
+      blockDigest: null,
+      hasReservedSlotRules: false,
+      managedLeaves: [],
+    };
+  }
+  if (parsed.block.ruleLines === null) {
+    throw new StageFailure({ stage: "parse" });
+  }
+  const managedLeaves = extractManagedLeavesFromRules(parsed.block.ruleLines);
+  if (managedLeaves === null) {
+    throw new StageFailure({ stage: "parse" });
+  }
+  const hasReservedSlotRules = SKILL_RESERVED_EXCLUDE_LINES.every((rule) =>
+    parsed.block!.ruleLines!.includes(rule),
+  );
+  const blockDigest = sha256Digest(
+    [
+      `# BEGIN T3-SKILLS ${environmentId}`,
+      ...parsed.block.ruleLines,
+      `# END T3-SKILLS ${environmentId}`,
+    ].join("\n") + "\n",
+  );
+  return {
+    blockPresent: true,
+    blockDigest,
+    hasReservedSlotRules,
+    managedLeaves,
+  };
 }
 
 function readBlockReadOnly(params: {
@@ -586,42 +650,9 @@ function readBlockReadOnly(params: {
     const { existingBytes } = readExcludeFile(native, infoFd, infoStat);
 
     stage = "parse";
-    const parsed = parseSkillExcludeFile(existingBytes ?? new Uint8Array(0), params.environmentId);
-    if (!parsed.ok) {
-      throw new StageFailure({ stage: "parse" });
-    }
-    if (parsed.block === null) {
-      return {
-        status: "ok",
-        blockPresent: false,
-        blockDigest: null,
-        hasReservedSlotRules: false,
-        managedLeaves: [],
-      };
-    }
-    if (parsed.block.ruleLines === null) {
-      throw new StageFailure({ stage: "parse" });
-    }
-    const managedLeaves = extractManagedLeavesFromRules(parsed.block.ruleLines);
-    if (managedLeaves === null) {
-      throw new StageFailure({ stage: "parse" });
-    }
-    const hasReservedSlotRules = SKILL_RESERVED_EXCLUDE_LINES.every((rule) =>
-      parsed.block!.ruleLines!.includes(rule),
-    );
-    const blockDigest = sha256Digest(
-      [
-        `# BEGIN T3-SKILLS ${params.environmentId}`,
-        ...parsed.block.ruleLines,
-        `# END T3-SKILLS ${params.environmentId}`,
-      ].join("\n") + "\n",
-    );
     return {
       status: "ok",
-      blockPresent: true,
-      blockDigest,
-      hasReservedSlotRules,
-      managedLeaves,
+      ...inspectParsedExcludeBlock(existingBytes, params.environmentId),
     };
   } catch (caught) {
     const error = caught instanceof SuppressedError ? (caught.error as unknown) : caught;
@@ -639,6 +670,7 @@ function applyUnderLock(params: {
   readonly target: OwnedGitTarget;
   readonly environmentId: EnvironmentId;
   readonly rules: SkillExcludeRules;
+  readonly expectedPreimage?: GitSkillExcludePreimage | undefined;
   readonly path: Path.Path;
 }): UnderLockResult {
   let stage: GitSkillExcludeUnavailableStage = "platform";
@@ -687,6 +719,20 @@ function applyUnderLock(params: {
     const { beforeStat, existingBytes, existingMode } = readExcludeFile(native, infoFd, infoStat);
 
     stage = "parse";
+    if (params.expectedPreimage !== undefined) {
+      const current = inspectParsedExcludeBlock(existingBytes, params.environmentId);
+      if (
+        current.blockPresent !== params.expectedPreimage.blockPresent ||
+        current.blockDigest !== params.expectedPreimage.blockDigest
+      ) {
+        return {
+          status: "conflict",
+          changed: false,
+          blockPresent: current.blockPresent,
+          blockDigest: current.blockDigest,
+        };
+      }
+    }
     const plan = planSkillExcludeEdit({
       existing: existingBytes,
       environmentId: params.environmentId,
@@ -920,6 +966,7 @@ const make = Effect.gen(function* () {
         target: ownedTarget,
         environmentId: input.environmentId,
         rules: input.rules,
+        expectedPreimage: input.expectedPreimage,
         path,
       });
       if (written.status !== "ok") {

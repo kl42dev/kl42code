@@ -141,6 +141,9 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
     real: Worker.SkillMutationWorker["Service"],
   ) => Worker.SkillMutationWorker["Service"];
   readonly wrapStore?: (real: SkillPlacementStore["Service"]) => SkillPlacementStore["Service"];
+  readonly wrapExcludes?: (
+    real: Excludes.GitSkillExcludes["Service"],
+  ) => Excludes.GitSkillExcludes["Service"];
   readonly workerConfig?: {
     readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
   };
@@ -214,6 +217,9 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
     readonly wrapStore?: typeof options extends undefined
       ? never
       : NonNullable<typeof options>["wrapStore"];
+    readonly wrapExcludes?: typeof options extends undefined
+      ? never
+      : NonNullable<typeof options>["wrapExcludes"];
     readonly workerConfig?: {
       readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
     };
@@ -258,12 +264,19 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
         ).pipe(Layer.provide(SkillPlacementStore.layer))
       : SkillPlacementStore.layer;
 
+    const excludesLayer = layerOptions?.wrapExcludes
+      ? Layer.effect(
+          Excludes.GitSkillExcludes,
+          Effect.map(Excludes.GitSkillExcludes, layerOptions.wrapExcludes),
+        ).pipe(Layer.provide(Excludes.layer))
+      : Excludes.layer;
+
     const core = Layer.mergeAll(
       Journal.layer,
       Reviews.layer,
       workerLayer,
       Target.layer,
-      Excludes.layer,
+      excludesLayer,
       placementStoreLayer,
       PackageLibrary.layer,
     ).pipe(
@@ -760,6 +773,153 @@ describe("SkillPlacements (C3 Copy install)", () => {
             });
             assert.strictEqual(secondApplied.operation.status, "applied");
           }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "conflicts when info/exclude drifts before step 0 under lock and blocks stage creation on 2-step negation drift (R-69)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          const excludePath = fx.path.join(fx.repo, ".git", "info", "exclude");
+          const gitignorePath = fx.path.join(fx.repo, ".gitignore");
+          let mode: "none" | "external-different" | "external-exact" | "negate-after-step0" =
+            "none";
+          let publishDispatches = 0;
+
+          const racedLayer = fx.buildRuntimeLayer({
+            wrapWorker: (real) => ({
+              ...real,
+              publishCopy: (...args) =>
+                Effect.suspend(() => {
+                  publishDispatches += 1;
+                  return real.publishCopy(...args);
+                }),
+            }),
+            wrapExcludes: (real) => ({
+              ...real,
+              sync: (input) =>
+                Effect.gen(function* () {
+                  if (mode === "external-different") {
+                    NodeFS.writeFileSync(
+                      excludePath,
+                      `# BEGIN T3-SKILLS ${ENV_ID}\n/.t3-skill-stage-*\n/.t3-skill-quarantine-*\n/.agents/skills/.t3-skill-swap-*\n/.agents/skills/external-link\n# END T3-SKILLS ${ENV_ID}\n`,
+                    );
+                  } else if (mode === "external-exact") {
+                    NodeFS.writeFileSync(
+                      excludePath,
+                      `# BEGIN T3-SKILLS ${ENV_ID}\n/.t3-skill-stage-*\n/.t3-skill-quarantine-*\n/.agents/skills/.t3-skill-swap-*\n# END T3-SKILLS ${ENV_ID}\n`,
+                    );
+                  }
+                  const outcome = yield* real.sync(input);
+                  if (mode === "negate-after-step0") {
+                    NodeFS.writeFileSync(gitignorePath, "!/.t3-skill-stage-*\n");
+                  }
+                  return outcome;
+                }),
+            }),
+          });
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-r69",
+              componentId: "r69",
+              skillMd:
+                "---\nname: r69\ndescription: Exclude preimage and pre-stage gate\n---\nBody\n",
+            });
+
+            // 1. External edit with a different managed block between Seal and step 0:
+            // under-lock preimage check conflicts without overwriting, never marks step 0 done,
+            // and observation settles identically to restart (repair-required, R-55 / R-69).
+            mode = "external-different";
+            publishDispatches = 0;
+            const previewDiff = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "R69-Diff",
+              ref,
+            });
+            assert.strictEqual(previewDiff.status, "ready");
+            if (previewDiff.status !== "ready") return;
+            const appliedDiff = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: previewDiff.reviewId,
+              requestId: SkillOperationRequestId.make("req-r69-diff"),
+            });
+            assert.strictEqual(appliedDiff.operation.status, "repair-required");
+            assert.strictEqual(appliedDiff.operation.steps[0]?.state, "pending");
+            assert.strictEqual(publishDispatches, 0);
+            assert.include(
+              NodeFS.readFileSync(excludePath, "utf8"),
+              "/.agents/skills/external-link",
+            );
+            assert.isFalse(
+              NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "R69-Diff")),
+            );
+
+            // 2. External edit writing the EXACT expected block between Seal and step 0:
+            // still conflicts under lock, never marks step 0 done, settled by observation (repair-required).
+            NodeFS.writeFileSync(excludePath, "");
+            mode = "external-exact";
+            publishDispatches = 0;
+            const previewExact = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "R69-Exact",
+              ref,
+            });
+            assert.strictEqual(previewExact.status, "ready");
+            if (previewExact.status !== "ready") return;
+            const appliedExact = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: previewExact.reviewId,
+              requestId: SkillOperationRequestId.make("req-r69-exact"),
+            });
+            assert.strictEqual(appliedExact.operation.status, "repair-required");
+            assert.strictEqual(appliedExact.operation.steps[0]?.state, "pending");
+            assert.strictEqual(publishDispatches, 0);
+            assert.isFalse(
+              NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "R69-Exact")),
+            );
+
+            // 3. Negating .gitignore added after step 0 marks done and before step 1 dispatches -> safe partial, zero publishCopy!
+            NodeFS.writeFileSync(excludePath, "");
+            mode = "negate-after-step0";
+            publishDispatches = 0;
+            const previewNegate = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "R69-Negate",
+              ref,
+            });
+            assert.strictEqual(previewNegate.status, "ready");
+            if (previewNegate.status !== "ready") return;
+            assert.deepStrictEqual(previewNegate.steps, ["ensure-git-exclude", "publish-copy"]);
+            const appliedNegate = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: previewNegate.reviewId,
+              requestId: SkillOperationRequestId.make("req-r69-negate"),
+            });
+            assert.strictEqual(appliedNegate.operation.status, "partial");
+            assert.strictEqual(publishDispatches, 0);
+            assert.isFalse(
+              NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "R69-Negate")),
+            );
+          }).pipe(Effect.provide(racedLayer));
         }),
       ),
   );
