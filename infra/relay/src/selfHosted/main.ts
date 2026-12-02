@@ -388,7 +388,7 @@ NodeRuntime.runMain(
   command.pipe(
     Effect.tapError((error) =>
       Effect.logError(
-        error._tag === "CommandError"
+        error._tag === "CommandError" || Database.isDatabasePreflightError(error)
           ? error.message
           : "WS Connect configuration or storage initialization failed.",
       ),

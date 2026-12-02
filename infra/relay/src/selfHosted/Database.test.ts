@@ -8,6 +8,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { describe, expect, it } from "@effect/vitest";
 import type * as PgClient from "@effect/sql-pg/PgClient";
 import * as Effect from "effect/Effect";
@@ -25,6 +26,55 @@ import {
   migrateBeforeTeams,
   migrateThrough,
 } from "./testDatabase.ts";
+
+it.effect.each([false, true])(
+  "builds the PostgreSQL client with explicit TLS files: %s",
+  (withFiles) =>
+    Effect.gen(function* () {
+      const filesystem = yield* FileSystem.FileSystem;
+      const directory = yield* filesystem.makeTempDirectoryScoped();
+      const url = new URL("postgresql://fixture@127.0.0.1/fixture?sslmode=verify-full");
+      const files = { sslrootcert: "ca-fixture", sslcert: "cert-fixture", sslkey: "key-fixture" };
+      if (withFiles) {
+        for (const [option, contents] of Object.entries(files)) {
+          const path = NodePath.join(directory, option);
+          yield* filesystem.writeFileString(path, contents);
+          url.searchParams.set(option, path);
+        }
+      }
+      const { $client } = yield* RelayDb.RelayDb.pipe(
+        Effect.provide(Database.layer(Redacted.make(url.href))),
+      );
+      const options = $client.config.ssl;
+      if (withFiles) {
+        expect(typeof options).toBe("object");
+        expect(typeof options === "object" && String(options.ca) === files.sslrootcert).toBe(true);
+        expect(typeof options === "object" && String(options.cert) === files.sslcert).toBe(true);
+        expect(typeof options === "object" && String(options.key) === files.sslkey).toBe(true);
+      } else {
+        expect(options).toBeUndefined();
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
+);
+
+it.effect("names an unreadable TLS option without exposing the configured path", () =>
+  Effect.gen(function* () {
+    const filesystem = yield* FileSystem.FileSystem;
+    const directory = yield* filesystem.makeTempDirectoryScoped();
+    const path = NodePath.join(directory, "absent-ca");
+    const url = new URL("postgresql://fixture@127.0.0.1/fixture?sslmode=verify-full");
+    url.searchParams.set("sslrootcert", path);
+    const result = yield* RelayDb.RelayDb.pipe(
+      Effect.provide(Database.layer(Redacted.make(url.href))),
+      Effect.result,
+    );
+    expect(result._tag).toBe("Failure");
+    if (result._tag === "Failure") {
+      expect(result.failure.message).toBe("Could not read the PostgreSQL sslrootcert file.");
+      expect(result.failure.message.includes(path)).toBe(false);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
+);
 
 const teamId = "00000000-0000-4000-a000-000000000010";
 const previousVaultMigration = "20261124133716_ws_connect_display_name";

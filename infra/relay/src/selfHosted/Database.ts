@@ -1,4 +1,6 @@
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as PgClient from "@effect/sql-pg/PgClient";
+import * as PgConnection from "@effect/sql-pg/PgConnection";
 import * as PgDrizzle from "drizzle-orm/effect-postgres";
 import { migrate as drizzleMigrate } from "drizzle-orm/effect-postgres/migrator";
 import { readMigrationFiles, type MigrationMeta } from "drizzle-orm/migrator";
@@ -6,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import type * as Redacted from "effect/Redacted";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import * as RelayDb from "../db.ts";
@@ -23,19 +25,9 @@ export const layerFromClient = Layer.effect(
 export const layer = (url: Redacted.Redacted<string>, maxConnections = 10) =>
   layerFromClient.pipe(
     Layer.provide(
-      PgClient.layer({
-        url,
-        applicationName: "ws-connect",
-        maxConnections,
-        acquireTimeout: "5 seconds",
-        connectTimeout: "5 seconds",
-        startupParameters: {
-          search_path: "public",
-          default_transaction_isolation: "read committed",
-          statement_timeout: "30s",
-          idle_in_transaction_session_timeout: "30s",
-        },
-      }),
+      PgClient.layerFrom(makePostgresClient(url, maxConnections)).pipe(
+        Layer.provide(NodeFileSystem.layer),
+      ),
     ),
   );
 
@@ -251,6 +243,74 @@ export function parseDatabaseConnection(raw: string, liveComparison = false) {
     throw isDatabasePreflightError(error) ? error : invalid;
   }
 }
+
+const readTlsFile = Effect.fn("wsConnect.database.readTlsFile")(function* (
+  options: ReadonlyMap<string, string>,
+  option: "sslrootcert" | "sslcert" | "sslkey",
+) {
+  const path = options.get(option);
+  if (path === undefined) return undefined;
+  const filesystem = yield* FileSystem.FileSystem;
+  return yield* filesystem.readFileString(path).pipe(
+    Effect.mapError(
+      () =>
+        new DatabasePreflightError({
+          message: `Could not read the PostgreSQL ${option} file.`,
+        }),
+    ),
+  );
+});
+
+const makePostgresClient = Effect.fn("wsConnect.database.makePostgresClient")(function* (
+  url: Redacted.Redacted<string>,
+  maxConnections: number,
+) {
+  const { options, sslmode } = yield* Effect.try({
+    try: () => parseDatabaseConnection(Redacted.value(url), true),
+    catch: (error) =>
+      isDatabasePreflightError(error)
+        ? error
+        : new DatabasePreflightError({
+            message: "Use an explicit PostgreSQL URL with a host, database and username.",
+          }),
+  });
+  const configuration = {
+    url,
+    applicationName: "ws-connect",
+    maxConnections,
+    acquireTimeout: "5 seconds",
+    connectTimeout: "5 seconds",
+    startupParameters: {
+      search_path: "public",
+      default_transaction_isolation: "read committed",
+      statement_timeout: "30s",
+      idle_in_transaction_session_timeout: "30s",
+    },
+  } satisfies PgClient.PgPoolConfig;
+  if (sslmode === "disable") return yield* PgClient.make(configuration);
+
+  const ca = yield* readTlsFile(options, "sslrootcert");
+  const cert = yield* readTlsFile(options, "sslcert");
+  const key = yield* readTlsFile(options, "sslkey");
+  if (ca === undefined && cert === undefined && key === undefined) {
+    return yield* PgClient.make(configuration);
+  }
+  const ssl = { ca, cert, key };
+  if (sslmode === "prefer" || sslmode === "allow") {
+    // The driver only offers its plaintext fallback for URL modes without explicit TLS options.
+    const negotiated = yield* Effect.scoped(PgConnection.make({ ...configuration, ssl })).pipe(
+      Effect.as(true),
+      Effect.catchIf(
+        (error) =>
+          error.reason._tag === "ConnectionError" &&
+          error.reason.message === "PgConnection: Server refused TLS",
+        () => Effect.succeed(false),
+      ),
+    );
+    if (!negotiated) return yield* PgClient.make({ ...configuration, ssl: false });
+  }
+  return yield* PgClient.make({ ...configuration, ssl });
+});
 
 export interface QuarantineProof extends DatabaseTarget {
   readonly maintenanceOwner: boolean;
