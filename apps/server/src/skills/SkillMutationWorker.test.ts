@@ -29,12 +29,14 @@ import * as Tree from "./SkillMutationTree.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import {
+  encodeSkillTreeArchive,
   SKILL_TREE_ARCHIVE_HEADER_BYTES,
   SKILL_TREE_ARCHIVE_MAX_BYTES,
   SKILL_TREE_ARCHIVE_MAX_FILE_BYTES,
   SKILL_TREE_ARCHIVE_VERSION,
   skillTreeArchiveRecordByteLength,
 } from "./skillTreeArchive.ts";
+import { openSkillTreeNative } from "./skillTreeNative.ts";
 
 const ABSENT = { kind: "absent" } as const;
 const OP_1 = SkillOperationId.make("a".repeat(32));
@@ -1720,23 +1722,16 @@ describe("SkillMutationWorker", () => {
                 byteLength: richCaptured.archive.byteLength,
               },
             );
+            assert.strictEqual(richCaptured.image.kind, "tree-summary");
+            assert.isFalse("entries" in richCaptured.image);
+            assert.strictEqual(richPublished.kind, "tree-summary");
+            assert.isFalse("entries" in richPublished);
             assert.strictEqual(richPublished.descriptorDigest, richCaptured.image.descriptorDigest);
-            assert.deepStrictEqual(
-              richPublished.entries.map((entry) => [
-                entry.path,
-                entry.kind,
-                entry.mode & 0o777,
-                entry.size,
-                entry.sha256,
-              ]),
-              richCaptured.image.entries.map((entry) => [
-                entry.path,
-                entry.kind,
-                entry.mode & 0o777,
-                entry.size,
-                entry.sha256,
-              ]),
-            );
+            assert.strictEqual(richPublished.rawFingerprint, richCaptured.image.rawFingerprint);
+            assert.strictEqual(richPublished.entryCount, richCaptured.image.entryCount);
+            assert.strictEqual(richPublished.fileCount, richCaptured.image.fileCount);
+            assert.strictEqual(richPublished.directoryCount, richCaptured.image.directoryCount);
+            assert.strictEqual(richPublished.totalBytes, richCaptured.image.totalBytes);
 
             // Re-capture produces an identical digest.
             const richRecaptured = yield* worker.captureTree(fx.proof("rich-restored"), {
@@ -1746,6 +1741,7 @@ describe("SkillMutationWorker", () => {
             assert.strictEqual(richRecaptured.kind, "captured");
             if (richRecaptured.kind === "captured") {
               assert.strictEqual(richRecaptured.archive.sha256, richCaptured.archive.sha256);
+              assert.deepStrictEqual(richRecaptured.image, richPublished);
             }
 
             // 2. Exact 16 MiB capture off-loop: main event loop makes progress while worker runs.
@@ -1760,6 +1756,11 @@ describe("SkillMutationWorker", () => {
             assert.strictEqual(maxCaptured.kind, "captured");
             if (maxCaptured.kind !== "captured") return;
             assert.strictEqual(maxCaptured.archive.byteLength, SKILL_TREE_ARCHIVE_MAX_BYTES);
+            assert.strictEqual(maxCaptured.image.kind, "tree-summary");
+            assert.isFalse("entries" in maxCaptured.image);
+            assert.strictEqual(maxCaptured.image.entryCount, 3);
+            assert.strictEqual(maxCaptured.image.fileCount, 2);
+            assert.strictEqual(maxCaptured.image.directoryCount, 1);
             assert.isAbove(captureTurns, 0);
 
             // 3. Exact 16 MiB publishArchive off-loop: main event loop makes progress while worker runs.
@@ -1773,8 +1774,36 @@ describe("SkillMutationWorker", () => {
               })
               .pipe(Effect.ensuring(Effect.sync(stopLoop)));
             const publishTurns = activeLoopTurns;
+            assert.strictEqual(maxPublished.kind, "tree-summary");
+            assert.isFalse("entries" in maxPublished);
             assert.strictEqual(maxPublished.descriptorDigest, maxCaptured.image.descriptorDigest);
+            assert.strictEqual(maxPublished.rawFingerprint, maxCaptured.image.rawFingerprint);
+            assert.strictEqual(maxPublished.totalBytes, maxCaptured.image.totalBytes);
             assert.isAbove(publishTurns, 0);
+
+            // Entry-level check via read-only observe confirms every mode, size, and digest round-tripped.
+            const sourceObserved = yield* worker.observe(fx.proof("rich-source"));
+            const restoredObserved = yield* worker.observe(fx.proof("rich-restored"));
+            assert.strictEqual(sourceObserved.kind, "tree");
+            assert.strictEqual(restoredObserved.kind, "tree");
+            if (sourceObserved.kind === "tree" && restoredObserved.kind === "tree") {
+              assert.deepStrictEqual(
+                restoredObserved.entries.map((entry) => [
+                  entry.path,
+                  entry.kind,
+                  entry.mode & 0o777,
+                  entry.size,
+                  entry.sha256,
+                ]),
+                sourceObserved.entries.map((entry) => [
+                  entry.path,
+                  entry.kind,
+                  entry.mode & 0o777,
+                  entry.size,
+                  entry.sha256,
+                ]),
+              );
+            }
 
             // In-parent control: direct SkillMutationTree capture + publish runs synchronously (0 loop turns).
             let controlTurns = 0;
@@ -1814,7 +1843,7 @@ describe("SkillMutationWorker", () => {
             assert.isNotNull(controlResult);
             assert.strictEqual(controlTurns, 0);
 
-            // Still one reused child process across all 5 jobs.
+            // Still one reused child process across all 7 jobs.
             assert.lengthOf(
               events.filter((event) => event.type === "spawn"),
               1,
@@ -2166,16 +2195,31 @@ describe("SkillMutationWorker", () => {
           );
           assert.isFalse(NodeFS.existsSync(leakedMarker));
 
-          // 5. captureTree exceeding maxReplyBytes settles result-undeliverable.
+          // 5. R-80: with an artificially small reply cap, neither captureTree nor publishArchive
+          // writes a file, creates a stage, or modifies the checkout before failing result-undeliverable.
           yield* Effect.gen(function* () {
             const worker = yield* Worker.SkillMutationWorker;
-            const err = yield* Effect.flip(
+            const capErr = yield* Effect.flip(
               worker.captureTree(fx.proof("src-skill"), {
                 directory: archiveDir,
                 fileName: "undeliverable-cap.t3sa",
               }),
             );
-            assert.strictEqual(err.reason, "result-undeliverable");
+            assert.strictEqual(capErr.reason, "result-undeliverable");
+            assert.isFalse(NodeFS.existsSync(fx.path.join(archiveDir, "undeliverable-cap.t3sa")));
+
+            const savedBytes = NodeFS.readFileSync(fx.path.join(archiveDir, "valid.t3sa"));
+            const pubErr = yield* Effect.flip(
+              worker.publishArchive(fx.proof("undeliverable-pub"), ABSENT, OP_1, {
+                directory: archiveDir,
+                fileName: "valid.t3sa",
+                sha256: sha256Digest(savedBytes),
+                byteLength: savedBytes.byteLength,
+              }),
+            );
+            assert.strictEqual(pubErr.reason, "result-undeliverable");
+            assert.deepStrictEqual(NodeFS.readdirSync(fx.root), [".agents"]);
+            assert.isFalse(NodeFS.existsSync(fx.path.join(fx.parent, "undeliverable-pub")));
           }).pipe(
             Effect.provide(Layer.fresh(Worker.layer)),
             Effect.provideService(Worker.SkillMutationWorkerConfig, {
@@ -2190,6 +2234,113 @@ describe("SkillMutationWorker", () => {
                 env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
               }),
             }),
+          );
+        }),
+      ),
+  );
+
+  it.live(
+    "captureTree and publishArchive deliver bounded summary replies for a valid long-path archive whose path strings alone exceed the reply cap (R-80)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const platform = yield* HostProcess.Platform;
+          const architecture = yield* HostProcess.Architecture;
+          const fx = yield* makeFixture();
+          const archiveDir = fx.path.join(fx.root, "..", "long-path-archives");
+          NodeFS.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+
+          // QA's exact shape: 450 branches * 16 levels = 7,201 directories, 14,202,030 B encoded,
+          // 14,130,000 B of path strings alone (> 12,260,736 B default reply cap).
+          const paths = [""];
+          for (let branch = 0; branch < 450; branch += 1) {
+            let current = String(branch).padStart(3, "0").padEnd(230, "a");
+            paths.push(current);
+            for (let depth = 1; depth < 16; depth += 1) {
+              current += `/${"b".repeat(230)}`;
+              paths.push(current);
+            }
+          }
+          const encoded = encodeSkillTreeArchive(
+            paths.map(
+              (entryPath) => ({ kind: "directory", path: entryPath, mode: 0o700 }) as const,
+            ),
+          );
+          assert.isTrue(encoded.ok);
+          if (!encoded.ok) return;
+          assert.strictEqual(encoded.archive.byteLength, 14_202_030);
+          const sumPathBytes = paths.reduce(
+            (sum, entryPath) => sum + Buffer.byteLength(entryPath),
+            0,
+          );
+          assert.strictEqual(sumPathBytes, 14_130_000);
+          assert.isAbove(sumPathBytes, WorkerMain.SKILL_WORKER_MAX_REPLY_BYTES);
+
+          NodeFS.writeFileSync(fx.path.join(archiveDir, "long-paths.t3sa"), encoded.archive.bytes, {
+            mode: 0o600,
+          });
+
+          const removeDeepTree = (parentDir: string, leafName: string) => {
+            using lib = openSkillTreeNative(platform, architecture);
+            const { native } = lib;
+            const parentFd = native.openRoot(parentDir);
+            const removeDir = (dirFd: number, name: string) => {
+              const childFd = native.openDirectory(dirFd, name);
+              try {
+                for (const child of native.names(childFd)) {
+                  removeDir(childFd, child);
+                }
+              } finally {
+                native.close(childFd);
+              }
+              native.unlink(dirFd, name, "directory");
+            };
+            try {
+              if (native.statAt(parentFd, leafName) !== null) {
+                removeDir(parentFd, leafName);
+              }
+            } finally {
+              native.close(parentFd);
+            }
+          };
+
+          const workerScope = yield* Scope.make();
+          const workerContext = yield* Layer.buildWithScope(Layer.fresh(Worker.layer), workerScope);
+          const worker = Context.get(workerContext, Worker.SkillMutationWorker);
+
+          yield* Effect.gen(function* () {
+            const published = yield* worker.publishArchive(fx.proof("long-paths"), ABSENT, OP_1, {
+              directory: archiveDir,
+              fileName: "long-paths.t3sa",
+              sha256: encoded.archive.sha256,
+              byteLength: encoded.archive.byteLength,
+            });
+            assert.strictEqual(published.kind, "tree-summary");
+            assert.isFalse("entries" in published);
+            assert.strictEqual(published.entryCount, 7_201);
+            assert.strictEqual(published.fileCount, 0);
+            assert.strictEqual(published.directoryCount, 7_201);
+            assert.strictEqual(published.totalBytes, 0);
+
+            const captured = yield* worker.captureTree(fx.proof("long-paths"), {
+              directory: archiveDir,
+              fileName: "long-paths-recaptured.t3sa",
+            });
+            assert.strictEqual(captured.kind, "captured");
+            if (captured.kind !== "captured") return;
+            assert.strictEqual(captured.archive.sha256, encoded.archive.sha256);
+            assert.strictEqual(captured.archive.byteLength, encoded.archive.byteLength);
+            assert.strictEqual(captured.image.kind, "tree-summary");
+            assert.isFalse("entries" in captured.image);
+            assert.deepStrictEqual(captured.image, published);
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                removeDeepTree(fx.parent, "long-paths");
+                removeDeepTree(fx.root, `.t3-skill-stage-${OP_1}`);
+              }).pipe(Effect.andThen(Scope.close(workerScope, Exit.void))),
+            ),
           );
         }),
       ),

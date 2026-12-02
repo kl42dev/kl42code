@@ -112,7 +112,7 @@ export class SkillMutationWorker extends Context.Service<
       expected: Parameters<TreeSvc["publishArchive"]>[1],
       operationId: Parameters<TreeSvc["publishArchive"]>[2],
       archive: WorkerMain.ArchiveFileSource,
-    ) => WorkerOp<SkillTreeImage>;
+    ) => WorkerOp<WorkerMain.PublishArchiveWorkerResult>;
     readonly observe: (...args: Parameters<TreeSvc["observe"]>) => WorkerOp<Obs>;
     readonly createSetupParent: (
       ...args: Parameters<TreeSvc["createSetupParent"]>
@@ -348,7 +348,13 @@ const make = Effect.gen(function* () {
     ),
     publishArchive: Effect.fn("SkillMutationWorker.publishArchive")(
       (proof, expected, operationId, archive) =>
-        runJob<SkillTreeImage>({ op: "publishArchive", proof, expected, operationId, archive }),
+        runJob<WorkerMain.PublishArchiveWorkerResult>({
+          op: "publishArchive",
+          proof,
+          expected,
+          operationId,
+          archive,
+        }),
     ),
     observe: Effect.fn("SkillMutationWorker.observe")((...args: Parameters<TreeSvc["observe"]>) =>
       runJob<Obs>(observeJob(...args)),

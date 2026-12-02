@@ -48,6 +48,43 @@ export type SkillTreeImage = {
   readonly entries: ReadonlyArray<TreeEntry>;
 };
 
+export type SkillTreeSummary = {
+  readonly kind: "tree-summary";
+  readonly identity: SkillTreeIdentity;
+  readonly digest: LibraryContentDigest;
+  readonly descriptorDigest: LibraryContentDigest;
+  readonly rawFingerprint: LibraryContentDigest;
+  readonly entryCount: number;
+  readonly fileCount: number;
+  readonly directoryCount: number;
+  readonly totalBytes: number;
+};
+
+export function summarizeSkillTreeImage(image: SkillTreeImage): SkillTreeSummary {
+  let fileCount = 0;
+  let directoryCount = 0;
+  let totalBytes = 0;
+  for (const entry of image.entries) {
+    if (entry.kind === "file") {
+      fileCount += 1;
+      totalBytes += Number(entry.size);
+    } else {
+      directoryCount += 1;
+    }
+  }
+  return {
+    kind: "tree-summary",
+    identity: image.identity,
+    digest: image.digest,
+    descriptorDigest: image.descriptorDigest,
+    rawFingerprint: image.rawFingerprint,
+    entryCount: image.entries.length,
+    fileCount,
+    directoryCount,
+    totalBytes,
+  };
+}
+
 const limits = SKILL_MATERIALIZATION_LIMITS;
 const maxEntries = limits.maxFiles * (limits.maxDepth + 1);
 export const sameIdentity = (left: SkillTreeIdentity, right: SkillTreeIdentity) =>

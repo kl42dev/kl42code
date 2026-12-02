@@ -38,7 +38,12 @@ import {
   SkillTreeNativeError,
   type SkillTreeNative,
 } from "./skillTreeNative.ts";
-import { holdDescriptor, SkillTreeObservationError } from "./skillTreeObservation.ts";
+import {
+  holdDescriptor,
+  SkillTreeObservationError,
+  summarizeSkillTreeImage,
+  type SkillTreeSummary,
+} from "./skillTreeObservation.ts";
 
 export const SKILL_WORKER_COMMAND = "__skill-mutation-worker";
 const MAX_PATH = 4_096;
@@ -273,6 +278,19 @@ const TreeImageS = Struct({
   rawFingerprint: Digest,
   entries: Arr(TreeEntryS),
 });
+const TreeSummaryS = Struct({
+  kind: Lit("tree-summary"),
+  identity: IdS,
+  digest: Digest,
+  descriptorDigest: Digest,
+  rawFingerprint: Digest,
+  entryCount: Int.check(Schema.isBetween({ minimum: 1, maximum: SKILL_TREE_ARCHIVE_MAX_ENTRIES })),
+  fileCount: Int.check(Schema.isBetween({ minimum: 0, maximum: SKILL_TREE_ARCHIVE_MAX_FILES })),
+  directoryCount: Int.check(
+    Schema.isBetween({ minimum: 1, maximum: SKILL_TREE_ARCHIVE_MAX_ENTRIES }),
+  ),
+  totalBytes: Int.check(Schema.isBetween({ minimum: 0, maximum: LIMITS.maxTotalBytes })),
+});
 const CapturedArchiveSummaryS = Struct({
   version: Lit(SKILL_TREE_ARCHIVE_VERSION),
   sha256: Digest,
@@ -291,7 +309,7 @@ const CapturedArchiveSummaryS = Struct({
 const CaptureTreeResultS = Union([
   Struct({
     kind: Lit("captured"),
-    image: TreeImageS,
+    image: TreeSummaryS,
     archive: CapturedArchiveSummaryS,
   }),
   Struct({
@@ -326,6 +344,7 @@ export type WorkerPublishCopyPlan = typeof PublishCopyPlanS.Type;
 export type ArchiveFileDestination = typeof ArchiveFileDestinationS.Type;
 export type ArchiveFileSource = typeof ArchiveFileSourceS.Type;
 export type CapturedArchiveSummary = typeof CapturedArchiveSummaryS.Type;
+export type PublishArchiveWorkerResult = typeof TreeSummaryS.Type;
 export type CaptureTreeWorkerResult = typeof CaptureTreeResultS.Type;
 export type PrepareCopyWorkerResult = typeof PrepareCopyResultS.Type;
 export type WorkerRootSlot = typeof RootSlotS.Type;
@@ -334,6 +353,7 @@ export type SkillMutationWorkerSerializedError = SerErr;
 export type SkillMutationWorkerMessage = typeof WorkerMessageS.Type;
 export type SkillMutationWorkerResult =
   | typeof ObserveResultS.Type
+  | PublishArchiveWorkerResult
   | ReadonlyArray<typeof SlotS.Type>
   | typeof SetupImageS.Type
   | typeof IdS.Type
@@ -344,11 +364,12 @@ export type SkillMutationWorkerResult =
 const decodeJobS = dec(JobS);
 const decodeEnvS = dec(EnvelopeS);
 const decodeTree = dec(TreeImageS);
+const decodeTreeSummary = dec(TreeSummaryS);
 const RESULT_DECODERS = {
   prepareCopy: dec(PrepareCopyResultS),
   publishCopy: decodeTree,
   captureTree: dec(CaptureTreeResultS),
-  publishArchive: decodeTree,
+  publishArchive: decodeTreeSummary,
   quarantine: decodeTree,
   restore: decodeTree,
   observe: dec(ObserveResultS),
@@ -688,7 +709,7 @@ const toS = (p: SetupProof): ProvedSetupParents => ({
   targetIdentity: PLACEHOLDER,
 });
 const toP = (p: TargetProof | SetupProof) => (isTarget(p) ? toT(p) : toS(p));
-const serErr = (reason: TreeErr["reason"], cause: unknown): SerErr => {
+const serErr = (reason: TreeErr["reason"] | "result-undeliverable", cause: unknown): SerErr => {
   if (isSkillTreeNativeError(cause)) {
     const { call, reason: r, code } = cause;
     return { reason, native: code === undefined ? { call, reason: r } : { call, reason: r, code } };
@@ -703,7 +724,26 @@ const send = (message: SkillMutationWorkerMessage, onSent?: () => void) => {
     process.exit(1);
   }
 };
-type ChildJobError = { readonly reason: TreeErr["reason"]; readonly cause?: unknown };
+type ChildJobError = {
+  readonly reason: TreeErr["reason"] | "result-undeliverable";
+  readonly cause?: unknown;
+};
+
+const ZERO_SUMMARY_DIGEST = sha256Digest("");
+const PUBLISH_ARCHIVE_SUMMARY_REPLY_BYTES = measureBytes(
+  {
+    kind: "tree-summary",
+    identity: { dev: 0n, ino: 0n },
+    digest: ZERO_SUMMARY_DIGEST,
+    descriptorDigest: ZERO_SUMMARY_DIGEST,
+    rawFingerprint: ZERO_SUMMARY_DIGEST,
+    entryCount: 1,
+    fileCount: 0,
+    directoryCount: 1,
+    totalBytes: 0,
+  } satisfies SkillTreeSummary,
+  Infinity,
+);
 
 function mapArchiveFileNativeError(error: unknown): ChildJobError {
   if (isSkillTreeNativeError(error)) {
@@ -814,6 +854,7 @@ const runJobInChild = (
   t: TreeSvc,
   j: Job,
   loadNative: typeof openSkillTreeNative,
+  maxReplyBytes: number,
 ): Effect.Effect<SkillMutationWorkerResult, ChildJobError> => {
   if (j.op === "prepareCopy") {
     const prepared = prepareCopyFromLibrarySource(j.input);
@@ -865,6 +906,23 @@ const runJobInChild = (
             return captured;
           }
 
+          const reply: CaptureTreeWorkerResult = {
+            kind: "captured",
+            image: summarizeSkillTreeImage(captured.image),
+            archive: {
+              version: captured.archive.version,
+              sha256: captured.archive.sha256,
+              byteLength: captured.archive.byteLength,
+              entryCount: captured.archive.entryCount,
+              fileCount: captured.archive.fileCount,
+              directoryCount: captured.archive.directoryCount,
+            },
+          };
+          // R-80: prove the reply fits before creating or writing the capture file.
+          if (measureBytes(reply, maxReplyBytes) > maxReplyBytes) {
+            return yield* Effect.fail({ reason: "result-undeliverable" as const });
+          }
+
           const written = writeExclusiveArchiveFile(
             native,
             dirFd,
@@ -876,18 +934,7 @@ const runJobInChild = (
             return yield* Effect.fail(written.error);
           }
 
-          return {
-            kind: "captured" as const,
-            image: captured.image,
-            archive: {
-              version: captured.archive.version,
-              sha256: captured.archive.sha256,
-              byteLength: captured.archive.byteLength,
-              entryCount: captured.archive.entryCount,
-              fileCount: captured.archive.fileCount,
-              directoryCount: captured.archive.directoryCount,
-            },
-          };
+          return reply;
         }),
       ({ scope }) =>
         Effect.sync(() => {
@@ -900,11 +947,18 @@ const runJobInChild = (
     );
   }
   if (j.op === "publishArchive") {
+    // R-80: prove the constant-size summary reply fits before reading or staging anything.
+    if (PUBLISH_ARCHIVE_SUMMARY_REPLY_BYTES > maxReplyBytes) {
+      return Effect.fail({ reason: "result-undeliverable" as const });
+    }
     const loaded = readVerifiedArchiveFile(loadNative, j.archive);
     if (!loaded.ok) {
       return Effect.fail(loaded.error);
     }
-    return t.publishArchive(toT(j.proof), j.expected, j.operationId, loaded.bytes);
+    return Effect.map(
+      t.publishArchive(toT(j.proof), j.expected, j.operationId, loaded.bytes),
+      summarizeSkillTreeImage,
+    );
   }
   if (j.op === "quarantine") return t.quarantine(toT(j.proof), j.expected, j.operationId);
   if (j.op === "restore") return t.restore(toT(j.proof), j.expected, j.operationId, j.quarantined);
@@ -983,7 +1037,9 @@ export async function runSkillMutationWorker(options?: {
       send({ type: "started", id }, () => {
         // Flush the started frame before synchronous native FFI work blocks this child's event loop.
         setImmediate(() => {
-          const exit = Effect.runSyncExit(runJobInChild(tree, decoded.job, loadNative));
+          const exit = Effect.runSyncExit(
+            runJobInChild(tree, decoded.job, loadNative, maxReplyBytes),
+          );
           inFlight = false;
           if (Exit.isFailure(exit)) {
             const f = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
