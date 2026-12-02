@@ -331,6 +331,8 @@ export const layer = Layer.effect(
       : undefined;
     const isInternalPath = (filePath: string) =>
       internalPathGuard ? internalPathGuard.isProtectedPath(filePath) : Effect.succeed(false);
+    const isInternalCanonicalPath = (canonicalPath: string) =>
+      internalPathGuard !== undefined && internalPathGuard.isProtectedCanonicalPath(canonicalPath);
     // Unavailable pins per thread, so a missing skill is logged once per change, not every turn.
     const reportedUnavailable = new Map<OrchestrationV2AppThread["id"], string>();
     // One mutation at a time, so a revision check and its write cannot interleave with another save.
@@ -836,16 +838,31 @@ export const layer = Layer.effect(
     const locateSkillFile = Effect.fn("ActivePrompts.locateSkillFile")(function* (
       skillPath: string,
     ) {
-      if (yield* isInternalPath(skillPath)) {
+      if (isInternalCanonicalPath(path.resolve(skillPath))) {
         return yield* Effect.fail(`'${skillPath}' is managed by T3 Code.`);
       }
-      const info = yield* fileSystem.stat(skillPath);
-      const file = info.type === "Directory" ? path.join(skillPath, "SKILL.md") : skillPath;
-      if (yield* isInternalPath(file)) {
+      const firstReal = yield* realPath(skillPath);
+      if (isInternalCanonicalPath(firstReal)) {
+        return yield* Effect.fail(`'${skillPath}' is managed by T3 Code.`);
+      }
+      const firstInfo = yield* fileSystem.stat(firstReal);
+      if (firstInfo.type === "File") {
+        return {
+          file: skillPath,
+          real: firstReal,
+          fileId: skillFileId(firstReal, firstInfo),
+          info: firstInfo,
+        };
+      }
+      if (firstInfo.type !== "Directory") {
+        return yield* Effect.fail(`'${skillPath}' is not a regular file.`);
+      }
+      const file = path.join(skillPath, "SKILL.md");
+      if (isInternalCanonicalPath(path.resolve(file))) {
         return yield* Effect.fail(`'${file}' is managed by T3 Code.`);
       }
       const real = yield* realPath(file);
-      if (yield* isInternalPath(real)) {
+      if (isInternalCanonicalPath(real)) {
         return yield* Effect.fail(`'${file}' is managed by T3 Code.`);
       }
       const realInfo = yield* fileSystem.stat(real);
@@ -919,26 +936,54 @@ export const layer = Layer.effect(
     });
 
     const readSkillFile = Effect.fn("ActivePrompts.readSkillFile")(function* (skillPath: string) {
-      const located = yield* locateSkillFile(skillPath);
-      const bytes = yield* Effect.scoped(
+      const lexical = path.resolve(skillPath);
+      if (isInternalCanonicalPath(lexical)) {
+        return yield* Effect.fail(`'${skillPath}' is managed by T3 Code.`);
+      }
+      let file = skillPath;
+      let real = yield* realPath(skillPath);
+      if (isInternalCanonicalPath(real)) {
+        return yield* Effect.fail(`'${skillPath}' is managed by T3 Code.`);
+      }
+      const readOpened = yield* Effect.scoped(
         Effect.gen(function* () {
-          const identity = mediaIdentityFromInfo(located.info);
-          const opened = yield* openMediaFile(located.real, {
-            ...(identity === undefined ? {} : { identity }),
-            ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
-          });
-          if (opened === null || !sameSkillFileStats(located.info, opened.info)) {
-            return yield* Effect.fail(`'${located.file}' is not available.`);
+          const openOptions =
+            internalPathGuard === undefined ? undefined : { guard: internalPathGuard };
+          let opened = yield* openMediaFile(real, openOptions);
+          if (opened === null) {
+            // A provider skill entry can point to the skill folder instead of SKILL.md directly.
+            const dirInfo = yield* fileSystem.stat(real).pipe(Effect.option);
+            if (Option.isSome(dirInfo) && dirInfo.value.type === "Directory") {
+              file = path.join(skillPath, "SKILL.md");
+              if (isInternalCanonicalPath(path.resolve(file))) {
+                return yield* Effect.fail(`'${file}' is managed by T3 Code.`);
+              }
+              real = yield* realPath(file);
+              if (isInternalCanonicalPath(real)) {
+                return yield* Effect.fail(`'${file}' is managed by T3 Code.`);
+              }
+              opened = yield* openMediaFile(real, openOptions);
+            }
           }
-          return yield* readMediaFileBytes(
-            located.real,
+          if (opened === null) {
+            return yield* Effect.fail(`'${file}' is not available.`);
+          }
+          const bytes = yield* readMediaFileBytes(
+            real,
             opened,
             ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1,
           );
+          return { bytes, fileId: skillFileIdFromStats(real, opened.info) };
         }),
       );
-      const decoded = decodeSkillBytes(bytes);
-      return { ...located, ...decoded, body: stripSkillFrontmatter(decoded.rawContent) };
+      const decoded = decodeSkillBytes(readOpened.bytes);
+      return {
+        file,
+        real,
+        fileId: readOpened.fileId,
+        ...decoded,
+        body: stripSkillFrontmatter(decoded.rawContent),
+      };
     });
 
     /**
@@ -959,7 +1004,7 @@ export const layer = Layer.effect(
           reason = String(read.failure);
           continue;
         }
-        if (yield* isInternalPath(read.success.real)) {
+        if (isInternalCanonicalPath(read.success.real)) {
           reason = "is managed by T3 Code";
           continue;
         }
@@ -1383,11 +1428,11 @@ export const layer = Layer.effect(
      * path, so a project skill must still resolve to a SKILL.md inside a trusted root. Server state,
      * including Library revisions, is changed through its own surfaces.
      */
-    const changeRefusal = Effect.fn("ActivePrompts.changeRefusal")(function* (input: {
+    const changeRefusal = (input: {
       readonly real: string;
       readonly managed: ActivePromptManagedSkillKind | undefined;
       readonly roots: ReadonlyArray<{ readonly real: string }>;
-    }) {
+    }) => {
       if (input.managed !== undefined) return "is managed by its provider";
       if (path.basename(input.real).toLowerCase() !== "skill.md") return "is not a SKILL.md file";
       if (!input.roots.some((root) => isWithinRoot(path, input.real, root.real))) {
@@ -1396,9 +1441,9 @@ export const layer = Layer.effect(
       if (stateDirectory !== null && isWithinExactRoot(path, input.real, stateDirectory)) {
         return "is managed by T3 Code";
       }
-      if (yield* isInternalPath(input.real)) return "is managed by T3 Code";
+      if (isInternalCanonicalPath(input.real)) return "is managed by T3 Code";
       return undefined;
-    });
+    };
 
     // Logs a thread's unavailable pins once per change, not at every turn or pull.
     const reportUnavailable = Effect.fnUntraced(function* (
@@ -1705,7 +1750,7 @@ export const layer = Layer.effect(
           workspace,
         });
         const managed = yield* managementOfSkillFile(skill, located, input.cwd);
-        const refusal = yield* changeRefusal({ real: located.real, managed, roots });
+        const refusal = changeRefusal({ real: located.real, managed, roots });
         if (refusal !== undefined) {
           if (input.expectedFileId !== undefined && located.fileId !== input.expectedFileId) {
             return yield* fileConflict(skill.name);
@@ -1752,7 +1797,7 @@ export const layer = Layer.effect(
           body: stripSkillFrontmatter(decoded.rawContent),
         };
       }).pipe(Effect.scoped, Effect.result);
-      if (read._tag === "Failure" || (yield* isInternalPath(read.success.real))) {
+      if (read._tag === "Failure" || isInternalCanonicalPath(read.success.real)) {
         return unavailableRead(skill, skill.name, "unreadable");
       }
       const file = read.success;
@@ -1763,7 +1808,7 @@ export const layer = Layer.effect(
       });
       // What a turn delivers is shown even when T3 may not change it.
       const managed = yield* managementOfSkillFile(skill, file, input.cwd);
-      const refusal = yield* changeRefusal({ real: file.real, managed, roots });
+      const refusal = changeRefusal({ real: file.real, managed, roots });
       const editable = refusal === undefined && file.revision !== undefined;
       return {
         found: true,
@@ -1877,7 +1922,7 @@ export const layer = Layer.effect(
         input.cwd,
         MAX_MANAGED_EDIT_CHECK_ENTRIES,
       );
-      const refusal = yield* changeRefusal({
+      const refusal = changeRefusal({
         real: input.file.real,
         managed,
         roots,
@@ -2107,8 +2152,8 @@ export const layer = Layer.effect(
               { path: stateDirectory, missing: 0 },
               ignoreMissingPathCase,
             )) ||
-          (yield* isInternalPath(directory)) ||
-          (yield* isInternalPath(real.path))
+          isInternalCanonicalPath(path.resolve(directory)) ||
+          (internalPathGuard !== undefined && internalPathGuard.isProtectedResolvedPath(real))
         );
       });
       const refuseLocation = new ActivePromptSkillError({

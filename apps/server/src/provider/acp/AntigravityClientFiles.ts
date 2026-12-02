@@ -7,6 +7,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 
 import { openMediaFile, readMediaFileBytes } from "../../assets/MediaFile.ts";
 import type { ServerInternalPathGuard } from "../../auth/serverInternalPaths.ts";
+import { nativeRealPath } from "../../workspace/resolvedPaths.ts";
 
 const CLIENT_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -33,7 +34,7 @@ const resolveClientFilePath = Effect.fn("AntigravityClientFiles.resolveClientFil
     const missingSuffix: Array<string> = [];
     let real: string;
     while (true) {
-      const canonical = yield* input.fileSystem.realPath(candidate).pipe(Effect.option);
+      const canonical = yield* nativeRealPath(candidate).pipe(Effect.option);
       if (Option.isSome(canonical)) {
         real = path.join(canonical.value, ...missingSuffix);
         break;
@@ -50,7 +51,7 @@ const resolveClientFilePath = Effect.fn("AntigravityClientFiles.resolveClientFil
       candidate = parent;
     }
     const roots = yield* Effect.forEach(input.allowedRoots, (root) =>
-      input.fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root)),
+      nativeRealPath(root).pipe(Effect.orElseSucceed(() => root)),
     );
     if (!roots.some((root) => isInsideRoot(path, root, real))) {
       return yield* outside;
@@ -67,22 +68,21 @@ export const readAntigravityClientTextFile = Effect.fn("AntigravityClientFiles.r
     readonly request: EffectAcpSchema.ReadTextFileRequest;
     readonly internalPathGuard?: ServerInternalPathGuard | undefined;
   }): Effect.fn.Return<EffectAcpSchema.ReadTextFileResponse, EffectAcpErrors.AcpError> {
+    const outsideWorkspace = EffectAcpErrors.AcpRequestError.invalidParams(
+      `Path '${input.request.path}' is outside the session workspace.`,
+    );
     if (
       input.internalPathGuard !== undefined &&
-      (yield* input.internalPathGuard.isProtectedPath(input.request.path))
+      input.internalPathGuard.isProtectedCanonicalPath(input.path.resolve(input.request.path))
     ) {
-      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `Path '${input.request.path}' is managed by T3 Code.`,
-      );
+      return yield* outsideWorkspace;
     }
     const filePath = yield* resolveClientFilePath({ ...input, requestPath: input.request.path });
     if (
       input.internalPathGuard !== undefined &&
-      (yield* input.internalPathGuard.isProtectedPath(filePath))
+      input.internalPathGuard.isProtectedCanonicalPath(filePath)
     ) {
-      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `Path '${input.request.path}' is managed by T3 Code.`,
-      );
+      return yield* outsideWorkspace;
     }
     const bytes = yield* Effect.scoped(
       Effect.gen(function* () {

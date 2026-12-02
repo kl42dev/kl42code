@@ -641,8 +641,8 @@ const make = Effect.gen(function* () {
         Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
       )
     : undefined;
-  const isInternalPath = (filePath: string) =>
-    internalPathGuard ? internalPathGuard.isProtectedPath(filePath) : Effect.succeed(false);
+  const isInternalCanonicalPath = (canonicalPath: string) =>
+    internalPathGuard !== undefined && internalPathGuard.isProtectedCanonicalPath(canonicalPath);
   const currentEnvironmentId = Option.isSome(serverEnvironment)
     ? serverEnvironment.value.getEnvironmentId
     : Effect.succeed("local-environment" as EnvironmentId);
@@ -1669,12 +1669,9 @@ const make = Effect.gen(function* () {
       ? yield* resolveCached(serverConfig.value.stateDir)
       : null;
     const stateDirectory = stateDirRes?.status === "found" ? stateDirRes.canonicalPath : null;
-    const isServerInternal = Effect.fnUntraced(function* (p: string) {
-      return (
-        (stateDirectory !== null && isWithinExactRoot(path, p, stateDirectory)) ||
-        (yield* isInternalPath(p))
-      );
-    });
+    const isServerInternal = (p: string) =>
+      (stateDirectory !== null && isWithinExactRoot(path, p, stateDirectory)) ||
+      isInternalCanonicalPath(p);
 
     const held = yield* collectHeldProviders(heldLexicalCwd, displayCwd, now);
     const protectedRes = yield* collectProtectedRoots(displayCwd, held.allProviders, resolveCached);
@@ -1790,7 +1787,7 @@ const make = Effect.gen(function* () {
             ? "account-synced"
             : strongerProvenance(provenance, rootHit.provenance);
       }
-      const protectedByServerState = yield* isServerInternal(canonicalPath);
+      const protectedByServerState = isServerInternal(canonicalPath);
       if (protectedByServerState) provenance = strongerProvenance(provenance, "managed");
       const rootId = hashId(
         "t3-skill-root:v1",
@@ -1843,7 +1840,7 @@ const make = Effect.gen(function* () {
         }
         if (
           !isWithinExactRoot(path, canonicalRoot, spec.boundary) ||
-          (yield* isServerInternal(canonicalRoot)) ||
+          isServerInternal(canonicalRoot) ||
           seenRoots.has(canonicalRoot)
         )
           continue;
@@ -1885,7 +1882,7 @@ const make = Effect.gen(function* () {
               entry.status !== "found" ||
               !isWithinExactRoot(path, entry.canonicalPath, canonicalRoot) ||
               !isWithinExactRoot(path, entry.canonicalPath, spec.boundary) ||
-              (yield* isServerInternal(entry.canonicalPath))
+              isServerInternal(entry.canonicalPath)
             ) {
               continue;
             }
@@ -2293,7 +2290,7 @@ const make = Effect.gen(function* () {
             return yield* new SkillInventoryError({ reason: "snapshot-changed" });
           if (aliasCheck !== "ok") return { status: aliasCheck, copyId: input.copyId };
           if (
-            (yield* isInternalPath(canonicalPath)) ||
+            isInternalCanonicalPath(canonicalPath) ||
             path.basename(canonicalPath).toLowerCase() !== "skill.md"
           ) {
             return { status: "forbidden", copyId: input.copyId };
@@ -2336,7 +2333,7 @@ const make = Effect.gen(function* () {
                   copyId: input.copyId,
                 };
               }
-              if (afterOpen.success.type !== "File" || (yield* isInternalPath(canonicalPath))) {
+              if (afterOpen.success.type !== "File" || isInternalCanonicalPath(canonicalPath)) {
                 return { status: "forbidden" as const, copyId: input.copyId };
               }
               if (!sameFileIdentity(expectedStat, afterOpen.success)) {

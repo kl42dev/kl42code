@@ -5098,7 +5098,7 @@ it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted dr
   );
 
   it.effect.skipIf(!symlinksSupported)(
-    "blocks new protected roots, hard-link aliases, and deterministic ancestor swaps across forTurn, readSkill, and writeSkill while allowing ordinary hard links",
+    "blocks protected roots and deterministic ancestor swaps across forTurn, readSkill, writeSkill, createSkill, and deleteSkill while allowing ordinary hard links",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -5128,7 +5128,7 @@ it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted dr
         yield* fs.writeFileString(ordinarySrc, "---\nname: ordinary\n---\nOrdinary body.\n");
         yield* fs.link(ordinarySrc, ordinarySkillFile);
 
-        // 2. Protected files and a hard-link alias to a protected file.
+        // 2. Protected files and a symlink alias to a protected file.
         const protectedSkill = path.join(protectedDir, "SKILL.md");
         const privateKeySkill = path.join(privateKeysDir, "SKILL.md");
         yield* fs.writeFileString(
@@ -5139,7 +5139,7 @@ it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted dr
         const aliasDir = path.join(workspace, ".claude", "skills", "aliased");
         const aliasedSkillFile = path.join(aliasDir, "SKILL.md");
         yield* fs.makeDirectory(aliasDir, { recursive: true });
-        yield* fs.link(protectedSkill, aliasedSkillFile);
+        yield* fs.symlink(protectedSkill, aliasedSkillFile);
 
         // 3. Race target: swapped right before NodeFSP.open.
         const raceSub = path.join(workspace, ".claude", "skills", "raced");
@@ -5313,6 +5313,82 @@ it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted dr
           assert.isTrue(swappedForWrite);
           assert.equal(writeError.code, "conflict");
           assert.include(yield* fs.readFileString(protectedSkill), "PROTECTED_SKILL_SECRET");
+
+          // R-L2-B: Swap right before openCheckedDirectory during createSkill leaves swap target untouched.
+          if (HostProcess.Platform.defaultValue() !== "win32") {
+            const outsideCreate = path.join(root, "outside-create");
+            yield* fs.makeDirectory(outsideCreate, { recursive: true });
+            const skillsDir = yield* fs.realPath(path.join(workspace, ".claude", "skills"));
+            const parkedSkills = path.join(workspace, ".claude", "skills-parked");
+            let swappedCreate = false;
+            const createSpy = vi
+              .spyOn(NodeFSP, "open")
+              .mockImplementation(async (target, ...rest) => {
+                if (!swappedCreate && String(target) === skillsDir) {
+                  swappedCreate = true;
+                  await nativeFsp.rename(skillsDir, parkedSkills);
+                  await nativeFsp.symlink(outsideCreate, skillsDir);
+                }
+                return nativeFsp.open(target, ...rest);
+              });
+            const restoreCreate = Effect.suspend(() =>
+              Effect.gen(function* () {
+                createSpy.mockRestore();
+                if (swappedCreate) {
+                  yield* fs.remove(skillsDir, { force: true }).pipe(Effect.ignore);
+                  yield* fs.rename(parkedSkills, skillsDir).pipe(Effect.ignore);
+                }
+              }),
+            );
+            const createError = yield* service
+              .createSkill({
+                instanceId,
+                cwd: workspace,
+                scope: "project",
+                name: "swapped-skill",
+                description: "must not escape",
+                body: "Body",
+              })
+              .pipe(Effect.flip, Effect.ensuring(restoreCreate));
+            assert.isTrue(swappedCreate);
+            assert.equal(createError.code, "not_editable");
+            assert.deepEqual(yield* fs.readDirectory(outsideCreate), []);
+            assert.isFalse(yield* fs.exists(path.join(skillsDir, "swapped-skill")));
+
+            // R-L2-B: Swap right before openCheckedDirectory during deleteSkill leaves swap target untouched.
+            const canonicalRaceDir = yield* fs.realPath(raceSub);
+            let swappedDelete = false;
+            const deleteSpy = vi
+              .spyOn(NodeFSP, "open")
+              .mockImplementation(async (target, ...rest) => {
+                if (!swappedDelete && String(target) === canonicalRaceDir) {
+                  swappedDelete = true;
+                  await nativeFsp.rename(raceSub, raceParked);
+                  await nativeFsp.symlink(protectedDir, raceSub);
+                }
+                return nativeFsp.open(target, ...rest);
+              });
+            const restoreDelete = Effect.suspend(() =>
+              Effect.gen(function* () {
+                deleteSpy.mockRestore();
+                if (swappedDelete) {
+                  yield* fs.remove(raceSub, { force: true }).pipe(Effect.ignore);
+                  yield* fs.rename(raceParked, raceSub).pipe(Effect.ignore);
+                }
+              }),
+            );
+            const deleteError = yield* service
+              .deleteSkill({
+                instanceId,
+                cwd: workspace,
+                skillName: "raced",
+                expectedFileId: initialRaceRead.fileId!,
+              })
+              .pipe(Effect.flip, Effect.ensuring(restoreDelete));
+            assert.isTrue(swappedDelete);
+            assert.equal(deleteError.code, "conflict");
+            assert.include(yield* fs.readFileString(protectedSkill), "PROTECTED_SKILL_SECRET");
+          }
         }).pipe(Effect.provide(layer));
       }),
   );

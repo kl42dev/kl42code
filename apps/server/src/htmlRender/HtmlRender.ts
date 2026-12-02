@@ -35,6 +35,7 @@ import {
   makeServerInternalPathGuard,
   type ServerInternalPathGuard,
 } from "../auth/serverInternalPaths.ts";
+import { nativeRealPath } from "../workspace/resolvedPaths.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as HeadlessChrome from "./headlessChrome.ts";
@@ -273,18 +274,21 @@ const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (
   html: string,
   guard: ServerInternalPathGuard,
 ) {
-  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const references = findLocalImages(html);
   const files = yield* Effect.forEach(
     [...new Set(references.map((reference) => reference.path))],
     (referencePath) =>
       Effect.gen(function* () {
         const candidatePath = filePathFor(referencePath);
-        if (isNetworkPath(candidatePath) || (yield* guard.isProtectedPath(candidatePath))) {
+        if (
+          isNetworkPath(candidatePath) ||
+          guard.isProtectedCanonicalPath(path.resolve(candidatePath))
+        ) {
           return { path: referencePath, checked: undefined };
         }
-        const canonical = yield* fileSystem.realPath(candidatePath).pipe(Effect.option);
-        if (Option.isNone(canonical) || (yield* guard.isProtectedPath(canonical.value))) {
+        const canonical = yield* nativeRealPath(candidatePath).pipe(Effect.option);
+        if (Option.isNone(canonical) || guard.isProtectedCanonicalPath(canonical.value)) {
           return { path: referencePath, checked: undefined };
         }
         const checked = yield* Effect.scoped(
@@ -482,17 +486,17 @@ const make = Effect.gen(function* () {
     if (
       !path.isAbsolute(filePath) ||
       isNetworkPath(filePath) ||
-      (yield* internalPathGuard.isProtectedPath(filePath))
+      internalPathGuard.isProtectedCanonicalPath(path.resolve(filePath))
     ) {
       return yield* unreadable;
     }
     // Check the resolved file, so a symlink named .html cannot reach another file.
-    const realPath = yield* fileSystem
-      .realPath(filePath)
-      .pipe(Effect.mapError((cause) => new HtmlRenderFileError({ path: filePath, cause })));
+    const realPath = yield* nativeRealPath(filePath).pipe(
+      Effect.mapError((cause) => new HtmlRenderFileError({ path: filePath, cause })),
+    );
     if (
       !HTML_FILE_EXTENSION.test(realPath) ||
-      (yield* internalPathGuard.isProtectedPath(realPath))
+      internalPathGuard.isProtectedCanonicalPath(realPath)
     ) {
       return yield* unreadable;
     }

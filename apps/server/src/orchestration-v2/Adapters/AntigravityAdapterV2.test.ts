@@ -553,15 +553,21 @@ describe("AntigravityAdapterV2 client file system", () => {
       const protectedSecret = path.join(host.paths.stateDir, "secrets", "acp-protected.txt");
       yield* fileSystem.makeDirectory(path.dirname(protectedSecret), { recursive: true });
       yield* fileSystem.writeFileString(protectedSecret, "ACP_PROTECTED_SECRET");
-      const hardlinkSecret = path.join(workspace, "hardlink-secret.txt");
-      yield* fileSystem.link(protectedSecret, hardlinkSecret);
-      const hardlinkedRead = yield* readTextFile(
-        { sessionId: "mock-session-1", path: hardlinkSecret },
+      const protectedReadError = yield* readTextFile(
+        { sessionId: "mock-session-1", path: protectedSecret },
+        context("fs/read_text_file"),
+      ).pipe(Effect.flip);
+      assert.include(protectedReadError.message, "outside the session workspace");
+      assert.notInclude(protectedReadError.message, "managed by T3 Code");
+      const symlinkSecret = path.join(workspace, "symlink-secret.txt");
+      yield* fileSystem.symlink(protectedSecret, symlinkSecret);
+      const symlinkedRead = yield* readTextFile(
+        { sessionId: "mock-session-1", path: symlinkSecret },
         context("fs/read_text_file"),
       ).pipe(Effect.exit);
       assert.isTrue(
-        Exit.isFailure(hardlinkedRead),
-        "a read through a hard link to a protected server file is denied",
+        Exit.isFailure(symlinkedRead),
+        "a read through a symlink to a protected server file is denied",
       );
       const ordinaryHardlink = path.join(workspace, "ordinary-hardlink.ts");
       yield* fileSystem.link(insidePath, ordinaryHardlink);

@@ -14,7 +14,7 @@ const layer = ServerConfig.layerTest(process.cwd(), { prefix: "t3-repo-instructi
 
 describe("readRepositoryInstructions", () => {
   it.effect(
-    "blocks protected roots and hard-link aliases while reading ordinary repository instructions",
+    "blocks protected roots and symlink aliases while reading ordinary repository instructions",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -26,8 +26,8 @@ describe("readRepositoryInstructions", () => {
         yield* fs.makeDirectory(path.dirname(protectedSecret), { recursive: true });
         yield* fs.writeFileString(protectedSecret, "REPO_INSTR_SECRET");
 
-        const hardlinkedAgents = path.join(repoDir, "AGENTS.md");
-        yield* fs.link(protectedSecret, hardlinkedAgents);
+        const symlinkedAgents = path.join(repoDir, "AGENTS.md");
+        yield* fs.symlink(protectedSecret, symlinkedAgents);
         assert.strictEqual(yield* readRepositoryInstructions(repoDir, "AGENTS.md"), "");
 
         const privateKeysDir = path.join(config.baseDir, "private-keys");

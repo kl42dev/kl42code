@@ -635,7 +635,7 @@ fs.createReadStream(null, { fd: 3 }).on("end", quit).on("data", (chunk) => {
   );
 
   it.effect.skipIf(!symlinksSupported)(
-    "blocks protected local images, protected hard-link aliases, and ancestor swaps in prepare while allowing ordinary hard links",
+    "blocks protected local images, protected symlink aliases, and ancestor swaps in prepare while allowing ordinary hard links",
     () =>
       Effect.gen(function* () {
         const config = yield* ServerConfig.ServerConfig;
@@ -656,11 +656,11 @@ fs.createReadStream(null, { fd: 3 }).on("end", quit).on("data", (chunk) => {
           `data:image/svg+xml;base64,${Base64.encode("<svg>ORDINARY_OK</svg>")}`,
         );
 
-        // 2. Direct protected SVG and a hard-link alias to it must both be refused.
+        // 2. Direct protected SVG and a symlink alias to it must both be refused.
         const protectedSvg = path.join(protectedDir, "secret.svg");
         yield* fileSystem.writeFileString(protectedSvg, "<svg>PROTECTED_SVG_SECRET</svg>");
         const aliasedSvg = path.join(workDir, "aliased.svg");
-        yield* fileSystem.link(protectedSvg, aliasedSvg);
+        yield* fileSystem.symlink(protectedSvg, aliasedSvg);
 
         for (const blockedPath of [protectedSvg, aliasedSvg]) {
           const error = yield* htmlRender.prepare(`<img src="${blockedPath}">`).pipe(Effect.flip);

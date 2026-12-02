@@ -59,6 +59,7 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import { nativeRealPath } from "../workspace/resolvedPaths.ts";
 import { toHostDrivePath } from "../workspace/hostDrivePath.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
@@ -329,7 +330,8 @@ const resolveCanonicalFile = Effect.fn("AssetAccess.resolveCanonicalFile")(funct
   filePath: string,
 ) {
   const guard = yield* makeServerInternalPathGuard;
-  if (yield* guard.isProtectedPath(filePath)) return null;
+  const path = yield* Path.Path;
+  if (guard.isProtectedCanonicalPath(path.resolve(filePath))) return null;
   const fileSystem = yield* FileSystem.FileSystem;
   const canonicalFile = yield* ProjectFaviconResolver.optionOnNotFound(
     fileSystem.realPath(filePath),
@@ -373,7 +375,8 @@ const resolveCanonicalWorkspaceFile = Effect.fn("AssetAccess.resolveCanonicalWor
     if (Option.isNone(resolved)) return null;
 
     const guard = yield* makeServerInternalPathGuard;
-    if (yield* guard.isProtectedPath(resolved.value.absolutePath)) return null;
+    const path = yield* Path.Path;
+    if (guard.isProtectedCanonicalPath(path.resolve(resolved.value.absolutePath))) return null;
 
     const [canonicalRoot, canonicalFile] = yield* Effect.all([
       ProjectFaviconResolver.optionOnNotFound(fileSystem.realPath(input.workspaceRoot)),
@@ -381,7 +384,6 @@ const resolveCanonicalWorkspaceFile = Effect.fn("AssetAccess.resolveCanonicalWor
     ]);
     if (Option.isNone(canonicalRoot) || Option.isNone(canonicalFile)) return null;
 
-    const path = yield* Path.Path;
     const relative = path.relative(canonicalRoot.value, canonicalFile.value);
     if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) return null;
 
@@ -1131,21 +1133,26 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
 
   if (claims.kind === "environment-theme-background") {
     const config = yield* ServerConfig.ServerConfig;
-    const fileSystem = yield* FileSystem.FileSystem;
     const guard = yield* makeServerInternalPathGuard;
-    // The themes directory may be a symlink; openMediaFile refuses any path that is not canonical.
-    const themesDir = yield* fileSystem
-      .realPath(config.environmentThemesDir)
-      .pipe(Effect.orElseSucceed(() => null));
+    // The themes directory or background file may be canonicalized once before the no-follow open.
+    const themesDir = yield* nativeRealPath(config.environmentThemesDir).pipe(
+      Effect.orElseSucceed(() => null),
+    );
     const background = themesDir === null ? null : findThemeBackground(themesDir, claims.themeId);
     if (background === null) return null;
-    const file = yield* openMediaFile(background.path, { guard }).pipe(
+    const canonicalBackground = yield* nativeRealPath(background.path).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (canonicalBackground === null) return null;
+    const file = yield* openMediaFile(canonicalBackground, { guard }).pipe(
       Effect.tapError((cause) =>
-        Effect.logError("Failed to open theme background.", { path: background.path, cause }),
+        Effect.logError("Failed to open theme background.", { path: canonicalBackground, cause }),
       ),
       Effect.orElseSucceed(() => null),
     );
-    return file ? ({ kind: "file", path: background.path, file } satisfies ResolvedAsset) : null;
+    return file
+      ? ({ kind: "file", path: canonicalBackground, file } satisfies ResolvedAsset)
+      : null;
   }
 
   if (claims.kind === "native-app-icon") {

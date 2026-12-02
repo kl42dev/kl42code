@@ -431,15 +431,35 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
   } satisfies ServerInternalPathGuard;
 });
 
-/** Builds the single owner for server-internal protected paths from `ServerConfig`. */
-export const makeServerInternalPathGuard = Effect.gen(function* () {
-  const config = yield* ServerConfig.ServerConfig;
-  return yield* makeServerInternalPathGuardForDirs({
+const cachedGuardsByConfig = new WeakMap<
+  ServerConfig.ServerConfig["Service"],
+  Map<NodeJS.Platform, ServerInternalPathGuard>
+>();
+
+/** Builds (and memoizes per `ServerConfig` instance) the prebuilt guard without requiring `ServerConfig` in `R`. */
+export const makeServerInternalPathGuardForConfig = Effect.fn(
+  "ServerInternalPaths.makeServerInternalPathGuardForConfig",
+)(function* (config: ServerConfig.ServerConfig["Service"]) {
+  const platform = yield* HostProcess.Platform;
+  const byPlatform = cachedGuardsByConfig.get(config);
+  const cached = byPlatform?.get(platform);
+  if (cached !== undefined) return cached;
+  const guard = yield* makeServerInternalPathGuardForDirs({
     baseDir: config.baseDir,
     stateDir: config.stateDir,
     secretsDir: config.secretsDir,
   });
+  const next = byPlatform ?? new Map<NodeJS.Platform, ServerInternalPathGuard>();
+  next.set(platform, guard);
+  cachedGuardsByConfig.set(config, next);
+  return guard;
 });
+
+/** Builds (and memoizes per `ServerConfig`) the single owner for server-internal protected paths. */
+export const makeServerInternalPathGuard = Effect.flatMap(
+  ServerConfig.ServerConfig,
+  makeServerInternalPathGuardForConfig,
+);
 
 /** Builds a check for the server's own state files, which client file reads do not serve. */
 export const makeIsServerInternalPath = Effect.map(

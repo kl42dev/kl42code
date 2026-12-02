@@ -3824,7 +3824,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
   );
 
   it.effect.skipIf(!symlinksSupported)(
-    "blocks protected hard-link aliases and deterministic ancestor swaps in listInventory and readFile while allowing ordinary hard links",
+    "blocks protected symlink aliases and deterministic ancestor swaps in listInventory and readFile while allowing ordinary hard links",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -3851,7 +3851,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         );
         yield* fs.link(ordinarySrc, ordinaryFile);
 
-        // 2. Hard-link alias inside .agents/skills pointing to a protected file must not leak frontmatter or body.
+        // 2. Symlink alias inside .agents/skills pointing to a protected file must not leak frontmatter or body.
         const protectedSecret = path.join(protectedDir, "SKILL.md");
         yield* fs.writeFileString(
           protectedSecret,
@@ -3860,7 +3860,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         const aliasDir = path.join(repoDir, ".agents", "skills", "aliased");
         const aliasFile = path.join(aliasDir, "SKILL.md");
         yield* fs.makeDirectory(aliasDir, { recursive: true });
-        yield* fs.link(protectedSecret, aliasFile);
+        yield* fs.symlink(protectedSecret, aliasFile);
 
         // 3. Race target: swapped right before NodeFSP.open during readFile.
         const raceDir = path.join(repoDir, ".agents", "skills", "raced");

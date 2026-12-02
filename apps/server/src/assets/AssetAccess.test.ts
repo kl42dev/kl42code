@@ -2026,17 +2026,17 @@ describe("AssetAccess", () => {
           expect(faviconError._tag).toBe("AssetProjectFaviconNotFoundError");
         }
 
-        // Hard-link aliases inside workspace pointing to protected files must be refused on issuance and delivery.
+        // Symlink aliases inside workspace pointing to protected files must be refused on issuance and delivery.
         const protectedSecret = path.join(config.stateDir, "secret-request-files", "token.svg");
         yield* fs.writeFileString(protectedSecret, "<svg>SECRET_TOKEN</svg>");
-        const workspaceHardLink = path.join(workspace, "aliased.svg");
-        yield* fs.link(protectedSecret, workspaceHardLink);
+        const workspaceSymlink = path.join(workspace, "aliased.svg");
+        yield* fs.symlink(protectedSecret, workspaceSymlink);
 
         const wsAliasError = yield* issueAssetUrl({
           resource: {
             _tag: "workspace-file",
             threadId: ThreadId.make("thread-1"),
-            path: workspaceHardLink,
+            path: workspaceSymlink,
           },
           workspaceRoot: workspace,
         }).pipe(Effect.flip);
@@ -2048,7 +2048,7 @@ describe("AssetAccess", () => {
         }).pipe(Effect.flip);
         expect(faviconAliasError._tag).toBe("AssetProjectFaviconNotFoundError");
 
-        // Replacing a previously issued HTML workspace file's sibling with a hard link to a protected file
+        // Replacing a previously issued HTML workspace file's sibling with a symlink to a protected file
         // must resolve to null (never serve protected bytes).
         const pagePath = path.join(workspace, "index.html");
         const cssPath = path.join(workspace, "style.css");
@@ -2066,7 +2066,7 @@ describe("AssetAccess", () => {
           .slice(`${ASSET_ROUTE_PREFIX}/`.length)
           .split("/")[0]!;
         yield* fs.remove(cssPath);
-        yield* fs.link(protectedSecret, cssPath);
+        yield* fs.symlink(protectedSecret, cssPath);
         expect(yield* resolveAsset(pageToken, "style.css")).toBeNull();
       }).pipe(Effect.provide(layerTest)),
   );
