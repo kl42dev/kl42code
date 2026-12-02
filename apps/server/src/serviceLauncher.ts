@@ -754,14 +754,11 @@ export async function readPendingServiceUpdateState(
   try {
     restorePending = await databaseRestorePending(baseDir, pending);
   } catch (cause) {
-    const code = cause instanceof Error && "code" in cause ? cause.code : undefined;
-    if (code !== "ENOTDIR") {
-      return {
-        kind: "unreadable_state",
-        statePath: restoreMarkerPath(baseDir, pending.id),
-        cause,
-      };
-    }
+    return {
+      kind: "unreadable_state",
+      statePath: restoreMarkerPath(baseDir, pending.id),
+      cause,
+    };
   }
   return {
     kind: restorePending ? "rollback_pending" : "update_pending",
