@@ -30,6 +30,15 @@ import {
 } from "@t3tools/contracts";
 import * as ProjectService from "./ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ServerConfig from "../config.ts";
+import { makeServerInternalPathGuardForDirs } from "../auth/serverInternalPaths.ts";
+import {
+  readAllNativeFd,
+  withCheckedDirectoryTail,
+  writeAllNativeFd,
+} from "../assets/MediaFile.ts";
+import { isSkillTreeNativeError, type SkillTreeNative } from "../skills/skillTreeNative.ts";
+import { isWithinExactRoot, nativeRealPath } from "../workspace/resolvedPaths.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { generateProjectSetupScript } from "./projectSetupScript.ts";
 import { appendSetupConfig, suggestSetupCommand } from "./projectSetupPlan.ts";
@@ -100,6 +109,14 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const generators = yield* TextGeneration.TextGeneration;
+  const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const internalPathGuard = Option.isSome(serverConfigOption)
+    ? yield* makeServerInternalPathGuardForDirs({
+        baseDir: serverConfigOption.value.baseDir,
+        stateDir: serverConfigOption.value.stateDir,
+        secretsDir: serverConfigOption.value.secretsDir,
+      })
+    : undefined;
   const locks = yield* KeyedLock.make<string>();
   const previews = new Map<
     string,
@@ -131,7 +148,7 @@ const make = Effect.gen(function* () {
         reason: "unavailable",
         message: "Project no longer exists.",
       });
-    const root = yield* fs.realPath(project.value.workspaceRoot);
+    const root = yield* nativeRealPath(project.value.workspaceRoot);
     const settings = yield* settingsService.getSettings;
     const actionsBefore = resolveProjectScripts(settings, project.value);
     const names = yield* fs.readDirectory(root);
@@ -464,18 +481,171 @@ const make = Effect.gen(function* () {
         previews.delete(input.previewRevision);
         const filesSaved: string[] = [];
         const warnings: string[] = [COMMIT_WARNING];
+        const readHeldRegularFile = (
+          native: SkillTreeNative,
+          dirFd: number,
+          name: string,
+        ): string | null => {
+          let fileFd: number;
+          try {
+            fileFd = native.openFile(dirFd, name);
+          } catch (cause) {
+            if (isSkillTreeNativeError(cause) && cause.reason === "missing") return null;
+            throw cause;
+          }
+          try {
+            const stat = native.stat(fileFd);
+            if (stat.kind !== "file" || stat.size > 131072n) {
+              throw new ProjectSetupError({
+                reason: "invalid",
+                message: `Setup input must be a regular file smaller than 128 KiB: ${name}.`,
+              });
+            }
+            return new TextDecoder("utf-8").decode(readAllNativeFd(native, fileFd, 131072));
+          } finally {
+            try {
+              native.close(fileFd);
+            } catch {
+              // Best-effort cleanup.
+            }
+          }
+        };
         for (const file of saved.preview.files) {
           const target = path.join(saved.root, file.path);
+          const targetDir = path.dirname(target);
+          const leafName = path.basename(target);
+          const stagedName = `.t3-setup-${yield* random.uuidV4()}`;
+          const recoveryDirName = `.t3-setup-recovery-${yield* random.uuidV4()}`;
+          const afterBytes = new TextEncoder().encode(file.after);
           const written = yield* Effect.scoped(
             Effect.gen(function* () {
-              yield* fs.makeDirectory(path.dirname(target), { recursive: true });
-              if ((yield* fs.realPath(path.dirname(target))) !== path.dirname(target))
+              if (
+                !isWithinExactRoot(path, target, saved.root) ||
+                (internalPathGuard !== undefined &&
+                  internalPathGuard.isProtectedCanonicalPath(target))
+              ) {
+                return yield* new ProjectSetupError({
+                  reason: "unsafe",
+                  message: "Setup destination is outside the project root.",
+                });
+              }
+
+              const nativeOutcome = yield* withCheckedDirectoryTail(
+                {
+                  canonicalDirectory: targetDir,
+                  ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+                  validatePath: (candidate) => isWithinExactRoot(path, candidate, saved.root),
+                },
+                ({ fd: parentFd, native }) => {
+                  const stagedFd = native.create(parentFd, stagedName, 0o644);
+                  let stagedExists = true;
+                  let recoveryFd: number | undefined;
+                  try {
+                    try {
+                      writeAllNativeFd(native, stagedFd, afterBytes);
+                    } finally {
+                      native.close(stagedFd);
+                    }
+                    if (readHeldRegularFile(native, parentFd, leafName) !== file.before) {
+                      return {
+                        status: "conflict",
+                        message: "A destination changed during saving.",
+                      } as const;
+                    }
+                    if (file.before === null) {
+                      native.rename(parentFd, stagedName, parentFd, leafName, "exclusive");
+                      stagedExists = false;
+                      return { status: "saved" } as const;
+                    }
+                    native.mkdir(parentFd, recoveryDirName);
+                    recoveryFd = native.openDirectory(parentFd, recoveryDirName);
+                    const recoveryPath = path.join(targetDir, recoveryDirName, leafName);
+                    native.rename(parentFd, leafName, recoveryFd, leafName, "plain");
+                    warnings.push(
+                      `Previous ${file.path} retained at ${recoveryPath}. Review this recovery file before removing it; an editor with the original file open can still write to it.`,
+                    );
+                    let displacedBytes: Uint8Array | undefined;
+                    try {
+                      const displaced = readHeldRegularFile(native, recoveryFd, leafName);
+                      if (displaced !== null) {
+                        displacedBytes = new TextEncoder().encode(displaced);
+                      }
+                      if (displaced !== file.before) {
+                        throw new ProjectSetupError({
+                          reason: "conflict",
+                          message: "The existing configuration changed while saving.",
+                        });
+                      }
+                      native.rename(parentFd, stagedName, parentFd, leafName, "exclusive");
+                      stagedExists = false;
+                      return { status: "saved" } as const;
+                    } catch (publishError) {
+                      try {
+                        if (displacedBytes !== undefined) {
+                          const restoreName = `${stagedName}.restore`;
+                          const restoreFd = native.create(parentFd, restoreName, 0o644);
+                          try {
+                            writeAllNativeFd(native, restoreFd, displacedBytes);
+                          } finally {
+                            native.close(restoreFd);
+                          }
+                          try {
+                            native.rename(parentFd, restoreName, parentFd, leafName, "exclusive");
+                          } catch {
+                            native.unlink(parentFd, restoreName, "file");
+                          }
+                        } else {
+                          native.rename(recoveryFd, leafName, parentFd, leafName, "exclusive");
+                        }
+                      } catch {
+                        // Exclusive restoration preserves any replacement created by another writer.
+                      }
+                      throw publishError;
+                    }
+                  } finally {
+                    if (recoveryFd !== undefined) {
+                      try {
+                        native.close(recoveryFd);
+                      } catch {
+                        // Best-effort cleanup.
+                      }
+                    }
+                    if (stagedExists) {
+                      try {
+                        native.unlink(parentFd, stagedName, "file");
+                      } catch {
+                        // Best-effort cleanup.
+                      }
+                    }
+                  }
+                },
+              );
+
+              if (nativeOutcome.status === "refused") {
+                return yield* new ProjectSetupError({
+                  reason: "unsafe",
+                  message: "Setup destination parent is a symlink.",
+                });
+              }
+              if (nativeOutcome.status === "ok") {
+                if (nativeOutcome.value.status === "conflict") {
+                  return yield* new ProjectSetupError({
+                    reason: "conflict",
+                    message: nativeOutcome.value.message,
+                  });
+                }
+                return;
+              }
+
+              // Fallback on Windows or when the native addon is unavailable.
+              yield* fs.makeDirectory(targetDir, { recursive: true });
+              if ((yield* fs.realPath(targetDir)) !== targetDir)
                 return yield* new ProjectSetupError({
                   reason: "unsafe",
                   message: "Setup destination parent is a symlink.",
                 });
               const staged = yield* fs.makeTempFileScoped({
-                directory: path.dirname(target),
+                directory: targetDir,
                 prefix: ".t3-setup-",
               });
               yield* fs.writeFileString(staged, file.after);
@@ -489,10 +659,10 @@ const make = Effect.gen(function* () {
                 yield* Effect.uninterruptible(
                   Effect.gen(function* () {
                     const recoveryDirectory = yield* fs.makeTempDirectory({
-                      directory: path.dirname(target),
+                      directory: targetDir,
                       prefix: ".t3-setup-recovery-",
                     });
-                    const recovery = path.join(recoveryDirectory, path.basename(target));
+                    const recovery = path.join(recoveryDirectory, leafName);
                     yield* fs.rename(target, recovery);
                     warnings.push(
                       `Previous ${file.path} retained at ${recovery}. Review this recovery file before removing it; an editor with the original file open can still write to it.`,

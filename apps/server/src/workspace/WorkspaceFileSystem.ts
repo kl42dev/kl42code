@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 
 import type {
@@ -22,6 +23,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 
 import {
+  createExclusiveFileInCheckedDirectory,
   openMediaFile,
   openWritableMediaFile,
   readMediaFileHeader,
@@ -612,88 +614,137 @@ export const make = Effect.gen(function* () {
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;
 
-    yield* fileSystem.makeDirectory(path.dirname(realTargetPath), { recursive: true }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new WorkspaceFileSystemOperationError({
-            workspaceRoot: input.cwd,
-            relativePath: input.relativePath,
-            resolvedPath: realTargetPath,
-            operationPath: path.dirname(realTargetPath),
-            operation: "make-directory",
-            cause,
+    const escapeError = (resolvedPath = realTargetPath) =>
+      new WorkspaceFilePathEscapeError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedWorkspaceRoot: target.realWorkspaceRoot,
+        resolvedPath,
+      });
+
+    const writeError =
+      (operation: "make-directory" | "write-file", operationPath: string) => (cause: unknown) =>
+        new WorkspaceFileSystemOperationError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+          resolvedPath: realTargetPath,
+          operationPath,
+          operation,
+          cause,
+        });
+
+    const overwriteExisting = () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const opened = yield* openWritableMediaFile(realTargetPath, {
+            mode: "existing",
+            guard,
+          }).pipe(
+            Effect.mapError((error) => {
+              const code =
+                error.cause instanceof Error && "code" in error.cause
+                  ? (error.cause as { code?: unknown }).code
+                  : undefined;
+              return code === "ENOENT"
+                ? ("missing" as const)
+                : writeError("write-file", realTargetPath)(error.cause);
+            }),
+          );
+          if (opened === null) {
+            return yield* escapeError();
+          }
+          // readFile decodes the BOM away, so an editor save preserves it when read authority exists.
+          const keepsBom =
+            opened.readable &&
+            !input.contents.startsWith(UTF8_BOM) &&
+            (yield* Effect.promise(() => handleStartsWithUtf8Bom(opened.handle)));
+          const contents = keepsBom ? UTF8_BOM + input.contents : input.contents;
+          const bytes = new TextEncoder().encode(contents);
+          yield* Effect.tryPromise({
+            try: () => writeAllToHandle(opened.handle, bytes, true),
+            catch: writeError("write-file", realTargetPath),
+          });
+          return false;
+        }),
+      );
+
+    const createMissing = Effect.gen(function* () {
+      const bytes = new TextEncoder().encode(input.contents);
+      const created = yield* createExclusiveFileInCheckedDirectory(realTargetPath, bytes, {
+        guard,
+        validatePath: (candidate) => isInsideRealRoot(target.realWorkspaceRoot, candidate),
+      }).pipe(Effect.mapError((error) => writeError("write-file", realTargetPath)(error.cause)));
+      if (created.status === "created") return true;
+      if (created.status === "exists") return "exists" as const;
+      if (created.status === "refused") return yield* escapeError();
+
+      // Fallback on Windows or when the native addon is unavailable.
+      yield* fileSystem
+        .makeDirectory(path.dirname(realTargetPath), { recursive: true })
+        .pipe(Effect.mapError(writeError("make-directory", path.dirname(realTargetPath))));
+      const realParent = yield* Effect.tryPromise({
+        try: () => NodeFSP.realpath(path.dirname(realTargetPath)),
+        catch: writeError("make-directory", path.dirname(realTargetPath)),
+      });
+      if (
+        realParent !== path.dirname(realTargetPath) ||
+        !isInsideRealRoot(target.realWorkspaceRoot, realTargetPath) ||
+        guard.isProtectedCanonicalPath(realTargetPath)
+      ) {
+        return yield* escapeError();
+      }
+      const fallbackResult = yield* Effect.tryPromise({
+        try: async () => {
+          let handle: NodeFSP.FileHandle;
+          try {
+            handle = await NodeFSP.open(
+              realTargetPath,
+              NodeFS.constants.O_WRONLY |
+                NodeFS.constants.O_CREAT |
+                NodeFS.constants.O_EXCL |
+                (NodeFS.constants.O_NOFOLLOW ?? 0) |
+                (NodeFS.constants.O_NONBLOCK ?? 0),
+            );
+          } catch (cause) {
+            const code =
+              cause instanceof Error && "code" in cause
+                ? (cause as { code?: unknown }).code
+                : undefined;
+            if (code === "EEXIST") return "exists" as const;
+            if (code === "ELOOP" || code === "EISDIR" || code === "ENXIO") {
+              return "refused" as const;
+            }
+            throw cause;
+          }
+          try {
+            await writeAllToHandle(handle, bytes, false);
+            return "created" as const;
+          } finally {
+            await handle.close().catch(() => undefined);
+          }
+        },
+        catch: writeError("write-file", realTargetPath),
+      });
+      if (fallbackResult === "refused") return yield* escapeError();
+      return fallbackResult === "created" ? true : ("exists" as const);
+    });
+
+    const created = yield* overwriteExisting().pipe(
+      Effect.catchIf(
+        (error): error is "missing" => error === "missing",
+        () =>
+          Effect.gen(function* () {
+            const outcome = yield* createMissing;
+            if (outcome !== "exists") return outcome;
+            return yield* overwriteExisting().pipe(
+              Effect.mapError((err) =>
+                err === "missing"
+                  ? writeError("write-file", realTargetPath)(new Error("Target disappeared"))
+                  : err,
+              ),
+            );
           }),
       ),
-    );
-
-    const created = yield* Effect.scoped(
-      Effect.gen(function* () {
-        const opened = yield* openWritableMediaFile(realTargetPath, {
-          mode: "create-or-overwrite",
-          guard,
-        }).pipe(
-          Effect.mapError(
-            (error) =>
-              new WorkspaceFileSystemOperationError({
-                workspaceRoot: input.cwd,
-                relativePath: input.relativePath,
-                resolvedPath: realTargetPath,
-                operationPath: realTargetPath,
-                operation: "write-file",
-                cause: error.cause,
-              }),
-          ),
-        );
-        if (opened === null) {
-          return yield* new WorkspaceFilePathEscapeError({
-            workspaceRoot: input.cwd,
-            relativePath: input.relativePath,
-            resolvedWorkspaceRoot: target.realWorkspaceRoot,
-            resolvedPath: realTargetPath,
-          });
-        }
-        const inGitAfterOpen = yield* Effect.tryPromise({
-          try: () => isInGitFolder(opened.canonicalPath),
-          catch: (cause) =>
-            new WorkspaceFileSystemOperationError({
-              workspaceRoot: input.cwd,
-              relativePath: input.relativePath,
-              resolvedPath: opened.canonicalPath,
-              operationPath: opened.canonicalPath,
-              operation: "stat",
-              cause,
-            }),
-        });
-        if (!isInsideRealRoot(target.realWorkspaceRoot, opened.canonicalPath) || inGitAfterOpen) {
-          return yield* new WorkspaceFilePathEscapeError({
-            workspaceRoot: input.cwd,
-            relativePath: input.relativePath,
-            resolvedWorkspaceRoot: target.realWorkspaceRoot,
-            resolvedPath: opened.canonicalPath,
-          });
-        }
-
-        // readFile decodes the BOM away, so an editor save would otherwise drop it from the file.
-        const keepsBom =
-          !opened.created &&
-          !input.contents.startsWith(UTF8_BOM) &&
-          (yield* Effect.promise(() => handleStartsWithUtf8Bom(opened.handle)));
-        const contents = keepsBom ? UTF8_BOM + input.contents : input.contents;
-        const bytes = new TextEncoder().encode(contents);
-        yield* Effect.tryPromise({
-          try: () => writeAllToHandle(opened.handle, bytes, !opened.created),
-          catch: (cause) =>
-            new WorkspaceFileSystemOperationError({
-              workspaceRoot: input.cwd,
-              relativePath: input.relativePath,
-              resolvedPath: realTargetPath,
-              operationPath: realTargetPath,
-              operation: "write-file",
-              cause,
-            }),
-        });
-        return opened.created;
-      }),
     );
 
     // Editor autosave overwrites existing files, which leaves the indexed paths unchanged, and

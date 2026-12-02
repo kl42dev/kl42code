@@ -12,7 +12,14 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { vi } from "vite-plus/test";
 
-import { openMediaFile, openWritableMediaFile, readMediaFileBytes } from "../assets/MediaFile.ts";
+import {
+  createExclusiveFileInCheckedDirectory,
+  openCheckedDirectory,
+  openMediaFile,
+  openWritableMediaFile,
+  readMediaFileBytes,
+  unlinkInCheckedDirectory,
+} from "../assets/MediaFile.ts";
 import * as ServerConfig from "../config.ts";
 import {
   acquireIsolatedHomeFixture,
@@ -521,11 +528,123 @@ it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "
           return nativeOpen(target, flags, mode);
         });
       const writeOpened = yield* openWritableMediaFile(safeFile, {
-        mode: "create-or-overwrite",
+        mode: "existing",
         guard,
       }).pipe(Effect.scoped);
       assert.isTrue(swappedForWrite);
       assert.isNull(writeOpened);
       assert.equal(yield* fs.readFileString(secretFile), "TOP_SECRET_DO_NOT_TRUNCATE");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
+  "creates and unlinks entries relative to a held proved parent and leaves the destination untouched on refusal",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-l2-held-parent-", {
+        createStateDir: true,
+      });
+      const config = yield* makeIsolatedServerConfig(fixture);
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const guard = yield* makeServerInternalPathGuard.pipe(
+        Effect.provideService(ServerConfig.ServerConfig, config),
+      );
+      const workspace = yield* Effect.promise(() =>
+        NodeFSP.mkdir(path.join(fixture.fixtureRoot, "workspace"), { recursive: true }).then(() =>
+          NodeFSP.realpath(path.join(fixture.fixtureRoot, "workspace")),
+        ),
+      );
+      const outside = yield* Effect.promise(() =>
+        NodeFSP.mkdir(path.join(fixture.fixtureRoot, "outside"), { recursive: true }).then(() =>
+          NodeFSP.realpath(path.join(fixture.fixtureRoot, "outside")),
+        ),
+      );
+
+      // 1. Checked directory open accepts canonical directory and refuses protected root or symlink.
+      const openedDir = yield* openCheckedDirectory(workspace, { guard }).pipe(Effect.scoped);
+      assert.isNotNull(openedDir);
+      assert.isNull(
+        yield* openCheckedDirectory(path.join(config.stateDir, "secrets"), { guard }).pipe(
+          Effect.scoped,
+        ),
+      );
+
+      // 2. Exclusive creation creates only the missing tail under the held parent and writes bytes.
+      const nestedFile = path.join(workspace, "deep", "sub", "hello.txt");
+      const created = yield* createExclusiveFileInCheckedDirectory(
+        nestedFile,
+        new TextEncoder().encode("held-parent"),
+        { guard },
+      );
+      assert.equal(created.status, "created");
+      assert.equal(yield* fs.readFileString(nestedFile), "held-parent");
+
+      // Re-creating the same file reports exists without clobbering.
+      const duplicate = yield* createExclusiveFileInCheckedDirectory(
+        nestedFile,
+        new TextEncoder().encode("overwrite"),
+        { guard },
+      );
+      assert.equal(duplicate.status, "exists");
+      assert.equal(yield* fs.readFileString(nestedFile), "held-parent");
+
+      // 3. Refusal on ancestor swap right before openCheckedDirectory leaves the destination namespace untouched.
+      const stageDir = path.join(workspace, "stage");
+      const parkedStage = path.join(workspace, "stage-parked");
+      yield* fs.makeDirectory(stageDir, { recursive: true });
+      const targetUnderStage = path.join(stageDir, "new-dir", "child", "escape.txt");
+      const nativeOpen = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises").then((actual) => actual.open),
+      );
+      let swapped = false;
+      using _swapSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, flags, mode) => {
+        if (!swapped && String(target) === stageDir) {
+          swapped = true;
+          NodeFS.renameSync(stageDir, parkedStage);
+          NodeFS.symlinkSync(outside, stageDir);
+        }
+        return nativeOpen(target, flags, mode);
+      });
+      const refused = yield* createExclusiveFileInCheckedDirectory(
+        targetUnderStage,
+        new TextEncoder().encode("escape"),
+        { guard },
+      );
+      _swapSpy[Symbol.dispose]();
+      assert.isTrue(swapped);
+      assert.equal(refused.status, "refused");
+      assert.deepEqual(yield* fs.readDirectory(outside), []);
+      assert.deepEqual(yield* fs.readDirectory(parkedStage), []);
+
+      // 4. Unlink relative to held parent removes the file, and refuses if ancestor swaps before open.
+      const unlinked = yield* unlinkInCheckedDirectory(nestedFile, { guard, kind: "file" });
+      assert.equal(unlinked.status, "removed");
+      assert.isFalse(yield* fs.exists(nestedFile));
+
+      const victimDir = path.join(workspace, "victim");
+      const parkedVictim = path.join(workspace, "victim-parked");
+      yield* fs.makeDirectory(victimDir, { recursive: true });
+      const victimFile = path.join(victimDir, "keep.txt");
+      const outsideKeep = path.join(outside, "keep.txt");
+      yield* fs.writeFileString(victimFile, "local");
+      yield* fs.writeFileString(outsideKeep, "do-not-delete");
+      let swappedUnlink = false;
+      using _unlinkSpy = vi
+        .spyOn(NodeFSP, "open")
+        .mockImplementation(async (target, flags, mode) => {
+          if (!swappedUnlink && String(target) === victimDir) {
+            swappedUnlink = true;
+            NodeFS.renameSync(victimDir, parkedVictim);
+            NodeFS.symlinkSync(outside, victimDir);
+          }
+          return nativeOpen(target, flags, mode);
+        });
+      const refusedUnlink = yield* unlinkInCheckedDirectory(victimFile, { guard, kind: "file" });
+      _unlinkSpy[Symbol.dispose]();
+      assert.isTrue(swappedUnlink);
+      assert.equal(refusedUnlink.status, "refused");
+      assert.equal(yield* fs.readFileString(outsideKeep), "do-not-delete");
+      assert.equal(yield* fs.readFileString(path.join(parkedVictim, "keep.txt")), "local");
     }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -1136,5 +1136,52 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           );
         }),
     );
+
+    it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
+      "refuses nested new-file creation on ancestor swap without creating directories or files in the swap target",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const outside = yield* makeTempDir;
+          const subDir = path.join(cwd, "sub");
+          const parkedDir = path.join(cwd, "sub-parked");
+          yield* fileSystem.makeDirectory(subDir, { recursive: true });
+          const canonicalSubDir = yield* fileSystem.realPath(subDir);
+          const native = yield* Effect.promise(() =>
+            vi.importActual<typeof NodeFSP>("node:fs/promises"),
+          );
+
+          let swapped = false;
+          const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+            if (!swapped && String(target) === canonicalSubDir) {
+              swapped = true;
+              await native.rename(subDir, parkedDir);
+              await native.symlink(outside, subDir);
+            }
+            return native.open(target, ...rest);
+          });
+          const cleanup = Effect.suspend(() =>
+            Effect.sync(() => {
+              openSpy.mockReset().mockImplementation(native.open);
+            }),
+          );
+
+          const error = yield* workspaceFileSystem
+            .writeFile({
+              cwd,
+              relativePath: "sub/nested/deep/new.txt",
+              contents: "must-not-escape",
+            })
+            .pipe(Effect.flip, Effect.ensuring(cleanup));
+
+          expect(swapped).toBe(true);
+          expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(yield* fileSystem.readDirectory(outside)).toEqual([]);
+          expect(yield* fileSystem.readDirectory(parkedDir)).toEqual([]);
+        }),
+    );
   });
 });

@@ -67,9 +67,11 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import {
+  createExclusiveFileInCheckedDirectory,
   openMediaFile,
   openWritableMediaFile,
   readMediaFileBytes,
+  unlinkInCheckedDirectory,
   type MediaFileIdentity,
 } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
@@ -2115,6 +2117,36 @@ export const layer = Layer.effect(
       });
       yield* Effect.gen(function* () {
         if (yield* outsideRoot(targetDirectory)) return yield* refuseLocation;
+        const resolvedDirectory = yield* realPathThroughExisting(path, targetDirectory);
+        if (resolvedDirectory === null) return yield* refuseLocation;
+        const canonicalTargetFile = path.join(resolvedDirectory.path, "SKILL.md");
+        const created = yield* createExclusiveFileInCheckedDirectory(canonicalTargetFile, bytes, {
+          ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+          validatePath: (candidate) =>
+            (isWithinRoot(path, candidate, root.real) ||
+              (candidate !== canonicalTargetFile && isWithinRoot(path, root.real, candidate))) &&
+            (stateDirectory === null ||
+              !isWithinResolvedRoot(
+                path,
+                { path: candidate, missing: 0 },
+                { path: stateDirectory, missing: 0 },
+                ignoreMissingPathCase,
+              )),
+          mode: 0o644,
+        }).pipe(
+          Effect.mapError((error) => ioError(`Failed to create '${targetFile}'`)(error.cause)),
+        );
+
+        if (created.status === "created") return;
+        if (created.status === "exists") {
+          return yield* new ActivePromptSkillError({
+            code: "already_exists",
+            detail: `A skill already exists at '${targetFile}'.`,
+          });
+        }
+        if (created.status === "refused") return yield* refuseLocation;
+
+        // Fallback on Windows or when the native addon is unavailable.
         yield* fileSystem
           .makeDirectory(targetDirectory, { recursive: true })
           .pipe(Effect.mapError(ioError(`Failed to create '${targetDirectory}'`)));
@@ -2206,6 +2238,40 @@ export const layer = Layer.effect(
         if (input.expectedFileId !== undefined && fileId !== input.expectedFileId) {
           return yield* conflict;
         }
+        const targetIno = Option.getOrUndefined(target.info.ino);
+        const expectedStat =
+          verifiedStats !== undefined
+            ? {
+                dev: verifiedStats.dev,
+                ino: verifiedStats.ino,
+                size: verifiedStats.size,
+                mtimeNs: verifiedStats.mtimeNs,
+              }
+            : targetIno !== undefined
+              ? { dev: BigInt(target.info.dev), ino: targetIno }
+              : undefined;
+        const parentDirectory = path.dirname(target.real);
+        const unlinked = yield* unlinkInCheckedDirectory(target.real, {
+          ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+          kind: "file",
+          ...(expectedStat === undefined ? {} : { expectedStat }),
+        }).pipe(Effect.mapError((error) => removeError(error.cause)));
+
+        if (unlinked.status === "removed") {
+          // Only the `<skills>/<name>/` folder a skill owns, never a skills root itself.
+          if (path.basename(path.dirname(parentDirectory)) === "skills") {
+            yield* unlinkInCheckedDirectory(parentDirectory, {
+              ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+              kind: "directory",
+            }).pipe(Effect.ignore);
+          }
+          return;
+        }
+        if (unlinked.status !== "unsupported") {
+          return yield* conflict;
+        }
+
+        // Fallback on Windows or when the native addon is unavailable.
         const real = yield* realPath(target.file).pipe(Effect.mapError(entryError));
         if (real !== target.real || (yield* isInternalPath(real))) return yield* conflict;
         const entry = yield* fileSystem.lstat(target.real).pipe(Effect.mapError(entryError));
@@ -2224,7 +2290,6 @@ export const layer = Layer.effect(
         }
         // An external change can still race the final stat and unlink.
         yield* fileSystem.remove(target.real).pipe(Effect.mapError(entryError));
-        const parentDirectory = path.dirname(target.real);
         // Only the `<skills>/<name>/` folder a skill owns, never a skills root itself.
         if (path.basename(path.dirname(parentDirectory)) !== "skills") return;
         yield* removeEmptyDirectory(parentDirectory).pipe(Effect.ignore);
