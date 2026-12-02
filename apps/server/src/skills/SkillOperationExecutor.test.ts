@@ -15,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import {
   SkillOperationId,
+  SkillOperationRefusalReason,
   SkillOperationRequestId,
   SkillOperationTargetIdentity,
   type SkillOperationKind,
@@ -32,6 +33,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
@@ -114,6 +116,11 @@ type FakeWorkerOptions = {
 
 interface HarnessOptions {
   readonly startupInspectors?: Partial<Record<SkillOperationKind, Executor.SkillOperationObserver>>;
+  readonly config?: {
+    readonly startupInspectors?: Partial<
+      Record<SkillOperationKind, Executor.SkillOperationObserver>
+    >;
+  };
   readonly worker?: FakeWorkerOptions;
   readonly wrapJournal?: (
     real: Journal.SkillOperationJournal["Service"],
@@ -197,7 +204,8 @@ const makeHarness = Effect.fn("SkillOperationExecutor.testHarness")(function* (
         fakeWorkerLayer,
         Layer.succeed(
           Executor.SkillOperationExecutorConfig,
-          options.startupInspectors ? { startupInspectors: options.startupInspectors } : {},
+          options.config ??
+            (options.startupInspectors ? { startupInspectors: options.startupInspectors } : {}),
         ),
       ),
     ),
@@ -765,36 +773,48 @@ describe("SkillOperationExecutor", () => {
         });
         yield* h.executor.classifyOnStart();
 
-        // 1. Failure injected BEFORE reserve commits -> no row, 0 step calls.
+        // 1. Failure injected BEFORE reserve commits -> no row, 0 step calls (R-37).
         let stepCalls = 0;
         const revBefore = yield* issueReview(h.reviews);
-        const beforeExit = yield* Effect.exit(
-          h.executor.execute({
-            session: ordinarySession(),
-            environmentId: ENV_ID,
-            reviewId: revBefore.reviewId,
-            requestId: SkillOperationRequestId.make("req-cut-before"),
-            operationClass: "filesystem",
-            direction: "forward",
-            seal: () =>
-              Effect.succeed(
-                makeSimplePlan({
-                  steps: [
-                    {
-                      preimage: "pre-0",
-                      postimage: "post-0",
-                      undo: null,
-                      run: () =>
-                        Effect.sync(() => (stepCalls += 1)).pipe(
-                          Effect.as({ kind: "done" as const, receipt: absentReceipt }),
-                        ),
-                    },
-                  ],
-                }),
-              ),
-          }),
+        const reqBefore: Executor.SkillOperationExecuteRequest = {
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revBefore.reviewId,
+          requestId: SkillOperationRequestId.make("req-cut-before"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => (stepCalls += 1)).pipe(
+                        Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                      ),
+                  },
+                ],
+              }),
+            ),
+        };
+        const beforeExit = yield* Effect.exit(h.executor.execute(reqBefore));
+        const beforeReason = failReason(beforeExit);
+        assert.strictEqual(beforeReason, "storage-error");
+        // R-37: transient failure is distinguishable from a domain refusal and leaves no row.
+        assert.isFalse(
+          (SkillOperationRefusalReason.literals as ReadonlyArray<string>).includes(beforeReason),
         );
-        assert.strictEqual(failReason(beforeExit), "storage-error");
+        assert.strictEqual(stepCalls, 0);
+        assert.isUndefined(
+          yield* h.journal.findByRequest(SESSION_1, SkillOperationRequestId.make("req-cut-before")),
+        );
+        // R-37: the claimed review remains spent; an exact retry answers `review-used` with no row.
+        mode = "pass";
+        const retryBeforeExit = yield* Effect.exit(h.executor.execute(reqBefore));
+        assert.strictEqual(failReason(retryBeforeExit), "review-used");
         assert.strictEqual(stepCalls, 0);
         assert.isUndefined(
           yield* h.journal.findByRequest(SESSION_1, SkillOperationRequestId.make("req-cut-before")),
@@ -1202,7 +1222,7 @@ describe("SkillOperationExecutor", () => {
         yield* h.journal.finish(rolledBack.opId, "conflict");
 
         // 3. Happy-path Undo: prepareStepReceipt + prepareFinishDetails run BEFORE durable tx,
-        // and markStepDone + writeInTransaction + finish + recordUndo commit together atomically!
+        // and markStepDone + finish + recordUndo commit together atomically!
         events.length = 0;
         const undoRev = yield* issueReview(h.reviews);
         const undo = yield* h.executor.execute({
@@ -1221,14 +1241,7 @@ describe("SkillOperationExecutor", () => {
                     preimage: "pre-0",
                     postimage: "post-0",
                     undo: new TextEncoder().encode("undo-inv"),
-                    run: () =>
-                      Effect.succeed({
-                        kind: "done",
-                        receipt: absentReceipt,
-                        writeInTransaction: Effect.sync(() => {
-                          events.push("writeInTransaction");
-                        }),
-                      }),
+                    run: () => Effect.succeed({ kind: "done", receipt: absentReceipt }),
                   },
                 ],
               }),
@@ -1244,7 +1257,6 @@ describe("SkillOperationExecutor", () => {
           "prepareStepReceipt",
           "prepareFinishDetails",
           "markStepDone:0",
-          "writeInTransaction",
           "finish:applied",
           "recordUndo",
         ]);
@@ -1474,7 +1486,14 @@ describe("SkillOperationExecutor", () => {
               ),
               kind: "setup",
               preconditionDigest: DIGEST_1,
-              plan: { req },
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"a".repeat(64)}`,
+                direction: related?.purpose ?? "forward",
+                operationClass: "filesystem",
+                action: "setup",
+                plan: { req },
+              },
               steps,
             },
             {
@@ -1783,6 +1802,745 @@ describe("SkillOperationExecutor", () => {
       }).pipe(Effect.provide(runLayer)),
   );
 
+  it.effect(
+    "cancels admission without running steps or applying a row when the sole caller disconnects during the under-permit lookup",
+    () =>
+      Effect.gen(function* () {
+        const lookupReached = Deferred.makeUnsafe<void>();
+        const releaseLookup = Deferred.makeUnsafe<void>();
+        let findCalls = 0;
+        const targetReq = SkillOperationRequestId.make("req-disconnect-admit");
+
+        const h = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            findByRequest: (sid, rid) => {
+              if (rid !== targetReq) return real.findByRequest(sid, rid);
+              findCalls += 1;
+              if (findCalls !== 2) return real.findByRequest(sid, rid);
+              return real.findByRequest(sid, rid).pipe(
+                Effect.tap(() => Deferred.succeed(lookupReached, undefined)),
+                Effect.tap(() => Deferred.await(releaseLookup)),
+              );
+            },
+          }),
+        });
+        yield* Effect.addFinalizer(() =>
+          Deferred.succeed(releaseLookup, undefined).pipe(Effect.asVoid),
+        );
+        yield* h.executor.classifyOnStart();
+
+        let stepCalls = 0;
+        const rev = yield* issueReview(h.reviews);
+        const fCaller = yield* Effect.forkScoped(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev.reviewId,
+            requestId: targetReq,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () =>
+                        Effect.sync(() => (stepCalls += 1)).pipe(
+                          Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                        ),
+                    },
+                  ],
+                }),
+              ),
+          }),
+        );
+        yield* Deferred.await(lookupReached);
+        const fInt = yield* Effect.forkScoped(Fiber.interrupt(fCaller), { startImmediately: true });
+        yield* Deferred.succeed(releaseLookup, undefined);
+        yield* Fiber.join(fInt);
+
+        // Follow-up with the same key and a seal that always fails: if the canceled caller's
+        // mutation had leaked through, this would return `existing` with `status === "applied"`.
+        const followUpExit = yield* Effect.exit(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev.reviewId,
+            requestId: targetReq,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.fail(new Executor.SkillOperationExecutorError({ reason: "changed" })),
+          }),
+        );
+        assert.strictEqual(stepCalls, 0);
+        assert.isUndefined(yield* h.journal.findByRequest(SESSION_1, targetReq));
+        assert.strictEqual(failReason(followUpExit), "changed");
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "joins exact duplicates and refuses mismatched same-key reuse while admission holds the under-permit lookup",
+    () =>
+      Effect.gen(function* () {
+        const lookupReached = Deferred.makeUnsafe<void>();
+        const releaseLookup = Deferred.makeUnsafe<void>();
+        let findCalls = 0;
+        const targetReq = SkillOperationRequestId.make("req-samekey-hold");
+
+        const h = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            findByRequest: (sid, rid) => {
+              if (rid !== targetReq) return real.findByRequest(sid, rid);
+              findCalls += 1;
+              if (findCalls !== 2) return real.findByRequest(sid, rid);
+              return real.findByRequest(sid, rid).pipe(
+                Effect.tap(() => Deferred.succeed(lookupReached, undefined)),
+                Effect.tap(() => Deferred.await(releaseLookup)),
+              );
+            },
+          }),
+        });
+        yield* Effect.addFinalizer(() =>
+          Deferred.succeed(releaseLookup, undefined).pipe(Effect.asVoid),
+        );
+        yield* h.executor.classifyOnStart();
+
+        let stepCalls = 0;
+        const rev1 = yield* issueReview(h.reviews);
+        const rev2 = yield* issueReview(h.reviews);
+        const rev3 = yield* issueReview(h.reviews);
+        const req1: Executor.SkillOperationExecuteRequest = {
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: rev1.reviewId,
+          requestId: targetReq,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => (stepCalls += 1)).pipe(
+                        Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                      ),
+                  },
+                ],
+              }),
+            ),
+        };
+
+        const fFirst = yield* Effect.forkScoped(h.executor.execute(req1));
+        yield* Deferred.await(lookupReached);
+
+        // Exact duplicate joins while under-permit lookup is still running (not `busy`).
+        const fDup = yield* Effect.forkScoped(h.executor.execute(req1), { startImmediately: true });
+
+        // Different review under the same key is refused as `request-conflict` (not `busy`),
+        // leaving rev2 unspent.
+        const mismatchExit = yield* Effect.exit(
+          h.executor.execute({
+            ...req1,
+            reviewId: rev2.reviewId,
+          }),
+        );
+        const rev2Peek = yield* Effect.exit(
+          h.reviews.peek(rev2.reviewId, {
+            environmentId: ENV_ID,
+            sessionId: SESSION_1,
+            authority: "ordinary",
+            scopes: FULL_SCOPES,
+            operationClass: "filesystem",
+          }),
+        );
+
+        // A different request key still gets `busy` with rev3 unspent.
+        const otherExit = yield* Effect.exit(
+          h.executor.execute({
+            ...req1,
+            reviewId: rev3.reviewId,
+            requestId: SkillOperationRequestId.make("req-samekey-other"),
+          }),
+        );
+        const rev3Peek = yield* Effect.exit(
+          h.reviews.peek(rev3.reviewId, {
+            environmentId: ENV_ID,
+            sessionId: SESSION_1,
+            authority: "ordinary",
+            scopes: FULL_SCOPES,
+            operationClass: "filesystem",
+          }),
+        );
+
+        yield* Deferred.succeed(releaseLookup, undefined);
+        const first = yield* Fiber.join(fFirst);
+        const dupExit = yield* Fiber.await(fDup);
+
+        assert.strictEqual(failReason(mismatchExit), "request-conflict");
+        assert.isTrue(Exit.isSuccess(rev2Peek));
+        assert.strictEqual(failReason(otherExit), "busy");
+        assert.isTrue(Exit.isSuccess(rev3Peek));
+        assert.strictEqual(first.receipt, "reserved");
+        assert.strictEqual(first.operation.status, "applied");
+        if (Exit.isFailure(dupExit)) assert.fail(`expected dup to join, got ${dupExit.cause}`);
+        assert.strictEqual(dupExit.value.receipt, "existing");
+        assert.strictEqual(dupExit.value.operation.opId, first.operation.opId);
+        assert.strictEqual(dupExit.value.operation.status, "applied");
+        assert.strictEqual(stepCalls, 1);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "recovers durable and in-flight replay after a stale empty lookup instead of returning review-used or busy",
+    () =>
+      Effect.gen(function* () {
+        const staleDoneReached = Deferred.makeUnsafe<void>();
+        const releaseStaleDone = Deferred.makeUnsafe<void>();
+        const staleLiveReached = Deferred.makeUnsafe<void>();
+        const releaseStaleLive = Deferred.makeUnsafe<void>();
+        const staleConflictReached = Deferred.makeUnsafe<void>();
+        const releaseStaleConflict = Deferred.makeUnsafe<void>();
+        const heldRequests = new Set<string>();
+        const reqDoneId = SkillOperationRequestId.make("req-stale-done");
+        const reqLiveId = SkillOperationRequestId.make("req-stale-inflight");
+        const reqConflictId = SkillOperationRequestId.make("req-stale-conflict");
+
+        const h = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            findByRequest: (sid, rid) => {
+              if (rid === reqDoneId && !heldRequests.has(rid)) {
+                heldRequests.add(rid);
+                return real.findByRequest(sid, rid).pipe(
+                  Effect.tap(() => Deferred.succeed(staleDoneReached, undefined)),
+                  Effect.tap(() => Deferred.await(releaseStaleDone)),
+                );
+              }
+              if (rid === reqLiveId && !heldRequests.has(rid)) {
+                heldRequests.add(rid);
+                return real.findByRequest(sid, rid).pipe(
+                  Effect.tap(() => Deferred.succeed(staleLiveReached, undefined)),
+                  Effect.tap(() => Deferred.await(releaseStaleLive)),
+                );
+              }
+              if (rid === reqConflictId && !heldRequests.has(rid)) {
+                heldRequests.add(rid);
+                return real.findByRequest(sid, rid).pipe(
+                  Effect.tap(() => Deferred.succeed(staleConflictReached, undefined)),
+                  Effect.tap(() => Deferred.await(releaseStaleConflict)),
+                );
+              }
+              return real.findByRequest(sid, rid);
+            },
+          }),
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.all([
+            Deferred.succeed(releaseStaleDone, undefined),
+            Deferred.succeed(releaseStaleLive, undefined),
+            Deferred.succeed(releaseStaleConflict, undefined),
+          ]).pipe(Effect.asVoid),
+        );
+        yield* h.executor.classifyOnStart();
+
+        // (a) Stale miss released AFTER the duplicate already completed to SQLite -> `existing`.
+        let doneSteps = 0;
+        const revDone = yield* issueReview(h.reviews);
+        const reqDone: Executor.SkillOperationExecuteRequest = {
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revDone.reviewId,
+          requestId: reqDoneId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => (doneSteps += 1)).pipe(
+                        Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                      ),
+                  },
+                ],
+              }),
+            ),
+        };
+        const fStaleDone = yield* Effect.forkScoped(h.executor.execute(reqDone));
+        yield* Deferred.await(staleDoneReached);
+        const appliedDone = yield* h.executor.execute(reqDone);
+        assert.strictEqual(appliedDone.receipt, "reserved");
+        assert.strictEqual(appliedDone.operation.status, "applied");
+        yield* Deferred.succeed(releaseStaleDone, undefined);
+        const recoveredDone = yield* Fiber.join(fStaleDone);
+        assert.strictEqual(recoveredDone.receipt, "existing");
+        assert.strictEqual(recoveredDone.operation.opId, appliedDone.operation.opId);
+        assert.strictEqual(recoveredDone.operation.status, "applied");
+        assert.strictEqual(doneSteps, 1);
+
+        // (b) Stale miss released WHILE the duplicate already claimed & runs in-flight -> joins as `existing`.
+        const liveStepEntered = Deferred.makeUnsafe<void>();
+        const releaseLiveStep = yield* makeGate();
+        let liveSteps = 0;
+        const revLive = yield* issueReview(h.reviews);
+        const reqLive: Executor.SkillOperationExecuteRequest = {
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revLive.reviewId,
+          requestId: reqLiveId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => (liveSteps += 1)).pipe(
+                        Effect.andThen(Deferred.succeed(liveStepEntered, undefined)),
+                        Effect.andThen(Deferred.await(releaseLiveStep)),
+                        Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                      ),
+                  },
+                ],
+              }),
+            ),
+        };
+        const fStaleLive = yield* Effect.forkScoped(h.executor.execute(reqLive));
+        yield* Deferred.await(staleLiveReached);
+        const fOwnerLive = yield* Effect.forkScoped(h.executor.execute(reqLive));
+        yield* Deferred.await(liveStepEntered);
+        yield* Deferred.succeed(releaseStaleLive, undefined);
+        yield* Deferred.succeed(releaseLiveStep, undefined);
+        const ownerLive = yield* Fiber.join(fOwnerLive);
+        const recoveredLive = yield* Fiber.join(fStaleLive);
+        assert.strictEqual(ownerLive.receipt, "reserved");
+        assert.strictEqual(recoveredLive.receipt, "existing");
+        assert.strictEqual(recoveredLive.operation.opId, ownerLive.operation.opId);
+        assert.strictEqual(liveSteps, 1);
+
+        // (c) Stale miss for a mismatched review while a third key holds the permit -> `request-conflict` (not `busy`).
+        const revA = yield* issueReview(h.reviews);
+        const revB = yield* issueReview(h.reviews);
+        const revC = yield* issueReview(h.reviews);
+        const fStaleMismatch = yield* Effect.forkScoped(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revB.reviewId,
+            requestId: reqConflictId,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          }),
+        );
+        yield* Deferred.await(staleConflictReached);
+        yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revA.reviewId,
+          requestId: reqConflictId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () => Effect.succeed(makeSimplePlan()),
+        });
+        const thirdEntered = Deferred.makeUnsafe<void>();
+        const releaseThird = yield* makeGate();
+        const fThird = yield* Effect.forkScoped(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revC.reviewId,
+            requestId: SkillOperationRequestId.make("req-third-busy"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () =>
+                        Deferred.succeed(thirdEntered, undefined).pipe(
+                          Effect.andThen(Deferred.await(releaseThird)),
+                          Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                        ),
+                    },
+                  ],
+                }),
+              ),
+          }),
+        );
+        yield* Deferred.await(thirdEntered);
+        yield* Deferred.succeed(releaseStaleConflict, undefined);
+        const mismatchExit = yield* Fiber.await(fStaleMismatch);
+        yield* Deferred.succeed(releaseThird, undefined);
+        yield* Fiber.join(fThird);
+        assert.strictEqual(failReason(mismatchExit), "request-conflict");
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "rechecks review deadline and source generation after the durable guard completes",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        yield* h.executor.classifyOnStart();
+
+        // (a) Exact review deadline reached while the durable guard is in flight inside the writer
+        // (2nd `checkLive` call; 1st call is the preflight before `BEGIN IMMEDIATE`).
+        const guardEntered = Deferred.makeUnsafe<void>();
+        const releaseGuard = yield* makeGate();
+        let guardCalls = 0;
+        let stepCalls = 0;
+        const reqGuard = SkillOperationRequestId.make("req-guard-deadline");
+        const revGuard = yield* issueReview(h.reviews);
+        const fGuard = yield* Effect.forkScoped(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revGuard.reviewId,
+            requestId: reqGuard,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  checkLive: Effect.gen(function* () {
+                    guardCalls += 1;
+                    if (guardCalls === 2) {
+                      yield* Deferred.succeed(guardEntered, undefined);
+                      yield* Deferred.await(releaseGuard);
+                    }
+                    const rows = yield* h.sql<{ op_id: string }>`
+                      SELECT op_id FROM skill_operations
+                      WHERE issuer_session_id = ${SESSION_1} AND request_id = ${reqGuard}
+                    `;
+                    return rows.length === 0;
+                  }),
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () =>
+                        Effect.sync(() => (stepCalls += 1)).pipe(
+                          Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                        ),
+                    },
+                  ],
+                }),
+              ),
+          }),
+        );
+        yield* Deferred.await(guardEntered);
+        yield* TestClock.adjust(Duration.millis(Reviews.SKILL_REVIEW_TTL_MS));
+        yield* Deferred.succeed(releaseGuard, undefined);
+        const guardExit = yield* Fiber.await(fGuard);
+        assert.strictEqual(failReason(guardExit), "review-expired");
+        assert.strictEqual(stepCalls, 0);
+        assert.isUndefined(yield* h.journal.findByRequest(SESSION_1, reqGuard));
+
+        // (b) Source generation ends while the durable guard is in flight inside the writer.
+        const now = yield* Clock.currentTimeMillis;
+        let genCurrent = true;
+        const revGen = yield* issueReview(h.reviews, {
+          sourceGeneration: {
+            generationId: "gen-guard-1",
+            expiresAt: now + 60_000,
+            isCurrent: () => genCurrent,
+          },
+        });
+        const genEntered = Deferred.makeUnsafe<void>();
+        const releaseGen = yield* makeGate();
+        let genGuardCalls = 0;
+        const reqGen = SkillOperationRequestId.make("req-guard-gen");
+        const fGen = yield* Effect.forkScoped(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revGen.reviewId,
+            requestId: reqGen,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  checkLive: Effect.gen(function* () {
+                    genGuardCalls += 1;
+                    if (genGuardCalls === 2) {
+                      yield* Deferred.succeed(genEntered, undefined);
+                      yield* Deferred.await(releaseGen);
+                    }
+                    return true;
+                  }),
+                }),
+              ),
+          }),
+        );
+        yield* Deferred.await(genEntered);
+        genCurrent = false;
+        yield* Deferred.succeed(releaseGen, undefined);
+        assert.strictEqual(failReason(yield* Fiber.await(fGen)), "generation-ended");
+        assert.isUndefined(yield* h.journal.findByRequest(SESSION_1, reqGen));
+
+        // (c) Exact deadline between peek and claim -> `review-expired`, no seal, no row.
+        let sealCalls = 0;
+        const reqBeforeSeal = SkillOperationRequestId.make("req-deadline-pre-seal");
+        const revBeforeSeal = yield* issueReview(h.reviews);
+        const preSealExit = yield* Effect.exit(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revBeforeSeal.reviewId,
+            requestId: reqBeforeSeal,
+            operationClass: "filesystem",
+            direction: "forward",
+            prepare: () => TestClock.adjust(Duration.millis(Reviews.SKILL_REVIEW_TTL_MS)),
+            seal: () => Effect.sync(() => (sealCalls += 1)).pipe(Effect.as(makeSimplePlan())),
+          }),
+        );
+        assert.strictEqual(failReason(preSealExit), "review-expired");
+        assert.strictEqual(sealCalls, 0);
+        assert.isUndefined(yield* h.journal.findByRequest(SESSION_1, reqBeforeSeal));
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "does not strand the once-only startup latch if the first starter is interrupted at handoff",
+    () =>
+      Effect.gen(function* () {
+        let armYield = false;
+        let holdNextTask = false;
+        let getterFired = false;
+        let heldTask: (() => void) | null = null;
+        const releaseHeldTask = () => {
+          const fn = heldTask;
+          heldTask = null;
+          fn?.();
+        };
+        let classifyCalls = 0;
+        const yieldedAtHandoff = Deferred.makeUnsafe<void>();
+
+        const baseScheduler = new Scheduler.MixedScheduler();
+        const probeScheduler: Scheduler.Scheduler = {
+          executionMode: baseScheduler.executionMode,
+          shouldYield: (fiber) => {
+            if (armYield) {
+              armYield = false;
+              holdNextTask = true;
+              return true;
+            }
+            return baseScheduler.shouldYield(fiber);
+          },
+          makeDispatcher: () => {
+            const inner = baseScheduler.makeDispatcher();
+            return {
+              scheduleTask: (task, priority) => {
+                if (holdNextTask) {
+                  holdNextTask = false;
+                  heldTask = () => inner.scheduleTask(task, priority);
+                  Deferred.doneUnsafe(yieldedAtHandoff, Exit.void);
+                  return;
+                }
+                inner.scheduleTask(task, priority);
+              },
+              flush: () => inner.flush(),
+            };
+          },
+        };
+
+        const h = yield* makeHarness({
+          config: {
+            get startupInspectors() {
+              if (!getterFired) {
+                getterFired = true;
+                armYield = true;
+              }
+              return {};
+            },
+          },
+          wrapJournal: (real) => ({
+            ...real,
+            classifyOnStart: (obs) => {
+              classifyCalls += 1;
+              return real.classifyOnStart(obs);
+            },
+          }),
+        });
+
+        const f1 = yield* Effect.forkScoped(h.executor.classifyOnStart()).pipe(
+          Effect.provideService(Scheduler.Scheduler, probeScheduler),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(releaseHeldTask));
+        yield* Deferred.await(yieldedAtHandoff);
+        const fInt = yield* Effect.forkScoped(Fiber.interrupt(f1), { startImmediately: true });
+        releaseHeldTask();
+        yield* Fiber.join(fInt);
+
+        yield* h.executor.stop();
+        const ready = yield* h.executor.awaitReady;
+
+        // After `stop()`, a second classification call must resolve immediately and never hang.
+        const f2 = yield* Effect.forkScoped(h.executor.classifyOnStart(), {
+          startImmediately: true,
+        });
+        assert.isDefined(f2.pollUnsafe());
+        const second = yield* Fiber.join(f2);
+        assert.strictEqual(second.readiness, ready);
+
+        // Without `stop()`, interrupting the starter at the same handoff still lets the
+        // server-scoped classification finish once and settle readiness to `ready`.
+        armYield = false;
+        holdNextTask = false;
+        getterFired = false;
+        heldTask = null;
+        let classifyCalls2 = 0;
+        const yielded2 = Deferred.makeUnsafe<void>();
+        const probeScheduler2: Scheduler.Scheduler = {
+          executionMode: baseScheduler.executionMode,
+          shouldYield: (fiber) => {
+            if (armYield) {
+              armYield = false;
+              holdNextTask = true;
+              return true;
+            }
+            return baseScheduler.shouldYield(fiber);
+          },
+          makeDispatcher: () => {
+            const inner = baseScheduler.makeDispatcher();
+            return {
+              scheduleTask: (task, priority) => {
+                if (holdNextTask) {
+                  holdNextTask = false;
+                  heldTask = () => inner.scheduleTask(task, priority);
+                  Deferred.doneUnsafe(yielded2, Exit.void);
+                  return;
+                }
+                inner.scheduleTask(task, priority);
+              },
+              flush: () => inner.flush(),
+            };
+          },
+        };
+        const h2 = yield* makeHarness({
+          config: {
+            get startupInspectors() {
+              if (!getterFired) {
+                getterFired = true;
+                armYield = true;
+              }
+              return {};
+            },
+          },
+          wrapJournal: (real) => ({
+            ...real,
+            classifyOnStart: (obs) => {
+              classifyCalls2 += 1;
+              return real.classifyOnStart(obs);
+            },
+          }),
+        });
+        const f3 = yield* Effect.forkScoped(h2.executor.classifyOnStart()).pipe(
+          Effect.provideService(Scheduler.Scheduler, probeScheduler2),
+        );
+        yield* Deferred.await(yielded2);
+        const fInt2 = yield* Effect.forkScoped(Fiber.interrupt(f3), { startImmediately: true });
+        releaseHeldTask();
+        yield* Fiber.join(fInt2);
+        assert.strictEqual(yield* h2.executor.awaitReady, "ready");
+        const rep2 = yield* h2.executor.classifyOnStart();
+        assert.deepStrictEqual(rep2, { readiness: "ready", outcomes: [] });
+        assert.strictEqual(classifyCalls2, 1);
+        assert.isAtMost(classifyCalls, 1);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "does not claim the review or call seal when stop completes during the under-permit lookup",
+    () =>
+      Effect.gen(function* () {
+        const lookupReached = Deferred.makeUnsafe<void>();
+        const releaseLookup = Deferred.makeUnsafe<void>();
+        let findCalls = 0;
+        const targetReq = SkillOperationRequestId.make("req-stop-during-admit");
+
+        const h = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            findByRequest: (sid, rid) => {
+              if (rid !== targetReq) return real.findByRequest(sid, rid);
+              findCalls += 1;
+              if (findCalls !== 2) return real.findByRequest(sid, rid);
+              return real.findByRequest(sid, rid).pipe(
+                Effect.tap(() => Deferred.succeed(lookupReached, undefined)),
+                Effect.tap(() => Deferred.await(releaseLookup)),
+              );
+            },
+          }),
+        });
+        yield* Effect.addFinalizer(() =>
+          Deferred.succeed(releaseLookup, undefined).pipe(Effect.asVoid),
+        );
+        yield* h.executor.classifyOnStart();
+
+        let sealCalls = 0;
+        const rev = yield* issueReview(h.reviews);
+        const fCall = yield* Effect.forkScoped(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev.reviewId,
+            requestId: targetReq,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.sync(() => (sealCalls += 1)).pipe(Effect.as(makeSimplePlan())),
+          }),
+        );
+        yield* Deferred.await(lookupReached);
+        yield* h.executor.stop();
+        yield* Deferred.succeed(releaseLookup, undefined);
+
+        const callExit = yield* Fiber.await(fCall);
+        assert.strictEqual(failReason(callExit), "placement-unavailable");
+        assert.strictEqual(sealCalls, 0);
+        assert.isUndefined(yield* h.journal.findByRequest(SESSION_1, targetReq));
+
+        // Review must still be unspent and claimable.
+        const stillClaimable = yield* h.reviews.claim(
+          rev.reviewId,
+          SkillOperationRequestId.make("req-stop-after-claim"),
+          {
+            environmentId: ENV_ID,
+            sessionId: SESSION_1,
+            authority: "ordinary",
+            scopes: FULL_SCOPES,
+            operationClass: "filesystem",
+          },
+        );
+        assert.strictEqual(stillClaimable.reviewId, rev.reviewId);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
   it.live(
     "exercises a test action calling the real worker observe and startup listLeftovers on a supported host",
     () =>
@@ -1866,7 +2624,14 @@ describe("SkillOperationExecutor", () => {
               targetIdentity: TARGET_1,
               kind: "setup",
               preconditionDigest: DIGEST_1,
-              plan: { real: true },
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"b".repeat(64)}`,
+                direction: "forward",
+                operationClass: "filesystem",
+                action: "setup",
+                plan: { real: true },
+              },
               steps: [{ preimage: "pre-0", postimage: "post-0", undo: null }],
             },
             {

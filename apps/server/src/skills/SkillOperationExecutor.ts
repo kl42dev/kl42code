@@ -58,44 +58,30 @@ type JErr = Effect.Error<ReturnType<JReserve>>;
 type Err = SkillOperationExecutorError;
 type Ready = "ready" | "unavailable";
 type Op = Effect.Success<ReturnType<JReserve>>["operation"];
+type OpId = SkillOps.SkillOperationId;
 type Status = SkillOps.SkillOperationFinishedStatus;
+type Proof = SkillOperationWorkerProof;
+type Json = Schema.Json;
+type Details = Journal.SkillFinishDetails;
+type WkErr = Worker.SkillMutationWorkerError;
 type Eff<A, E = Err> = Effect.Effect<A, E>;
-type Obs<A> = Eff<
-  A | null,
-  Target.SkillMutationTargetError | Worker.SkillMutationWorkerError | Err
->;
+type Obs<A> = Eff<A | null, Target.SkillMutationTargetError | WkErr | Err>;
 export type SkillJournalOperation = Op;
 
 export type SkillOperationObserver = {
-  readonly proveTargets: (op: Op, plan: Schema.Json) => Obs<readonly SkillOperationWorkerProof[]>;
-  readonly observeSteps: (
-    op: Op,
-    t: readonly SkillOperationWorkerProof[],
-    p: Schema.Json,
-  ) => Obs<readonly (string | null)[]>;
-  readonly isSafePartialPrefix?: (op: Op, done: number, plan: Schema.Json) => boolean;
-  readonly buildFinishDetails?: (
-    op: Op,
-    s: Status,
-    n: number,
-    r?: string,
-  ) => Journal.SkillFinishDetails | undefined;
+  readonly proveTargets: (op: Op, plan: Json) => Obs<readonly Proof[]>;
+  readonly observeSteps: (op: Op, t: readonly Proof[], p: Json) => Obs<readonly (string | null)[]>;
+  readonly isSafePartialPrefix?: (op: Op, done: number, plan: Json) => boolean;
+  readonly buildFinishDetails?: (op: Op, s: Status, n: number, r?: string) => Details | undefined;
 };
 export type SkillOperationStepResult =
-  | {
-      readonly kind: "done";
-      readonly receipt?: Journal.SkillStepReceipt;
-      readonly writeInTransaction?: Eff<void, SqlError.SqlError | Err>;
-    }
+  | { readonly kind: "done"; readonly receipt?: Journal.SkillStepReceipt }
   | { readonly kind: "conflict" | "repair-required"; readonly reason?: string };
 export type SkillOperationStep = {
   readonly preimage: string;
   readonly postimage: string;
   readonly undo: Uint8Array | null;
-  readonly run: (
-    opId: SkillOps.SkillOperationId,
-    ordinal: number,
-  ) => Eff<SkillOperationStepResult, Worker.SkillMutationWorkerError | Err>;
+  readonly run: (opId: OpId, ord: number) => Eff<SkillOperationStepResult, WkErr | Err>;
 };
 export type SkillOperationSealedPlan = {
   readonly kind: SkillOps.SkillOperationKind;
@@ -105,7 +91,7 @@ export type SkillOperationSealedPlan = {
   readonly projectId: ProjectId | null;
   readonly claims: readonly Journal.SkillOperationClaim[];
   readonly related?: NonNullable<Parameters<JReserve>[1]>["related"];
-  readonly plan: Schema.Json;
+  readonly plan: Json;
   readonly steps: readonly SkillOperationStep[];
   readonly checkLive?: Eff<boolean, SqlError.SqlError>;
   readonly observer?: SkillOperationObserver;
@@ -126,10 +112,7 @@ export type SkillOperationExecuteResult = {
 };
 export type SkillOperationStartReport = {
   readonly readiness: Ready;
-  readonly outcomes: ReadonlyArray<{
-    readonly opId: SkillOps.SkillOperationId;
-    readonly status: Status;
-  }>;
+  readonly outcomes: ReadonlyArray<{ readonly opId: OpId; readonly status: Status }>;
 };
 
 /** @public Consumed by S2-C action slices and tests to register startup inspectors. */
@@ -150,19 +133,23 @@ type Plan = SkillOperationSealedPlan;
 type Observer = SkillOperationObserver;
 type ExecReq = SkillOperationExecuteRequest;
 type ExecRes = SkillOperationExecuteResult;
+type Outcome = { readonly opId: OpId; readonly status: Status };
 type ReplayId = {
   readonly reviewIdDigest: string;
   readonly direction: SkillOperationDirection;
   readonly operationClass: SkillOps.SkillOperationClass;
 };
 type Owner = {
+  readonly key: string;
   readonly id: ReplayId;
-  phase: "preparing" | "reserving" | "executing" | "settling" | "done";
+  phase: "admitting" | "preparing" | "reserving" | "executing" | "settling" | "done";
   waiters: number;
-  cutSettled: Op | undefined;
-  fiber: Fiber.Fiber<Exit.Exit<ExecRes, Err>, never> | null;
+  aborted: boolean;
+  cutSettled?: Op | undefined;
+  fiber: Fiber.Fiber<ExecRes, Err> | null;
   readonly settled: Deferred.Deferred<ExecRes, Err>;
 };
+type Restore = <A, E, R>(eff: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
 type CallCtx = ReturnType<typeof makeCtx>;
 
 const decodeEnv = Schema.decodeUnknownOption(
@@ -187,15 +174,6 @@ const REVIEW_ERR: Record<Reviews.SkillOperationReviewError["reason"], Err["reaso
   mismatch: "review-invalid",
 };
 
-const makeOwner = (id: ReplayId): Owner => ({
-  id,
-  phase: "preparing",
-  waiters: 1,
-  cutSettled: undefined,
-  fiber: null,
-  settled: Deferred.makeUnsafe(),
-});
-const finishDef = Deferred.doneUnsafe;
 const isSqlErr = (e: unknown): e is SqlError.SqlError =>
   typeof e === "object" && e !== null && "_tag" in e && e._tag === "SqlError";
 const fail = (reason: Err["reason"], cause?: unknown) =>
@@ -206,7 +184,6 @@ const mapJErr = (e: JErr, live?: Err | null): Err =>
     : e.reason === "invalid-transition" && live
       ? live
       : fail(e.reason, e);
-const jErr = (e: JErr) => mapJErr(e);
 const mapRErr = (e: Reviews.SkillOperationReviewError) => fail(REVIEW_ERR[e.reason], e);
 const sameId = (a: ReplayId, b: ReplayId) =>
   a.reviewIdDigest === b.reviewIdDigest &&
@@ -233,15 +210,6 @@ const makeCtx = (req: ExecReq) => {
   const rCtx = { environmentId, sessionId, authority, scopes, operationClass };
   return { req, key: `${sessionId}\0${requestId}`, id, rCtx };
 };
-const parsePlan = (json: string): Schema.Json | null => {
-  const e = decodeEnv(json);
-  if (Option.isSome(e)) return e.value.plan;
-  try {
-    return JSON.parse(json) as Schema.Json;
-  } catch {
-    return null;
-  }
-};
 const matchesReserved = (op: Op, { req, id }: CallCtx, s: Plan) =>
   op.status === "pending" &&
   op.issuerSessionId === req.session.sessionId &&
@@ -252,17 +220,17 @@ const matchesReserved = (op: Op, { req, id }: CallCtx, s: Plan) =>
   op.preconditionDigest === s.preconditionDigest &&
   op.undoOfOpId === (s.related?.purpose === "undo" ? s.related.opId : null) &&
   matchesReplay(op, id);
-const requireAuth = (s: Target.SkillMutationSession): Eff<void> => {
-  const r = Target.requireSkillMutationAuthority(s) as Eff<void, Target.SkillMutationTargetError>;
-  const map = (e: Target.SkillMutationTargetError) =>
-    fail(
-      e.reason === "team-host" || e.reason === "route-forbidden" ? e.reason : "scope-required",
-      e,
-    );
-  const w = s.scopes.includes(AuthFilesystemWriteScope) ? Effect.void : fail("scope-required");
-  return r.pipe(Effect.mapError(map), Effect.andThen(w));
-};
-const isPre = (o: Owner) => o.phase === "preparing" || o.phase === "reserving";
+const mapAuthErr = (e: Target.SkillMutationTargetError) =>
+  fail(e.reason === "team-host" || e.reason === "route-forbidden" ? e.reason : "scope-required", e);
+const requireAuth = (s: Target.SkillMutationSession): Eff<void> =>
+  (Target.requireSkillMutationAuthority(s) as Eff<void, Target.SkillMutationTargetError>).pipe(
+    Effect.mapError(mapAuthErr),
+    Effect.andThen(
+      s.scopes.includes(AuthFilesystemWriteScope) ? Effect.void : fail("scope-required"),
+    ),
+  );
+const isPre = (o: Owner) =>
+  o.phase === "admitting" || o.phase === "preparing" || o.phase === "reserving";
 function verifyObserved(op: Op, obs: readonly (string | null)[] | null) {
   if (!obs || obs.length !== op.steps.length) return null;
   let donePrefix = true;
@@ -291,136 +259,151 @@ const make = Effect.gen(function* () {
   const drainScope = yield* Scope.make();
   const durable = NodeSqlite.withDurableTransaction(sql);
 
-  let permitHeld = false;
   let stopping = false;
   let readinessState: SkillOperationReadinessState = "pending";
   const readyDeferred = Deferred.makeUnsafe<Ready>();
   let startupDeferred: Deferred.Deferred<SkillOperationStartReport> | null = null;
   let startupFiber: Fiber.Fiber<SkillOperationStartReport, never> | null = null;
   let activeOwner: Owner | null = null;
-  const inFlight = new Map<string, Owner>();
 
+  const ensureOpen = () =>
+    stopping || readinessState !== "ready" ? fail("placement-unavailable") : Effect.void;
+  const stopOr = <A>(eff: Eff<A>) =>
+    Effect.catchCause(eff, (c) => (stopping ? fail("placement-unavailable") : Effect.failCause(c)));
+  const liveGuard = (o: Owner) =>
+    stopping
+      ? fail("placement-unavailable")
+      : o.aborted || o.waiters === 0
+        ? Effect.interrupt
+        : Effect.void;
   const settleReady = (state: Ready) => {
     if (readinessState === "pending") readinessState = state;
-    finishDef(readyDeferred, Exit.succeed(readinessState === "ready" ? "ready" : "unavailable"));
+    const settled: Ready = readinessState === "ready" ? "ready" : "unavailable";
+    Deferred.doneUnsafe(readyDeferred, Exit.succeed(settled));
   };
   const readReq = (req: ExecReq) =>
-    journal.findByRequest(req.session.sessionId, req.requestId).pipe(Effect.mapError(jErr));
+    Effect.mapError(journal.findByRequest(req.session.sessionId, req.requestId), (e) => mapJErr(e));
   const claimRev = (ctx: CallCtx) =>
-    reviews.claim(ctx.req.reviewId, ctx.req.requestId, ctx.rCtx).pipe(Effect.mapError(mapRErr));
+    Effect.mapError(reviews.claim(ctx.req.reviewId, ctx.req.requestId, ctx.rCtx), mapRErr);
   const obsFor = (s: Plan) => s.observer ?? config.startupInspectors?.[s.kind];
-  const prepDetails = (raw?: Journal.SkillFinishDetails) =>
+  const prepDetails = (raw?: Details) =>
     raw
-      ? journal.prepareFinishDetails(raw).pipe(Effect.orElseSucceed(() => undefined))
+      ? Effect.orElseSucceed(journal.prepareFinishDetails(raw), () => undefined)
       : Effect.undefined;
-  const warnErr = (msg: string, e: JErr | Err, opId?: SkillOps.SkillOperationId) =>
+  const warnErr = (msg: string, e: JErr | Err, opId?: OpId) =>
     Effect.logWarning(msg, { opId, reason: isSqlErr(e) ? "storage-error" : e.reason });
 
   // Untraced helpers below share the enclosing classifyOnStart, execute, or COMMIT-cut span.
-  const observeOp = Effect.fnUntraced(function* (op: Op, obs: Observer | undefined) {
-    const inner = obs ? parsePlan(op.planJson) : null;
-    if (!obs || inner === null) return null;
-    const targets = yield* obs.proveTargets(op, inner).pipe(Effect.orElseSucceed(() => null));
+  const observeOp = Effect.fnUntraced(function* (op: Op, obs?: Observer, plans?: Map<OpId, Json>) {
+    const env = obs ? decodeEnv(op.planJson) : Option.none();
+    if (!obs || Option.isNone(env)) return null;
+    const inner = env.value.plan;
+    plans?.set(op.opId, inner);
+    const targets = yield* Effect.orElseSucceed(obs.proveTargets(op, inner), () => null);
     if (targets === null || targets.length === 0) return null;
     for (const proof of targets) {
-      const listed = yield* worker.dispatch({ op: "listLeftovers", proof }).pipe(Effect.result);
+      const listed = yield* Effect.result(worker.dispatch({ op: "listLeftovers", proof }));
       if (Result.isFailure(listed) || !Array.isArray(listed.success)) return null;
       if (listed.success.some((s) => s.operationId === op.opId)) return null;
     }
-    const imgs = yield* obs.observeSteps(op, targets, inner).pipe(Effect.orElseSucceed(() => null));
+    const imgs = yield* Effect.orElseSucceed(obs.observeSteps(op, targets, inner), () => null);
     return verifyObserved(op, imgs);
   });
   const proveUnchanged = (op: Op, obs?: Observer) =>
-    observeOp(op, obs).pipe(
-      Effect.map((o) => o !== null && op.steps.every((s) => s.state === "pending")),
-    );
+    Effect.map(observeOp(op, obs), (o) => !!o && op.steps.every((s) => s.state === "pending"));
 
-  const finishStartRow = Effect.fnUntraced(function* (op: Op, vis: number, insp?: Observer) {
-    const n = op.steps.filter((s) => s.state === "done").length;
-    const inner = parsePlan(op.planJson);
-    const safe = inner !== null && insp?.isSafePartialPrefix?.(op, n, inner) === true;
+  const finishStartRow = Effect.fnUntraced(function* (
+    op: Op,
+    vis: number,
+    inner?: Json,
+    insp?: Observer,
+  ) {
+    const safe = inner !== undefined && insp?.isSafePartialPrefix?.(op, vis, inner) === true;
     const status: Status =
-      vis !== n || n === 0
-        ? "repair-required"
-        : n === op.steps.length
-          ? "applied"
-          : safe
-            ? "partial"
-            : "repair-required";
-    const prep = yield* prepDetails(insp?.buildFinishDetails?.(op, status, n));
+      vis === op.steps.length ? "applied" : safe ? "partial" : "repair-required";
+    const prep = yield* prepDetails(insp?.buildFinishDetails?.(op, status, vis));
     if (status !== "applied" || op.undoOfOpId === null)
-      return yield* journal.finish(op.opId, status, prep).pipe(Effect.as(status));
-    const tx = journal
-      .finish(op.opId, "applied", prep)
-      .pipe(Effect.andThen(journal.recordUndo(op.undoOfOpId, op.opId)));
-    const res = yield* durable(tx).pipe(Effect.result);
-    if (Result.isSuccess(res)) return "applied" as const;
-    if (isSqlErr(res.failure)) return yield* res.failure;
-    return yield* journal
-      .finish(op.opId, "repair-required")
-      .pipe(Effect.as("repair-required" as const));
-  });
-
-  const classifyOnStart = Effect.fn("SkillOperationExecutor.classifyOnStart")(function* () {
-    if (startupDeferred !== null) return yield* Deferred.await(startupDeferred);
-    if (stopping) return (settleReady("unavailable"), UNAVAILABLE);
-    const done = Deferred.makeUnsafe<SkillOperationStartReport>();
-    startupDeferred = done;
-    const insp = config.startupInspectors ?? {};
-    const task = Effect.gen(function* () {
-      const outcomes: Array<{ readonly opId: SkillOps.SkillOperationId; readonly status: Status }> =
-        [];
-      for (const r of yield* journal.classifyOnStart((op) => observeOp(op, insp[op.kind]))) {
-        const opId = r.kind === "continuable" ? r.operation.opId : r.opId;
-        const status: Status =
-          r.kind === "continuable"
-            ? yield* finishStartRow(r.operation, r.visibleSteps, insp[r.operation.kind])
-            : r.kind === "closed"
-              ? "conflict"
-              : "repair-required";
-        outcomes.push({ opId, status });
-      }
-      return { readiness: "ready", outcomes } satisfies SkillOperationStartReport;
-    }).pipe(
-      Effect.catch((c) =>
-        warnErr("Skill startup classification failed", c).pipe(Effect.as(UNAVAILABLE)),
+      return yield* Effect.as(journal.finish(op.opId, status, prep), status);
+    const tx = Effect.andThen(
+      journal.finish(op.opId, "applied", prep),
+      journal.recordUndo(op.undoOfOpId, op.opId),
+    );
+    return yield* durable(tx).pipe(
+      Effect.as("applied" as const),
+      Effect.catchIf(
+        (e) => !isSqlErr(e),
+        () => Effect.as(journal.finish(op.opId, "repair-required"), "repair-required" as const),
       ),
     );
-    startupFiber = yield* Effect.forkIn(task, drainScope);
-    startupFiber.addObserver((exit) => {
-      startupFiber = null;
-      const report = Exit.isSuccess(exit) ? exit.value : UNAVAILABLE;
-      settleReady(report.readiness);
-      finishDef(done, Exit.succeed(report));
-    });
-    return yield* Deferred.await(done);
   });
+
+  const startTask = Effect.fnUntraced(function* () {
+    const insp = config.startupInspectors ?? {};
+    const plans = new Map<OpId, Json>();
+    const outcomes: Array<Outcome> = [];
+    for (const r of yield* journal.classifyOnStart((op) => observeOp(op, insp[op.kind], plans))) {
+      const opId = r.kind === "continuable" ? r.operation.opId : r.opId;
+      const status: Status =
+        r.kind === "continuable"
+          ? yield* finishStartRow(
+              r.operation,
+              r.visibleSteps,
+              plans.get(opId),
+              insp[r.operation.kind],
+            )
+          : r.kind === "closed"
+            ? "conflict"
+            : "repair-required";
+      outcomes.push({ opId, status });
+    }
+    return { readiness: "ready", outcomes } satisfies SkillOperationStartReport;
+  });
+
+  const classifyOnStart = Effect.fn("SkillOperationExecutor.classifyOnStart")(() =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        if (startupDeferred !== null) return yield* restore(Deferred.await(startupDeferred));
+        if (stopping) return (settleReady("unavailable"), UNAVAILABLE);
+        const done = Deferred.makeUnsafe<SkillOperationStartReport>();
+        const onErr = (c: JErr) => Effect.as(warnErr("Skill startup failed", c), UNAVAILABLE);
+        const fiber = yield* Effect.forkIn(Effect.catch(startTask(), onErr), drainScope);
+        startupDeferred = done;
+        startupFiber = fiber;
+        fiber.addObserver((exit) => {
+          startupFiber = null;
+          const report = Exit.isSuccess(exit) ? exit.value : UNAVAILABLE;
+          settleReady(report.readiness);
+          Deferred.doneUnsafe(done, Exit.succeed(report));
+        });
+        return yield* restore(Deferred.await(done));
+      }),
+    ),
+  );
 
   const executeSteps = Effect.fnUntraced(function* (op0: Op, s: Plan, owner: Owner, ctx: CallCtx) {
     const { opId } = op0;
     const obs = obsFor(s);
+    const safe = obs?.isSafePartialPrefix;
+    const build = obs?.buildFinishDetails;
     let done = 0;
-    const pre = (n: number): Status => {
-      if (n === 0) return "conflict";
-      return obs?.isSafePartialPrefix?.(op0, n, s.plan) ? "partial" : "repair-required";
-    };
-    const txErr = (e: JErr | Err) => {
-      if (e._tag === "SkillOperationExecutorError") return Effect.fail(e);
-      return (
-        isSqlErr(e) ? warnErr("Skill settlement SQL failed; preserving row", e, opId) : Effect.void
-      ).pipe(Effect.andThen(Effect.fail(mapJErr(e))));
-    };
-    const resOp = (op: Op | undefined): ExecRes => ({ receipt: "reserved", operation: op ?? op0 });
-    const finishNow = (status: Status, reason?: string) =>
-      prepDetails(obs?.buildFinishDetails?.(op0, status, done, reason)).pipe(
+    const pre = (n: number): Status =>
+      n === 0 ? "conflict" : safe?.(op0, n, s.plan) ? "partial" : "repair-required";
+    const txErr = (e: JErr) =>
+      Effect.andThen(
+        isSqlErr(e) ? warnErr("Settlement SQL failed", e, opId) : Effect.void,
+        Effect.fail(mapJErr(e)),
+      );
+    const doneRes = (op?: Op): ExecRes => ({ receipt: "reserved", operation: op ?? op0 });
+    const finishNow = (st: Status, r?: string) =>
+      prepDetails(build?.(op0, st, done, r)).pipe(
         Effect.tap(() => Effect.sync(() => (owner.phase = "settling"))),
-        Effect.flatMap((prep) => journal.finish(opId, status, prep).pipe(Effect.catch(txErr))),
-        Effect.andThen(Effect.map(readReq(ctx.req), resOp)),
+        Effect.flatMap((p) => Effect.catch(journal.finish(opId, st, p), txErr)),
+        Effect.andThen(Effect.map(readReq(ctx.req), doneRes)),
       );
 
     for (let ord = 0; ord < s.steps.length; ord += 1) {
       if (stopping) return yield* finishNow(pre(done), "stopped");
-      const stepRes = yield* s.steps[ord]!.run(opId, ord).pipe(Effect.result);
+      const stepRes = yield* Effect.result(s.steps[ord]!.run(opId, ord));
       if (Result.isFailure(stepRes)) {
         const e = stepRes.failure;
         let st: Status = "repair-required";
@@ -439,36 +422,34 @@ const make = Effect.gen(function* () {
       const next = ord + 1;
       const last = ord === s.steps.length - 1;
       const term: Status | null = last ? "applied" : stopping ? pre(next) : null;
-      const rcpt = res.receipt
-        ? yield* Effect.option(journal.prepareStepReceipt(res.receipt))
-        : null;
+      const opt = Effect.option;
+      const rcpt = res.receipt ? yield* opt(journal.prepareStepReceipt(res.receipt)) : null;
+      const raw = term
+        ? build?.(op0, term, next, !last && stopping ? "stopped" : undefined)
+        : undefined;
+      const det = raw ? yield* opt(journal.prepareFinishDetails(raw)) : null;
       if (rcpt && Option.isNone(rcpt))
         return yield* finishNow("repair-required", "invalid-receipt");
-      const raw = term
-        ? obs?.buildFinishDetails?.(op0, term, next, !last && stopping ? "stopped" : undefined)
-        : undefined;
-      const det = raw ? yield* Effect.option(journal.prepareFinishDetails(raw)) : null;
       if (det && Option.isNone(det))
         return yield* finishNow("repair-required", "invalid-finish-details");
       if (term !== null) owner.phase = "settling";
 
       const tx = Effect.gen(function* () {
         yield* journal.markStepDone(opId, ord, rcpt ? rcpt.value : undefined);
-        if (res.writeInTransaction) yield* res.writeInTransaction;
         if (term === null) return;
         yield* journal.finish(opId, term, det ? det.value : undefined);
         if (term === "applied" && s.related?.purpose === "undo")
           yield* journal.recordUndo(s.related.opId, opId);
       });
-      yield* durable(tx).pipe(Effect.catch(txErr));
+      yield* Effect.catch(durable(tx), txErr);
       done = next;
-      if (term !== null) return resOp(yield* readReq(ctx.req));
+      if (term !== null) return doneRes(yield* readReq(ctx.req));
     }
     return yield* finishNow("repair-required");
   });
 
   const recoverCut = Effect.fnUntraced(function* (ctx: CallCtx, s: Plan) {
-    const found = yield* readReq(ctx.req).pipe(Effect.orElseSucceed(() => undefined));
+    const found = yield* Effect.orElseSucceed(readReq(ctx.req), () => undefined);
     if (!found || !matchesReserved(found, ctx, s)) return undefined;
     const obs = obsFor(s);
     const ok = yield* proveUnchanged(found, obs);
@@ -477,66 +458,77 @@ const make = Effect.gen(function* () {
     const prep = yield* prepDetails(obs?.buildFinishDetails?.(found, status, 0, tag));
     const settled = yield* journal.finish(found.opId, status, prep).pipe(
       Effect.andThen(readReq(ctx.req)),
-      Effect.catch((c) =>
-        warnErr("Skill COMMIT-cut settlement failed", c, found.opId).pipe(Effect.as(found)),
-      ),
+      Effect.catch((c) => Effect.as(warnErr("COMMIT-cut settlement failed", c, found.opId), found)),
     );
     return settled ?? found;
   });
 
-  const joinOwner = (owner: Owner, orig: boolean) => {
-    const onDrop = Effect.suspend(() => {
-      owner.waiters -= 1;
-      return owner.waiters === 0 && isPre(owner) && owner.fiber
-        ? Effect.forkIn(Fiber.interrupt(owner.fiber), drainScope).pipe(Effect.asVoid)
-        : Effect.void;
-    });
-    const cut = (c: Cause.Cause<Err>) =>
-      !orig && owner.cutSettled
-        ? Effect.succeed(asExisting(owner.cutSettled))
-        : Effect.failCause(c);
-    return Deferred.await(owner.settled).pipe(
+  const awaitOwner = (owner: Owner, orig: boolean, restore: Restore): Eff<ExecRes | null> => {
+    const wait = restore(Deferred.await(owner.settled)).pipe(
       Effect.map((r): ExecRes => (orig ? r : asExisting(r.operation))),
-      Effect.catchCause(cut),
-      Effect.onInterrupt(() => onDrop),
+      Effect.catchCause((c): Eff<ExecRes | null> =>
+        !orig && owner.cutSettled
+          ? Effect.succeed(asExisting(owner.cutSettled))
+          : !orig && owner.aborted && Cause.hasInterruptsOnly(c)
+            ? Effect.succeed(null)
+            : Effect.failCause(c),
+      ),
+    );
+    if (!orig && owner.aborted) return wait;
+    owner.waiters += 1;
+    return Effect.onInterrupt(wait, () =>
+      Effect.suspend(() => {
+        owner.waiters -= 1;
+        if (owner.waiters === 0 && isPre(owner)) {
+          owner.aborted = true;
+          if (owner.fiber)
+            return Effect.asVoid(Effect.forkIn(Fiber.interrupt(owner.fiber), drainScope));
+        }
+        return Effect.void;
+      }),
     );
   };
 
-  const matchInFlight = (ctx: CallCtx): Eff<Owner | null> => {
-    const r = inFlight.get(ctx.key);
-    if (!r) return Effect.succeed(null);
-    if (!sameId(r.id, ctx.id)) return Effect.fail(fail("request-conflict"));
-    r.waiters += 1;
-    return Effect.succeed(r);
+  const matchActive = (ctx: CallCtx, restore: Restore): Eff<ExecRes | null> => {
+    const o = activeOwner;
+    if (!o || o.key !== ctx.key) return Effect.succeed(null);
+    return sameId(o.id, ctx.id)
+      ? awaitOwner(o, false, restore)
+      : Effect.fail(fail("request-conflict"));
   };
   const resolveExisting = Effect.fnUntraced(function* (ctx: CallCtx) {
-    const running = yield* matchInFlight(ctx);
-    if (running !== null) return yield* joinOwner(running, false);
+    const running = yield* Effect.uninterruptibleMask((restore) => matchActive(ctx, restore));
+    if (running !== null) return running;
     const existing = yield* readReq(ctx.req);
     return existing === undefined ? null : yield* toReplay(existing, ctx.id);
   });
 
-  const runOwner = (ctx: CallCtx, c: Reviews.ClaimedSkillOperationReview, owner: Owner) =>
+  const runOwner = (ctx: CallCtx, owner: Owner): Eff<ExecRes> =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const { session, requestId, direction } = ctx.req;
-        const s = yield* restore(ctx.req.seal(c));
-        if (!planOk(direction, c, s)) return yield* fail("invalid-plan");
-        yield* restore(claimRev(ctx));
-        if (stopping) return yield* fail("placement-unavailable");
+        const persisted = yield* stopOr(restore(readReq(ctx.req)));
+        if (persisted !== undefined) return yield* toReplay(persisted, ctx.id);
+        yield* liveGuard(owner);
+        const c = yield* claimRev(ctx);
+        owner.phase = "preparing";
+
+        const s = yield* stopOr(restore(ctx.req.seal(c)));
+        if (!planOk(ctx.req.direction, c, s)) return yield* fail("invalid-plan");
+        yield* liveGuard(owner);
+        yield* claimRev(ctx);
 
         let liveErr: Err | null = null;
         const checkLive = Effect.gen(function* () {
           liveErr = null;
-          const live = yield* claimRev(ctx).pipe(Effect.result);
-          if (Result.isFailure(live)) return ((liveErr = live.failure), false);
           if (s.checkLive && !(yield* s.checkLive)) return ((liveErr = fail("stale-grant")), false);
+          const live = yield* Effect.result(claimRev(ctx));
+          if (Result.isFailure(live)) return ((liveErr = live.failure), false);
           return true;
         });
         const { targetIdentity, kind, preconditionDigest, projectId, claims, related, plan } = s;
         const input = {
-          issuerSessionId: session.sessionId,
-          requestId,
+          issuerSessionId: ctx.req.session.sessionId,
+          requestId: ctx.req.requestId,
           targetIdentity,
           kind,
           preconditionDigest,
@@ -550,60 +542,63 @@ const make = Effect.gen(function* () {
           owner.cutSettled = yield* recoverCut(ctx, s);
           const err = Cause.findErrorOption(resExit.cause);
           if (Option.isSome(err)) return yield* mapJErr(err.value, liveErr);
-          return yield* Effect.failCause(resExit.cause as Cause.Cause<never>);
+          return yield* stopping
+            ? fail("placement-unavailable")
+            : Effect.failCause(resExit.cause as Cause.Cause<never>);
         }
-        if (resExit.value.kind === "existing")
-          return yield* toReplay(resExit.value.operation, ctx.id);
+        const r = resExit.value;
+        if (r.kind === "existing") return yield* toReplay(r.operation, ctx.id);
         owner.phase = "executing";
-        return yield* executeSteps(resExit.value.operation, s, owner, ctx);
+        return yield* executeSteps(r.operation, s, owner, ctx);
       }),
     );
 
-  const admit = Effect.fnUntraced(function* (ctx: CallCtx) {
-    if (stopping || readinessState !== "ready") return yield* fail("placement-unavailable");
-    const raced = yield* matchInFlight(ctx);
-    if (raced !== null) return joinOwner(raced, false);
-    if (permitHeld) return yield* fail("busy");
-    permitHeld = true;
-    let handedOff = false;
-    const acquire = Effect.gen(function* () {
-      const persisted = yield* readReq(ctx.req);
-      if (persisted !== undefined) return toReplay(persisted, ctx.id);
-      const claimed = yield* claimRev(ctx);
-      const owner = makeOwner(ctx.id);
-      inFlight.set(ctx.key, owner);
-      activeOwner = owner;
-      owner.fiber = yield* Effect.forkIn(Effect.exit(runOwner(ctx, claimed, owner)), drainScope);
-      handedOff = true;
-      owner.fiber.addObserver((outer) => {
-        owner.phase = "done";
-        if (inFlight.get(ctx.key) === owner) inFlight.delete(ctx.key);
-        if (activeOwner === owner) activeOwner = null;
-        permitHeld = false;
-        finishDef(owner.settled, Exit.isSuccess(outer) ? outer.value : Exit.failCause(outer.cause));
-      });
-      return joinOwner(owner, true);
-    });
-    return yield* acquire.pipe(
-      Effect.ensuring(Effect.sync(() => (handedOff ? undefined : (permitHeld = false)))),
+  const admit = (ctx: CallCtx): Eff<ExecRes | null> =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        yield* ensureOpen();
+        const joined = yield* matchActive(ctx, restore);
+        if (joined !== null) return joined;
+        yield* ensureOpen();
+        if (activeOwner !== null) return null;
+        const owner: Owner = {
+          key: ctx.key,
+          id: ctx.id,
+          phase: "admitting",
+          waiters: 0,
+          aborted: false,
+          fiber: null,
+          settled: Deferred.makeUnsafe(),
+        };
+        activeOwner = owner;
+        owner.fiber = yield* Effect.forkIn(runOwner(ctx, owner), drainScope);
+        owner.fiber.addObserver((exit) => {
+          owner.phase = "done";
+          if (activeOwner === owner) activeOwner = null;
+          Deferred.doneUnsafe(owner.settled, exit);
+        });
+        return yield* awaitOwner(owner, true, restore);
+      }),
     );
-  });
 
   const execute = Effect.fn("SkillOperationExecutor.execute")(function* (req: ExecReq) {
     yield* requireAuth(req.session);
-    if (stopping || readinessState !== "ready") return yield* fail("placement-unavailable");
+    yield* ensureOpen();
     const ctx = makeCtx(req);
     const existing = yield* resolveExisting(ctx);
     if (existing !== null) return existing;
     if (req.operationClass !== "filesystem") return yield* fail("review-invalid");
-    const peeked = yield* reviews.peek(req.reviewId, ctx.rCtx).pipe(Effect.mapError(mapRErr));
-    if (permitHeld) return yield* fail("busy");
-    if (req.prepare !== undefined) {
-      yield* req.prepare(peeked);
+    const peek = yield* Effect.result(
+      Effect.mapError(reviews.peek(req.reviewId, ctx.rCtx), mapRErr),
+    );
+    if (Result.isFailure(peek)) return (yield* resolveExisting(ctx)) ?? (yield* peek.failure);
+    if (activeOwner !== null) return (yield* resolveExisting(ctx)) ?? (yield* fail("busy"));
+    if (req.prepare) {
+      yield* req.prepare(peek.success);
       const after = yield* resolveExisting(ctx);
       if (after !== null) return after;
     }
-    return yield* yield* Effect.uninterruptible(admit(ctx));
+    return (yield* admit(ctx)) ?? (yield* resolveExisting(ctx)) ?? (yield* fail("busy"));
   });
 
   const stop = Effect.fn("SkillOperationExecutor.stop")(function* () {
@@ -616,7 +611,7 @@ const make = Effect.gen(function* () {
 
   yield* Scope.addFinalizer(
     serviceScope,
-    stop().pipe(Effect.ensuring(Scope.close(drainScope, Exit.void))),
+    Effect.ensuring(stop(), Scope.close(drainScope, Exit.void)),
   );
   return {
     execute,
