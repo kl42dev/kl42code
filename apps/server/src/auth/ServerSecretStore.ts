@@ -413,8 +413,20 @@ export const makeForArchiveStagingDirectory = Effect.fn(
     });
   }
   const canonicalRoot = yield* fileSystem.realPath(input.archiveStageRoot);
-  const resolvedSecrets = path.resolve(input.secretsDir);
-  const relative = path.relative(canonicalRoot, resolvedSecrets);
+  const canonicalSecrets = yield* fileSystem.realPath(input.secretsDir).pipe(
+    Effect.catchIf(
+      (cause) => cause.reason._tag === "NotFound",
+      () =>
+        fileSystem.realPath(path.dirname(input.secretsDir)).pipe(
+          Effect.map((parent) => path.join(parent, path.basename(input.secretsDir))),
+          Effect.catchIf(
+            (cause) => cause.reason._tag === "NotFound",
+            () => Effect.succeed(path.resolve(input.secretsDir)),
+          ),
+        ),
+    ),
+  );
+  const relative = path.relative(canonicalRoot, canonicalSecrets);
   if (
     relative === "" ||
     relative === ".." ||
@@ -426,7 +438,7 @@ export const makeForArchiveStagingDirectory = Effect.fn(
       cause: new Error("Archive staging secrets directory must stay inside its staging root."),
     });
   }
-  const existing = yield* fileSystem.lstat(resolvedSecrets).pipe(
+  const existing = yield* fileSystem.lstat(canonicalSecrets).pipe(
     Effect.asSome,
     Effect.catchIf(
       (cause) => cause.reason._tag === "NotFound",
@@ -435,11 +447,11 @@ export const makeForArchiveStagingDirectory = Effect.fn(
   );
   if (Option.isSome(existing) && existing.value.type !== "Directory") {
     return yield* new SecretStoreSecureError({
-      resource: `archive staging secrets directory ${resolvedSecrets}`,
+      resource: `archive staging secrets directory ${canonicalSecrets}`,
       cause: new Error("Archive staging secrets entry must be a non-symlink directory."),
     });
   }
-  return yield* makeLegacyDirectoryStore(resolvedSecrets);
+  return yield* makeLegacyDirectoryStore(canonicalSecrets);
 });
 
 export const make = Effect.gen(function* () {

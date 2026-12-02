@@ -7,12 +7,14 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as Redacted from "effect/Redacted";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { DPOP_REPLAY_MARKER_PREFIX } from "../auth/dpop.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { clearClonedCloudLink } from "../cloud/CliState.ts";
 import { rotateEnvironmentKeyPair } from "../cloud/environmentKeys.ts";
@@ -22,6 +24,7 @@ import { deriveServerPaths } from "../config.ts";
 import { BUILD_MIGRATION_HEAD, knownMigrationName } from "../persistence/databaseMigrationHead.ts";
 import { skippedV2MigrationEntries } from "../persistence/Migrations.ts";
 import { reconciledV2PreviewHistory } from "../persistence/reconcileV2PreviewMigration.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
@@ -99,7 +102,8 @@ type BackupFailure =
   | EnvironmentBackupError
   | BackupCryptoError
   | BackupTarError
-  | BackupDatabase.BackupDatabaseError;
+  | BackupDatabase.BackupDatabaseError
+  | SecretStoreAdmission.SecretStoreAdmissionError;
 
 interface ArchiveInput {
   readonly archivePath: string;
@@ -159,9 +163,28 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const dependencies = yield* Effect.context<
     FileSystem.FileSystem | Path.Path | SecureRandom.SecureRandom | Signature.Signature
   >();
+  const defaultProcessRunner = yield* ProcessRunner.ProcessRunner.pipe(
+    Effect.provide(
+      ProcessRunner.layer.pipe(
+        Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+      ),
+    ),
+  );
+  const provideDefaultProcessRunner = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.serviceOption(ProcessRunner.ProcessRunner).pipe(
+      Effect.flatMap((existing) =>
+        effect.pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            Option.isSome(existing) ? existing.value : defaultProcessRunner,
+          ),
+        ),
+      ),
+    );
   const directoryRoots: ReadonlySet<string> = new Set(BACKUP_DIRECTORIES);
 
   // File probes run inside a single backup span, including one probe per archived member.
@@ -249,6 +272,14 @@ const make = Effect.gen(function* () {
       if ((yield* entryType(source.stateDir)) !== "Directory") {
         return yield* new EnvironmentBackupError({ reason: "source" });
       }
+      // Hold shared layout admission from the first live source read through archive completion.
+      yield* SecretStoreAdmission.acquireLayoutAdmission({
+        baseDir,
+        stateDir: source.stateDir,
+        mode: "shared",
+        busyTimeoutMs: 250,
+        createIfMissing: true,
+      });
       const entries = yield* collectEntries(baseDir, input.includeAttachments);
       const stage = yield* fs.makeTempDirectoryScoped({ prefix: "t3-backup-create-" });
       const snapshotPath = path.join(stage, "snapshot.sqlite");
@@ -386,13 +417,16 @@ const make = Effect.gen(function* () {
   const mapOwnershipError = <A, R>(
     effect: Effect.Effect<
       A,
-      ServerOwnership.ServerAlreadyRunningError | ServerOwnership.ServerOwnershipError,
+      | ServerOwnership.ServerAlreadyRunningError
+      | ServerOwnership.OlderBootServiceError
+      | ServerOwnership.ServerOwnershipError,
       R
     >,
   ) =>
     effect.pipe(
       Effect.catchTags({
         ServerAlreadyRunningError: (cause) => new EnvironmentBackupError({ reason: "live", cause }),
+        OlderBootServiceError: (cause) => new EnvironmentBackupError({ reason: "live", cause }),
         ServerOwnershipError: (cause) => new EnvironmentBackupError({ reason: "target", cause }),
       }),
     );
@@ -563,11 +597,12 @@ const make = Effect.gen(function* () {
         baseDir,
         undefined,
       ).pipe(Effect.provideContext(dependencies));
+      // Fail fast on coordination files only if a live server already owns the target.
       if (yield* checkTarget(stateDir, serverRuntimeStatePath)) {
         yield* ServerOwnership.probeExistingOwnershipLock(stateDir).pipe(mapOwnershipError);
       }
-      yield* existingState(baseDir, input.replace);
 
+      // Archive preparation is independent of the target and runs before target locks.
       const { scratch, compressedPath } = yield* authenticate(input);
       const stage = path.join(scratch, "contents");
       const manifest = yield* validate(compressedPath, stage);
@@ -582,16 +617,30 @@ const make = Effect.gen(function* () {
       ).pipe(Effect.provideContext(dependencies));
       if (input.newIdentity) yield* newIdentity(stage);
 
+      // Acquire cleanup-safe target state dir -> maintenance owner (with legacy checks) -> exclusive layout
+      // before reading or mutating any managed target member or staging on the target volume.
       yield* ensureTargetDirectory(baseDir);
-      const staged = yield* stageOnTargetVolume(stage, baseDir);
       yield* ensureTargetDirectory(stateDir);
       yield* checkTarget(stateDir, serverRuntimeStatePath);
-      yield* ServerOwnership.holdServerOwnershipLock(serverRuntimeStatePath, {
+      yield* ServerOwnership.acquireMaintenanceOwnership(serverRuntimeStatePath, {
         fileMode: 0o600,
         removeNewLockOnFailure: true,
-      }).pipe(mapOwnershipError);
+      }).pipe(
+        provideDefaultProcessRunner,
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(SecureRandom.SecureRandom, random),
+        mapOwnershipError,
+      );
       yield* checkTarget(stateDir, serverRuntimeStatePath);
+      yield* SecretStoreAdmission.acquireLayoutAdmission({
+        baseDir,
+        stateDir,
+        mode: "exclusive",
+        busyTimeoutMs: 250,
+        createIfMissing: true,
+      });
       const existing = yield* existingState(baseDir, input.replace);
+      const staged = yield* stageOnTargetVolume(stage, baseDir);
       return yield* publish(baseDir, staged, existing, input.replace);
     },
     Effect.catchTags({

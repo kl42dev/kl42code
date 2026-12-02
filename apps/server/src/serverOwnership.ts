@@ -18,6 +18,7 @@ import {
   BOOT_SERVICE_LAUNCHD_LABEL,
   BOOT_SERVICE_PLIST_FILE,
   BOOT_SERVICE_UNIT_FILE,
+  StoppedBootService,
   bootServiceBaseDirOf,
 } from "./cloud/bootService.ts";
 import { ServiceLauncherHostProcess } from "./cloud/serviceLauncherClient.ts";
@@ -123,12 +124,21 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
         ? NodePath.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE)
         : NodePath.join(homeDir, ".config", "systemd", "user", BOOT_SERVICE_UNIT_FILE);
     const baseDir = bootServiceBaseDirOf(yield* fs.readFileString(unitPath));
+    const canonicalStateDir = yield* fs.realPath(stateDir);
     if (
       baseDir === undefined ||
-      (yield* fs.realPath(NodePath.join(baseDir, "userdata"))) !== (yield* fs.realPath(stateDir))
+      (yield* fs.realPath(NodePath.join(baseDir, "userdata"))) !== canonicalStateDir
     ) {
       return undefined;
     }
+    const stoppedWitness = yield* Effect.serviceOption(StoppedBootService);
+    const canonicalUnitPath = yield* fs
+      .realPath(unitPath)
+      .pipe(Effect.orElseSucceed(() => NodePath.resolve(unitPath)));
+    const matchesStoppedWitness =
+      Option.isSome(stoppedWitness) &&
+      stoppedWitness.value.canonicalStateDir === canonicalStateDir &&
+      stoppedWitness.value.canonicalUnitPath === canonicalUnitPath;
     const runtimeDir = NodePath.join(baseDir, "runtime");
     const version = serviceStateActiveVersion(
       yield* fs.readFileString(NodePath.join(runtimeDir, SERVICE_STATE_FILE)),
@@ -141,6 +151,7 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
       loaded =
         (yield* run("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`])).code === 0;
       if (!loaded) {
+        if (matchesStoppedWitness) return undefined;
         const disabled = yield* run("launchctl", ["print-disabled", `gui/${uid}`]);
         // Older macOS versions print `true` instead of `disabled`.
         if (
@@ -155,6 +166,7 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
       // A unit waiting out its Restart= delay is activating, with exit code 3.
       loaded = active.code === 0 || (active.code === 3 && active.stdout.trim() === "activating");
       if (!loaded) {
+        if (matchesStoppedWitness) return undefined;
         const enabled = yield* run("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]);
         if (enabled.code !== 0 || enabled.stdout.trim() !== "enabled") return undefined;
       }

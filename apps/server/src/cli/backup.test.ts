@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -10,6 +11,7 @@ import * as Path from "effect/Path";
 import { Command } from "effect/cli";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import { backupCommand } from "./backup.ts";
 
 it.effect("restores to an empty home without replacement or identity flags", () =>
@@ -39,4 +41,36 @@ it.effect("restores to an empty home without replacement or identity flags", () 
       "fixture-environment\n",
     );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "restore refuses omitted or blank --base-dir before reading passphrase or archive even with T3CODE_HOME set",
+  () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fixture = yield* acquireIsolatedHomeFixture("t3-backup-cli-explicit-base-", {
+        createStateDir: false,
+      });
+      const missingArchive = path.join(fixture.fixtureRoot, "missing.t3backup");
+      const missingPassphrase = path.join(fixture.fixtureRoot, "missing.passphrase");
+      const envLayer = Layer.mergeAll(
+        fixture.hostLayer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_HOME: fixture.baseDir } })),
+      );
+      const run = Command.runWith(backupCommand, { version: "test" });
+
+      for (const args of [
+        ["restore", missingArchive, "--passphrase-file", missingPassphrase],
+        ["restore", missingArchive, "--base-dir", "", "--passphrase-file", missingPassphrase],
+        ["restore", missingArchive, "--base-dir", "   ", "--passphrase-file", missingPassphrase],
+      ] as const) {
+        const error = yield* run(args).pipe(Effect.provide(envLayer), Effect.flip);
+        assert.include(
+          error.message,
+          "--base-dir",
+          `expected explicit --base-dir refusal for args ${JSON.stringify(args)}, got: ${error.message}`,
+        );
+        assert.notInclude(error.message, "passphrase");
+      }
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

@@ -777,6 +777,22 @@ export interface BootServiceStatus {
   readonly logPath: string;
 }
 
+export interface StoppedBootServiceWitness {
+  readonly canonicalBaseDir: string;
+  readonly canonicalStateDir: string;
+  readonly canonicalUnitPath: string;
+  readonly managerKind: "systemd" | "launchd" | "schtasks";
+}
+
+/**
+ * Scoped witness provided by `BootService.withStopped` only on the verified
+ * same-home branch after confirmed manager quiescence.
+ */
+export class StoppedBootService extends Context.Service<
+  StoppedBootService,
+  StoppedBootServiceWitness
+>()("t3/cloud/bootService/StoppedBootService") {}
+
 export class BootService extends Context.Service<
   BootService,
   {
@@ -1526,6 +1542,21 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     Effect.withSpan("cloud.boot_service.restart"),
   );
 
+  const canonicalizePath = (target: string) =>
+    fs.realPath(target).pipe(
+      Effect.catch(() =>
+        fs.realPath(path.dirname(target)).pipe(
+          Effect.map((parent) => path.join(parent, path.basename(target))),
+          Effect.orElseSucceed(() => path.resolve(target)),
+        ),
+      ),
+    );
+
+  const launchdVerifiedUnloaded = (result: Option.Option<ProcessRunner.ProcessRunOutput>) =>
+    Option.isSome(result) &&
+    (result.value.code === 113 ||
+      /could not find service/i.test(`${result.value.stderr}\n${result.value.stdout}`));
+
   const withStopped = Effect.fn("cloud.boot_service.with_stopped")(function* <A, E, R>(
     operation: Effect.Effect<A, E, R>,
   ): Effect.fn.Return<A, E | BootServiceError, R> {
@@ -1534,44 +1565,82 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const unit = yield* readUnit().pipe(Effect.option);
     if (Option.isNone(unit)) return yield* operation;
     const installedBaseDir = bootServiceBaseDirOf(unit.value);
-    if (
-      installedBaseDir === undefined ||
-      path.resolve(installedBaseDir) !== path.resolve(input.baseDir)
-    ) {
+    if (installedBaseDir === undefined) {
+      return yield* operation;
+    }
+    const [canonicalInstalledBase, canonicalSelectedBase] = yield* Effect.all([
+      canonicalizePath(installedBaseDir),
+      canonicalizePath(input.baseDir),
+    ]);
+    if (canonicalInstalledBase !== canonicalSelectedBase) {
       return yield* operation;
     }
     // `is-active` misses crash-looping systemd units; launchd can be loaded without a pid.
     // Always stop; restore only if previously active, enabled, or loaded,
     // so disabled crash loops stay stopped.
-    const restore =
-      manager.kind === "systemd"
-        ? yield* Effect.map(
-            Effect.all(
-              [
-                probe("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]),
-                probe("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]),
-              ],
-              { concurrency: "unbounded" },
-            ),
-            ([enabled, active]) => succeeded(active) || succeeded(enabled),
-          )
-        : manager.kind === "schtasks"
-          ? // A task disabled while its launcher runs was left that way by an interrupted stop.
-            yield* Effect.map(
-              readSchtasksProblems(unit),
-              (problems) =>
-                !problems.includes("service-disabled") || !problems.includes("service-stopped"),
-            )
-          : succeeded(
-              yield* probe("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`]),
-            );
+    let restore = false;
+    let alreadyVerifiedQuiescent = false;
+    if (manager.kind === "systemd") {
+      const [enabled, active] = yield* Effect.all(
+        [
+          probe("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]),
+          probe("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]),
+        ],
+        { concurrency: "unbounded" },
+      );
+      restore = succeeded(active) || succeeded(enabled);
+      alreadyVerifiedQuiescent =
+        !restore &&
+        Option.isSome(active) &&
+        !succeeded(active) &&
+        active.value.stdout.trim() !== "activating";
+    } else if (manager.kind === "schtasks") {
+      // A task disabled while its launcher runs was left that way by an interrupted stop.
+      const problems = yield* readSchtasksProblems(unit);
+      restore = !problems.includes("service-disabled") || !problems.includes("service-stopped");
+      alreadyVerifiedQuiescent = !restore;
+    } else {
+      const launchdPrint = yield* probe("launchctl", [
+        "print",
+        `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`,
+      ]);
+      restore = succeeded(launchdPrint);
+      alreadyVerifiedQuiescent = !restore && launchdVerifiedUnloaded(launchdPrint);
+    }
+
+    const [canonicalStateDir, canonicalUnitPath] = yield* Effect.all([
+      canonicalizePath(path.join(canonicalSelectedBase, "userdata")),
+      canonicalizePath(unitPath),
+    ]);
+    const witness: StoppedBootServiceWitness = {
+      canonicalBaseDir: canonicalSelectedBase,
+      canonicalStateDir,
+      canonicalUnitPath,
+      managerKind: manager.kind,
+    };
+
     return yield* Effect.acquireUseRelease(
       // Require every stop before repair when restoring, so the server releases the database.
       // Otherwise stops are best-effort; launchd rejects bootout of an unloaded job.
       // A failed stop may still stop the service, so restoration runs either way.
-      runSteps(manager.stop.map((step) => ({ ...step, optional: !restore }))).pipe(Effect.exit),
-      (stopped): Effect.Effect<A, E | BootServiceError, R> =>
-        Exit.isSuccess(stopped) ? operation : Effect.failCause(stopped.cause),
+      Effect.gen(function* () {
+        if (restore) {
+          const stopped = yield* runSteps(manager.stop).pipe(Effect.exit);
+          return { stopped, verifiedQuiescent: Exit.isSuccess(stopped) };
+        }
+        const bestEffortStop = yield* runSteps(manager.stop).pipe(Effect.exit);
+        const verifiedQuiescent =
+          manager.kind === "systemd"
+            ? Exit.isSuccess(bestEffortStop) && alreadyVerifiedQuiescent
+            : Exit.isSuccess(bestEffortStop) || alreadyVerifiedQuiescent;
+        return { stopped: Exit.void, verifiedQuiescent };
+      }),
+      ({ stopped, verifiedQuiescent }): Effect.Effect<A, E | BootServiceError, R> => {
+        if (Exit.isFailure(stopped)) return Effect.failCause(stopped.cause);
+        return verifiedQuiescent
+          ? operation.pipe(Effect.provideService(StoppedBootService, witness))
+          : operation;
+      },
       (_, exit) => {
         if (!restore) return Effect.void;
         // Start only: `activate` would also enable a unit the user disabled.

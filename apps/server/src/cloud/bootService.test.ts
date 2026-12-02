@@ -19,6 +19,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 
 import * as ProcessRunner from "../processRunner.ts";
+import * as ServerOwnership from "../serverOwnership.ts";
 import { serviceLauncherLockPath } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
@@ -429,6 +430,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     markersAtPreparation,
     control,
     runtime,
+    runner,
   };
 });
 
@@ -1856,5 +1858,120 @@ process.disconnect();
       expect(yield* fs.exists(markerPath)).toBe(false);
       expect((yield* service.status).current).toBe(true);
     }),
+  );
+
+  it.effect(
+    "withStopped authorizes older-service bypass only on verified same-home stop and withholds it on other-base, missing-unit, no-manager, and unverifiable-stop branches",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, statePath, control, makeService, runner } =
+          yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        const stateDir = path.join(baseDir, "userdata");
+        const runtimePath = path.join(stateDir, "server-runtime.json");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* service.install();
+        // Downgrade recorded active version to pre-lock 0.0.9 while unit remains enabled.
+        yield* fs.writeFileString(
+          statePath,
+          `${JSON.stringify({ version: 1, activeVersion: "0.0.9" }, null, 2)}\n`,
+        );
+
+        const ownershipEnvLayer = Layer.mergeAll(
+          Layer.succeed(ProcessRunner.ProcessRunner, runner),
+          Layer.succeed(HostProcess.Platform, "linux"),
+          Layer.succeed(HostProcess.UserId, 501),
+          Layer.succeed(HostProcess.HomeDirectory, home),
+          Layer.succeed(HostProcess.Environment, {}),
+        );
+
+        // Outside withStopped, enabled older service refuses maintenance ownership.
+        const outsideErr = yield* Effect.scoped(
+          ServerOwnership.acquireMaintenanceOwnership(runtimePath),
+        ).pipe(Effect.provide(ownershipEnvLayer), Effect.flip);
+        expect(outsideErr._tag).toBe("OlderBootServiceError");
+
+        // 1. Verified same-home stop bypasses enabled-while-stopped inference for the matching unit.
+        const insideOk = yield* service.withStopped(
+          Effect.scoped(
+            ServerOwnership.acquireMaintenanceOwnership(runtimePath).pipe(Effect.as("admitted")),
+          ).pipe(Effect.provide(ownershipEnvLayer)),
+        );
+        expect(insideOk).toBe("admitted");
+        expect(control.active).toBe(true);
+        expect(control.enabled).toBe(true);
+
+        // 2. Canonical symlink alias of baseDir still verifies as the same home.
+        const aliasBase = path.join(home, "t3-home-alias");
+        yield* fs.symlink(baseDir, aliasBase);
+        const aliasService = yield* makeService(undefined, "1.2.3", aliasBase);
+        const aliasOk = yield* aliasService.withStopped(
+          Effect.scoped(
+            ServerOwnership.acquireMaintenanceOwnership(runtimePath).pipe(
+              Effect.as("admitted-alias"),
+            ),
+          ).pipe(Effect.provide(ownershipEnvLayer)),
+        );
+        expect(aliasOk).toBe("admitted-alias");
+
+        // 3. Other-base branch supplies NO witness; older-service check still refuses.
+        const otherBase = path.join(home, "other-home");
+        yield* fs.makeDirectory(path.join(otherBase, "userdata"), { recursive: true });
+        const otherService = yield* makeService(undefined, "1.2.3", otherBase);
+        const otherErr = yield* otherService
+          .withStopped(
+            Effect.scoped(ServerOwnership.acquireMaintenanceOwnership(runtimePath)).pipe(
+              Effect.provide(ownershipEnvLayer),
+            ),
+          )
+          .pipe(Effect.flip);
+        expect(otherErr._tag).toBe("OlderBootServiceError");
+
+        // 4. Unverifiable stop (disabled + inactive, systemctl stop fails) supplies NO witness.
+        control.active = false;
+        control.enabled = false;
+        control.failCommand = "systemctl --user stop t3code.service";
+        const unverifiableErr = yield* service
+          .withStopped(
+            Effect.gen(function* () {
+              // Simulate enabled re-appearing or check directly once StoppedBootService is checked.
+              control.enabled = true;
+              return yield* Effect.scoped(
+                ServerOwnership.acquireMaintenanceOwnership(runtimePath),
+              ).pipe(Effect.provide(ownershipEnvLayer));
+            }),
+          )
+          .pipe(Effect.flip);
+        control.failCommand = undefined;
+        expect(unverifiableErr._tag).toBe("OlderBootServiceError");
+
+        // 5. Missing/unparseable unit and no-manager branches supply NO witness.
+        const noManagerService = yield* BootService.make({
+          baseDir,
+          logsDir: path.join(stateDir, "logs"),
+          cliVersion: "1.2.3",
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(ProcessRunner.ProcessRunner, runner),
+              Layer.succeed(HostProcess.Platform, "linux"),
+              Layer.succeed(HostProcess.UserId, 501),
+              Layer.succeed(
+                HttpClient.HttpClient,
+                HttpClient.make(() => Effect.die("unused")),
+              ),
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HOME: "" } })),
+            ),
+          ),
+        );
+        const noManagerErr = yield* noManagerService
+          .withStopped(
+            Effect.scoped(ServerOwnership.acquireMaintenanceOwnership(runtimePath)).pipe(
+              Effect.provide(ownershipEnvLayer),
+            ),
+          )
+          .pipe(Effect.flip);
+        expect(noManagerErr._tag).toBe("OlderBootServiceError");
+      }),
   );
 });
