@@ -141,10 +141,7 @@ export function buildSanitizedChildEnv(input: {
     const [keyA, pathA] = resolvedPaths[index]!;
     for (let otherIndex = index + 1; otherIndex < resolvedPaths.length; otherIndex += 1) {
       const [keyB, pathB] = resolvedPaths[otherIndex]!;
-      if (
-        ServerConfig.isSameOrContainedPath(pathA, pathB) ||
-        ServerConfig.isSameOrContainedPath(pathB, pathA)
-      ) {
+      if (ServerConfig.arePathsSameOrOverlapping(pathA, pathB)) {
         throw new Error(
           `Isolated environment paths env.${keyA} (${pathA}) and env.${keyB} (${pathB}) must be disjoint`,
         );

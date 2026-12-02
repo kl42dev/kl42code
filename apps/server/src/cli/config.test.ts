@@ -1495,6 +1495,77 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           );
           expect(mkdirCalled).toBe(false);
           expect(Exit.isFailure(danglingLayerTest)).toBe(true);
+
+          // Link followed by parent component (hop/../raw-trace) and chained relative dangling
+          // links must be refused without predicting link resolution textually.
+          const linkFixture = yield* acquireIsolatedHomeFixture("vault-p2-3-links-", {
+            createBaseDir: true,
+          });
+          yield* fs.makeDirectory(NodePath.join(outsideBase, "nested"), { recursive: true });
+          yield* fs.symlink(
+            NodePath.join(outsideBase, "nested"),
+            NodePath.join(linkFixture.baseDir, "hop"),
+          );
+          yield* fs.symlink("step-two", NodePath.join(linkFixture.baseDir, "step-one"));
+          yield* fs.symlink("hop/../new-target", NodePath.join(linkFixture.baseDir, "step-two"));
+
+          const rawTrace = `${linkFixture.baseDir}/hop/../raw-trace`;
+          const chainedTrace = NodePath.join(linkFixture.baseDir, "step-one");
+          const rawTraceConfigExit = yield* makeIsolatedServerConfig(linkFixture, {
+            serverTracePath: rawTrace,
+          }).pipe(Effect.exit);
+          const chainedTraceConfigExit = yield* makeIsolatedServerConfig(linkFixture, {
+            serverTracePath: chainedTrace,
+          }).pipe(Effect.exit);
+          expect(Exit.isFailure(rawTraceConfigExit)).toBe(true);
+          expect(Exit.isFailure(chainedTraceConfigExit)).toBe(true);
+          expect(() => linkFixture.childEnv({ T3CODE_TRACE_FILE: rawTrace })).toThrow();
+          expect(() => linkFixture.childEnv({ T3CODE_TRACE_FILE: chainedTrace })).toThrow();
+          expect(() =>
+            linkFixture.childEnv({ T3CODE_TRACE_FILE: `${linkFixture.baseDir}/./trace` }),
+          ).toThrow();
+          expect(() =>
+            linkFixture.childEnv({ T3CODE_TRACE_FILE: `${linkFixture.baseDir}//trace` }),
+          ).toThrow();
+          expect(yield* fs.exists(NodePath.join(outsideBase, "raw-trace"))).toBe(false);
+          expect(yield* fs.exists(NodePath.join(outsideBase, "new-target"))).toBe(false);
+
+          // Case-insensitive directory aliases share an inode and must fail disjointness.
+          const caseAlias = NodePath.join(linkFixture.fixtureRoot, "BASE");
+          if (
+            NodeFS.existsSync(caseAlias) &&
+            NodeFS.statSync(caseAlias).ino === NodeFS.statSync(linkFixture.baseDir).ino
+          ) {
+            expect(() => linkFixture.childEnv({ HOME: caseAlias })).toThrow("must be disjoint");
+          }
+
+          // Positive controls: a symlinked temp parent and a symlinked userdata inside the fixture stay allowed.
+          const safeTempAlias = NodePath.join(linkFixture.fixtureRoot, "safe-temp-alias");
+          yield* fs.symlink(linkFixture.tmpDir, safeTempAlias);
+          const aliasedTempConfig = yield* Effect.acquireUseRelease(
+            Effect.sync(() => {
+              vi.stubEnv("TMPDIR", safeTempAlias);
+            }),
+            () =>
+              ServerConfig.ServerConfig.pipe(
+                Effect.provide(
+                  ServerConfig.layerTest(linkFixture.fixtureRoot, { prefix: "safe-alias-" }),
+                ),
+              ),
+            () =>
+              Effect.sync(() => {
+                vi.unstubAllEnvs();
+              }),
+          );
+          expect(aliasedTempConfig.baseDir.startsWith(`${linkFixture.tmpDir}${NodePath.sep}`)).toBe(
+            true,
+          );
+
+          const internalStateTarget = NodePath.join(linkFixture.fixtureRoot, "real-userdata");
+          yield* fs.makeDirectory(internalStateTarget, { recursive: true });
+          yield* fs.symlink(internalStateTarget, linkFixture.stateDir);
+          const internalLinkConfig = yield* makeIsolatedServerConfig(linkFixture);
+          expect(internalLinkConfig.stateDir).toBe(linkFixture.stateDir);
         }
       }),
   );

@@ -296,9 +296,7 @@ export const SERVER_WRITABLE_PATH_KEYS = [
   "secretsDir",
 ] as const satisfies ReadonlyArray<keyof ServerDerivedPaths>;
 
-const MAX_CANONICAL_SYMLINK_DEPTH = 40;
-
-export const isSameOrContainedPath = (parent: string, candidate: string): boolean => {
+const isSameOrContainedPath = (parent: string, candidate: string): boolean => {
   const relative = NodePath.relative(parent, candidate);
   return (
     relative === "" ||
@@ -308,16 +306,61 @@ export const isSameOrContainedPath = (parent: string, candidate: string): boolea
   );
 };
 
-const canonicalizeExistingAncestor = (targetPath: string, depth = 0): string => {
-  if (depth > MAX_CANONICAL_SYMLINK_DEPTH) {
-    throw new Error(`Too many symbolic link hops while resolving path: ${targetPath}`);
+const tryStatIdentity = (
+  targetPath: string,
+): { readonly dev: bigint; readonly ino: bigint } | undefined => {
+  try {
+    const stat = NodeFS.statSync(targetPath, { bigint: true });
+    return { dev: stat.dev, ino: stat.ino };
+  } catch (cause) {
+    const code =
+      cause instanceof Error && "code" in cause && typeof cause.code === "string"
+        ? cause.code
+        : undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return undefined;
+    }
+    throw cause;
   }
-  const absolute = NodePath.resolve(targetPath);
+};
+
+export const arePathsSameOrOverlapping = (pathA: string, pathB: string): boolean => {
+  if (isSameOrContainedPath(pathA, pathB) || isSameOrContainedPath(pathB, pathA)) {
+    return true;
+  }
+  const statA = tryStatIdentity(pathA);
+  const statB = tryStatIdentity(pathB);
+  return (
+    statA !== undefined && statB !== undefined && statA.dev === statB.dev && statA.ino === statB.ino
+  );
+};
+
+const assertNormalizedAbsolutePath = (targetPath: string, label: string): void => {
+  if (targetPath.length === 0 || targetPath.includes("\0") || !NodePath.isAbsolute(targetPath)) {
+    throw new Error(`Disposable ${label} path must be absolute: ${targetPath}`);
+  }
+  const { root } = NodePath.parse(targetPath);
+  const remainder = targetPath.slice(root.length);
+  if (remainder.length === 0) {
+    return;
+  }
+  const separatorPattern = NodePath.sep === "\\" ? /[\\/]/ : /\//;
+  for (const segment of remainder.split(separatorPattern)) {
+    if (segment === "" || segment === "." || segment === "..") {
+      throw new Error(
+        `Disposable ${label} path must be normalized without '.', '..', or empty segments: ${targetPath}`,
+      );
+    }
+  }
+};
+
+const canonicalizeExistingAncestor = (targetPath: string, label: string): string => {
+  assertNormalizedAbsolutePath(targetPath, label);
   const missingTail: Array<string> = [];
-  let current = absolute;
+  let current = targetPath;
   while (true) {
     try {
-      const canonicalAncestor = NodeFS.realpathSync(current);
+      const canonicalAncestor = NodeFS.realpathSync.native(current);
       return missingTail.length === 0
         ? canonicalAncestor
         : NodePath.join(canonicalAncestor, ...missingTail.toReversed());
@@ -330,13 +373,11 @@ const canonicalizeExistingAncestor = (targetPath: string, depth = 0): string => 
       if (code !== "ENOENT" || parent === current) {
         throw cause;
       }
-      // Follow dangling symlinks so a link pointing outside the fixture or at a missing path
-      // under live ~/.t3 is canonicalized to its target instead of its containing directory.
-      let linkTarget: string | undefined;
+      // Refuse any component that does not resolve yet exists as a dangling symlink instead of
+      // predicting link resolution textually.
+      let isDanglingLink = false;
       try {
-        if (NodeFS.lstatSync(current).isSymbolicLink()) {
-          linkTarget = NodeFS.readlinkSync(current);
-        }
+        isDanglingLink = NodeFS.lstatSync(current).isSymbolicLink();
       } catch (lstatCause) {
         const lstatCode =
           lstatCause instanceof Error && "code" in lstatCause && typeof lstatCause.code === "string"
@@ -346,12 +387,13 @@ const canonicalizeExistingAncestor = (targetPath: string, depth = 0): string => 
           throw lstatCause;
         }
       }
-      if (linkTarget !== undefined) {
-        const resolvedTarget = NodePath.resolve(NodePath.dirname(current), linkTarget);
-        const canonicalTarget = canonicalizeExistingAncestor(resolvedTarget, depth + 1);
-        return missingTail.length === 0
-          ? canonicalTarget
-          : NodePath.join(canonicalTarget, ...missingTail.toReversed());
+      if (isDanglingLink) {
+        throw new Error(
+          `Refusing dangling symbolic link at ${current} while validating ${label}.`,
+          {
+            cause,
+          },
+        );
       }
       missingTail.push(NodePath.basename(current));
       current = parent;
@@ -372,17 +414,12 @@ export const assertValidTempPrefix = (prefix: string): void => {
 };
 
 export const assertDisposableCanonicalPath = (targetPath: string, label: string): string => {
-  if (!NodePath.isAbsolute(targetPath)) {
-    throw new Error(`Disposable ${label} path must be absolute: ${targetPath}`);
-  }
   const realHomeT3 = canonicalizeExistingAncestor(
-    NodePath.resolve(NodeOS.userInfo().homedir, ".t3"),
+    NodePath.join(NodeOS.userInfo().homedir, ".t3"),
+    "liveHomeT3",
   );
-  const candidate = canonicalizeExistingAncestor(targetPath);
-  if (
-    isSameOrContainedPath(realHomeT3, candidate) ||
-    isSameOrContainedPath(candidate, realHomeT3)
-  ) {
+  const candidate = canonicalizeExistingAncestor(targetPath, label);
+  if (arePathsSameOrOverlapping(realHomeT3, candidate)) {
     throw new Error(
       `Test isolation refuses live T3 home path for ${label} (touching live home ${realHomeT3}): ${candidate}`,
     );
