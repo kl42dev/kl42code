@@ -470,6 +470,153 @@ describe("t3 pair", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect(
+    "never configures Tailscale Serve when a maintenance fence appears during read-only Tailscale checks, and keeps subprocesses outside the layout lease",
+    () =>
+      provideCliTestLayers(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fixture = yield* acquireIsolatedHomeFixture("t3-pair-tailscale-late-fence-", {
+              createStateDir: true,
+            });
+            const state = yield* makePersistedServerRuntimeState({
+              config: { host: "127.0.0.1", devUrl: undefined },
+              port: 3773,
+            });
+            yield* persistServerRuntimeState({
+              path: NodePath.join(fixture.stateDir, "server-runtime.json"),
+              state,
+            });
+
+            // 1. A restore journal appearing during `tailscale status` must cause minting to
+            // refuse before `tailscale serve` ever runs.
+            let configured = false;
+            const spawner = ChildProcessSpawner.make((command) =>
+              Effect.sync(() => {
+                const { args } = command as unknown as { readonly args: ReadonlyArray<string> };
+                if (args[0] === "status") {
+                  const lease = acquireLayoutLock(fixture.stateDir, {
+                    mode: "exclusive",
+                    busyTimeoutMs: 0,
+                    createIfMissing: false,
+                  });
+                  try {
+                    NodeFS.writeFileSync(
+                      NodePath.join(fixture.stateDir, "environment-restore-journal.json"),
+                      '{"version":1}\n',
+                    );
+                  } finally {
+                    lease.release();
+                  }
+                } else if (args[0] === "serve" && args[1] !== "status") {
+                  configured = true;
+                }
+                return ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(1),
+                  exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                  isRunning: Effect.succeed(false),
+                  kill: () => Effect.void,
+                  unref: Effect.succeed(Effect.void),
+                  stdin: Sink.drain,
+                  stdout: Stream.make(
+                    new TextEncoder().encode(
+                      args[0] === "status"
+                        ? '{"Self":{"DNSName":"pair-late-fence.invalid."}}'
+                        : "{}",
+                    ),
+                  ),
+                  stderr: Stream.empty,
+                  all: Stream.empty,
+                  getInputFd: () => Sink.drain,
+                  getOutputFd: () => Stream.empty,
+                });
+              }),
+            );
+
+            const error = yield* runCli([
+              "pair",
+              "--base-dir",
+              fixture.baseDir,
+              "--tailscale",
+            ]).pipe(
+              Effect.provide(fixture.hostLayer),
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              Effect.provideService(FetchHttpClient.Fetch, async (input) =>
+                String(input).startsWith("http://127.0.0.1:3773/") || configured
+                  ? Response.json(testDescriptor)
+                  : new Response(null, { status: 503 }),
+              ),
+              Effect.flip,
+            );
+            assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(error));
+            if (SecretStoreAdmission.isSecretStoreAdmissionError(error)) {
+              assert.equal(error.reason, "restore_journal");
+            }
+            assert.isFalse(
+              configured,
+              "persistent Serve route must not be configured when storage admission refuses",
+            );
+
+            // 2. When the fence is cleared, pairing mints before `tailscale serve` and releases
+            // the layout lease before spawning `tailscale serve`.
+            NodeFS.unlinkSync(NodePath.join(fixture.stateDir, "environment-restore-journal.json"));
+            let serveSawExclusiveAvailable = false;
+            const successSpawner = ChildProcessSpawner.make((command) =>
+              Effect.sync(() => {
+                const { args } = command as unknown as { readonly args: ReadonlyArray<string> };
+                if (args[0] === "serve" && args[1] !== "status") {
+                  const lease = acquireLayoutLock(fixture.stateDir, {
+                    mode: "exclusive",
+                    busyTimeoutMs: 0,
+                    createIfMissing: false,
+                  });
+                  try {
+                    serveSawExclusiveAvailable = true;
+                  } finally {
+                    lease.release();
+                  }
+                  configured = true;
+                }
+                return ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(1),
+                  exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                  isRunning: Effect.succeed(false),
+                  kill: () => Effect.void,
+                  unref: Effect.succeed(Effect.void),
+                  stdin: Sink.drain,
+                  stdout: Stream.make(
+                    new TextEncoder().encode(
+                      args[0] === "status"
+                        ? '{"Self":{"DNSName":"pair-late-fence.invalid."}}'
+                        : "{}",
+                    ),
+                  ),
+                  stderr: Stream.empty,
+                  all: Stream.empty,
+                  getInputFd: () => Sink.drain,
+                  getOutputFd: () => Stream.empty,
+                });
+              }),
+            );
+            const output = yield* captureStdout(
+              runCli(["pair", "--base-dir", fixture.baseDir, "--tailscale"]).pipe(
+                Effect.provide(fixture.hostLayer),
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, successSpawner),
+                Effect.provideService(FetchHttpClient.Fetch, async (input) =>
+                  String(input).startsWith("http://127.0.0.1:3773/") || configured
+                    ? Response.json(testDescriptor)
+                    : new Response(null, { status: 503 }),
+                ),
+              ),
+            );
+            assert.isTrue(configured);
+            assert.isTrue(serveSawExclusiveAvailable);
+            assert.include(output, "Pairing URL: https://pair-late-fence.invalid/pair#token=");
+          }),
+        ),
+      ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.effect("ignores runtime state whose recorded pid is no longer alive", () =>
     withDescriptorServer((origin) =>
       Effect.gen(function* () {
