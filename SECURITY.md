@@ -104,9 +104,9 @@ outcome, size and time checks before it can confirm cancellation.
       world-writable directories without tightening) and checks the canonical
       on-disk basename byte-for-byte against the expected ASCII name before
       adoption. On Darwin and Windows, protected-name matching applies a wide
-      Unicode case fold (`NFC`, then uppercase, then lowercase, with an ASCII
-      fast path) so compatibility and multi-character case folds (such as
-      `ſ`, `ﬆ`, and `K`) as well as NFD and case variants are matched regardless
+      Unicode case fold (`NFC`, lowercase, uppercase, `NFC`, lowercase, with an
+      ASCII fast path) so compatibility and multi-character case folds (such as
+      `ſ`, `ﬆ`, `K`, and `ẞ`) as well as NFD and case variants are matched regardless
       of caller spelling; a case-variant sibling on a case-sensitive APFS volume
       is intentionally over-protected. Hard-link aliases to protected files
       require already being able to name and link them (the same-OS-user P3

@@ -182,6 +182,19 @@ it.effect.each(["darwin", "win32"] as const)(
         }
       }
 
+      // APFS treats U+1E9E as "ss"; a fold that uppercases first leaves it as U+00DF.
+      const sharpSGuard = yield* makeServerInternalPathGuardForDirs({
+        baseDir: nfcBaseDir,
+        stateDir: nfcStateDir,
+        secretsDir: path.join(nfcStateDir, "access-keys"),
+      });
+      for (const variant of ["acce\u1e9e-keys", "acce\u00df-keys", "ACCESS-KEYS"]) {
+        assert.isTrue(
+          sharpSGuard.isProtectedCanonicalPath(path.join(nfcStateDir, variant, "key.json")),
+          `expected sharp-s variant to be protected on ${platform}: ${variant}`,
+        );
+      }
+
       // Case-variant and NFD-variant worktree roots still compute protected subpaths and excludes.
       const upperRepoRoot = path.resolve("/REPO/CAF\u00c9");
       const nfdRepoRoot = path.resolve("/repo/cafe\u0301");

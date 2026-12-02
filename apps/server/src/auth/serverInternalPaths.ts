@@ -99,7 +99,7 @@ const normalizeForComparison = (value: string, foldCaseAndNfc: boolean): string 
   foldCaseAndNfc
     ? isAscii(value)
       ? value.toLowerCase()
-      : value.normalize("NFC").toUpperCase().toLowerCase()
+      : value.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC").toLowerCase()
     : value;
 
 const isProtectedStateFileBasename = (name: string, foldCaseAndNfc: boolean): boolean => {
