@@ -21,6 +21,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -377,7 +378,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           fx.rows.project = { ...fx.rows.project!, workspaceRoot: sub };
           yield* expectRefusal(
             proofs.proveDestination(SESSION, REGISTERED, "a"),
-            "unowned-repository",
+            "registered-git-file",
           );
           const embeddedGitDir = git(
             fx.repo,
@@ -809,7 +810,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           fx.rows.project = { ...fx.rows.project!, workspaceRoot: wt.cwd };
           yield* expectRefusal(
             proofs.proveDestination(SESSION, REGISTERED, "a"),
-            "unowned-repository",
+            "registered-git-file",
           );
         }),
       );
@@ -914,7 +915,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             fx.rows.project = { ...fx.rows.project!, workspaceRoot: wt.cwd };
             yield* expectRefusal(
               proofs.proveDestination(SESSION, REGISTERED, "a"),
-              "unowned-repository",
+              "registered-git-file",
             );
           } else {
             fx.rows.project = { ...fx.rows.project!, workspaceRoot: sub };
@@ -926,7 +927,10 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               kind: "none",
               reason: "no-repository",
             });
-            yield* expectRefusal(proofs.proveDestination(SESSION, CHECKOUT, "a"), "wrong-checkout");
+            yield* expectRefusal(
+              proofs.proveDestination(SESSION, CHECKOUT, "a"),
+              "subdirectory-worktree",
+            );
           }
         }),
       );
@@ -1062,6 +1066,8 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         "skillSetup.ts",
         "SkillMutationWorker.ts",
         "GitSkillExcludes.ts",
+        "SkillPlacementStore.ts",
+        "skillCopyProvenance.ts",
       ] as const) {
         const reachable = yield* transitiveImports(path.join(skillsDir, lowerEntry));
         for (const blocked of forbidden) {
@@ -1416,6 +1422,167 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             assert.strictEqual(
               localFalse.claude?.git.kind === "checked" ? localFalse.claude.git.coreSymlinks : null,
               false,
+            );
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "classifies mutation-only structural refusals strictly without consulting outer Git index and exposes link-requires-owned-git",
+    () =>
+      Effect.gen(function* () {
+        const reads: VcsProcess.VcsProcessInput[] = [];
+        const fx = yield* fixture((request) => reads.push(request));
+        yield* fx.init(fx.repo);
+        const wt = yield* fx.worktree("linked-sub");
+        const sub = fx.path.join(fx.repo, "packages", "sub");
+        const wtSub = fx.path.join(wt.cwd, "packages", "sub");
+        const wtOther = fx.path.join(wt.cwd, "packages", "other");
+        const plainDir = fx.path.join(fx.root, "plain-project");
+        const symlinkGitDir = fx.path.join(fx.root, "symlink-git-project");
+        for (const dir of [sub, wtSub, wtOther, plainDir, symlinkGitDir]) {
+          yield* fx.fs.makeDirectory(fx.neutral(dir), { recursive: true });
+        }
+        yield* fx.fs.symlink(fx.path.join(fx.repo, ".git"), fx.path.join(symlinkGitDir, ".git"));
+
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+
+            // Symlink .git stays generic unowned-repository rather than registered-git-file.
+            fx.rows.project = { ...fx.rows.project!, workspaceRoot: symlinkGitDir };
+            yield* expectRefusal(
+              proofs.proveDestination(SESSION, REGISTERED, "a"),
+              "unowned-repository",
+            );
+
+            // Registered subdirectory proves with git:none for Copy, and fails Link preflight with link-requires-owned-git.
+            fx.rows.project = { ...fx.rows.project!, workspaceRoot: sub };
+            const subCopyTarget = yield* proofs.proveDestination(SESSION, REGISTERED, "a");
+            assert.deepStrictEqual(subCopyTarget.git, { kind: "none", reason: "no-repository" });
+            const linkCheckSub = proofs.proveLinkPreflight(subCopyTarget);
+            assert.isTrue(Result.isFailure(linkCheckSub));
+            if (Result.isFailure(linkCheckSub)) {
+              assert.strictEqual(linkCheckSub.failure.reason, "link-requires-owned-git");
+            }
+
+            // Plain non-Git folder also refuses Link preflight with link-requires-owned-git.
+            fx.rows.project = { ...fx.rows.project!, workspaceRoot: plainDir };
+            const plainTarget = yield* proofs.proveDestination(SESSION, REGISTERED, "a");
+            const linkCheckPlain = proofs.proveLinkPreflight(plainTarget);
+            assert.isTrue(Result.isFailure(linkCheckPlain));
+            if (Result.isFailure(linkCheckPlain)) {
+              assert.strictEqual(linkCheckPlain.failure.reason, "link-requires-owned-git");
+            }
+
+            // Environment and owned-Git project targets pass Link preflight.
+            const envTarget = yield* proofs.proveDestination(SESSION, { kind: "environment" }, "a");
+            assert.isTrue(Result.isSuccess(proofs.proveLinkPreflight(envTarget)));
+            fx.rows.project = { ...fx.rows.project!, workspaceRoot: fx.repo };
+            const ownedTarget = yield* proofs.proveDestination(SESSION, REGISTERED, "a");
+            assert.isTrue(Result.isSuccess(proofs.proveLinkPreflight(ownedTarget)));
+
+            // Subdirectory worktree with mismatched relative path or broken backlink keeps generic wrong-checkout.
+            fx.rows.project = { ...fx.rows.project!, workspaceRoot: sub };
+            fx.rows.thread = { ...fx.rows.thread!, worktreePath: wtOther };
+            yield* expectRefusal(proofs.proveDestination(SESSION, CHECKOUT, "a"), "wrong-checkout");
+
+            fx.rows.thread = { ...fx.rows.thread!, worktreePath: wtSub };
+            yield* expectRefusal(
+              proofs.proveDestination(SESSION, CHECKOUT, "a"),
+              "subdirectory-worktree",
+            );
+            // Break the worktree backlink: cannot positively prove subdirectory-worktree -> generic wrong-checkout.
+            const wtGitFile = yield* fx.fs.readFileString(fx.path.join(wt.cwd, ".git"));
+            const wtGitDir = wtGitFile.replace(/^gitdir:\s*/u, "").trim();
+            yield* fx.fs.writeFileString(fx.path.join(wtGitDir, "gitdir"), "/nonexistent/.git\n");
+            yield* expectRefusal(proofs.proveDestination(SESSION, CHECKOUT, "a"), "wrong-checkout");
+
+            // Structural refusal diagnosis never spawns Git or reads the outer Git index.
+            assert.lengthOf(reads, 0);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "proves destination recovery without a session and rejects changed identity, deleted project, or fallback",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.init(fx.repo);
+        const wt = yield* fx.worktree("recover-wt");
+        yield* fx.fs.writeFileString(fx.path.join(wt.gitDir, T3_WORKTREE_MARKER), "t3\n");
+        yield* fx.fs.makeDirectory(fx.neutral(wt.cwd), { recursive: true });
+
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd };
+
+            const proved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
+            assert.strictEqual(proved.scope, "worktree");
+            assert.strictEqual(proved.workspaceRoot, fx.repo);
+            assert.strictEqual(proved.git.kind, "owned");
+            if (proved.git.kind !== "owned") return;
+
+            const locator: Target.DestinationRecoveryLocator = {
+              scope: "worktree",
+              projectId: PROJECT,
+              threadId: THREAD,
+              checkoutKey: proved.checkoutKey,
+              workspaceRoot: fx.repo,
+              boundaryIdentity: proved.boundary.identity,
+              parentIdentities: proved.parents.map((parent) => parent.identity),
+              git: {
+                kind: "owned",
+                commonDirIdentity: proved.git.commonDir.identity,
+                gitDirIdentity: proved.git.gitDir.identity,
+              },
+              targetIdentity: proved.targetIdentity,
+            };
+
+            const recovered = yield* proofs.proveDestinationRecovery(locator, "demo");
+            assert.strictEqual(recovered.targetIdentity, proved.targetIdentity);
+            assert.deepStrictEqual(recovered.entry, { kind: "absent" });
+
+            // Foreign symlink at leaf is observed (observeLink: true) rather than failing proof.
+            yield* fx.fs.symlink(fx.root, fx.path.join(fx.neutral(wt.cwd), "demo"));
+            const withForeignLink = yield* proofs.proveDestinationRecovery(locator, "demo");
+            assert.strictEqual(withForeignLink.entry.kind, "present");
+            if (withForeignLink.entry.kind === "present") {
+              assert.strictEqual(withForeignLink.entry.type, "SymbolicLink");
+            }
+            yield* fx.fs.remove(fx.path.join(fx.neutral(wt.cwd), "demo"));
+
+            // Changed boundary identity fails with changed.
+            yield* expectRefusal(
+              proofs.proveDestinationRecovery(
+                {
+                  ...locator,
+                  boundaryIdentity: {
+                    dev: locator.boundaryIdentity.dev,
+                    ino: locator.boundaryIdentity.ino + 1n,
+                  },
+                },
+                "demo",
+              ),
+              "changed",
+            );
+
+            // Cleaned-up worktree fails with checkout-fallback (never falls back to registered).
+            yield* fx.fs.remove(wt.cwd, { recursive: true });
+            yield* expectRefusal(
+              proofs.proveDestinationRecovery(locator, "demo"),
+              "checkout-fallback",
+            );
+
+            // Deleted project fails with target-unavailable.
+            fx.rows.project = { ...fx.rows.project!, deletedAt: "2026-12-01T00:00:00.000Z" };
+            yield* expectRefusal(
+              proofs.proveDestinationRecovery(locator, "demo"),
+              "target-unavailable",
             );
           }),
         );

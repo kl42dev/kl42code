@@ -26,7 +26,12 @@ const MAX_PATH_WALK_STEPS = 128;
 
 export class SkillCheckoutTargetError extends Schema.TaggedError<SkillCheckoutTargetError>()(
   "SkillCheckoutTargetError",
-  { reason: Schema.Literals(["wrong-project", "wrong-type", "unreadable", "unverified"]) },
+  {
+    reason: Schema.Literals(["wrong-project", "wrong-type", "unreadable", "unverified"]),
+    structuralReason: Schema.optionalKey(
+      Schema.Literals(["registered-git-file", "subdirectory-worktree"]),
+    ),
+  },
 ) {
   override get message(): string {
     return "The requested checkout target could not be verified.";
@@ -71,6 +76,10 @@ class OpendirError extends Schema.TaggedError<OpendirError>()("OpendirError", {
 
 const failTarget = (reason: SkillCheckoutTargetError["reason"]) =>
   Effect.fail(new SkillCheckoutTargetError({ reason }));
+const failStructural = (
+  reason: SkillCheckoutTargetError["reason"],
+  structuralReason: NonNullable<SkillCheckoutTargetError["structuralReason"]>,
+) => Effect.fail(new SkillCheckoutTargetError({ reason, structuralReason }));
 const mapProofError = (reason: ProofFailure) =>
   new SkillCheckoutTargetError({ reason: reason === "exhausted" ? "unverified" : reason });
 const ignoreUnreadable = <A>(ef: Effect.Effect<A, "exhausted" | "unreadable">) =>
@@ -712,11 +721,49 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
     return { kind: "matched", canonicalTaskRoot: rootLoc };
   });
 
+  const diagnoseSubdirectoryWorktree = Effect.fnUntraced(function* (
+    canonicalWorktree: string,
+    canonicalWorkspaceRoot: string,
+  ): Effect.fn.Return<boolean> {
+    const enclosing = yield* findNearestGitRepo(canonicalWorkspaceRoot, false).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (
+      enclosing === null ||
+      enclosing.kind === "bare" ||
+      enclosing.repoRoot === canonicalWorkspaceRoot
+    ) {
+      return false;
+    }
+    const projectSubdir = path.relative(enclosing.repoRoot, canonicalWorkspaceRoot);
+    if (projectSubdir.length === 0 || !isContainedRelativePath(path, projectSubdir)) {
+      return false;
+    }
+    const wtGit = yield* findNearestGitRepo(canonicalWorktree, false).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (wtGit === null || wtGit.kind !== "gitfile" || wtGit.commonDir !== enclosing.commonDir) {
+      return false;
+    }
+    const wtSubdir = path.relative(wtGit.repoRoot, canonicalWorktree);
+    if (wtSubdir.length > 0 && wtSubdir !== projectSubdir) {
+      return false;
+    }
+    const backlink = yield* readWorktreeRegistration(
+      wtGit.gitDir,
+      enclosing.commonDir,
+      false,
+      false,
+    ).pipe(Effect.orElseSucceed(() => null));
+    return backlink === wtGit.repoRoot;
+  });
+
   return {
     resolveBounded,
     verifyReadableDir,
     findNearestGitRepo,
     verifyExistingGitWorktree,
+    diagnoseSubdirectoryWorktree,
     verifyMissingGitWorktreeRegistration,
     verifyTaskFolderRepoPlacement,
     verifyTaskFolderForTarget,
@@ -770,7 +817,12 @@ export const makeResolveSkillCheckoutEvidence = Effect.fn(
         ),
         Effect.mapError(() => new SkillCheckoutTargetError({ reason: "unreadable" })),
       );
-      if (direct !== null && direct.type !== "Directory") return yield* failTarget("wrong-type");
+      if (direct !== null && direct.type !== "Directory") {
+        if (direct.type === "File") {
+          return yield* failStructural("wrong-type", "registered-git-file");
+        }
+        return yield* failTarget("wrong-type");
+      }
       const projectGit = yield* proofs
         .findNearestGitRepo(registeredCwd, true)
         .pipe(Effect.mapError(mapProofError));
@@ -864,7 +916,19 @@ export const makeResolveSkillCheckoutEvidence = Effect.fn(
 
     const git = yield* proofs
       .verifyExistingGitWorktree(targetLocation, registeredCwd, projectGit)
-      .pipe(Effect.mapError(mapProofError));
+      .pipe(
+        Effect.catchIf(
+          (error) => forMutation && projectGit === null && error === "wrong-project",
+          () =>
+            Effect.gen(function* () {
+              if (yield* proofs.diagnoseSubdirectoryWorktree(targetLocation, registeredCwd)) {
+                return yield* failStructural("wrong-project", "subdirectory-worktree");
+              }
+              return yield* failTarget("wrong-project");
+            }),
+        ),
+        Effect.mapError((error) => (typeof error === "string" ? mapProofError(error) : error)),
+      );
     return git !== null
       ? resolution({ kind: "worktree", cwd: targetLocation }, git)
       : yield* failTarget("unverified");
