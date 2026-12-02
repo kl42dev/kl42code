@@ -166,7 +166,11 @@ function OpenContentSearchDialog(props: {
   const fileCount = new Set(matches.map((match) => match.path)).size;
   const showSearchStatus =
     search.canReadFiles &&
-    (search.hasQuery || search.isPending || search.error !== null || search.invalidRegex);
+    (search.hasQuery ||
+      search.isPending ||
+      search.error !== null ||
+      search.invalidRegex ||
+      search.unavailableReason !== null);
 
   return (
     <CommandPaletteContent
@@ -245,6 +249,8 @@ function OpenContentSearchDialog(props: {
             <span className="text-destructive">
               <T>Invalid regular expression</T>
             </span>
+          ) : search.unavailableReason !== null ? (
+            <span>{gt("Content search is unavailable in this workspace.")}</span>
           ) : search.truncated ? (
             gt("{results}+ results in {files} files", {
               results: matches.length.toLocaleString(),
@@ -265,9 +271,11 @@ function OpenContentSearchDialog(props: {
             ? gt("Checking file access…")
             : !search.canReadFiles
               ? search.error
-              : search.hasQuery && !search.isPending && !search.error
-                ? gt("No results found.")
-                : gt("Type to search across your project.")}
+              : search.unavailableReason !== null
+                ? gt("Content search is unavailable in this workspace.")
+                : search.hasQuery && !search.isPending && !search.error
+                  ? gt("No results found.")
+                  : gt("Type to search across your project.")}
         </div>
       ) : (
         <ScrollArea className="min-h-0 flex-1" scrollFade>

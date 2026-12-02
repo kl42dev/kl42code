@@ -842,13 +842,31 @@ it.effect(
         expect(directFailure._tag).toBe("WorkspaceSearchIndexCreateFailed");
         expect(createSpy).not.toHaveBeenCalled();
 
-        // 2. Unignored ancestor of protected roots is refused before FileFinder.create.
-        const ancestorFailure = yield* WorkspaceSearchIndex.make(config.stateDir).pipe(
+        // 2. Non-Git ancestor of protected roots skips FileFinder.create, serves name search via pruning scan,
+        //    and returns an explicit unavailable result for content search (not an error).
+        yield* fileSystem.writeFileString(path.join(config.stateDir, "notes.txt"), "ordinary\n");
+        const nonGitIndex = yield* WorkspaceSearchIndex.make(config.stateDir, "content").pipe(
           Effect.provide(configLayer),
-          Effect.flip,
         );
-        expect(ancestorFailure._tag).toBe("WorkspaceSearchIndexCreateFailed");
         expect(createSpy).not.toHaveBeenCalled();
+        expect(yield* listedPaths(nonGitIndex)).toContain("notes.txt");
+        expect(yield* listedPaths(nonGitIndex)).not.toContain("secrets");
+        expect(yield* listedPaths(nonGitIndex)).not.toContain("secrets/token.txt");
+        const nonGitNames = yield* nonGitIndex.search("notes", 10);
+        expect(nonGitNames.entries.map((entry) => entry.path)).toContain("notes.txt");
+        expect((yield* nonGitIndex.search("token", 10)).entries).toEqual([]);
+        const nonGitContents = yield* nonGitIndex.searchContents({
+          query: "ordinary",
+          limit: 10,
+          caseSensitive: true,
+          wholeWord: false,
+          useRegex: false,
+        });
+        expect(nonGitContents).toEqual({
+          matches: [],
+          truncated: false,
+          unavailableReason: "protected_root_without_git",
+        });
 
         // 3. Git repo with gitignored .t3/ passes followSymlinks: false and excludes protected roots in git grep.
         const repoDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-search-wt-" });
@@ -927,6 +945,143 @@ it.effect(
         });
         expect(grepCalls.length).toBeGreaterThan(0);
         expect(grepCalls[0]!.some((arg) => arg.startsWith(":(exclude)"))).toBe(false);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+it.live(
+  "drops native fff on .ignore re-include after creation and still serves ordinary name and content search for unignored protected roots in a Git repo",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const vcsProcess = yield* VcsProcess.VcsProcess;
+
+        // 1. Real fff index created with gitignored .t3/, then .ignore re-includes !/.t3/ and refresh() runs.
+        const repoDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-search-reinclude-",
+        });
+        yield* vcsProcess.run({
+          operation: "test.gitInit",
+          command: "git",
+          args: ["init"],
+          cwd: repoDir,
+        });
+        yield* fileSystem.writeFileString(path.join(repoDir, ".gitignore"), "/.t3/\n");
+        yield* fileSystem.writeFileString(path.join(repoDir, "visible.txt"), "VISIBLE_NEEDLE\n");
+        const nestedBase = path.join(repoDir, ".t3");
+        const nestedConfigLayer = ServerConfig.layerTest(repoDir, nestedBase);
+        const nestedConfig = yield* ServerConfig.ServerConfig.pipe(
+          Effect.provide(nestedConfigLayer),
+        );
+        const nestedSecrets = path.join(nestedConfig.stateDir, "secrets");
+        yield* fileSystem.makeDirectory(nestedSecrets, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(nestedSecrets, "credqa.txt"),
+          "QA_SECRET_NEEDLE\n",
+        );
+
+        const index = yield* WorkspaceSearchIndex.make(repoDir, "content").pipe(
+          Effect.provide(nestedConfigLayer),
+        );
+        expect((yield* index.search("credqa", 10)).entries).toEqual([]);
+        expect(
+          (yield* index.searchContents({
+            query: "QA_SECRET_NEEDLE",
+            limit: 10,
+            caseSensitive: true,
+            wholeWord: false,
+            useRegex: false,
+          })).matches,
+        ).toEqual([]);
+        expect((yield* index.search("visible", 10)).entries.map((entry) => entry.path)).toContain(
+          "visible.txt",
+        );
+
+        yield* fileSystem.writeFileString(path.join(repoDir, ".ignore"), "!/.t3/\n");
+        yield* index.refresh();
+
+        expect((yield* index.search("credqa", 10)).entries).toEqual([]);
+        expect(
+          (yield* index.searchContents({
+            query: "QA_SECRET_NEEDLE",
+            limit: 10,
+            caseSensitive: true,
+            wholeWord: false,
+            useRegex: false,
+          })).matches,
+        ).toEqual([]);
+        expect((yield* index.search("visible", 10)).entries.map((entry) => entry.path)).toContain(
+          "visible.txt",
+        );
+        expect(
+          (yield* index.searchContents({
+            query: "VISIBLE_NEEDLE",
+            limit: 10,
+            caseSensitive: true,
+            wholeWord: false,
+            useRegex: false,
+          })).matches.map((match) => match.path),
+        ).toEqual(["visible.txt"]);
+
+        // 2. Unignored protected root beneath a Git repo skips FileFinder.create and serves ordinary files.
+        const unignoredRepo = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-search-unignored-",
+        });
+        yield* vcsProcess.run({
+          operation: "test.gitInit",
+          command: "git",
+          args: ["init"],
+          cwd: unignoredRepo,
+        });
+        yield* fileSystem.writeFileString(
+          path.join(unignoredRepo, "ordinary.txt"),
+          "ORDINARY_HIT\n",
+        );
+        const unignoredBase = path.join(unignoredRepo, ".t3");
+        const unignoredConfigLayer = ServerConfig.layerTest(unignoredRepo, unignoredBase);
+        const unignoredConfig = yield* ServerConfig.ServerConfig.pipe(
+          Effect.provide(unignoredConfigLayer),
+        );
+        const unignoredSecrets = path.join(unignoredConfig.stateDir, "secrets");
+        yield* fileSystem.makeDirectory(unignoredSecrets, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(unignoredSecrets, "cred.txt"),
+          "UNIGNORED_SECRET_HIT\n",
+        );
+
+        const createSpy = vi.spyOn(FileFinder, "create");
+        try {
+          const fallbackIndex = yield* WorkspaceSearchIndex.make(unignoredRepo, "content").pipe(
+            Effect.provide(unignoredConfigLayer),
+          );
+          expect(createSpy).not.toHaveBeenCalled();
+          expect(
+            (yield* fallbackIndex.search("ordinary", 10)).entries.map((entry) => entry.path),
+          ).toContain("ordinary.txt");
+          expect((yield* fallbackIndex.search("cred", 10)).entries).toEqual([]);
+          expect(
+            (yield* fallbackIndex.searchContents({
+              query: "ORDINARY_HIT",
+              limit: 10,
+              caseSensitive: true,
+              wholeWord: false,
+              useRegex: false,
+            })).matches.map((match) => match.path),
+          ).toEqual(["ordinary.txt"]);
+          expect(
+            (yield* fallbackIndex.searchContents({
+              query: "UNIGNORED_SECRET_HIT",
+              limit: 10,
+              caseSensitive: true,
+              wholeWord: false,
+              useRegex: false,
+            })).matches,
+          ).toEqual([]);
+        } finally {
+          createSpy.mockRestore();
+        }
       }),
     ).pipe(Effect.provide(testLayer)),
 );
