@@ -1622,20 +1622,16 @@ const make = Effect.gen(function* () {
     let totalBytes = 0;
     for (const filePath of paths) {
       if (!NodePath.isAbsolute(filePath)) {
-        return yield* Effect.fail(
-          new ServerBrowserPage.ServerBrowserOperationError({
-            tag: "PreviewAutomationExecutionError",
-            message: `Upload paths must be absolute: ${filePath}`,
-          }),
-        );
+        return yield* new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: `Upload paths must be absolute: ${filePath}`,
+        });
       }
       if (yield* internalPathGuard.isProtectedPath(filePath)) {
-        return yield* Effect.fail(
-          new ServerBrowserPage.ServerBrowserOperationError({
-            tag: "PreviewAutomationExecutionError",
-            message: "Upload path is managed by T3 Code.",
-          }),
-        );
+        return yield* new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: "Upload path is managed by T3 Code.",
+        });
       }
       const canonicalPath = yield* Effect.tryPromise({
         try: () => NodeFSP.realpath(filePath),
@@ -1646,12 +1642,10 @@ const make = Effect.gen(function* () {
           }),
       });
       if (yield* internalPathGuard.isProtectedPath(canonicalPath)) {
-        return yield* Effect.fail(
-          new ServerBrowserPage.ServerBrowserOperationError({
-            tag: "PreviewAutomationExecutionError",
-            message: "Upload path is managed by T3 Code.",
-          }),
-        );
+        return yield* new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: "Upload path is managed by T3 Code.",
+        });
       }
       const payload = yield* Effect.scoped(
         Effect.gen(function* () {
@@ -1665,29 +1659,23 @@ const make = Effect.gen(function* () {
             ),
           );
           if (opened === null) {
-            return yield* Effect.fail(
-              new ServerBrowserPage.ServerBrowserOperationError({
-                tag: "PreviewAutomationExecutionError",
-                message: "Upload path is managed by T3 Code.",
-              }),
-            );
+            return yield* new ServerBrowserPage.ServerBrowserOperationError({
+              tag: "PreviewAutomationExecutionError",
+              message: "Upload path is managed by T3 Code.",
+            });
           }
           if (opened.info.size < 0n || opened.info.size > BigInt(UPLOAD_MAX_FILE_BYTES)) {
-            return yield* Effect.fail(
-              new ServerBrowserPage.ServerBrowserOperationError({
-                tag: "PreviewAutomationExecutionError",
-                message: `Upload file exceeds the ${UPLOAD_MAX_FILE_BYTES}-byte limit.`,
-              }),
-            );
+            return yield* new ServerBrowserPage.ServerBrowserOperationError({
+              tag: "PreviewAutomationExecutionError",
+              message: `Upload file exceeds the ${UPLOAD_MAX_FILE_BYTES}-byte limit.`,
+            });
           }
           const sizeBytes = Number(opened.info.size);
           if (totalBytes + sizeBytes > UPLOAD_MAX_FILE_BYTES) {
-            return yield* Effect.fail(
-              new ServerBrowserPage.ServerBrowserOperationError({
-                tag: "PreviewAutomationExecutionError",
-                message: `Uploaded files exceed the ${UPLOAD_MAX_FILE_BYTES}-byte total limit.`,
-              }),
-            );
+            return yield* new ServerBrowserPage.ServerBrowserOperationError({
+              tag: "PreviewAutomationExecutionError",
+              message: `Uploaded files exceed the ${UPLOAD_MAX_FILE_BYTES}-byte total limit.`,
+            });
           }
           const bytes = yield* readMediaFileBytes(canonicalPath, opened, sizeBytes).pipe(
             Effect.mapError(

@@ -54,7 +54,6 @@ import * as ByteSize from "effect/ByteSize";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -579,10 +578,13 @@ const mediaIdentityFromFileStatId = (expected: FileStatId): MediaFileIdentity | 
   return { device: String(expected.dev), inode: expected.ino.toString() };
 };
 
-class SkillHandleReadError extends Data.TaggedError("SkillHandleReadError")<{
-  readonly filePath: string;
-  readonly cause: unknown;
-}> {}
+class SkillHandleReadError extends Schema.TaggedError<
+  SkillHandleReadError,
+  { readonly brand: unique symbol }
+>()("SkillHandleReadError", {
+  filePath: Schema.String,
+  cause: Schema.Defect(),
+}) {}
 
 const readMediaHandleBounded = Effect.fnUntraced(function* (
   filePath: string,
