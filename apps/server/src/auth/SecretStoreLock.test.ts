@@ -93,6 +93,41 @@ const captureLockError = (fn: () => unknown): SecretStoreLockError => {
   assert.fail("Expected SecretStoreLockError");
 };
 
+it.effect.each(["unsupported_layout", "restore_journal"] as const)(
+  "read-only layout admission classifies the physical database alias (%s)",
+  (reason) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-readonly-layout-alias-", {
+        createStateDir: true,
+      });
+      const physical = NodePath.join(fixture.fixtureRoot, "physical");
+      NodeFS.mkdirSync(physical);
+      const database = NodePath.join(physical, "statev2.sqlite");
+      NodeFS.writeFileSync(database, "");
+      NodeFS.symlinkSync(database, NodePath.join(fixture.stateDir, "statev2.sqlite"));
+      if (reason === "unsupported_layout") {
+        NodeFS.writeFileSync(
+          NodePath.join(physical, "secret-store-layout.json"),
+          '{"version":1,"phase":"v2"}',
+        );
+        NodeFS.writeFileSync(NodePath.join(physical, "secrets"), "");
+        NodeFS.mkdirSync(NodePath.join(physical, "secrets-v2"));
+      } else {
+        NodeFS.writeFileSync(NodePath.join(physical, "environment-restore-journal.json"), "{}");
+      }
+
+      const admission = yield* SecretStoreAdmission.checkLegacyLayoutReadOnly(
+        fixture.baseDir,
+        fixture.stateDir,
+      ).pipe(Effect.result);
+      if (admission._tag === "Success")
+        assert.fail("Read-only admission skipped the physical layout.");
+      assert.equal(admission.failure.reason, reason);
+      assert.equal(admission.failure.stateDir, physical);
+      assert.isFalse(NodeFS.existsSync(secretStoreLockPath(fixture.stateDir)));
+    }),
+);
+
 interface LockHelperProcess {
   readonly child: NodeChildProcess.ChildProcess;
   readonly send: (command: Record<string, unknown>) => Promise<Record<string, unknown>>;

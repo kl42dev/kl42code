@@ -205,7 +205,13 @@ export const checkServiceUpdateAdmission = Effect.fn(
 
 export const checkLegacyLayoutReadOnly = (baseDir: string, stateDir: string) =>
   checkServiceUpdateAdmission(baseDir, stateDir).pipe(
-    Effect.andThen(checkLegacyClassification(baseDir, stateDir)),
+    Effect.flatMap((directories) =>
+      Effect.forEach(
+        directories.length === 0 ? [stateDir] : directories,
+        (directory) => checkLegacyClassification(baseDir, directory),
+        { discard: true },
+      ),
+    ),
   );
 
 export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLayoutAdmission")(
