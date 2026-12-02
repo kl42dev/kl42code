@@ -10,7 +10,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   TurnItemId,
-  type ContextPolicyBinding,
+  ContextPolicyBinding,
   type ContextPolicyCapability,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
@@ -20,6 +20,7 @@ import {
   type ThreadUsageTotals,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { mFallback } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
@@ -43,6 +44,11 @@ import {
   validateThreadContextPolicyDraft,
   type AgentPanelConfig,
 } from "./agentPanel.ts";
+
+const encodeContextPolicyBinding = Schema.encodeSync(ContextPolicyBinding);
+const decodeLegacyContextPolicyBinding = Schema.decodeSync(
+  ContextPolicyBinding.mapFields(({ claudeLaunch: _launch, ...fields }) => fields),
+);
 import {
   CUSTOM_THRESHOLD_SWITCH_HELP,
   describeContextPointParseError,
@@ -825,6 +831,107 @@ describe("selectAgentPanel", () => {
           : { effectiveContextPolicy: overrides.effectiveContextPolicy }),
       };
     }
+
+    it.each([
+      ["unknown after reset", "retained", null, true, "direct", null, true],
+      ["known after reset", "retained", 100_000, true, "direct", 100_000, true],
+      ["confirmed before reset is retained", "confirmed", 100_000, true, "direct", 100_000, true],
+      ["stale", "retained", 100_000, false, "direct", null, false],
+      ["linked", "retained", 100_000, true, "linked", null, false],
+    ] as const)(
+      "shows only the current Claude launch evidence in every Context reading (%s)",
+      (_, state, thresholdTokens, evidenceCurrent, connection, displayThreshold, discloses) => {
+        const revision = CommandId.make("previous-launch-policy");
+        const liveSelection = { ...targetSelection, model: "running-claude" };
+        const launch =
+          state === "confirmed"
+            ? { state, thresholdTokens: 100_000, modelSelection: liveSelection }
+            : {
+                state,
+                thresholdTokens,
+                modelSelection: thresholdTokens === null ? null : liveSelection,
+              };
+        const projection = policyProjection({
+          effectiveContextPolicy: { key: { source: "baseline" } },
+          maxTokens: 200_000,
+          observedThreshold: 167_000,
+          providerThread: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            nativeMetadata: { modelSelection: liveSelection },
+            contextPolicyBinding: {
+              key: { source: "thread", revision },
+              threadRevision: revision,
+              attachment: policyAttachment,
+              basis: { modelSelection: liveSelection, windowTokens: 200_000 },
+              result:
+                state === "confirmed"
+                  ? { status: "applied", target: { mode: "threshold", atTokens: 100_000 } }
+                  : { status: "failed", reason: "bindingFailed" },
+              claudeLaunch: launch,
+            },
+          },
+        });
+        const common = { projection, environmentLabel: "Claude" };
+        const panel =
+          connection === "linked"
+            ? selectAgentPanel({ ...common, connection })
+            : selectAgentPanel({
+                ...common,
+                connection,
+                evidenceCurrent,
+                shell: null,
+                projectPath: null,
+                config: policyConfig(nativeOneThreshold, { driver: "claudeAgent" }),
+              });
+        expect(panel?.session.selection).toEqual(
+          discloses ? launch.modelSelection : targetSelection,
+        );
+        expect(panel?.context.autoCompactThreshold).toBe(displayThreshold);
+        expect(panel?.context.meterMarkers.map((marker) => marker.tokens)).toEqual(
+          displayThreshold === null ? [] : [displayThreshold],
+        );
+        const copy = presentAgentPanel(panel!, "en", mFallback);
+        expect(copy.contextRows.some((row) => row.id === "threshold")).toBe(
+          displayThreshold !== null,
+        );
+        if (discloses) {
+          expect(copy.contextPolicy?.badgeLabel).toBe("Saved, not applied");
+          expect(copy.contextPolicy?.badgeTone).toBe("warning");
+          expect(copy.contextPolicy?.activeAppliedNote).toContain(
+            "An earlier T3 launch window remains configured until Claude reopens",
+          );
+          if (displayThreshold === null) {
+            expect(copy.contextPolicy?.activeAppliedNote).toContain(
+              "Effective compaction threshold unknown",
+            );
+            expect(panel?.session.model).toEqual({ kind: "unknown" });
+          }
+        } else {
+          expect(copy.contextPolicy?.badgeLabel).toContain("Status unknown");
+          expect(copy.contextPolicy?.activeAppliedNote).toBeNull();
+        }
+
+        if (state === "retained" && thresholdTokens === null) {
+          const row = projection.providerThreads[1]!;
+          const legacyBinding = decodeLegacyContextPolicyBinding(
+            encodeContextPolicyBinding(row.contextPolicyBinding!),
+          );
+          const olderPanel = select(
+            {
+              ...projection,
+              providerThreads: [
+                projection.providerThreads[0]!,
+                { ...row, contextPolicyBinding: legacyBinding },
+              ],
+            },
+            policyConfig(nativeOneThreshold, { driver: "claudeAgent" }),
+          )!;
+          expect(presentAgentPanel(olderPanel, "en", mFallback).contextPolicy?.badgeLabel).toBe(
+            "Provider defaults",
+          );
+        }
+      },
+    );
 
     it("returns null on older servers and older linked peers so the panel stays unchanged", () => {
       const olderDirect = select(

@@ -1445,6 +1445,7 @@ export {
   selectAgentPanel,
   selectAgentPanelCompaction,
   selectAgentPanelThreadCosts,
+  selectClaudeLaunchPolicy,
   validateProjectContextPolicyDraft,
   validateThreadContextPolicyDraft,
   type AgentPanel,
@@ -1457,10 +1458,12 @@ export {
   describeContextPointParseError,
   describeContextPolicyValidationError,
   formatAgentPanelCosts,
+  formatAppliedCompactionThreshold,
   formatContextPoint,
   formatSavedContextPolicy,
   linkedAgentPanelNote,
   presentAgentPanel,
+  presentClaudeLaunchNote,
   type PresentedContextPolicy,
 } from "./agentPanelCopy.ts";
 export * from "./archivedThreads.ts";

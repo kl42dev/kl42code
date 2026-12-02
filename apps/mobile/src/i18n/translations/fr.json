@@ -7588,5 +7588,7 @@
   "1604ad86c03d1caa": "Inspectez les skills, les sélections de Bibliothèque et les capacités natives de ce projet.",
   "55979c830c615cd0": "{count, plural, one {{count} skill épinglé (en pause)} other {{count} skills épinglés (en pause)}}",
   "2f718ebfb7bc65a2": "{count, plural, one {{count} épingle de skill active} other {{count} épingles de skill actives}}",
-  "c6c9cb55eff3cd86": "Parcourez l’inventaire, la Bibliothèque locale, les espaces Connect et les surcharges d’épingles de harness."
+  "c6c9cb55eff3cd86": "Parcourez l’inventaire, la Bibliothèque locale, les espaces Connect et les surcharges d’épingles de harness.",
+  "d06b2d7794cee561": "Une ancienne fenêtre de lancement T3 reste configurée jusqu’à la réouverture de Claude",
+  "20fea5a463e3f5d3": "Seuil de compactage effectif inconnu"
 }

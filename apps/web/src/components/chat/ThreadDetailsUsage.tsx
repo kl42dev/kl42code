@@ -20,6 +20,11 @@ import type { ReactNode } from "react";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+import {
+  formatAppliedCompactionThreshold,
+  presentClaudeLaunchNote,
+  type selectClaudeLaunchPolicy,
+} from "@t3tools/client-runtime/state/threads";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
@@ -40,8 +45,12 @@ export interface ThreadDetailsUsageInput {
   readonly model: string | null;
   readonly providers: readonly ServerProvider[];
   readonly sources: UsageLimitSourceSnapshots;
-  readonly contextWindow: ContextWindowSnapshot | null;
+  readonly contextWindow: ThreadDetailsContextWindow | null;
 }
+
+type ThreadDetailsContextWindow = ContextWindowSnapshot & {
+  readonly claudeLaunch?: NonNullable<ReturnType<typeof selectClaudeLaunchPolicy>>;
+};
 
 type UsageTone = "error" | "warning" | null;
 
@@ -107,13 +116,16 @@ function InstanceRows({
 }
 
 /** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
+export function ThreadDetailsContext({ usage }: { readonly usage: ThreadDetailsContextWindow }) {
   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
   const used =
     maxTokens !== null && usage.usedPercentage !== null
       ? Math.round(Math.max(0, Math.min(100, usage.usedPercentage)))
       : null;
-  const threshold = usage.autoCompactThreshold ?? null;
+  const threshold =
+    usage.claudeLaunch === undefined
+      ? (usage.autoCompactThreshold ?? null)
+      : usage.claudeLaunch.thresholdTokens;
   const tick =
     maxTokens !== null && threshold !== null && threshold > 0 && threshold < maxTokens
       ? (threshold / maxTokens) * 100
@@ -121,6 +133,15 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
   const gt = useGT();
   const m = useMessages();
   const locale = useLocale();
+  const launch = usage.claudeLaunch?.launch;
+  const compactionNote =
+    launch?.state === "retained"
+      ? presentClaudeLaunchNote(launch, locale, m)
+      : threshold !== null && threshold > 0
+        ? launch?.state === "confirmed"
+          ? formatAppliedCompactionThreshold(threshold, locale, m)
+          : formatContextWindowCompactionMessage(threshold, m)
+        : null;
   const usedTokens = formatContextWindowTokens(usage.usedTokens);
   return (
     <ThreadDetailsSection
@@ -160,10 +181,8 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
                   })}
                 </span>
               ) : null}
-              {threshold !== null && threshold > 0 ? (
-                <span className="text-muted-foreground">
-                  {formatContextWindowCompactionMessage(threshold, m)}
-                </span>
+              {compactionNote !== null ? (
+                <span className="text-muted-foreground">{compactionNote}</span>
               ) : null}
             </>
           }
