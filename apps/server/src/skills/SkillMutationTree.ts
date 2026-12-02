@@ -14,6 +14,7 @@ import {
 } from "../library/librarySkillMaterializationPlan.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
 import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
+import { skillLeafKey } from "./skillOperationClaims.ts";
 import {
   isSkillTreeNativeError,
   openSkillTreeNative,
@@ -1058,6 +1059,20 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const hasFoldedLeafCollision = (
+    native: SkillTreeNative,
+    parent: number,
+    leaf: string,
+  ): boolean => {
+    const key = skillLeafKey(leaf);
+    for (const name of native.names(parent)) {
+      if (skillLeafKey(name) === key) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const publishCopy = Effect.fn("SkillMutationTree.publishCopy")(function* (
     proof: ProvedTarget,
     expected: Absent,
@@ -1068,7 +1083,11 @@ const make = Effect.gen(function* () {
       const { native } = held;
       const staging = slotName("stage", operationId);
       const device = proof.boundary.identity.dev;
-      if (!sameEntry(readTarget(native, parent, proof), expected)) conflict();
+      if (
+        !sameEntry(readTarget(native, parent, proof), expected) ||
+        hasFoldedLeafCollision(native, parent, proof.leaf)
+      )
+        conflict();
       const copy = prepareCopy(plan);
       const mask = resolveCopyMask(configuredMask ?? readCopyMask());
       const stage = newDirectory(held, root, staging, device);
@@ -1099,7 +1118,8 @@ const make = Effect.gen(function* () {
       if (
         namedStage?.kind !== "directory" ||
         !sameIdentity(namedStage, stage.identity) ||
-        namedStage.mode !== finalMode
+        namedStage.mode !== finalMode ||
+        hasFoldedLeafCollision(native, parent, proof.leaf)
       )
         conflict();
       native.rename(root, staging, parent, proof.leaf, "exclusive");

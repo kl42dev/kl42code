@@ -925,6 +925,89 @@ describe("SkillPlacements (C3 Copy install)", () => {
   );
 
   it.live(
+    "refuses fresh Copy when a foreign case-folded sibling exists without touching it (R-70)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          const neutralDir = fx.path.join(fx.repo, ".agents", "skills");
+
+          // Detect whether the host volume is case-sensitive.
+          const upperProbe = fx.path.join(fx.root, "CaseProbe");
+          const lowerProbe = fx.path.join(fx.root, "caseprobe");
+          NodeFS.mkdirSync(upperProbe);
+          const isCaseSensitiveVolume = !NodeFS.existsSync(lowerProbe);
+          NodeFS.rmSync(upperProbe, { recursive: true, force: true });
+
+          const foreignDir = fx.path.join(neutralDir, "Example");
+          const foreignSkillMd = fx.path.join(foreignDir, "SKILL.md");
+          NodeFS.mkdirSync(foreignDir, { recursive: true });
+          NodeFS.writeFileSync(
+            foreignSkillMd,
+            "---\nname: foreign\ndescription: Untouched\n---\nKeep\n",
+          );
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-r70",
+              componentId: "r70",
+              skillMd: "---\nname: r70\ndescription: Folded sibling check\n---\nNew\n",
+            });
+
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "example",
+              ref,
+            });
+            assert.deepStrictEqual(preview, { status: "refused", reason: "target-occupied" });
+            assert.strictEqual(
+              NodeFS.readFileSync(foreignSkillMd, "utf8"),
+              "---\nname: foreign\ndescription: Untouched\n---\nKeep\n",
+            );
+
+            // On case-sensitive volumes (Linux ext4/tmpfs), also prove the two spellings cannot
+            // coexist even when a foreign sibling is created between Preview and Apply.
+            if (!isCaseSensitiveVolume) {
+              return;
+            }
+            const racePreview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "raced",
+              ref,
+            });
+            assert.strictEqual(racePreview.status, "ready");
+            if (racePreview.status !== "ready") return;
+            const racedSiblingDir = fx.path.join(neutralDir, "Raced");
+            const racedSkillMd = fx.path.join(racedSiblingDir, "SKILL.md");
+            NodeFS.mkdirSync(racedSiblingDir, { recursive: true });
+            NodeFS.writeFileSync(racedSkillMd, "foreign-raced\n");
+            const racedErr = yield* Effect.flip(
+              placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: racePreview.reviewId,
+                requestId: SkillOperationRequestId.make("req-r70-raced"),
+              }),
+            );
+            assert.strictEqual(racedErr.reason, "changed");
+            assert.strictEqual(NodeFS.readFileSync(racedSkillMd, "utf8"), "foreign-raced\n");
+            assert.isFalse(NodeFS.existsSync(fx.path.join(neutralDir, "raced")));
+          }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
     "rolls back marker, finish, and placement rows atomically on SQLite failure at commit and classifies restart as repair-required",
     () =>
       withNode(

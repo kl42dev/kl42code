@@ -1621,4 +1621,46 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         );
       }),
   );
+
+  it.effect(
+    "detects case-folded sibling occupancy in proveDestination even when lstat misses the requested spelling (R-70)",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        const siblingDir = yield* fx.skill(fx.repo, "Example");
+        const siblingContentBefore = yield* fx.fs.readFileString(
+          fx.path.join(siblingDir, "SKILL.md"),
+        );
+        const neutralDir = fx.neutral(fx.repo);
+        const requestedPath = fx.path.join(neutralDir, "example");
+        const missingPath = fx.path.join(neutralDir, "__missing_r70_probe__");
+
+        // Simulate a case-sensitive filesystem deterministically on macOS APFS: lstat("example") misses
+        // while readDirectory lists "Example" and lstat("Example") succeeds.
+        const caseSensitiveFs: FileSystem.FileSystem = {
+          ...fx.fs,
+          lstat: (targetPath) =>
+            targetPath === requestedPath ? fx.fs.lstat(missingPath) : fx.fs.lstat(targetPath),
+        };
+
+        yield* fx
+          .use(
+            Effect.gen(function* () {
+              const proofs = yield* Target.SkillMutationTarget;
+              const proved = yield* proofs.proveDestination(SESSION, REGISTERED, "example", {
+                observeLink: true,
+              });
+              assert.strictEqual(proved.entry.kind, "present");
+              assert.strictEqual(proved.leaf, "Example");
+              assert.deepStrictEqual(proved.operationClasses, []);
+            }),
+          )
+          .pipe(Effect.provideService(FileSystem.FileSystem, caseSensitiveFs));
+
+        assert.strictEqual(
+          yield* fx.fs.readFileString(fx.path.join(siblingDir, "SKILL.md")),
+          siblingContentBefore,
+        );
+      }),
+  );
 });

@@ -1763,4 +1763,71 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         expect(countsByDir.get(".claude") ?? 0).toBeLessThanOrEqual(2);
       }),
   );
+
+  it.effect(
+    "refuses publishCopy when a case-folded sibling already exists or races in before renameAt (R-70)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        const proof = fx.proof("example");
+        const parentIdentity = proof.parent.identity;
+
+        const runWithRace = (
+          injectOnCall: number,
+          expectedReason: "conflict" | "repair-required",
+        ) =>
+          Effect.gen(function* () {
+            let parentNamesCalls = 0;
+            let renameCalls = 0;
+            const load: typeof openSkillTreeNative = (...args) => {
+              const library = openSkillTreeNative(...args);
+              return {
+                ...library,
+                native: {
+                  ...library.native,
+                  *names(fd) {
+                    const stat = library.native.stat(fd);
+                    const isParent =
+                      stat.dev === parentIdentity.dev && stat.ino === parentIdentity.ino;
+                    if (isParent) {
+                      parentNamesCalls += 1;
+                      if (parentNamesCalls >= injectOnCall) {
+                        yield "Example";
+                      }
+                    }
+                    yield* library.native.names(fd);
+                  },
+                  rename(...renameArgs) {
+                    renameCalls += 1;
+                    return library.native.rename(...renameArgs);
+                  },
+                },
+              };
+            };
+
+            const err = yield* Effect.flip(
+              onTree((tree) => tree.publishCopy(proof, absent, opId, copy)).pipe(
+                Effect.provide(Tree.layer),
+                Effect.provideService(Tree.LoadSkillTreeNative, load),
+              ),
+            );
+            expect(err.reason).toBe(expectedReason);
+            expect(renameCalls).toBe(0);
+            expect(parentNamesCalls).toBeGreaterThanOrEqual(injectOnCall);
+          });
+
+        // 1. Folded sibling already present before staging -> conflicts before staging or rename.
+        yield* runWithRace(1, "conflict");
+        // 2. Folded sibling races in after staging and immediately before renameAt -> repair-required (stage left on disk) without calling rename.
+        const stagePath = fx.path.join(fx.root, `.t3-skill-stage-${opId}`);
+        if (NodeFS.existsSync(stagePath)) {
+          NodeFS.rmSync(stagePath, { recursive: true, force: true });
+        }
+        yield* runWithRace(2, "repair-required");
+        if (NodeFS.existsSync(stagePath)) {
+          NodeFS.rmSync(stagePath, { recursive: true, force: true });
+        }
+      }),
+  );
 });

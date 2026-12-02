@@ -48,6 +48,7 @@ import {
   makeReadSkillGitHead,
   makeReadSkillGitIndex,
 } from "./skillGitIndex.ts";
+import { skillLeafKey } from "./skillOperationClaims.ts";
 
 export class SkillMutationTargetError extends Schema.TaggedError<
   SkillMutationTargetError,
@@ -612,7 +613,28 @@ const make = Effect.gen(function* () {
     if (path.dirname(actual) !== parent.path) return yield* refuse("changed");
     const leaf = path.basename(actual);
     if (!portableLeaf(leaf)) return yield* refuse("invalid-leaf");
-    if (stat === null) return { parent, leaf, entry: { kind: "absent" } satisfies Entry, parents };
+    if (stat === null) {
+      const names = yield* fs
+        .readDirectory(parent.path)
+        .pipe(Effect.mapError(() => refuse("changed")));
+      const targetKey = skillLeafKey(requestedLeaf);
+      const colliding = names.filter((name) => skillLeafKey(name) === targetKey).toSorted();
+      if (colliding.length === 0) {
+        return { parent, leaf, entry: { kind: "absent" } satisfies Entry, parents };
+      }
+      const siblingName = colliding[0]!;
+      const siblingStat = yield* lstat(path.join(parent.path, siblingName));
+      if (siblingStat === null) {
+        return yield* refuse("changed");
+      }
+      const siblingId = yield* identity(siblingStat);
+      return {
+        parent,
+        leaf: portableLeaf(siblingName) ? siblingName : leaf,
+        entry: { kind: "present", type: siblingStat.type, identity: siblingId } satisfies Entry,
+        parents,
+      };
+    }
     const canonicalStat = actual === requested ? stat : yield* lstat(actual);
     const id = yield* identity(stat);
     if (
