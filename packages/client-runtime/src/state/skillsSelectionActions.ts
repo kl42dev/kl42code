@@ -171,8 +171,10 @@ export function createSkillsSelectionActions({
         return Promise.resolve({ ok: false, error: "target-changed" } as const);
       const p = panel();
       const value = p?.detail;
-      if (!p || value?.kind !== "local" || !value.review || !edits(value).commit.enabled)
-        return Promise.resolve(denied);
+      const { commit } = edits(value?.kind === "local" ? value : null);
+      if (!commit.enabled) return Promise.resolve({ ok: false, error: commit.reason } as const);
+      if (!p || value?.kind !== "local" || !value.review)
+        return Promise.resolve({ ok: false, error: "no-review" } as const);
       const { review, ...previous } = value;
       return run("write", async (_, receipt) => {
         p.detail = previous;

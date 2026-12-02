@@ -2139,6 +2139,7 @@ describe("Skills Local revision details", () => {
     let previewGeneration = editableSelection.generation;
     let commitIsStale = true;
     const firstPreview = Promise.withResolvers<void>();
+    const firstCommit = Promise.withResolvers<void>();
     using h = setupSuspend({
       replies: {
         getSelection: fake(editableSelection),
@@ -2155,9 +2156,13 @@ describe("Skills Local revision details", () => {
             };
           }),
         commitSelection: () =>
-          commitIsStale
-            ? Effect.fail(new LibraryOperationError({ reason: "selection-stale" }))
-            : Effect.succeed({ ...editableSelection, generation: 8, entries: [] }),
+          Effect.promise(() => firstCommit.promise).pipe(
+            Effect.flatMap(() =>
+              commitIsStale
+                ? Effect.fail(new LibraryOperationError({ reason: "selection-stale" }))
+                : Effect.succeed({ ...editableSelection, generation: 8, entries: [] }),
+            ),
+          ),
       },
     });
     h.adapter.setTab("library");
@@ -2211,7 +2216,14 @@ describe("Skills Local revision details", () => {
       if (current?.kind !== "local" || !current.review) throw new Error("Expected a Local review");
       return current.review.target;
     }
-    await expect(h.adapter.commitSelection(await reviewTarget())).resolves.toEqual({
+    const clearingTarget = await reviewTarget();
+    const commit = h.adapter.commitSelection(clearingTarget);
+    await expect(h.adapter.commitSelection(clearingTarget)).resolves.toEqual({
+      ok: false,
+      error: "busy",
+    });
+    firstCommit.resolve();
+    await expect(commit).resolves.toEqual({
       ok: false,
       error: "selection-stale",
     });
@@ -2269,6 +2281,10 @@ describe("Skills Local revision details", () => {
     expect(adapter.getSnapshot().toolsTarget).toEqual({ kind: "local", ref: previous!.ref });
     adapter.closePackageTools();
     expect(shortcut()).toEqual(skillsManagerParityFixture.localToolsReopen.reopenLocalTools);
+    adapter.setTab("connect");
+    expect(shortcut()?.revisionId).toBe(older);
+    adapter.setTab("library");
+    expect(shortcut()?.revisionId).toBe(older);
     adapter.setQuery("unrelated");
     expect(adapter.getSnapshot().rows).toHaveLength(0);
     expect(adapter.reopenLocalTools()).toMatchObject({ ok: true });
@@ -2396,9 +2412,10 @@ describe("Skills Local revision details", () => {
     expect(h.adapter.getSnapshot().detail).not.toMatchObject({
       review: { entries: [{ componentIds: expect.anything() }] },
     });
-    await expect(
-      h.adapter.commitSelection(h.adapter.getSnapshot().target.id),
-    ).resolves.toMatchObject({ ok: false });
+    await expect(h.adapter.commitSelection(h.adapter.getSnapshot().target.id)).resolves.toEqual({
+      ok: false,
+      error: "blocked-selection",
+    });
     expect(h.names()).not.toContain("commitSelection");
     const calls = h.names();
     const environment = h.envs(host);
