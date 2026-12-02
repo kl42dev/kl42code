@@ -6,8 +6,15 @@ import * as NodePath from "node:path";
 
 import * as NodeStream from "@effect/platform-node/NodeStream";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+
+// Kernel open flags and /proc/self/fd belong to the live host kernel, not simulated path platforms.
+export const MediaFileKernelPlatform = Context.Reference<NodeJS.Platform>(
+  "t3/assets/MediaFile/KernelPlatform",
+  { defaultValue: () => HostProcess.Platform.defaultValue() },
+);
 
 import {
   isSkillTreeNativeError,
@@ -172,7 +179,7 @@ export const openMediaFile = Effect.fn("openMediaFile")(function* (
   if (guard !== undefined && guard.isProtectedCanonicalPath(filePath)) {
     return null;
   }
-  const platform = yield* HostProcess.Platform;
+  const platform = yield* MediaFileKernelPlatform;
   return yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: async (): Promise<OpenMediaFile | null> => {
@@ -202,7 +209,7 @@ export const openCheckedDirectory = Effect.fn("openCheckedDirectory")(function* 
   if (options?.guard !== undefined && options.guard.isProtectedCanonicalPath(canonicalDirectory)) {
     return null;
   }
-  const platform = yield* HostProcess.Platform;
+  const platform = yield* MediaFileKernelPlatform;
   return yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: async (): Promise<OpenMediaFile | null> => {
@@ -264,7 +271,7 @@ export const openWritableMediaFile = Effect.fn("openWritableMediaFile")(function
   if (guard !== undefined && guard.isProtectedCanonicalPath(filePath)) {
     return null;
   }
-  const platform = yield* HostProcess.Platform;
+  const platform = yield* MediaFileKernelPlatform;
   return yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: async (): Promise<OpenWritableMediaFile | null> => {
@@ -368,8 +375,8 @@ export const withCheckedDirectoryTail = Effect.fn("withCheckedDirectoryTail")(fu
   }) => A,
 ) {
   const { canonicalDirectory, guard, validatePath } = options;
-  const platform = yield* HostProcess.Platform;
-  const architecture = yield* HostProcess.Architecture;
+  const platform = HostProcess.Platform.defaultValue();
+  const architecture = HostProcess.Architecture.defaultValue();
   if (platform === "win32") return { status: "unsupported" } as const;
 
   const discovered = yield* Effect.tryPromise({
@@ -525,8 +532,8 @@ export const unlinkInCheckedDirectory = Effect.fn("unlinkInCheckedDirectory")(fu
   ) {
     return { status: "refused" } as const;
   }
-  const platform = yield* HostProcess.Platform;
-  const architecture = yield* HostProcess.Architecture;
+  const platform = HostProcess.Platform.defaultValue();
+  const architecture = HostProcess.Architecture.defaultValue();
   if (platform === "win32") return { status: "unsupported" } as const;
 
   return yield* Effect.scoped(

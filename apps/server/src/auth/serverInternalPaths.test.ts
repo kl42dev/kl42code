@@ -13,6 +13,7 @@ import * as Path from "effect/Path";
 import { vi } from "vite-plus/test";
 
 import {
+  MediaFileKernelPlatform,
   createExclusiveFileInCheckedDirectory,
   openCheckedDirectory,
   openMediaFile,
@@ -408,7 +409,10 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       }
     }).pipe(
       Effect.provide(
-        Layer.succeed(HostProcess.Platform, "linux").pipe(Layer.provideMerge(NodeServices.layer)),
+        Layer.mergeAll(
+          Layer.succeed(HostProcess.Platform, "linux"),
+          Layer.succeed(MediaFileKernelPlatform, "linux"),
+        ).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),
 );

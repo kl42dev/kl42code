@@ -27,7 +27,6 @@ import {
   openMediaFile,
   openWritableMediaFile,
   readMediaFileHeader,
-  type MediaFileIdentity,
 } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
@@ -79,7 +78,7 @@ export class WorkspaceFilePathEscapeError extends Schema.TaggedError<WorkspaceFi
   },
 ) {
   override get message(): string {
-    return `Workspace file '${this.relativePath}' resolves outside workspace root '${this.workspaceRoot}': ${this.resolvedPath}`;
+    return `Workspace file '${this.relativePath}' resolves outside workspace root '${this.workspaceRoot}'.`;
   }
 }
 
@@ -195,28 +194,55 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
-    if (yield* guard.isProtectedPath(expandedPath)) return null;
-    const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
-    // Server state files answer like missing paths, as readFile refuses them.
-    if (stat._tag === "None") return null;
-    const canonicalPath = yield* fileSystem.realPath(expandedPath).pipe(Effect.option);
-    if (canonicalPath._tag === "None" || (yield* guard.isProtectedPath(canonicalPath.value))) {
+    const lexicalPath = path.resolve(expandedPath);
+    if (guard.isProtectedCanonicalPath(lexicalPath)) return null;
+    const canonicalPath = yield* Effect.promise(() =>
+      NodeFSP.realpath(expandedPath).catch(() => null),
+    );
+    if (canonicalPath === null || guard.isProtectedCanonicalPath(canonicalPath)) {
       return null;
     }
-    if (stat.value.type === "Directory") return { kind: "directory" } as const;
-    if (stat.value.type !== "File") return { kind: "other" } as const;
+
+    const inspectNonOpenedEntry = async (
+      allowRegularFile: boolean,
+    ): Promise<FilesystemEntryMetadata | null> => {
+      try {
+        if ((await NodeFSP.realpath(canonicalPath)) !== canonicalPath) return null;
+        if (guard.isProtectedCanonicalPath(canonicalPath)) return null;
+        const stat = await NodeFSP.lstat(canonicalPath, { bigint: true });
+        if (stat.isSymbolicLink()) return null;
+        if (stat.isDirectory()) return { kind: "directory" };
+        if (stat.isFile()) {
+          return allowRegularFile ? { kind: "file", byteLength: Number(stat.size) } : null;
+        }
+        return { kind: "other" };
+      } catch {
+        return null;
+      }
+    };
 
     const wantsMime = path.extname(expandedPath) === "";
     return yield* Effect.scoped(
       Effect.gen(function* () {
-        const opened = yield* openMediaFile(canonicalPath.value, { guard }).pipe(
-          Effect.orElseSucceed(() => null),
-        );
-        if (opened === null) return null;
+        const openedResult = yield* openMediaFile(canonicalPath, { guard }).pipe(Effect.result);
+        if (openedResult._tag === "Failure") {
+          const code =
+            openedResult.failure.cause instanceof Error && "code" in openedResult.failure.cause
+              ? (openedResult.failure.cause as { code?: unknown }).code
+              : undefined;
+          if (code === "EACCES" || code === "EPERM") {
+            return yield* Effect.promise(() => inspectNonOpenedEntry(true));
+          }
+          return null;
+        }
+        const opened = openedResult.success;
+        if (opened === null) {
+          return yield* Effect.promise(() => inspectNonOpenedEntry(false));
+        }
         const byteLength = Number(opened.info.size);
         let mimeType: string | undefined;
         if (wantsMime && byteLength > 0) {
-          const header = yield* readMediaFileHeader(canonicalPath.value, opened, 512).pipe(
+          const header = yield* readMediaFileHeader(canonicalPath, opened, 512).pipe(
             Effect.orElseSucceed(() => new Uint8Array(0)),
           );
           mimeType = fileHeaderMimeType(header);
@@ -310,11 +336,33 @@ export const make = Effect.gen(function* () {
           }),
       }).pipe(
         Effect.catchIf(
+          (error) => (error.cause as NodeJS.ErrnoException).code === "ENOENT",
           (error) =>
-            input.allowMissing === true && (error.cause as NodeJS.ErrnoException).code === "ENOENT",
-          () => Effect.succeed(null),
+            Effect.gen(function* () {
+              if (!isNetworkPath(absolutePath) && (yield* guard.isProtectedPath(absolutePath))) {
+                return input.allowMissing === true
+                  ? null
+                  : yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+                      workspaceRoot: input.cwd,
+                      relativePath: input.relativePath,
+                    });
+              }
+              return input.allowMissing === true ? null : yield* error;
+            }),
         ),
       );
+      if (realTargetPath !== null && guard.isProtectedCanonicalPath(path.resolve(absolutePath))) {
+        return {
+          relativePath: requestedPath,
+          realTargetPath:
+            input.allowMissing === true
+              ? null
+              : yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+                  workspaceRoot: input.cwd,
+                  relativePath: input.relativePath,
+                }),
+        };
+      }
       return { relativePath: requestedPath, realTargetPath };
     }
 
@@ -412,50 +460,17 @@ export const make = Effect.gen(function* () {
     };
     const realTargetPath = target.realTargetPath;
     if (realTargetPath === null) return absentResult;
-    if (yield* guard.isProtectedPath(realTargetPath)) {
+    if (guard.isProtectedCanonicalPath(realTargetPath)) {
+      if (input.allowMissing === true) return absentResult;
       return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
       });
     }
 
-    const beforeStat = yield* Effect.tryPromise({
-      try: () => NodeFSP.lstat(realTargetPath, { bigint: true }),
-      catch: (cause) =>
-        new WorkspaceFileSystemOperationError({
-          workspaceRoot: input.cwd,
-          relativePath: input.relativePath,
-          resolvedPath: realTargetPath,
-          operationPath: realTargetPath,
-          operation: "stat",
-          cause,
-        }),
-    }).pipe(
-      Effect.catchIf(
-        (error) =>
-          input.allowMissing === true && (error.cause as NodeJS.ErrnoException).code === "ENOENT",
-        () => Effect.succeed(null),
-      ),
-    );
-    if (beforeStat === null) return absentResult;
-    if (!beforeStat.isFile() && !beforeStat.isSymbolicLink()) {
-      return yield* new WorkspacePathNotFileError({
-        workspaceRoot: input.cwd,
-        relativePath: input.relativePath,
-        resolvedPath: realTargetPath,
-      });
-    }
-    const identity: MediaFileIdentity | undefined =
-      beforeStat.isFile() && beforeStat.ino !== 0n
-        ? { device: beforeStat.dev.toString(), inode: beforeStat.ino.toString() }
-        : undefined;
-
     return yield* Effect.scoped(
       Effect.gen(function* () {
-        const opened = yield* openMediaFile(realTargetPath, {
-          ...(identity === undefined ? {} : { identity }),
-          guard,
-        }).pipe(
+        const opened = yield* openMediaFile(realTargetPath, { guard }).pipe(
           Effect.mapError(
             (error) =>
               new WorkspaceFileSystemOperationError({
@@ -476,6 +491,23 @@ export const make = Effect.gen(function* () {
         );
         if (opened === "absent") return absentResult;
         if (opened === null) {
+          const nonFile = yield* Effect.promise(async () => {
+            try {
+              if ((await NodeFSP.realpath(realTargetPath)) !== realTargetPath) return false;
+              if (guard.isProtectedCanonicalPath(realTargetPath)) return false;
+              const stat = await NodeFSP.lstat(realTargetPath, { bigint: true });
+              return !stat.isFile() && !stat.isSymbolicLink();
+            } catch {
+              return false;
+            }
+          });
+          if (nonFile) {
+            return yield* new WorkspacePathNotFileError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: realTargetPath,
+            });
+          }
           return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
             workspaceRoot: input.cwd,
             relativePath: input.relativePath,
@@ -547,12 +579,18 @@ export const make = Effect.gen(function* () {
 
     // Split the host path, not the display relativePath: on POSIX `\` is a file name character.
     const segments = path.relative(input.cwd, target.absolutePath).split(path.sep);
-    const realTargetPath = yield* Effect.tryPromise({
+    const resolvedWrite = yield* Effect.tryPromise({
       try: async () => {
         for (let depth = segments.length; depth > 0; depth--) {
           const candidate = path.join(realWorkspaceRoot, ...segments.slice(0, depth));
           try {
-            return path.join(await NodeFSP.realpath(candidate), ...segments.slice(depth));
+            return {
+              realTargetPath: path.join(
+                await NodeFSP.realpath(candidate),
+                ...segments.slice(depth),
+              ),
+              missing: segments.length - depth,
+            };
           } catch (error) {
             // Only a missing entry is skipped; one that exists but cannot resolve is a dangling link.
             const exists = await NodeFSP.lstat(candidate).then(
@@ -562,7 +600,10 @@ export const make = Effect.gen(function* () {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT" || exists) throw error;
           }
         }
-        return path.join(realWorkspaceRoot, ...segments);
+        return {
+          realTargetPath: path.join(realWorkspaceRoot, ...segments),
+          missing: segments.length,
+        };
       },
       catch: (cause) =>
         new WorkspaceFileSystemOperationError({
@@ -574,6 +615,7 @@ export const make = Effect.gen(function* () {
           cause,
         }),
     });
+    const realTargetPath = resolvedWrite.realTargetPath;
     // The path as named is checked too: a `.git/config` symlink resolves away the `.git`.
     const namedTargetPath = path.join(realWorkspaceRoot, ...segments);
     const inGitFolder = Effect.fn("WorkspaceFileSystem.inGitFolder")((checkedPath: string) =>
@@ -594,8 +636,8 @@ export const make = Effect.gen(function* () {
       !isInsideRealRoot(realWorkspaceRoot, realTargetPath) ||
       (yield* inGitFolder(realTargetPath)) ||
       (yield* inGitFolder(namedTargetPath)) ||
-      (yield* guard.isProtectedPath(realTargetPath)) ||
-      (yield* guard.isProtectedPath(namedTargetPath))
+      guard.isProtectedResolvedPath({ path: realTargetPath, missing: resolvedWrite.missing }) ||
+      guard.isProtectedResolvedPath({ path: namedTargetPath, missing: resolvedWrite.missing })
     ) {
       return yield* new WorkspaceFilePathEscapeError({
         workspaceRoot: input.cwd,

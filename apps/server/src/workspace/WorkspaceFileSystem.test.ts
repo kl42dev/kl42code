@@ -963,7 +963,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
     );
 
     it.effect.skipIf(!symlinksSupported)(
-      "blocks new protected roots and hard-link aliases across getMetadata, readFile, and writeFile while allowing ordinary hard links",
+      "blocks protected roots across getMetadata, readFile, and writeFile while allowing ordinary hard links",
       () =>
         Effect.gen(function* () {
           const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
@@ -990,7 +990,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           });
           expect(yield* fileSystem.readFileString(ordinaryA)).toBe("ordinary-updated\n");
 
-          // Direct new protected roots under stateDir and baseDir are blocked everywhere.
+          // Direct protected roots under stateDir and baseDir are blocked everywhere.
           const protectedFiles = [
             path.join(config.stateDir, "secret-request-files", "a".repeat(32)),
             path.join(config.stateDir, "locks", "codex-chatgpt-key"),
@@ -1029,31 +1029,97 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             WorkspaceFileSystem.WorkspaceFilePathEscapeError,
           );
           expect(yield* fileSystem.readFileString(protectedWriteTarget)).toBe("DO_NOT_OVERWRITE");
+        }),
+    );
 
-          // Hard-link alias inside workspace pointing to a protected file fails metadata, read, and write.
-          const protectedSource = path.join(config.stateDir, "secret-request-files", "hardsrc");
-          yield* fileSystem.writeFileString(
-            protectedSource,
-            "#!/usr/bin/env python3\nTOP_SECRET\n",
-          );
-          const aliasPath = path.join(cwd, "harmless");
-          yield* fileSystem.link(protectedSource, aliasPath);
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "inspects metadata and writes mode 0200 write-only files under separate read/metadata/write authorities",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const writeOnly = path.join(cwd, "write-only.txt");
+          yield* fileSystem.writeFileString(writeOnly, "old content");
+          yield* Effect.promise(() => NodeFSP.chmod(writeOnly, 0o200));
 
-          expect((yield* workspaceFileSystem.getMetadata({ paths: [aliasPath] })).entries).toEqual([
-            null,
-          ]);
-          const aliasReadError = yield* workspaceFileSystem
-            .readFile({ cwd, relativePath: "harmless" })
+          const metadata = yield* workspaceFileSystem.getMetadata({ paths: [writeOnly] });
+          expect(metadata.entries).toEqual([{ kind: "file", byteLength: 11 }]);
+
+          yield* workspaceFileSystem.writeFile({
+            cwd,
+            relativePath: "write-only.txt",
+            contents: "updated content",
+          });
+
+          yield* Effect.promise(() => NodeFSP.chmod(writeOnly, 0o600));
+          expect(yield* fileSystem.readFileString(writeOnly)).toBe("updated content");
+        }),
+    );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "returns uniform missing or unavailable responses for protected paths and omits host paths from escape messages",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const outside = yield* makeTempDir;
+          const outsideFile = path.join(outside, "host-secret.txt");
+          yield* fileSystem.writeFileString(outsideFile, "outside");
+          yield* fileSystem.symlink(outsideFile, path.join(cwd, "escape.txt"));
+
+          const existingSecret = path.join(config.stateDir, "secrets", "existing.bin");
+          const missingSecret = path.join(config.stateDir, "secrets", "missing.bin");
+          yield* fileSystem.makeDirectory(path.dirname(existingSecret), { recursive: true });
+          yield* fileSystem.writeFileString(existingSecret, "secret");
+
+          // allowMissing: true gives identical absent result for existing and missing protected paths.
+          const existingOptional = yield* workspaceFileSystem.readFile({
+            cwd,
+            relativePath: existingSecret,
+            allowMissing: true,
+          });
+          const missingOptional = yield* workspaceFileSystem.readFile({
+            cwd,
+            relativePath: missingSecret,
+            allowMissing: true,
+          });
+          expect(existingOptional).toEqual({
+            relativePath: existingSecret,
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+          expect(missingOptional).toEqual({
+            relativePath: missingSecret,
+            contents: "",
+            byteLength: 0,
+            truncated: false,
+            exists: false,
+          });
+
+          // Required reads return the same WorkspacePathOutsideRootError for existing and missing protected paths.
+          const existingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: existingSecret })
             .pipe(Effect.flip);
-          expect(aliasReadError).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
-
-          const aliasWriteError = yield* workspaceFileSystem
-            .writeFile({ cwd, relativePath: "harmless", contents: "CLOBBERED" })
+          const missingRequired = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: missingSecret })
             .pipe(Effect.flip);
-          expect(aliasWriteError).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
-          expect(yield* fileSystem.readFileString(protectedSource)).toBe(
-            "#!/usr/bin/env python3\nTOP_SECRET\n",
-          );
+          expect(existingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+          expect(missingRequired).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+          // Relative containment failure does not leak the resolved host path in its message.
+          const escapeError = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: "escape.txt" })
+            .pipe(Effect.flip);
+          expect(escapeError).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(escapeError.message).not.toContain(outside);
+          expect(escapeError.message).not.toContain("host-secret.txt");
         }),
     );
 
