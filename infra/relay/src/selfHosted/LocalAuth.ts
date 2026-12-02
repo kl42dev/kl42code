@@ -80,16 +80,22 @@ import * as VaultState from "./VaultState.ts";
 
 export { type Failure, LocalAuthError } from "./AuthErrors.ts";
 
-export const revokeRestoredCredentials = Effect.fn("wsConnect.auth.revokeRestoredCredentials")(
-  function* () {
-    const db = yield* RelayDb.RelayDb;
-    yield* db.$client`
+export const revokeInstallationCredentials = Effect.fn(
+  "wsConnect.auth.revokeInstallationCredentials",
+)(function* (scope: "all" | "sessions_and_resets") {
+  const db = yield* RelayDb.RelayDb;
+  yield* db.$client`
       SELECT count(*) FROM (SELECT user_id FROM ws_connect_users ORDER BY user_id FOR UPDATE) AS locked
     `;
-    yield* VaultAuthority.resetRestoredAccounts();
-    yield* db.delete(wsConnectSessions);
-    yield* db.delete(invitations);
-  },
+  yield* VaultAuthority.resetRestoredAccounts();
+  yield* db.delete(wsConnectSessions);
+  yield* db
+    .delete(invitations)
+    .where(scope === "sessions_and_resets" ? eq(invitations.purpose, "reset") : undefined);
+});
+
+export const revokeRestoredCredentials = Effect.fn("wsConnect.auth.revokeRestoredCredentials")(() =>
+  revokeInstallationCredentials("all"),
 );
 
 export const lockRecoveryUser = Effect.fn("wsConnect.auth.lockRecoveryUser")(function* (
@@ -128,7 +134,7 @@ interface RecoveryAccountChanges {
   readonly accountRoles: ReadonlyArray<{ readonly userId: string; readonly role: WsConnectRole }>;
 }
 type RecoveryPasswordWriter = (
-  verifiedIncarnation: string | null,
+  verified: ReturnType<typeof VaultAuthority.verifiedRecoveryAuthority> | null,
 ) => Effect.Effect<string, Failure>;
 
 export class SelfHostedPrincipal extends Context.Service<
@@ -653,11 +659,11 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
       }
       const passwordHash = yield* withPasswordAttempt("recovery", hashPassword(input.password));
       return Effect.fn("wsConnect.auth.replaceRecoveryPassword")(
-        function* (verifiedIncarnation: string | null) {
+        function* (verified: ReturnType<typeof VaultAuthority.verifiedRecoveryAuthority> | null) {
           const account = yield* lockRecoveryUser(input.username);
           if (!account) return yield* new LocalAuthError({ code: "user_not_found" });
           if (
-            verifiedIncarnation === null &&
+            verified === null &&
             (account.state !== "active" || !account.enabled || account.role !== "admin")
           ) {
             return yield* new LocalAuthError({ code: "admin_required" });
@@ -666,7 +672,7 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
             return yield* new LocalAuthError({ code: "user_disabled" });
           }
 
-          yield* VaultAuthority.replaceAccountAuthority(account.userId, verifiedIncarnation);
+          yield* VaultAuthority.replaceAccountAuthority(account.userId, verified ?? undefined);
           yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(userId, account.userId));
           const sessionsRevoked = yield* revokeSessions(account.userId);
           yield* discardInvitations(account.userId);

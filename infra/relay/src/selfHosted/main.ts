@@ -41,6 +41,8 @@ const usage = [
   "vault-team-recover <teamId> <username> --role <admin|member> --operator LABEL",
   "vault-reconcile --plan-file FILE --operator LABEL [--confirm-digest sha256:DIGEST]",
   "vault-exit-recovery --operator LABEL",
+  "vault-enable-exception --operator LABEL",
+  "vault-disable --operator LABEL",
 ].join("\n");
 const stdinContract = "Pass one UTF-8 password line on stdin from a pipe or redirected input.";
 const databaseUrlError =
@@ -483,6 +485,24 @@ const recovery = Effect.fn("wsConnect.cli.recovery")(function* (
   return yield* new CommandError({ message: usage });
 });
 
+const changeVaultMode = Effect.fn("wsConnect.cli.changeVaultMode")(function* (
+  action: "vault-enable-exception" | "vault-disable",
+  args: ReadonlyArray<string>,
+) {
+  const operatorLabel = exactFlags(args, ["--operator"])?.get("--operator");
+  if (!operatorLabel) return yield* new CommandError({ message: usage });
+  const paths = yield* vaultPaths;
+  const result = yield* runRecovery((target) =>
+    VaultRecovery.changeMode({
+      target,
+      operatorLabel,
+      command: action === "vault-enable-exception" ? "enable" : "disable",
+      ...paths,
+    }),
+  );
+  yield* Effect.logInfo("WS Connect Vault mode committed", result);
+});
+
 const command = Effect.gen(function* () {
   const stdio = yield* Stdio.Stdio;
   const args = yield* stdio.args;
@@ -503,6 +523,9 @@ const command = Effect.gen(function* () {
     return yield* quarantineCommand(action, commandArgs[1]);
   }
   if (action === "vault-provision") return yield* provision(commandArgs);
+  if (action === "vault-enable-exception" || action === "vault-disable") {
+    return yield* changeVaultMode(action, commandArgs);
+  }
   if (
     action === "vault-recover-account" ||
     action === "vault-team-recover" ||

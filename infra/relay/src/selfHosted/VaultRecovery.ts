@@ -281,16 +281,16 @@ export const recoverAccount = Effect.fn("wsConnect.vaultRecovery.recoverAccount"
   const replacePassword = yield* auth.prepareRecoveryPassword(input);
   yield* withQuarantineState(input.target, "share", (state) =>
     Effect.gen(function* () {
-      if (state.lifecycle !== "recovery" || state.authorityMode !== "disabled") {
-        return yield* recoveryRequired;
+      const authority = VaultAuthority.verifiedRecoveryAuthority(state);
+      const subjectUserId = yield* replacePassword(authority);
+      if (state.lifecycle === "recovery") {
+        yield* VaultState.invalidateRecoveryReceipt(state.restoreIncarnation);
       }
-      const subjectUserId = yield* replacePassword(state.restoreIncarnation);
-      yield* VaultState.invalidateRecoveryReceipt(state.restoreIncarnation);
-      yield* VaultAudit.appendInstallationEvent({
-        action: "recover_account",
-        operatorLabel: input.operatorLabel,
-        subjectUserId,
-      });
+      const event = { operatorLabel: input.operatorLabel, subjectUserId };
+      yield* VaultAudit.appendInstallationEvent({ ...event, action: "recover_account" });
+      if (authority.admittedIncarnation !== null) {
+        yield* VaultAudit.appendInstallationEvent({ ...event, action: "admit_account" });
+      }
     }),
   );
 });
@@ -312,8 +312,10 @@ export const recoverTeam = Effect.fn("wsConnect.vaultRecovery.recoverTeam")(func
   }
   return yield* withQuarantineState(input.target, "share", (state) =>
     Effect.gen(function* () {
-      if (state.lifecycle !== "recovery" || state.authorityMode !== "disabled") {
-        return yield* recoveryRequired;
+      if (state.lifecycle !== "recovery" && !VaultAuthority.isExceptionMode(state)) {
+        return yield* new VaultRecoveryError({
+          message: "Local Team recovery requires Vault recovery or ready/exception mode.",
+        });
       }
       const user = yield* LocalAuth.lockRecoveryUser(input.username);
       if (!user?.enabled || user.state !== "active") {
@@ -324,7 +326,9 @@ export const recoverTeam = Effect.fn("wsConnect.vaultRecovery.recoverTeam")(func
       yield* VaultAuthority.lockRecoveryAccounts(user.userId);
       const changed = yield* Teams.recoverMember(input.teamId, user.userId, input.role);
       if (changed) {
-        yield* VaultState.invalidateRecoveryReceipt(state.restoreIncarnation);
+        if (state.lifecycle === "recovery") {
+          yield* VaultState.invalidateRecoveryReceipt(state.restoreIncarnation);
+        }
         yield* VaultAudit.appendInstallationEvent({
           action: "team_recover",
           operatorLabel: input.operatorLabel,
@@ -507,7 +511,7 @@ export const reconcile = Effect.fn("wsConnect.vaultRecovery.reconcile")(function
         return result;
       }
       for (const { userId, recoveredIncarnation } of changes.accountAuthority) {
-        yield* VaultAuthority.replaceAccountAuthority(userId, recoveredIncarnation);
+        yield* VaultAuthority.replaceAccountAuthority(userId, { recoveredIncarnation });
       }
       yield* auth.applyRecoveryAccounts(users, changes);
       yield* Teams.applyRecoveryRosters(changes.teams, rosters);
@@ -544,6 +548,63 @@ function loadRecoveryRing(liveFile: string | undefined, signerFile: string | und
     } as const;
   }
 }
+
+const modeRefusals = {
+  not_ready: "Vault mode changes require a ready database.",
+  wrong_mode: "The Vault database is already in the requested authority mode.",
+  ring_mismatch: "Verify the matching Vault keyring and canaries before changing mode.",
+  invalid_receipt: "The Vault reconciliation receipt does not match the ready database.",
+} satisfies Record<
+  Extract<ReturnType<typeof VaultState.decideVaultModeTransition>, { kind: "refuse" }>["reason"],
+  string
+>;
+
+export const changeMode = Effect.fn("wsConnect.vaultRecovery.changeMode")(function* (
+  input: RecoveryCommand & {
+    readonly command: VaultState.VaultModeCommand;
+    readonly liveFile: string | undefined;
+    readonly signerFile: string | undefined;
+  },
+) {
+  yield* checkOperator(input.operatorLabel);
+  const loaded = yield* Effect.sync(() => loadRecoveryRing(input.liveFile, input.signerFile));
+  return yield* withQuarantineState(input.target, "update", (state) =>
+    Effect.gen(function* () {
+      const ring = yield* VaultState.readVerifiedKeyWitness(
+        state,
+        loaded.status === "loaded" ? loaded.ring : undefined,
+      );
+      const receipt = yield* VaultState.readRecoveryReceipt(state.restoreIncarnation);
+      const next = VaultState.decideVaultModeTransition({
+        command: input.command,
+        state,
+        ring,
+        receipt,
+      });
+      if (next.kind === "refuse") {
+        return yield* new VaultRecoveryError({
+          message:
+            next.reason === "ring_mismatch" && loaded.status === "refused"
+              ? loaded.message
+              : modeRefusals[next.reason],
+        });
+      }
+      if (loaded.status !== "loaded") return yield* Effect.die("Missing verified Vault key file.");
+      yield* Effect.try({
+        try: () => assertVaultFileTarget(loaded.target),
+        catch: () =>
+          new VaultRecoveryError({ message: "The Vault keyring changed during verification." }),
+      });
+      yield* LocalAuth.revokeInstallationCredentials(next.revokeCredentials);
+      yield* VaultState.commitModeTransition(next);
+      yield* VaultAudit.appendInstallationEvent({
+        action: next.audit,
+        operatorLabel: input.operatorLabel,
+      });
+      return { authorityMode: next.mode };
+    }),
+  );
+});
 
 const exitRefusals = {
   not_recovering: recoveryRequired.message,

@@ -1,6 +1,9 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Independent envelope fixtures use Node AEAD.
+// @effect-diagnostics nodeBuiltinImport:off -- Native CLI fixtures use local processes and generate their own keys.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
+import * as NodeURL from "node:url";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -1103,6 +1106,340 @@ const recoveryLayer = LocalAuth.layer.pipe(Layer.provideMerge(layer));
 
 const withRecovery = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(Effect.scoped, Effect.provide(recoveryLayer));
+
+const nativePort = process.env["TEAM_HOST_TEST_POSTGRES_PORT"];
+const fixtureToolPath = process.env["PATH"];
+const offlineRelay = Effect.fn("VaultRecoveryFixture.offlineRelay")(function* (port: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+  const database = `vault_cut_${NodeCrypto.randomUUID().replaceAll("-", "")}`;
+  const owner = `${database}_owner`;
+  const runtime = `${database}_runtime`;
+  const environment = {
+    PATH: fixtureToolPath,
+    HOME: path.join(directory, "home"),
+    TMPDIR: path.join(directory, "tmp"),
+    XDG_CONFIG_HOME: path.join(directory, "config"),
+    XDG_RUNTIME_DIR: path.join(directory, "runtime"),
+    T3CODE_HOME: path.join(directory, "base"),
+    WS_CONNECT_HOST: "127.0.0.1",
+    WS_CONNECT_PORT: "0",
+    WS_CONNECT_TRUSTED_PROXY_IP: "127.0.0.1",
+    WS_CONNECT_VAULT_ALLOWED_ORIGINS: "https://vault.fixture.test",
+  };
+  for (const child of [
+    environment.HOME,
+    environment.TMPDIR,
+    environment.XDG_CONFIG_HOME,
+    environment.XDG_RUNTIME_DIR,
+    environment.T3CODE_HOME,
+  ]) {
+    yield* fs.makeDirectory(child, { mode: 0o700 });
+  }
+  const listenerProbe = path.join(directory, "no-listen.mjs");
+  yield* fs.writeFileString(
+    listenerProbe,
+    `import { Server } from "node:net";
+Server.prototype.listen = () => { throw new Error("Unexpected HTTP listen attempt"); };
+`,
+  );
+  const entryPoint = NodeURL.fileURLToPath(new URL("./main.ts", import.meta.url));
+  const ringFile = path.join(directory, "ring.json");
+
+  function administer(input: string, target = database) {
+    return NodeChildProcess.execFileSync(
+      "psql",
+      [
+        "-X",
+        "-w",
+        "-qAt",
+        "-h",
+        "127.0.0.1",
+        "-p",
+        port,
+        "-U",
+        "postgres",
+        "-d",
+        target,
+        "-v",
+        "ON_ERROR_STOP=1",
+      ],
+      {
+        input,
+        encoding: "utf8",
+        env: environment,
+        cwd: directory,
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    ).trim();
+  }
+
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      administer(
+        `DROP DATABASE IF EXISTS ${database};\nDROP ROLE IF EXISTS ${owner}, ${runtime};`,
+        "postgres",
+      );
+    }),
+  );
+  administer(
+    `CREATE ROLE ${owner} LOGIN;\nCREATE ROLE ${runtime} LOGIN;\nCREATE DATABASE ${database} OWNER ${owner};`,
+    "postgres",
+  );
+  administer(`REVOKE CONNECT ON DATABASE ${database} FROM PUBLIC;`);
+
+  function childEnvironment(role: string) {
+    return {
+      ...environment,
+      WS_CONNECT_DATABASE_URL: `postgresql://${role}@127.0.0.1:${port}/${database}?sslmode=disable`,
+      WS_CONNECT_VAULT_KEY_FILE: ringFile,
+    };
+  }
+
+  function run(args: ReadonlyArray<string>, role = owner, overrides?: NodeJS.ProcessEnv) {
+    const result = NodeChildProcess.spawnSync(
+      process.execPath,
+      ["--import", listenerProbe, entryPoint, ...args],
+      { env: { ...childEnvironment(role), ...overrides }, cwd: directory, encoding: "utf8" },
+    );
+    if (result.error) throw result.error;
+    return { status: result.status, output: result.stdout + result.stderr };
+  }
+  expect(run(["migrate"]).status).toBe(0);
+  const key = NodeCrypto.generateKeySync("aes", { length: 256 });
+  const canary = sealVaultCanary(keyId, key);
+  yield* fs.writeFile(
+    ringFile,
+    encodeVaultRing({ generation: 1n, activeKeyId: keyId, keys: new Map([[keyId, key]]) }),
+    { mode: 0o600 },
+  );
+  administer(`
+    INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+    VALUES ('${keyId}', decode('${Buffer.from(canary.nonce).toString("hex")}', 'hex'),
+      decode('${Buffer.from(canary.ciphertext).toString("hex")}', 'hex'));
+    UPDATE ws_vault_state SET lifecycle = 'ready', active_kek_id = '${keyId}', kek_generation = 1;
+  `);
+  return { administer, database, runtime, run, childEnvironment, entryPoint, directory };
+});
+
+if (nativePort !== undefined) {
+  it.live("runs both mode commands offline with explicit target and operator proof", () =>
+    Effect.gen(function* () {
+      const { administer, database, runtime, run } = yield* offlineRelay(nativePort);
+      const enable = ["vault-enable-exception", "--operator", operatorLabel];
+      const disable = ["vault-disable", "--operator", operatorLabel];
+      const readMode = () => administer("SELECT authority_mode FROM ws_vault_state");
+      const audit = () =>
+        administer(
+          "SELECT action || ':' || operator_label FROM ws_vault_audit_events ORDER BY event_id",
+        );
+      expect(run(["vault-enable-exception"]).output).toContain("--operator LABEL");
+      expect(run(["vault-enable-exception", "--operator", " "]).output).toContain("operator label");
+      expect(run(enable, "postgres").output).toContain("non-superuser maintenance owner");
+      administer(`GRANT CONNECT ON DATABASE ${database} TO ${runtime};`);
+      expect(run(enable, runtime).output).toContain("non-superuser maintenance owner");
+      expect(run(enable).output).toContain("Another PostgreSQL login");
+      administer(`REVOKE CONNECT ON DATABASE ${database} FROM ${runtime};`);
+      expect(run(enable, undefined, { WS_CONNECT_VAULT_KEY_FILE: undefined }).status).toBe(1);
+      expect(readMode()).toBe("disabled");
+      expect(audit()).toBe("");
+      expect(run(enable)).toMatchObject({ status: 0 });
+      expect(readMode()).toBe("exception");
+      expect(run(enable).status).toBe(1);
+      expect(run(disable)).toMatchObject({ status: 0 });
+      expect(readMode()).toBe("disabled");
+      expect(run(disable).status).toBe(1);
+      expect(audit()).toBe(`authority_enable:${operatorLabel}\nauthority_disable:${operatorLabel}`);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+}
+
+it.effect(
+  "fences both mode cuts after reconciliation without losing activation codes or items",
+  () =>
+    withRecovery(
+      Effect.gen(function* () {
+        const fixture = yield* restore(true);
+        const { sql, auth, incarnation } = fixture;
+        const changeMode = (command: "enable" | "disable", transform?: Statement.Transformer) =>
+          asQuarantine(
+            VaultRecovery.changeMode({
+              ...recoveryOptions,
+              command,
+              liveFile: fixture.ringFile,
+              signerFile: undefined,
+            }),
+            transform,
+          );
+        yield* fixture.insertItem(independentItem(fixture.key));
+        yield* fixture.recover("historical-admin");
+        yield* fixture.recover("verified-member");
+        yield* fixture.writePlan();
+        yield* fixture.apply();
+        expect(yield* Effect.result(changeMode("enable"))).toMatchObject({
+          failure: { message: expect.stringContaining("ready") },
+        });
+        yield* asQuarantine(fixture.exit());
+        yield* sql`UPDATE ws_vault_recovery_receipts SET kek_generation = 1`;
+        expect(yield* Effect.result(changeMode("enable"))).toMatchObject({
+          failure: { message: expect.stringContaining("receipt") },
+        });
+        yield* sql`UPDATE ws_vault_recovery_receipts SET kek_generation =
+        (SELECT kek_generation FROM ws_vault_state)`;
+        const old = yield* auth.login({ username: "historical-admin", password: newPassword });
+        yield* auth.awaitAuditCleanup;
+        const { code: activation } = yield* auth.issueInvitation(old.accessToken, {
+          purpose: "activate",
+          username: "new-human",
+        });
+        const { code: resetCode } = yield* auth.issueInvitation(old.accessToken, {
+          purpose: "reset",
+          userId: memberId,
+        });
+        const { ticket } = yield* auth.redeemInvitation(resetCode);
+        yield* sql`UPDATE ws_vault_accounts SET admitted_incarnation = ${incarnation}`;
+        const authorities = sql`SELECT user_id, auth_epoch::int, admitted_incarnation, recovered_incarnation
+        FROM ws_vault_accounts ORDER BY user_id`;
+        const oldAuthorities = yield* authorities;
+        const oldAudit = yield* fixture.vaultActions;
+        const oldItems = yield* sql`SELECT * FROM ws_vault_items`;
+
+        expect(
+          yield* Effect.result(
+            changeMode("enable", (statement) =>
+              statement.compile()[0].startsWith('insert into "ws_vault_audit_events"')
+                ? Effect.succeed(sql`SELECT 1 / 0`)
+                : Effect.succeed(statement),
+            ),
+          ),
+        ).toMatchObject({ _tag: "Failure" });
+        expect(yield* authorities).toEqual(oldAuthorities);
+        expect(yield* fixture.vaultActions).toEqual(oldAudit);
+        yield* auth.authorizeActivation(ticket);
+        yield* auth.session(old.accessToken);
+
+        for (const [command, mode, action, verifyOwners] of [
+          ["enable", "exception", "authority_enable", true],
+          ["disable", "disabled", "authority_disable", false],
+          ["enable", "exception", "authority_enable", false],
+        ] as const) {
+          const before = yield* authorities;
+          yield* changeMode(command);
+          expect(yield* fixture.lifecycle).toEqual([{ lifecycle: "ready", authority_mode: mode }]);
+          expect(yield* authorities).toEqual(
+            before.map((row) => ({
+              ...row,
+              auth_epoch: Number(row.auth_epoch) + 1,
+              admitted_incarnation: null,
+              recovered_incarnation: null,
+            })),
+          );
+          expect((yield* fixture.vaultActions).at(-1)?.action).toBe(action);
+          expect(yield* sql`SELECT 1 FROM ws_connect_sessions`).toEqual([]);
+          expect(yield* sql`SELECT purpose FROM ws_connect_invitations`).toEqual([
+            { purpose: "activate" },
+          ]);
+          if (verifyOwners) {
+            expect(yield* Effect.result(auth.session(old.accessToken))).toMatchObject({
+              failure: { code: "invalid_session" },
+            });
+            expect(yield* Effect.result(auth.authorizeActivation(ticket))).toMatchObject({
+              failure: { code: "invalid_activation_ticket" },
+            });
+            yield* fixture.recover("historical-admin");
+            yield* fixture.recover("verified-member");
+            yield* auth.login({ username: "verified-member", password: newPassword });
+          }
+        }
+        const activationGrant = yield* auth.redeemInvitation(activation);
+        const newMember = yield* auth.completeActivation(activationGrant.ticket, newPassword);
+        expect(yield* auth.session(newMember.accessToken)).toMatchObject({
+          account: { username: "new-human" },
+        });
+        expect(
+          yield* sql`SELECT 1 FROM ws_vault_accounts WHERE user_id = ${newMember.account.userId}`,
+        ).toEqual([]);
+        expect(yield* sql`SELECT * FROM ws_vault_items`).toEqual(oldItems);
+        expect(
+          yield* sql`SELECT action, operator_label FROM ws_vault_audit_events
+          WHERE action IN ('authority_enable', 'authority_disable') ORDER BY event_id`,
+        ).toEqual(
+          ["authority_enable", "authority_disable", "authority_enable"].map((action) => ({
+            action,
+            operator_label: operatorLabel,
+          })),
+        );
+      }),
+    ),
+);
+
+it.effect.each([
+  { lifecycle: "unprovisioned", mode: "disabled", admit: false },
+  { lifecycle: "recovery", mode: "disabled", admit: false },
+  { lifecycle: "ready", mode: "disabled", admit: false },
+  { lifecycle: "ready", mode: "exception", admit: true },
+] as const)(
+  "recovers verified owners with the admission appropriate to $lifecycle/$mode",
+  ({ lifecycle, mode, admit }) =>
+    withRecovery(
+      Effect.gen(function* () {
+        const fixture = yield* restore(lifecycle === "ready");
+        const { sql, incarnation, auth, recover } = fixture;
+        yield* sql`UPDATE ws_vault_state SET lifecycle = ${lifecycle}, authority_mode = ${mode}`;
+        yield* sql`UPDATE ws_vault_accounts SET admitted_incarnation = ${previousIncarnation}`;
+        yield* recover("historical-admin");
+        yield* recover("verified-member");
+        expect(
+          yield* sql`SELECT user_id, admitted_incarnation, recovered_incarnation
+        FROM ws_vault_accounts ORDER BY user_id`,
+        ).toEqual(
+          [userId, memberId].map((id) => ({
+            user_id: id,
+            admitted_incarnation: admit ? incarnation : null,
+            recovered_incarnation: incarnation,
+          })),
+        );
+        expect((yield* fixture.vaultActions).map(({ action }) => action)).toEqual([
+          "recovery_fence",
+          "recover_account",
+          ...(admit ? ["admit_account"] : []),
+          "recover_account",
+          ...(admit ? ["admit_account"] : []),
+        ]);
+        if (admit) {
+          yield* fixture.recoverTeam("member");
+          expect(
+            yield* fixture.sql`SELECT archived_at IS NOT NULL AS archived FROM ws_connect_teams
+          WHERE id = ${archiveTeamId}`,
+          ).toEqual([{ archived: true }]);
+          const signedIn = yield* auth.login({
+            username: "historical-admin",
+            password: newPassword,
+          });
+          const rotated = yield* auth.changePassword(signedIn.accessToken, {
+            currentPassword: newPassword,
+            newPassword: noLongerUsedPassword,
+          });
+          expect(yield* Effect.result(auth.session(signedIn.accessToken))).toMatchObject({
+            failure: { code: "invalid_session" },
+          });
+          expect(yield* auth.session(rotated.accessToken)).toMatchObject({ account: { userId } });
+          const adminAuthority = sql`SELECT admitted_incarnation, auth_epoch::int
+          FROM ws_vault_accounts WHERE user_id = ${userId}`;
+          const [before] = yield* adminAuthority;
+          expect(before?.admitted_incarnation).toBe(incarnation);
+          yield* auth.resetAdminPassword({ username: "historical-admin", password: newPassword });
+          expect(yield* adminAuthority).toEqual([
+            { admitted_incarnation: null, auth_epoch: Number(before?.auth_epoch) + 1 },
+          ]);
+          expect(yield* Effect.result(auth.session(rotated.accessToken))).toMatchObject({
+            failure: { code: "invalid_session" },
+          });
+        }
+      }),
+    ),
+);
 
 it.effect(
   "recovers both owner passwords, reconciles exact authority, and keeps item reservations",

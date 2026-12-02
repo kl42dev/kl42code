@@ -207,6 +207,25 @@ export function matchesKeyWitness(state: KeyState, ring: VaultRing): boolean {
   );
 }
 
+function authenticatesCanaries(canaries: ReadonlyArray<VaultCanary>, ring: VaultRing) {
+  return (
+    canaries.length === ring.keys.size &&
+    new Set(canaries.map(({ keyId }) => keyId)).size === ring.keys.size &&
+    canaries.every((canary) => {
+      const key = ring.keys.get(canary.keyId);
+      return key !== undefined && authenticatesVaultCanary(canary, key);
+    })
+  );
+}
+
+export const readVerifiedKeyWitness = Effect.fn("wsConnect.vaultState.readVerifiedKeyWitness")(
+  function* (state: LockedState, ring: VaultRing | undefined) {
+    if (!ring || !matchesKeyWitness(state, ring)) return undefined;
+    const canaries = yield* readCanaries(ring.keys.size + 1);
+    return authenticatesCanaries(canaries, ring) ? ring : undefined;
+  },
+);
+
 export type VaultModeCommand = "enable" | "disable";
 
 export function decideVaultModeTransition({
@@ -242,6 +261,16 @@ export function decideVaultModeTransition({
     audit: enable ? "authority_enable" : "authority_disable",
   } as const;
 }
+
+export const commitModeTransition = Effect.fn("wsConnect.vaultState.commitModeTransition")(
+  function* (next: Extract<ReturnType<typeof decideVaultModeTransition>, { kind: "change" }>) {
+    const db = yield* RelayDb.RelayDb;
+    yield* db
+      .update(wsVaultState)
+      .set({ authorityMode: next.mode, updatedAt: sql`statement_timestamp()` })
+      .where(eq(wsVaultState.singleton, 1));
+  },
+);
 
 export function decideRecoveryExit(input: {
   readonly state: RecoveryState;
@@ -282,14 +311,7 @@ export function decideRecoveryExit(input: {
   if (!ring || !matchesKeyWitness(state, ring)) {
     return { ok: false, reason: "ring_mismatch" } as const;
   }
-  if (
-    canaries.length !== ring.keys.size ||
-    new Set(canaries.map(({ keyId }) => keyId)).size !== ring.keys.size ||
-    !canaries.every((canary) => {
-      const key = ring.keys.get(canary.keyId);
-      return key !== undefined && authenticatesVaultCanary(canary, key);
-    })
-  ) {
+  if (!authenticatesCanaries(canaries, ring)) {
     return { ok: false, reason: "canary_mismatch" } as const;
   }
   return { ok: true, lifecycle: "ready" } as const;

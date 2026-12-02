@@ -41,16 +41,25 @@ export const lockRecoveryAccounts = Effect.fn("wsConnect.vaultAuthority.lockReco
 
 export const replaceAccountAuthority = Effect.fn(
   "wsConnect.vaultAuthority.replaceAccountAuthority",
-)(function* (userId: string, recoveredIncarnation: string | null = null) {
+)(function* (
+  userId: string,
+  {
+    recoveredIncarnation,
+    admittedIncarnation = null,
+  }: {
+    readonly recoveredIncarnation: string | null;
+    readonly admittedIncarnation?: string | null;
+  } = { recoveredIncarnation: null },
+) {
   const db = yield* RelayDb.RelayDb;
   yield* db
     .insert(wsVaultAccounts)
-    .values({ userId, recoveredIncarnation, admittedIncarnation: null, authEpoch: 2n })
+    .values({ userId, recoveredIncarnation, admittedIncarnation, authEpoch: 2n })
     .onConflictDoUpdate({
       target: wsVaultAccounts.userId,
       set: {
         recoveredIncarnation,
-        admittedIncarnation: null,
+        admittedIncarnation,
         authEpoch: sql`${wsVaultAccounts.authEpoch} + 1`,
       },
     });
@@ -146,6 +155,15 @@ type AuthorityState = Pick<VaultState, "lifecycle" | "authorityMode">;
 
 export function isExceptionMode(state: AuthorityState): boolean {
   return state.lifecycle === "ready" && state.authorityMode === "exception";
+}
+
+export function verifiedRecoveryAuthority(
+  state: AuthorityState & Pick<VaultState, "restoreIncarnation">,
+) {
+  return {
+    recoveredIncarnation: state.restoreIncarnation,
+    admittedIncarnation: isExceptionMode(state) ? state.restoreIncarnation : null,
+  };
 }
 
 function restrictsRemoteRecovery(state: AuthorityState): boolean {
