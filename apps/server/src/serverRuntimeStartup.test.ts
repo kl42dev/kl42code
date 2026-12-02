@@ -4,6 +4,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
   DEFAULT_SERVER_SETTINGS,
@@ -15,6 +16,11 @@ import {
   type ServerLifecycleStreamEvent,
   ThreadTaskRequestId,
 } from "@t3tools/contracts";
+import {
+  SkillOperationRequestId,
+  SkillOperationReviewId,
+  SkillOperationTargetIdentity,
+} from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
@@ -65,7 +71,11 @@ import * as GitSkillExcludes from "./skills/GitSkillExcludes.ts";
 import * as SkillMutationSource from "./skills/SkillMutationSource.ts";
 import * as SkillMutationTarget from "./skills/SkillMutationTarget.ts";
 import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
+import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
+import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 
@@ -507,11 +517,18 @@ it.effect(
 
       yield* Effect.gen(function* () {
         const journal = yield* SkillOperationJournal.SkillOperationJournal;
+        const reviews = yield* SkillOperationReviews.SkillOperationReviews;
         const worker = yield* SkillMutationWorker.SkillMutationWorker;
+        const executor = yield* SkillOperationExecutor.SkillOperationExecutor;
+        const readiness = yield* SkillOperationExecutor.SkillOperationReadiness;
         const target = yield* SkillMutationTarget.SkillMutationTarget;
         const excludes = yield* GitSkillExcludes.GitSkillExcludes;
+        assert.isDefined(reviews);
         assert.isDefined(worker);
+        assert.isDefined(executor);
         assert.isDefined(excludes);
+        assert.strictEqual(yield* readiness.awaitReady, "ready");
+        assert.strictEqual(yield* readiness.current, "ready");
         assert.deepStrictEqual(yield* journal.listHistory({ includePaths: false }), []);
         const proved = yield* target.proveDestination(session, { kind: "environment" }, "fresh");
         assert.strictEqual(proved.entry.kind, "absent");
@@ -545,5 +562,139 @@ it.effect(
         assert.strictEqual(proved.leaf, "example");
         assert.strictEqual(proved.entry.kind, "present");
       }).pipe(Effect.provide(upper));
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "settles lower Skills readiness unavailable on storage failure without deadlocking layer startup or dropping claims/inverses",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-skills-start-err-" }),
+      );
+      const baseDir = path.join(root, "t3");
+      const dbPath = path.join(root, "statev2.sqlite");
+      const sqlLayer = Layer.effectDiscard(runMigrations()).pipe(
+        Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })),
+      );
+      const baseDeps = Layer.mergeAll(
+        sqlLayer,
+        ServerConfig.layerTest(root, baseDir),
+        Layer.succeed(HostProcess.HomeDirectory, root),
+        Layer.succeed(HostProcess.Environment, { HOME: root }),
+        Layer.mock(VcsProcess.VcsProcess)({}),
+      );
+
+      // Seed one pending operation with a claim and undo archive on disk.
+      const reserved = yield* Effect.gen(function* () {
+        const journal = yield* SkillOperationJournal.SkillOperationJournal;
+        return yield* journal.reserve(
+          {
+            issuerSessionId: AuthSessionId.make("session-seed"),
+            requestId: SkillOperationRequestId.make("req-seed"),
+            targetIdentity: SkillOperationTargetIdentity.make("environment:.agents/skills:seed"),
+            kind: "setup",
+            preconditionDigest: "0".repeat(64),
+            plan: { ok: true },
+            steps: [
+              {
+                preimage: "pre-0",
+                postimage: "post-0",
+                undo: new TextEncoder().encode("saved-inverse"),
+              },
+            ],
+          },
+          {
+            projectId: null,
+            claims: [
+              { logicalRootKey: "env:neutral", physicalRootKey: "dev:1:neutral", leafKey: null },
+            ],
+            checkLive: Effect.succeed(true),
+          },
+        );
+      }).pipe(Effect.provide(SkillOperationJournal.layer.pipe(Layer.provide(baseDeps))));
+      assert.strictEqual(reserved.kind, "reserved");
+
+      const failingSql = Layer.effect(
+        SqlClient.SqlClient,
+        Effect.map(
+          SqlClient.SqlClient,
+          (realSql) =>
+            new Proxy(realSql, {
+              apply(target, thisArg, argArray: Parameters<SqlClient.SqlClient>) {
+                const strings = argArray[0];
+                if (Array.isArray(strings) && strings.join(" ").includes("skill_operations")) {
+                  return Effect.fail(
+                    new SqlError.SqlError({
+                      reason: new SqlError.UnknownError({
+                        cause: new Error("simulated startup storage failure"),
+                      }),
+                    }),
+                  );
+                }
+                return Reflect.apply(target, thisArg, argArray);
+              },
+            }),
+        ),
+      ).pipe(Layer.provide(sqlLayer));
+      const brokenLower = layerLowerSkills.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            failingSql,
+            ServerConfig.layerTest(root, baseDir),
+            Layer.succeed(HostProcess.HomeDirectory, root),
+            Layer.succeed(HostProcess.Environment, { HOME: root }),
+            Layer.mock(VcsProcess.VcsProcess)({}),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const readiness = yield* SkillOperationExecutor.SkillOperationReadiness;
+        const executor = yield* SkillOperationExecutor.SkillOperationExecutor;
+        assert.strictEqual(yield* readiness.awaitReady, "unavailable");
+        assert.strictEqual(yield* readiness.current, "unavailable");
+        const exit = yield* Effect.exit(
+          executor.execute({
+            session: {
+              sessionId: AuthSessionId.make("session-seed"),
+              scopes: [
+                AuthOrchestrationReadScope,
+                AuthFilesystemReadScope,
+                AuthFilesystemWriteScope,
+              ],
+              authority: "ordinary",
+            },
+            environmentId: EnvironmentId.make("env-1"),
+            reviewId: SkillOperationReviewId.make("a".repeat(32)),
+            requestId: SkillOperationRequestId.make("req-after-err"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.die("must not reach seal when unavailable"),
+          }),
+        );
+        assert.isTrue(Exit.isFailure(exit));
+        if (Exit.isFailure(exit) && exit.cause.reasons[0]?._tag === "Fail") {
+          assert.strictEqual(exit.cause.reasons[0].error.reason, "placement-unavailable");
+        }
+      }).pipe(Effect.provide(brokenLower));
+
+      // Verify pending row, claims, and private undo archive are preserved intact on disk.
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const journal = yield* SkillOperationJournal.SkillOperationJournal;
+        const ops = yield* sql<{ status: string }>`
+          SELECT status FROM skill_operations WHERE op_id = ${reserved.operation.opId}
+        `;
+        const claims = yield* sql<{ count: number }>`
+          SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${reserved.operation.opId}
+        `;
+        assert.deepStrictEqual(ops, [{ status: "pending" }]);
+        assert.strictEqual(claims[0]?.count, 1);
+        const undo = yield* journal.readUndo(reserved.operation.opId, "filesystem", "continuation");
+        assert.strictEqual(new TextDecoder().decode(undo.preimages[0]!), "saved-inverse");
+      }).pipe(Effect.provide(SkillOperationJournal.layer.pipe(Layer.provideMerge(baseDeps))));
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
 );
