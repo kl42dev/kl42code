@@ -15,7 +15,6 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import * as ProperLockfile from "proper-lockfile";
 import { vi } from "vite-plus/test";
@@ -107,7 +106,7 @@ it.live("releases the cross-process lease when the operation is interrupted", ()
       });
       const locksDir = NodePath.join(fixture.stateDir, "locks");
       NodeFS.mkdirSync(locksDir, { recursive: true, mode: 0o700 });
-      const entered = yield* Deferred.make<void, unknown>();
+      const entered = yield* Deferred.make<void, Error>();
       const operation = yield* withChatGptSessionLock(
         locksDir,
         "session",
@@ -117,7 +116,9 @@ it.live("releases the cross-process lease when the operation is interrupted", ()
           return yield* Effect.never;
         }),
       ).pipe(
-        Effect.onError((cause) => Deferred.fail(entered, cause).pipe(Effect.ignore)),
+        Effect.onError((cause) =>
+          Deferred.fail(entered, new Error(String(cause))).pipe(Effect.ignore),
+        ),
         Effect.forkScoped,
       );
       yield* Deferred.await(entered);
@@ -186,7 +187,7 @@ it.effect(
             }),
           ),
           (release) =>
-            externalReleased ? Effect.void : Effect.tryPromise(() => release()).pipe(Effect.ignore),
+            externalReleased ? Effect.void : Effect.promise(() => release().catch(() => undefined)),
         );
 
         const firstContended = Promise.withResolvers<void>();
@@ -230,7 +231,7 @@ it.effect(
           Effect.forkChild,
         );
 
-        yield* Effect.tryPromise(() => firstContended.promise);
+        yield* Effect.promise(() => firstContended.promise);
         assert.isFalse(waiterEntered);
 
         // Stop/cancellation interrupts the waiting fiber immediately without waiting for release.
@@ -257,7 +258,7 @@ it.effect(
           ),
           Effect.forkChild,
         );
-        yield* Effect.tryPromise(() => secondContended.promise);
+        yield* Effect.promise(() => secondContended.promise);
         assert.isFalse(secondEntered);
         externalReleased = true;
         yield* Effect.promise(() => releaseExternal());
@@ -287,7 +288,7 @@ it.effect(
 
         const diskStore = ServerSecretStore.ServerSecretStore.of({
           directory: serverConfig.secretsDir,
-          get: () => Effect.succeed(Option.none()),
+          get: () => Effect.succeedNone,
           set: () => Effect.void,
           create: () => Effect.void,
           getOrCreateRandom: () => Effect.die("unused"),

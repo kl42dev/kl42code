@@ -108,7 +108,10 @@ export const withChatGptSessionLock = <A, E, R>(
           }),
           (outcome) =>
             outcome._tag === "acquired"
-              ? Effect.tryPromise(() => outcome.release()).pipe(Effect.ignore)
+              ? Effect.tryPromise({
+                  try: () => outcome.release(),
+                  catch: failure,
+                }).pipe(Effect.ignore)
               : Effect.void,
         );
         if (result._tag === "acquired") {

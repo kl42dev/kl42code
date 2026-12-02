@@ -1218,7 +1218,7 @@ it.effect(
                   ),
                   Effect.forkChild,
                 );
-              yield* Effect.tryPromise(() => enteredPartialWrite.promise);
+              yield* Effect.promise(() => enteredPartialWrite.promise);
               yield* Fiber.interrupt(fiber);
               releasePartialWrite.resolve();
               const interruptExit = yield* Fiber.await(fiber);
