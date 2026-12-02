@@ -346,9 +346,15 @@ export const listen: Effect.Effect<
   const show = Effect.fn("desktop.startupRecovery.show")(
     function* () {
       if (yield* Ref.get(quitting)) return;
-      // A visible boot shell still needs recovery if the backend has never started.
+      const isMaintenance = Option.exists(
+        yield* Ref.get(failureRef),
+        ({ secretStoreMaintenance }) => secretStoreMaintenance === true,
+      );
+      // A visible boot shell still needs recovery if the backend has never started, and a parked
+      // maintenance refusal (exit 79) always needs to surface Retry even over a ready main window.
       const main = yield* electronWindow.main;
       if (
+        !isMaintenance &&
         backendHasStarted &&
         Option.isSome(main) &&
         !main.value.isDestroyed() &&
@@ -357,15 +363,18 @@ export const listen: Effect.Effect<
         return;
       const existing = yield* Ref.get(windowRef);
       if (Option.isSome(existing) && !existing.value.isDestroyed()) {
+        if (typeof existing.value.setTitle === "function") {
+          existing.value.setTitle(
+            isMaintenance
+              ? m(msg("This T3 home is being maintained"))
+              : m(msg("T3 Code could not start")),
+          );
+        }
         yield* render;
         yield* electronWindow.reveal(existing.value);
         return;
       }
       const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
-      const isMaintenance = Option.exists(
-        yield* Ref.get(failureRef),
-        ({ secretStoreMaintenance }) => secretStoreMaintenance === true,
-      );
       const window = yield* electronWindow.create(
         {
           width: 640,
@@ -453,7 +462,10 @@ export const listen: Effect.Effect<
           return;
         }
         if (startup._tag !== "Failing") return;
-        if (Option.isSome(yield* Ref.get(failureRef))) return;
+        const currentFailure = yield* Ref.get(failureRef);
+        // Keep the first generic failure stable across retries, but always let maintenance (exit 79)
+        // supersede a generic view or refresh an existing maintenance view.
+        if (Option.isSome(currentFailure) && startup.secretStoreMaintenance !== true) return;
         const { _tag, ...failure } = startup;
         yield* Ref.set(failureRef, Option.some(failure));
         // The backend manager already logs each failure's reason.

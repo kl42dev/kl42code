@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
+import { msg } from "gt-i18n";
 
 import * as NetService from "@t3tools/shared/Net";
 
@@ -12,6 +13,7 @@ import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopBackendConfiguration from "../backend/DesktopBackendConfiguration.ts";
 import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
+import { m } from "../i18n/messages.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopWslEnvironment from "./DesktopWslEnvironment.ts";
 
@@ -140,7 +142,11 @@ export const layer = Layer.effect(
                   preflightErrorRef,
                   Option.some(
                     failure.output.trim() ||
-                      "This distro's T3 home is being maintained or has an unfinished maintenance step. Wait for maintenance to finish, then retry.",
+                      m(
+                        msg(
+                          "This distro's T3 home is being maintained or has an unfinished maintenance step. Wait for maintenance to finish, then retry.",
+                        ),
+                      ),
                   ),
                 ),
               ),

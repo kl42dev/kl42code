@@ -415,3 +415,285 @@ it.effect(
       }),
     ).pipe(Effect.provide(DesktopState.layer)),
 );
+
+it.effect(
+  "replaces an earlier generic recovery view with maintenance Retry on exit 79 and refreshes on a second exit 79",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const firstRendered = yield* Deferred.make<void>();
+        const retryableRendered = yield* Deferred.make<void>();
+        const retried = yield* Deferred.make<void>();
+        const readyObserved = yield* Deferred.make<void>();
+        const loaded: string[] = [];
+        const titles: string[] = [];
+        let revealCount = 0;
+        let navigate: ((event: { preventDefault: () => void }, url: string) => void) | undefined;
+        const recovery = {
+          isDestroyed: () => false,
+          close: () => {},
+          setTitle: (title: string) => {
+            titles.push(title);
+          },
+          loadURL: (url: string) => {
+            loaded.push(url);
+            const html = decodeURIComponent(url);
+            if (loaded.length === 1) {
+              Deferred.doneUnsafe(firstRendered, Effect.void);
+            } else if (html.includes("retryable second maintenance reason")) {
+              Deferred.doneUnsafe(retryableRendered, Effect.void);
+            }
+            return Promise.resolve();
+          },
+          once: () => {},
+          webContents: {
+            setWindowOpenHandler: () => {},
+            on: (_event: string, listener: typeof navigate) => {
+              navigate = listener;
+            },
+          },
+        } as unknown as Electron.BrowserWindow;
+        const primaryStub = {
+          start: Deferred.succeed(retried, undefined).pipe(Effect.asVoid),
+        } as unknown as DesktopBackendPool.DesktopBackendInstance;
+        const state = yield* DesktopState.DesktopState;
+        yield* listen.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              FileSystem.layerNoop({
+                readFileString: () => Effect.succeed("0.1.2"),
+                writeFileString: () =>
+                  Deferred.succeed(readyObserved, undefined).pipe(Effect.asVoid),
+              }),
+              Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+                appVersion: "0.1.3",
+                stateDir: "/task/state",
+                logDir: "/task/logs",
+                path: { join: (...parts: string[]) => parts.join("/") },
+              } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+              Layer.succeed(ElectronApp.ElectronApp, {
+                on: () => Effect.void,
+              } as unknown as ElectronApp.ElectronApp["Service"]),
+              Layer.succeed(
+                ElectronShell.ElectronShell,
+                {} as ElectronShell.ElectronShell["Service"],
+              ),
+              Layer.succeed(ElectronTheme.ElectronTheme, {
+                shouldUseDarkColors: Effect.succeed(false),
+              } as ElectronTheme.ElectronTheme["Service"]),
+              Layer.succeed(ElectronWindow.ElectronWindow, {
+                main: Effect.succeedNone,
+                create: () => Effect.succeed(recovery),
+                reveal: () =>
+                  Effect.sync(() => {
+                    revealCount += 1;
+                  }),
+              } as unknown as ElectronWindow.ElectronWindow["Service"]),
+              Layer.succeed(DesktopUpdates.DesktopUpdates, {
+                subscribe: Effect.succeed({
+                  latest: updateState({ status: "available", availableVersion: "0.1.4" }),
+                  changes: Stream.empty,
+                }),
+                check: () => Effect.void,
+              } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
+              Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
+                primary: Effect.succeed(primaryStub),
+              } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]),
+            ),
+          ),
+        );
+
+        // 1. Generic failure opens recovery first.
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "first transient failure",
+          managedPolicy: false,
+          output: "old details",
+        });
+        yield* Deferred.await(firstRendered);
+        expect(decodeURIComponent(loaded[0]!)).not.toContain("startup-recovery.invalid/retry");
+
+        // 2. Exit 79 supersedes the generic recovery view with maintenance UI + Retry, and a
+        // second exit 79 refreshes it while keeping the Retry action.
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "The server could not start (code=79).",
+          managedPolicy: false,
+          secretStoreMaintenance: true,
+          output: "first maintenance reason",
+        });
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "The server could not start (code=79).",
+          managedPolicy: false,
+          secretStoreMaintenance: true,
+          output: "second maintenance reason",
+        });
+        // Use Ready as an ordering barrier so a broken handler fails immediately instead of hanging.
+        yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
+        yield* Deferred.await(readyObserved);
+
+        const renderedPages = loaded.map(decodeURIComponent);
+        expect(
+          renderedPages.some(
+            (html) =>
+              html.includes("startup-recovery.invalid/retry") &&
+              html.includes("first maintenance reason"),
+          ),
+        ).toBe(true);
+        expect(
+          renderedPages.some(
+            (html) =>
+              html.includes("startup-recovery.invalid/retry") &&
+              html.includes("second maintenance reason"),
+          ),
+        ).toBe(true);
+        expect(revealCount).toBeGreaterThanOrEqual(2);
+        expect(titles).toContain("This T3 home is being maintained");
+
+        // 3. After two consecutive exit 79 transitions, clicking Retry still restarts primary.
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "The server could not start (code=79).",
+          managedPolicy: false,
+          secretStoreMaintenance: true,
+          output: "retryable first maintenance reason",
+        });
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "The server could not start (code=79).",
+          managedPolicy: false,
+          secretStoreMaintenance: true,
+          output: "retryable second maintenance reason",
+        });
+        yield* Deferred.await(retryableRendered);
+        navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/retry");
+        yield* Deferred.await(retried);
+        expect((yield* SubscriptionRef.get(state.primaryBackendStartup))._tag).toBe("Starting");
+      }),
+    ).pipe(Effect.provide(DesktopState.layer)),
+);
+
+it.effect(
+  "shows the maintenance recovery view with Retry even when a previously ready main window is visible",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const readyObserved = yield* Deferred.make<void>();
+        const retryableRendered = yield* Deferred.make<void>();
+        const retried = yield* Deferred.make<void>();
+        const loaded: string[] = [];
+        let navigate: ((event: { preventDefault: () => void }, url: string) => void) | undefined;
+        const main = {
+          isDestroyed: () => false,
+          isVisible: () => true,
+          on: () => {},
+          once: () => {},
+        } as unknown as Electron.BrowserWindow;
+        const recovery = {
+          isDestroyed: () => false,
+          close: () => {},
+          loadURL: (url: string) => {
+            loaded.push(url);
+            if (decodeURIComponent(url).includes("retry after visible main")) {
+              Deferred.doneUnsafe(retryableRendered, Effect.void);
+            }
+            return Promise.resolve();
+          },
+          once: () => {},
+          webContents: {
+            setWindowOpenHandler: () => {},
+            on: (_event: string, listener: typeof navigate) => {
+              navigate = listener;
+            },
+          },
+        } as unknown as Electron.BrowserWindow;
+        const primaryStub = {
+          start: Deferred.succeed(retried, undefined).pipe(Effect.asVoid),
+        } as unknown as DesktopBackendPool.DesktopBackendInstance;
+        const state = yield* DesktopState.DesktopState;
+        let readyCount = 0;
+        const secondReadyObserved = yield* Deferred.make<void>();
+        yield* listen.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              FileSystem.layerNoop({
+                readFileString: () => Effect.succeed("0.1.2"),
+                writeFileString: () =>
+                  Effect.sync(() => {
+                    readyCount += 1;
+                    if (readyCount === 1) Deferred.doneUnsafe(readyObserved, Effect.void);
+                    else Deferred.doneUnsafe(secondReadyObserved, Effect.void);
+                  }),
+              }),
+              Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+                appVersion: "0.1.3",
+                stateDir: "/task/state",
+                logDir: "/task/logs",
+                path: { join: (...parts: string[]) => parts.join("/") },
+              } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+              Layer.succeed(ElectronApp.ElectronApp, {
+                on: () => Effect.void,
+              } as unknown as ElectronApp.ElectronApp["Service"]),
+              Layer.succeed(
+                ElectronShell.ElectronShell,
+                {} as ElectronShell.ElectronShell["Service"],
+              ),
+              Layer.succeed(ElectronTheme.ElectronTheme, {
+                shouldUseDarkColors: Effect.succeed(false),
+              } as ElectronTheme.ElectronTheme["Service"]),
+              Layer.succeed(ElectronWindow.ElectronWindow, {
+                main: Effect.succeedSome(main),
+                create: () => Effect.succeed(recovery),
+                reveal: () => Effect.void,
+              } as unknown as ElectronWindow.ElectronWindow["Service"]),
+              Layer.succeed(DesktopUpdates.DesktopUpdates, {
+                subscribe: Effect.succeed({
+                  latest: updateState({ status: "disabled" }),
+                  changes: Stream.empty,
+                }),
+                check: () => Effect.void,
+              } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
+              Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
+                primary: Effect.succeed(primaryStub),
+              } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]),
+            ),
+          ),
+        );
+
+        // Mark backend Ready while main window is visible.
+        yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
+        yield* Deferred.await(readyObserved);
+
+        // Later exit 79 must still surface maintenance recovery over the visible main window.
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "The server could not start (code=79).",
+          managedPolicy: false,
+          secretStoreMaintenance: true,
+          output: "maintenance started while desktop was running",
+        });
+        // Use a second Ready transition as an ordering barrier in case show() suppressed the window.
+        yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
+        yield* Deferred.await(secondReadyObserved);
+
+        expect(loaded.length).toBe(1);
+        const html = decodeURIComponent(loaded[0]!);
+        expect(html).toContain("This T3 home is being maintained");
+        expect(html).toContain("https://startup-recovery.invalid/retry");
+        expect(html).toContain("maintenance started while desktop was running");
+
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "The server could not start (code=79).",
+          managedPolicy: false,
+          secretStoreMaintenance: true,
+          output: "retry after visible main",
+        });
+        yield* Deferred.await(retryableRendered);
+        navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/retry");
+        yield* Deferred.await(retried);
+        expect((yield* SubscriptionRef.get(state.primaryBackendStartup))._tag).toBe("Starting");
+      }),
+    ).pipe(Effect.provide(DesktopState.layer)),
+);
