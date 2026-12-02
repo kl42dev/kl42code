@@ -28,6 +28,13 @@ import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts"
 import * as Tree from "./SkillMutationTree.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as WorkerMain from "./skillMutationWorkerMain.ts";
+import {
+  SKILL_TREE_ARCHIVE_HEADER_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_FILE_BYTES,
+  SKILL_TREE_ARCHIVE_VERSION,
+  skillTreeArchiveRecordByteLength,
+} from "./skillTreeArchive.ts";
 
 const ABSENT = { kind: "absent" } as const;
 const OP_1 = SkillOperationId.make("a".repeat(32));
@@ -319,16 +326,38 @@ describe("SkillMutationWorker", () => {
             const copyErr = yield* Effect.flip(
               worker.publishCopy(fx.proof("win-copy"), ABSENT, OP_1, smallCopyPlan()),
             );
+            const captureErr = yield* Effect.flip(
+              worker.captureTree(fx.proof("win-copy"), {
+                directory: fx.root,
+                fileName: "out.t3sa",
+              }),
+            );
+            const publishArchiveErr = yield* Effect.flip(
+              worker.publishArchive(fx.proof("win-copy"), ABSENT, OP_1, {
+                directory: fx.root,
+                fileName: "in.t3sa",
+                sha256: sha256Digest("x"),
+                byteLength: 30,
+              }),
+            );
             const obsErr = yield* Effect.flip(worker.observe(fx.proof("win-copy")));
             const listErr = yield* Effect.flip(
               worker.dispatch({ op: "listLeftovers", proof: fx.proof("win-copy") }),
             );
             assert.strictEqual(copyErr.reason, "unsupported");
+            assert.strictEqual(captureErr.reason, "unsupported");
+            assert.strictEqual(publishArchiveErr.reason, "unsupported");
             assert.strictEqual(obsErr.reason, "unsupported");
             assert.strictEqual(listErr.reason, "unsupported");
             assert.deepStrictEqual(
-              [copyErr.unsent, obsErr.unsent, listErr.unsent],
-              [true, true, true],
+              [
+                copyErr.unsent,
+                captureErr.unsent,
+                publishArchiveErr.unsent,
+                obsErr.unsent,
+                listErr.unsent,
+              ],
+              [true, true, true, true, true],
             );
           }).pipe(
             Effect.provide(Layer.fresh(Worker.layer)),
@@ -1580,6 +1609,588 @@ describe("SkillMutationWorker", () => {
               assert.strictEqual(missingPrepare.reason, "revision-corrupt");
             }
           }).pipe(Effect.ensuring(Scope.close(workerScope, Exit.void)));
+        }),
+      ),
+  );
+
+  it.live(
+    "captureTree and publishArchive round-trip an exact 16 MiB archive off-loop with zero archive bytes over IPC",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const controlFx = yield* makeFixture();
+          const archiveDir = fx.path.join(fx.root, "..", "worker-archives");
+          NodeFS.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+
+          // Build a rich tree with empty dir and custom modes, plus an exact 16 MiB tree.
+          const richDir = fx.path.join(fx.parent, "rich-source");
+          NodeFS.mkdirSync(richDir, { mode: 0o755 });
+          NodeFS.writeFileSync(fx.path.join(richDir, "SKILL.md"), "# Rich\n");
+          NodeFS.chmodSync(fx.path.join(richDir, "SKILL.md"), 0o640);
+          NodeFS.mkdirSync(fx.path.join(richDir, "bin"), { mode: 0o755 });
+          NodeFS.writeFileSync(fx.path.join(richDir, "bin", "run.sh"), "#!/bin/sh\necho ok\n");
+          NodeFS.chmodSync(fx.path.join(richDir, "bin", "run.sh"), 0o755);
+          NodeFS.mkdirSync(fx.path.join(richDir, "empty"), { mode: 0o700 });
+          NodeFS.chmodSync(fx.path.join(richDir, "empty"), 0o700);
+          NodeFS.chmodSync(richDir, 0o750);
+
+          const buildMax16mTree = (baseParent: string, leafName: string) => {
+            const dir = fx.path.join(baseParent, leafName);
+            NodeFS.mkdirSync(dir);
+            const overhead =
+              SKILL_TREE_ARCHIVE_HEADER_BYTES +
+              skillTreeArchiveRecordByteLength(0, 0) +
+              skillTreeArchiveRecordByteLength(5, 0) +
+              skillTreeArchiveRecordByteLength(5, 0);
+            const firstBytes = Buffer.alloc(SKILL_TREE_ARCHIVE_MAX_FILE_BYTES, 0x31);
+            const secondBytes = Buffer.alloc(
+              SKILL_TREE_ARCHIVE_MAX_BYTES - overhead - SKILL_TREE_ARCHIVE_MAX_FILE_BYTES,
+              0x32,
+            );
+            NodeFS.writeFileSync(fx.path.join(dir, "a.bin"), firstBytes);
+            NodeFS.writeFileSync(fx.path.join(dir, "b.bin"), secondBytes);
+          };
+          buildMax16mTree(fx.parent, "max-16m-source");
+          buildMax16mTree(controlFx.parent, "max-16m-control");
+
+          const events: Array<Worker.SkillMutationWorkerEvent> = [];
+          let activeLoopTurns = 0;
+          let activeJobId: number | null = null;
+          let loopHandle: ReturnType<typeof setImmediate> | null = null;
+          const stopLoop = () => {
+            if (loopHandle !== null) {
+              clearImmediate(loopHandle);
+              loopHandle = null;
+            }
+          };
+          const startLoop = () => {
+            activeLoopTurns = 0;
+            const pump = () => {
+              activeLoopTurns += 1;
+              loopHandle = setImmediate(pump);
+            };
+            loopHandle = setImmediate(pump);
+          };
+
+          const workerScope = yield* Scope.make();
+          const workerContext = yield* Layer.buildWithScope(
+            Layer.fresh(Worker.layer).pipe(
+              Layer.provide(
+                Layer.succeed(Worker.SkillMutationWorkerConfig, {
+                  onEvent: (event) => {
+                    events.push(event);
+                    if (event.type === "started" && event.id === activeJobId) {
+                      startLoop();
+                    } else if (event.type === "settled" && event.id === activeJobId) {
+                      stopLoop();
+                    }
+                  },
+                }),
+              ),
+            ),
+            workerScope,
+          );
+          const worker = Context.get(workerContext, Worker.SkillMutationWorker);
+
+          yield* Effect.gen(function* () {
+            // 1. Rich tree round trip through private archive file.
+            const richCaptured = yield* worker.captureTree(fx.proof("rich-source"), {
+              directory: archiveDir,
+              fileName: "rich.t3sa",
+            });
+            assert.strictEqual(richCaptured.kind, "captured");
+            if (richCaptured.kind !== "captured") return;
+            assert.strictEqual(richCaptured.archive.version, SKILL_TREE_ARCHIVE_VERSION);
+            assert.isFalse("bytes" in richCaptured.archive);
+            const archiveFile = fx.path.join(archiveDir, "rich.t3sa");
+            const fileStat = NodeFS.lstatSync(archiveFile);
+            assert.strictEqual(fileStat.mode & 0o777, 0o600);
+            assert.strictEqual(fileStat.size, richCaptured.archive.byteLength);
+
+            const richPublished = yield* worker.publishArchive(
+              fx.proof("rich-restored"),
+              ABSENT,
+              OP_1,
+              {
+                directory: archiveDir,
+                fileName: "rich.t3sa",
+                sha256: richCaptured.archive.sha256,
+                byteLength: richCaptured.archive.byteLength,
+              },
+            );
+            assert.strictEqual(richPublished.descriptorDigest, richCaptured.image.descriptorDigest);
+            assert.deepStrictEqual(
+              richPublished.entries.map((entry) => [
+                entry.path,
+                entry.kind,
+                entry.mode & 0o777,
+                entry.size,
+                entry.sha256,
+              ]),
+              richCaptured.image.entries.map((entry) => [
+                entry.path,
+                entry.kind,
+                entry.mode & 0o777,
+                entry.size,
+                entry.sha256,
+              ]),
+            );
+
+            // Re-capture produces an identical digest.
+            const richRecaptured = yield* worker.captureTree(fx.proof("rich-restored"), {
+              directory: archiveDir,
+              fileName: "rich-again.t3sa",
+            });
+            assert.strictEqual(richRecaptured.kind, "captured");
+            if (richRecaptured.kind === "captured") {
+              assert.strictEqual(richRecaptured.archive.sha256, richCaptured.archive.sha256);
+            }
+
+            // 2. Exact 16 MiB capture off-loop: main event loop makes progress while worker runs.
+            activeJobId = 4;
+            const maxCaptured = yield* worker
+              .captureTree(fx.proof("max-16m-source"), {
+                directory: archiveDir,
+                fileName: "max-16m.t3sa",
+              })
+              .pipe(Effect.ensuring(Effect.sync(stopLoop)));
+            const captureTurns = activeLoopTurns;
+            assert.strictEqual(maxCaptured.kind, "captured");
+            if (maxCaptured.kind !== "captured") return;
+            assert.strictEqual(maxCaptured.archive.byteLength, SKILL_TREE_ARCHIVE_MAX_BYTES);
+            assert.isAbove(captureTurns, 0);
+
+            // 3. Exact 16 MiB publishArchive off-loop: main event loop makes progress while worker runs.
+            activeJobId = 5;
+            const maxPublished = yield* worker
+              .publishArchive(fx.proof("max-16m-restored"), ABSENT, OP_2, {
+                directory: archiveDir,
+                fileName: "max-16m.t3sa",
+                sha256: maxCaptured.archive.sha256,
+                byteLength: maxCaptured.archive.byteLength,
+              })
+              .pipe(Effect.ensuring(Effect.sync(stopLoop)));
+            const publishTurns = activeLoopTurns;
+            assert.strictEqual(maxPublished.descriptorDigest, maxCaptured.image.descriptorDigest);
+            assert.isAbove(publishTurns, 0);
+
+            // In-parent control: direct SkillMutationTree capture + publish runs synchronously (0 loop turns).
+            let controlTurns = 0;
+            let controlHandle: ReturnType<typeof setImmediate> | null = null;
+            const controlResult = yield* Effect.flatMap(Tree.SkillMutationTree, (tree) =>
+              Effect.gen(function* () {
+                const cap = yield* tree.captureTree(controlFx.proof("max-16m-control"));
+                if (cap.kind !== "captured") return null;
+                return yield* tree.publishArchive(
+                  controlFx.proof("max-16m-control-out"),
+                  ABSENT,
+                  OP_2,
+                  cap.archive.bytes,
+                );
+              }),
+            ).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (controlHandle !== null) {
+                    clearImmediate(controlHandle);
+                    controlHandle = null;
+                  }
+                }),
+              ),
+              Effect.provide(Tree.layer),
+              Effect.provideService(
+                Tree.BeforeSkillTreeAction,
+                Effect.sync(() => {
+                  if (controlHandle === null) {
+                    controlHandle = setImmediate(() => {
+                      controlTurns += 1;
+                    });
+                  }
+                }),
+              ),
+            );
+            assert.isNotNull(controlResult);
+            assert.strictEqual(controlTurns, 0);
+
+            // Still one reused child process across all 5 jobs.
+            assert.lengthOf(
+              events.filter((event) => event.type === "spawn"),
+              1,
+            );
+          }).pipe(Effect.ensuring(Scope.close(workerScope, Exit.void)));
+        }),
+      ),
+  );
+
+  it.live(
+    "captureTree and publishArchive enforce bounds pre-dispatch and in the child, and refuse tampered, symlinked, or malformed archive files without staging",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const archiveDir = fx.path.join(fx.root, "..", "refusal-archives");
+          NodeFS.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+
+          // 1. Parent pre-dispatch bounds refuse before spawning any child.
+          let preSpawns = 0;
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const overCapPublish = yield* Effect.flip(
+              worker.publishArchive(fx.proof("over-cap"), ABSENT, OP_1, {
+                directory: archiveDir,
+                fileName: "big.t3sa",
+                sha256: sha256Digest("x"),
+                byteLength: SKILL_TREE_ARCHIVE_MAX_BYTES + 1,
+              }),
+            );
+            assert.deepStrictEqual(
+              { reason: overCapPublish.reason, unsent: overCapPublish.unsent },
+              { reason: "message-too-large", unsent: true },
+            );
+
+            const overCapCapture = yield* Effect.flip(
+              worker.captureTree(
+                fx.proof("over-cap-capture"),
+                { directory: archiveDir, fileName: "out.t3sa" },
+                { maxArchiveBytes: SKILL_TREE_ARCHIVE_MAX_BYTES + 1 },
+              ),
+            );
+            assert.deepStrictEqual(
+              { reason: overCapCapture.reason, unsent: overCapCapture.unsent },
+              { reason: "message-too-large", unsent: true },
+            );
+
+            const longDirErr = yield* Effect.flip(
+              worker.captureTree(fx.proof("long-dir"), {
+                directory: `/${"a".repeat(4_100)}`,
+                fileName: "out.t3sa",
+              }),
+            );
+            assert.deepStrictEqual(
+              { reason: longDirErr.reason, unsent: longDirErr.unsent },
+              { reason: "message-too-large", unsent: true },
+            );
+
+            for (const badFileName of ["", ".", "..", "../escape", "a/b", "x".repeat(256)]) {
+              const badNameErr = yield* Effect.flip(
+                worker.captureTree(fx.proof("bad-name"), {
+                  directory: archiveDir,
+                  fileName: badFileName,
+                }),
+              );
+              assert.deepStrictEqual(
+                { reason: badNameErr.reason, unsent: badNameErr.unsent },
+                { reason: "invalid-job", unsent: true },
+              );
+            }
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              onEvent: (event) => {
+                if (event.type === "spawn") preSpawns += 1;
+              },
+            }),
+          );
+          assert.strictEqual(preSpawns, 0);
+
+          // 2. Real worker refusals: too-large capture leaves no file, existing dest refused,
+          // symlinked dir/file refused, tampered/wrong-size/malformed archive refused before staging.
+          const sourceDir = fx.path.join(fx.parent, "src-skill");
+          NodeFS.mkdirSync(sourceDir);
+          NodeFS.writeFileSync(fx.path.join(sourceDir, "SKILL.md"), "hello world");
+
+          const workerScope = yield* Scope.make();
+          const workerContext = yield* Layer.buildWithScope(Layer.fresh(Worker.layer), workerScope);
+          const worker = Context.get(workerContext, Worker.SkillMutationWorker);
+
+          yield* Effect.gen(function* () {
+            // Over cap -> too-large and NO file created.
+            const tooLarge = yield* worker.captureTree(
+              fx.proof("src-skill"),
+              { directory: archiveDir, fileName: "never-created.t3sa" },
+              { maxArchiveBytes: 35 },
+            );
+            assert.strictEqual(tooLarge.kind, "too-large");
+            assert.isFalse(NodeFS.existsSync(fx.path.join(archiveDir, "never-created.t3sa")));
+
+            // Existing destination file -> conflict, existing bytes untouched.
+            const existingPath = fx.path.join(archiveDir, "existing.t3sa");
+            NodeFS.writeFileSync(existingPath, "keep-me");
+            const existingErr = yield* Effect.flip(
+              worker.captureTree(fx.proof("src-skill"), {
+                directory: archiveDir,
+                fileName: "existing.t3sa",
+              }),
+            );
+            assert.strictEqual(existingErr.reason, "conflict");
+            assert.strictEqual(NodeFS.readFileSync(existingPath, "utf8"), "keep-me");
+
+            // Symlinked destination directory -> conflict, no file written through symlink.
+            const realTargetDir = fx.path.join(fx.root, "..", "symlink-target-dir");
+            const symlinkDir = fx.path.join(fx.root, "..", "symlink-archive-dir");
+            NodeFS.mkdirSync(realTargetDir, { mode: 0o700 });
+            NodeFS.symlinkSync(realTargetDir, symlinkDir);
+            const symlinkDirErr = yield* Effect.flip(
+              worker.captureTree(fx.proof("src-skill"), {
+                directory: symlinkDir,
+                fileName: "out.t3sa",
+              }),
+            );
+            assert.strictEqual(symlinkDirErr.reason, "conflict");
+            assert.deepStrictEqual(NodeFS.readdirSync(realTargetDir), []);
+
+            // Valid capture for publishArchive refusal checks.
+            const validCaptured = yield* worker.captureTree(fx.proof("src-skill"), {
+              directory: archiveDir,
+              fileName: "valid.t3sa",
+            });
+            assert.strictEqual(validCaptured.kind, "captured");
+            if (validCaptured.kind !== "captured") return;
+
+            // Missing archive file -> conflict, nothing staged.
+            const missingErr = yield* Effect.flip(
+              worker.publishArchive(fx.proof("dest-missing"), ABSENT, OP_1, {
+                directory: archiveDir,
+                fileName: "does-not-exist.t3sa",
+                sha256: validCaptured.archive.sha256,
+                byteLength: validCaptured.archive.byteLength,
+              }),
+            );
+            assert.strictEqual(missingErr.reason, "conflict");
+            assert.deepStrictEqual(NodeFS.readdirSync(fx.root), [".agents"]);
+
+            // Wrong byteLength -> conflict, nothing staged.
+            const wrongSizeErr = yield* Effect.flip(
+              worker.publishArchive(fx.proof("dest-size"), ABSENT, OP_1, {
+                directory: archiveDir,
+                fileName: "valid.t3sa",
+                sha256: validCaptured.archive.sha256,
+                byteLength: validCaptured.archive.byteLength - 1,
+              }),
+            );
+            assert.strictEqual(wrongSizeErr.reason, "conflict");
+            assert.deepStrictEqual(NodeFS.readdirSync(fx.root), [".agents"]);
+
+            // Tampered sha256 -> conflict, nothing staged.
+            const tamperedErr = yield* Effect.flip(
+              worker.publishArchive(fx.proof("dest-sha"), ABSENT, OP_1, {
+                directory: archiveDir,
+                fileName: "valid.t3sa",
+                sha256: sha256Digest("wrong-archive-bytes"),
+                byteLength: validCaptured.archive.byteLength,
+              }),
+            );
+            assert.strictEqual(tamperedErr.reason, "conflict");
+            assert.deepStrictEqual(NodeFS.readdirSync(fx.root), [".agents"]);
+
+            // Symlinked archive file -> conflict (O_NOFOLLOW), nothing staged.
+            const linkedFile = fx.path.join(archiveDir, "linked.t3sa");
+            NodeFS.symlinkSync(fx.path.join(archiveDir, "valid.t3sa"), linkedFile);
+            const symlinkFileErr = yield* Effect.flip(
+              worker.publishArchive(fx.proof("dest-symlink"), ABSENT, OP_1, {
+                directory: archiveDir,
+                fileName: "linked.t3sa",
+                sha256: validCaptured.archive.sha256,
+                byteLength: validCaptured.archive.byteLength,
+              }),
+            );
+            assert.strictEqual(symlinkFileErr.reason, "conflict");
+            assert.deepStrictEqual(NodeFS.readdirSync(fx.root), [".agents"]);
+
+            // Malformed archive bytes with matching valid sha256 & byteLength -> conflict, nothing staged.
+            const malformedBytes = Buffer.from("NOT-A-VALID-ARCHIVE", "utf8");
+            NodeFS.writeFileSync(fx.path.join(archiveDir, "malformed.t3sa"), malformedBytes);
+            const malformedErr = yield* Effect.flip(
+              worker.publishArchive(fx.proof("dest-malformed"), ABSENT, OP_1, {
+                directory: archiveDir,
+                fileName: "malformed.t3sa",
+                sha256: sha256Digest(malformedBytes),
+                byteLength: malformedBytes.byteLength,
+              }),
+            );
+            assert.strictEqual(malformedErr.reason, "conflict");
+            assert.deepStrictEqual(NodeFS.readdirSync(fx.root), [".agents"]);
+          }).pipe(Effect.ensuring(Scope.close(workerScope, Exit.void)));
+
+          // 3. Direct IPC check proves the child independently enforces archive byteLength bounds.
+          const executable = yield* HostProcess.ExecutablePath;
+          const isExecutable = yield* HostProcess.IsExecutable;
+          const launch = Worker.resolveSkillMutationWorkerLaunch({ executable, isExecutable });
+          const childReply = yield* Effect.promise(
+            () =>
+              new Promise<WorkerMain.SkillMutationWorkerMessage>((resolve, reject) => {
+                const child = NodeChildProcess.spawn(launch.command, [...launch.args], {
+                  cwd: launch.cwd,
+                  env: launch.env,
+                  serialization: "advanced",
+                  stdio: ["ignore", "ignore", "ignore", "ipc"],
+                });
+                child.once("error", reject);
+                child.on("message", (msg: WorkerMain.SkillMutationWorkerMessage) => {
+                  if (msg.type === "ready") {
+                    child.send({
+                      type: "job",
+                      id: 1,
+                      job: {
+                        op: "publishArchive",
+                        proof: fx.proof("direct-over-cap"),
+                        expected: ABSENT,
+                        operationId: OP_1,
+                        archive: {
+                          directory: archiveDir,
+                          fileName: "huge.t3sa",
+                          sha256: sha256Digest("x"),
+                          byteLength: SKILL_TREE_ARCHIVE_MAX_BYTES + 1,
+                        },
+                      },
+                    });
+                  } else if (msg.type === "result") {
+                    child.once("exit", () => resolve(msg));
+                    child.disconnect();
+                  }
+                });
+              }),
+          );
+          assert.strictEqual(childReply.type, "result");
+          if (childReply.type === "result" && !childReply.ok) {
+            assert.strictEqual(childReply.error.reason, "message-too-large");
+          } else {
+            assert.fail("expected message-too-large from child");
+          }
+
+          // 4. Mid-write EIO cleans up the partial archive file, failed capture closes every descriptor,
+          // and captureTree/publishArchive succeed even when umask probe fails.
+          const workerMainUrl = NodeURL.pathToFileURL(
+            NodeURL.fileURLToPath(new URL("./skillMutationWorkerMain.ts", import.meta.url)),
+          ).href;
+          const nativeUrl = NodeURL.pathToFileURL(
+            NodeURL.fileURLToPath(new URL("./skillTreeNative.ts", import.meta.url)),
+          ).href;
+          const leakedMarker = fx.path.join(archiveDir, "leaked.txt");
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            // Failed capture (missing leaf) leaves no file and closes all descriptors.
+            const missingLeafErr = yield* Effect.flip(
+              worker.captureTree(fx.proof("does-not-exist"), {
+                directory: archiveDir,
+                fileName: "missing-leaf.t3sa",
+              }),
+            );
+            assert.strictEqual(missingLeafErr.reason, "conflict");
+            assert.isFalse(NodeFS.existsSync(fx.path.join(archiveDir, "missing-leaf.t3sa")));
+
+            // Mid-write EIO on fail-write.t3sa returns io and unlinks the partial archive file.
+            const writeIoErr = yield* Effect.flip(
+              worker.captureTree(fx.proof("src-skill"), {
+                directory: archiveDir,
+                fileName: "fail-write.t3sa",
+              }),
+            );
+            assert.strictEqual(writeIoErr.reason, "io");
+            assert.isFalse(NodeFS.existsSync(fx.path.join(archiveDir, "fail-write.t3sa")));
+
+            // Normal capture + publishArchive succeed even though readCopyMask threw.
+            const okCap = yield* worker.captureTree(fx.proof("src-skill"), {
+              directory: archiveDir,
+              fileName: "no-umask.t3sa",
+            });
+            assert.strictEqual(okCap.kind, "captured");
+            if (okCap.kind === "captured") {
+              const okPub = yield* worker.publishArchive(fx.proof("no-umask-dest"), ABSENT, OP_3, {
+                directory: archiveDir,
+                fileName: "no-umask.t3sa",
+                sha256: okCap.archive.sha256,
+                byteLength: okCap.archive.byteLength,
+              });
+              assert.strictEqual(okPub.descriptorDigest, okCap.image.descriptorDigest);
+            }
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () => ({
+                command: executable,
+                args: [
+                  "--input-type=module",
+                  "-e",
+                  `
+                  import * as NodeFS from "node:fs";
+                  import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)};
+                  import { openSkillTreeNative, SkillTreeNativeError } from ${JSON.stringify(nativeUrl)};
+                  const openFds = new Set();
+                  let failFd = -1;
+                  process.on("exit", () => {
+                    if (openFds.size > 0) NodeFS.writeFileSync(${JSON.stringify(leakedMarker)}, String(openFds.size));
+                  });
+                  await runSkillMutationWorker({
+                    readCopyMask: () => { throw new Error("umask unavailable"); },
+                    loadNative: (platform, arch) => {
+                      const lib = openSkillTreeNative(platform, arch);
+                      const track = (fd) => { openFds.add(fd); return fd; };
+                      return {
+                        [Symbol.dispose]: () => lib[Symbol.dispose](),
+                        native: {
+                          ...lib.native,
+                          openRoot: (p) => track(lib.native.openRoot(p)),
+                          openDirectory: (d, n) => track(lib.native.openDirectory(d, n)),
+                          openFile: (d, n) => track(lib.native.openFile(d, n)),
+                          create: (d, n, m) => {
+                            const fd = track(lib.native.create(d, n, m));
+                            if (n === "fail-write.t3sa") failFd = fd;
+                            return fd;
+                          },
+                          write: (fd, bytes) => {
+                            if (fd === failFd) {
+                              lib.native.write(fd, bytes.subarray(0, 4));
+                              throw new SkillTreeNativeError({ call: "write", reason: "io", code: "EIO" });
+                            }
+                            return lib.native.write(fd, bytes);
+                          },
+                          close: (fd) => {
+                            openFds.delete(fd);
+                            if (fd === failFd) failFd = -1;
+                            lib.native.close(fd);
+                          },
+                        },
+                      };
+                    },
+                  });
+                  `,
+                ],
+                cwd: "/",
+                env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+              }),
+            }),
+          );
+          assert.isFalse(NodeFS.existsSync(leakedMarker));
+
+          // 5. captureTree exceeding maxReplyBytes settles result-undeliverable.
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const err = yield* Effect.flip(
+              worker.captureTree(fx.proof("src-skill"), {
+                directory: archiveDir,
+                fileName: "undeliverable-cap.t3sa",
+              }),
+            );
+            assert.strictEqual(err.reason, "result-undeliverable");
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () => ({
+                command: executable,
+                args: [
+                  "--input-type=module",
+                  "-e",
+                  `import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)}; await runSkillMutationWorker({ maxReplyBytes: 512 });`,
+                ],
+                cwd: "/",
+                env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+              }),
+            }),
+          );
         }),
       ),
   );

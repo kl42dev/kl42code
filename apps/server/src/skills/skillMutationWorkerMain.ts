@@ -25,11 +25,20 @@ import { prepareCopyProvenance, type CopyProvenanceFileInput } from "./skillCopy
 import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
 import * as Tree from "./SkillMutationTree.ts";
 import {
+  SKILL_TREE_ARCHIVE_HEADER_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_ENTRIES,
+  SKILL_TREE_ARCHIVE_MAX_FILES,
+  SKILL_TREE_ARCHIVE_MAX_SEGMENT_BYTES,
+  SKILL_TREE_ARCHIVE_VERSION,
+} from "./skillTreeArchive.ts";
+import {
   isSkillTreeNativeError,
+  openSkillTreeNative,
   SkillTreeNativeError,
-  type openSkillTreeNative,
+  type SkillTreeNative,
 } from "./skillTreeNative.ts";
-import { SkillTreeObservationError } from "./skillTreeObservation.ts";
+import { holdDescriptor, SkillTreeObservationError } from "./skillTreeObservation.ts";
 
 export const SKILL_WORKER_COMMAND = "__skill-mutation-worker";
 const MAX_PATH = 4_096;
@@ -152,6 +161,31 @@ const CopyLibraryPublishPlanS = Struct({
   source: CopyLibrarySourceS,
 });
 const PublishCopyPlanS = Union([CopyPlanS, CopyLibraryPublishPlanS]);
+const ArchiveFileNameS = Str.check(
+  Schema.makeFilter((name) => {
+    if (
+      name === "" ||
+      name === "." ||
+      name === ".." ||
+      name.includes("/") ||
+      name.includes("\0") ||
+      !name.isWellFormed()
+    ) {
+      return false;
+    }
+    return Buffer.byteLength(name, "utf8") <= SKILL_TREE_ARCHIVE_MAX_SEGMENT_BYTES;
+  }),
+);
+const ArchiveFileDestinationS = Struct({
+  directory: Str.check(Schema.isPattern(/^\/[^\0]*$/u)),
+  fileName: ArchiveFileNameS,
+});
+const ArchiveFileSourceS = Struct({
+  directory: Str.check(Schema.isPattern(/^\/[^\0]*$/u)),
+  fileName: ArchiveFileNameS,
+  sha256: Digest,
+  byteLength: NonNeg,
+});
 const PrepareCopyFailureReasonS = Lits([
   "revision-corrupt",
   "invalid-input",
@@ -178,6 +212,19 @@ const TargetOp = { proof: TargetProofS, operationId: OpId };
 const JobS = Union([
   Struct({ op: Lit("prepareCopy"), input: CopyLibrarySourceS }),
   Struct({ op: Lit("publishCopy"), ...TargetOp, expected: AbsentS, plan: PublishCopyPlanS }),
+  Struct({
+    op: Lit("captureTree"),
+    proof: TargetProofS,
+    destination: ArchiveFileDestinationS,
+    expected: opt(PreS),
+    maxArchiveBytes: opt(NonNeg),
+  }),
+  Struct({
+    op: Lit("publishArchive"),
+    ...TargetOp,
+    expected: AbsentS,
+    archive: ArchiveFileSourceS,
+  }),
   Struct({ op: Lit("observe"), proof: TargetProofS, slot: opt(SlotS) }),
   Struct({ op: Lit("observe"), proof: SetupProofS, slot: RootSlotS }),
   Struct({ op: Lit("quarantine"), ...TargetOp, expected: PreS }),
@@ -226,6 +273,34 @@ const TreeImageS = Struct({
   rawFingerprint: Digest,
   entries: Arr(TreeEntryS),
 });
+const CapturedArchiveSummaryS = Struct({
+  version: Lit(SKILL_TREE_ARCHIVE_VERSION),
+  sha256: Digest,
+  byteLength: Int.check(
+    Schema.isBetween({
+      minimum: SKILL_TREE_ARCHIVE_HEADER_BYTES,
+      maximum: SKILL_TREE_ARCHIVE_MAX_BYTES,
+    }),
+  ),
+  entryCount: Int.check(Schema.isBetween({ minimum: 1, maximum: SKILL_TREE_ARCHIVE_MAX_ENTRIES })),
+  fileCount: Int.check(Schema.isBetween({ minimum: 0, maximum: SKILL_TREE_ARCHIVE_MAX_FILES })),
+  directoryCount: Int.check(
+    Schema.isBetween({ minimum: 1, maximum: SKILL_TREE_ARCHIVE_MAX_ENTRIES }),
+  ),
+});
+const CaptureTreeResultS = Union([
+  Struct({
+    kind: Lit("captured"),
+    image: TreeImageS,
+    archive: CapturedArchiveSummaryS,
+  }),
+  Struct({
+    kind: Lit("too-large"),
+    limitBytes: Int.check(Schema.isBetween({ minimum: 0, maximum: SKILL_TREE_ARCHIVE_MAX_BYTES })),
+    requiredBytes: Pos,
+    path: Str,
+  }),
+]);
 const ObserveResultS = Union([
   AbsentS,
   LinkS,
@@ -248,6 +323,10 @@ type CopyLibraryFileDescriptor = typeof CopyLibraryFileDescriptorS.Type;
 export type CopyLibrarySource = typeof CopyLibrarySourceS.Type;
 export type CopyLibraryPublishPlan = typeof CopyLibraryPublishPlanS.Type;
 export type WorkerPublishCopyPlan = typeof PublishCopyPlanS.Type;
+export type ArchiveFileDestination = typeof ArchiveFileDestinationS.Type;
+export type ArchiveFileSource = typeof ArchiveFileSourceS.Type;
+export type CapturedArchiveSummary = typeof CapturedArchiveSummaryS.Type;
+export type CaptureTreeWorkerResult = typeof CaptureTreeResultS.Type;
 export type PrepareCopyWorkerResult = typeof PrepareCopyResultS.Type;
 export type WorkerRootSlot = typeof RootSlotS.Type;
 export type SkillMutationWorkerJob = Job;
@@ -259,7 +338,8 @@ export type SkillMutationWorkerResult =
   | typeof SetupImageS.Type
   | typeof IdS.Type
   | typeof SetupObservationS.Type
-  | PrepareCopyWorkerResult;
+  | PrepareCopyWorkerResult
+  | CaptureTreeWorkerResult;
 
 const decodeJobS = dec(JobS);
 const decodeEnvS = dec(EnvelopeS);
@@ -267,6 +347,8 @@ const decodeTree = dec(TreeImageS);
 const RESULT_DECODERS = {
   prepareCopy: dec(PrepareCopyResultS),
   publishCopy: decodeTree,
+  captureTree: dec(CaptureTreeResultS),
+  publishArchive: decodeTree,
   quarantine: decodeTree,
   restore: decodeTree,
   observe: dec(ObserveResultS),
@@ -545,6 +627,21 @@ export function decodeWorkerJob(
     (job.op === "removeSetupClaudeAlias" && tooLong(job.expected.target))
   )
     return TOO_LARGE;
+  if (job.op === "captureTree") {
+    if (
+      tooLong(job.destination.directory) ||
+      (job.maxArchiveBytes !== undefined && job.maxArchiveBytes > SKILL_TREE_ARCHIVE_MAX_BYTES)
+    ) {
+      return TOO_LARGE;
+    }
+    return { ok: true, job };
+  }
+  if (job.op === "publishArchive") {
+    if (tooLong(job.archive.directory) || job.archive.byteLength > SKILL_TREE_ARCHIVE_MAX_BYTES) {
+      return TOO_LARGE;
+    }
+    return { ok: true, job };
+  }
   if (job.op !== "publishCopy") return { ok: true, job };
   if ("source" in job.plan) {
     if (
@@ -607,9 +704,116 @@ const send = (message: SkillMutationWorkerMessage, onSent?: () => void) => {
   }
 };
 type ChildJobError = { readonly reason: TreeErr["reason"]; readonly cause?: unknown };
+
+function mapArchiveFileNativeError(error: unknown): ChildJobError {
+  if (isSkillTreeNativeError(error)) {
+    const reason =
+      error.reason === "unsupported" || error.reason === "io" ? error.reason : "conflict";
+    return { reason, cause: error };
+  }
+  return { reason: "io" };
+}
+
+function readVerifiedArchiveFile(
+  loadNative: typeof openSkillTreeNative,
+  source: ArchiveFileSource,
+):
+  | { readonly ok: true; readonly bytes: Uint8Array }
+  | { readonly ok: false; readonly error: ChildJobError } {
+  try {
+    using scope = new DisposableStack();
+    const { native } = scope.use(loadNative(process.platform, process.arch));
+    const dirFd = holdDescriptor(native, native.openRoot(source.directory), scope);
+    const dirStat = native.stat(dirFd);
+    if (dirStat.kind !== "directory") {
+      return { ok: false, error: { reason: "conflict" } };
+    }
+    const fileFd = holdDescriptor(native, native.openFile(dirFd, source.fileName), scope);
+    const fileStat = native.stat(fileFd);
+    if (
+      fileStat.kind !== "file" ||
+      fileStat.dev !== dirStat.dev ||
+      fileStat.size !== BigInt(source.byteLength)
+    ) {
+      return { ok: false, error: { reason: "conflict" } };
+    }
+    // Sentinel byte catches file growth after fstat without trusting the caller's size alone.
+    const buffer = Buffer.allocUnsafe(source.byteLength + 1);
+    let offset = 0;
+    while (offset < buffer.byteLength) {
+      const read = native.read(fileFd, buffer.subarray(offset));
+      if (read === 0) {
+        break;
+      }
+      offset += read;
+    }
+    if (offset !== source.byteLength) {
+      return { ok: false, error: { reason: "conflict" } };
+    }
+    const bytes = buffer.subarray(0, source.byteLength);
+    if (sha256Digest(bytes) !== source.sha256) {
+      return { ok: false, error: { reason: "conflict" } };
+    }
+    return { ok: true, bytes };
+  } catch (caught) {
+    return { ok: false, error: mapArchiveFileNativeError(caught) };
+  }
+}
+
+function writeExclusiveArchiveFile(
+  native: SkillTreeNative,
+  dirFd: number,
+  dirDev: bigint,
+  fileName: string,
+  bytes: Uint8Array,
+): { readonly ok: true } | { readonly ok: false; readonly error: ChildJobError } {
+  let createdIdentity: { readonly dev: bigint; readonly ino: bigint } | null = null;
+  try {
+    {
+      using fileScope = new DisposableStack();
+      const fileFd = holdDescriptor(native, native.create(dirFd, fileName, 0o600), fileScope);
+      const opened = native.stat(fileFd);
+      createdIdentity = { dev: opened.dev, ino: opened.ino };
+      if (opened.kind !== "file" || opened.nlink !== 1 || opened.dev !== dirDev) {
+        throw new SkillTreeNativeError({ call: "fstat", reason: "changed" });
+      }
+      const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let offset = 0; offset < buffer.byteLength;) {
+        const written = native.write(fileFd, buffer.subarray(offset));
+        if (written === 0) {
+          throw new SkillTreeNativeError({ call: "write", reason: "io" });
+        }
+        offset += written;
+      }
+      native.chmod(fileFd, 0o600);
+      native.sync(fileFd);
+    }
+    native.sync(dirFd);
+    return { ok: true };
+  } catch (caught) {
+    if (createdIdentity !== null) {
+      try {
+        const current = native.statAt(dirFd, fileName);
+        if (
+          current?.kind === "file" &&
+          current.dev === createdIdentity.dev &&
+          current.ino === createdIdentity.ino
+        ) {
+          native.unlink(dirFd, fileName, "file");
+          native.sync(dirFd);
+        }
+      } catch {
+        // Preserve the primary write error if cleanup also fails.
+      }
+    }
+    return { ok: false, error: mapArchiveFileNativeError(caught) };
+  }
+}
+
 const runJobInChild = (
   t: TreeSvc,
   j: Job,
+  loadNative: typeof openSkillTreeNative,
 ): Effect.Effect<SkillMutationWorkerResult, ChildJobError> => {
   if (j.op === "prepareCopy") {
     const prepared = prepareCopyFromLibrarySource(j.input);
@@ -627,6 +831,80 @@ const runJobInChild = (
       });
     }
     return t.publishCopy(toT(j.proof), j.expected, j.operationId, j.plan);
+  }
+  if (j.op === "captureTree") {
+    return Effect.acquireUseRelease(
+      Effect.try({
+        try: () => {
+          const scope = new DisposableStack();
+          try {
+            const { native } = scope.use(loadNative(process.platform, process.arch));
+            const dirFd = holdDescriptor(native, native.openRoot(j.destination.directory), scope);
+            const dirStat = native.stat(dirFd);
+            if (dirStat.kind !== "directory") {
+              throw new SkillTreeNativeError({ call: "fstat", reason: "changed" });
+            }
+            if (native.statAt(dirFd, j.destination.fileName) !== null) {
+              throw new SkillTreeNativeError({ call: "openat", reason: "exists" });
+            }
+            return { scope, native, dirFd, dirDev: dirStat.dev };
+          } catch (caught) {
+            scope.dispose();
+            throw caught;
+          }
+        },
+        catch: mapArchiveFileNativeError,
+      }),
+      ({ native, dirFd, dirDev }) =>
+        Effect.gen(function* () {
+          const captured = yield* t.captureTree(toT(j.proof), {
+            ...(j.expected === undefined ? {} : { expected: j.expected }),
+            ...(j.maxArchiveBytes === undefined ? {} : { maxArchiveBytes: j.maxArchiveBytes }),
+          });
+          if (captured.kind === "too-large") {
+            return captured;
+          }
+
+          const written = writeExclusiveArchiveFile(
+            native,
+            dirFd,
+            dirDev,
+            j.destination.fileName,
+            captured.archive.bytes,
+          );
+          if (!written.ok) {
+            return yield* Effect.fail(written.error);
+          }
+
+          return {
+            kind: "captured" as const,
+            image: captured.image,
+            archive: {
+              version: captured.archive.version,
+              sha256: captured.archive.sha256,
+              byteLength: captured.archive.byteLength,
+              entryCount: captured.archive.entryCount,
+              fileCount: captured.archive.fileCount,
+              directoryCount: captured.archive.directoryCount,
+            },
+          };
+        }),
+      ({ scope }) =>
+        Effect.sync(() => {
+          try {
+            scope.dispose();
+          } catch {
+            // Preserve the job's primary outcome if closing the held archive directory fails.
+          }
+        }),
+    );
+  }
+  if (j.op === "publishArchive") {
+    const loaded = readVerifiedArchiveFile(loadNative, j.archive);
+    if (!loaded.ok) {
+      return Effect.fail(loaded.error);
+    }
+    return t.publishArchive(toT(j.proof), j.expected, j.operationId, loaded.bytes);
   }
   if (j.op === "quarantine") return t.quarantine(toT(j.proof), j.expected, j.operationId);
   if (j.op === "restore") return t.restore(toT(j.proof), j.expected, j.operationId, j.quarantined);
@@ -661,6 +939,7 @@ export async function runSkillMutationWorker(options?: {
   if (typeof process.send !== "function") return void (process.exitCode = 1);
   const maxReplyBytes = options?.maxReplyBytes ?? SKILL_WORKER_MAX_REPLY_BYTES;
   const readMask = options?.readCopyMask ?? Tree.readCopyMask;
+  const loadNative = options?.loadNative ?? openSkillTreeNative;
   let maskError: SerErr | undefined;
   let tree: TreeSvc | null = null;
   if (isSupportedWorkerHost(process.platform, process.arch)) {
@@ -704,7 +983,7 @@ export async function runSkillMutationWorker(options?: {
       send({ type: "started", id }, () => {
         // Flush the started frame before synchronous native FFI work blocks this child's event loop.
         setImmediate(() => {
-          const exit = Effect.runSyncExit(runJobInChild(tree, decoded.job));
+          const exit = Effect.runSyncExit(runJobInChild(tree, decoded.job, loadNative));
           inFlight = false;
           if (Exit.isFailure(exit)) {
             const f = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
