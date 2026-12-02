@@ -15533,7 +15533,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               status: "active",
             });
           });
-          const readMessages = querySession.messages.pipe(
+          const consumeMessages = querySession.messages.pipe(
             Stream.runForEach((message) =>
               sdkMessageLock.withPermits(1)(
                 Effect.suspend(() => {
@@ -15747,6 +15747,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 yield* finalizeClosedQuery(context, context.exitCause);
               }),
             ),
+          );
+          let readerStarted = false;
+          const readMessages = Effect.suspend(() => {
+            readerStarted = true;
+            return consumeMessages;
+          }).pipe(
             Effect.ensuring(
               Effect.sync(() => openClaudeLaunchQueries.delete(context)).pipe(
                 Effect.andThen(Deferred.succeed(closed, undefined)),
@@ -15758,12 +15764,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               preparePublication.pipe(
                 Effect.andThen(
                   Effect.gen(function* () {
-                    yield* Ref.set(queryContext, context);
-                    if (context.claudeLaunch !== undefined) openClaudeLaunchQueries.add(context);
                     yield* readMessages.pipe(
                       Effect.interruptible,
                       Effect.forkIn(sessionScope, { startImmediately: true }),
                     );
+                    if (!readerStarted)
+                      return yield* new ProviderAdapter.ProviderAdapterSessionStoppedError({
+                        driver: CLAUDE_PROVIDER,
+                      });
+                    yield* Ref.set(queryContext, context);
+                    if (context.claudeLaunch !== undefined) openClaudeLaunchQueries.add(context);
                     openedQuery = context;
                     if (context.claudeLaunch !== undefined)
                       yield* publishClaudeLaunchBinding(context);

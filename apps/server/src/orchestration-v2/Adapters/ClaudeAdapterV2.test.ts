@@ -3986,6 +3986,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     });
 
   const makeWakeHarnessWithOptions = (options?: {
+    readonly sessionScope?: Scope.Scope;
     readonly close?: (sdkMessages: Queue.Queue<SDKMessage>) => Effect.Effect<void>;
     readonly observeReaderStart?: Effect.Effect<void>;
     readonly interrupt?: Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
@@ -4283,7 +4284,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         },
       });
       const threadId = ThreadId.make("thread-claude-wake");
-      const runtime = yield* adapter.openSession({
+      const openRuntime = adapter.openSession({
         threadId,
         ...(options?.contextPolicyQualification === undefined
           ? {}
@@ -4305,6 +4306,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           : { readThreadContextPolicy: options.readThreadContextPolicy }),
         promptSuggestions: Effect.succeed(options?.promptSuggestions === true),
       });
+      const runtime = yield* options?.sessionScope === undefined
+        ? openRuntime
+        : openRuntime.pipe(Scope.provide(options.sessionScope));
       const providerThread = yield* runtime.ensureThread({
         threadId,
         modelSelection: CLAUDE_TEST_MODEL_SELECTION,
@@ -4577,6 +4581,77 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.deepEqual(harness.offeredQueryIndices, []);
         assert.isUndefined(binding(harness));
       }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each(["ordinary", "qualified"] as const)(
+      "closes an unpublished %s Claude query when its session scope closes",
+      (kind) =>
+        Effect.gen(function* () {
+          const sessionScope = yield* Scope.make();
+          const openedBeforePublication = yield* Deferred.make<void>();
+          const resumePublication = yield* Deferred.make<void>();
+          const pausePublication = Deferred.succeed(openedBeforePublication, undefined).pipe(
+            Effect.andThen(Deferred.await(resumePublication)),
+          );
+          let readerStarted = false;
+          let closeCalls = 0;
+          const harness = yield* makeWakeHarnessWithOptions({
+            sessionScope,
+            observeReaderStart: Effect.sync(() => {
+              readerStarted = true;
+            }),
+            close: (queue) =>
+              Effect.sync(() => {
+                closeCalls += 1;
+              }).pipe(Effect.andThen(Queue.shutdown(queue))),
+            ...(kind === "qualified"
+              ? {
+                  contextPolicyQualification: Effect.succeed(qualification),
+                  readContextPolicy: () =>
+                    pausePublication.pipe(Effect.as(enabled(model, 133_000, 100_000))),
+                }
+              : {
+                  providerFlagSettings: { env: {}, secretEnv: { FIXTURE_CLAUDE_FLAG: "fixture" } },
+                  applyFlagSettings: () => pausePublication,
+                }),
+          });
+          const now = yield* DateTime.now;
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const input = turn(harness, now, 1, desired);
+          const {
+            contextPolicy: _policy,
+            contextPolicyAttachment: _attachment,
+            ...ordinary
+          } = input;
+          const starting = yield* harness.runtime
+            .startTurn(kind === "qualified" ? input : ordinary)
+            .pipe(Effect.result, Effect.forkScoped);
+          yield* Deferred.await(openedBeforePublication);
+          assert.lengthOf(harness.openedQueries, 1);
+          yield* Scope.close(sessionScope, Exit.void);
+          yield* Deferred.succeed(resumePublication, undefined);
+
+          const outcome = yield* Fiber.join(starting);
+          assert.deepEqual(
+            {
+              outcome: outcome._tag,
+              readerStarted,
+              closeCalls,
+              offers: harness.offeredQueryIndices,
+            },
+            { outcome: "Failure", readerStarted: false, closeCalls: 1, offers: [] },
+          );
+          assert(outcome._tag === "Failure");
+          assert.instanceOf(outcome.failure, ProviderAdapter.ProviderAdapterTurnStartError);
+          assert.instanceOf(
+            outcome.failure.cause,
+            ProviderAdapter.ProviderAdapterSessionStoppedError,
+          );
+          assert.isUndefined(binding(harness));
+        }).pipe(Effect.provide(services)),
     );
 
     it.effect("keeps the query reader when Stop races publication of a Claude launch binding", () =>
