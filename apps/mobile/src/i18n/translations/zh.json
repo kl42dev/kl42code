@@ -7579,5 +7579,7 @@
   "1604ad86c03d1caa": "检查此项目的技能、库选择和原生功能。",
   "55979c830c615cd0": "{count, plural, other {{count} 个已置顶技能（已暂停）}}",
   "2f718ebfb7bc65a2": "{count, plural, other {{count} 个活动技能置顶}}",
-  "c6c9cb55eff3cd86": "浏览清单、本地库、Connect 空间和 Harness 置顶覆盖项。"
+  "c6c9cb55eff3cd86": "浏览清单、本地库、Connect 空间和 Harness 置顶覆盖项。",
+  "d06b2d7794cee561": "先前配置的 T3 启动窗口将保留，直到 Claude 重新启动",
+  "20fea5a463e3f5d3": "实际压缩阈值未知"
 }

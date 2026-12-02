@@ -10,6 +10,7 @@ import {
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
+  type ProviderSessionId,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   OrchestrationV2StoredEvent,
@@ -51,6 +52,7 @@ import { planProtectedMailboxSettlement } from "./NotificationMailbox.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ContextRescueStore from "./ContextRescueStore.ts";
+import { matchesContextPolicyAttachment } from "./ContextPolicyAttachment.ts";
 import {
   contextRescueCancellationId,
   contextRescueMarker,
@@ -309,6 +311,19 @@ const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefi
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
   { defaultValue: () => undefined },
 );
+function clearedContextPolicySessionId(
+  event: OrchestrationV2DomainEvent,
+): ProviderSessionId | undefined {
+  if (event.type === "provider-session.detached") return event.payload.providerSessionId;
+  if (
+    event.type === "provider-session.attached" ||
+    (event.type === "provider-session.updated" &&
+      (event.payload.status === "stopped" || event.payload.status === "error"))
+  )
+    return event.payload.id;
+  return undefined;
+}
+
 const OwnedTransaction = Context.Reference<SqlClient.TransactionConnection.Service | undefined>(
   "t3/orchestration-v2/EventSink/OwnedTransaction",
   { defaultValue: () => undefined },
@@ -647,6 +662,12 @@ export interface EventSinkV2Shape {
     readonly throughEpoch?: number;
     readonly occurredAt: DateTime.Utc;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
+  readonly updateClaudeLaunchBinding: (input: {
+    readonly eventId: EventId;
+    readonly threadId: ThreadId;
+    readonly binding: ContextPolicyBinding;
+    readonly occurredAt: DateTime.Utc;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly commitContextRescue: <E>(input: {
     readonly record: ContextRescueRecord;
     readonly expected?: ContextRescueVersionedRecord;
@@ -787,6 +808,19 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const storedClaudeLaunchBindings = yield* sql<{
+      readonly provider_thread_id: ProviderThreadId;
+    }>`
+      SELECT provider_thread_id
+      FROM orchestration_v2_projection_provider_threads
+      WHERE driver = 'claudeAgent'
+        AND json_type(payload_json, '$.contextPolicyBinding.claudeLaunch') IS NOT NULL
+    `.pipe(Effect.orDie);
+    // Absence skips preservation. Presence means read SQLite and decide.
+    const claudeLaunchBindings = new Map<ProviderThreadId, number>(
+      storedClaudeLaunchBindings.map((row) => [row.provider_thread_id, 0]),
+    );
+    let nextClaudeLaunchBindingVersion = 0;
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const rescueStore = yield* ContextRescueStore.ContextRescueStore;
@@ -1179,7 +1213,38 @@ const layerBase: Layer.Layer<
       return { thread, watermark };
     });
 
-    const normalizeEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
+    const recordClaudeLaunchBindings = (events: ReadonlyArray<OrchestrationV2StoredEvent>) => {
+      let evictions: Array<readonly [ProviderThreadId, number]> | undefined;
+      for (const { event } of events) {
+        if (event.type !== "provider-thread.updated") continue;
+        const { id, driver, contextPolicyBinding } = event.payload;
+        if (contextPolicyBinding?.claudeLaunch !== undefined) {
+          if (driver === "claudeAgent") {
+            claudeLaunchBindings.set(id, ++nextClaudeLaunchBindingVersion);
+          }
+          continue;
+        }
+        const version = claudeLaunchBindings.get(id);
+        if (version === undefined) continue;
+        evictions ??= [];
+        evictions.push([id, version]);
+      }
+      const committedEvictions = evictions;
+      return committedEvictions === undefined
+        ? Effect.void
+        : sql.afterCommit(
+            Effect.sync(() => {
+              for (const [id, version] of committedEvictions) {
+                if (claudeLaunchBindings.get(id) === version) claudeLaunchBindings.delete(id);
+              }
+            }),
+          );
+    };
+
+    // The calling write already traces normalization, including streaming event batches.
+    const normalizeEvents = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    ) {
       const runOrdinals = new Map(
         events.flatMap((event) =>
           event.type === "run.created" || event.type === "run.updated"
@@ -1203,12 +1268,21 @@ const layerBase: Layer.Layer<
             {
               readonly binding: ContextPolicyBinding | undefined;
               readonly watermark: ContextPolicyBindingEpoch | undefined;
+              readonly appThreadId: ThreadId | null | undefined;
             }
           >
         | undefined;
-      return Effect.forEach(
+      let retiredClaudeAttachments: Map<ThreadId, Set<ProviderSessionId>> | undefined;
+      return yield* Effect.forEach(
         events,
         (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
+          const clearedSession = clearedContextPolicySessionId(event);
+          if (clearedSession !== undefined) {
+            retiredClaudeAttachments ??= new Map();
+            const retired = retiredClaudeAttachments.get(event.threadId) ?? new Set();
+            retired.add(clearedSession);
+            retiredClaudeAttachments.set(event.threadId, retired);
+          }
           if (event.type === "turn-item.updated") {
             const payload = event.payload;
             return turnItemPositions
@@ -1219,60 +1293,89 @@ const layerBase: Layer.Layer<
               .pipe(Effect.map((normalized) => ({ ...event, payload: normalized })));
           }
           if (event.type === "provider-thread.updated") {
-            const incomingBinding = event.payload.contextPolicyBinding;
-            if (incomingBinding === undefined) {
-              if (boundProviderThreadIds?.has(event.payload.id) !== true) {
-                return Effect.succeed(event);
-              }
-              return Effect.gen(function* () {
-                batchBindingStates ??= new Map();
-                let state = batchBindingStates.get(event.payload.id);
-                if (state === undefined) {
-                  const stored = yield* readStoredProviderThreadBindingState(event.payload.id);
-                  state = {
-                    binding: stored?.thread.contextPolicyBinding,
-                    watermark: stored?.watermark,
-                  };
-                }
-                batchBindingStates.set(event.payload.id, {
-                  binding: undefined,
-                  watermark: event.contextPolicyBindingEpoch ?? state.watermark,
-                });
-                return event;
-              });
+            const { id, appThreadId, contextPolicyBinding } = event.payload;
+            const tracksBatchBinding = boundProviderThreadIds?.has(id) === true;
+            const canPreserveClaudeBinding =
+              event.payload.driver === "claudeAgent" &&
+              claudeLaunchBindings.has(id) &&
+              event.contextPolicyBindingEpoch === undefined &&
+              event.payload.contextRescueRetired !== true &&
+              event.payload.status !== "closed" &&
+              event.payload.status !== "archived" &&
+              event.payload.status !== "error";
+            if (
+              contextPolicyBinding === undefined &&
+              !tracksBatchBinding &&
+              !canPreserveClaudeBinding &&
+              batchBindingStates?.has(id) !== true
+            ) {
+              return Effect.succeed(event);
             }
             return Effect.gen(function* () {
               batchBindingStates ??= new Map();
-              let state = batchBindingStates.get(event.payload.id);
+              let state = batchBindingStates.get(id);
               if (state === undefined) {
-                const stored = yield* readStoredProviderThreadBindingState(event.payload.id);
+                const stored = yield* readStoredProviderThreadBindingState(id);
                 state = {
                   binding: stored?.thread.contextPolicyBinding,
                   watermark: stored?.watermark,
+                  appThreadId: stored?.thread.appThreadId,
                 };
               }
+              const incomingBinding =
+                contextPolicyBinding?.claudeLaunch === undefined ? contextPolicyBinding : undefined;
+              if (
+                canPreserveClaudeBinding &&
+                state.binding?.claudeLaunch !== undefined &&
+                (incomingBinding === undefined ||
+                  (incomingBinding.epoch ?? 0) <= (state.binding.epoch ?? 0)) &&
+                state.appThreadId === appThreadId &&
+                retiredClaudeAttachments
+                  ?.get(event.threadId)
+                  ?.has(state.binding.attachment.providerSessionId) !== true &&
+                matchesContextPolicyAttachment(state.binding.attachment, event.payload)
+              ) {
+                batchBindingStates.set(id, state);
+                return {
+                  ...event,
+                  payload: { ...event.payload, contextPolicyBinding: state.binding },
+                };
+              }
+              const { contextPolicyBinding: _binding, ...withoutBinding } = event.payload;
+              if (incomingBinding === undefined) {
+                batchBindingStates.set(id, {
+                  appThreadId,
+                  binding: undefined,
+                  watermark: event.contextPolicyBindingEpoch ?? state.watermark,
+                });
+                return contextPolicyBinding === undefined
+                  ? event
+                  : { ...event, payload: withoutBinding };
+              }
+              const storedBinding =
+                state.binding?.claudeLaunch === undefined ? state.binding : undefined;
               const incomingEpoch = incomingBinding.epoch ?? 0;
               const storedEpoch = storedEpochForAttachment(
-                state.binding,
+                storedBinding,
                 state.watermark,
                 incomingBinding.attachment,
               );
               if (storedEpoch !== undefined && incomingEpoch < storedEpoch) {
-                const { contextPolicyBinding: _stale, ...rest } = event.payload;
                 const preservedWatermark =
                   state.watermark ??
-                  (state.binding === undefined
+                  (storedBinding === undefined
                     ? undefined
-                    : { attachment: state.binding.attachment, epoch: storedEpoch });
-                batchBindingStates.set(event.payload.id, {
-                  binding: state.binding,
+                    : { attachment: storedBinding.attachment, epoch: storedEpoch });
+                batchBindingStates.set(id, {
+                  appThreadId,
+                  binding: storedBinding,
                   watermark: preservedWatermark,
                 });
                 return {
                   ...event,
                   payload: {
-                    ...rest,
-                    ...(state.binding === undefined ? {} : { contextPolicyBinding: state.binding }),
+                    ...withoutBinding,
+                    ...(storedBinding === undefined ? {} : { contextPolicyBinding: storedBinding }),
                   },
                   ...(preservedWatermark === undefined
                     ? {}
@@ -1283,7 +1386,8 @@ const layerBase: Layer.Layer<
                 attachment: incomingBinding.attachment,
                 epoch: incomingEpoch,
               };
-              batchBindingStates.set(event.payload.id, {
+              batchBindingStates.set(id, {
+                appThreadId,
                 binding: incomingBinding,
                 watermark: nextWatermark,
               });
@@ -1294,7 +1398,7 @@ const layerBase: Layer.Layer<
         },
         { concurrency: 1 },
       );
-    };
+    });
 
     // The enclosing write or commit span already traces this projection bookkeeping.
     const recordProjectedSequence = Effect.fnUntraced(function* (sequence: number) {
@@ -1434,6 +1538,7 @@ const layerBase: Layer.Layer<
         });
         return stored;
       }).pipe(Effect.provideService(ProjectionStore.ProjectionOwnerThreadIds, ownershipThreadIds));
+      yield* recordClaudeLaunchBindings(storedEvents);
       const sequence = storedEvents.at(-1)?.sequence;
       if (sequence !== undefined) {
         const batch = yield* CurrentProviderBatch;
@@ -2046,6 +2151,71 @@ const layerBase: Layer.Layer<
             payload: clearedThread,
           };
           return yield* appendProjectedEvents([event]);
+        }),
+        ({ storedEvents, outcomes, ownershipThreadIds }) =>
+          storedEvents.length === 0
+            ? EMPTY_PUBLICATION
+            : storedEventPublication(storedEvents, outcomes, ownershipThreadIds),
+      );
+      return result.storedEvents;
+    });
+
+    const updateClaudeLaunchBindingEffect = Effect.fn(
+      "orchestrationV2.EventSink.updateClaudeLaunchBinding",
+    )(function* (input: Parameters<EventSinkV2Shape["updateClaudeLaunchBinding"]>[0]) {
+      const { binding, threadId } = input;
+      const { attachment, epoch } = binding;
+      const emptyAppend = { storedEvents: [], outcomes: [], ownershipThreadIds: [] };
+      if (binding.claudeLaunch === undefined || epoch === undefined)
+        return emptyAppend.storedEvents;
+      const result = yield* commitThenPublish(
+        [threadId],
+        Effect.gen(function* () {
+          const state = yield* readStoredProviderThreadBindingState(attachment.providerThreadId);
+          if (state === undefined) return emptyAppend;
+          const { thread, watermark } = state;
+          if (
+            thread.driver !== "claudeAgent" ||
+            thread.appThreadId !== threadId ||
+            thread.contextRescueRetired === true ||
+            !matchesContextPolicyAttachment(attachment, thread)
+          ) {
+            return emptyAppend;
+          }
+          const minimumEpoch = storedEpochForAttachment(
+            thread.contextPolicyBinding,
+            watermark,
+            attachment,
+          );
+          if (
+            (minimumEpoch !== undefined && epoch < minimumEpoch) ||
+            (thread.contextPolicyBinding?.epoch === epoch &&
+              Equal.equals(thread.contextPolicyBinding.attachment, attachment))
+          ) {
+            return emptyAppend;
+          }
+          const attached = yield* sql`
+            SELECT 1
+            FROM orchestration_v2_projection_provider_session_bindings AS bindings
+            JOIN orchestration_v2_projection_provider_sessions AS sessions USING (provider_session_id)
+            WHERE bindings.thread_id = ${threadId}
+              AND bindings.provider_session_id = ${attachment.providerSessionId}
+              AND sessions.status NOT IN ('stopped', 'error')
+          `;
+          if (attached.length === 0) return emptyAppend;
+          return yield* appendProjectedEvents([
+            {
+              id: input.eventId,
+              type: "provider-thread.updated",
+              threadId,
+              driver: thread.driver,
+              providerInstanceId: thread.providerInstanceId,
+              occurredAt: input.occurredAt,
+              preserveActiveProviderThread: true,
+              contextPolicyBindingEpoch: { attachment, epoch },
+              payload: { ...thread, contextPolicyBinding: binding },
+            },
+          ]);
         }),
         ({ storedEvents, outcomes, ownershipThreadIds }) =>
           storedEvents.length === 0
@@ -3813,6 +3983,10 @@ const layerBase: Layer.Layer<
         ),
       invalidateContextPolicyBinding: (input) =>
         invalidateContextPolicyBindingEffect(input).pipe(
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 1, cause })),
+        ),
+      updateClaudeLaunchBinding: (input) =>
+        updateClaudeLaunchBindingEffect(input).pipe(
           Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 1, cause })),
         ),
       commitContextRescue: (input) =>

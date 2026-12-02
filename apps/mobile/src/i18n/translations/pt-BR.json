@@ -7588,5 +7588,7 @@
   "1604ad86c03d1caa": "Inspecione skills, seleções da Biblioteca e recursos nativos deste projeto.",
   "55979c830c615cd0": "{count, plural, one {{count} skill fixado (pausado)} other {{count} skills fixados (pausados)}}",
   "2f718ebfb7bc65a2": "{count, plural, one {{count} fixação de skill ativa} other {{count} fixações de skill ativas}}",
-  "c6c9cb55eff3cd86": "Explore inventário, Biblioteca local, espaços Connect e substituições de fixação de harness."
+  "c6c9cb55eff3cd86": "Explore inventário, Biblioteca local, espaços Connect e substituições de fixação de harness.",
+  "d06b2d7794cee561": "Uma janela de inicialização anterior do T3 permanece configurada até que o Claude seja reaberto",
+  "20fea5a463e3f5d3": "Limite de compactação efetivo desconhecido"
 }

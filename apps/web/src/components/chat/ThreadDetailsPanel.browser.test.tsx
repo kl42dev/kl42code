@@ -90,6 +90,7 @@ import { PopoverCreateHandle } from "../ui/popover";
 import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
+import { ThreadDetailsContext } from "./ThreadDetailsUsage";
 
 const threadRef: ScopedThreadRef = {
   environmentId: EnvironmentId.make("environment"),
@@ -215,6 +216,34 @@ it("shows a linked pull request in a folder that is not a git repository", async
   await expect.element(page.getByRole("region", { name: "Workspace" })).toBeVisible();
   await expect.element(page.getByText("#27513")).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Initialize Git" })).toBeVisible();
+});
+
+it("keeps the previous estimate off the thread details meter when its live window is unknown", async () => {
+  await using screen = await render(
+    <ThreadDetailsContext
+      usage={{
+        usedTokens: 50_000,
+        maxTokens: 200_000,
+        usedPercentage: 25,
+        remainingTokens: 150_000,
+        remainingPercentage: 75,
+        updatedAt: "2026-01-01T00:00:00Z",
+        autoCompactThreshold: 167_000,
+        claudeLaunch: {
+          launch: { state: "retained", modelSelection: null, thresholdTokens: null },
+          thresholdTokens: null,
+        },
+      }}
+    />,
+  );
+  await screen.getByLabelText("Context: 25% used").hover();
+  await expect
+    .element(page.getByText("Effective compaction threshold unknown", { exact: false }))
+    .toBeVisible();
+  await expect
+    .element(page.getByText("Compacts automatically at about", { exact: false }))
+    .not.toBeInTheDocument();
+  expect(screen.container.querySelector('span[style*="83.5%"]')).toBeNull();
 });
 
 it("offers no Initialize Git before the server config says where No project lives", async () => {

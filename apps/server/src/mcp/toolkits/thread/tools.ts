@@ -190,6 +190,7 @@ const ThreadContextPolicyState = Schema.Struct({
   editable: Schema.Boolean,
   effectiveStatus: ThreadContextPolicyEffectiveStatus,
   previousApplied: ContextPolicyBinding.fields.previousApplied,
+  claudeLaunch: ContextPolicyBinding.fields.claudeLaunch,
   observedAutoCompactThreshold: Schema.NullOr(PositiveInt),
   activeProviderInstanceId: Schema.optionalKey(ProviderInstanceId),
   activeModelSelection: Schema.optionalKey(ModelSelection),

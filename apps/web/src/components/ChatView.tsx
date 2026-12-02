@@ -2,6 +2,7 @@ import {
   agentPanelCompactionBlocked,
   agentPanelMatchesSelection,
 } from "@t3tools/client-runtime/state/threads";
+import { selectClaudeLaunchPolicy } from "@t3tools/shared/claudeLaunchPolicy";
 import { getSidebarMode } from "../hooks/useChatMode";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -1654,6 +1655,15 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadLiveTokenUsage,
     activeProviderThread,
   );
+  const claudeLaunch =
+    serverProjection === null
+      ? undefined
+      : selectClaudeLaunchPolicy({
+          providerThread: activeProviderThread,
+          thread: serverProjection.thread,
+          effectiveContextPolicy: serverProjection.effectiveContextPolicy,
+          evidenceCurrent: threadSynchronized,
+        });
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(serverProjection);
   const activeWorkStartedAt =
     deriveActiveWorkStartedAt(activeActivityRun, activeRuntime, localDispatchStartedAt) ??
@@ -4493,7 +4503,10 @@ export default function ChatView(props: ChatViewProps) {
                     model: activeUsageModel,
                     providers: providerStatuses,
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
-                    contextWindow: activeContextWindow,
+                    contextWindow:
+                      activeContextWindow === null || claudeLaunch === undefined
+                        ? activeContextWindow
+                        : { ...activeContextWindow, claudeLaunch },
                   }}
                 />
 

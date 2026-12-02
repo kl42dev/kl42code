@@ -313,6 +313,36 @@ export interface PresentedContextPolicy {
   readonly cannotEditNote: string | null;
 }
 
+export function formatAppliedCompactionThreshold(
+  thresholdTokens: number,
+  locale: string,
+  resolve: MFunctionType,
+): string {
+  return resolve(
+    msg("Applied compaction threshold ({tokens} tokens)", {
+      tokens: formatCount(thresholdTokens, locale),
+    }),
+  );
+}
+
+export function presentClaudeLaunchNote(
+  launch: NonNullable<AgentPanelContextPolicy["claudeLaunch"]>,
+  locale: string,
+  resolve: MFunctionType,
+): string | null {
+  if (launch.state !== "retained") return null;
+  return [
+    resolve(msg("An earlier T3 launch window remains configured until Claude reopens")),
+    launch.thresholdTokens === null
+      ? resolve(msg("Effective compaction threshold unknown"))
+      : resolve(
+          msg("Current session still compacts at {at} tokens.", {
+            at: formatCount(launch.thresholdTokens, locale),
+          }),
+        ),
+  ].join(" · ");
+}
+
 export function presentContextPolicy(
   policy: AgentPanelContextPolicy,
   locale: string,
@@ -393,6 +423,11 @@ export function presentContextPolicy(
               }),
             );
     }
+  }
+  if (policy.claudeLaunch?.state === "retained") {
+    badgeLabel = resolve(msg("Saved, not applied"));
+    badgeTone = "warning";
+    activeAppliedNote = presentClaudeLaunchNote(policy.claudeLaunch, locale, resolve);
   }
 
   const timingNote =
@@ -489,7 +524,7 @@ function formatMeterMarkerLabel(
     case "observed":
       return resolve(msg("Provider auto-compaction estimate (~{tokens} tokens)", { tokens }));
     case "applied":
-      return resolve(msg("Applied compaction threshold ({tokens} tokens)", { tokens }));
+      return formatAppliedCompactionThreshold(marker.tokens, locale, resolve);
     case "appliedBackground":
       return resolve(msg("Applied background compaction threshold ({tokens} tokens)", { tokens }));
   }
@@ -597,7 +632,9 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
         ]),
   ];
 
-  const threshold = context.showObservedAutoCompactEstimate ? context.autoCompactThreshold : null;
+  const threshold =
+    context.claudeLaunch?.thresholdTokens ??
+    (context.showObservedAutoCompactEstimate ? context.autoCompactThreshold : null);
   const contextRows = [
     {
       id: "window",
@@ -618,8 +655,14 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
       : [
           {
             id: "threshold",
-            label: resolve(msg("Provider auto-compaction estimate")),
-            value: resolve(msg("About {tokens} tokens", { tokens: formatNumber(threshold) })),
+            label:
+              context.claudeLaunch === undefined
+                ? resolve(msg("Provider auto-compaction estimate"))
+                : resolve(msg("Context compaction")),
+            value:
+              context.claudeLaunch === undefined
+                ? resolve(msg("About {tokens} tokens", { tokens: formatNumber(threshold) }))
+                : formatAppliedCompactionThreshold(threshold, locale, resolve),
           },
         ]),
     {

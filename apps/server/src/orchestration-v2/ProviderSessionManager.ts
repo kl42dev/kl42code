@@ -568,13 +568,27 @@ function providerThreadLoadKey(input: {
       ? undefined
       : (input.runtime.normalizeThreadLoadModelSelection?.(input.modelSelection) ??
         input.modelSelection);
+  return makeProviderThreadLoadKey(input.providerThread, {
+    modelSelection,
+    runtimePolicy: input.runtimePolicy,
+  });
+}
+
+function makeProviderThreadLoadKey(
+  providerThread: OrchestrationV2ProviderThread,
+  loadOptions: {
+    readonly modelSelection: ModelSelection | undefined;
+    readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined;
+  },
+) {
   return {
     cacheKey: JSON.stringify({
-      providerThread: providerThreadRuntimeKey(input.providerThread),
-      modelSelection: modelSelection ?? null,
-      runtimePolicy: input.runtimePolicy ?? null,
+      providerThread: providerThreadRuntimeKey(providerThread),
+      modelSelection: loadOptions.modelSelection ?? null,
+      runtimePolicy: loadOptions.runtimePolicy ?? null,
     }),
-    nativeThreadId: input.providerThread.nativeThreadRef?.nativeId ?? undefined,
+    nativeThreadId: providerThread.nativeThreadRef?.nativeId ?? undefined,
+    loadOptions,
   };
 }
 
@@ -2195,27 +2209,48 @@ export const layerWithOptions = (
         });
 
       /** Pass the setting read before a native load; cache hits keep the earlier record. */
-      const markProviderThreadLoaded = (input: {
-        readonly providerSessionId: ProviderSessionId;
-        readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
-        readonly threadId: ThreadId;
-        readonly providerThreadKey: ReturnType<typeof providerThreadLoadKey>;
-        readonly providerThreadId: ProviderThreadId;
-        readonly cwd: string | null | undefined;
-        readonly linkedEnvironments: boolean | null | undefined;
-        readonly observedThrough: number;
-      }) =>
+      const markProviderThreadLoaded = (
+        input: {
+          readonly providerSessionId: ProviderSessionId;
+          readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+          readonly threadId: ThreadId;
+          readonly providerThreadId: ProviderThreadId;
+          readonly linkedEnvironments: boolean | null | undefined;
+          readonly observedThrough: number;
+        } & (
+          | {
+              readonly providerThreadKey: ReturnType<typeof providerThreadLoadKey>;
+              readonly cwd: string | null | undefined;
+            }
+          | {
+              readonly clearedProviderThread: OrchestrationV2ProviderThread;
+              readonly replacingNativeThreadId: string;
+            }
+        ),
+      ) =>
         Ref.update(sessions, (current) => {
           const key = sessionKey(input.providerSessionId);
           const entry = current.get(key);
           if (entry?.runtime !== input.runtime || !entry.attachedThreadIds.has(input.threadId)) {
             return current;
           }
+          const loaded = entry.loadedProviderThreadKeyByThread.get(input.threadId);
+          let providerThreadKey: ReturnType<typeof providerThreadLoadKey>;
+          let cwd: string | null | undefined;
+          if ("providerThreadKey" in input) {
+            providerThreadKey = input.providerThreadKey;
+            cwd = input.cwd;
+          } else {
+            if (loaded?.nativeThreadId !== input.replacingNativeThreadId) return current;
+            providerThreadKey = makeProviderThreadLoadKey(
+              input.clearedProviderThread,
+              loaded.loadOptions,
+            );
+            cwd = loaded.loadOptions.runtimePolicy?.cwd;
+          }
+          const loadChanged = loaded?.cacheKey !== providerThreadKey.cacheKey;
           const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
-          const loadChanged =
-            loadedProviderThreadKeyByThread.get(input.threadId)?.cacheKey !==
-            input.providerThreadKey.cacheKey;
-          loadedProviderThreadKeyByThread.set(input.threadId, input.providerThreadKey);
+          loadedProviderThreadKeyByThread.set(input.threadId, providerThreadKey);
           const linkedEnvironmentsByThread = new Map(entry.linkedEnvironmentsByThread);
           if (
             input.linkedEnvironments !== undefined &&
@@ -2256,9 +2291,9 @@ export const layerWithOptions = (
                       ? previousTools.incarnation
                       : ++toolsIncarnation,
                   loaded: {
-                    key: input.providerThreadKey.cacheKey,
+                    key: providerThreadKey.cacheKey,
                     providerThreadId: input.providerThreadId,
-                    cwd: input.cwd,
+                    cwd,
                   },
                   // The bearer can survive a native replacement, so its old lists cannot prove the new catalog.
                   catalogMayBeShared:
@@ -3542,6 +3577,25 @@ export const layerWithOptions = (
         projectionStore,
         eventSink,
         idAllocator,
+        onClearCommitted: Effect.fn("ProviderSessionManager.advanceClearedNativeIdentity")(
+          function* (
+            entry: LiveSessionEntry,
+            threadId: ThreadId,
+            previousNativeThreadId: string,
+            providerThread: OrchestrationV2ProviderThread,
+          ) {
+            yield* markProviderThreadLoaded({
+              providerSessionId: entry.runtime.providerSessionId,
+              runtime: entry.runtime,
+              threadId,
+              clearedProviderThread: providerThread,
+              providerThreadId: providerThread.id,
+              linkedEnvironments: undefined,
+              observedThrough: toolObservationSequence,
+              replacingNativeThreadId: previousNativeThreadId,
+            });
+          },
+        ),
       });
 
       const makeRetryStallWatch = (entry: LiveSessionEntry) => {
@@ -3808,8 +3862,9 @@ export const layerWithOptions = (
                 : Effect.void;
             // Metadata can change while idle without extending the runtime's lifetime.
             const metadataOnly =
-              event.type === "provider_session.updated" &&
-              event.providerSession.status === lastSessionStatus;
+              event.type === "context_policy_binding.updated" ||
+              (event.type === "provider_session.updated" &&
+                event.providerSession.status === lastSessionStatus);
             if (event.type === "provider_session.updated") {
               lastSessionStatus = event.providerSession.status;
               if (lastSessionStatus === "stopped") stoppedByProvider = true;
@@ -3902,12 +3957,68 @@ export const layerWithOptions = (
                   // Native review choices can replace an idle session without a run subscriber.
                   if (
                     event.type === "provider_thread.updated" &&
+                    event.clearedFromNativeThreadId !== undefined
+                  ) {
+                    yield* persistIdleNativeIdentity(entry, event).pipe(
+                      entry.requestEventPermit.withPermits(1),
+                    );
+                    return;
+                  }
+                  if (
+                    event.type === "provider_thread.updated" &&
                     event.sessionScoped !== true &&
                     (yield* persistIdleNativeIdentity(entry, event).pipe(
                       entry.requestEventPermit.withPermits(1),
                     ))
                   )
                     return;
+                  if (event.type === "context_policy_binding.updated") {
+                    const update = event;
+                    yield* Effect.gen(function* () {
+                      const { attachment } = update.binding;
+                      const current = (yield* Ref.get(sessions)).get(
+                        sessionKey(entry.runtime.providerSessionId),
+                      );
+                      const loadedNativeId = current?.loadedProviderThreadKeyByThread.get(
+                        update.threadId,
+                      )?.nativeThreadId;
+                      if (
+                        entry.runtime.driver !== "claudeAgent" ||
+                        update.driver !== "claudeAgent" ||
+                        update.binding.claudeLaunch === undefined ||
+                        current?.runtime !== entry.runtime ||
+                        !current.attachedThreadIds.has(update.threadId) ||
+                        attachment.providerSessionId !== entry.runtime.providerSessionId ||
+                        attachment.generation !== entry.continuationGeneration ||
+                        (loadedNativeId !== undefined &&
+                          loadedNativeId !== attachment.nativeThreadId &&
+                          loadedNativeId !== update.sourceNativeThreadId)
+                      ) {
+                        return;
+                      }
+                      yield* eventSink.updateClaudeLaunchBinding({
+                        eventId: yield* idAllocator.allocate.event({
+                          threadId: update.threadId,
+                          providerSessionId: entry.runtime.providerSessionId,
+                        }),
+                        threadId: update.threadId,
+                        binding: update.binding,
+                        occurredAt: yield* DateTime.now,
+                      });
+                    }).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderAdapter.ProviderAdapterEventStreamError({
+                            driver: entry.runtime.driver,
+                            providerSessionId: entry.runtime.providerSessionId,
+                            raisedByT3: true,
+                            cause,
+                          }),
+                      ),
+                      entry.requestEventPermit.withPermits(1),
+                    );
+                    return;
+                  }
                   // Binding invalidations clear only the stored binding and fence pre-invalidation writes.
                   if (event.type === "context_policy_binding.invalidated") {
                     const invalidation = event;

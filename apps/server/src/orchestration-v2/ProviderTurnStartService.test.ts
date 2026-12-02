@@ -525,6 +525,7 @@ function makeLocalCommandHarness(input: {
     readonly acceptedResume?: boolean;
     readonly restartedResume?: boolean;
     readonly nativeForkFrom?: "idle" | "busy";
+    readonly sourceClaudeLaunchHeld?: boolean;
     readonly sourceBoundary?: "native" | "synthetic";
     readonly sourceRolledBack?: boolean;
     readonly switchedProvider?: boolean;
@@ -569,7 +570,11 @@ function makeLocalCommandHarness(input: {
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
     driver: ProviderDriverKind.make(
-      input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode"),
+      input.sideChat?.sourceClaudeLaunchHeld !== undefined
+        ? "claudeAgent"
+        : input.nativeGoals === undefined
+          ? "codex"
+          : (input.goalDriver ?? "opencode"),
     ),
     providerInstanceId: newInstanceId,
     providerSessionId: input.missingProviderSession === true ? null : providerSessionId,
@@ -713,11 +718,15 @@ function makeLocalCommandHarness(input: {
     updatedAt: now,
   };
   const parentThreadId = ThreadId.make("side-chat-parent");
+  const parentSessionId = ProviderSessionId.make("side-chat-parent-session");
   const parentRunId = RunId.make("side-chat-parent-run");
   const parentProviderThread = {
     ...providerThread,
     id: ProviderThreadId.make("side-chat-parent-provider-thread"),
     appThreadId: parentThreadId,
+    ...(input.sideChat?.sourceClaudeLaunchHeld === undefined
+      ? {}
+      : { providerSessionId: parentSessionId }),
     nativeThreadRef: {
       driver: providerThread.driver,
       nativeId: "side-chat-parent-native",
@@ -1186,6 +1195,19 @@ function makeLocalCommandHarness(input: {
   const forkThread = vi.fn<ProviderAdapter.ProviderAdapterV2SessionRuntime["forkThread"]>(() =>
     Effect.succeed(sideChatThread),
   );
+  const holdsClaudeLaunchWindow = vi.fn(() =>
+    Effect.succeed(input.sideChat?.sourceClaudeLaunchHeld === true),
+  );
+  const peek = vi.fn((id: ProviderSessionId) =>
+    Effect.succeed(
+      id === parentSessionId
+        ? Option.some({
+            driver: providerThread.driver,
+            holdsClaudeLaunchWindow,
+          } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime)
+        : Option.none(),
+    ),
+  );
   const sideChatSession = {
     driver: providerThread.driver,
     providerSession,
@@ -1411,6 +1433,7 @@ function makeLocalCommandHarness(input: {
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           ...noExactWork,
           open,
+          peek,
           get: () =>
             Effect.succeed(
               input.previousTurn?.liveSession === false
@@ -1457,6 +1480,8 @@ function makeLocalCommandHarness(input: {
     startRootRun,
     startTurn,
     forkThread,
+    peek,
+    holdsClaudeLaunchWindow,
     prepareProviderHandoff,
     interruptTurn,
     tryHandlePromptCommand,
@@ -2582,6 +2607,24 @@ effectIt.effect.each(
       );
       if (nativeGoals)
         expect(harness.startTurn.mock.calls[0]?.[0].message.text).toBe("/goal all tests pass");
+    }),
+);
+
+effectIt.effect.each([false, true])(
+  "probes the source Claude query before forking from a separate target runtime (held=%s)",
+  (held) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue from the selected turn",
+        sideChat: { contextRun: "current", nativeForkFrom: "idle", sourceClaudeLaunchHeld: held },
+      });
+      yield* harness.start;
+      expect(harness.peek).toHaveBeenCalledWith("side-chat-parent-session");
+      expect(harness.holdsClaudeLaunchWindow).toHaveBeenCalledWith("side-chat-parent-native");
+      expect(harness.forkThread).toHaveBeenCalledTimes(held ? 0 : 1);
+      expect(harness.projection().contextTransfers).toMatchObject([
+        { id: "side-chat-fork", status: held ? "resolved_portable" : "consumed" },
+      ]);
     }),
 );
 

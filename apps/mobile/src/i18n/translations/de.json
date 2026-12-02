@@ -7594,5 +7594,7 @@
   "1604ad86c03d1caa": "Skills, Bibliotheksauswahlen und native Funktionen dieses Projekts prüfen.",
   "55979c830c615cd0": "{count, plural, one {{count} angehefteter Skill (pausiert)} other {{count} angeheftete Skills (pausiert)}}",
   "2f718ebfb7bc65a2": "{count, plural, one {{count} aktiver Skill-Pin} other {{count} aktive Skill-Pins}}",
-  "c6c9cb55eff3cd86": "Bestand, lokale Bibliothek, Connect-Bereiche und Harness-Pin-Überschreibungen durchsuchen."
+  "c6c9cb55eff3cd86": "Bestand, lokale Bibliothek, Connect-Bereiche und Harness-Pin-Überschreibungen durchsuchen.",
+  "d06b2d7794cee561": "Ein früheres T3-Startfenster bleibt konfiguriert, bis Claude neu geöffnet wird",
+  "20fea5a463e3f5d3": "Effektive Komprimierungsschwelle unbekannt"
 }

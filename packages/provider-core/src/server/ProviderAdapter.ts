@@ -6,6 +6,7 @@ import {
   ChatAttachment,
   ChatAttachmentId,
   ContextPolicyAttachment,
+  ContextPolicyBinding,
   type ContextPolicyCapability,
   type ContextPolicySnapshot,
   type ContextRescueMethod,
@@ -196,6 +197,8 @@ const NormalizedProviderEvent = Schema.Union([
     pendingBackgroundWork: Schema.optional(Schema.Boolean),
     /** Persist idle background snapshots before a run subscriber exists. */
     sessionScoped: Schema.optional(Schema.Boolean),
+    /** A live Claude process can report a fresh native session after /clear. */
+    clearedFromNativeThreadId: Schema.optionalKey(Schema.String),
     retainedNativeTurnIds: Schema.optional(Schema.Array(Schema.String)),
   }),
   /** Invalidate only the stored binding on this attachment and fence earlier snapshots. */
@@ -205,6 +208,14 @@ const NormalizedProviderEvent = Schema.Union([
     threadId: ThreadId,
     attachment: ContextPolicyAttachment,
     throughEpoch: Schema.optionalKey(PositiveInt),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("context_policy_binding.updated"),
+    driver: ProviderDriverKind,
+    threadId: ThreadId,
+    binding: ContextPolicyBinding,
+    // Claude may keep the same process after /clear changes the native session.
+    sourceNativeThreadId: Schema.optionalKey(Schema.String),
   }),
   Schema.Struct({
     type: Schema.Literal("provider_turn.updated"),
@@ -1275,6 +1286,7 @@ export interface ProviderAdapterV2SessionRuntime {
     target: Pick<ProviderAdapterV2PiDurableUnit, "threadId" | "runId" | "attemptId">,
   ) => Effect.Effect<ProviderAdapterV2EventSubscription>;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+  readonly holdsClaudeLaunchWindow?: (nativeThreadId: string) => Effect.Effect<boolean>;
   /** Root-subscription probe; replacement checks opt in to subagents owned by the live process. */
   readonly hasPendingBackgroundWorkForThread?: (
     providerThread: OrchestrationV2ProviderThread,

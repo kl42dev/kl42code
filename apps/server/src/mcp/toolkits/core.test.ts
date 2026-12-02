@@ -3633,9 +3633,9 @@ it.effect(
   },
 );
 
-it.effect(
-  "t3_thread_configure preserves active observedAutoCompactThreshold when a retired provider thread reports newer usage",
-  () => {
+it.effect.each(["codex", "claudeAgent"] as const)(
+  "t3_thread_configure reads the active compaction threshold from the current %s query",
+  (kind) => {
     const activeInstanceId = ProviderInstanceId.make("native-p3-1-active");
     const retiredInstanceId = ProviderInstanceId.make("native-p3-1-retired");
     const cap: ContextPolicyCapability = {
@@ -3651,6 +3651,7 @@ it.effect(
     const activePtId = ProviderThreadId.make("pt:p3-1-active");
     const retiredPtId = ProviderThreadId.make("pt:p3-1-retired");
     const sessionId = ProviderSessionId.make("ps:p3-1");
+    const activeDriver = ProviderDriverKind.make(kind);
 
     return Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
@@ -3683,13 +3684,13 @@ it.effect(
 
       const activePt = {
         id: activePtId,
-        driver: ProviderDriverKind.make("codex"),
+        driver: activeDriver,
         providerInstanceId: activeInstanceId,
         providerSessionId: sessionId,
         appThreadId: targetId,
         ownerNodeId: null,
         nativeThreadRef: {
-          driver: ProviderDriverKind.make("codex"),
+          driver: activeDriver,
           nativeId: "native-p3-1-active",
           strength: "strong" as const,
         },
@@ -3708,7 +3709,7 @@ it.effect(
             id: EventId.make("p3-1-active-pt"),
             type: "provider-thread.updated",
             threadId: targetId,
-            driver: ProviderDriverKind.make("codex"),
+            driver: activeDriver,
             providerInstanceId: activeInstanceId,
             occurredAt: t0,
             payload: activePt,
@@ -3717,7 +3718,7 @@ it.effect(
             id: EventId.make("p3-1-active-turn"),
             type: "provider-turn.updated",
             threadId: targetId,
-            driver: ProviderDriverKind.make("codex"),
+            driver: activeDriver,
             providerInstanceId: activeInstanceId,
             occurredAt: t0,
             payload: {
@@ -3801,6 +3802,93 @@ it.effect(
       expect(afterRetired.structuredContent).toMatchObject({
         contextPolicyState: { observedAutoCompactThreshold: 167_000 },
       });
+      if (kind === "claudeAgent") {
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("p3-1-active-session"),
+              type: "provider-session.attached",
+              threadId: targetId,
+              driver: activeDriver,
+              providerInstanceId: activeInstanceId,
+              occurredAt: t1,
+              payload: {
+                id: sessionId,
+                driver: activeDriver,
+                providerInstanceId: activeInstanceId,
+                status: "ready",
+                cwd: "/repo",
+                model: selection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                extensionStatuses: [],
+                createdAt: t0,
+                updatedAt: t1,
+                lastError: null,
+              },
+            },
+          ],
+        });
+        const revision = CommandId.make("p3-1-prior-launch");
+        const binding = {
+          key: { source: "thread", revision },
+          threadRevision: revision,
+          attachment: {
+            providerSessionId: sessionId,
+            providerThreadId: activePtId,
+            nativeThreadId: activePt.nativeThreadRef.nativeId,
+            generation: "p3-1-gen",
+          },
+          basis: { modelSelection: selection, windowTokens: 200_000 },
+        } as const;
+        const liveSelection = { ...selection, model: "running-claude" };
+        yield* eventSink.updateClaudeLaunchBinding({
+          eventId: EventId.make("p3-1-proved-launch"),
+          threadId: targetId,
+          occurredAt: t1,
+          binding: {
+            ...binding,
+            epoch: 1,
+            result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },
+            claudeLaunch: {
+              state: "confirmed",
+              modelSelection: liveSelection,
+              thresholdTokens: 100_000,
+            },
+          },
+        });
+        const known = yield* read();
+        expect(known.structuredContent).toMatchObject({
+          contextPolicyState: {
+            effectiveSource: "baseline",
+            observedAutoCompactThreshold: 100_000,
+            claudeLaunch: {
+              state: "retained",
+              modelSelection: liveSelection,
+              thresholdTokens: 100_000,
+            },
+          },
+        });
+        yield* eventSink.updateClaudeLaunchBinding({
+          eventId: EventId.make("p3-1-unknown-launch"),
+          threadId: targetId,
+          occurredAt: t1,
+          binding: {
+            ...binding,
+            epoch: 2,
+            result: { status: "failed", reason: "bindingFailed" },
+            claudeLaunch: { state: "retained", modelSelection: null, thresholdTokens: null },
+          },
+        });
+        const unknown = yield* read();
+        expect(unknown.structuredContent).toMatchObject({
+          contextPolicyState: {
+            effectiveSource: "baseline",
+            effectiveStatus: { status: "pending", reason: "safeSession" },
+            observedAutoCompactThreshold: null,
+            claudeLaunch: { state: "retained", modelSelection: null, thresholdTokens: null },
+          },
+        });
+      }
     }).pipe(
       Effect.provide(
         layerRealContextPolicyConfigure([makeContextPolicyAdapter(activeInstanceId, cap)]),

@@ -18,6 +18,7 @@ import {
   type ServerSettings as ServerSettingsValue,
   ThreadId,
 } from "@t3tools/contracts";
+import { selectClaudeLaunchPolicy } from "@t3tools/shared/claudeLaunchPolicy";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
@@ -216,6 +217,12 @@ const buildThreadContextPolicyState = (input: {
   const rawBinding = activeProviderThread?.contextPolicyBinding;
   const liveBinding =
     rawBinding !== undefined && isLiveEvidence(rawBinding.attachment) ? rawBinding : undefined;
+  const claudeLaunch = selectClaudeLaunchPolicy({
+    providerThread: activeProviderThread,
+    thread,
+    effectiveContextPolicy: effective,
+    evidenceCurrent: liveBinding !== undefined,
+  });
   const rawMeasurement = sameInstance
     ? activeProviderThread.contextUsage?.policyMeasurement
     : undefined;
@@ -339,11 +346,26 @@ const buildThreadContextPolicyState = (input: {
               Date.parse(right.tokenUsage!.updatedAt) - Date.parse(left.tokenUsage!.updatedAt),
           )[0];
   const observedAutoCompactThreshold =
-    latestActiveTurn?.tokenUsage?.autoCompactThreshold ??
-    activeProviderThread?.contextUsage?.autoCompactThreshold ??
-    null;
+    claudeLaunch === undefined
+      ? (latestActiveTurn?.tokenUsage?.autoCompactThreshold ??
+        activeProviderThread?.contextUsage?.autoCompactThreshold ??
+        null)
+      : claudeLaunch.thresholdTokens;
 
-  const reportedActiveSelection = activeProviderThread?.nativeMetadata?.modelSelection;
+  if (claudeLaunch !== undefined) {
+    if (claudeLaunch.thresholdTokens === null) previousApplied = undefined;
+    if (
+      claudeLaunch.launch?.state === "retained" &&
+      (effectiveStatus.status === "defaults" || effectiveStatus.status === "applied")
+    ) {
+      effectiveStatus = { status: "pending", reason: "safeSession" };
+    }
+  }
+
+  const reportedActiveSelection =
+    claudeLaunch === undefined
+      ? activeProviderThread?.nativeMetadata?.modelSelection
+      : (claudeLaunch.launch?.modelSelection ?? undefined);
   const activeModelSelection =
     reportedActiveSelection !== undefined &&
     reportedActiveSelection.instanceId === activeProviderThread?.providerInstanceId &&
@@ -370,6 +392,7 @@ const buildThreadContextPolicyState = (input: {
     editable,
     effectiveStatus,
     ...(previousApplied === undefined ? {} : { previousApplied }),
+    ...(claudeLaunch?.launch == null ? {} : { claudeLaunch: claudeLaunch.launch }),
     observedAutoCompactThreshold,
     ...(activeProviderInstanceId === undefined ? {} : { activeProviderInstanceId }),
     ...(activeModelSelection === undefined ? {} : { activeModelSelection }),

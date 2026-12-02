@@ -7594,5 +7594,7 @@
   "1604ad86c03d1caa": "Granska färdigheter, biblioteksurval och inbyggda funktioner för det här projektet.",
   "55979c830c615cd0": "{count, plural, one {{count} fäst färdighet (pausad)} other {{count} fästa färdigheter (pausade)}}",
   "2f718ebfb7bc65a2": "{count, plural, one {{count} aktivt färdighetsfäste} other {{count} aktiva färdighetsfästen}}",
-  "c6c9cb55eff3cd86": "Bläddra i inventering, lokalt bibliotek, Connect-utrymmen och harness-fäståsidosättningar."
+  "c6c9cb55eff3cd86": "Bläddra i inventering, lokalt bibliotek, Connect-utrymmen och harness-fäståsidosättningar.",
+  "d06b2d7794cee561": "Ett tidigare T3-startfönster förblir konfigurerat tills Claude öppnas igen",
+  "20fea5a463e3f5d3": "Faktisk komprimeringsgräns okänd"
 }

@@ -10,7 +10,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   TurnItemId,
-  type ContextPolicyBinding,
+  ContextPolicyBinding,
   type ContextPolicyCapability,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
@@ -20,6 +20,7 @@ import {
   type ThreadUsageTotals,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { mFallback } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
@@ -61,6 +62,11 @@ import {
   type ThreadTasksState,
 } from "./threadTasks.ts";
 import { threadTasksFixtures } from "./threadTasks.test-fixtures.ts";
+
+const encodeContextPolicyBinding = Schema.encodeSync(ContextPolicyBinding);
+const decodeLegacyContextPolicyBinding = Schema.decodeSync(
+  ContextPolicyBinding.mapFields(({ claudeLaunch: _launch, ...fields }) => fields),
+);
 
 const activeInstance = ProviderInstanceId.make("codex-work");
 const previousInstance = v2Projection.thread.providerInstanceId;
@@ -825,6 +831,122 @@ describe("selectAgentPanel", () => {
           : { effectiveContextPolicy: overrides.effectiveContextPolicy }),
       };
     }
+
+    const runningClaudeSelection = { ...targetSelection, model: "running-claude" };
+    const knownClaudeLaunch = {
+      state: "retained",
+      modelSelection: runningClaudeSelection,
+      thresholdTokens: 100_000,
+    } as const;
+    const unknownClaudeLaunch = {
+      state: "retained",
+      modelSelection: null,
+      thresholdTokens: null,
+    } as const;
+
+    function resetWithClaudeLaunch(
+      claudeLaunch: NonNullable<ContextPolicyBinding["claudeLaunch"]>,
+    ) {
+      const revision = CommandId.make("previous-launch-policy");
+      return policyProjection({
+        effectiveContextPolicy: { key: { source: "baseline" } },
+        maxTokens: 200_000,
+        observedThreshold: 167_000,
+        providerThread: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          nativeMetadata: { modelSelection: runningClaudeSelection },
+          contextPolicyBinding: {
+            key: { source: "thread", revision },
+            threadRevision: revision,
+            attachment: policyAttachment,
+            basis: { modelSelection: runningClaudeSelection, windowTokens: 200_000 },
+            result: { status: "failed", reason: "bindingFailed" },
+            claudeLaunch,
+          },
+        },
+      });
+    }
+
+    it.each([
+      ["known", knownClaudeLaunch],
+      ["unknown", unknownClaudeLaunch],
+    ] as const)("renders a %s Claude launch threshold after a reset", (_, launch) => {
+      const panel = select(
+        resetWithClaudeLaunch(launch),
+        policyConfig(nativeOneThreshold, { driver: "claudeAgent" }),
+      )!;
+      const { thresholdTokens } = launch;
+      expect(panel.session.selection).toEqual(launch.modelSelection);
+      expect(panel.context.autoCompactThreshold).toBe(thresholdTokens);
+      expect(panel.context.meterMarkers.map((marker) => marker.tokens)).toEqual(
+        thresholdTokens === null ? [] : [thresholdTokens],
+      );
+      const copy = presentAgentPanel(panel, "en", mFallback);
+      expect(copy.contextRows.some((row) => row.id === "threshold")).toBe(thresholdTokens !== null);
+      expect(copy.contextPolicy?.badgeLabel).toBe("Saved, not applied");
+      expect(copy.contextPolicy?.badgeTone).toBe("warning");
+      expect(copy.contextPolicy?.activeAppliedNote).toContain(
+        "An earlier T3 launch window remains configured until Claude reopens",
+      );
+      if (thresholdTokens === null) {
+        expect(copy.contextPolicy?.activeAppliedNote).toContain(
+          "Effective compaction threshold unknown",
+        );
+        expect(panel.session.model).toEqual({ kind: "unknown" });
+      }
+    });
+
+    it.each(["matching", "different"] as const)(
+      "uses an unknown threshold for linked Claude evidence with a %s thread instance",
+      (instance) => {
+        const projection = resetWithClaudeLaunch(knownClaudeLaunch);
+        const panel = selectAgentPanel({
+          projection: {
+            ...projection,
+            thread: {
+              ...projection.thread,
+              modelSelection:
+                instance === "matching"
+                  ? targetSelection
+                  : {
+                      instanceId: ProviderInstanceId.make("claude-other"),
+                      model: "other-instance-model",
+                    },
+            },
+          },
+          environmentLabel: "Claude",
+          connection: "linked",
+        })!;
+        expect(panel.session.selection).toEqual(instance === "matching" ? targetSelection : null);
+        expect(panel.context.autoCompactThreshold).toBeNull();
+        expect(panel.context.meterMarkers).toEqual([]);
+        const copy = presentAgentPanel(panel, "en", mFallback);
+        expect(copy.contextRows.some((row) => row.id === "threshold")).toBe(false);
+        expect(copy.contextPolicy?.badgeLabel).toContain("Status unknown");
+        expect(copy.contextPolicy?.activeAppliedNote).toBeNull();
+      },
+    );
+
+    it("renders provider defaults after a legacy decoder drops the Claude launch marker", () => {
+      const projection = resetWithClaudeLaunch(unknownClaudeLaunch);
+      const row = projection.providerThreads[1]!;
+      const legacyBinding = decodeLegacyContextPolicyBinding(
+        encodeContextPolicyBinding(row.contextPolicyBinding!),
+      );
+      const panel = select(
+        {
+          ...projection,
+          providerThreads: [
+            projection.providerThreads[0]!,
+            { ...row, contextPolicyBinding: legacyBinding },
+          ],
+        },
+        policyConfig(nativeOneThreshold, { driver: "claudeAgent" }),
+      )!;
+      expect(presentAgentPanel(panel, "en", mFallback).contextPolicy?.badgeLabel).toBe(
+        "Provider defaults",
+      );
+    });
 
     it("returns null on older servers and older linked peers so the panel stays unchanged", () => {
       const olderDirect = select(

@@ -7596,5 +7596,7 @@
   "1604ad86c03d1caa": "Inspect skills, Library selections, and native capabilities for this project.",
   "55979c830c615cd0": "{count, plural, one {{count} pinned skill (paused)} other {{count} pinned skills (paused)}}",
   "2f718ebfb7bc65a2": "{count, plural, one {{count} active skill pin} other {{count} active skill pins}}",
-  "c6c9cb55eff3cd86": "Browse inventory, Local Library, Connect spaces, and harness pin overrides."
+  "c6c9cb55eff3cd86": "Browse inventory, Local Library, Connect spaces, and harness pin overrides.",
+  "d06b2d7794cee561": "An earlier T3 launch window remains configured until Claude reopens",
+  "20fea5a463e3f5d3": "Effective compaction threshold unknown"
 }

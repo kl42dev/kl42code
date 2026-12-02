@@ -1897,13 +1897,29 @@ export const layer: Layer.Layer<
             (candidate) => candidate.ordinal > sourceRun.ordinal && isActiveRun(candidate),
           );
           let nativeForkFailure: string | undefined;
+          const sourceNativeThreadId = sourceProviderThread.nativeThreadRef?.nativeId;
           if (
             (sourceRun.status === "completed" || sourceRun.status === "waiting") &&
             (!sourceBusy ||
               canForkBusySourceNatively(
                 session.providerSession.capabilities,
                 sourceProviderTurn?.nativeTurnRef != null,
-              ))
+              )) &&
+            !(
+              sourceProviderThread.driver === "claudeAgent" &&
+              sourceProviderThread.providerSessionId !== null &&
+              sourceNativeThreadId != null &&
+              (yield* providerSessions
+                .peek(sourceProviderThread.providerSessionId)
+                .pipe(
+                  Effect.flatMap((source) =>
+                    Option.isSome(source) && source.value.driver === "claudeAgent"
+                      ? (source.value.holdsClaudeLaunchWindow?.(sourceNativeThreadId) ??
+                        Effect.succeed(false))
+                      : Effect.succeed(false),
+                  ),
+                ))
+            )
           ) {
             // Rolled-back turns are no longer in the source conversation, so they cannot bound a fork.
             const rolledBackAttemptIds = new Set(
