@@ -39,10 +39,16 @@ import {
 } from "../workspace/SkillCheckoutTarget.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import {
+  parseSkillIdentity,
+  serializeSkillIdentity,
+  type SkillCheckoutWitness,
+} from "./skillCheckoutWitness.ts";
+import {
   makeReadSkillGitCoreSymlinks,
   makeReadSkillGitHead,
   makeReadSkillGitIndex,
 } from "./skillGitIndex.ts";
+import { skillLeafKey } from "./skillOperationClaims.ts";
 
 export class SkillMutationTargetError extends Schema.TaggedError<
   SkillMutationTargetError,
@@ -58,6 +64,9 @@ export class SkillMutationTargetError extends Schema.TaggedError<
     "checkout-fallback",
     "read-only-task",
     "unowned-repository",
+    "registered-git-file",
+    "subdirectory-worktree",
+    "link-requires-owned-git",
     "alternate-parent",
     "parent-missing",
     "invalid-leaf",
@@ -126,6 +135,9 @@ export type ProvedTarget = {
   readonly sourceDefinition: SourceDefinition | null;
   readonly projectId: ProjectId | null;
   readonly checkoutKey: string | null;
+  readonly scope?: "environment" | "registered" | "worktree";
+  readonly workspaceRoot?: string | null;
+  readonly checkoutWitness?: SkillCheckoutWitness;
   readonly git: Git;
   readonly projectWideLink: ProjectWideLink;
   readonly operationClasses: ReadonlyArray<SkillOperationClass>;
@@ -226,6 +238,14 @@ export class SkillMutationTarget extends Context.Service<
       leaf: string,
       options?: { readonly observeLink: true },
     ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
+    readonly proveDestinationRecovery: (
+      witness: SkillCheckoutWitness,
+      targetIdentity: SkillOperationTargetIdentity,
+      leaf: string,
+    ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
+    readonly proveLinkPreflight: (
+      proved: ProvedTarget,
+    ) => Result.Result<void, SkillMutationTargetError>;
     readonly proveSetupParents: (
       session: SkillMutationSession,
       destination: SkillMutationDestination,
@@ -289,6 +309,11 @@ const sameTarget: SkillMutationTarget["Service"]["sameTarget"] = (preview, curre
     ? Result.succeed(undefined)
     : Result.fail(refuse("changed"));
 };
+
+const proveLinkPreflight: SkillMutationTarget["Service"]["proveLinkPreflight"] = (proved) =>
+  proved.projectId !== null && proved.git.kind === "none"
+    ? Result.fail(refuse("link-requires-owned-git"))
+    : Result.succeed(undefined);
 
 export const requireSkillMutationAuthority = (session: SkillMutationSession) => {
   if (session.authority === "viewer" || session.authority === "trusted-operator")
@@ -398,11 +423,13 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.mapError((e) =>
         refuse(
-          e.reason === "unreadable"
-            ? "unreadable"
-            : e.reason === "wrong-type" && namedCheckout === null
-              ? "unowned-repository"
-              : "wrong-checkout",
+          e.structuralReason !== undefined
+            ? e.structuralReason
+            : e.reason === "unreadable"
+              ? "unreadable"
+              : e.reason === "wrong-type" && namedCheckout === null
+                ? "unowned-repository"
+                : "wrong-checkout",
         ),
       ),
     );
@@ -586,7 +613,28 @@ const make = Effect.gen(function* () {
     if (path.dirname(actual) !== parent.path) return yield* refuse("changed");
     const leaf = path.basename(actual);
     if (!portableLeaf(leaf)) return yield* refuse("invalid-leaf");
-    if (stat === null) return { parent, leaf, entry: { kind: "absent" } satisfies Entry, parents };
+    if (stat === null) {
+      const names = yield* fs
+        .readDirectory(parent.path)
+        .pipe(Effect.mapError(() => refuse("changed")));
+      const targetKey = skillLeafKey(requestedLeaf);
+      const colliding = names.filter((name) => skillLeafKey(name) === targetKey).toSorted();
+      if (colliding.length === 0) {
+        return { parent, leaf, entry: { kind: "absent" } satisfies Entry, parents };
+      }
+      const siblingName = colliding[0]!;
+      const siblingStat = yield* lstat(path.join(parent.path, siblingName));
+      if (siblingStat === null) {
+        return yield* refuse("changed");
+      }
+      const siblingId = yield* identity(siblingStat);
+      return {
+        parent,
+        leaf: portableLeaf(siblingName) ? siblingName : leaf,
+        entry: { kind: "present", type: siblingStat.type, identity: siblingId } satisfies Entry,
+        parents,
+      };
+    }
     const canonicalStat = actual === requested ? stat : yield* lstat(actual);
     const id = yield* identity(stat);
     if (
@@ -644,6 +692,45 @@ const make = Effect.gen(function* () {
     if (!matchesClaudeAliasIndex(stdout)) return yield* refuse("symlink");
   });
 
+  const buildCheckoutWitness = (
+    requested: SkillMutationDestination,
+    owner: Effect.Success<ReturnType<typeof locateOwner>>,
+    rootKind: RootKind,
+    parents: ReadonlyArray<Directory>,
+  ): SkillCheckoutWitness | undefined => {
+    if (rootKind !== NEUTRAL || parents.length !== 2) {
+      return undefined;
+    }
+    return {
+      version: 1,
+      requested,
+      scope: owner.scope,
+      projectId: owner.projectId,
+      checkoutKey: owner.checkoutKey,
+      workspaceRoot: owner.workspaceRoot,
+      rootKind: NEUTRAL,
+      boundaryPath: owner.root.path,
+      boundaryIdentity: serializeSkillIdentity(owner.root.identity),
+      parentIdentities: [
+        serializeSkillIdentity(parents[0]!.identity),
+        serializeSkillIdentity(parents[1]!.identity),
+      ],
+      git:
+        owner.git.kind === "owned"
+          ? {
+              kind: "owned",
+              commonDirPath: owner.git.commonDir.path,
+              commonDirIdentity: serializeSkillIdentity(owner.git.commonDir.identity),
+              gitDirPath: owner.git.gitDir.path,
+              gitDirIdentity: serializeSkillIdentity(owner.git.gitDir.identity),
+            }
+          : {
+              kind: "none",
+              reason: owner.git.reason,
+            },
+    };
+  };
+
   const seal = (
     session: SkillMutationSession,
     intent: SkillMutationDestination,
@@ -661,7 +748,8 @@ const make = Effect.gen(function* () {
         : intent.kind === "checkout"
           ? FILESYSTEM
           : ALL_CLASSES;
-    const { scope, projectId, checkoutKey, git, projectWideLink } = owner;
+    const { scope, projectId, checkoutKey, workspaceRoot, git, projectWideLink } = owner;
+    const checkoutWitness = buildCheckoutWitness(intent, owner, rootKind, parents);
     return {
       rootKind,
       boundary: owner.root,
@@ -672,6 +760,9 @@ const make = Effect.gen(function* () {
       sourceDefinition,
       projectId,
       checkoutKey,
+      scope,
+      workspaceRoot,
+      ...(checkoutWitness === undefined ? {} : { checkoutWitness }),
       git,
       projectWideLink,
       operationClasses,
@@ -782,6 +873,100 @@ const make = Effect.gen(function* () {
     const observed = yield* proveEntry(owner, NEUTRAL, leaf, options?.observeLink);
     return seal(session, destination, owner, NEUTRAL, observed, null);
   });
+
+  const proveDestinationRecovery: SkillMutationTarget["Service"]["proveDestinationRecovery"] =
+    Effect.fn("SkillMutationTarget.proveDestinationRecovery")(
+      function* (witness, expectedTargetIdentity, leaf) {
+        if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
+        const destination: SkillMutationDestination = witness.requested;
+        const owner = yield* locateOwner(destination);
+        if (
+          owner.scope !== witness.scope ||
+          owner.projectId !== witness.projectId ||
+          owner.checkoutKey !== witness.checkoutKey ||
+          owner.workspaceRoot !== witness.workspaceRoot ||
+          owner.root.path !== witness.boundaryPath ||
+          !sameIdentity(owner.root.identity, parseSkillIdentity(witness.boundaryIdentity))
+        ) {
+          return yield* refuse("changed");
+        }
+        if (owner.git.kind !== witness.git.kind) {
+          return yield* refuse("changed");
+        }
+        if (owner.git.kind === "owned" && witness.git.kind === "owned") {
+          if (
+            owner.git.commonDir.path !== witness.git.commonDirPath ||
+            !sameIdentity(
+              owner.git.commonDir.identity,
+              parseSkillIdentity(witness.git.commonDirIdentity),
+            ) ||
+            owner.git.gitDir.path !== witness.git.gitDirPath ||
+            !sameIdentity(owner.git.gitDir.identity, parseSkillIdentity(witness.git.gitDirIdentity))
+          ) {
+            return yield* refuse("changed");
+          }
+        } else if (
+          owner.git.kind === "none" &&
+          witness.git.kind === "none" &&
+          owner.git.reason !== witness.git.reason
+        ) {
+          return yield* refuse("changed");
+        }
+
+        yield* rejectPersonalOverlap(owner, NEUTRAL);
+        const observed = yield* proveEntry(owner, NEUTRAL, leaf, true);
+        if (observed.parents.length !== witness.parentIdentities.length) {
+          return yield* refuse("changed");
+        }
+        for (let index = 0; index < observed.parents.length; index += 1) {
+          if (
+            !sameIdentity(
+              observed.parents[index]!.identity,
+              parseSkillIdentity(witness.parentIdentities[index]!),
+            )
+          ) {
+            return yield* refuse("changed");
+          }
+        }
+        const targetIdentity = SkillOperationTargetIdentity.make(
+          `skill:v1:${digest([owner.scope, owner.projectId, owner.checkoutKey, NEUTRAL, observed.leaf.normalize("NFC").toLowerCase()])}`,
+        );
+        if (targetIdentity !== expectedTargetIdentity) {
+          return yield* refuse("changed");
+        }
+        const checkoutWitness = buildCheckoutWitness(destination, owner, NEUTRAL, observed.parents);
+        return {
+          rootKind: NEUTRAL,
+          boundary: owner.root,
+          parents: observed.parents,
+          parent: observed.parent,
+          leaf: observed.leaf,
+          entry: observed.entry,
+          sourceDefinition: null,
+          projectId: owner.projectId,
+          checkoutKey: owner.checkoutKey,
+          scope: owner.scope,
+          workspaceRoot: owner.workspaceRoot,
+          ...(checkoutWitness === undefined ? {} : { checkoutWitness }),
+          git: owner.git,
+          projectWideLink: owner.projectWideLink,
+          operationClasses: observed.entry.kind === "absent" ? FILESYSTEM : [],
+          targetIdentity,
+          observedAt: digest([
+            "recovery:v1",
+            snapshotKey(destination),
+            owner.root,
+            owner.registered,
+            observed.parents,
+            observed.parent,
+            observed.leaf,
+            observed.entry,
+            owner.git,
+            owner.projectWideLink,
+          ]),
+        } satisfies ProvedTarget;
+      },
+    );
 
   const proveSetupParents: SkillMutationTarget["Service"]["proveSetupParents"] = Effect.fn(
     "SkillMutationTarget.proveSetupParents",
@@ -1028,6 +1213,8 @@ const make = Effect.gen(function* () {
 
   return SkillMutationTarget.of({
     proveDestination,
+    proveDestinationRecovery,
+    proveLinkPreflight,
     proveSetupParents,
     proveSetup,
     proveSetupRecovery,

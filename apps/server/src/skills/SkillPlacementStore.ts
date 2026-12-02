@@ -1,0 +1,704 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Random 32-hex placement identifiers use Node crypto.
+import * as NodeCrypto from "node:crypto";
+
+import { ProjectId } from "@t3tools/contracts";
+import {
+  LibraryComponentId,
+  LibraryContentDigest,
+  LibraryPackageId,
+  LibraryRevisionId,
+  isPortablePathSegment,
+} from "@t3tools/contracts/library";
+import { SkillOperationId } from "@t3tools/contracts/skillOperations";
+import * as NodeSqlite from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
+import type * as Statement from "effect/sql/Statement";
+
+import {
+  decodeSkillCheckoutWitnessJson,
+  encodeSkillCheckoutWitnessJson,
+  type SkillCheckoutWitness,
+} from "./skillCheckoutWitness.ts";
+import { skillLeafKey } from "./skillOperationClaims.ts";
+
+const OWNED_ROOT_ID_BYTES_LIMIT = 1024;
+const CHECKOUT_KEY_BYTES_LIMIT = 1024;
+const LIST_LIMIT = 4096;
+
+export const SkillPlacementId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u)).pipe(
+  Schema.brand("SkillPlacementId"),
+);
+export type SkillPlacementId = typeof SkillPlacementId.Type;
+
+export const SkillPlacementStoreErrorReason = Schema.Literals([
+  "target-conflict",
+  "physical-conflict",
+  "invalid-input",
+  "limit",
+  "corrupt-row",
+]);
+export type SkillPlacementStoreErrorReason = typeof SkillPlacementStoreErrorReason.Type;
+
+export class SkillPlacementStoreError extends Schema.TaggedError<
+  SkillPlacementStoreError,
+  { readonly brand: unique symbol }
+>()("SkillPlacementStoreError", {
+  reason: SkillPlacementStoreErrorReason,
+  detail: Schema.optionalKey(Schema.String),
+  cause: Schema.optionalKey(Schema.Defect()),
+}) {
+  override get message(): string {
+    return this.detail === undefined
+      ? `Skill placement store failed: ${this.reason}.`
+      : `Skill placement store failed (${this.reason}): ${this.detail}`;
+  }
+}
+
+export type SkillCheckoutLocator = SkillCheckoutWitness;
+
+const isPlacementId = Schema.is(SkillPlacementId);
+const isPackageId = Schema.is(LibraryPackageId);
+const isRevisionId = Schema.is(LibraryRevisionId);
+const isComponentId = Schema.is(LibraryComponentId);
+const isDigest = Schema.is(LibraryContentDigest);
+const isOperationId = Schema.is(SkillOperationId);
+const isProjectId = Schema.is(ProjectId);
+
+const ENTRY_IDENTITY_PATTERN = /^dev:(-?(?:0|[1-9][0-9]{0,20})):ino:(-?(?:0|[1-9][0-9]{0,20}))$/u;
+const ASCII_TOKEN_PATTERN = /^[!-~]+$/u;
+
+export function formatSkillEntryIdentity(identity: {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}): string {
+  return `dev:${identity.dev.toString()}:ino:${identity.ino.toString()}`;
+}
+
+export function parseSkillEntryIdentity(
+  value: string,
+): { readonly dev: bigint; readonly ino: bigint } | null {
+  const match = ENTRY_IDENTITY_PATTERN.exec(value);
+  if (match === null) {
+    return null;
+  }
+  return {
+    dev: BigInt(match[1]!),
+    ino: BigInt(match[2]!),
+  };
+}
+
+export interface SkillPlacementRecord {
+  readonly placementId: SkillPlacementId;
+  readonly scopeKind: "environment" | "project";
+  readonly projectId: ProjectId | null;
+  readonly checkoutKey: string | null;
+  readonly rootKind: ".agents/skills";
+  readonly leaf: string;
+  readonly leafKey: string;
+  readonly mode: "link" | "copy";
+  readonly packageId: LibraryPackageId;
+  readonly revisionId: LibraryRevisionId;
+  readonly componentId: LibraryComponentId;
+  readonly intent: "active" | "unlinked";
+  readonly installedFingerprint: LibraryContentDigest | null;
+  readonly materializedTreeDigest: LibraryContentDigest | null;
+  readonly requiresClaudeAlias: boolean;
+  readonly rowVersion: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly lastOperationId: SkillOperationId | null;
+}
+
+export interface SkillRealizationRecord {
+  readonly placementId: SkillPlacementId;
+  readonly checkoutKey: string;
+  readonly aliasKind: "neutral";
+  readonly checkoutLocator: SkillCheckoutLocator;
+  readonly ownedRootId: string;
+  readonly leaf: string;
+  readonly leafKey: string;
+  readonly entryIdentity: { readonly dev: bigint; readonly ino: bigint } | null;
+  readonly literalTarget: string | null;
+  readonly treeFingerprint: LibraryContentDigest | null;
+  readonly revisionId: LibraryRevisionId;
+  readonly observedState: "present" | "missing" | "conflict";
+}
+
+export interface SkillPlacementWithRealizations {
+  readonly placement: SkillPlacementRecord;
+  readonly realizations: ReadonlyArray<SkillRealizationRecord>;
+}
+
+export interface CheckFreshCopySlotInput {
+  readonly scopeKind: "environment" | "project";
+  readonly projectId: ProjectId | null;
+  readonly checkoutKey: string | null;
+  readonly rootKind: ".agents/skills";
+  readonly ownedRootId: string;
+  readonly leafKey: string;
+}
+
+export type FreshCopySlotVacancy =
+  | { readonly kind: "vacant" }
+  | { readonly kind: "target-conflict"; readonly placementId: SkillPlacementId }
+  | {
+      readonly kind: "physical-conflict";
+      readonly placementId: SkillPlacementId;
+      readonly checkoutKey: string;
+    };
+
+export interface CopyPlacementDraft {
+  readonly placementId?: SkillPlacementId;
+  readonly scopeKind: "environment" | "project";
+  readonly projectId: ProjectId | null;
+  readonly placementCheckoutKey: string | null;
+  readonly realizationCheckoutKey: string;
+  readonly rootKind: ".agents/skills";
+  readonly leaf: string;
+  readonly packageId: LibraryPackageId;
+  readonly revisionId: LibraryRevisionId;
+  readonly componentId: LibraryComponentId;
+  readonly ownedRootId: string;
+  readonly checkoutLocator: SkillCheckoutLocator;
+}
+
+export interface ValidatedCopyPlacementDraft {
+  readonly placementId: SkillPlacementId | undefined;
+  readonly scopeKind: "environment" | "project";
+  readonly projectId: ProjectId | null;
+  readonly placementCheckoutKey: string | null;
+  readonly realizationCheckoutKey: string;
+  readonly rootKind: ".agents/skills";
+  readonly leaf: string;
+  readonly leafKey: string;
+  readonly packageId: LibraryPackageId;
+  readonly revisionId: LibraryRevisionId;
+  readonly componentId: LibraryComponentId;
+  readonly ownedRootId: string;
+  readonly checkoutLocator: SkillCheckoutLocator;
+  readonly checkoutLocatorJson: string;
+}
+
+export interface CopyPlacementInsertReceipt {
+  readonly installedFingerprint: LibraryContentDigest;
+  readonly treeFingerprint: LibraryContentDigest;
+  readonly entryIdentity: { readonly dev: bigint; readonly ino: bigint };
+  readonly lastOperationId: SkillOperationId | null;
+}
+
+interface PlacementRow {
+  readonly placement_id: string;
+  readonly scope_kind: string;
+  readonly project_id: string | null;
+  readonly checkout_key: string | null;
+  readonly root_kind: string;
+  readonly leaf: string;
+  readonly leaf_key: string;
+  readonly mode: string;
+  readonly package_id: string;
+  readonly revision_id: string;
+  readonly component_id: string;
+  readonly intent: string;
+  readonly installed_fingerprint: string | null;
+  readonly materialized_tree_digest: string | null;
+  readonly requires_claude_alias: number;
+  readonly row_version: number;
+  readonly created_at: number;
+  readonly updated_at: number;
+  readonly last_operation_id: string | null;
+}
+
+interface RealizationRow {
+  readonly placement_id: string;
+  readonly checkout_key: string;
+  readonly alias_kind: string;
+  readonly checkout_locator_json: string;
+  readonly owned_root_id: string;
+  readonly leaf: string;
+  readonly leaf_key: string;
+  readonly entry_identity: string | null;
+  readonly literal_target: string | null;
+  readonly tree_fingerprint: string | null;
+  readonly revision_id: string;
+  readonly observed_state: string;
+}
+
+const storeError = (
+  reason: SkillPlacementStoreErrorReason,
+  detail?: string,
+  cause?: unknown,
+): SkillPlacementStoreError =>
+  new SkillPlacementStoreError({
+    reason,
+    ...(detail === undefined ? {} : { detail }),
+    ...(cause === undefined ? {} : { cause }),
+  });
+
+const validCheckoutKey = (value: string): boolean =>
+  value.length > 0 &&
+  !value.includes("\0") &&
+  Buffer.byteLength(value, "utf8") <= CHECKOUT_KEY_BYTES_LIMIT;
+
+const validOwnedRootId = (value: string): boolean =>
+  ASCII_TOKEN_PATTERN.test(value) && Buffer.byteLength(value, "utf8") <= OWNED_ROOT_ID_BYTES_LIMIT;
+
+const decodePlacementRow = (
+  row: PlacementRow,
+): Effect.Effect<SkillPlacementRecord, SkillPlacementStoreError> => {
+  if (
+    !isPlacementId(row.placement_id) ||
+    (row.scope_kind !== "environment" && row.scope_kind !== "project") ||
+    (row.project_id !== null && !isProjectId(row.project_id)) ||
+    row.root_kind !== ".agents/skills" ||
+    (row.mode !== "link" && row.mode !== "copy") ||
+    !isPackageId(row.package_id) ||
+    !isRevisionId(row.revision_id) ||
+    !isComponentId(row.component_id) ||
+    (row.intent !== "active" && row.intent !== "unlinked") ||
+    (row.installed_fingerprint !== null && !isDigest(row.installed_fingerprint)) ||
+    (row.materialized_tree_digest !== null && !isDigest(row.materialized_tree_digest)) ||
+    (row.requires_claude_alias !== 0 && row.requires_claude_alias !== 1) ||
+    (row.last_operation_id !== null && !isOperationId(row.last_operation_id))
+  ) {
+    return Effect.fail(
+      storeError("corrupt-row", `Invalid skill_placements row ${row.placement_id}`),
+    );
+  }
+  return Effect.succeed({
+    placementId: row.placement_id,
+    scopeKind: row.scope_kind,
+    projectId: row.project_id,
+    checkoutKey: row.checkout_key,
+    rootKind: row.root_kind,
+    leaf: row.leaf,
+    leafKey: row.leaf_key,
+    mode: row.mode,
+    packageId: row.package_id,
+    revisionId: row.revision_id,
+    componentId: row.component_id,
+    intent: row.intent,
+    installedFingerprint: row.installed_fingerprint,
+    materializedTreeDigest: row.materialized_tree_digest,
+    requiresClaudeAlias: row.requires_claude_alias === 1,
+    rowVersion: row.row_version,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastOperationId: row.last_operation_id,
+  });
+};
+
+const decodeRealizationRow = Effect.fn("SkillPlacementStore.decodeRealizationRow")(function* (
+  row: RealizationRow,
+) {
+  if (
+    !isPlacementId(row.placement_id) ||
+    row.alias_kind !== "neutral" ||
+    !isRevisionId(row.revision_id) ||
+    (row.tree_fingerprint !== null && !isDigest(row.tree_fingerprint)) ||
+    (row.observed_state !== "present" &&
+      row.observed_state !== "missing" &&
+      row.observed_state !== "conflict")
+  ) {
+    return yield* storeError(
+      "corrupt-row",
+      `Invalid skill_realizations row for placement ${row.placement_id}`,
+    );
+  }
+  const entryIdentity =
+    row.entry_identity === null ? null : parseSkillEntryIdentity(row.entry_identity);
+  if (row.entry_identity !== null && entryIdentity === null) {
+    return yield* storeError(
+      "corrupt-row",
+      `Invalid entry_identity in skill_realizations for placement ${row.placement_id}`,
+    );
+  }
+  const checkoutLocator = yield* decodeSkillCheckoutWitnessJson(row.checkout_locator_json).pipe(
+    Effect.mapError((cause) =>
+      storeError(
+        "corrupt-row",
+        `Invalid checkout_locator_json in skill_realizations for placement ${row.placement_id}`,
+        cause,
+      ),
+    ),
+  );
+  return {
+    placementId: row.placement_id,
+    checkoutKey: row.checkout_key,
+    aliasKind: row.alias_kind,
+    checkoutLocator,
+    ownedRootId: row.owned_root_id,
+    leaf: row.leaf,
+    leafKey: row.leaf_key,
+    entryIdentity,
+    literalTarget: row.literal_target,
+    treeFingerprint: row.tree_fingerprint,
+    revisionId: row.revision_id,
+    observedState: row.observed_state,
+  } satisfies SkillRealizationRecord;
+});
+
+export interface SkillPlacementStoreShape {
+  readonly checkFreshCopySlotVacant: (
+    input: CheckFreshCopySlotInput,
+  ) => Effect.Effect<FreshCopySlotVacancy, SkillPlacementStoreError | SqlError.SqlError>;
+  readonly validateCopyPlacementDraft: (
+    draft: CopyPlacementDraft,
+  ) => Effect.Effect<ValidatedCopyPlacementDraft, SkillPlacementStoreError>;
+  readonly insertCopyPlacement: (
+    draft: ValidatedCopyPlacementDraft,
+    receipt: CopyPlacementInsertReceipt,
+  ) => Effect.Effect<SkillPlacementWithRealizations, SkillPlacementStoreError | SqlError.SqlError>;
+  readonly findPlacementById: (
+    placementId: SkillPlacementId,
+  ) => Effect.Effect<
+    Option.Option<SkillPlacementWithRealizations>,
+    SkillPlacementStoreError | SqlError.SqlError
+  >;
+  readonly findPlacementByLastOperationId: (
+    opId: SkillOperationId,
+  ) => Effect.Effect<
+    Option.Option<SkillPlacementWithRealizations>,
+    SkillPlacementStoreError | SqlError.SqlError
+  >;
+  readonly listPlacementsByProject: (
+    projectId: ProjectId,
+  ) => Effect.Effect<
+    ReadonlyArray<SkillPlacementWithRealizations>,
+    SkillPlacementStoreError | SqlError.SqlError
+  >;
+  readonly listEnvironmentPlacements: () => Effect.Effect<
+    ReadonlyArray<SkillPlacementWithRealizations>,
+    SkillPlacementStoreError | SqlError.SqlError
+  >;
+}
+
+const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const durable = NodeSqlite.withDurableTransaction(sql);
+
+  const placementColumns = sql`
+    placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key,
+    mode, package_id, revision_id, component_id, intent, installed_fingerprint,
+    materialized_tree_digest, requires_claude_alias, row_version, created_at,
+    updated_at, last_operation_id
+  `;
+  const realizationColumns = sql`
+    placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id,
+    leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id,
+    observed_state
+  `;
+
+  const probeSlotVacancy = Effect.fn("SkillPlacementStore.probeSlotVacancy")(function* (
+    input: CheckFreshCopySlotInput,
+  ): Effect.fn.Return<FreshCopySlotVacancy, SkillPlacementStoreError | SqlError.SqlError> {
+    const normalizedProjectId = input.projectId ?? "";
+    const normalizedCheckoutKey = input.checkoutKey ?? "";
+    const [semanticMatch] = yield* sql<{ readonly placement_id: string }>`
+      SELECT placement_id
+      FROM skill_placements
+      WHERE intent = 'active'
+        AND scope_kind = ${input.scopeKind}
+        AND COALESCE(project_id, '') = ${normalizedProjectId}
+        AND COALESCE(checkout_key, '') = ${normalizedCheckoutKey}
+        AND root_kind = ${input.rootKind}
+        AND leaf_key = ${input.leafKey}
+      LIMIT 1
+    `;
+    if (semanticMatch !== undefined) {
+      if (!isPlacementId(semanticMatch.placement_id)) {
+        return yield* storeError("corrupt-row", "Corrupt placement_id on active semantic match.");
+      }
+      return { kind: "target-conflict", placementId: semanticMatch.placement_id };
+    }
+
+    const [physicalMatch] = yield* sql<{
+      readonly placement_id: string;
+      readonly checkout_key: string;
+    }>`
+      SELECT placement_id, checkout_key
+      FROM skill_realizations
+      WHERE observed_state = 'present'
+        AND owned_root_id = ${input.ownedRootId}
+        AND leaf_key = ${input.leafKey}
+      LIMIT 1
+    `;
+    if (physicalMatch !== undefined) {
+      if (!isPlacementId(physicalMatch.placement_id)) {
+        return yield* storeError("corrupt-row", "Corrupt placement_id on present physical match.");
+      }
+      return {
+        kind: "physical-conflict",
+        placementId: physicalMatch.placement_id,
+        checkoutKey: physicalMatch.checkout_key,
+      };
+    }
+
+    return { kind: "vacant" };
+  });
+
+  const checkFreshCopySlotVacant: SkillPlacementStoreShape["checkFreshCopySlotVacant"] = Effect.fn(
+    "SkillPlacementStore.checkFreshCopySlotVacant",
+  )(function* (input) {
+    if (
+      (input.scopeKind === "project") !== (input.projectId !== null) ||
+      (input.scopeKind === "project") !== (input.checkoutKey !== null) ||
+      (input.checkoutKey !== null && !validCheckoutKey(input.checkoutKey)) ||
+      !validOwnedRootId(input.ownedRootId) ||
+      input.leafKey !== skillLeafKey(input.leafKey) ||
+      input.leafKey.length === 0
+    ) {
+      return yield* storeError("invalid-input", "Invalid fresh Copy slot vacancy check input.");
+    }
+    return yield* probeSlotVacancy(input);
+  });
+
+  const validateCopyPlacementDraft: SkillPlacementStoreShape["validateCopyPlacementDraft"] =
+    Effect.fn("SkillPlacementStore.validateCopyPlacementDraft")(function* (draft) {
+      const normalizedLeaf = draft.leaf.normalize("NFC");
+      if (
+        normalizedLeaf !== draft.leaf ||
+        !isPortablePathSegment(normalizedLeaf) ||
+        (draft.scopeKind === "project") !== (draft.projectId !== null) ||
+        (draft.scopeKind === "project") !== (draft.placementCheckoutKey !== null) ||
+        (draft.placementCheckoutKey !== null && !validCheckoutKey(draft.placementCheckoutKey)) ||
+        !validCheckoutKey(draft.realizationCheckoutKey) ||
+        !validOwnedRootId(draft.ownedRootId) ||
+        !isPackageId(draft.packageId) ||
+        !isRevisionId(draft.revisionId) ||
+        !isComponentId(draft.componentId) ||
+        (draft.placementId !== undefined && !isPlacementId(draft.placementId))
+      ) {
+        return yield* storeError("invalid-input", "Invalid Copy placement draft.");
+      }
+
+      const checkoutLocatorJson = yield* encodeSkillCheckoutWitnessJson(draft.checkoutLocator).pipe(
+        Effect.mapError((error) =>
+          error.reason === "limit"
+            ? storeError("limit", `Encoded checkout locator exceeds ${error.limitBytes} bytes.`)
+            : storeError(
+                "invalid-input",
+                "Checkout locator failed schema validation.",
+                error.cause,
+              ),
+        ),
+      );
+
+      return {
+        placementId: draft.placementId,
+        scopeKind: draft.scopeKind,
+        projectId: draft.projectId,
+        placementCheckoutKey: draft.placementCheckoutKey,
+        realizationCheckoutKey: draft.realizationCheckoutKey,
+        rootKind: draft.rootKind,
+        leaf: normalizedLeaf,
+        leafKey: skillLeafKey(normalizedLeaf),
+        packageId: draft.packageId,
+        revisionId: draft.revisionId,
+        componentId: draft.componentId,
+        ownedRootId: draft.ownedRootId,
+        checkoutLocator: draft.checkoutLocator,
+        checkoutLocatorJson,
+      } satisfies ValidatedCopyPlacementDraft;
+    });
+
+  const insertCopyPlacement: SkillPlacementStoreShape["insertCopyPlacement"] = Effect.fn(
+    "SkillPlacementStore.insertCopyPlacement",
+  )(function* (draft, receipt) {
+    if (
+      !isDigest(receipt.installedFingerprint) ||
+      !isDigest(receipt.treeFingerprint) ||
+      (receipt.lastOperationId !== null && !isOperationId(receipt.lastOperationId))
+    ) {
+      return yield* storeError("invalid-input", "Invalid Copy placement receipt.");
+    }
+
+    const placementId =
+      draft.placementId ?? SkillPlacementId.make(NodeCrypto.randomBytes(16).toString("hex"));
+    const entryIdentityText = formatSkillEntryIdentity(receipt.entryIdentity);
+    const now = yield* Clock.currentTimeMillis;
+
+    yield* durable(
+      Effect.gen(function* () {
+        const vacancy = yield* probeSlotVacancy({
+          scopeKind: draft.scopeKind,
+          projectId: draft.projectId,
+          checkoutKey: draft.placementCheckoutKey,
+          rootKind: draft.rootKind,
+          ownedRootId: draft.ownedRootId,
+          leafKey: draft.leafKey,
+        });
+        if (vacancy.kind === "target-conflict") {
+          return yield* storeError(
+            "target-conflict",
+            `Active placement ${vacancy.placementId} already occupies this semantic target.`,
+          );
+        }
+        if (vacancy.kind === "physical-conflict") {
+          return yield* storeError(
+            "physical-conflict",
+            `Present realization for placement ${vacancy.placementId} already occupies this physical leaf.`,
+          );
+        }
+
+        yield* sql`
+          INSERT INTO skill_placements (${placementColumns}) VALUES (
+            ${placementId}, ${draft.scopeKind}, ${draft.projectId}, ${draft.placementCheckoutKey},
+            ${draft.rootKind}, ${draft.leaf}, ${draft.leafKey}, 'copy', ${draft.packageId},
+            ${draft.revisionId}, ${draft.componentId}, 'active', ${receipt.installedFingerprint},
+            NULL, 0, 1, ${now}, ${now}, ${receipt.lastOperationId}
+          )
+        `;
+
+        yield* sql`
+          INSERT INTO skill_realizations (${realizationColumns}) VALUES (
+            ${placementId}, ${draft.realizationCheckoutKey}, 'neutral', ${draft.checkoutLocatorJson},
+            ${draft.ownedRootId}, ${draft.leaf}, ${draft.leafKey}, ${entryIdentityText}, NULL,
+            ${receipt.treeFingerprint}, ${draft.revisionId}, 'present'
+          )
+        `;
+      }),
+    );
+
+    return {
+      placement: {
+        placementId,
+        scopeKind: draft.scopeKind,
+        projectId: draft.projectId,
+        checkoutKey: draft.placementCheckoutKey,
+        rootKind: draft.rootKind,
+        leaf: draft.leaf,
+        leafKey: draft.leafKey,
+        mode: "copy",
+        packageId: draft.packageId,
+        revisionId: draft.revisionId,
+        componentId: draft.componentId,
+        intent: "active",
+        installedFingerprint: receipt.installedFingerprint,
+        materializedTreeDigest: null,
+        requiresClaudeAlias: false,
+        rowVersion: 1,
+        createdAt: now,
+        updatedAt: now,
+        lastOperationId: receipt.lastOperationId,
+      },
+      realizations: [
+        {
+          placementId,
+          checkoutKey: draft.realizationCheckoutKey,
+          aliasKind: "neutral",
+          checkoutLocator: draft.checkoutLocator,
+          ownedRootId: draft.ownedRootId,
+          leaf: draft.leaf,
+          leafKey: draft.leafKey,
+          entryIdentity: receipt.entryIdentity,
+          literalTarget: null,
+          treeFingerprint: receipt.treeFingerprint,
+          revisionId: draft.revisionId,
+          observedState: "present",
+        },
+      ],
+    } satisfies SkillPlacementWithRealizations;
+  });
+
+  const hydratePlacements = Effect.fn("SkillPlacementStore.hydratePlacements")(function* (
+    placementRows: ReadonlyArray<PlacementRow>,
+  ): Effect.fn.Return<
+    ReadonlyArray<SkillPlacementWithRealizations>,
+    SkillPlacementStoreError | SqlError.SqlError
+  > {
+    if (placementRows.length === 0) {
+      return [];
+    }
+    const placementIds = placementRows.map((row) => row.placement_id);
+    const realizationRows = yield* sql<RealizationRow>`
+      SELECT ${realizationColumns}
+      FROM skill_realizations
+      WHERE ${sql.in("placement_id", placementIds)}
+      ORDER BY placement_id, checkout_key, alias_kind
+    `;
+
+    // Decode all JSON payloads outside any SQL write transaction at the store boundary.
+    const decodedRealizations = yield* Effect.forEach(realizationRows, decodeRealizationRow);
+    const realizationsByPlacement = new Map<SkillPlacementId, Array<SkillRealizationRecord>>();
+    for (const realization of decodedRealizations) {
+      const list = realizationsByPlacement.get(realization.placementId);
+      if (list === undefined) {
+        realizationsByPlacement.set(realization.placementId, [realization]);
+      } else {
+        list.push(realization);
+      }
+    }
+
+    const placements = yield* Effect.forEach(placementRows, decodePlacementRow);
+    return placements.map((placement) => ({
+      placement,
+      realizations: realizationsByPlacement.get(placement.placementId) ?? [],
+    }));
+  });
+
+  const selectPlacements = (clause: Statement.Fragment) =>
+    sql<PlacementRow>`SELECT ${placementColumns} FROM skill_placements ${clause}`.pipe(
+      Effect.flatMap(hydratePlacements),
+    );
+
+  const findPlacementById: SkillPlacementStoreShape["findPlacementById"] = Effect.fn(
+    "SkillPlacementStore.findPlacementById",
+  )(function* (placementId) {
+    if (!isPlacementId(placementId)) {
+      return yield* storeError("invalid-input", "Invalid placementId.");
+    }
+    const hydrated = yield* selectPlacements(sql`WHERE placement_id = ${placementId} LIMIT 1`);
+    return Option.fromNullishOr(hydrated[0]);
+  });
+
+  const findPlacementByLastOperationId: SkillPlacementStoreShape["findPlacementByLastOperationId"] =
+    Effect.fn("SkillPlacementStore.findPlacementByLastOperationId")(function* (opId) {
+      if (!isOperationId(opId)) {
+        return yield* storeError("invalid-input", "Invalid operationId.");
+      }
+      const hydrated = yield* selectPlacements(sql`WHERE last_operation_id = ${opId} LIMIT 1`);
+      return Option.fromNullishOr(hydrated[0]);
+    });
+
+  const listPlacementsByProject: SkillPlacementStoreShape["listPlacementsByProject"] = Effect.fn(
+    "SkillPlacementStore.listPlacementsByProject",
+  )(function* (projectId) {
+    if (!isProjectId(projectId)) {
+      return yield* storeError("invalid-input", "Invalid projectId.");
+    }
+    return yield* selectPlacements(
+      sql`WHERE project_id = ${projectId} ORDER BY placement_id LIMIT ${LIST_LIMIT}`,
+    );
+  });
+
+  const listEnvironmentPlacements: SkillPlacementStoreShape["listEnvironmentPlacements"] =
+    Effect.fn("SkillPlacementStore.listEnvironmentPlacements")(function* () {
+      return yield* selectPlacements(
+        sql`WHERE scope_kind = 'environment' ORDER BY placement_id LIMIT ${LIST_LIMIT}`,
+      );
+    });
+
+  return {
+    checkFreshCopySlotVacant,
+    validateCopyPlacementDraft,
+    insertCopyPlacement,
+    findPlacementById,
+    findPlacementByLastOperationId,
+    listPlacementsByProject,
+    listEnvironmentPlacements,
+  } satisfies SkillPlacementStoreShape;
+});
+
+export class SkillPlacementStore extends Context.Service<
+  SkillPlacementStore,
+  SkillPlacementStoreShape
+>()("t3/skills/SkillPlacementStore") {
+  static readonly layer = Layer.effect(SkillPlacementStore, make);
+}

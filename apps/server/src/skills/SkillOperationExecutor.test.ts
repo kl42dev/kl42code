@@ -31,6 +31,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scheduler from "effect/Scheduler";
@@ -215,6 +216,8 @@ const makeHarness = Effect.fn("SkillOperationExecutor.testHarness")(function* (
   const fakeWorkerLayer = Layer.succeed(
     Worker.SkillMutationWorker,
     Worker.SkillMutationWorker.of({
+      prepareCopy: () =>
+        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       publishCopy: () =>
         Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       observe: (...args) => {
@@ -1206,47 +1209,46 @@ describe("SkillOperationExecutor", () => {
         assert.strictEqual(fwd.operation.status, "applied");
         events.length = 0;
 
-        // 2. Inject failure between markStepDone and finish -> BOTH marker and finish roll back!
+        // 2. Inject transient failure between markStepDone and finish -> marker, finish, and undo
+        // record roll back atomically, and live settlement observes disk and settles (R-71).
         failFinishOnce = true;
         const failUndoRev = yield* issueReview(h.reviews);
-        const failUndoExit = yield* Effect.exit(
-          h.executor.execute({
-            session: ordinarySession(),
-            environmentId: ENV_ID,
-            reviewId: failUndoRev.reviewId,
-            requestId: SkillOperationRequestId.make("req-atomic-rollback"),
-            operationClass: "filesystem",
-            direction: "undo",
-            seal: () =>
-              Effect.succeed(
-                makeSimplePlan({
-                  related: { opId: fwd.operation.opId, purpose: "undo" },
-                }),
-              ),
-          }),
-        );
-        assert.strictEqual(failReason(failUndoExit), "storage-error");
+        const failUndoRes = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: failUndoRev.reviewId,
+          requestId: SkillOperationRequestId.make("req-atomic-rollback"),
+          operationClass: "filesystem",
+          direction: "undo",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                related: { opId: fwd.operation.opId, purpose: "undo" },
+              }),
+            ),
+        });
+        assert.strictEqual(failUndoRes.receipt, "reserved");
+        assert.strictEqual(failUndoRes.operation.status, "conflict");
         assert.deepStrictEqual(events, [
           "prepareStepReceipt",
           "prepareFinishDetails",
           "markStepDone:0",
           "finish:applied",
+          "prepareFinishDetails",
+          "finish:conflict",
         ]);
         const rolledBack = yield* h.journal.findByRequest(
           SESSION_1,
           SkillOperationRequestId.make("req-atomic-rollback"),
         );
         assert.isDefined(rolledBack);
-        assert.strictEqual(rolledBack.status, "pending");
+        assert.strictEqual(rolledBack.status, "conflict");
         assert.strictEqual(rolledBack.steps[0]?.state, "pending");
         assert.isNull(rolledBack.steps[0]?.receipt);
-        assert.isNull(rolledBack.finishDetails);
         const fwdAfterRollback = yield* h.journal.findById(fwd.operation.opId, {
           includePaths: false,
         });
         assert.isNull(fwdAfterRollback?.undoneByOpId);
-        // Clean up the pending rollback row so claims don't block the happy-path Undo below.
-        yield* h.journal.finish(rolledBack.opId, "conflict");
 
         // 3. Happy-path Undo: prepareStepReceipt + prepareFinishDetails run BEFORE durable tx,
         // and markStepDone + finish + recordUndo commit together atomically!
@@ -1409,6 +1411,110 @@ describe("SkillOperationExecutor", () => {
         });
         assert.strictEqual(undelivCalls, 1);
         assert.strictEqual(undeliv.operation.status, "repair-required");
+
+        // 4. R-72 / R-76: every step 1 exit (delivery loss, typed io/repair-required, defect,
+        // interrupt, or non-done outcome) after step 0 is marked done goes through cumulative
+        // observation without resending -> partial when prefix is safe, repair-required if step 1 mutated.
+        type Step1FailureMode =
+          | "worker-lost"
+          | "result-undeliverable"
+          | "io"
+          | "repair-required"
+          | "defect"
+          | "interrupt"
+          | "outcome-repair-required";
+        for (const [mode, mutateStep1, expectedStatus] of [
+          ["worker-lost", false, "partial"],
+          ["result-undeliverable", false, "partial"],
+          ["worker-lost", true, "repair-required"],
+          ["io", false, "partial"],
+          ["io", true, "repair-required"],
+          ["repair-required", false, "partial"],
+          ["defect", false, "partial"],
+          ["defect", true, "repair-required"],
+          ["interrupt", false, "partial"],
+          ["outcome-repair-required", false, "partial"],
+          ["outcome-repair-required", true, "repair-required"],
+        ] as ReadonlyArray<readonly [Step1FailureMode, boolean, "partial" | "repair-required"]>) {
+          const hm = yield* makeHarness();
+          yield* hm.executor.classifyOnStart();
+          const targetId = SkillOperationTargetIdentity.make(
+            `skill:v1:r76-${mode}-${String(mutateStep1)}`,
+          );
+          const revMulti = yield* issueReview(hm.reviews, {
+            evidence: { targetIdentity: targetId, version: "v1" },
+          });
+          let step0Done = false;
+          let step1Mutated = false;
+          let step1Calls = 0;
+          const resMulti = yield* hm.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revMulti.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r76-${mode}-${String(mutateStep1)}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  targetIdentity: targetId,
+                  claims: [defaultClaim(`r76-${mode}-${String(mutateStep1)}`)],
+                  observer: {
+                    proveTargets: () => Effect.succeed([fakeProof()]),
+                    observeSteps: () =>
+                      Effect.succeed([
+                        step0Done ? "post-0" : "pre-0",
+                        step1Mutated ? "post-1" : "pre-1",
+                      ]),
+                    isSafePartialPrefix: (operation, done) =>
+                      done === 1 && operation.steps[0]?.state === "done",
+                  },
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () =>
+                        Effect.sync(() => {
+                          step0Done = true;
+                        }).pipe(Effect.as({ kind: "done" as const, receipt: absentReceipt })),
+                    },
+                    {
+                      preimage: "pre-1",
+                      postimage: "post-1",
+                      undo: null,
+                      run: () =>
+                        Effect.sync(() => {
+                          step1Calls += 1;
+                          if (mutateStep1) {
+                            step1Mutated = true;
+                          }
+                        }).pipe(
+                          Effect.andThen(() => {
+                            if (mode === "defect") return Effect.die(new Error("step boom"));
+                            if (mode === "interrupt") return Effect.interrupt;
+                            if (mode === "outcome-repair-required") {
+                              return Effect.succeed({
+                                kind: "repair-required" as const,
+                                reason: "step-reported-repair",
+                              });
+                            }
+                            return Effect.fail(
+                              new Worker.SkillMutationWorkerError({ reason: mode }),
+                            );
+                          }),
+                        ),
+                    },
+                  ],
+                }),
+              ),
+          });
+          assert.strictEqual(step1Calls, 1);
+          assert.strictEqual(resMulti.operation.status, expectedStatus);
+          assert.strictEqual(resMulti.operation.steps[0]?.state, "done");
+          assert.strictEqual(resMulti.operation.steps[1]?.state, "pending");
+          assert.isTrue(hm.dispatches.some((d) => d.op === "listLeftovers"));
+        }
       }).pipe(Effect.provide(runLayer)),
   );
 
@@ -1517,6 +1623,10 @@ describe("SkillOperationExecutor", () => {
               failSettlement
                 ? Effect.fail(sqlFailure("sql failed on stop settlement"))
                 : real.markStepDone(opId, ord, rcpt),
+            finish: (opId, status, details) =>
+              failSettlement
+                ? Effect.fail(sqlFailure("sql failed on stop settlement finish"))
+                : real.finish(opId, status, details),
           }),
         });
         yield* h2.executor.classifyOnStart();
@@ -4922,6 +5032,1841 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
             );
             assert.isTrue(dispatchedHarness.dispatches.some((job) => job.op === "listLeftovers"));
           }
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "runs commitApplied inside the final settlement durable transaction and rolls back marker, finish, and rows together on SQL error",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        yield* h.executor.classifyOnStart();
+
+        // 1. Success path: commitApplied commits atomically with final markStepDone and finish("applied").
+        yield* h.sql`CREATE TABLE test_commit_applied (op_id TEXT PRIMARY KEY)`;
+        const revOk = yield* issueReview(h.reviews);
+        const resOk = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revOk.reviewId,
+          requestId: SkillOperationRequestId.make("req-commit-applied-ok"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                commitApplied: (opId) =>
+                  Effect.asVoid(h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`),
+              }),
+            ),
+        });
+        assert.strictEqual(resOk.operation.status, "applied");
+        assert.strictEqual(resOk.operation.steps[0]?.state, "done");
+        const committedRows = yield* h.sql<{ readonly op_id: string }>`
+          SELECT op_id FROM test_commit_applied
+        `;
+        assert.deepStrictEqual(committedRows, [{ op_id: resOk.operation.opId }]);
+
+        // 2. Rollback path (SqlError): rolls back markStepDone, finish, and table write together,
+        // then settles live via observation of the published tree to repair-required (R-71).
+        const publishedObserver: Executor.SkillOperationObserver = {
+          proveTargets: () => Effect.succeed([fakeProof()]),
+          observeSteps: () => Effect.succeed(["post-0"]),
+        };
+        const sqlRollbackTarget = SkillOperationTargetIdentity.make("skill:v1:commit-sql-rollback");
+        const revRollback = yield* issueReview(h.reviews, {
+          evidence: { targetIdentity: sqlRollbackTarget, version: "v1" },
+        });
+        const rollbackReqId = SkillOperationRequestId.make("req-commit-applied-rollback");
+        const rollbackRes = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revRollback.reviewId,
+          requestId: rollbackReqId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                targetIdentity: sqlRollbackTarget,
+                claims: [defaultClaim("rollback-sql")],
+                observer: publishedObserver,
+                commitApplied: (opId) =>
+                  Effect.gen(function* () {
+                    yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
+                    // Trigger a real SQLite constraint error inside the same durable transaction.
+                    yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
+                  }),
+              }),
+            ),
+        });
+        assert.strictEqual(rollbackRes.receipt, "reserved");
+        assert.strictEqual(rollbackRes.operation.status, "repair-required");
+        assert.strictEqual(rollbackRes.operation.steps[0]?.state, "pending");
+
+        const settledRow = yield* h.journal.findByRequest(SESSION_1, rollbackReqId);
+        assert.isDefined(settledRow);
+        assert.strictEqual(settledRow?.status, "repair-required");
+        assert.strictEqual(settledRow?.steps[0]?.state, "pending");
+        const rowsAfterRollback = yield* h.sql<{ readonly op_id: string }>`
+          SELECT op_id FROM test_commit_applied
+        `;
+        assert.deepStrictEqual(rowsAfterRollback, [{ op_id: resOk.operation.opId }]);
+
+        // 3. Rollback path (SkillOperationSettlementError): narrowed settlement refusal rolls back
+        // and settles live to repair-required without ever returning admission reasons.
+        const conflictTarget = SkillOperationTargetIdentity.make(
+          "skill:v1:commit-settlement-conflict",
+        );
+        const revConflict = yield* issueReview(h.reviews, {
+          evidence: { targetIdentity: conflictTarget, version: "v1" },
+        });
+        const conflictReqId = SkillOperationRequestId.make("req-commit-applied-conflict");
+        const conflictRes = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revConflict.reviewId,
+          requestId: conflictReqId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                targetIdentity: conflictTarget,
+                claims: [defaultClaim("rollback-conflict")],
+                observer: publishedObserver,
+                commitApplied: (opId) =>
+                  Effect.gen(function* () {
+                    yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
+                    return yield* new Executor.SkillOperationSettlementError({
+                      reason: "placement-conflict",
+                    });
+                  }),
+              }),
+            ),
+        });
+        assert.strictEqual(conflictRes.receipt, "reserved");
+        assert.strictEqual(conflictRes.operation.status, "repair-required");
+        assert.strictEqual(conflictRes.operation.steps[0]?.state, "pending");
+        const rowsAfterConflict = yield* h.sql<{ readonly op_id: string }>`
+          SELECT op_id FROM test_commit_applied
+        `;
+        assert.deepStrictEqual(rowsAfterConflict, [{ op_id: resOk.operation.opId }]);
+
+        // 3b. Rollback path (defect and interrupt inside commitApplied, R-76):
+        // captured under the owner mask, rolls back table write + marker, and settles live to repair-required.
+        for (const exitKind of ["defect", "interrupt"] as const) {
+          const exitTarget = SkillOperationTargetIdentity.make(`skill:v1:commit-${exitKind}`);
+          const revExit = yield* issueReview(h.reviews, {
+            evidence: { targetIdentity: exitTarget, version: "v1" },
+          });
+          const exitReqId = SkillOperationRequestId.make(`req-commit-applied-${exitKind}`);
+          const exitRes = yield* h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revExit.reviewId,
+            requestId: exitReqId,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  targetIdentity: exitTarget,
+                  claims: [defaultClaim(`rollback-${exitKind}`)],
+                  observer: publishedObserver,
+                  commitApplied: (opId) =>
+                    Effect.gen(function* () {
+                      yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
+                      return yield* exitKind === "defect"
+                        ? Effect.die(new Error("commitApplied defect"))
+                        : Effect.interrupt;
+                    }),
+                }),
+              ),
+          });
+          assert.strictEqual(exitRes.receipt, "reserved");
+          assert.strictEqual(exitRes.operation.status, "repair-required");
+          assert.strictEqual(exitRes.operation.steps[0]?.state, "pending");
+          const settledExitRow = yield* h.journal.findByRequest(SESSION_1, exitReqId);
+          assert.strictEqual(settledExitRow?.status, "repair-required");
+          const rowsAfterExit = yield* h.sql<{ readonly op_id: string }>`
+            SELECT op_id FROM test_commit_applied
+          `;
+          assert.deepStrictEqual(rowsAfterExit, [{ op_id: resOk.operation.opId }]);
+        }
+
+        // 4. Persistent SQLite unavailability during fallback settlement returns storage-error naming opId.
+        let failAllFinishes = false;
+        const hDown = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            finish: (opId, status, details) =>
+              failAllFinishes
+                ? Effect.fail(sqlFailure("sqlite remains unavailable"))
+                : real.finish(opId, status, details),
+          }),
+        });
+        yield* hDown.executor.classifyOnStart();
+        const revDown = yield* issueReview(hDown.reviews);
+        const downReqId = SkillOperationRequestId.make("req-commit-applied-sqlite-down");
+        failAllFinishes = true;
+        const downErr = yield* Effect.flip(
+          hDown.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revDown.reviewId,
+            requestId: downReqId,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          }),
+        );
+        failAllFinishes = false;
+        assert.strictEqual(downErr.reason, "storage-error");
+        const pendingDown = yield* hDown.journal.findByRequest(SESSION_1, downReqId);
+        assert.isDefined(pendingDown);
+        assert.strictEqual(pendingDown?.status, "pending");
+        assert.strictEqual(downErr.opId, pendingDown?.opId);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "rejects mismatched opId or unreadable receipts after settlement without writing from a local snapshot (R-77)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Mismatched opId (terminal or pending) returned by findByRequest after failed final
+        // settlement tx is rejected with storage-error(reservedOpId) and ZERO recovery finishes.
+        for (const fakeStatus of ["applied", "pending"] as const) {
+          let recoveryFinishes = 0;
+          let tamperRead = false;
+          let reservedOpId: SkillOperationId | undefined;
+          const h = yield* makeHarness({
+            wrapJournal: (real) => ({
+              ...real,
+              finish: (opId, status, details) => {
+                if (status !== "applied") {
+                  recoveryFinishes += 1;
+                }
+                return real.finish(opId, status, details);
+              },
+              findByRequest: (sessionId, requestId) =>
+                Effect.map(real.findByRequest(sessionId, requestId), (row) => {
+                  if (tamperRead && row !== undefined) {
+                    tamperRead = false;
+                    return {
+                      ...row,
+                      opId: "f".repeat(32) as SkillOperationId,
+                      status: fakeStatus,
+                    };
+                  }
+                  return row;
+                }),
+            }),
+          });
+          yield* h.executor.classifyOnStart();
+          const rev = yield* issueReview(h.reviews);
+          const reqId = SkillOperationRequestId.make(`req-r77-mismatch-${fakeStatus}`);
+          const err = yield* Effect.flip(
+            h.executor.execute({
+              session: ordinarySession(),
+              environmentId: ENV_ID,
+              reviewId: rev.reviewId,
+              requestId: reqId,
+              operationClass: "filesystem",
+              direction: "forward",
+              seal: () =>
+                Effect.succeed(
+                  makeSimplePlan({
+                    commitApplied: (opId) =>
+                      Effect.sync(() => {
+                        reservedOpId = opId;
+                        tamperRead = true;
+                      }).pipe(Effect.andThen(Effect.fail(sqlFailure("commit boom")))),
+                  }),
+                ),
+            }),
+          );
+          assert.isDefined(reservedOpId);
+          assert.strictEqual(err.reason, "storage-error");
+          assert.strictEqual(err.opId, reservedOpId);
+          assert.strictEqual(recoveryFinishes, 0);
+        }
+
+        // 2. Missing row returned by findByRequest after successful finish returns storage-error(opId),
+        // never falling back to the stale local pending currentOperation snapshot.
+        let dropPostFinishRead = false;
+        let finishedOpId: SkillOperationId | undefined;
+        const hDrop = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            finish: (opId, status, details) =>
+              Effect.tap(real.finish(opId, status, details), () =>
+                Effect.sync(() => {
+                  finishedOpId = opId;
+                  dropPostFinishRead = true;
+                }),
+              ),
+            findByRequest: (sessionId, requestId) =>
+              dropPostFinishRead
+                ? Effect.sync(() => {
+                    dropPostFinishRead = false;
+                    return undefined;
+                  })
+                : real.findByRequest(sessionId, requestId),
+          }),
+        });
+        yield* hDrop.executor.classifyOnStart();
+        const revDrop = yield* issueReview(hDrop.reviews);
+        const dropErr = yield* Effect.flip(
+          hDrop.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revDrop.reviewId,
+            requestId: SkillOperationRequestId.make("req-r77-missing-post-finish"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          }),
+        );
+        assert.isDefined(finishedOpId);
+        assert.strictEqual(dropErr.reason, "storage-error");
+        assert.strictEqual(dropErr.opId, finishedOpId);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "classifies invalid receipt by durable prefix and omits unencodable or failing finish details without changing status (R-79 / P2-1)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Invalid step receipt on an unchanged zero prefix -> conflict (matching fresh startup).
+        const observer: Executor.SkillOperationObserver = {
+          proveTargets: () => Effect.succeed([fakeProof()]),
+          observeSteps: () => Effect.succeed(["pre-0"]),
+        };
+        const h1 = yield* makeHarness({ startupInspectors: { setup: observer } });
+        yield* h1.executor.classifyOnStart();
+        const rev1 = yield* issueReview(h1.reviews);
+        const malformedReceipt = {
+          version: 1 as const,
+          kind: "tree" as const,
+          identity: { dev: "bad-dev", ino: "1" },
+          contentModeDigest: "invalid",
+        };
+        const resInvalid = yield* h1.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: rev1.reviewId,
+          requestId: SkillOperationRequestId.make("req-r79-invalid-receipt"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer,
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.succeed({
+                        kind: "done" as const,
+                        receipt: malformedReceipt,
+                      }),
+                  },
+                ],
+              }),
+            ),
+        });
+        assert.strictEqual(resInvalid.receipt, "reserved");
+        assert.strictEqual(resInvalid.operation.status, "conflict");
+        assert.strictEqual(resInvalid.operation.steps[0]?.state, "pending");
+        assert.isTrue(h1.dispatches.some((d) => d.op === "listLeftovers"));
+
+        // 2. Unencodable, throwing, defecting, or interrupting finish details omit details without
+        // changing status away from applied.
+        for (const mode of ["unencodable", "throw", "prep-defect", "prep-interrupt"] as const) {
+          const h2 = yield* makeHarness({
+            wrapJournal: (real) => ({
+              ...real,
+              prepareFinishDetails: (details) => {
+                if (mode === "prep-defect") return Effect.die(new Error("details prep defect"));
+                if (mode === "prep-interrupt") return Effect.interrupt;
+                return real.prepareFinishDetails(details);
+              },
+            }),
+          });
+          yield* h2.executor.classifyOnStart();
+          const rev2 = yield* issueReview(h2.reviews);
+          const resDetails = yield* h2.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev2.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r79-details-${mode}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  observer: {
+                    proveTargets: () => Effect.succeed([fakeProof()]),
+                    observeSteps: () => Effect.succeed(["post-0"]),
+                    buildFinishDetails: () => {
+                      if (mode === "throw") {
+                        throw new Error("boom in buildFinishDetails");
+                      }
+                      return {
+                        version: 1,
+                        reason: mode === "unencodable" ? "x".repeat(20_000) : "ok",
+                        targets: [{ ordinal: 0, status: "applied" }],
+                      };
+                    },
+                  },
+                }),
+              ),
+          });
+          assert.strictEqual(resDetails.receipt, "reserved");
+          assert.strictEqual(resDetails.operation.status, "applied");
+          assert.isNull(resDetails.operation.finishDetails);
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "settles landed intermediate marker with lost acknowledgement live to partial matching startup without running step 1 (R-79 / P2-2)",
+    () =>
+      Effect.gen(function* () {
+        let sqlClient!: SqlClient.SqlClient;
+        let failAck = false;
+        let step1Calls = 0;
+        let finishCalls = 0;
+        const images = ["pre-0", "pre-1"];
+        const observer: Executor.SkillOperationObserver = {
+          proveTargets: () => Effect.succeed([fakeProof()]),
+          observeSteps: () => Effect.sync(() => images.slice()),
+          isSafePartialPrefix: (_op, done) => done === 1,
+        };
+        const h = yield* makeHarness({
+          startupInspectors: { setup: observer },
+          wrapSql: (real) => {
+            sqlClient = real;
+            const durable = NodeSqliteClient.withDurableTransaction(real);
+            return Object.assign(real, {
+              withDurableTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                Effect.tap(durable(effect), () =>
+                  Effect.suspend(() => {
+                    if (!failAck) return Effect.void;
+                    failAck = false;
+                    return Effect.fail(sqlFailure("lost ack after step 0 marker commit"));
+                  }),
+                ),
+            });
+          },
+          wrapJournal: (real) => ({
+            ...real,
+            markStepDone: (...args) =>
+              Effect.andThen(
+                real.markStepDone(...args),
+                sqlClient.afterCommit(
+                  Effect.sync(() => {
+                    failAck = true;
+                  }),
+                ),
+              ),
+            finish: (...args) =>
+              Effect.andThen(
+                Effect.sync(() => {
+                  finishCalls += 1;
+                }),
+                real.finish(...args),
+              ),
+          }),
+        });
+        yield* h.executor.classifyOnStart();
+        const rev = yield* issueReview(h.reviews);
+        const reqId = SkillOperationRequestId.make("req-r79-intermediate-ack");
+        const result = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: rev.reviewId,
+          requestId: reqId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer,
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        images[0] = "post-0";
+                        return { kind: "done" as const, receipt: absentReceipt };
+                      }),
+                  },
+                  {
+                    preimage: "pre-1",
+                    postimage: "post-1",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        step1Calls += 1;
+                        return { kind: "done" as const, receipt: absentReceipt };
+                      }),
+                  },
+                ],
+              }),
+            ),
+        });
+        assert.strictEqual(result.receipt, "reserved");
+        assert.strictEqual(result.operation.status, "partial");
+        assert.deepStrictEqual(
+          result.operation.steps.map((step) => step.state),
+          ["done", "pending"],
+        );
+        assert.strictEqual(step1Calls, 0);
+        assert.strictEqual(finishCalls, 1);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "preserves pending R-59 receipt and settles COMMIT-cut when refresh/finish/reread defects or internally interrupts while keeping external caller cancellation effective (R-79 / P2-3)",
+    () =>
+      Effect.gen(function* () {
+        for (const mode of ["defect", "sync-throw", "internal-interrupt"] as const) {
+          let failFinish = true;
+          let armRefreshFault = false;
+          let replayReads = 0;
+          const h = yield* makeHarness({
+            wrapJournal: (real) => ({
+              ...real,
+              finish: (...args) =>
+                failFinish ? Effect.fail(sqlFailure("outage")) : real.finish(...args),
+              findByRequest: (...args) =>
+                Effect.suspend(() => {
+                  if (armRefreshFault) {
+                    replayReads += 1;
+                    if (replayReads === 2) {
+                      if (mode === "defect") return Effect.die(new Error("refresh defect"));
+                      if (mode === "sync-throw") throw new Error("refresh sync throw");
+                      return Effect.interrupt;
+                    }
+                  }
+                  return real.findByRequest(...args);
+                }),
+            }),
+          });
+          yield* h.executor.classifyOnStart();
+          const rev = yield* issueReview(h.reviews);
+          const reqId = SkillOperationRequestId.make(`req-r79-refresh-${mode}`);
+          const firstErr = yield* Effect.flip(
+            h.executor.execute({
+              session: ordinarySession(),
+              environmentId: ENV_ID,
+              reviewId: rev.reviewId,
+              requestId: reqId,
+              operationClass: "filesystem",
+              direction: "forward",
+              seal: () => Effect.succeed(makeSimplePlan()),
+            }),
+          );
+          assert.strictEqual(firstErr.reason, "storage-error");
+          assert.isDefined(firstErr.opId);
+
+          armRefreshFault = true;
+          const replay = yield* h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev.reviewId,
+            requestId: reqId,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          });
+          armRefreshFault = false;
+          assert.strictEqual(replayReads, 2);
+          assert.strictEqual(replay.receipt, "existing");
+          assert.strictEqual(replay.operation.opId, firstErr.opId);
+          assert.strictEqual(replay.operation.status, "pending");
+          failFinish = false;
+        }
+
+        // External caller cancellation while awaiting R-59 refresh still interrupts the caller.
+        let failFinish = true;
+        let armHoldRefresh = false;
+        let holdReads = 0;
+        const enteredRefresh = Deferred.makeUnsafe<void>();
+        const releaseRefresh = yield* makeGate();
+        const hCancel = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            finish: (...args) =>
+              failFinish ? Effect.fail(sqlFailure("outage")) : real.finish(...args),
+            findByRequest: (...args) =>
+              Effect.suspend(() => {
+                if (armHoldRefresh) {
+                  holdReads += 1;
+                  if (holdReads === 2) {
+                    return Deferred.succeed(enteredRefresh, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseRefresh)),
+                      Effect.andThen(real.findByRequest(...args)),
+                    );
+                  }
+                }
+                return real.findByRequest(...args);
+              }),
+          }),
+        });
+        yield* hCancel.executor.classifyOnStart();
+        const revCancel = yield* issueReview(hCancel.reviews);
+        const reqCancel = SkillOperationRequestId.make("req-r79-refresh-cancel");
+        yield* Effect.flip(
+          hCancel.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revCancel.reviewId,
+            requestId: reqCancel,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          }),
+        );
+        armHoldRefresh = true;
+        const caller = yield* Effect.forkScoped(
+          hCancel.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revCancel.reviewId,
+            requestId: reqCancel,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          }),
+        );
+        yield* Deferred.await(enteredRefresh);
+        yield* Fiber.interrupt(caller);
+        const callerExit = yield* Fiber.await(caller);
+        assert.isTrue(Exit.isFailure(callerExit) && Cause.hasInterruptsOnly(callerExit.cause));
+        failFinish = false;
+
+        // Reserve COMMIT-cut: if finish commits then defects, reread returns the terminal row to joiner;
+        // if reread defects/interrupts, joiner still receives the found snapshot without leaking a defect.
+        for (const cut of [
+          "finish-lost-ack-defect",
+          "reread-defect",
+          "reread-interrupt",
+        ] as const) {
+          const reserveCommitted = Deferred.makeUnsafe<void>();
+          const releaseReserve = yield* makeGate();
+          let cutReads = 0;
+          let failNextReread = false;
+          const hCut = yield* makeHarness({
+            wrapJournal: (real) => ({
+              ...real,
+              reserve: (...args) =>
+                Effect.gen(function* () {
+                  yield* real.reserve(...args);
+                  yield* Deferred.succeed(reserveCommitted, undefined);
+                  yield* Deferred.await(releaseReserve);
+                  return yield* sqlFailure("lost reserve reply");
+                }),
+              finish: (...args) =>
+                Effect.suspend(() => {
+                  if (cut === "finish-lost-ack-defect") {
+                    return Effect.andThen(
+                      real.finish(...args),
+                      Effect.die(new Error("commit-cut finish defect")),
+                    );
+                  }
+                  return Effect.tap(real.finish(...args), () =>
+                    Effect.sync(() => {
+                      failNextReread = true;
+                    }),
+                  );
+                }),
+              findByRequest: (...args) =>
+                Effect.suspend(() => {
+                  if (failNextReread) {
+                    cutReads += 1;
+                    failNextReread = false;
+                    if (cut === "reread-defect") return Effect.die(new Error("cut reread defect"));
+                    return Effect.interrupt;
+                  }
+                  return real.findByRequest(...args);
+                }),
+            }),
+          });
+          yield* hCut.executor.classifyOnStart();
+          const revCut = yield* issueReview(hCut.reviews);
+          const reqCut = SkillOperationRequestId.make(`req-r79-commit-cut-${cut}`);
+          const makeReq = () => ({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revCut.reviewId,
+            requestId: reqCut,
+            operationClass: "filesystem" as const,
+            direction: "forward" as const,
+            seal: () => Effect.succeed(makeSimplePlan()),
+          });
+          const initiator = yield* Effect.forkScoped(Effect.exit(hCut.executor.execute(makeReq())));
+          yield* Deferred.await(reserveCommitted);
+          const joiner = yield* Effect.forkScoped(hCut.executor.execute(makeReq()), {
+            startImmediately: true,
+          });
+          yield* Deferred.succeed(releaseReserve, undefined);
+
+          const initiatorExit = yield* Fiber.join(initiator);
+          assert.strictEqual(failReason(initiatorExit), "storage-error", cut);
+          const joinerRes = yield* Fiber.join(joiner);
+          assert.strictEqual(joinerRes.receipt, "existing", cut);
+          if (cut === "finish-lost-ack-defect") {
+            assert.strictEqual(joinerRes.operation.status, "conflict", cut);
+          } else {
+            assert.strictEqual(cutReads, 1, cut);
+            assert.strictEqual(joinerRes.operation.status, "pending", cut);
+          }
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "captures step construction throws, observer/worker defects and interrupts, and isSafePartialPrefix throws to durable receipts and keeps no-observer matrix (R-79 / P3-1 / P3-2)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Synchronous throw while constructing step effect settles via observation (conflict when unchanged).
+        const hSync = yield* makeHarness();
+        yield* hSync.executor.classifyOnStart();
+        const revSync = yield* issueReview(hSync.reviews);
+        const syncRes = yield* hSync.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revSync.reviewId,
+          requestId: SkillOperationRequestId.make("req-r79-step-sync-throw"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer: {
+                  proveTargets: () => Effect.succeed([fakeProof()]),
+                  observeSteps: () => Effect.succeed(["pre-0"]),
+                },
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () => {
+                      throw new Error("sync throw building step effect");
+                    },
+                  },
+                ],
+              }),
+            ),
+        });
+        assert.strictEqual(syncRes.receipt, "reserved");
+        assert.strictEqual(syncRes.operation.status, "conflict");
+
+        // 2. Observer defect/interrupt (proveTargets, listLeftovers, observeSteps) and
+        // isSafePartialPrefix throw settle live to repair-required with a receipt.
+        for (const cut of [
+          "prove-defect",
+          "prove-interrupt",
+          "leftovers-defect",
+          "leftovers-interrupt",
+          "observe-defect",
+          "observe-interrupt",
+          "safe-partial-throw",
+        ] as const) {
+          const hObs = yield* makeHarness({
+            worker: {
+              dispatch: (job) => {
+                if (job.op === "listLeftovers") {
+                  if (cut === "leftovers-defect") return Effect.die(new Error("leftovers defect"));
+                  if (cut === "leftovers-interrupt") return Effect.interrupt;
+                  return Effect.succeed([]);
+                }
+                return Effect.succeed({ kind: "absent" });
+              },
+            },
+          });
+          yield* hObs.executor.classifyOnStart();
+          const targetId = SkillOperationTargetIdentity.make(`skill:v1:r79-obs-${cut}`);
+          const revObs = yield* issueReview(hObs.reviews, {
+            evidence: { targetIdentity: targetId, version: "v1" },
+          });
+          let step0Done = false;
+          const resObs = yield* hObs.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revObs.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r79-obs-${cut}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  targetIdentity: targetId,
+                  claims: [defaultClaim(`obs-${cut}`)],
+                  observer: {
+                    proveTargets: () => {
+                      if (cut === "prove-defect") return Effect.die(new Error("prove defect"));
+                      if (cut === "prove-interrupt") return Effect.interrupt;
+                      return Effect.succeed([fakeProof()]);
+                    },
+                    observeSteps: (op) => {
+                      if (cut === "observe-defect" && op.steps[0]?.state === "pending") {
+                        return Effect.die(new Error("observe defect"));
+                      }
+                      if (cut === "observe-interrupt" && op.steps[0]?.state === "pending") {
+                        return Effect.interrupt;
+                      }
+                      return Effect.succeed([step0Done ? "post-0" : "pre-0", "pre-1"]);
+                    },
+                    isSafePartialPrefix: () => {
+                      if (cut === "safe-partial-throw") {
+                        throw new Error("isSafePartialPrefix throw");
+                      }
+                      return true;
+                    },
+                  },
+                  steps:
+                    cut === "safe-partial-throw"
+                      ? [
+                          {
+                            preimage: "pre-0",
+                            postimage: "post-0",
+                            undo: null,
+                            run: () =>
+                              Effect.sync(() => {
+                                step0Done = true;
+                                return { kind: "done" as const, receipt: absentReceipt };
+                              }),
+                          },
+                          {
+                            preimage: "pre-1",
+                            postimage: "post-1",
+                            undo: null,
+                            run: () =>
+                              Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                          },
+                        ]
+                      : [
+                          {
+                            preimage: "pre-0",
+                            postimage: "post-0",
+                            undo: null,
+                            run: () =>
+                              Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                          },
+                        ],
+                }),
+              ),
+          });
+          assert.strictEqual(resObs.receipt, "reserved", cut);
+          assert.strictEqual(resObs.operation.status, "repair-required", cut);
+          const rowObs = yield* hObs.journal.findByRequest(
+            SESSION_1,
+            SkillOperationRequestId.make(`req-r79-obs-${cut}`),
+          );
+          assert.strictEqual(rowObs?.status, "repair-required", cut);
+        }
+
+        // 3. P3-2 / R-79 no-observer matrix: valid done -> applied, unsent -> conflict, all other exits -> repair-required.
+        const hNoObs = yield* makeHarness();
+        yield* hNoObs.executor.classifyOnStart();
+        const { observer: _omitted, ...noObsBase } = makeSimplePlan();
+        const doneStep = Effect.succeed({ kind: "done" as const, receipt: absentReceipt });
+        const noObsCases = [
+          ["done", () => doneStep, undefined, "applied"],
+          [
+            "unsent",
+            () =>
+              Effect.fail(
+                new Worker.SkillMutationWorkerError({ reason: "message-too-large", unsent: true }),
+              ),
+            undefined,
+            "conflict",
+          ],
+          [
+            "worker-io",
+            () => Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+            undefined,
+            "repair-required",
+          ],
+          [
+            "step-defect",
+            () => Effect.die(new Error("no-obs defect")),
+            undefined,
+            "repair-required",
+          ],
+          ["step-interrupt", () => Effect.interrupt, undefined, "repair-required"],
+          ["tx-sql", () => doneStep, () => Effect.fail(sqlFailure()), "repair-required"],
+          [
+            "tx-defect",
+            () => doneStep,
+            () => Effect.die(new Error("no-obs tx defect")),
+            "repair-required",
+          ],
+          ["tx-interrupt", () => doneStep, () => Effect.interrupt, "repair-required"],
+        ] as const;
+        for (const [name, runStep, commitApplied, expected] of noObsCases) {
+          const targetId = SkillOperationTargetIdentity.make(`skill:v1:r79-noobs-${name}`);
+          const rev = yield* issueReview(hNoObs.reviews, {
+            evidence: { targetIdentity: targetId, version: "v1" },
+          });
+          const res = yield* hNoObs.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r79-noobs-${name}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed({
+                ...noObsBase,
+                targetIdentity: targetId,
+                claims: [],
+                steps: [{ preimage: "pre-0", postimage: "post-0", undo: null, run: runStep }],
+                ...(commitApplied ? { commitApplied } : {}),
+              }),
+          });
+          assert.strictEqual(res.operation.status, expected, `no-observer ${name}`);
+        }
+        assert.lengthOf(hNoObs.dispatches, 0);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "matches fresh runtime startup classification across every way forward can end (R-79 parity table)",
+    () =>
+      Effect.gen(function* () {
+        type ForwardCut =
+          | "stop-after-step-0"
+          | "step-1-worker-io"
+          | "step-1-worker-lost-drifted"
+          | "step-1-defect"
+          | "step-1-interrupt"
+          | "step-1-constructor-throw"
+          | "step-1-outcome-conflict"
+          | "step-1-outcome-repair"
+          | "step-0-invalid-receipt-unchanged"
+          | "step-0-invalid-receipt-drifted"
+          | "step-1-receipt-prep-defect"
+          | "step-1-receipt-prep-interrupt"
+          | "step-1-rejected-candidate-provable"
+          | "step-0-rejected-candidate-drifted"
+          | "step-0-marker-rollback-mutated"
+          | "step-0-marker-lost-ack"
+          | "final-tx-rollback-mutated"
+          | "final-tx-commit-success"
+          | "final-tx-commit-lost-ack-sql"
+          | "final-tx-commit-lost-ack-defect"
+          | "final-tx-commit-lost-ack-interrupt"
+          | "step-0-unsent-first-step-drifted";
+
+        type ParitySpec =
+          | {
+              readonly kind: "pending-parity";
+              readonly cut: ForwardCut;
+              readonly expected: "conflict" | "partial" | "repair-required";
+            }
+          | {
+              readonly kind: "terminal-commit";
+              readonly cut:
+                | "final-tx-commit-success"
+                | "final-tx-commit-lost-ack-sql"
+                | "final-tx-commit-lost-ack-defect"
+                | "final-tx-commit-lost-ack-interrupt";
+            }
+          | {
+              readonly kind: "r63-unsent-exception";
+              readonly cut: "step-0-unsent-first-step-drifted";
+            };
+
+        const cases: ReadonlyArray<ParitySpec> = [
+          { kind: "pending-parity", cut: "stop-after-step-0", expected: "partial" },
+          { kind: "pending-parity", cut: "step-1-worker-io", expected: "partial" },
+          {
+            kind: "pending-parity",
+            cut: "step-1-worker-lost-drifted",
+            expected: "repair-required",
+          },
+          { kind: "pending-parity", cut: "step-1-defect", expected: "partial" },
+          { kind: "pending-parity", cut: "step-1-interrupt", expected: "partial" },
+          { kind: "pending-parity", cut: "step-1-constructor-throw", expected: "partial" },
+          { kind: "pending-parity", cut: "step-1-outcome-conflict", expected: "partial" },
+          { kind: "pending-parity", cut: "step-1-outcome-repair", expected: "partial" },
+          { kind: "pending-parity", cut: "step-0-invalid-receipt-unchanged", expected: "conflict" },
+          {
+            kind: "pending-parity",
+            cut: "step-0-invalid-receipt-drifted",
+            expected: "repair-required",
+          },
+          {
+            kind: "pending-parity",
+            cut: "step-1-receipt-prep-defect",
+            expected: "repair-required",
+          },
+          { kind: "pending-parity", cut: "step-1-receipt-prep-interrupt", expected: "partial" },
+          {
+            kind: "pending-parity",
+            cut: "step-1-rejected-candidate-provable",
+            expected: "partial",
+          },
+          {
+            kind: "pending-parity",
+            cut: "step-0-rejected-candidate-drifted",
+            expected: "repair-required",
+          },
+          {
+            kind: "pending-parity",
+            cut: "step-0-marker-rollback-mutated",
+            expected: "repair-required",
+          },
+          { kind: "pending-parity", cut: "step-0-marker-lost-ack", expected: "partial" },
+          { kind: "pending-parity", cut: "final-tx-rollback-mutated", expected: "repair-required" },
+          { kind: "terminal-commit", cut: "final-tx-commit-success" },
+          { kind: "terminal-commit", cut: "final-tx-commit-lost-ack-sql" },
+          { kind: "terminal-commit", cut: "final-tx-commit-lost-ack-defect" },
+          { kind: "terminal-commit", cut: "final-tx-commit-lost-ack-interrupt" },
+          { kind: "r63-unsent-exception", cut: "step-0-unsent-first-step-drifted" },
+        ];
+
+        const invalidReceipt = {
+          version: 1 as const,
+          kind: "tree" as const,
+          identity: { dev: "bad", ino: "1" },
+          contentModeDigest: "invalid",
+        };
+
+        const runCut = (cut: ForwardCut, mode: "live" | "startup") =>
+          Effect.gen(function* () {
+            const images = ["pre-0", "pre-1"];
+            let sqlClient!: SqlClient.SqlClient;
+            let failAckMode: "none" | "sql" | "defect" | "interrupt" = "none";
+            let receiptPrepCalls = 0;
+            let observeCalls = 0;
+            let reserved = false;
+            let postReserveReads = 0;
+            const finishes: Array<string> = [];
+            const step0Committed = Deferred.makeUnsafe<void>();
+            const releaseAfterStep0 = yield* makeGate();
+
+            const observer: Executor.SkillOperationObserver = {
+              proveTargets: () => Effect.succeed([fakeProof()]),
+              observeSteps: () =>
+                Effect.sync(() => {
+                  observeCalls += 1;
+                  return images.slice();
+                }),
+              isSafePartialPrefix: (op, done) => done === 1 && op.steps[0]?.state === "done",
+            };
+
+            const h = yield* makeHarness({
+              startupInspectors: { setup: observer },
+              wrapSql: (real) => {
+                sqlClient = real;
+                const durable = NodeSqliteClient.withDurableTransaction(real);
+                return Object.assign(real, {
+                  withDurableTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                    Effect.tap(durable(effect), () =>
+                      Effect.suspend(() => {
+                        const ack = failAckMode;
+                        failAckMode = "none";
+                        if (ack === "sql") return Effect.fail(sqlFailure("lost commit ack"));
+                        if (ack === "defect")
+                          return Effect.die(new Error("lost commit ack defect"));
+                        if (ack === "interrupt") return Effect.interrupt;
+                        return Effect.void;
+                      }),
+                    ),
+                });
+              },
+              wrapJournal: (real) => ({
+                ...real,
+                reserve: (...args) =>
+                  Effect.tap(real.reserve(...args), () =>
+                    Effect.sync(() => {
+                      reserved = true;
+                    }),
+                  ),
+                findByRequest: (...args) =>
+                  Effect.suspend(() => {
+                    if (reserved) postReserveReads += 1;
+                    return real.findByRequest(...args);
+                  }),
+                prepareStepReceipt: (receipt) =>
+                  Effect.suspend(() => {
+                    receiptPrepCalls += 1;
+                    if (cut === "step-1-receipt-prep-defect" && receiptPrepCalls === 2) {
+                      return Effect.die(new Error("receipt prep defect"));
+                    }
+                    if (cut === "step-1-receipt-prep-interrupt" && receiptPrepCalls === 2) {
+                      return Effect.interrupt;
+                    }
+                    return real.prepareStepReceipt(receipt);
+                  }),
+                markStepDone: (opId, ord, receipt) =>
+                  Effect.gen(function* () {
+                    const res = yield* real.markStepDone(opId, ord, receipt);
+                    if (cut === "step-0-marker-rollback-mutated" && ord === 0) {
+                      return yield* sqlFailure("marker rollback");
+                    }
+                    if (cut === "step-0-marker-lost-ack" && ord === 0) {
+                      yield* sqlClient.afterCommit(
+                        Effect.sync(() => {
+                          failAckMode = "sql";
+                        }),
+                      );
+                    }
+                    if (cut === "stop-after-step-0" && ord === 0) {
+                      yield* sqlClient.afterCommit(
+                        Deferred.succeed(step0Committed, undefined).pipe(
+                          Effect.andThen(Deferred.await(releaseAfterStep0)),
+                        ),
+                      );
+                    }
+                    return res;
+                  }),
+                finish: (opId, status, details) =>
+                  Effect.gen(function* () {
+                    finishes.push(status);
+                    if (mode === "startup" && status !== "applied") {
+                      return yield* sqlFailure("block live settle for startup parity");
+                    }
+                    yield* real.finish(opId, status, details);
+                    if (status === "applied") {
+                      const nextAck =
+                        cut === "final-tx-commit-lost-ack-sql"
+                          ? "sql"
+                          : cut === "final-tx-commit-lost-ack-defect"
+                            ? "defect"
+                            : cut === "final-tx-commit-lost-ack-interrupt"
+                              ? "interrupt"
+                              : "none";
+                      if (nextAck !== "none") {
+                        yield* sqlClient.afterCommit(
+                          Effect.sync(() => {
+                            failAckMode = nextAck;
+                          }),
+                        );
+                      }
+                    }
+                  }),
+              }),
+            });
+            yield* h.executor.classifyOnStart();
+            const rev = yield* issueReview(h.reviews);
+            const reqId = SkillOperationRequestId.make(`req-parity-${cut}-${mode}`);
+
+            const plan = makeSimplePlan({
+              observer,
+              steps: [
+                {
+                  preimage: "pre-0",
+                  postimage: "post-0",
+                  undo: null,
+                  run: () => {
+                    if (cut === "step-0-unsent-first-step-drifted") {
+                      // Unrelated drift proves live uses R-63's zero-marker unsent shortcut without
+                      // observing, while startup (without the in-memory unsent fact) observes drift.
+                      images[0] = "unrelated-drift";
+                      return Effect.fail(
+                        new Worker.SkillMutationWorkerError({
+                          reason: "message-too-large",
+                          unsent: true,
+                        }),
+                      );
+                    }
+                    if (cut === "step-0-invalid-receipt-unchanged") {
+                      return Effect.succeed({ kind: "done" as const, receipt: invalidReceipt });
+                    }
+                    if (cut === "step-0-invalid-receipt-drifted") {
+                      images[0] = "drifted-0";
+                      return Effect.succeed({ kind: "done" as const, receipt: invalidReceipt });
+                    }
+                    if (cut === "step-0-rejected-candidate-drifted") {
+                      images[0] = "unexpected-0";
+                      return Effect.succeed({ kind: "done" as const, receipt: absentReceipt });
+                    }
+                    images[0] = "post-0";
+                    return Effect.succeed({ kind: "done" as const, receipt: absentReceipt });
+                  },
+                },
+                {
+                  preimage: "pre-1",
+                  postimage: "post-1",
+                  undo: null,
+                  run: () => {
+                    if (cut === "step-1-constructor-throw") {
+                      throw new Error("constructor throw");
+                    }
+                    if (cut === "step-1-worker-io") {
+                      return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }));
+                    }
+                    if (cut === "step-1-worker-lost-drifted") {
+                      images[1] = "post-1";
+                      return Effect.fail(
+                        new Worker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                      );
+                    }
+                    if (cut === "step-1-defect") {
+                      return Effect.die(new Error("step 1 defect"));
+                    }
+                    if (cut === "step-1-interrupt") {
+                      return Effect.interrupt;
+                    }
+                    if (cut === "step-1-outcome-conflict") {
+                      return Effect.succeed({ kind: "conflict" as const, reason: "blocked" });
+                    }
+                    if (cut === "step-1-outcome-repair") {
+                      return Effect.succeed({
+                        kind: "repair-required" as const,
+                        reason: "step-repair",
+                      });
+                    }
+                    if (
+                      cut === "step-1-rejected-candidate-provable" ||
+                      cut === "step-1-receipt-prep-interrupt"
+                    ) {
+                      // Step 1 reports done, but disk remains [post-0, pre-1].
+                      return Effect.succeed({ kind: "done" as const, receipt: absentReceipt });
+                    }
+                    images[1] = "post-1";
+                    return Effect.succeed({ kind: "done" as const, receipt: absentReceipt });
+                  },
+                },
+              ],
+              ...(cut === "final-tx-rollback-mutated"
+                ? { commitApplied: () => Effect.fail(sqlFailure("final tx rollback")) }
+                : {}),
+            });
+
+            const executeEffect = h.executor.execute({
+              session: ordinarySession(),
+              environmentId: ENV_ID,
+              reviewId: rev.reviewId,
+              requestId: reqId,
+              operationClass: "filesystem",
+              direction: "forward",
+              seal: () => Effect.succeed(plan),
+            });
+
+            let liveOutcome: Exit.Exit<
+              Executor.SkillOperationExecuteResult,
+              Executor.SkillOperationExecutorError
+            >;
+            if (cut === "stop-after-step-0") {
+              const fiber = yield* Effect.forkScoped(executeEffect);
+              yield* Deferred.await(step0Committed);
+              const stopFiber = yield* Effect.forkScoped(h.executor.stop(), {
+                startImmediately: true,
+              });
+              yield* Deferred.succeed(releaseAfterStep0, undefined);
+              yield* Fiber.join(stopFiber);
+              liveOutcome = yield* Fiber.await(fiber);
+            } else {
+              liveOutcome = yield* Effect.exit(executeEffect);
+            }
+
+            if (mode === "live") {
+              assert.isTrue(Exit.isSuccess(liveOutcome), `expected live success for ${cut}`);
+              if (Exit.isFailure(liveOutcome)) return yield* Effect.die("unexpected live failure");
+              if (cut === "step-1-receipt-prep-defect" || cut === "step-1-receipt-prep-interrupt") {
+                assert.strictEqual(receiptPrepCalls, 2, cut);
+              }
+              return {
+                operation: liveOutcome.value.operation,
+                finishes,
+                postReserveReads,
+                observeCalls,
+                dispatches: h.dispatches.length,
+                dbPath: h.dbPath,
+                baseDir: h.baseDir,
+                reqId,
+                scope: h.scope,
+                observer,
+              };
+            }
+
+            assert.strictEqual(failReason(liveOutcome), "storage-error", `startup setup ${cut}`);
+            const pendingRow = yield* h.journal.findByRequest(SESSION_1, reqId);
+            assert.isDefined(pendingRow);
+            assert.strictEqual(pendingRow.status, "pending");
+            yield* Scope.close(h.scope, Exit.void);
+
+            const restarted = yield* makeHarness({
+              dbPath: h.dbPath,
+              baseDir: h.baseDir,
+              startupInspectors: { setup: observer },
+            });
+            const report = yield* restarted.executor.classifyOnStart();
+            assert.strictEqual(report.readiness, "ready");
+            assert.lengthOf(report.outcomes, 1);
+            assert.strictEqual(report.outcomes[0]?.opId, pendingRow.opId);
+            return {
+              operation: { status: report.outcomes[0]!.status },
+              finishes,
+              postReserveReads,
+              observeCalls,
+              dispatches: h.dispatches.length,
+              dbPath: h.dbPath,
+              baseDir: h.baseDir,
+              reqId,
+              scope: restarted.scope,
+              observer,
+            };
+          });
+
+        for (const spec of cases) {
+          if (spec.kind === "terminal-commit") {
+            const live = yield* runCut(spec.cut, "live");
+            assert.strictEqual(live.operation.status, "applied", spec.cut);
+            assert.deepStrictEqual(live.finishes, ["applied"], spec.cut);
+            assert.strictEqual(live.postReserveReads, 1, spec.cut);
+            yield* Scope.close(live.scope, Exit.void);
+
+            const restarted = yield* makeHarness({
+              dbPath: live.dbPath,
+              baseDir: live.baseDir,
+              startupInspectors: { setup: live.observer },
+            });
+            const report = yield* restarted.executor.classifyOnStart();
+            assert.deepStrictEqual(report, { readiness: "ready", outcomes: [] }, spec.cut);
+            const stored = yield* restarted.journal.findByRequest(SESSION_1, live.reqId);
+            assert.deepStrictEqual(stored, live.operation, spec.cut);
+            continue;
+          }
+
+          const live = yield* runCut(spec.cut, "live");
+          const startup = yield* runCut(spec.cut, "startup");
+          if (spec.kind === "r63-unsent-exception") {
+            assert.strictEqual(live.operation.status, "conflict", spec.cut);
+            assert.strictEqual(live.observeCalls, 0, "R-63 unsent must run zero observations");
+            assert.strictEqual(live.dispatches, 0, "R-63 unsent must dispatch zero worker jobs");
+            assert.strictEqual(
+              startup.operation.status,
+              "repair-required",
+              "fresh startup observes unrelated drift without the in-memory R-63 unsent fact",
+            );
+            continue;
+          }
+
+          assert.strictEqual(
+            live.operation.status,
+            spec.expected,
+            `live status mismatch for ${spec.cut}`,
+          );
+          assert.strictEqual(
+            live.operation.status,
+            startup.operation.status,
+            `live (${live.operation.status}) diverged from startup (${startup.operation.status}) for ${spec.cut}`,
+          );
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "completes settle, mandatory reread, and COMMIT-cut reread even when a warning logger throws (R-79 / P3-1)",
+    () =>
+      Effect.gen(function* () {
+        for (const cut of ["after-forward", "after-finish"] as const) {
+          const images = ["pre-0", "pre-1"];
+          let warningCount = 0;
+          let postReserveReads = 0;
+          let finishCalls = 0;
+          let reserved = false;
+          const observer: Executor.SkillOperationObserver = {
+            proveTargets: () => Effect.succeed([fakeProof()]),
+            observeSteps: () => Effect.succeed(images.slice()),
+          };
+          const h = yield* makeHarness({
+            startupInspectors: { setup: observer },
+            wrapJournal: (real) => ({
+              ...real,
+              reserve: (...args) =>
+                Effect.tap(real.reserve(...args), () =>
+                  Effect.sync(() => {
+                    reserved = true;
+                  }),
+                ),
+              findByRequest: (...args) =>
+                Effect.suspend(() => {
+                  if (reserved) postReserveReads += 1;
+                  return real.findByRequest(...args);
+                }),
+              markStepDone: (...args) =>
+                cut === "after-forward"
+                  ? real
+                      .markStepDone(...args)
+                      .pipe(Effect.andThen(sqlFailure("intermediate marker rollback")))
+                  : real.markStepDone(...args),
+              finish: (...args) =>
+                Effect.suspend(() => {
+                  finishCalls += 1;
+                  return cut === "after-finish"
+                    ? real
+                        .finish(...args)
+                        .pipe(Effect.andThen(sqlFailure("finish acknowledged as failed")))
+                    : real.finish(...args);
+                }),
+            }),
+          });
+          yield* h.executor.classifyOnStart();
+          const rev = yield* issueReview(h.reviews);
+          const requestId = SkillOperationRequestId.make(`req-r79-p3-1-logger-${cut}`);
+          const throwingLogger = Logger.make(({ message }) => {
+            if (Array.isArray(message) && message[0] === "Settlement SQL failed") {
+              warningCount += 1;
+              throw new Error(`logger diagnostic defect ${cut}`);
+            }
+          });
+          const result = yield* h.executor
+            .execute({
+              session: ordinarySession(),
+              environmentId: ENV_ID,
+              reviewId: rev.reviewId,
+              requestId,
+              operationClass: "filesystem",
+              direction: "forward",
+              seal: () =>
+                Effect.succeed(
+                  makeSimplePlan({
+                    observer,
+                    steps: [
+                      {
+                        preimage: "pre-0",
+                        postimage: "post-0",
+                        undo: null,
+                        run: () =>
+                          cut === "after-forward"
+                            ? Effect.sync(() => {
+                                images[0] = "post-0";
+                                return { kind: "done" as const, receipt: absentReceipt };
+                              })
+                            : Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                      },
+                      {
+                        preimage: "pre-1",
+                        postimage: "post-1",
+                        undo: null,
+                        run: () => Effect.die("unexpected step replay or advancement"),
+                      },
+                    ],
+                  }),
+                ),
+            })
+            .pipe(Effect.provide(Logger.layer([throwingLogger], { mergeWithExisting: false })));
+
+          assert.strictEqual(result.receipt, "reserved", cut);
+          assert.strictEqual(
+            result.operation.status,
+            cut === "after-forward" ? "repair-required" : "conflict",
+            cut,
+          );
+          assert.deepStrictEqual(
+            result.operation.steps.map((step) => step.state),
+            ["pending", "pending"],
+            cut,
+          );
+          assert.strictEqual(warningCount, 1, cut);
+          assert.strictEqual(postReserveReads, 2, cut);
+          assert.strictEqual(finishCalls, 1, cut);
+        }
+
+        // Throwing logger on COMMIT-cut settlement warning still allows the COMMIT-cut reread.
+        let commitCutWarnings = 0;
+        const reserveCommitted = Deferred.makeUnsafe<void>();
+        const releaseReserve = yield* makeGate();
+        const hCut = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            reserve: (...args) =>
+              Effect.gen(function* () {
+                yield* real.reserve(...args);
+                yield* Deferred.succeed(reserveCommitted, undefined);
+                yield* Deferred.await(releaseReserve);
+                return yield* sqlFailure("lost reserve reply");
+              }),
+            finish: (...args) =>
+              real.finish(...args).pipe(Effect.andThen(sqlFailure("lost commit-cut finish ack"))),
+          }),
+        });
+        yield* hCut.executor.classifyOnStart();
+        const revCut = yield* issueReview(hCut.reviews);
+        const reqCut = SkillOperationRequestId.make("req-r79-p3-1-logger-commit-cut");
+        const commitCutLogger = Logger.make(({ message }) => {
+          if (Array.isArray(message) && message[0] === "COMMIT-cut settlement failed") {
+            commitCutWarnings += 1;
+            throw new Error("logger diagnostic defect commit-cut");
+          }
+        });
+        const makeCutReq = () => ({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revCut.reviewId,
+          requestId: reqCut,
+          operationClass: "filesystem" as const,
+          direction: "forward" as const,
+          seal: () => Effect.succeed(makeSimplePlan()),
+        });
+        const initiator = yield* Effect.forkScoped(
+          Effect.exit(
+            hCut.executor
+              .execute(makeCutReq())
+              .pipe(Effect.provide(Logger.layer([commitCutLogger], { mergeWithExisting: false }))),
+          ),
+        );
+        yield* Deferred.await(reserveCommitted);
+        const joiner = yield* Effect.forkScoped(hCut.executor.execute(makeCutReq()), {
+          startImmediately: true,
+        });
+        yield* Deferred.succeed(releaseReserve, undefined);
+
+        const initiatorExit = yield* Fiber.join(initiator);
+        assert.strictEqual(failReason(initiatorExit), "storage-error");
+        const joinerRes = yield* Fiber.join(joiner);
+        assert.strictEqual(joinerRes.receipt, "existing");
+        assert.strictEqual(joinerRes.operation.status, "conflict");
+        assert.strictEqual(commitCutWarnings, 1);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "captures proof result interpretation and callback/observer lookups as inconclusive or omitted diagnostics live and at startup (R-79 / P3-2)",
+    () =>
+      Effect.gen(function* () {
+        for (const cut of [
+          "targets-iterator",
+          "images-getter",
+          "details-getter",
+          "safe-partial-getter",
+        ] as const) {
+          let step0Done = false;
+          const makeObserver = (): Executor.SkillOperationObserver => {
+            const observer: Executor.SkillOperationObserver = {
+              proveTargets: () => {
+                const targets = [fakeProof()];
+                if (cut === "targets-iterator") {
+                  Object.defineProperty(targets, Symbol.iterator, {
+                    get: () => {
+                      throw new Error("observer target iteration defect");
+                    },
+                  });
+                }
+                return Effect.succeed(targets);
+              },
+              observeSteps: (op) => {
+                if (cut === "images-getter" && op.steps[0]?.state === "pending") {
+                  const badImages: Array<string | null> = ["pre-0"];
+                  Object.defineProperty(badImages, 0, {
+                    get: () => {
+                      throw new Error("observer image index getter defect");
+                    },
+                  });
+                  return Effect.succeed(badImages);
+                }
+                return Effect.succeed(
+                  cut === "safe-partial-getter"
+                    ? [step0Done ? "post-0" : "pre-0", "pre-1"]
+                    : ["pre-0"],
+                );
+              },
+            };
+            if (cut === "safe-partial-getter") {
+              Object.defineProperty(observer, "isSafePartialPrefix", {
+                enumerable: true,
+                get: () => {
+                  throw new Error("isSafePartialPrefix lookup defect");
+                },
+              });
+            }
+            if (cut === "details-getter") {
+              Object.defineProperty(observer, "buildFinishDetails", {
+                enumerable: true,
+                get: () => {
+                  throw new Error("buildFinishDetails lookup defect");
+                },
+              });
+            }
+            return observer;
+          };
+
+          const expectedStatus = cut === "details-getter" ? "conflict" : "repair-required";
+          const runCase = (mode: "live" | "startup") =>
+            Effect.gen(function* () {
+              step0Done = false;
+              const observer = makeObserver();
+              const h = yield* makeHarness({
+                startupInspectors: { setup: observer },
+                wrapJournal: (real) => ({
+                  ...real,
+                  finish: (opId, status, details) =>
+                    mode === "startup" && status !== "applied"
+                      ? Effect.fail(sqlFailure("block live settle for startup comparison"))
+                      : real.finish(opId, status, details),
+                }),
+              });
+              yield* h.executor.classifyOnStart();
+              const rev = yield* issueReview(h.reviews);
+              const requestId = SkillOperationRequestId.make(`req-r79-p3-2-${cut}-${mode}`);
+              const steps =
+                cut === "safe-partial-getter"
+                  ? [
+                      {
+                        preimage: "pre-0",
+                        postimage: "post-0",
+                        undo: null,
+                        run: () =>
+                          Effect.sync(() => {
+                            step0Done = true;
+                            return { kind: "done" as const, receipt: absentReceipt };
+                          }),
+                      },
+                      {
+                        preimage: "pre-1",
+                        postimage: "post-1",
+                        undo: null,
+                        run: () =>
+                          Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                      },
+                    ]
+                  : [
+                      {
+                        preimage: "pre-0",
+                        postimage: "post-0",
+                        undo: null,
+                        run: () =>
+                          Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                      },
+                    ];
+
+              const exec = h.executor.execute({
+                session: ordinarySession(),
+                environmentId: ENV_ID,
+                reviewId: rev.reviewId,
+                requestId,
+                operationClass: "filesystem",
+                direction: "forward",
+                seal: () => Effect.succeed(makeSimplePlan({ observer, steps })),
+              });
+
+              if (mode === "live") {
+                const res = yield* exec;
+                assert.strictEqual(res.receipt, "reserved", cut);
+                assert.strictEqual(res.operation.status, expectedStatus, cut);
+                assert.isNull(res.operation.finishDetails, cut);
+                return;
+              }
+
+              const err = yield* Effect.flip(exec);
+              assert.strictEqual(err.reason, "storage-error", cut);
+              const pending = yield* h.journal.findByRequest(SESSION_1, requestId);
+              assert.strictEqual(pending?.status, "pending", cut);
+              yield* Scope.close(h.scope, Exit.void);
+
+              const fresh = yield* makeHarness({
+                baseDir: h.baseDir,
+                dbPath: h.dbPath,
+                startupInspectors: { setup: makeObserver() },
+              });
+              const report = yield* fresh.executor.classifyOnStart();
+              assert.strictEqual(report.readiness, "ready", cut);
+              assert.deepStrictEqual(
+                report.outcomes,
+                [{ opId: pending!.opId, status: expectedStatus }],
+                cut,
+              );
+            });
+
+          yield* runCase("live");
+          yield* runCase("startup");
+        }
+
+        // Throwing observer getter on sealedPlan is captured inside forward/settle -> repair-required with receipt.
+        const hObsGetter = yield* makeHarness();
+        yield* hObsGetter.executor.classifyOnStart();
+        const revObsGetter = yield* issueReview(hObsGetter.reviews);
+        const reqObsGetter = SkillOperationRequestId.make("req-r79-p3-2-observer-getter");
+        let stepRuns = 0;
+        const basePlan = makeSimplePlan({
+          steps: [
+            {
+              preimage: "pre-0",
+              postimage: "post-0",
+              undo: null,
+              run: () =>
+                Effect.sync(() => {
+                  stepRuns += 1;
+                  return { kind: "done" as const, receipt: absentReceipt };
+                }),
+            },
+          ],
+        });
+        const planWithThrowingObserver = { ...basePlan };
+        Object.defineProperty(planWithThrowingObserver, "observer", {
+          enumerable: true,
+          get: () => {
+            throw new Error("sealedPlan.observer getter defect");
+          },
+        });
+        const obsGetterRes = yield* hObsGetter.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revObsGetter.reviewId,
+          requestId: reqObsGetter,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () => Effect.succeed(planWithThrowingObserver),
+        });
+        assert.strictEqual(obsGetterRes.receipt, "reserved");
+        assert.strictEqual(obsGetterRes.operation.status, "repair-required");
+        assert.strictEqual(stepRuns, 0);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "requires a usable Undo archive before settling a live non-zero prefix to partial, keeping claims on corrupted archives to match startup (R-79 / P3-3)",
+    () =>
+      Effect.gen(function* () {
+        for (const archiveState of ["corrupted", "intact"] as const) {
+          const expectedStatus = archiveState === "corrupted" ? "repair-required" : "partial";
+          const runArchiveCase = (mode: "live" | "startup") =>
+            Effect.gen(function* () {
+              const images = ["pre-0", "pre-1"];
+              let sqlClient!: SqlClient.SqlClient;
+              let failMarkerAck = false;
+              const observer: Executor.SkillOperationObserver = {
+                proveTargets: () => Effect.succeed([fakeProof()]),
+                observeSteps: () => Effect.sync(() => images.slice()),
+                isSafePartialPrefix: (op, done) => done === 1 && op.steps[0]?.state === "done",
+              };
+              let baseDir = "";
+              const h = yield* makeHarness({
+                startupInspectors: { setup: observer },
+                wrapSql: (real) => {
+                  sqlClient = real;
+                  const durable = NodeSqliteClient.withDurableTransaction(real);
+                  return Object.assign(real, {
+                    withDurableTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                      Effect.tap(durable(effect), () =>
+                        Effect.suspend(() => {
+                          if (!failMarkerAck) return Effect.void;
+                          failMarkerAck = false;
+                          return Effect.fail(sqlFailure("lost marker ack"));
+                        }),
+                      ),
+                  });
+                },
+                wrapJournal: (real) => ({
+                  ...real,
+                  markStepDone: (opId, ord, receipt) =>
+                    Effect.gen(function* () {
+                      const res = yield* real.markStepDone(opId, ord, receipt);
+                      if (ord === 0) {
+                        yield* sqlClient.afterCommit(
+                          Effect.sync(() => {
+                            failMarkerAck = true;
+                            if (archiveState === "corrupted") {
+                              NodeFS.writeFileSync(
+                                `${baseDir}/userdata/library/undo/v1/${opId}/0.bin`,
+                                "bad",
+                              );
+                            }
+                          }),
+                        );
+                      }
+                      return res;
+                    }),
+                  finish: (opId, status, details) =>
+                    mode === "startup" && status !== "applied"
+                      ? Effect.fail(sqlFailure("block live settle for startup comparison"))
+                      : real.finish(opId, status, details),
+                }),
+              });
+              baseDir = h.baseDir;
+              yield* h.executor.classifyOnStart();
+              const rev = yield* issueReview(h.reviews);
+              const requestId = SkillOperationRequestId.make(
+                `req-r79-p3-3-${archiveState}-${mode}`,
+              );
+              const exec = h.executor.execute({
+                session: ordinarySession(),
+                environmentId: ENV_ID,
+                reviewId: rev.reviewId,
+                requestId,
+                operationClass: "filesystem",
+                direction: "forward",
+                seal: () =>
+                  Effect.succeed(
+                    makeSimplePlan({
+                      observer,
+                      steps: [
+                        {
+                          preimage: "pre-0",
+                          postimage: "post-0",
+                          undo: new TextEncoder().encode("reviewed undo bytes"),
+                          run: () =>
+                            Effect.sync(() => {
+                              images[0] = "post-0";
+                              return { kind: "done" as const, receipt: absentReceipt };
+                            }),
+                        },
+                        {
+                          preimage: "pre-1",
+                          postimage: "post-1",
+                          undo: null,
+                          run: () => Effect.die("unexpected step 1 run"),
+                        },
+                      ],
+                    }),
+                  ),
+              });
+
+              if (mode === "live") {
+                const res = yield* exec;
+                assert.strictEqual(res.receipt, "reserved", archiveState);
+                assert.strictEqual(res.operation.status, expectedStatus, archiveState);
+                const [claims] = yield* h.sql<{ count: number }>`
+                  SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${res.operation.opId}
+                `;
+                if (archiveState === "corrupted") {
+                  assert.isAbove(claims?.count ?? 0, 0, "corrupted archive must retain claim");
+                } else {
+                  assert.strictEqual(claims?.count, 0, "intact archive partial releases claim");
+                }
+                return res.operation.status;
+              }
+
+              const err = yield* Effect.flip(exec);
+              assert.strictEqual(err.reason, "storage-error", archiveState);
+              const pending = yield* h.journal.findByRequest(SESSION_1, requestId);
+              assert.strictEqual(pending?.status, "pending", archiveState);
+              yield* Scope.close(h.scope, Exit.void);
+
+              const fresh = yield* makeHarness({
+                baseDir: h.baseDir,
+                dbPath: h.dbPath,
+                startupInspectors: { setup: observer },
+              });
+              const report = yield* fresh.executor.classifyOnStart();
+              assert.strictEqual(report.readiness, "ready", archiveState);
+              assert.deepStrictEqual(
+                report.outcomes,
+                [{ opId: pending!.opId, status: expectedStatus }],
+                archiveState,
+              );
+              return report.outcomes[0]!.status;
+            });
+
+          const liveStatus = yield* runArchiveCase("live");
+          const startupStatus = yield* runArchiveCase("startup");
+          assert.strictEqual(liveStatus, startupStatus, archiveState);
         }
       }).pipe(Effect.provide(runLayer)),
   );

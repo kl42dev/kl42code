@@ -211,6 +211,8 @@ const CLEARED_TABLES: ReadonlyArray<string> = [
   "auth_sessions",
   "auth_pairing_links",
   "peer_environment_links",
+  "skill_realizations",
+  "skill_placements",
   "skill_operation_claims",
   "skill_operation_steps",
   "skill_operations",

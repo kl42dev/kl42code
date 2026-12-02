@@ -80,6 +80,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import { CloudManagedEndpointRuntime } from "../cloud/ManagedEndpointRuntime.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import * as PackageLibrary from "../library/PackageLibrary.ts";
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -148,7 +149,7 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const layerPlatformTest = Layer.mergeAll(
   NodeServices.layer,
@@ -436,6 +437,7 @@ const withRuntimeTestDependencies = <A, E, R>(
     Layer.provide(McpProviderSessions.layer),
     Layer.provide(database),
     Layer.provide(layerCheckpointStoreTest),
+    Layer.provide(PackageLibrary.layer),
     Layer.provide(layerServerConfig),
     Layer.provideMerge(ServerSettings.layerTest()),
     Layer.provide(registry),
@@ -555,6 +557,141 @@ it.effect("production preflight offers Shake from the composed rescue seed layer
     assert.strictEqual(shake?.coverage?.records, 2);
     assert.isDefined(preflight.cut);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
+);
+
+it.effect(
+  "shares the enclosing PackageLibrary instance with LibrarySessionPreparation instead of building a nested copy",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      let getSelectionCalls = 0;
+      const projectId = ProjectId.make("project-shared-library");
+      const threadId = ThreadId.make("thread-shared-library");
+      const providerSessionId = ProviderSessionId.make("session-shared-library");
+      const fixtureInstance = {
+        ...providerInstance,
+        orchestrationAdapter: {
+          ...orchestrationAdapter,
+          openSession: () =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterProtocolError({
+                driver,
+                detail: "stop-after-library-admission",
+              }),
+            ),
+        },
+      } satisfies ProviderInstance;
+      const registry = Layer.merge(
+        ModelManifest.layerTest,
+        Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+          getInstance: (instanceId) =>
+            Effect.succeed(instanceId === fixtureInstance.instanceId ? fixtureInstance : undefined),
+          listInstances: Effect.succeed([fixtureInstance]),
+        }),
+      );
+      const spyPackageLibrary = Layer.effect(
+        PackageLibrary.PackageLibrary,
+        Effect.map(PackageLibrary.PackageLibrary, (real) => ({
+          ...real,
+          getProjectSelection: (input) => {
+            getSelectionCalls += 1;
+            return real.getProjectSelection(input);
+          },
+        })),
+      ).pipe(Layer.provide(PackageLibrary.layer));
+      const runtime = RuntimeLayer.layerProduction.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            spyPackageLibrary,
+            ProviderInstallationGate.layer,
+            ServerSecretStore.layer,
+            ManagedPolicy.layerTest(),
+            ProjectStore.layer,
+            Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+            Layer.mock(CloudManagedEndpointRuntime)({}),
+            Layer.mock(DocumentText.DocumentText)({}),
+            Layer.mock(AnalyticsService.AnalyticsService)({}),
+            Layer.mock(TerminalManager.TerminalManager)({}),
+            Layer.mock(PreviewManager.PreviewManager)({}),
+            Layer.mock(DeviceService.DeviceService)({}),
+            Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+            Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+              peek: () =>
+                Effect.succeed({
+                  repositoryIdentity: null,
+                  faviconPath: null,
+                  repositoryIdentityResolved: false,
+                }),
+              getAvailable: () =>
+                Effect.succeed({
+                  repositoryIdentity: null,
+                  faviconPath: null,
+                  repositoryIdentityResolved: false,
+                }),
+              invalidate: () => Effect.void,
+            }),
+            Layer.mock(WorktreeSetupTracker.WorktreeSetupTracker)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
+            Layer.mock(WorkspacePaths.WorkspacePaths)({
+              normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot),
+            }),
+            Layer.mock(SecretResolver.SecretResolver)({}),
+            Layer.mock(TextGeneration.TextGeneration)({}),
+          ),
+        ),
+        Layer.provide(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [modelSelection.instanceId]: { driver: "codex", enabled: true },
+            },
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        yield* projects.create({
+          commandId: CommandId.make("cmd-shared-lib-project"),
+          projectId,
+          title: "Shared Library Project",
+          workspaceRoot: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("cmd-shared-lib-thread"),
+          threadId,
+          projectId,
+          title: "Shared Library Thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const openExit = yield* Effect.exit(
+          sessions.open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy: {
+              cwd: null,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            },
+          }),
+        );
+        assert.isTrue(openExit._tag === "Failure");
+      }).pipe(
+        Effect.provide(
+          withRuntimeTestDependencies(runtime, registry, Layer.succeed(SqlClient.SqlClient, sql)),
+        ),
+      );
+      assert.strictEqual(getSelectionCalls, 1);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
 );
 
 const layerRescueMethodsFixture = Layer.succeed(ContextRescueService.ContextRescueMethods, {
@@ -2322,6 +2459,7 @@ const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionRep
   Layer.provide(McpProviderSessions.layer),
   Layer.provideMerge(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
+  Layer.provide(PackageLibrary.layer),
   Layer.provide(layerServerConfig),
   Layer.provide(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
@@ -2449,6 +2587,7 @@ const layerProjectDeletionTest = Layer.mergeAll(
   Layer.provide(McpProviderSessions.layer),
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
+  Layer.provide(PackageLibrary.layer),
   // Exposed so tests can reach the attachments directory that resource cleanup removes from.
   Layer.provideMerge(layerServerConfig),
   Layer.provide(ServerSettings.layerTest()),
@@ -3330,6 +3469,7 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
   Layer.provide(McpProviderSessions.layer),
   Layer.provideMerge(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
+  Layer.provide(PackageLibrary.layer),
   Layer.provide(layerServerConfig),
   Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
@@ -16562,6 +16702,7 @@ const layerQueueResumeDisabledInstanceTest = Layer.mergeAll(
   Layer.provide(McpProviderSessions.layer),
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
+  Layer.provide(PackageLibrary.layer),
   Layer.provide(layerServerConfig),
   Layer.provide(
     ServerSettings.layerTest({
@@ -16874,6 +17015,7 @@ it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) =
           Layer.provide(McpProviderSessions.layer),
           Layer.provideMerge(SqlitePersistence.layerMemory),
           Layer.provide(layerCheckpointStoreTest),
+          Layer.provide(PackageLibrary.layer),
           Layer.provide(layerServerConfig),
           Layer.provide(ServerSettings.layerTest({ activePromptsEnabled: true })),
           Layer.provide(layerGitWorkflowTest),

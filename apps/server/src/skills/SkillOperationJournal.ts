@@ -1059,6 +1059,7 @@ const make = Effect.gen(function* () {
     recordUndo,
     listHistory,
     readUndo,
+    verifyUndo,
     classifyOnStart,
   };
 });

@@ -13,9 +13,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import {
+  evaluateSafePartialPrefix,
   isSqlError,
   logSettlementWarning,
-  observeOperation,
+  observeOperationOutcome,
   prepareFinishDetails,
   type SkillJournalOperation,
   type SkillOperationJournalFailure,
@@ -118,22 +119,19 @@ const make = Effect.gen(function* () {
     innerPlan?: Schema.Json,
     inspector?: SkillOperationObserver,
   ) {
-    const isSafePartial =
-      innerPlan !== undefined &&
-      inspector?.isSafePartialPrefix?.(operation, visibleSteps, innerPlan) === true;
-
-    let status: SkillOps.SkillOperationFinishedStatus;
-    if (visibleSteps === operation.steps.length) {
-      status = "applied";
-    } else if (isSafePartial) {
-      status = "partial";
-    } else {
-      status = "repair-required";
-    }
+    const status: SkillOps.SkillOperationFinishedStatus =
+      visibleSteps === operation.steps.length
+        ? "applied"
+        : evaluateSafePartialPrefix(inspector, operation, visibleSteps, innerPlan) === "safe"
+          ? "partial"
+          : "repair-required";
 
     const preparedDetails = yield* prepareFinishDetails(
       journal,
-      inspector?.buildFinishDetails?.(operation, status, visibleSteps),
+      inspector,
+      operation,
+      status,
+      visibleSteps,
     );
     if (status !== "applied" || operation.undoOfOpId === null) {
       return yield* Effect.as(journal.finish(operation.opId, status, preparedDetails), status);
@@ -153,13 +151,32 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const inspectorFor = (
+    startupInspectors: SkillOperationStartupInspectors,
+    kind: SkillOps.SkillOperationKind,
+  ): SkillOperationObserver | undefined => {
+    try {
+      return startupInspectors[kind];
+    } catch {
+      return undefined;
+    }
+  };
+
   const classifyPendingOperations = Effect.fnUntraced(function* (
     startupInspectors: SkillOperationStartupInspectors,
   ) {
     const decodedPlans = new Map<SkillOps.SkillOperationId, Schema.Json>();
     const outcomes: Array<SkillOperationStartupOutcome> = [];
     const classifications = yield* journal.classifyOnStart((operation) =>
-      observeOperation(worker, operation, startupInspectors[operation.kind], decodedPlans),
+      Effect.map(
+        observeOperationOutcome(
+          worker,
+          operation,
+          inspectorFor(startupInspectors, operation.kind),
+          decodedPlans,
+        ),
+        (observation) => (observation.kind === "proved" ? observation.images : null),
+      ),
     );
 
     for (const classification of classifications) {
@@ -169,7 +186,7 @@ const make = Effect.gen(function* () {
           classification.operation,
           classification.visibleSteps,
           decodedPlans.get(opId),
-          startupInspectors[classification.operation.kind],
+          inspectorFor(startupInspectors, classification.operation.kind),
         );
         outcomes.push({ opId, status });
       } else if (classification.kind === "closed") {

@@ -16,6 +16,11 @@ function sha256Hex(input: string): string {
   return NodeCrypto.createHash("sha256").update(input, "utf8").digest("hex");
 }
 
+/** @public Canonical NFC case-folded leaf key matching the journal's claim validation rule. */
+export function skillLeafKey(leaf: string): string {
+  return leaf.normalize("NFC").toLowerCase().normalize("NFC");
+}
+
 /** @public Canonical logical root claim key shared across Setup and leaf actions. */
 export function skillLogicalRootKey(input: {
   readonly scope: "environment" | "registered" | "worktree";

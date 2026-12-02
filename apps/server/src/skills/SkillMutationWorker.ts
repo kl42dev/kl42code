@@ -90,7 +90,15 @@ export function resolveSkillMutationWorkerLaunch(input: {
 export class SkillMutationWorker extends Context.Service<
   SkillMutationWorker,
   {
-    readonly publishCopy: (...args: Parameters<TreeSvc["publishCopy"]>) => WorkerOp<SkillTreeImage>;
+    readonly prepareCopy: (
+      input: WorkerMain.CopyLibrarySource,
+    ) => WorkerOp<WorkerMain.PrepareCopyWorkerResult>;
+    readonly publishCopy: (
+      proof: Parameters<TreeSvc["publishCopy"]>[0],
+      expected: Parameters<TreeSvc["publishCopy"]>[1],
+      operationId: Parameters<TreeSvc["publishCopy"]>[2],
+      plan: WorkerMain.WorkerPublishCopyPlan,
+    ) => WorkerOp<SkillTreeImage>;
     readonly observe: (...args: Parameters<TreeSvc["observe"]>) => WorkerOp<Obs>;
     readonly createSetupParent: (
       ...args: Parameters<TreeSvc["createSetupParent"]>
@@ -306,6 +314,9 @@ const make = Effect.gen(function* () {
       : { op: "observe", proof, slot: slot as WorkerMain.WorkerRootSlot };
 
   return SkillMutationWorker.of({
+    prepareCopy: Effect.fn("SkillMutationWorker.prepareCopy")((input) =>
+      runJob<WorkerMain.PrepareCopyWorkerResult>({ op: "prepareCopy", input }),
+    ),
     publishCopy: Effect.fn("SkillMutationWorker.publishCopy")(
       (proof, expected, operationId, plan) =>
         runJob<SkillTreeImage>({ op: "publishCopy", proof, expected, operationId, plan }),

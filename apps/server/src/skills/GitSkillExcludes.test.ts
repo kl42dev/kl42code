@@ -1518,4 +1518,157 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         ).toEqual({ status: "unavailable", changed: false, stage: "platform" });
       }).pipe(Effect.provide(serviceLayer)),
   );
+
+  it.effect(
+    "inspects exclude state read-only without creating info directory or attempting flock",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* repoFixture();
+        const excludes = yield* Excludes.GitSkillExcludes;
+        const platform = yield* HostProcess.Platform;
+        const architecture = yield* HostProcess.Architecture;
+
+        const failOnFlock = nativeProbe((call, run) => {
+          if (call.funcName === "flock") {
+            throw new Error("inspect must never attempt flock");
+          }
+          return run();
+        });
+        const inspectReadOnly = (input: Parameters<typeof excludes.inspect>[0]) =>
+          excludes
+            .inspect(input)
+            .pipe(Effect.provideService(Excludes.LoadSkillTreeNative, failOnFlock));
+
+        expect(
+          yield* inspectReadOnly({
+            target: {
+              boundary: fx.registeredTarget().boundary,
+              git: { kind: "none", reason: "no-repository" },
+            },
+            environmentId: ENV_A,
+          }),
+        ).toEqual({ status: "no-git-directory", reason: "no-repository" });
+
+        // Missing info directory returns blockPresent: false without creating info/.
+        NodeFS.rmSync(fx.infoDir, { recursive: true, force: true });
+        expect(NodeFS.existsSync(fx.infoDir)).toBe(false);
+        const missingInfo = yield* inspectReadOnly({
+          target: fx.registeredTarget(),
+          environmentId: ENV_A,
+        });
+        expect(missingInfo).toEqual({
+          status: "ok",
+          blockPresent: false,
+          blockDigest: null,
+          hasReservedSlotRules: false,
+          managedLeaves: [],
+        });
+        expect(NodeFS.existsSync(fx.infoDir)).toBe(false);
+
+        const synced = yield* excludes.sync({
+          target: fx.registeredTarget(),
+          environmentId: ENV_A,
+          rules: { managedLinkLeaves: ["review", "my skill"], slotsInUse: true },
+          verifyPaths: [STAGE_SLOT],
+        });
+        expect(synced.status).toBe("effective");
+        if (synced.status !== "effective") return;
+
+        // Hold an exclusive flock on info/ from an independent descriptor while inspecting read-only.
+        const mtimeBefore = NodeFS.statSync(fx.excludeFile).mtimeMs;
+        using holder = openSkillTreeNative(platform, architecture);
+        const infoFd = holder.native.openRoot(fx.infoDir);
+        try {
+          holder.native.flock(infoFd, "exclusive-nonblocking");
+          const inspected = yield* inspectReadOnly({
+            target: fx.registeredTarget(),
+            environmentId: ENV_A,
+            verifyPaths: [STAGE_SLOT],
+          });
+          expect(inspected).toEqual({
+            status: "ok",
+            blockPresent: true,
+            blockDigest: synced.blockDigest,
+            hasReservedSlotRules: true,
+            managedLeaves: ["my skill", "review"],
+            verification: { status: "effective" },
+          });
+        } finally {
+          holder.native.flock(infoFd, "unlock");
+          holder.native.close(infoFd);
+        }
+        expect(NodeFS.statSync(fx.excludeFile).mtimeMs).toBe(mtimeBefore);
+
+        // Malformed block reports unavailable stage parse without editing exclude or locking.
+        NodeFS.writeFileSync(fx.excludeFile, `# BEGIN T3-SKILLS ${ENV_A}\n/.t3-skill-stage-*\n`);
+        expect(
+          yield* inspectReadOnly({
+            target: fx.registeredTarget(),
+            environmentId: ENV_A,
+          }),
+        ).toEqual({ status: "unavailable", stage: "parse" });
+      }).pipe(Effect.provide(serviceLayer)),
+  );
+
+  it.effect(
+    "sync checks expectedPreimage under flock and conflicts on both different and identical external blocks (R-69)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* repoFixture();
+        const excludes = yield* Excludes.GitSkillExcludes;
+
+        // First write a different block externally after caller observed no block.
+        const externalOther = [
+          `# BEGIN T3-SKILLS ${ENV_A}`,
+          "/.t3-skill-stage-*",
+          "/.t3-skill-quarantine-*",
+          "/.agents/skills/.t3-skill-swap-*",
+          "/.agents/skills/external-link",
+          `# END T3-SKILLS ${ENV_A}`,
+          "",
+        ].join("\n");
+        NodeFS.writeFileSync(fx.excludeFile, externalOther);
+
+        const diffOutcome = yield* excludes.sync({
+          target: fx.registeredTarget(),
+          environmentId: ENV_A,
+          rules: { managedLinkLeaves: [], slotsInUse: true },
+          verifyPaths: [STAGE_SLOT],
+          expectedPreimage: { blockPresent: false, blockDigest: null },
+        });
+        expect(diffOutcome.status).toBe("conflict");
+        if (diffOutcome.status === "conflict") {
+          expect(diffOutcome.changed).toBe(false);
+          expect(diffOutcome.blockPresent).toBe(true);
+        }
+        expect(NodeFS.readFileSync(fx.excludeFile, "utf8")).toBe(externalOther);
+
+        // Even when an external writer wrote the exact block we intended, expectedPreimage still conflicts.
+        const externalExact = [
+          `# BEGIN T3-SKILLS ${ENV_A}`,
+          "/.t3-skill-stage-*",
+          "/.t3-skill-quarantine-*",
+          "/.agents/skills/.t3-skill-swap-*",
+          `# END T3-SKILLS ${ENV_A}`,
+          "",
+        ].join("\n");
+        NodeFS.writeFileSync(fx.excludeFile, externalExact);
+
+        const exactOutcome = yield* excludes.sync({
+          target: fx.registeredTarget(),
+          environmentId: ENV_A,
+          rules: { managedLinkLeaves: [], slotsInUse: true },
+          verifyPaths: [STAGE_SLOT],
+          expectedPreimage: { blockPresent: false, blockDigest: null },
+        });
+        expect(exactOutcome.status).toBe("conflict");
+        if (exactOutcome.status === "conflict") {
+          expect(exactOutcome.changed).toBe(false);
+          expect(exactOutcome.blockPresent).toBe(true);
+        }
+        expect(NodeFS.readFileSync(fx.excludeFile, "utf8")).toBe(externalExact);
+      }).pipe(Effect.provide(serviceLayer)),
+  );
 });

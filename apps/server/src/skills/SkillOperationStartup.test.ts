@@ -179,6 +179,8 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
   const fakeWorkerLayer = Layer.succeed(
     Worker.SkillMutationWorker,
     Worker.SkillMutationWorker.of({
+      prepareCopy: () =>
+        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       publishCopy: () =>
         Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       observe: (...args) => {
@@ -974,6 +976,210 @@ describe("SkillOperationStartup", () => {
             { opId: seeded.operation.opId, status: "repair-required" },
           ]);
         }).pipe(Effect.provide(realLayer));
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "classifies observer/worker defects and interrupts and isSafePartialPrefix throws as inconclusive repair-required and omits throwing finish details at startup (R-79 / P3-1)",
+    () =>
+      Effect.gen(function* () {
+        for (const cut of [
+          "prove-defect",
+          "prove-interrupt",
+          "leftovers-defect",
+          "leftovers-interrupt",
+          "observe-defect",
+          "observe-interrupt",
+          "safe-partial-throw",
+          "build-details-throw",
+        ] as const) {
+          const h = yield* makeStartupHarness({
+            worker: {
+              dispatch: (job) => {
+                if (job.op === "listLeftovers") {
+                  if (cut === "leftovers-defect") {
+                    return Effect.die(new Error("startup leftovers defect"));
+                  }
+                  if (cut === "leftovers-interrupt") return Effect.interrupt;
+                  return Effect.succeed([]);
+                }
+                return Effect.succeed({ kind: "absent" });
+              },
+            },
+            startupInspectors: {
+              setup: {
+                proveTargets: () => {
+                  if (cut === "prove-defect") return Effect.die(new Error("startup prove defect"));
+                  if (cut === "prove-interrupt") return Effect.interrupt;
+                  return Effect.succeed([fakeProof()]);
+                },
+                observeSteps: () => {
+                  if (cut === "observe-defect") {
+                    return Effect.die(new Error("startup observe defect"));
+                  }
+                  if (cut === "observe-interrupt") return Effect.interrupt;
+                  return Effect.succeed(["post-0", "pre-1"]);
+                },
+                isSafePartialPrefix: () => {
+                  if (cut === "safe-partial-throw") {
+                    throw new Error("startup isSafePartialPrefix throw");
+                  }
+                  return true;
+                },
+                buildFinishDetails: () => {
+                  if (cut === "build-details-throw") {
+                    throw new Error("startup buildFinishDetails throw");
+                  }
+                  return { version: 1, targets: [{ ordinal: 0, status: "partial" }] };
+                },
+              },
+            },
+          });
+
+          const seeded = yield* h.journal.reserve(
+            {
+              issuerSessionId: SESSION_1,
+              requestId: SkillOperationRequestId.make(`req-startup-r79-${cut}`),
+              targetIdentity: TARGET_1,
+              kind: "setup",
+              preconditionDigest: DIGEST_1,
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"c".repeat(64)}`,
+                direction: "forward",
+                operationClass: "filesystem",
+                action: "setup",
+                plan: { cut },
+              },
+              steps: [
+                { preimage: "pre-0", postimage: "post-0", undo: null },
+                { preimage: "pre-1", postimage: "post-1", undo: null },
+              ],
+            },
+            {
+              projectId: null,
+              claims: [defaultClaim(`startup-${cut}`)],
+              checkLive: Effect.succeed(true),
+            },
+          );
+          if (cut === "safe-partial-throw" || cut === "build-details-throw") {
+            yield* h.journal.markStepDone(seeded.operation.opId, 0, absentReceipt);
+          }
+
+          const report = yield* h.startup.classifyOnStart();
+          assert.strictEqual(report.readiness, "ready", `readiness for ${cut}`);
+          const expectedStatus = cut === "build-details-throw" ? "partial" : "repair-required";
+          assert.deepStrictEqual(report.outcomes, [
+            { opId: seeded.operation.opId, status: expectedStatus },
+          ]);
+          const settled = yield* h.journal.findById(seeded.operation.opId, { includePaths: false });
+          assert.strictEqual(settled?.status, expectedStatus);
+          if (cut === "build-details-throw") {
+            assert.isNull(settled?.finishDetails);
+          }
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "captures proof result iteration and callback getter throws at startup without marking readiness unavailable (R-79 / P3-2)",
+    () =>
+      Effect.gen(function* () {
+        for (const cut of [
+          "targets-iterator",
+          "images-getter",
+          "safe-partial-getter",
+          "build-details-getter",
+        ] as const) {
+          const setupObserver: SkillOperationObserver = {
+            proveTargets: () => {
+              const targets = [fakeProof()];
+              if (cut === "targets-iterator") {
+                Object.defineProperty(targets, Symbol.iterator, {
+                  get: () => {
+                    throw new Error("startup target iteration defect");
+                  },
+                });
+              }
+              return Effect.succeed(targets);
+            },
+            observeSteps: () => {
+              const images: Array<string | null> = ["post-0", "pre-1"];
+              if (cut === "images-getter") {
+                Object.defineProperty(images, 0, {
+                  get: () => {
+                    throw new Error("startup image getter defect");
+                  },
+                });
+              }
+              return Effect.succeed(images);
+            },
+            isSafePartialPrefix: () => true,
+          };
+          if (cut === "safe-partial-getter") {
+            Object.defineProperty(setupObserver, "isSafePartialPrefix", {
+              enumerable: true,
+              get: () => {
+                throw new Error("startup safe-partial getter defect");
+              },
+            });
+          }
+          if (cut === "build-details-getter") {
+            Object.defineProperty(setupObserver, "buildFinishDetails", {
+              enumerable: true,
+              get: () => {
+                throw new Error("startup buildFinishDetails getter defect");
+              },
+            });
+          }
+          const h = yield* makeStartupHarness({
+            startupInspectors: { setup: setupObserver },
+          });
+
+          const seeded = yield* h.journal.reserve(
+            {
+              issuerSessionId: SESSION_1,
+              requestId: SkillOperationRequestId.make(`req-startup-r79-p3-2-${cut}`),
+              targetIdentity: TARGET_1,
+              kind: "setup",
+              preconditionDigest: DIGEST_1,
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"d".repeat(64)}`,
+                direction: "forward",
+                operationClass: "filesystem",
+                action: "setup",
+                plan: { cut },
+              },
+              steps: [
+                { preimage: "pre-0", postimage: "post-0", undo: null },
+                { preimage: "pre-1", postimage: "post-1", undo: null },
+              ],
+            },
+            {
+              projectId: null,
+              claims: [defaultClaim(`startup-p3-2-${cut}`)],
+              checkLive: Effect.succeed(true),
+            },
+          );
+          if (cut === "safe-partial-getter" || cut === "build-details-getter") {
+            yield* h.journal.markStepDone(seeded.operation.opId, 0, absentReceipt);
+          }
+
+          const report = yield* h.startup.classifyOnStart();
+          assert.strictEqual(report.readiness, "ready", `readiness for ${cut}`);
+          const expectedStatus = cut === "build-details-getter" ? "partial" : "repair-required";
+          assert.deepStrictEqual(
+            report.outcomes,
+            [{ opId: seeded.operation.opId, status: expectedStatus }],
+            cut,
+          );
+          const settled = yield* h.journal.findById(seeded.operation.opId, { includePaths: false });
+          assert.strictEqual(settled?.status, expectedStatus, cut);
+          if (cut === "build-details-getter") {
+            assert.isNull(settled?.finishDetails);
+          }
+        }
       }).pipe(Effect.provide(runLayer)),
   );
 });

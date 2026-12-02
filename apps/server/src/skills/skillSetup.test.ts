@@ -334,15 +334,56 @@ describe("skillSetup", () => {
         assert.strictEqual(commitCutRetry.operation.finishDetails?.reason, "reserve-cut-unchanged");
         assert.strictEqual(commitCutWorkerCreates, 0);
 
-        // 3. Failure BETWEEN effect and marker: unmarked .agents -> startup classifies repair-required.
-        const betweenMarkerFixture = yield* makeSetupHarness({
+        // 3a. Transient failure BETWEEN effect and marker: settle observes unmarked .agents live -> repair-required (R-79).
+        const transientMarkerFixture = yield* makeSetupHarness({
           initGit: true,
           wrapJournal: (base) => ({
             ...base,
             markStepDone: (opId, ordinal, receipt) =>
               ordinal === 0
-                ? Effect.fail(makeSqlFailure("crash before step 0 marker"))
+                ? Effect.fail(makeSqlFailure("transient failure before step 0 marker"))
                 : base.markStepDone(opId, ordinal, receipt),
+          }),
+        });
+        const transientMarkerPreview = yield* transientMarkerFixture.setup.previewSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          destination: registeredDestination,
+          includeClaudeAlias: false,
+        });
+        assert.strictEqual(transientMarkerPreview.status, "ready");
+        if (transientMarkerPreview.status !== "ready") return;
+        const transientMarkerResult = yield* transientMarkerFixture.setup.applySetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: transientMarkerPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-between-effect-marker-transient"),
+        });
+        assert.strictEqual(transientMarkerResult.operation.status, "repair-required");
+        assert.strictEqual(transientMarkerResult.operation.steps[0]?.state, "pending");
+        assert.isTrue(
+          NodeFS.existsSync(
+            transientMarkerFixture.path.join(transientMarkerFixture.repository, ".agents"),
+          ),
+        );
+
+        // 3b. Persistent SQLite outage BETWEEN effect and marker: storage-error naming opId, row left pending, startup classifies repair-required (R-79).
+        let markerOutageStarted = false;
+        const betweenMarkerFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapJournal: (base) => ({
+            ...base,
+            markStepDone: (opId, ordinal, receipt) => {
+              if (ordinal === 0) {
+                markerOutageStarted = true;
+                return Effect.fail(makeSqlFailure("crash before step 0 marker"));
+              }
+              return base.markStepDone(opId, ordinal, receipt);
+            },
+            finish: (opId, status, details) =>
+              markerOutageStarted
+                ? Effect.fail(makeSqlFailure("crash persists during settlement finish"))
+                : base.finish(opId, status, details),
           }),
         });
         const betweenMarkerPreview = yield* betweenMarkerFixture.setup.previewSetup({
@@ -373,6 +414,7 @@ describe("skillSetup", () => {
           betweenMarkerRequestId,
         );
         assert.strictEqual(pendingBetween?.status, "pending");
+        assert.strictEqual(betweenMarkerError.opId, pendingBetween?.opId);
         assert.strictEqual(pendingBetween?.steps[0]?.state, "pending");
 
         const betweenRestartFixture = yield* makeSetupHarness({
@@ -389,15 +431,19 @@ describe("skillSetup", () => {
           { opId: pendingBetween!.opId, status: "repair-required" },
         ]);
 
-        // 4. Failure AT final finish: unmarked .agents/skills -> startup classifies repair-required.
+        // 4. Persistent SQLite outage AT final finish: unmarked .agents/skills -> storage-error naming opId, startup classifies repair-required (R-71).
+        let finishOutageStarted = false;
         const finishCrashFixture = yield* makeSetupHarness({
           initGit: true,
           wrapJournal: (base) => ({
             ...base,
-            finish: (opId, status, details) =>
-              status === "applied"
-                ? Effect.fail(makeSqlFailure("crash at final finish"))
-                : base.finish(opId, status, details),
+            finish: (opId, status, details) => {
+              if (status === "applied" || finishOutageStarted) {
+                finishOutageStarted = true;
+                return Effect.fail(makeSqlFailure("crash at final finish"));
+              }
+              return base.finish(opId, status, details);
+            },
           }),
         });
         const finishCrashPreview = yield* finishCrashFixture.setup.previewSetup({
@@ -428,6 +474,7 @@ describe("skillSetup", () => {
           finishCrashRequestId,
         );
         assert.strictEqual(pendingFinish?.status, "pending");
+        assert.strictEqual(finishCrashError.opId, pendingFinish?.opId);
         assert.strictEqual(pendingFinish?.steps[0]?.state, "done");
         assert.strictEqual(pendingFinish?.steps[1]?.state, "pending");
 
@@ -562,7 +609,9 @@ describe("skillSetup", () => {
         );
         assert.strictEqual(followUpError.reason, "target-conflict");
 
-        // 2. Worker creates .agents, then .agents moves BEFORE step 0 marker -> step 0 stays pending, repair-required, claims kept.
+        // 2. Worker creates .agents, then .agents moves away BEFORE step 0 marker -> candidate
+        //    proof rejects without marking step 0, and settle observes unchanged preimages matching
+        //    fresh startup -> conflict with postimage-mismatch diagnosis (R-79 / P2-1).
         let movedBeforeMarkerRepo = "";
         const movedBeforeMarkerFixture = yield* makeSetupHarness({
           initGit: true,
@@ -596,8 +645,12 @@ describe("skillSetup", () => {
           reviewId: beforeMarkerPreview.reviewId,
           requestId: SkillOperationRequestId.make("req-r55-setup-moved-before-marker"),
         });
-        assert.strictEqual(beforeMarkerResult.operation.status, "repair-required");
+        assert.strictEqual(beforeMarkerResult.operation.status, "conflict");
         assert.strictEqual(beforeMarkerResult.operation.steps[0]?.state, "pending");
+        assert.strictEqual(
+          beforeMarkerResult.operation.finishDetails?.reason,
+          "postimage-mismatch",
+        );
 
         // 3. Final Claude alias step succeeds in held renamed directory while reviewed .claude points to a decoy symlink -> NOT applied, step stays pending, repair-required, decoy untouched.
         let swapRepo = "";

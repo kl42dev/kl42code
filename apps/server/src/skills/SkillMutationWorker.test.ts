@@ -262,15 +262,18 @@ describe("SkillMutationWorker", () => {
             ]);
             assert.deepStrictEqual(Object.keys(decoded.job.proof.entry), ["kind"]);
             assert.deepStrictEqual(Object.keys(decoded.job.expected), ["kind"]);
-            assert.deepStrictEqual(Object.keys(decoded.job.plan.files[0]!).toSorted(), [
-              "bytes",
-              "executable",
-              "path",
-            ]);
-            const sentBytes = decoded.job.plan.files[0]!.bytes;
-            assert.strictEqual(new TextDecoder().decode(sentBytes), "payload");
-            assert.strictEqual(sentBytes.byteOffset, 0);
-            assert.strictEqual(sentBytes.buffer.byteLength, 7);
+            assert.isTrue("files" in decoded.job.plan);
+            if ("files" in decoded.job.plan) {
+              assert.deepStrictEqual(Object.keys(decoded.job.plan.files[0]!).toSorted(), [
+                "bytes",
+                "executable",
+                "path",
+              ]);
+              const sentBytes = decoded.job.plan.files[0]!.bytes;
+              assert.strictEqual(new TextDecoder().decode(sentBytes), "payload");
+              assert.strictEqual(sentBytes.byteOffset, 0);
+              assert.strictEqual(sentBytes.buffer.byteLength, 7);
+            }
           }
 
           // Reply decoders drop unknown fields on envelopes and values and enforce the derived reply budget.
@@ -1445,5 +1448,139 @@ describe("SkillMutationWorker", () => {
         );
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
+  );
+
+  it.live(
+    "prepares and publishes max 512-file / 32 MiB Copy from Library CAS descriptors off-loop and rejects tampered, missing, or symlinked blobs (R-73)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const blobsDir = fx.path.join(fx.root, "..", "cas-blobs");
+          NodeFS.mkdirSync(blobsDir, { recursive: true });
+          const writeBlob = (bytes: Uint8Array) => {
+            const digest = sha256Digest(bytes);
+            const hex = digest.slice("sha256:".length);
+            const shard = fx.path.join(blobsDir, hex.slice(0, 2));
+            NodeFS.mkdirSync(shard, { recursive: true });
+            const target = fx.path.join(shard, hex);
+            if (!NodeFS.existsSync(target)) {
+              NodeFS.writeFileSync(target, bytes);
+            }
+            return { digest, target };
+          };
+
+          const events: Array<Worker.SkillMutationWorkerEvent> = [];
+          const payloadSize = 64 * 1024;
+          const skillMdBytes = Buffer.from(
+            `---\nname: max-copy\ndescription: "Ünicode 🚀 max Copy"\n---\n# Max Copy\n`,
+            "utf8",
+          );
+          const skillBlob = writeBlob(skillMdBytes);
+          const descriptors: Array<{
+            readonly path: string;
+            readonly sha256: ReturnType<typeof sha256Digest>;
+            readonly size: number;
+            readonly executable: boolean;
+          }> = [
+            {
+              path: "SKILL.md",
+              sha256: skillBlob.digest,
+              size: skillMdBytes.byteLength,
+              executable: false,
+            },
+          ];
+          for (let index = 0; index < LIMITS.maxFiles - 1; index += 1) {
+            const bytes = Buffer.alloc(payloadSize - (index === 0 ? 4096 : 0), (index % 251) + 1);
+            const blob = writeBlob(bytes);
+            descriptors.push({
+              path: `data/file-${String(index).padStart(3, "0")}.bin`,
+              sha256: blob.digest,
+              size: bytes.byteLength,
+              executable: index % 17 === 0,
+            });
+          }
+
+          const workerScope = yield* Scope.make();
+          const workerContext = yield* Layer.buildWithScope(
+            Layer.fresh(Worker.layer).pipe(
+              Layer.provide(
+                Layer.succeed(Worker.SkillMutationWorkerConfig, {
+                  onEvent: (event) => {
+                    events.push(event);
+                  },
+                }),
+              ),
+            ),
+            workerScope,
+          );
+          const worker = Context.get(workerContext, Worker.SkillMutationWorker);
+          const source: WorkerMain.CopyLibrarySource = {
+            blobsDir,
+            packageId: "ws-max" as never,
+            revisionId: `sha256:${"a".repeat(64)}` as never,
+            componentId: "max-copy" as never,
+            files: descriptors,
+          };
+
+          yield* Effect.gen(function* () {
+            const prepared = yield* worker.prepareCopy(source);
+            assert.strictEqual(prepared.ok, true);
+            if (!prepared.ok) return;
+            assert.strictEqual(prepared.provenanceKind, "frontmatter");
+            assert.match(prepared.portableDigest ?? "", /^[0-9a-f]{64}$/u);
+            assert.strictEqual(prepared.fileCount, LIMITS.maxFiles);
+            assert.isFalse("skillMdBytes" in prepared);
+
+            const published = yield* worker.publishCopy(fx.proof("desc-copy"), ABSENT, OP_1, {
+              kind: "library",
+              descriptorDigest: prepared.descriptorDigest,
+              source,
+            });
+            assert.strictEqual(published.descriptorDigest, prepared.descriptorDigest);
+            assert.strictEqual(
+              published.entries.filter((entry) => entry.kind === "file").length,
+              LIMITS.maxFiles,
+            );
+
+            // Tampered blob -> revision-corrupt on prepareCopy and conflict on publishCopy.
+            const tamperedBytes = Buffer.from("tampered-skill", "utf8");
+            NodeFS.writeFileSync(skillBlob.target, tamperedBytes);
+            const tamperedPrepare = yield* worker.prepareCopy(source);
+            assert.strictEqual(tamperedPrepare.ok, false);
+            if (!tamperedPrepare.ok) {
+              assert.strictEqual(tamperedPrepare.reason, "revision-corrupt");
+            }
+            const tamperedPublish = yield* Effect.flip(
+              worker.publishCopy(fx.proof("tampered-copy"), ABSENT, OP_2, {
+                kind: "library",
+                descriptorDigest: prepared.descriptorDigest,
+                source,
+              }),
+            );
+            assert.strictEqual(tamperedPublish.reason, "conflict");
+
+            // Symlinked blob -> revision-corrupt (O_NOFOLLOW).
+            const outsideFile = fx.path.join(fx.root, "..", "outside-blob");
+            NodeFS.writeFileSync(outsideFile, skillMdBytes);
+            NodeFS.unlinkSync(skillBlob.target);
+            NodeFS.symlinkSync(outsideFile, skillBlob.target);
+            const symlinkPrepare = yield* worker.prepareCopy(source);
+            assert.strictEqual(symlinkPrepare.ok, false);
+            if (!symlinkPrepare.ok) {
+              assert.strictEqual(symlinkPrepare.reason, "revision-corrupt");
+            }
+
+            // Missing blob -> revision-corrupt.
+            NodeFS.unlinkSync(skillBlob.target);
+            const missingPrepare = yield* worker.prepareCopy(source);
+            assert.strictEqual(missingPrepare.ok, false);
+            if (!missingPrepare.ok) {
+              assert.strictEqual(missingPrepare.reason, "revision-corrupt");
+            }
+          }).pipe(Effect.ensuring(Scope.close(workerScope, Exit.void)));
+        }),
+      ),
   );
 });

@@ -21,11 +21,17 @@ import {
   SkillOperationReviewId,
   SkillOperationTargetIdentity,
 } from "@t3tools/contracts/skillOperations";
+import type {
+  LibraryComponentId,
+  LibraryContentDigest,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
-import { HttpServer } from "effect/http";
+import { FetchHttpClient, HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
@@ -51,13 +57,18 @@ import { ExactTaskStopSettlement } from "./orchestration-v2/ExactTaskStopSettlem
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
+import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
 import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunch from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
+import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
+import * as TaskFolderStore from "./workspace/TaskFolderStore.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import { ServerActivation } from "./serverActivation.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
@@ -66,7 +77,7 @@ import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import { runMigrations } from "./persistence/Migrations.ts";
 import * as ActivePrompts from "./provider/ActivePrompts.ts";
 import * as SkillInventory from "./provider/SkillInventory.ts";
-import { layerLowerSkills, layerUpperSkills } from "./server.ts";
+import { layerLibraryManagement, layerLowerSkills, layerUpperSkills } from "./server.ts";
 import * as GitSkillExcludes from "./skills/GitSkillExcludes.ts";
 import * as SkillMutationSource from "./skills/SkillMutationSource.ts";
 import * as SkillMutationTarget from "./skills/SkillMutationTarget.ts";
@@ -74,7 +85,16 @@ import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
 import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
+import * as LibraryManagement from "./library/LibraryManagement.ts";
+import * as PackageLibrary from "./library/PackageLibrary.ts";
+import * as SkillPlacementStore from "./skills/SkillPlacementStore.ts";
+import * as SkillPlacements from "./skills/SkillPlacements.ts";
 import * as SkillSetup from "./skills/skillSetup.ts";
+import {
+  copyInstallStepImages,
+  type CopyInstallPersistedPlan,
+} from "./skills/skillCopyRecovery.ts";
+import { buildSkillRootClaims, skillLeafKey } from "./skills/skillOperationClaims.ts";
 import * as WorkerMain from "./skills/skillMutationWorkerMain.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
@@ -526,11 +546,13 @@ it.effect(
         const readiness = yield* SkillOperationExecutor.SkillOperationReadiness;
         const target = yield* SkillMutationTarget.SkillMutationTarget;
         const excludes = yield* GitSkillExcludes.GitSkillExcludes;
+        const placementStore = yield* SkillPlacementStore.SkillPlacementStore;
         assert.isDefined(reviews);
         assert.isDefined(worker);
         assert.isDefined(executor);
         assert.isDefined(setup);
         assert.isDefined(excludes);
+        assert.isDefined(placementStore);
         assert.strictEqual(yield* readiness.awaitReady, "ready");
         assert.strictEqual(yield* readiness.current, "ready");
         assert.deepStrictEqual(yield* journal.listHistory({ includePaths: false }), []);
@@ -539,19 +561,54 @@ it.effect(
         assert.lengthOf(workerEvents, 0);
       }).pipe(Effect.provide(lower));
 
+      let listPackagesCalls = 0;
+      let openRevisionCalls = 0;
+      const sharedPackageLibrary = Layer.effect(
+        PackageLibrary.PackageLibrary,
+        Effect.map(PackageLibrary.PackageLibrary, (real) => ({
+          ...real,
+          listPackages: () => {
+            listPackagesCalls += 1;
+            return real.listPackages();
+          },
+          openRevision: (input) => {
+            openRevisionCalls += 1;
+            return real.openRevision(input);
+          },
+        })),
+      ).pipe(Layer.provide(PackageLibrary.layer.pipe(Layer.provide(lowerDeps))));
+
       const upperDeps = Layer.mergeAll(
         lower,
+        sharedPackageLibrary,
         ProjectStore.layer.pipe(Layer.provide(lowerDeps)),
         ActivePrompts.layerEmpty,
         Layer.mock(ServerEnvironment.ServerEnvironment)({
           getEnvironmentId: Effect.succeed(EnvironmentId.make("skills-layer-env")),
         }),
       );
-      const upper = layerUpperSkills.pipe(Layer.provideMerge(upperDeps));
+      const upper = Layer.mergeAll(
+        layerUpperSkills,
+        layerLibraryManagement.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              RuntimeLayer.layerEventInfrastructure,
+              FetchHttpClient.layer,
+              Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({}),
+              Layer.mock(WorkspacePaths.WorkspacePaths)({
+                normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot),
+              }),
+              ServerSettings.layerTest(),
+            ),
+          ),
+        ),
+      ).pipe(Layer.provideMerge(upperDeps));
 
       yield* Effect.gen(function* () {
         const inventory = yield* SkillInventory.SkillInventory;
         const source = yield* SkillMutationSource.SkillMutationSource;
+        const placements = yield* SkillPlacements.SkillPlacements;
+        const libraryManagement = yield* LibraryManagement.LibraryManagement;
         const page = yield* inventory.listInventory(
           { target: { kind: "environment" }, refresh: true },
           session,
@@ -565,6 +622,29 @@ it.effect(
         );
         assert.strictEqual(proved.leaf, "example");
         assert.strictEqual(proved.entry.kind, "present");
+
+        // Both production LibraryManagement and SkillPlacements share the single PackageLibrary instance.
+        assert.deepStrictEqual(yield* libraryManagement.list(), []);
+        assert.strictEqual(listPackagesCalls, 1);
+        const copyPreview = yield* placements.previewCopyInstall({
+          session: {
+            ...session,
+            scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope],
+          },
+          environmentId: EnvironmentId.make("skills-layer-env"),
+          destination: { kind: "environment" },
+          leaf: "missing-pkg-preview",
+          ref: {
+            packageId: "missing-pkg" as never,
+            revisionId: `sha256:${"a".repeat(64)}` as never,
+            componentId: "missing-skill" as never,
+          },
+        });
+        assert.strictEqual(copyPreview.status, "refused");
+        if (copyPreview.status === "refused") {
+          assert.strictEqual(copyPreview.reason, "revision-not-found");
+        }
+        assert.strictEqual(openRevisionCalls, 1);
       }).pipe(Effect.provide(upper));
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -785,6 +865,170 @@ it.live(
           const settled = yield* journal.findById(appliedOpId, { includePaths: true });
           assert.strictEqual(settled?.status, "applied");
         }).pipe(Effect.provide(secondLower));
+      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+    ),
+);
+
+it.live(
+  "registers install-copy startup inspector in layerLowerSkills without the upper graph",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        const architecture = yield* HostProcess.Architecture;
+        if (!WorkerMain.isSupportedWorkerHost(platform, architecture)) return;
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skills-copy-boot-" }),
+        );
+        const home = path.join(root, "home");
+        const baseDir = path.join(root, "t3");
+        const dbPath = path.join(root, "statev2.sqlite");
+        yield* fs.makeDirectory(path.join(home, ".agents", "skills"), { recursive: true });
+        yield* fs.makeDirectory(baseDir, { recursive: true });
+
+        const sqlLayer = Layer.effectDiscard(runMigrations()).pipe(
+          Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })),
+        );
+        const deps = Layer.mergeAll(
+          sqlLayer,
+          ServerConfig.layerTest(root, baseDir),
+          Layer.succeed(HostProcess.HomeDirectory, home),
+          Layer.succeed(HostProcess.Environment, { HOME: home }),
+          Layer.mock(VcsProcess.VcsProcess)({}),
+        );
+
+        const session = {
+          sessionId: AuthSessionId.make("session-copy-boot"),
+          scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope],
+          authority: "ordinary" as const,
+        };
+
+        // Seed two genuine pending Copy install operations before restart:
+        // 1. cleanOpId crashed after reserve and before publishCopy ran -> settles to "unchanged".
+        // 2. markedDoneOpId has publish-copy marked done on a still-pending row -> settles to "repair-required".
+        const seedStores = Layer.mergeAll(
+          ProjectStore.layer,
+          ProjectionStoreV2.layer,
+          TaskFolderStore.layer,
+        ).pipe(Layer.provide(deps));
+        const seedLayer = Layer.mergeAll(
+          SkillOperationJournal.layer,
+          SkillMutationTarget.layer,
+        ).pipe(Layer.provide(Layer.mergeAll(seedStores, deps)), Layer.provideMerge(deps));
+        const { cleanOpId, markedDoneOpId } = yield* Effect.gen(function* () {
+          const targets = yield* SkillMutationTarget.SkillMutationTarget;
+          const journal = yield* SkillOperationJournal.SkillOperationJournal;
+
+          const reservePending = Effect.fn("serverRuntimeStartupTest.reservePendingCopy")(
+            function* (leaf: string, requestId: string, markFinalDone: boolean) {
+              const proved = yield* targets.proveDestination(
+                session,
+                { kind: "environment" },
+                leaf,
+                {
+                  observeLink: true,
+                },
+              );
+              assert.isDefined(proved.checkoutWitness);
+              const plan: CopyInstallPersistedPlan = {
+                copyVersion: 1,
+                mode: "install-copy",
+                witness: proved.checkoutWitness!,
+                leaf,
+                packageId: "boot-pkg" as LibraryPackageId,
+                revisionId: `sha256:${"1".repeat(64)}` as LibraryRevisionId,
+                componentId: "boot-skill" as LibraryComponentId,
+                provenanceKind: "frontmatter",
+                portableDigest: "2".repeat(64),
+                descriptorDigest: `sha256:${"3".repeat(64)}` as LibraryContentDigest,
+                fileCount: 1,
+                totalBytes: 64,
+                git: { kind: "none", reason: "environment" },
+                steps: ["publish-copy"],
+              };
+              const images = copyInstallStepImages(plan);
+              const reserved = yield* journal.reserve(
+                {
+                  issuerSessionId: session.sessionId,
+                  requestId: SkillOperationRequestId.make(requestId),
+                  targetIdentity: proved.targetIdentity,
+                  kind: "install-copy",
+                  preconditionDigest: "4".repeat(64),
+                  plan: {
+                    executorVersion: 1,
+                    reviewIdDigest: `sha256:${"5".repeat(64)}`,
+                    direction: "forward",
+                    operationClass: "filesystem",
+                    action: "install-copy",
+                    plan,
+                  },
+                  steps: [
+                    {
+                      preimage: images[0]!.preimage,
+                      postimage: images[0]!.postimage,
+                      undo: null,
+                    },
+                  ],
+                },
+                {
+                  projectId: null,
+                  claims: buildSkillRootClaims({
+                    scope: "environment",
+                    projectId: null,
+                    checkoutKey: null,
+                    boundaryIdentity: proved.boundary.identity,
+                    rootFamilies: ["neutral"],
+                    leafKey: skillLeafKey(leaf),
+                  }),
+                  checkLive: Effect.succeed(true),
+                },
+              );
+              assert.strictEqual(reserved.kind, "reserved");
+              if (markFinalDone) {
+                yield* journal.markStepDone(reserved.operation.opId, 0, {
+                  version: 1,
+                  kind: "tree",
+                  identity: { dev: "1", ino: "99" },
+                  contentModeDigest: `sha256:${"6".repeat(64)}` as LibraryContentDigest,
+                  descriptorDigest: plan.descriptorDigest,
+                });
+              }
+              return reserved.operation.opId;
+            },
+          );
+
+          const cleanOpId = yield* reservePending("Boot-Copy-Clean", "req-copy-boot-clean", false);
+          const markedDoneOpId = yield* reservePending(
+            "Boot-Copy-Done",
+            "req-copy-boot-done",
+            true,
+          );
+          return { cleanOpId, markedDoneOpId };
+        }).pipe(Effect.provide(seedLayer));
+
+        // Boot layerLowerSkills ALONE (no upper graph, no PackageLibrary, no SkillInventory).
+        const lowerBoot = layerLowerSkills.pipe(Layer.provideMerge(deps));
+        yield* Effect.gen(function* () {
+          const readiness = yield* SkillOperationExecutor.SkillOperationReadiness;
+          const journal = yield* SkillOperationJournal.SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          assert.strictEqual(yield* readiness.awaitReady, "ready");
+          const clean = yield* journal.findById(cleanOpId, { includePaths: true });
+          const markedDone = yield* journal.findById(markedDoneOpId, { includePaths: true });
+          assert.strictEqual(clean?.status, "conflict");
+          assert.strictEqual(markedDone?.status, "repair-required");
+          const cleanClaims = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${cleanOpId}
+          `;
+          const repairClaims = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${markedDoneOpId}
+          `;
+          assert.strictEqual(cleanClaims[0]?.count, 0);
+          assert.isAbove(repairClaims[0]?.count ?? 0, 0);
+        }).pipe(Effect.provide(lowerBoot));
       }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
     ),
 );

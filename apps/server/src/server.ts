@@ -246,6 +246,9 @@ import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
 import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
+import * as SkillPlacementStore from "./skills/SkillPlacementStore.ts";
+import * as SkillPlacements from "./skills/SkillPlacements.ts";
+import * as SkillCopyRecovery from "./skills/skillCopyRecovery.ts";
 import * as SkillSetup from "./skills/skillSetup.ts";
 import * as SkillSetupRecovery from "./skills/skillSetupRecovery.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
@@ -458,6 +461,7 @@ const layerLowerSkillsCore = Layer.mergeAll(
   SkillMutationWorker.layer,
   SkillMutationTarget.layer,
   GitSkillExcludes.layer,
+  SkillPlacementStore.SkillPlacementStore.layer,
 ).pipe(
   Layer.provide(Layer.mergeAll(ProjectStore.layer, ProjectionStoreV2.layer, TaskFolderStore.layer)),
 );
@@ -467,10 +471,12 @@ const layerLowerSkillsConfig = Layer.effect(
   Effect.gen(function* () {
     const existing = yield* SkillOperationStartup.SkillOperationExecutorConfig;
     const setupObserver = yield* SkillSetupRecovery.makeSetupStartupObserver;
+    const copyObserver = yield* SkillCopyRecovery.makeCopyStartupObserver;
     return {
       ...existing,
       startupInspectors: {
         setup: setupObserver,
+        "install-copy": copyObserver,
         ...existing.startupInspectors,
       },
     };
@@ -729,7 +735,7 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   ),
 );
 
-const layerLibraryManagement = Layer.mergeAll(
+export const layerLibraryManagement = Layer.mergeAll(
   Layer.unwrap(
     makeResolveSkillCheckout.pipe(Effect.map(LibraryManagement.layerWithThreadCheckout)),
   ).pipe(
@@ -739,7 +745,7 @@ const layerLibraryManagement = Layer.mergeAll(
     Layer.provide(TaskFolderStore.layer),
   ),
   LibrarySources.layer.pipe(Layer.provide(LibrarySources.layerTransport)),
-).pipe(Layer.provide(PackageLibrary.layer));
+);
 
 const layerOrchestrationApplication = Layer.mergeAll(
   CheckpointDiffQuery.layer,
@@ -867,7 +873,10 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(layerGit),
   Layer.provideMerge(layerVcs),
   Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
-  Layer.provideMerge(layerLowerSkills.pipe(Layer.provideMerge(layerPersistence))),
+  // One PackageLibrary instance shared by LibraryManagement, LibrarySessionPreparation, and SkillPlacements.
+  Layer.provideMerge(
+    Layer.merge(layerLowerSkills.pipe(Layer.provideMerge(layerPersistence)), PackageLibrary.layer),
+  ),
   Layer.provideMerge(Layer.mergeAll(Keybindings.layer, UsageLimitSources.layer)),
   Layer.provideMerge(ProviderRegistry.layer),
   Layer.provideMerge(
@@ -989,9 +998,10 @@ const layerSkillInventory = SkillInventory.layer.pipe(
 );
 
 /** Upper Skills layer built above orchestration and the environment, sharing one inventory. */
-export const layerUpperSkills = SkillMutationSource.layer.pipe(
-  Layer.provideMerge(layerSkillInventory),
-);
+export const layerUpperSkills = Layer.mergeAll(
+  SkillMutationSource.layer,
+  SkillPlacements.SkillPlacements.layer,
+).pipe(Layer.provideMerge(layerSkillInventory));
 
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(

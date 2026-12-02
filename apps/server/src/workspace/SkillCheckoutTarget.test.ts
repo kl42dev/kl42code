@@ -806,16 +806,15 @@ it.layer(NodeServices.layer)("SkillCheckoutTarget", (it) => {
 
         // Turn the linked subdirectory into a separate nested repo with a .git directory -> wrong-project!
         runLocalGit(linkedSubdir, ["init", "-b", "main"]);
-        assert.strictEqual(
-          (yield* Effect.flip(
-            resolve({
-              projectId: PROJECT_ID,
-              workspaceRoot: monoSubdir,
-              worktreePath: linkedSubdir,
-            }),
-          )).reason,
-          "wrong-project",
+        const inventoryLinkedSubdirError = yield* Effect.flip(
+          resolve({
+            projectId: PROJECT_ID,
+            workspaceRoot: monoSubdir,
+            worktreePath: linkedSubdir,
+          }),
         );
+        assert.strictEqual(inventoryLinkedSubdirError.reason, "wrong-project");
+        assert.isUndefined(inventoryLinkedSubdirError.structuralReason);
 
         // 2) Real local bare repository + linked worktree -> resolves to worktree.
         const bareRepo = path.join(root, "bare.git");
