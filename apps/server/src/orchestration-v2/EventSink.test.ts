@@ -1399,7 +1399,7 @@ it.effect("keeps the invalidated binding epoch watermark across a server restart
 );
 
 it.effect.each(["no window", "invalidation", "detach"] as const)(
-  "uses the base SQL statement count across an ordinary Claude turn after %s",
+  "counts SQL statements across an ordinary Claude turn after %s",
   (cause) =>
     Effect.gen(function* () {
       const sink = yield* EventSink.EventSinkV2;
@@ -1472,7 +1472,7 @@ it.effect.each(["no window", "invalidation", "detach"] as const)(
       }
 
       assert.deepEqual(counts, [
-        { phase: "start", statements: 7, transactionControls: 2 },
+        { phase: "start", statements: cause === "detach" ? 8 : 7, transactionControls: 2 },
         { phase: "update", statements: 7, transactionControls: 2 },
         { phase: "settlement", statements: 7, transactionControls: 2 },
       ]);
@@ -1602,6 +1602,85 @@ it.effect("reads through a rolled-back Claude launch add once and then evicts it
     const { providerThreads } = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
     assert.isUndefined(providerThreads[0]?.contextPolicyBinding);
     assert.deepEqual(lookups, [1, 0]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("preserves the live Claude binding when the aborted rebind's session detaches", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const { threadId, threadCreated, attached, detached, launchBinding, snapshot } =
+      makeBindingWatermarkFixture(now);
+    const liveRow = snapshot({ id: "live-binding-row", withBinding: false });
+    assert(liveRow.type === "provider-thread.updated");
+    yield* sink.write({ events: [threadCreated, attached, liveRow] });
+    const liveBinding = launchBinding(1);
+    const write = (eventId: string, binding: ContextPolicyBinding) =>
+      sink.updateClaudeLaunchBinding({
+        eventId: EventId.make(eventId),
+        threadId,
+        binding,
+        occurredAt: now,
+      });
+    const storedBinding = projections
+      .getThreadRecords(threadId, ["providerThreads"])
+      .pipe(
+        Effect.map(
+          ({ providerThreads }) =>
+            providerThreads.find((row) => row.id === liveRow.payload.id)?.contextPolicyBinding,
+        ),
+      );
+    assert.lengthOf(yield* write("live-launch-binding", liveBinding), 1);
+
+    const abortedSessionId = ProviderSessionId.make("watermark-aborted-session");
+    const abortedBinding = {
+      ...launchBinding(2),
+      attachment: {
+        ...liveBinding.attachment,
+        providerSessionId: abortedSessionId,
+        generation: "watermark-aborted-generation",
+      },
+    };
+    const rolledBack = yield* sink
+      .withProviderBatch(
+        Effect.gen(function* () {
+          yield* sink.write({
+            events: [
+              {
+                ...attached,
+                id: EventId.make("aborted-session-attached"),
+                payload: { ...attached.payload, id: abortedSessionId },
+              },
+              {
+                ...liveRow,
+                id: EventId.make("aborted-binding-row"),
+                payload: { ...liveRow.payload, providerSessionId: abortedSessionId },
+              },
+            ],
+          });
+          assert.lengthOf(yield* write("aborted-launch-rebind", abortedBinding), 1);
+          assert.deepEqual(yield* storedBinding, abortedBinding);
+          return yield* Effect.fail("rollback launch rebind" as const);
+        }),
+      )
+      .pipe(Effect.flip);
+    assert.equal(rolledBack, "rollback launch rebind");
+
+    yield* sink.write({
+      events: [
+        {
+          ...detached,
+          id: EventId.make("aborted-session-detached"),
+          payload: { ...detached.payload, providerSessionId: abortedSessionId },
+        },
+      ],
+    });
+    assert.deepEqual(yield* storedBinding, liveBinding);
+    yield* sink.write({
+      events: [snapshot({ id: "live-binding-next-snapshot", withBinding: false })],
+    });
+    assert.deepEqual(yield* storedBinding, liveBinding);
   }).pipe(Effect.provide(layer)),
 );
 

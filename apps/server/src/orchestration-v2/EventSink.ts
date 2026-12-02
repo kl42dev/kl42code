@@ -311,12 +311,6 @@ const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefi
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
   { defaultValue: () => undefined },
 );
-interface IndexedClaudeLaunchBinding {
-  readonly threadId: ThreadId | null;
-  readonly providerSessionId: ProviderSessionId | null;
-  readonly version: number;
-}
-
 function clearedContextPolicySessionId(
   event: OrchestrationV2DomainEvent,
 ): ProviderSessionId | undefined {
@@ -816,23 +810,15 @@ const layerBase: Layer.Layer<
     const sql = yield* SqlClient.SqlClient;
     const storedClaudeLaunchBindings = yield* sql<{
       readonly provider_thread_id: ProviderThreadId;
-      readonly thread_id: ThreadId | null;
-      readonly provider_session_id: ProviderSessionId | null;
     }>`
-      SELECT provider_thread_id, thread_id, provider_session_id
+      SELECT provider_thread_id
       FROM orchestration_v2_projection_provider_threads
       WHERE driver = 'claudeAgent'
         AND json_type(payload_json, '$.contextPolicyBinding.claudeLaunch') IS NOT NULL
     `.pipe(Effect.orDie);
     // Absence skips preservation. Presence means read SQLite and decide.
-    const claudeLaunchBindings = new Map<ProviderThreadId, IndexedClaudeLaunchBinding>(
-      storedClaudeLaunchBindings.map(
-        (row) =>
-          [
-            row.provider_thread_id,
-            { threadId: row.thread_id, providerSessionId: row.provider_session_id, version: 0 },
-          ] as const,
-      ),
+    const claudeLaunchBindings = new Map<ProviderThreadId, number>(
+      storedClaudeLaunchBindings.map((row) => [row.provider_thread_id, 0]),
     );
     let nextClaudeLaunchBindingVersion = 0;
     const threadViewers = yield* ThreadViewers.ThreadViewers;
@@ -1230,33 +1216,18 @@ const layerBase: Layer.Layer<
     const recordClaudeLaunchBindings = (events: ReadonlyArray<OrchestrationV2StoredEvent>) => {
       let evictions: Array<readonly [ProviderThreadId, number]> | undefined;
       for (const { event } of events) {
-        if (event.type === "provider-thread.updated") {
-          const { id, driver, appThreadId, providerSessionId, contextPolicyBinding } =
-            event.payload;
-          if (driver === "claudeAgent" && contextPolicyBinding?.claudeLaunch !== undefined) {
-            claudeLaunchBindings.set(id, {
-              threadId: appThreadId,
-              providerSessionId,
-              version: ++nextClaudeLaunchBindingVersion,
-            });
-          } else {
-            const indexed = claudeLaunchBindings.get(id);
-            if (indexed !== undefined) {
-              evictions ??= [];
-              evictions.push([id, indexed.version]);
-            }
+        if (event.type !== "provider-thread.updated") continue;
+        const { id, driver, contextPolicyBinding } = event.payload;
+        if (contextPolicyBinding?.claudeLaunch !== undefined) {
+          if (driver === "claudeAgent") {
+            claudeLaunchBindings.set(id, ++nextClaudeLaunchBindingVersion);
           }
           continue;
         }
-        if (claudeLaunchBindings.size === 0) continue;
-        const clearedSession = clearedContextPolicySessionId(event);
-        if (clearedSession === undefined) continue;
-        for (const [id, indexed] of claudeLaunchBindings) {
-          if (indexed.threadId === event.threadId && indexed.providerSessionId === clearedSession) {
-            evictions ??= [];
-            evictions.push([id, indexed.version]);
-          }
-        }
+        const version = claudeLaunchBindings.get(id);
+        if (version === undefined) continue;
+        evictions ??= [];
+        evictions.push([id, version]);
       }
       const committedEvictions = evictions;
       return committedEvictions === undefined
@@ -1264,8 +1235,7 @@ const layerBase: Layer.Layer<
         : sql.afterCommit(
             Effect.sync(() => {
               for (const [id, version] of committedEvictions) {
-                if (claudeLaunchBindings.get(id)?.version === version)
-                  claudeLaunchBindings.delete(id);
+                if (claudeLaunchBindings.get(id) === version) claudeLaunchBindings.delete(id);
               }
             }),
           );
