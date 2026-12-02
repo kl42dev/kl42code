@@ -353,11 +353,16 @@ async function resolveDirectoryForIdentityScan(
 }
 
 /**
- * Builds the single owner for server-internal protected paths and opened-file identity checks.
- * Guarded surfaces must call this guard and `MediaFile` rather than duplicating path predicates.
+ * Builds the single owner for server-internal protected paths and opened-file identity checks
+ * from explicit server directories (used by services that carry `ProviderHostPaths`).
  */
-export const makeServerInternalPathGuard = Effect.gen(function* () {
-  const config = yield* ServerConfig.ServerConfig;
+export const makeServerInternalPathGuardForDirs = Effect.fn(
+  "ServerInternalPaths.makeServerInternalPathGuardForDirs",
+)(function* (dirs: {
+  readonly baseDir: string;
+  readonly stateDir: string;
+  readonly secretsDir?: string | undefined;
+}) {
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   const ignoreMissingCase = platform === "darwin" || platform === "win32";
@@ -373,9 +378,9 @@ export const makeServerInternalPathGuard = Effect.gen(function* () {
       }),
     );
 
-  const lexicalStateDir = path.resolve(config.stateDir);
-  const lexicalBaseDir = path.resolve(config.baseDir);
-  const lexicalSecretsDir = path.resolve(config.secretsDir);
+  const lexicalStateDir = path.resolve(dirs.stateDir);
+  const lexicalBaseDir = path.resolve(dirs.baseDir);
+  const lexicalSecretsDir = path.resolve(dirs.secretsDir ?? path.join(dirs.stateDir, "secrets"));
   const fileDescriptorRoots: ReadonlyArray<ResolvedPath> = [
     { path: path.resolve("/dev/fd"), missing: 0 },
     ...(platform === "linux"
@@ -454,9 +459,9 @@ export const makeServerInternalPathGuard = Effect.gen(function* () {
     const [resolvedFile, stateDir, baseDir, secretsDir] = yield* Effect.all(
       [
         resolve(filePath),
-        resolve(config.stateDir),
-        resolve(config.baseDir),
-        resolve(config.secretsDir),
+        resolve(lexicalStateDir),
+        resolve(lexicalBaseDir),
+        resolve(lexicalSecretsDir),
       ],
       { concurrency: "unbounded" },
     );
@@ -467,13 +472,13 @@ export const makeServerInternalPathGuard = Effect.gen(function* () {
 
     const stateSubdirs: ReadonlyArray<ResolvedPath> = yield* Effect.forEach(
       PROTECTED_STATE_SUBDIRECTORIES,
-      (subdir) => resolve(path.join(config.stateDir, subdir)),
+      (subdir) => resolve(path.join(lexicalStateDir, subdir)),
       { concurrency: "unbounded" },
     );
     const [skillUndoDir, privateKeysDir] = yield* Effect.all(
       [
-        resolve(path.join(config.stateDir, "library", "undo")),
-        resolve(path.join(config.baseDir, PRIVATE_KEYS_DIRNAME)),
+        resolve(path.join(lexicalStateDir, "library", "undo")),
+        resolve(path.join(lexicalBaseDir, PRIVATE_KEYS_DIRNAME)),
       ],
       { concurrency: "unbounded" },
     );
@@ -554,11 +559,11 @@ export const makeServerInternalPathGuard = Effect.gen(function* () {
       }
 
       return yield* Effect.promise(async () => {
-        const stateResolution = await resolveDirectoryForIdentityScan(config.stateDir);
+        const stateResolution = await resolveDirectoryForIdentityScan(lexicalStateDir);
         if (stateResolution.status === "uncertain") {
           return true;
         }
-        const baseResolution = await resolveDirectoryForIdentityScan(config.baseDir);
+        const baseResolution = await resolveDirectoryForIdentityScan(lexicalBaseDir);
         if (baseResolution.status === "uncertain") {
           return true;
         }
@@ -639,10 +644,10 @@ export const makeServerInternalPathGuard = Effect.gen(function* () {
           }
         }
 
-        // Also scan config.secretsDir directly if it was configured outside stateDir/secrets.
+        // Also scan secretsDir directly if it was configured outside stateDir/secrets.
         const defaultSecretsPath = path.join(lexicalStateDir, "secrets");
         if (lexicalSecretsDir !== defaultSecretsPath) {
-          const secretsResolution = await resolveDirectoryForIdentityScan(config.secretsDir);
+          const secretsResolution = await resolveDirectoryForIdentityScan(lexicalSecretsDir);
           if (secretsResolution.status === "uncertain") {
             return true;
           }
@@ -682,6 +687,19 @@ export const makeServerInternalPathGuard = Effect.gen(function* () {
     isProtectedFileIdentity,
     isProtectedOpenedFile,
   } satisfies ServerInternalPathGuard;
+});
+
+/**
+ * Builds the single owner for server-internal protected paths and opened-file identity checks.
+ * Guarded surfaces must call this guard and `MediaFile` rather than duplicating path predicates.
+ */
+export const makeServerInternalPathGuard = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  return yield* makeServerInternalPathGuardForDirs({
+    baseDir: config.baseDir,
+    stateDir: config.stateDir,
+    secretsDir: config.secretsDir,
+  });
 });
 
 /** Builds a check for the server's own state files, which client file reads do not serve. */

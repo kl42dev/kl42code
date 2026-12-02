@@ -82,13 +82,16 @@ import type {
   Page,
 } from "playwright-core";
 
+import { openMediaFile, readMediaFileBytes } from "../assets/MediaFile.ts";
 import { PENDING_ATTACHMENT_THREAD_SEGMENT } from "../attachmentStore.ts";
+import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ModelGateway from "../gateway/ModelGateway.ts";
 import { previewPortRefusal } from "../gateway/ModelGatewayPreviewPort.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
+import { fileHeaderMimeType } from "../workspace/fileHeaderMimeType.ts";
 import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import * as PreviewManager from "./Manager.ts";
@@ -174,6 +177,7 @@ const UNATTACHED_FILL_VIEWPORT = { width: 1280, height: 800 } as const;
 const NAVIGATION_TIMEOUT_MS = 15_000;
 // Status reads run in the renderer; a busy page must not hold a status past the broker's grace.
 const STATUS_READ_MS = 250;
+const UPLOAD_MAX_FILE_BYTES = 100 * 1024 * 1024;
 const VIEWER_NAVIGATION_OPTIONS = { waitUntil: "commit", timeout: NAVIGATION_TIMEOUT_MS } as const;
 const ACTION_TIMELINE_LIMIT = 50;
 
@@ -578,6 +582,7 @@ const CLIPBOARD_SCRIPT = `(() => {
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const internalPathGuard = yield* makeServerInternalPathGuard;
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
   const manager = yield* PreviewManager.PreviewManager;
   const gateway = yield* ModelGateway.ModelGateway;
@@ -1610,6 +1615,102 @@ const make = Effect.gen(function* () {
     if (tab.fileChooser === open) closeFileChooser(tab);
     return true;
   };
+  const readVerifiedUploadFiles = Effect.fn("ServerBrowser.readVerifiedUploadFiles")(function* (
+    paths: ReadonlyArray<string>,
+  ) {
+    const verified: Array<ServerBrowserPage.VerifiedUploadFilePayload> = [];
+    let totalBytes = 0;
+    for (const filePath of paths) {
+      if (!NodePath.isAbsolute(filePath)) {
+        return yield* Effect.fail(
+          new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message: `Upload paths must be absolute: ${filePath}`,
+          }),
+        );
+      }
+      if (yield* internalPathGuard.isProtectedPath(filePath)) {
+        return yield* Effect.fail(
+          new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message: "Upload path is managed by T3 Code.",
+          }),
+        );
+      }
+      const canonicalPath = yield* Effect.tryPromise({
+        try: () => NodeFSP.realpath(filePath),
+        catch: () =>
+          new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message: `Upload file could not be read: ${filePath}`,
+          }),
+      });
+      if (yield* internalPathGuard.isProtectedPath(canonicalPath)) {
+        return yield* Effect.fail(
+          new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message: "Upload path is managed by T3 Code.",
+          }),
+        );
+      }
+      const payload = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const opened = yield* openMediaFile(canonicalPath, { guard: internalPathGuard }).pipe(
+            Effect.mapError(
+              () =>
+                new ServerBrowserPage.ServerBrowserOperationError({
+                  tag: "PreviewAutomationExecutionError",
+                  message: `Upload file could not be read: ${filePath}`,
+                }),
+            ),
+          );
+          if (opened === null) {
+            return yield* Effect.fail(
+              new ServerBrowserPage.ServerBrowserOperationError({
+                tag: "PreviewAutomationExecutionError",
+                message: "Upload path is managed by T3 Code.",
+              }),
+            );
+          }
+          if (opened.info.size < 0n || opened.info.size > BigInt(UPLOAD_MAX_FILE_BYTES)) {
+            return yield* Effect.fail(
+              new ServerBrowserPage.ServerBrowserOperationError({
+                tag: "PreviewAutomationExecutionError",
+                message: `Upload file exceeds the ${UPLOAD_MAX_FILE_BYTES}-byte limit.`,
+              }),
+            );
+          }
+          const sizeBytes = Number(opened.info.size);
+          if (totalBytes + sizeBytes > UPLOAD_MAX_FILE_BYTES) {
+            return yield* Effect.fail(
+              new ServerBrowserPage.ServerBrowserOperationError({
+                tag: "PreviewAutomationExecutionError",
+                message: `Uploaded files exceed the ${UPLOAD_MAX_FILE_BYTES}-byte total limit.`,
+              }),
+            );
+          }
+          const bytes = yield* readMediaFileBytes(canonicalPath, opened, sizeBytes).pipe(
+            Effect.mapError(
+              () =>
+                new ServerBrowserPage.ServerBrowserOperationError({
+                  tag: "PreviewAutomationExecutionError",
+                  message: `Upload file could not be read: ${filePath}`,
+                }),
+            ),
+          );
+          totalBytes += bytes.byteLength;
+          return {
+            name: NodePath.basename(filePath),
+            mimeType: fileHeaderMimeType(bytes) ?? "application/octet-stream",
+            buffer: Buffer.from(bytes),
+          };
+        }),
+      );
+      verified.push(payload);
+    }
+    return verified;
+  });
+
   const uploadFiles = async (tab: ServerTab, input: PreviewAutomationUploadInput) => {
     const relative = input.paths.find((path) => !NodePath.isAbsolute(path));
     if (relative !== undefined)
@@ -1617,7 +1718,12 @@ const make = Effect.gen(function* () {
         tag: "PreviewAutomationExecutionError",
         message: `Upload paths must be absolute: ${relative}`,
       });
-    if (await ServerBrowserPage.setInputFiles(tab.page, input)) return undefined;
+    const verifiedResult = await runPromise(Effect.result(readVerifiedUploadFiles(input.paths)));
+    if (verifiedResult._tag === "Failure") {
+      throw verifiedResult.failure;
+    }
+    const verifiedFiles = verifiedResult.success;
+    if (await ServerBrowserPage.setInputFiles(tab.page, input, verifiedFiles)) return undefined;
     const open = tab.fileChooser;
     if (!open)
       throw new ServerBrowserPage.ServerBrowserOperationError({
@@ -1625,13 +1731,13 @@ const make = Effect.gen(function* () {
         message:
           "No file picker is open. Click the page's upload control first, or pass the file input's locator.",
       });
-    if (input.paths.length > 1 && !open.chooser.isMultiple())
+    if (verifiedFiles.length > 1 && !open.chooser.isMultiple())
       throw new ServerBrowserPage.ServerBrowserOperationError({
         tag: "PreviewAutomationExecutionError",
         message: "This file picker accepts one file.",
       });
-    if (input.paths.length > 0)
-      await open.chooser.setFiles([...input.paths], {
+    if (verifiedFiles.length > 0)
+      await open.chooser.setFiles([...verifiedFiles], {
         timeout: input.timeoutMs ?? NAVIGATION_TIMEOUT_MS,
       });
     if (tab.fileChooser === open) closeFileChooser(tab);

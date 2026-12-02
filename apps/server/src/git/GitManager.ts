@@ -86,6 +86,7 @@ import { createdPullRequestKey } from "./linkCreatedPullRequest.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { extractBranchNameFromRemoteRef } from "./remoteRefs.ts";
 import { detachStackFrame } from "./detachStackFrame.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import type { GitManagerServiceError } from "@t3tools/contracts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -780,6 +781,7 @@ export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
 
   const sourceControlProvider = (cwd: string) => sourceControlProviders.resolve({ cwd });
   // Git fetches from a remote's first URL; `config --get` returns the last of several.
@@ -931,7 +933,13 @@ export const make = Effect.gen(function* () {
   });
 
   const readRepositoryInstructions = (cwd: string, fileName: "AGENTS.md" | "CLAUDE.md") =>
-    readProjectInstructions(cwd, fileName).pipe(
+    readProjectInstructions(
+      cwd,
+      fileName,
+      Option.isSome(serverConfig)
+        ? { baseDir: serverConfig.value.baseDir, stateDir: serverConfig.value.stateDir }
+        : undefined,
+    ).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );

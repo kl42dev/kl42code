@@ -16,6 +16,10 @@ import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import {
+  makeServerInternalPathGuardForDirs,
+  type ServerInternalPathGuard,
+} from "../../auth/serverInternalPaths.ts";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
@@ -165,6 +169,7 @@ interface AntigravityFlavorServices {
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly host: ProviderHost.ProviderHost["Service"];
+  readonly internalPathGuard?: ServerInternalPathGuard | undefined;
 }
 
 export function makeAntigravityAcpAdapterFlavor(
@@ -297,6 +302,9 @@ export function makeAntigravityAcpAdapterFlavor(
           path: options.path,
           allowedRoots: antigravityClientFileRoots(cwd),
           request,
+          ...(options.internalPathGuard === undefined
+            ? {}
+            : { internalPathGuard: options.internalPathGuard }),
         }),
     },
     permissionDisposition: antigravityPermissionDisposition,
@@ -342,11 +350,17 @@ export function makeAntigravityAcpAdapterFlavor(
 export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(function* (
   options: AntigravityAdapterV2Options,
 ) {
+  const host = yield* ProviderHost.ProviderHost;
+  const internalPathGuard = yield* makeServerInternalPathGuardForDirs({
+    baseDir: host.paths.baseDir,
+    stateDir: host.paths.stateDir,
+  });
   const services: AntigravityFlavorServices = {
     random: yield* SecureRandom.SecureRandom,
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
-    host: yield* ProviderHost.ProviderHost,
+    host,
+    internalPathGuard,
   };
   return yield* makeAcpAdapterV2({
     instanceId: options.instanceId,

@@ -2801,6 +2801,86 @@ it.effect("a page's file picker goes to the controller and takes its uploaded fi
   ).pipe(Effect.provide(layer)),
 );
 
+it.effect(
+  "agent upload automation blocks protected paths, symlinks, and hard-link aliases while uploading verified files",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { broker, tabId } = yield* ready;
+        const page = contexts[0]!.page;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const setFiles = vi.fn(async (_files: unknown, _options?: unknown) => {});
+        const emitPicker = () =>
+          page.emit("filechooser", {
+            isMultiple: () => true,
+            element: () => fileChooserElement(""),
+            setFiles,
+          });
+
+        const workDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-browser-upload-" });
+        const secretPath = path.join(config.stateDir, "secrets", "browser-upload-secret.txt");
+        yield* fs.makeDirectory(path.dirname(secretPath), { recursive: true });
+        yield* fs.writeFileString(secretPath, "BROWSER_UPLOAD_SECRET");
+        const requestFilePath = path.join(
+          config.stateDir,
+          "secret-request-files",
+          "0123456789abcdef0123456789abcdef",
+        );
+        yield* fs.makeDirectory(path.dirname(requestFilePath), { recursive: true });
+        yield* fs.writeFileString(requestFilePath, "DELIVERED_SECRET");
+        const privateKeyPath = path.join(config.baseDir, "private-keys", "host.key");
+        yield* fs.makeDirectory(path.dirname(privateKeyPath), { recursive: true });
+        yield* fs.writeFileString(privateKeyPath, "PRIVATE_KEY_SECRET");
+        const symlinkToSecret = path.join(workDir, "sym.txt");
+        yield* fs.symlink(secretPath, symlinkToSecret);
+        const hardlinkToSecret = path.join(workDir, "hard.txt");
+        yield* Effect.promise(() => NodeFSP.link(secretPath, hardlinkToSecret));
+
+        for (const blockedPath of [
+          secretPath,
+          requestFilePath,
+          privateKeyPath,
+          symlinkToSecret,
+          hardlinkToSecret,
+          "/dev/fd/0",
+        ]) {
+          emitPicker();
+          const exit = yield* broker
+            .invoke({
+              scope,
+              tabId,
+              operation: "upload",
+              input: { paths: [blockedPath] },
+            })
+            .pipe(Effect.exit);
+          expect(Exit.isFailure(exit)).toBe(true);
+        }
+        expect(setFiles).not.toHaveBeenCalled();
+
+        const normalPath = path.join(workDir, "report.txt");
+        yield* fs.writeFileString(normalPath, "safe upload payload");
+        emitPicker();
+        yield* broker.invoke({
+          scope,
+          tabId,
+          operation: "upload",
+          input: { paths: [normalPath] },
+        });
+        expect(setFiles).toHaveBeenCalledTimes(1);
+        const uploaded = setFiles.mock.calls[0]![0] as ReadonlyArray<{
+          readonly name: string;
+          readonly mimeType: string;
+          readonly buffer: Buffer;
+        }>;
+        expect(uploaded).toHaveLength(1);
+        expect(uploaded[0]!.name).toBe("report.txt");
+        expect(uploaded[0]!.buffer.toString("utf8")).toBe("safe upload payload");
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
 it.effect("overlapping file pickers keep the newer offer answerable", () =>
   Effect.scoped(
     Effect.gen(function* () {

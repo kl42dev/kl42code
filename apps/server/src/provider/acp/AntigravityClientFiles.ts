@@ -5,6 +5,9 @@ import type * as Path from "effect/Path";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import { openMediaFile, readMediaFileBytes } from "../../assets/MediaFile.ts";
+import type { ServerInternalPathGuard } from "../../auth/serverInternalPaths.ts";
+
 const CLIENT_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
 function isInsideRoot(path: Path.Path, root: string, candidate: string): boolean {
@@ -62,29 +65,65 @@ export const readAntigravityClientTextFile = Effect.fn("AntigravityClientFiles.r
     readonly path: Path.Path;
     readonly allowedRoots: ReadonlyArray<string>;
     readonly request: EffectAcpSchema.ReadTextFileRequest;
+    readonly internalPathGuard?: ServerInternalPathGuard | undefined;
   }): Effect.fn.Return<EffectAcpSchema.ReadTextFileResponse, EffectAcpErrors.AcpError> {
-    const filePath = yield* resolveClientFilePath({ ...input, requestPath: input.request.path });
-    const info = yield* input.fileSystem
-      .stat(filePath)
-      .pipe(
-        Effect.mapError(() =>
-          EffectAcpErrors.AcpRequestError.resourceNotFound(
-            `File '${input.request.path}' not found.`,
-          ),
-        ),
-      );
-    if (info.type !== "File" || Number(info.size) > CLIENT_FILE_MAX_BYTES) {
+    if (
+      input.internalPathGuard !== undefined &&
+      (yield* input.internalPathGuard.isProtectedPath(input.request.path))
+    ) {
       return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `File '${input.request.path}' is not a readable text file under ${CLIENT_FILE_MAX_BYTES} bytes.`,
+        `Path '${input.request.path}' is managed by T3 Code.`,
       );
     }
-    const bytes = yield* input.fileSystem
-      .readFile(filePath)
-      .pipe(
-        Effect.mapError(() =>
-          EffectAcpErrors.AcpRequestError.internalError(`Could not read '${input.request.path}'.`),
-        ),
+    const filePath = yield* resolveClientFilePath({ ...input, requestPath: input.request.path });
+    if (
+      input.internalPathGuard !== undefined &&
+      (yield* input.internalPathGuard.isProtectedPath(filePath))
+    ) {
+      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+        `Path '${input.request.path}' is managed by T3 Code.`,
       );
+    }
+    const bytes = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const opened = yield* openMediaFile(
+          filePath,
+          input.internalPathGuard === undefined ? undefined : { guard: input.internalPathGuard },
+        ).pipe(
+          Effect.mapError((error) => {
+            const code =
+              error.cause instanceof Error && "code" in error.cause
+                ? (error.cause as { code?: unknown }).code
+                : undefined;
+            if (code === "ENOENT") {
+              return EffectAcpErrors.AcpRequestError.resourceNotFound(
+                `File '${input.request.path}' not found.`,
+              );
+            }
+            return EffectAcpErrors.AcpRequestError.internalError(
+              `Could not read '${input.request.path}'.`,
+            );
+          }),
+        );
+        if (opened === null) {
+          return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+            `File '${input.request.path}' is not a readable text file under ${CLIENT_FILE_MAX_BYTES} bytes.`,
+          );
+        }
+        if (opened.info.size < 0n || opened.info.size > BigInt(CLIENT_FILE_MAX_BYTES)) {
+          return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+            `File '${input.request.path}' is not a readable text file under ${CLIENT_FILE_MAX_BYTES} bytes.`,
+          );
+        }
+        return yield* readMediaFileBytes(filePath, opened, Number(opened.info.size)).pipe(
+          Effect.mapError(() =>
+            EffectAcpErrors.AcpRequestError.internalError(
+              `Could not read '${input.request.path}'.`,
+            ),
+          ),
+        );
+      }),
+    );
     const text = yield* Effect.try({
       try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
       catch: () =>
