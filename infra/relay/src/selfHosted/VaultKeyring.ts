@@ -134,7 +134,8 @@ export const activate = Effect.fn("wsConnect.vaultKeyring.activate")(function* (
 }) {
   if (!VaultAudit.isOperatorLabel(input.operatorLabel)) {
     return yield* new VaultKeyringError({
-      message: "Use an operator label of 1 to 64 UTF-8 bytes.",
+      message:
+        "Use a nonblank operator label of at most 64 UTF-8 bytes without control characters.",
     });
   }
   const candidate = yield* Effect.try({

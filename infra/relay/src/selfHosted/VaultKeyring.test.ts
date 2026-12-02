@@ -19,11 +19,15 @@ import * as AuditReader from "./AuditReader.ts";
 import * as Database from "./Database.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import * as Teams from "./Teams.ts";
+import * as VaultAudit from "./VaultAudit.ts";
 import * as VaultKeyring from "./VaultKeyring.ts";
 import { layerTestDatabase, migrateThrough } from "./testDatabase.ts";
 import {
   assertVaultFileTarget,
   decodeVaultRing,
+  decodeVaultCanary,
+  encodeVaultCanary,
+  maximumCanaryBytes,
   maximumRingBytes,
   readVaultFile,
 } from "./vaultKeyFiles.ts";
@@ -53,6 +57,33 @@ const fixturePaths = Effect.fn("VaultKeyringFixture.paths")(function* () {
       WS_CONNECT_VAULT_KEY_FILE: NodePath.join(root, "live", "keyring.json"),
     },
   };
+});
+
+it("enforces printable operator labels within the UTF-8 byte limit", () => {
+  for (const label of ["a", "é".repeat(32)]) expect(VaultAudit.isOperatorLabel(label)).toBe(true);
+  for (const label of ["", "  ", "\u2003", "é".repeat(33), "a\n", "a\x1b", "a\x85", "a\0"]) {
+    expect(VaultAudit.isOperatorLabel(label)).toBe(false);
+  }
+});
+
+it("rejects malformed or oversized canary records", () => {
+  const valid = encodeVaultCanary({
+    keyId: "00000000-0000-4000-8000-000000000001",
+    nonce: Buffer.alloc(12),
+    ciphertext: Buffer.alloc(48),
+  }).toString("utf8");
+  expect(decodeVaultCanary(Buffer.from(valid)).nonce.byteLength).toBe(12);
+  for (const malformed of [
+    valid.replace('"nonce":', '"extra":null,"nonce":'),
+    valid.replace('"nonce":', '"nonce":"","nonce":'),
+    valid.replace('AAAAAAAAAAAAAAAA"', 'AAAA"'),
+    valid + "\n",
+    " ".repeat(maximumCanaryBytes + 1),
+  ]) {
+    expect(() => decodeVaultCanary(Buffer.from(malformed))).toThrow(
+      "not a supported canonical canary",
+    );
+  }
 });
 
 describe("first Vault key", () => {
@@ -101,6 +132,27 @@ describe("first Vault key", () => {
       expect(NodeFS.statSync(fixture.ring).mode & 0o777).toBe(0o600);
       expect(NodeFS.statSync(fixture.canary).mode & 0o777).toBe(0o600);
       expect(NodeFS.existsSync(fixture.live)).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refuses to stage the Vault ring over the configured Team Host signer", () =>
+    Effect.gen(function* () {
+      const fixture = yield* fixturePaths();
+      NodeFS.writeFileSync(fixture.ring, "fixture signer", { mode: 0o600 });
+      const result = yield* Effect.result(
+        VaultKeyring.prepare({
+          ringFile: fixture.ring,
+          canaryFile: fixture.canary,
+          liveFile: fixture.live,
+          signerFile: fixture.ring,
+        }),
+      );
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { message: expect.stringContaining("Team Host signer at separate paths") },
+      });
+      expect(NodeFS.readFileSync(fixture.ring, "utf8")).toBe("fixture signer");
+      expect(NodeFS.existsSync(fixture.canary)).toBe(false);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

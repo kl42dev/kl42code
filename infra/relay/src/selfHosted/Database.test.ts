@@ -767,7 +767,32 @@ if (nativePostgresPort !== undefined) {
       return { status: result.status, output: result.stdout + result.stderr };
     }
 
+    function startActivation(ring: string, canary: string) {
+      return new Promise<number | null>((resolve, reject) => {
+        const child = NodeChildProcess.spawn(
+          process.execPath,
+          [
+            "--import",
+            listenerProbe,
+            relayEntryPoint,
+            "vault-provision",
+            "activate",
+            "--ring-file",
+            ring,
+            "--canary-file",
+            canary,
+            "--operator",
+            "fixture-operator",
+          ],
+          { cwd: directory, env: environment(role), stdio: "ignore" },
+        );
+        child.once("error", reject);
+        child.once("close", resolve);
+      });
+    }
+
     return {
+      startActivation,
       directory,
       liveFile,
       sql,
@@ -934,6 +959,12 @@ if (nativePostgresPort !== undefined) {
         sql`UPDATE drizzle.__drizzle_migrations SET hash = 'invalid' WHERE name = ${vaultMigration}`,
         sql`UPDATE drizzle.__drizzle_migrations SET hash = repeat('0', 64) WHERE name = ${vaultMigration}`,
         sql`
+          UPDATE drizzle.__drizzle_migrations SET created_at = (
+            SELECT created_at FROM drizzle.__drizzle_migrations WHERE name = ${previousVaultMigration}
+          ) WHERE name = ${vaultMigration}
+        `,
+
+        sql`
           UPDATE drizzle.__drizzle_migrations SET id = (SELECT max(id) + 1 FROM drizzle.__drizzle_migrations)
           WHERE name = ${previousVaultMigration}
         `,
@@ -1068,6 +1099,56 @@ if (nativePostgresPort !== undefined) {
       expectRefused(run(["serve"]), "required Vault file is missing");
       NodeFS.copyFileSync(canary, liveFile);
       expectRefused(run(["serve"]), "not a supported canonical keyring");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("accepts a serial ID gap in an otherwise exact ledger", () =>
+    Effect.gen(function* () {
+      const { sql, run, group } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      yield* sql`
+        UPDATE drizzle.__drizzle_migrations SET id = id + 2 WHERE name = ${vaultMigration}
+      `;
+      expectRefused(run(["serve"]), "Vault is unprovisioned");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live.each([
+    { kind: "identical", distinct: false },
+    { kind: "distinct", distinct: true },
+  ])("serializes concurrent activations with $kind staging pairs", ({ distinct }) =>
+    Effect.gen(function* () {
+      const { directory, group, run, sql, startActivation } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      function prepare(name: string) {
+        const ring = NodePath.join(directory, "staged", `${name}-ring.json`);
+        const canary = NodePath.join(directory, "staged", `${name}-canary.json`);
+        expect(
+          run(["vault-provision", "prepare", "--out-ring", ring, "--out-canary", canary]).status,
+        ).toBe(0);
+        return { ring, canary };
+      }
+
+      const first = prepare("first");
+      const second = distinct ? prepare("second") : first;
+      const attempts = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`SELECT singleton FROM ws_vault_state WHERE singleton = 1 FOR UPDATE`;
+          return [
+            startActivation(first.ring, first.canary),
+            startActivation(second.ring, second.canary),
+          ];
+        }),
+      );
+      const results = yield* Effect.promise(() => Promise.all(attempts));
+      expect(results.filter((status) => status === 0)).toHaveLength(distinct ? 1 : 2);
+      expect(results.filter((status) => status === 1)).toHaveLength(distinct ? 1 : 0);
+      expect(yield* sql`SELECT action FROM ws_vault_audit_events`).toEqual([
+        { action: "key_activate" },
+      ]);
+      expect(run(["vault-verify"]).status).toBe(0);
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 

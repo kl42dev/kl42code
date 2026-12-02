@@ -9,7 +9,11 @@ import * as NodeURL from "node:url";
 import { expect, it } from "@effect/vitest";
 
 import { generateVaultKey, sealVaultCanary } from "../src/selfHosted/vaultCrypto.ts";
-import { encodeVaultCanary, encodeVaultRing } from "../src/selfHosted/vaultKeyFiles.ts";
+import {
+  decodeVaultCanary,
+  encodeVaultCanary,
+  encodeVaultRing,
+} from "../src/selfHosted/vaultKeyFiles.ts";
 import { verifyVaultKeyTar } from "./ws-connect-vault-key-backup.ts";
 
 const backupScript = NodeURL.fileURLToPath(
@@ -89,7 +93,7 @@ it("proves independent age custody, exact inventory and atomic recovery without 
       return { file, recipientFile, publicRecipient };
     }
 
-    const vault = identity("vault");
+    const vault = identity("vault identity ;&$");
     const database = identity("database");
     const activeKeyId = NodeCrypto.randomUUID();
     const key = generateVaultKey();
@@ -163,6 +167,9 @@ process.exit(result.status ?? 92);
     expect(NodePath.dirname(archive)).toBe(output);
     expect(NodeFS.statSync(archive).mode & 0o777).toBe(0o600);
 
+    const unusualName = "-vault escrow ;&$.tar.age";
+    NodeFS.copyFileSync(archive, NodePath.join(root, unusualName));
+    expect(run("verify", "--identity-file", vault.file, "--", unusualName).status).toBe(0);
     const archiveCopy = NodePath.join(custody, "custodian-copy.tar.age");
     NodeFS.copyFileSync(archive, archiveCopy);
     expect(run("verify", archiveCopy, "--identity-file", database.file).status).toBe(1);
@@ -265,6 +272,61 @@ process.exit(result.status ?? 92);
       env,
     });
     try {
+      function checksum(header: Buffer) {
+        header.fill(32, 148, 156);
+        const sum = header.reduce((total, byte) => total + byte, 0);
+        header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
+      }
+
+      const extraRecord = Buffer.from(clear.subarray(0, 1024));
+      extraRecord.fill(0, 0, 100);
+      extraRecord.write("extra.json", "ascii");
+      checksum(extraRecord.subarray(0, 512));
+      const extraMember = Buffer.concat([
+        clear.subarray(0, -1024),
+        extraRecord,
+        Buffer.alloc(1024),
+      ]);
+      const trailing = Buffer.concat([clear, Buffer.alloc(512)]);
+      trailing[clear.length] = 1;
+      const prefixed = Buffer.from(clear);
+      prefixed[345] = 97;
+      checksum(prefixed.subarray(0, 512));
+      try {
+        for (const invalid of [extraMember, trailing, prefixed]) {
+          expect(() => verifyVaultKeyTar(invalid)).toThrow("invalid manifest or member inventory");
+        }
+      } finally {
+        for (const invalid of [extraRecord, extraMember, trailing, prefixed]) invalid.fill(0);
+      }
+
+      const tampered = Buffer.from(clear);
+      try {
+        const canaryHeader = 2 * 1024;
+        const canarySize = Number.parseInt(
+          clear.toString("ascii", canaryHeader + 124, canaryHeader + 135),
+          8,
+        );
+        const canaryOffset = canaryHeader + 512;
+        const oldCanary = clear.subarray(canaryOffset, canaryOffset + canarySize);
+        const decoded = decodeVaultCanary(oldCanary);
+        decoded.ciphertext[0] = decoded.ciphertext[0]! ^ 1;
+        const changedCanary = encodeVaultCanary(decoded);
+        expect(changedCanary.length).toBe(canarySize);
+        const oldDigest = NodeCrypto.createHash("sha256").update(oldCanary).digest("hex");
+        const changedDigest = NodeCrypto.createHash("sha256").update(changedCanary).digest("hex");
+        const digestOffset = tampered.indexOf(oldDigest, 512);
+        expect(digestOffset).toBeGreaterThanOrEqual(512);
+        expect(digestOffset).toBeLessThan(1024);
+        changedCanary.copy(tampered, canaryOffset);
+        tampered.write(changedDigest, digestOffset, "ascii");
+        expect(() => verifyVaultKeyTar(tampered)).toThrow(
+          "The Vault canary does not match the keyring.",
+        );
+      } finally {
+        tampered.fill(0);
+      }
+
       const duplicatedMember = Buffer.concat([clear.subarray(0, 1024), clear]);
       try {
         const forged = NodeChildProcess.execFileSync(age, ["-r", vault.publicRecipient], {

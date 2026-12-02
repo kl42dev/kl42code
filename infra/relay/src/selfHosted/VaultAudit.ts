@@ -10,7 +10,7 @@ export class VaultAuditError extends Schema.TaggedError<VaultAuditError>()("Vaul
 
 export function isOperatorLabel(label: string): boolean {
   const bytes = new TextEncoder().encode(label).byteLength;
-  return bytes >= 1 && bytes <= 64 && !label.includes("\0");
+  return bytes <= 64 && label.trim().length > 0 && !/\p{Cc}/u.test(label);
 }
 
 export const appendInstallationEvent = Effect.fn("wsConnect.vaultAudit.appendInstallationEvent")(
@@ -20,7 +20,8 @@ export const appendInstallationEvent = Effect.fn("wsConnect.vaultAudit.appendIns
   }) {
     if (!isOperatorLabel(event.operatorLabel)) {
       return yield* new VaultAuditError({
-        message: "Use an operator label of 1 to 64 UTF-8 bytes.",
+        message:
+          "Use a nonblank operator label of at most 64 UTF-8 bytes without control characters.",
       });
     }
     const db = yield* RelayDb.RelayDb;
