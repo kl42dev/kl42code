@@ -200,28 +200,36 @@ const runSchtasks = (...args: ReadonlyArray<string>) =>
     timeout: 30_000,
   });
 
+export const serviceTaskRegistrationPath = (unitPath: string) => `${unitPath}.registration`;
+
 /**
  * Registering replaces the task, so one the CLI disabled to keep the service stopped is
- * registered disabled. The caller holds the unit lease, as the CLI does to disable it.
+ * registered disabled. Serialize Task Scheduler changes separately from unit publication.
  */
 export async function registerServiceTask(
   unitPath: string,
   taskName: string,
   schtasks: (...args: ReadonlyArray<string>) => Promise<{ readonly stdout: string }> = runSchtasks,
 ): Promise<void> {
-  const register = (xmlPath: string) => schtasks("/Create", "/XML", xmlPath, "/TN", taskName, "/F");
-  const registered = await schtasks("/Query", "/TN", taskName, "/XML");
-  if (!serviceTaskIsDisabled(registered.stdout)) {
-    await register(unitPath);
-    return;
-  }
-  const disabledPath = `${unitPath}.${process.pid}.disabled`;
+  const release = await acquireServiceSelectionLock(serviceTaskRegistrationPath(unitPath));
   try {
-    const unit = decodeServiceUnit(await NodeFSP.readFile(unitPath));
-    await NodeFSP.writeFile(disabledPath, encodeServiceTask(disabledServiceTask(unit)));
-    await register(disabledPath);
+    const register = (xmlPath: string) =>
+      schtasks("/Create", "/XML", xmlPath, "/TN", taskName, "/F");
+    const registered = await schtasks("/Query", "/TN", taskName, "/XML");
+    if (!serviceTaskIsDisabled(registered.stdout)) {
+      await register(unitPath);
+      return;
+    }
+    const disabledPath = `${unitPath}.${process.pid}.disabled`;
+    try {
+      const unit = decodeServiceUnit(await NodeFSP.readFile(unitPath));
+      await NodeFSP.writeFile(disabledPath, encodeServiceTask(disabledServiceTask(unit)));
+      await register(disabledPath);
+    } finally {
+      await NodeFSP.rm(disabledPath, { force: true });
+    }
   } finally {
-    await NodeFSP.rm(disabledPath, { force: true });
+    release();
   }
 }
 
@@ -1431,7 +1439,7 @@ export class Launcher {
       fallback: "blocked",
     };
     if (facts.stopped) return perform(decidePendingServiceUpdate(facts));
-    const releaseSelection = await acquireServiceSelectionLock(this.#statePath, signal).catch(
+    let releaseSelection = await acquireServiceSelectionLock(this.#statePath, signal).catch(
       () => undefined,
     );
     if (releaseSelection === undefined) {
@@ -1539,6 +1547,8 @@ export class Launcher {
             phase === "operator-abandon") &&
           (target.database === "regular" || interrupted)
         ) {
+          releaseSelection();
+          releaseSelection = undefined;
           const fallbackDatabase =
             snapshot.status === "matches"
               ? databaseBackupFile(snapshot.directory)
@@ -1581,6 +1591,30 @@ export class Launcher {
         ) {
           candidate = { status: "blocked" };
         }
+        if (releaseSelection === undefined && !stopped()) {
+          releaseSelection = await acquireServiceSelectionLock(this.#statePath, signal).catch(
+            () => undefined,
+          );
+          if (releaseSelection === undefined) {
+            return await perform(
+              decidePendingServiceUpdate({
+                ...checked,
+                stopped: stopped(),
+                admission: { ok: false, reason: "selection-locked" },
+              }),
+            );
+          }
+          const current = await readServiceState(this.#statePath).catch(() => undefined);
+          if (current === undefined || !sameServiceSelection(current, this.#state)) {
+            return await perform(
+              decidePendingServiceUpdate({
+                ...checked,
+                stopped: stopped(),
+                selectionMatches: false,
+              }),
+            );
+          }
+        }
         let currentAdmission: PendingUpdateFacts["admission"] = admission;
         try {
           admission.assertHeld();
@@ -1608,7 +1642,7 @@ export class Launcher {
         admission.release();
       }
     } finally {
-      releaseSelection();
+      releaseSelection?.();
     }
   }
 
@@ -1968,7 +2002,7 @@ export class Launcher {
       });
     const decideStart = async (): Promise<ReturnType<typeof decideActiveServiceStart>> => {
       if (stopped() || this.#servingLock === undefined) return decide({ selection: "matches" });
-      const release = await acquireServiceSelectionLock(
+      let release = await acquireServiceSelectionLock(
         this.#statePath,
         this.#stopSignal.signal,
       ).catch(() => undefined);
@@ -1991,10 +2025,22 @@ export class Launcher {
           if ((await this.#serviceStartDiskSpaceBlocker()) !== undefined) {
             return decide({ selection: "matches", blockage: "waiting-disk-space" });
           }
+          release();
+          release = undefined;
           const proved = await this.#probeRuntime(version, databasePath, stateDir);
           if (proved.status !== "ready")
             return decide({ selection: "matches", blockage: `active-preflight-${proved.status}` });
           if (stopped()) return decide({ selection: "matches" });
+          release = await acquireServiceSelectionLock(
+            this.#statePath,
+            this.#stopSignal.signal,
+          ).catch(() => undefined);
+          if (release === undefined)
+            return decide({ selection: "matches", blockage: "selection-locked" });
+          const reselected = await readServiceState(this.#statePath).catch(() => undefined);
+          if (reselected === undefined) return decide({ selection: "unreadable" });
+          if (!sameServiceSelection(reselected, this.#state))
+            return decide({ selection: "changed" });
           await this.#loadChildEnvironment();
           await this.#clearRestartPending();
           lease.assertHeld();
@@ -2006,7 +2052,7 @@ export class Launcher {
           lease.release();
         }
       } finally {
-        release();
+        release?.();
       }
     };
     const decision = await decideStart().catch(() =>
@@ -2279,32 +2325,56 @@ export class Launcher {
     if (unit === undefined || this.#stopRequested) return;
     const signal = this.#stopSignal.signal;
     try {
+      const contents = decodeServiceUnit(await NodeFSP.readFile(unit.path));
+      const installedBaseDir = serviceUnitBaseDirOf(contents);
+      if (
+        installedBaseDir === undefined ||
+        NodePath.resolve(installedBaseDir) !== NodePath.resolve(this.#baseDir)
+      )
+        return;
+      const repointed = repointServiceUnit(contents, version);
+      const stateDir = NodePath.join(this.#baseDir, "userdata");
+      const dbPath = NodePath.join(stateDir, "statev2.sqlite");
+      const inspectDatabase = () =>
+        readServiceLayout(stateDir) === "legacy" && NodeFS.existsSync(stateDir)
+          ? inspectServiceDatabase(this.#baseDir, dbPath)
+          : undefined;
+      const database = inspectDatabase();
+      let proof: RuntimeProof | undefined;
+      if (repointed !== contents) {
+        const preflightLease = acquireLiveServiceLayout(stateDir, dbPath);
+        if (!preflightLease.ok) return;
+        try {
+          proof = await this.#probeRuntime(version, dbPath, stateDir);
+          if (proof.status !== "ready") return;
+          preflightLease.assertHeld();
+        } finally {
+          preflightLease.release();
+        }
+      }
       const releaseSelection = await acquireServiceSelectionLock(this.#statePath, signal);
       try {
         if (!sameServiceSelection(await readServiceState(this.#statePath), this.#state)) return;
         const releaseUnit = await acquireServiceSelectionLock(unit.path, signal);
         try {
-          const stateDir = NodePath.join(this.#baseDir, "userdata");
-          const dbPath = NodePath.join(stateDir, "statev2.sqlite");
           const lease = acquireLiveServiceLayout(stateDir, dbPath);
           if (!lease.ok) return;
           try {
-            const contents = decodeServiceUnit(await NodeFSP.readFile(unit.path));
-            const installedBaseDir = serviceUnitBaseDirOf(contents);
+            if (decodeServiceUnit(await NodeFSP.readFile(unit.path)) !== contents) return;
+            const current = inspectDatabase();
             if (
-              installedBaseDir === undefined ||
-              NodePath.resolve(installedBaseDir) !== NodePath.resolve(this.#baseDir)
+              database === undefined
+                ? current !== undefined
+                : current === undefined || !sameServiceDatabase(database, current)
             )
               return;
-            const repointed = repointServiceUnit(contents, version);
-            if (repointed !== contents) {
-              if ((await this.#probeRuntime(version, dbPath, stateDir)).status !== "ready") return;
+            if (proof !== undefined) {
+              if ((await this.#recheckRuntime(proof)) !== "ready") return;
               await writeServiceUnit(unit.path, repointed, () => {
                 signal.throwIfAborted();
                 lease.assertHeld();
               });
             }
-            if (!this.#stopRequested) await unit.reload();
           } finally {
             lease.release();
           }
@@ -2314,6 +2384,7 @@ export class Launcher {
       } finally {
         releaseSelection();
       }
+      if (!this.#stopRequested) await unit.reload();
     } catch {
       if (!this.#stopRequested)
         this.#log(`[service-launcher] Could not point the service unit at t3@${version}.\n`);

@@ -13,6 +13,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Exit from "effect/Exit";
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
 import * as Path from "effect/Path";
 import { CliError } from "effect/cli";
 import { HttpClient } from "effect/http";
@@ -222,6 +224,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     interruptCommand?: string;
     stateAfterStop?: string;
     afterStop?: Effect.Effect<void>;
+    duringPreflight?: Effect.Effect<void>;
     launcherProbe?: ProcessRunner.ProcessRunner["Service"]["run"];
     maintenanceActivity?: { readonly code: number; readonly stdout: string };
     /** `undefined` makes `loginctl show-user` fail, as when logind does not know the user. */
@@ -259,6 +262,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         return yield* control.launcherProbe(input).pipe(Effect.orDie);
       }
       if (["secrets-store", "__service-preflight"].includes(input.args[0] ?? "")) {
+        if (input.args[0] === "__service-preflight") yield* control.duringPreflight ?? Effect.void;
         const version = /versions[\\/]([^\\/]+)[\\/]/.exec(input.command)?.[1];
         return {
           stdout:
@@ -658,8 +662,57 @@ process.exit(child.status ?? 1);
           /^systemd-run |^systemctl --user (stop|restart|enable)/.test(command),
         ),
       ).toEqual(operation === "after stop" ? ["systemctl --user stop t3code.service"] : []);
-      if (operation === "after stop") expect(control.active).toBe(false);
+      if (operation === "after stop") {
+        expect(control.active).toBe(false);
+        const message = Option.getOrUndefined(
+          Exit.findErrorOption<unknown, BootService.BootServiceError>(result),
+        )?.message;
+        expect(message).toContain("The service was stopped.");
+        expect(message).toContain("t3 service restart");
+      }
     }),
+  );
+  it.effect.each(["install", "restart"] as const)(
+    "releases the layout at stop and selection at preflight during %s",
+    (operation) =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir, statePath, control, makeService } = yield* makeHarness();
+        const path = yield* Path.Path;
+        const plan = yield* service.install();
+        const stateDir = path.join(baseDir, "userdata");
+        const initialLease = acquireLayoutLock(stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        initialLease.release();
+        const stopChecks: boolean[] = [];
+        const probeChecks: Array<ReadonlyArray<boolean>> = [];
+        control.afterStop = Effect.sync(() => {
+          const lease = acquireLayoutLock(stateDir, { mode: "exclusive", busyTimeoutMs: 0 });
+          stopChecks.push(true);
+          lease.release();
+        });
+        control.duringPreflight = Effect.gen(function* () {
+          probeChecks.push(
+            yield* Effect.all([
+              fs.exists(statePath + ".selection-lock"),
+              fs.exists(plan.unitPath + ".selection-lock"),
+            ]),
+          );
+        }).pipe(Effect.orDie);
+        if (operation === "install") {
+          const newer = yield* makeService(undefined, "1.2.4");
+          yield* newer.install();
+        } else {
+          yield* service.restart;
+        }
+        expect(stopChecks).toEqual([true]);
+        expect(probeChecks).toEqual([
+          [false, false],
+          [false, false],
+        ]);
+      }),
   );
   it.effect(
     "marks immediate and deferred service restarts without blocking on a marker error",

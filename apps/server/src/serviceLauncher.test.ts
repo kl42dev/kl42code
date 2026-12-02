@@ -369,6 +369,10 @@ const fakeServiceUnit = (
       loadedContents: contents,
       failReload: false,
       reload: async () => {
+        assert.isFalse(NodeFS.existsSync(`${plan.unitPath}.selection-lock`));
+        assert.isFalse(
+          NodeFS.existsSync(path.join(root, "runtime", "service-state.json.selection-lock")),
+        );
         unit.reloads += 1;
         if (unit.failReload) throw new Error("daemon-reload failed");
         unit.loadedContents = await NodeFSP.readFile(unit.path, "utf8");
