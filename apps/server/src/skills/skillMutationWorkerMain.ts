@@ -318,6 +318,12 @@ const CaptureTreeResultS = Union([
     requiredBytes: Pos,
     path: Str,
   }),
+  Struct({
+    kind: Lit("not-reproducible"),
+    reason: Lit("folded-sibling-collision"),
+    path: Str,
+    conflictingPath: Str,
+  }),
 ]);
 const ObserveResultS = Union([
   AbsentS,
@@ -902,7 +908,7 @@ const runJobInChild = (
             ...(j.expected === undefined ? {} : { expected: j.expected }),
             ...(j.maxArchiveBytes === undefined ? {} : { maxArchiveBytes: j.maxArchiveBytes }),
           });
-          if (captured.kind === "too-large") {
+          if (captured.kind !== "captured") {
             return captured;
           }
 

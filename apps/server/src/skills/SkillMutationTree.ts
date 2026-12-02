@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import {
+  createSkillTreeSiblingNameValidator,
   digestSkillFileDescriptors,
   SKILL_MATERIALIZATION_LIMITS as limits,
 } from "../library/librarySkillMaterializationPlan.ts";
@@ -518,13 +519,7 @@ type CopyDirectory = Map<string, CopyFile | CopyDirectory>;
 function prepareCopy(plan: CopyPlan) {
   if (plan.files.length > limits.maxFiles || plan.files.length === 0) conflict();
   const root: CopyDirectory = new Map();
-  const spellings = new Map<string, string>();
-  function checkSpelling(path: string) {
-    const key = path.normalize("NFKC").toLowerCase();
-    const previous = spellings.get(key);
-    if (previous !== undefined && previous !== path) conflict();
-    spellings.set(key, path);
-  }
+  const siblingValidator = createSkillTreeSiblingNameValidator();
   let bytes = 0;
   let count = 1;
   for (const file of plan.files) {
@@ -540,10 +535,9 @@ function prepareCopy(plan: CopyPlan) {
       conflict();
     const leaf = segments.pop()!;
     let parent = root;
-    let prefix = "";
+    let parentPath = "";
     for (const name of segments) {
-      prefix = prefix === "" ? name : prefix + "/" + name;
-      checkSpelling(prefix);
+      if (siblingValidator.register(parentPath, name) !== null) conflict();
       let existing = parent.get(name);
       if (existing === undefined) {
         existing = new Map();
@@ -552,8 +546,9 @@ function prepareCopy(plan: CopyPlan) {
       }
       if (!(existing instanceof Map)) conflict();
       parent = existing;
+      parentPath = parentPath === "" ? name : `${parentPath}/${name}`;
     }
-    checkSpelling(file.path);
+    if (siblingValidator.register(parentPath, leaf) !== null) conflict();
     if (parent.has(leaf)) conflict();
     parent.set(leaf, file);
     count++;
@@ -1222,7 +1217,7 @@ const make = Effect.gen(function* () {
           ? {}
           : { maxArchiveBytes: options.maxArchiveBytes }),
       });
-      if (captured.kind === "too-large") {
+      if (captured.kind !== "captured") {
         return captured;
       }
       if (!sameIdentity(captured.image.identity, entry.identity)) {

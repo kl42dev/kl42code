@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 
 import { sha256Digest } from "../library/libraryRevision.ts";
 import {
+  createSkillTreeSiblingNameValidator,
   digestSkillFileDescriptors,
   SKILL_MATERIALIZATION_LIMITS,
 } from "../library/librarySkillMaterializationPlan.ts";
@@ -126,6 +127,12 @@ export type SkillTreeCaptureResult =
       readonly limitBytes: number;
       readonly requiredBytes: number;
       readonly path: string;
+    }
+  | {
+      readonly kind: "not-reproducible";
+      readonly reason: "folded-sibling-collision";
+      readonly path: string;
+      readonly conflictingPath: string;
     };
 
 class ArchiveTooLargeSignal {
@@ -137,6 +144,18 @@ class ArchiveTooLargeSignal {
     this.limitBytes = limitBytes;
     this.requiredBytes = requiredBytes;
     this.path = path;
+  }
+}
+
+class ArchiveNotReproducibleSignal {
+  readonly reason: "folded-sibling-collision";
+  readonly path: string;
+  readonly conflictingPath: string;
+
+  constructor(reason: "folded-sibling-collision", path: string, conflictingPath: string) {
+    this.reason = reason;
+    this.path = path;
+    this.conflictingPath = conflictingPath;
   }
 }
 
@@ -154,6 +173,8 @@ function walkSkillTree(
 } {
   const entries: TreeEntry[] = [];
   const capturedEntries: Array<SkillTreeArchiveEntry> = [];
+  const siblingValidator =
+    captureLimitBytes === undefined ? null : createSkillTreeSiblingNameValidator();
   let files = 0;
   let total = 0;
   let archiveEncodedBytes: number = SKILL_TREE_ARCHIVE_HEADER_BYTES;
@@ -250,7 +271,20 @@ function walkSkillTree(
         if (children.has(child)) {
           throw new SkillTreeObservationError({ reason: "changed" });
         }
-        children.set(child, walk(fd, child, path === "" ? child : `${path}/${child}`, depth + 1));
+        const childPath = path === "" ? child : `${path}/${child}`;
+        if (siblingValidator !== null) {
+          const collision = siblingValidator.register(path, child);
+          if (collision !== null) {
+            const conflictingPath =
+              path === "" ? collision.existingName : `${path}/${collision.existingName}`;
+            throw new ArchiveNotReproducibleSignal(
+              "folded-sibling-collision",
+              childPath,
+              conflictingPath,
+            );
+          }
+        }
+        children.set(child, walk(fd, child, childPath, depth + 1));
       }
       node = { kind: "directory", stat: observed, children };
     } else {
@@ -384,6 +418,14 @@ export function captureSkillTree(
           path: "",
         };
       }
+      if (encoded.reason === "folded-sibling-collision") {
+        return {
+          kind: "not-reproducible",
+          reason: "folded-sibling-collision",
+          path: "",
+          conflictingPath: "",
+        };
+      }
       throw new SkillTreeObservationError({
         reason: encoded.reason === "limit-exceeded" ? "limit" : "unsupported-entry",
       });
@@ -396,6 +438,14 @@ export function captureSkillTree(
         limitBytes: caught.limitBytes,
         requiredBytes: caught.requiredBytes,
         path: caught.path,
+      };
+    }
+    if (caught instanceof ArchiveNotReproducibleSignal) {
+      return {
+        kind: "not-reproducible",
+        reason: caught.reason,
+        path: caught.path,
+        conflictingPath: caught.conflictingPath,
       };
     }
     throw caught;

@@ -2099,6 +2099,11 @@ describe("SkillMutationWorker", () => {
             NodeURL.fileURLToPath(new URL("./skillTreeNative.ts", import.meta.url)),
           ).href;
           const leakedMarker = fx.path.join(archiveDir, "leaked.txt");
+          const foldedDir = fx.path.join(fx.parent, "folded-skill");
+          NodeFS.mkdirSync(foldedDir);
+          NodeFS.writeFileSync(fx.path.join(foldedDir, "backing-a"), "a");
+          NodeFS.writeFileSync(fx.path.join(foldedDir, "backing-b"), "b");
+          const foldedIno = NodeFS.statSync(foldedDir, { bigint: true }).ino.toString();
           yield* Effect.gen(function* () {
             const worker = yield* Worker.SkillMutationWorker;
             // Failed capture (missing leaf) leaves no file and closes all descriptors.
@@ -2110,6 +2115,21 @@ describe("SkillMutationWorker", () => {
             );
             assert.strictEqual(missingLeafErr.reason, "conflict");
             assert.isFalse(NodeFS.existsSync(fx.path.join(archiveDir, "missing-leaf.t3sa")));
+
+            // Folded sibling collision (R-81) returns typed not-reproducible and writes no file.
+            const notReproducible = yield* worker.captureTree(fx.proof("folded-skill"), {
+              directory: archiveDir,
+              fileName: "folded-never-written.t3sa",
+            });
+            assert.deepStrictEqual(notReproducible, {
+              kind: "not-reproducible",
+              reason: "folded-sibling-collision",
+              path: "notes",
+              conflictingPath: "Notes",
+            });
+            assert.isFalse(
+              NodeFS.existsSync(fx.path.join(archiveDir, "folded-never-written.t3sa")),
+            );
 
             // Mid-write EIO on fail-write.t3sa returns io and unlinks the partial archive file.
             const writeIoErr = yield* Effect.flip(
@@ -2149,6 +2169,7 @@ describe("SkillMutationWorker", () => {
                   import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)};
                   import { openSkillTreeNative, SkillTreeNativeError } from ${JSON.stringify(nativeUrl)};
                   const openFds = new Set();
+                  const foldedIno = BigInt(${JSON.stringify(foldedIno)});
                   let failFd = -1;
                   process.on("exit", () => {
                     if (openFds.size > 0) NodeFS.writeFileSync(${JSON.stringify(leakedMarker)}, String(openFds.size));
@@ -2158,13 +2179,25 @@ describe("SkillMutationWorker", () => {
                     loadNative: (platform, arch) => {
                       const lib = openSkillTreeNative(platform, arch);
                       const track = (fd) => { openFds.add(fd); return fd; };
+                      const mapFolded = (n) => (n === "Notes" ? "backing-a" : n === "notes" ? "backing-b" : n);
                       return {
                         [Symbol.dispose]: () => lib[Symbol.dispose](),
                         native: {
                           ...lib.native,
+                          *names(fd, options) {
+                            if (lib.native.stat(fd).ino === foldedIno) {
+                              yield "Notes";
+                              yield "notes";
+                              return;
+                            }
+                            yield* lib.native.names(fd, options);
+                          },
+                          statAt: (d, n) =>
+                            lib.native.statAt(d, lib.native.stat(d).ino === foldedIno ? mapFolded(n) : n),
                           openRoot: (p) => track(lib.native.openRoot(p)),
                           openDirectory: (d, n) => track(lib.native.openDirectory(d, n)),
-                          openFile: (d, n) => track(lib.native.openFile(d, n)),
+                          openFile: (d, n) =>
+                            track(lib.native.openFile(d, lib.native.stat(d).ino === foldedIno ? mapFolded(n) : n)),
                           create: (d, n, m) => {
                             const fd = track(lib.native.create(d, n, m));
                             if (n === "fail-write.t3sa") failFd = fd;

@@ -1,7 +1,10 @@
 import type { LibraryContentDigest } from "@t3tools/contracts/library";
 
 import { sha256Digest } from "../library/libraryRevision.ts";
-import { SKILL_MATERIALIZATION_LIMITS } from "../library/librarySkillMaterializationPlan.ts";
+import {
+  createSkillTreeSiblingNameValidator,
+  SKILL_MATERIALIZATION_LIMITS,
+} from "../library/librarySkillMaterializationPlan.ts";
 
 export const SKILL_TREE_ARCHIVE_VERSION = 1 as const;
 export const SKILL_TREE_ARCHIVE_MAGIC = "T3SKARC\0" as const;
@@ -51,6 +54,7 @@ export type SkillTreeArchiveErrorReason =
   | "invalid-directory-payload"
   | "invalid-path"
   | "duplicate-path"
+  | "folded-sibling-collision"
   | "unsorted-entries"
   | "missing-parent"
   | "limit-exceeded";
@@ -276,6 +280,7 @@ export function encodeSkillTreeArchive(
   }
 
   const directories = new Set<string>([""]);
+  const siblingValidator = createSkillTreeSiblingNameValidator();
   for (let index = 1; index < prepared.length; index += 1) {
     const previous = prepared[index - 1]!;
     const current = prepared[index]!;
@@ -289,6 +294,16 @@ export function encodeSkillTreeArchive(
       return fail(
         "missing-parent",
         `Entry '${current.entry.path}' is missing parent directory '${current.parentPath}'.`,
+      );
+    }
+    const parentPath = current.parentPath ?? "";
+    const leafName =
+      parentPath === "" ? current.entry.path : current.entry.path.slice(parentPath.length + 1);
+    const collision = siblingValidator.register(parentPath, leafName);
+    if (collision !== null) {
+      return fail(
+        "folded-sibling-collision",
+        `Entry '${current.entry.path}' collides with sibling '${collision.existingName}' under NFKC case folding.`,
       );
     }
     if (current.entry.kind === "directory") {
@@ -388,6 +403,7 @@ export function decodeSkillTreeArchive(
 
   const entries: Array<SkillTreeArchiveEntry> = [];
   const directories = new Set<string>();
+  const siblingValidator = createSkillTreeSiblingNameValidator();
   let previousPathBytes: Buffer = EMPTY_BUFFER;
   let fileCount = 0;
   let directoryCount = 0;
@@ -472,6 +488,15 @@ export function decodeSkillTreeArchive(
         return fail(
           "missing-parent",
           `Entry '${path}' is missing parent directory '${validatedPath.parentPath}'.`,
+        );
+      }
+      const parentPath = validatedPath.parentPath ?? "";
+      const leafName = parentPath === "" ? path : path.slice(parentPath.length + 1);
+      const collision = siblingValidator.register(parentPath, leafName);
+      if (collision !== null) {
+        return fail(
+          "folded-sibling-collision",
+          `Entry '${path}' collides with sibling '${collision.existingName}' under NFKC case folding.`,
         );
       }
       if (kind === "directory") {

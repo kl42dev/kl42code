@@ -2584,4 +2584,51 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         verifyActionFaultPrefix("publish-archive", { splitMonitorDirectoryBatches: true }),
       ),
   );
+
+  it.effect.each([
+    { label: "case: Notes beside notes", firstPath: "Notes", secondPath: "notes" },
+    { label: "NFC beside NFD: caf\\u00e9 vs cafe\\u0301", firstPath: "cafe\u0301", secondPath: "caf\u00e9" },
+  ] as const)(
+    "publishArchive refuses crafted archive with folded siblings ($label) before staging (R-81)",
+    ({ firstPath, secondPath }) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        const records = [
+          { kind: 1, mode: 0o750, path: "", payload: new Uint8Array(0) },
+          { kind: 2, mode: 0o640, path: firstPath, payload: Uint8Array.of(1) },
+          { kind: 2, mode: 0o640, path: secondPath, payload: Uint8Array.of(2) },
+        ];
+        const parts: Array<Buffer> = [];
+        for (const rec of records) {
+          const pathBuf = Buffer.from(rec.path, "utf8");
+          const header = Buffer.alloc(10);
+          header.writeUInt8(rec.kind, 0);
+          header.writeUInt8(0, 1);
+          header.writeUInt16BE(rec.mode, 2);
+          header.writeUInt16BE(pathBuf.byteLength, 4);
+          header.writeUInt32BE(rec.payload.byteLength, 6);
+          parts.push(header, pathBuf, Buffer.from(rec.payload));
+        }
+        const body = Buffer.concat(parts);
+        const fileHeader = Buffer.alloc(20);
+        Buffer.from("T3SKARC\0", "ascii").copy(fileHeader, 0);
+        fileHeader.writeUInt16BE(1, 8);
+        fileHeader.writeUInt16BE(0, 10);
+        fileHeader.writeUInt32BE(records.length, 12);
+        fileHeader.writeUInt32BE(20 + body.byteLength, 16);
+        const crafted = new Uint8Array(Buffer.concat([fileHeader, body]));
+
+        const err = yield* Effect.flip(
+          onTree((tree) => tree.publishArchive(fx.proof(), absent, opId, crafted)).pipe(
+            Effect.provide(Tree.layer),
+          ),
+        );
+        expect({
+          reason: err.reason,
+          stage: NodeFS.existsSync(fx.path.join(fx.root, stage)),
+          leaf: NodeFS.existsSync(fx.location),
+        }).toEqual({ reason: "conflict", stage: false, leaf: false });
+      }),
+  );
 });

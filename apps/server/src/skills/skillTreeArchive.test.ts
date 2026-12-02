@@ -805,6 +805,57 @@ describe("skillTreeArchive", () => {
         }),
       "limit-exceeded",
     ],
+    [
+      "folded sibling collision (case: Notes beside notes)",
+      () =>
+        buildRawArchive({
+          records: [
+            ROOT_RECORD,
+            { kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE, mode: 0o640, path: "Notes", payload: Uint8Array.of(1) },
+            { kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE, mode: 0o640, path: "notes", payload: Uint8Array.of(2) },
+          ],
+        }),
+      "folded-sibling-collision",
+    ],
+    [
+      "folded sibling collision (NFC beside NFD: caf\\u00e9 vs cafe\\u0301)",
+      () =>
+        buildRawArchive({
+          records: [
+            ROOT_RECORD,
+            {
+              kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE,
+              mode: 0o640,
+              path: "cafe\u0301",
+              payload: Uint8Array.of(1),
+            },
+            {
+              kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE,
+              mode: 0o640,
+              path: "caf\u00e9",
+              payload: Uint8Array.of(2),
+            },
+          ],
+        }),
+      "folded-sibling-collision",
+    ],
+    [
+      "folded sibling collision (NFKC: ff beside \\ufb00)",
+      () =>
+        buildRawArchive({
+          records: [
+            ROOT_RECORD,
+            { kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE, mode: 0o640, path: "ff", payload: Uint8Array.of(1) },
+            {
+              kind: SKILL_TREE_ARCHIVE_ENTRY_KIND_FILE,
+              mode: 0o640,
+              path: "\ufb00",
+              payload: Uint8Array.of(2),
+            },
+          ],
+        }),
+      "folded-sibling-collision",
+    ],
   ];
 
   it.each(malformedCases)("refuses malformed archive: %s", (_name, makeBytes, expectedReason) => {
@@ -878,6 +929,33 @@ describe("skillTreeArchive", () => {
         { kind: "directory", path: ".git", mode: 0o755 },
       ],
       "invalid-path",
+    ],
+    [
+      "folded sibling collision (case: Notes beside notes)",
+      [
+        { kind: "directory", path: "", mode: 0o755 },
+        { kind: "file", path: "Notes", mode: 0o640, bytes: Uint8Array.of(1) },
+        { kind: "file", path: "notes", mode: 0o640, bytes: Uint8Array.of(2) },
+      ],
+      "folded-sibling-collision",
+    ],
+    [
+      "folded sibling collision (NFC beside NFD: caf\\u00e9 vs cafe\\u0301)",
+      [
+        { kind: "directory", path: "", mode: 0o755 },
+        { kind: "file", path: "caf\u00e9", mode: 0o640, bytes: Uint8Array.of(1) },
+        { kind: "file", path: "cafe\u0301", mode: 0o640, bytes: Uint8Array.of(2) },
+      ],
+      "folded-sibling-collision",
+    ],
+    [
+      "folded sibling collision (NFKC: ff beside \\ufb00)",
+      [
+        { kind: "directory", path: "", mode: 0o755 },
+        { kind: "file", path: "ff", mode: 0o640, bytes: Uint8Array.of(1) },
+        { kind: "file", path: "\ufb00", mode: 0o640, bytes: Uint8Array.of(2) },
+      ],
+      "folded-sibling-collision",
     ],
   ];
 

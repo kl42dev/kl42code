@@ -668,3 +668,88 @@ it.effect("yields no archive when a file changes in place during the capture wal
     }
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect.each([
+  { label: "case: Notes beside notes", firstName: "Notes", secondName: "notes" },
+  {
+    label: "NFC beside NFD: caf\\u00e9 vs cafe\\u0301",
+    firstName: "caf\u00e9",
+    secondName: "cafe\u0301",
+  },
+  { label: "NFKC: ff beside \\ufb00", firstName: "ff", secondName: "\ufb00" },
+] as const)(
+  "returns typed not-reproducible before opening the second sibling for $label (R-81)",
+  ({ firstName, secondName }) =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (platform !== "darwin" && platform !== "linux") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+
+      // 1. Direct real-volume test whenever the underlying volume stores both names distinctly
+      //    (always runs for NFKC on macOS APFS and for all three rows on case-sensitive Linux).
+      const directSkill = path.join(root, "direct-skill");
+      NodeFS.mkdirSync(directSkill);
+      NodeFS.writeFileSync(path.join(directSkill, firstName), "one");
+      NodeFS.writeFileSync(path.join(directSkill, secondName), "two");
+      const directEntries = NodeFS.readdirSync(directSkill);
+
+      using library = openSkillTreeNative(platform, architecture);
+      const realNative = library.native;
+      const parent = realNative.openRoot(root);
+      try {
+        const device = realNative.stat(parent).dev;
+        if (directEntries.length === 2) {
+          const directResult = captureSkillTree(realNative, parent, "direct-skill", device);
+          expect(directResult).toMatchObject({
+            kind: "not-reproducible",
+            reason: "folded-sibling-collision",
+          });
+        }
+
+        // 2. Native fixture seam simulating a case-sensitive volume on every host: exposes two
+        //    distinct backing files under firstName and secondName and proves the colliding second
+        //    sibling is refused before it is opened.
+        const seamSkill = path.join(root, "seam-skill");
+        NodeFS.mkdirSync(seamSkill);
+        NodeFS.writeFileSync(path.join(seamSkill, "backing-a"), "alpha");
+        NodeFS.writeFileSync(path.join(seamSkill, "backing-b"), "beta");
+        const seamIno = NodeFS.statSync(seamSkill, { bigint: true }).ino;
+        const openedFiles: Array<string> = [];
+        const resolveVirtual = (name: string) =>
+          name === firstName ? "backing-a" : name === secondName ? "backing-b" : name;
+        const seamNative: typeof realNative = {
+          ...realNative,
+          *names(fd, options) {
+            if (realNative.stat(fd).ino === seamIno) {
+              yield firstName;
+              yield secondName;
+              return;
+            }
+            yield* realNative.names(fd, options);
+          },
+          statAt(fd, name) {
+            const actual = realNative.stat(fd).ino === seamIno ? resolveVirtual(name) : name;
+            return realNative.statAt(fd, actual);
+          },
+          openFile(fd, name) {
+            openedFiles.push(name);
+            const actual = realNative.stat(fd).ino === seamIno ? resolveVirtual(name) : name;
+            return realNative.openFile(fd, actual);
+          },
+        };
+        const seamResult = captureSkillTree(seamNative, parent, "seam-skill", device);
+        expect(seamResult).toEqual({
+          kind: "not-reproducible",
+          reason: "folded-sibling-collision",
+          path: secondName,
+          conflictingPath: firstName,
+        });
+        expect(openedFiles).toEqual([firstName]);
+      } finally {
+        realNative.close(parent);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

@@ -104,7 +104,44 @@ export function digestSkillFileDescriptors(
   return sha256Digest(JSON.stringify(files.toSorted((a, b) => compareCodeUnits(a[0], b[0]))));
 }
 
-const foldPath = (value: string) => value.normalize("NFKC").toLowerCase();
+/**
+ * Canonical sibling-name fold key shared by Copy planning, Copy packet staging,
+ * tree capture, and archive encode/decode (R-35, R-70, R-81).
+ */
+function foldSkillTreeEntryName(name: string): string {
+  return name.normalize("NFKC").toLowerCase();
+}
+
+export interface SkillTreeSiblingCollision {
+  readonly parentPath: string;
+  readonly existingName: string;
+  readonly collidingName: string;
+  readonly foldedKey: string;
+}
+
+export function createSkillTreeSiblingNameValidator(): {
+  readonly register: (parentPath: string, name: string) => SkillTreeSiblingCollision | null;
+} {
+  const byParent = new Map<string, Map<string, string>>();
+  return {
+    register(parentPath: string, name: string): SkillTreeSiblingCollision | null {
+      let siblings = byParent.get(parentPath);
+      if (siblings === undefined) {
+        siblings = new Map<string, string>();
+        byParent.set(parentPath, siblings);
+      }
+      const foldedKey = foldSkillTreeEntryName(name);
+      const existingName = siblings.get(foldedKey);
+      if (existingName !== undefined && existingName !== name) {
+        return { parentPath, existingName, collidingName: name, foldedKey };
+      }
+      siblings.set(foldedKey, name);
+      return null;
+    },
+  };
+}
+
+const foldPath = foldSkillTreeEntryName;
 
 const fail = (
   reason: LibrarySkillMaterializationPlanFailureReason,
@@ -236,7 +273,8 @@ export function planSkillMaterializationDescriptors(input: {
     );
   }
 
-  const seenEntries = new Map<string, { readonly path: string; readonly directory: boolean }>();
+  const seenEntries = new Map<string, { readonly directory: boolean }>();
+  const siblingValidator = createSkillTreeSiblingNameValidator();
   let hasRootSkillMd = false;
   let totalBytes = 0;
 
@@ -272,24 +310,30 @@ export function planSkillMaterializationDescriptors(input: {
       return fail("unsafe-path", "Nested SKILL.md inside a skill tree is disallowed.");
     }
 
+    let parentPath = "";
     for (let index = 0; index < segments.length - 1; index += 1) {
-      const parent = segments.slice(0, index + 1).join("/");
-      const parentKey = foldPath(parent);
-      const previous = seenEntries.get(parentKey);
-      if (previous !== undefined && (!previous.directory || previous.path !== parent)) {
+      const segment = segments[index]!;
+      if (siblingValidator.register(parentPath, segment) !== null) {
+        return fail("unsafe-path", "Case or file/directory collision inside skill tree.");
+      }
+      const dirPath = parentPath === "" ? segment : `${parentPath}/${segment}`;
+      const previous = seenEntries.get(dirPath);
+      if (previous !== undefined && !previous.directory) {
         return fail("unsafe-path", "Case or file/directory collision inside skill tree.");
       }
       if (previous === undefined) {
-        seenEntries.set(parentKey, { path: parent, directory: true });
+        seenEntries.set(dirPath, { directory: true });
       }
+      parentPath = dirPath;
     }
 
-    const fileKey = foldPath(relativePath);
-    const previous = seenEntries.get(fileKey);
-    if (previous !== undefined) {
+    if (siblingValidator.register(parentPath, basename) !== null) {
       return fail("unsafe-path", "Duplicate or colliding file path inside skill tree.");
     }
-    seenEntries.set(fileKey, { path: relativePath, directory: false });
+    if (seenEntries.has(relativePath)) {
+      return fail("unsafe-path", "Duplicate or colliding file path inside skill tree.");
+    }
+    seenEntries.set(relativePath, { directory: false });
 
     const depth = segments.length - 1;
     if (depth > SKILL_MATERIALIZATION_LIMITS.maxDepth) {
