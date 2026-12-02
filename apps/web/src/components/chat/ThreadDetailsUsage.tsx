@@ -5,6 +5,7 @@ import type {
   ServerProviderUsageWindow,
   UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
+import type { selectClaudeLaunchPolicy } from "@t3tools/shared/claudeLaunchPolicy";
 import {
   type LimitPace,
   type LimitPoolWindow,
@@ -23,7 +24,6 @@ import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/contex
 import {
   formatAppliedCompactionThreshold,
   presentClaudeLaunchNote,
-  type selectClaudeLaunchPolicy,
 } from "@t3tools/client-runtime/state/threads";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";

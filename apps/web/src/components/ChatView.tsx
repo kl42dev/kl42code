@@ -1,8 +1,8 @@
 import {
   agentPanelCompactionBlocked,
   agentPanelMatchesSelection,
-  selectClaudeLaunchPolicy,
 } from "@t3tools/client-runtime/state/threads";
+import { selectClaudeLaunchPolicy } from "@t3tools/shared/claudeLaunchPolicy";
 import { getSidebarMode } from "../hooks/useChatMode";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";

@@ -1445,7 +1445,6 @@ export {
   selectAgentPanel,
   selectAgentPanelCompaction,
   selectAgentPanelThreadCosts,
-  selectClaudeLaunchPolicy,
   validateProjectContextPolicyDraft,
   validateThreadContextPolicyDraft,
   type AgentPanel,

@@ -18,7 +18,7 @@ import {
   type ServerSettings as ServerSettingsValue,
   ThreadId,
 } from "@t3tools/contracts";
-import { selectClaudeLaunchPolicy } from "@t3tools/client-runtime/state/agent-panel";
+import { selectClaudeLaunchPolicy } from "@t3tools/shared/claudeLaunchPolicy";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";

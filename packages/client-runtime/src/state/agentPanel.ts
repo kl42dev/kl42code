@@ -5,9 +5,7 @@ import {
   resolveContextPolicy,
   type ContextPoint,
   type ContextPolicy,
-  type ContextPolicyAttachment,
   type ContextPolicyBasis,
-  type ContextPolicyBinding,
   type ContextPolicyCapability,
   type ContextPolicyEffectiveKey,
   type ContextPolicyTarget,
@@ -27,6 +25,12 @@ import {
   type ThreadContextPolicy,
   type ThreadUsageTotals,
 } from "@t3tools/contracts";
+import {
+  matchesProviderThreadContextPolicyAttachment,
+  sameContextPolicyEffectiveKey,
+  selectClaudeLaunchPolicy,
+  type ClaudeLaunchEvidence,
+} from "@t3tools/shared/claudeLaunchPolicy";
 import {
   getProviderOptionDescriptors,
   getProviderOptionStatedValue,
@@ -189,85 +193,6 @@ export interface AgentPanelContextPolicy {
     readonly windowQualified: boolean;
   };
   readonly editable: AgentPanelContextPolicyEditability;
-}
-
-function sameContextPolicyEffectiveKey(
-  left: ContextPolicyEffectiveKey,
-  right: ContextPolicyEffectiveKey,
-): boolean {
-  if (left.source !== right.source) return false;
-  switch (left.source) {
-    case "baseline":
-      return true;
-    case "thread":
-      return right.source === "thread" && left.revision === right.revision;
-    case "project":
-      return (
-        right.source === "project" &&
-        left.projectId === right.projectId &&
-        left.revision === right.revision
-      );
-  }
-}
-
-function matchesProviderThreadContextPolicyAttachment(
-  attachment: ContextPolicyAttachment,
-  providerThread:
-    | Pick<OrchestrationV2ProviderThread, "id" | "providerSessionId" | "nativeThreadRef" | "status">
-    | undefined,
-): boolean {
-  if (providerThread === undefined) return false;
-  if (providerThread.status === "closed" || providerThread.status === "archived") return false;
-  return (
-    attachment.providerThreadId === providerThread.id &&
-    providerThread.providerSessionId !== null &&
-    attachment.providerSessionId === providerThread.providerSessionId &&
-    providerThread.nativeThreadRef !== null &&
-    attachment.nativeThreadId === providerThread.nativeThreadRef.nativeId
-  );
-}
-
-type ClaudeLaunchEvidence = NonNullable<ContextPolicyBinding["claudeLaunch"]>;
-
-export function selectClaudeLaunchPolicy(input: {
-  readonly providerThread: OrchestrationV2ProviderThread | null | undefined;
-  readonly thread: Pick<
-    ThreadStructure["thread"],
-    "modelSelection" | "contextPolicy" | "contextPolicyRevision"
-  >;
-  readonly effectiveContextPolicy: ThreadStructure["effectiveContextPolicy"];
-  readonly evidenceCurrent: boolean;
-}):
-  | { readonly launch: ClaudeLaunchEvidence | null; readonly thresholdTokens: number | null }
-  | undefined {
-  const { providerThread, thread, effectiveContextPolicy, evidenceCurrent } = input;
-  const binding = providerThread?.contextPolicyBinding;
-  const launch = binding?.claudeLaunch;
-  if (providerThread?.driver !== "claudeAgent" || binding === undefined || launch === undefined)
-    return undefined;
-  if (
-    !evidenceCurrent ||
-    providerThread.status === "error" ||
-    providerThread.contextRescueRetired === true ||
-    !matchesProviderThreadContextPolicyAttachment(binding.attachment, providerThread)
-  ) {
-    return { launch: null, thresholdTokens: null };
-  }
-  const key =
-    effectiveContextPolicy?.key ??
-    (thread.contextPolicy !== undefined && thread.contextPolicyRevision !== undefined
-      ? { source: "thread", revision: thread.contextPolicyRevision }
-      : { source: "baseline" });
-  const isRetained =
-    launch.state === "retained" ||
-    !sameContextPolicyEffectiveKey(binding.key, key) ||
-    binding.threadRevision !==
-      (effectiveContextPolicy?.threadRevision ?? thread.contextPolicyRevision) ||
-    !modelSelectionsEqual(launch.modelSelection, thread.modelSelection);
-  return {
-    launch: isRetained ? { ...launch, state: "retained" } : launch,
-    thresholdTokens: launch.thresholdTokens,
-  };
 }
 
 export interface StoredProjectContextPolicyState {

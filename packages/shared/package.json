@@ -67,6 +67,10 @@
       "types": "./src/model.ts",
       "import": "./src/model.ts"
     },
+    "./claudeLaunchPolicy": {
+      "types": "./src/claudeLaunchPolicy.ts",
+      "import": "./src/claudeLaunchPolicy.ts"
+    },
     "./advertisedEndpoint": {
       "types": "./src/advertisedEndpoint.ts",
       "import": "./src/advertisedEndpoint.ts"
