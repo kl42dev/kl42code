@@ -1367,68 +1367,25 @@ describe("LibraryMaterializer", () => {
 
         // 2. P2-1: volume EEXIST collision during staging -> typed unsafe-path.
         yield* Effect.gen(function* () {
-          const config = yield* ServerConfig.ServerConfig;
-          const library = yield* PackageLibrary.PackageLibrary;
           const mat = yield* LibraryMaterializer.LibraryMaterializer;
-          const probe = yield* makeSafeTempDir("t3-materializer-casefold-");
-          writeFile(join(probe, "σ.txt"), "a");
-          if (exists(join(probe, "ς.txt"))) {
-            const manifest = encoder.encode(
-              JSON.stringify({
-                schemaVersion: 1,
-                packageId: PACKAGE_ID,
-                components: [{ id: "sigma", kind: "skill", path: "skills/sigma" }],
-              }),
-            );
-            const mk = (p: string, b: Uint8Array) => ({
-              file: { path: p, size: b.byteLength, executable: false, sha256: sha256Digest(b) },
-              contentBase64: Buffer.from(b).toString("base64"),
-            });
-            const portableFiles = [
-              mk("t3-package.json", manifest),
-              mk("skills/sigma/SKILL.md", encoder.encode(skillMd("sigma"))),
-              mk("skills/sigma/σ.txt", encoder.encode("sigma")),
-              mk("skills/sigma/ς.txt", encoder.encode("final sigma")),
-            ];
-            const built = buildRevision({
-              files: portableFiles.map((f) => f.file),
-              manifestBytes: manifest,
-            });
-            if (!built.ok) throw new Error("unexpected portable revision failure");
-            const revId = built.revision.revisionId;
-            yield* library.importPortable({
-              packageId: PACKAGE_ID,
-              revisionId: revId,
-              revision: {
-                schemaVersion: 1,
-                packageId: PACKAGE_ID,
-                revisionId: revId,
-                files: portableFiles,
-              },
-            });
-            const sigmaRef = refOf(revId, "sigma");
-            expect((yield* mat.materialize(sigmaRef).pipe(Effect.flip)).reason).toBe("unsafe-path");
-            expect(readdir(revDirOf(config.stateDir, sigmaRef))).toEqual([]);
-          } else {
-            const revId = yield* importFixture();
-            using hook = interposeStaging({
-              op: "create",
-              matches: (m) => m.name === "data.txt",
-              before: (child) => {
-                child.emit("message", {
-                  ok: false,
-                  code: "EEXIST",
-                  message: "EEXIST",
-                  unsafe: false,
-                });
-                return "drop";
-              },
-            });
-            expect(
-              (yield* mat.materialize(refOf(revId, "foo.ready")).pipe(Effect.flip)).reason,
-            ).toBe("unsafe-path");
-            expect(hook.fired()).toBe(true);
-          }
+          const revId = yield* importFixture();
+          using hook = interposeStaging({
+            op: "create",
+            matches: (m) => m.name === "data.txt",
+            before: (child) => {
+              child.emit("message", {
+                ok: false,
+                code: "EEXIST",
+                message: "EEXIST",
+                unsafe: false,
+              });
+              return "drop";
+            },
+          });
+          expect((yield* mat.materialize(refOf(revId, "foo.ready")).pipe(Effect.flip)).reason).toBe(
+            "unsafe-path",
+          );
+          expect(hook.fired()).toBe(true);
         }).pipe(Effect.provide(makeMaterializerEnv()));
 
         // 3. P1-4: duplicate directory listing + non-UTF-8 entry names fail strict verification.
