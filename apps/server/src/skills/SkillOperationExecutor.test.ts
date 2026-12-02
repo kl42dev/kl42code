@@ -5431,4 +5431,104 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         }
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "settles landed intermediate marker with lost acknowledgement live to partial matching startup without running step 1 (R-79 / P2-2)",
+    () =>
+      Effect.gen(function* () {
+        let sqlClient!: SqlClient.SqlClient;
+        let failAck = false;
+        let step1Calls = 0;
+        let finishCalls = 0;
+        const images = ["pre-0", "pre-1"];
+        const observer: Executor.SkillOperationObserver = {
+          proveTargets: () => Effect.succeed([fakeProof()]),
+          observeSteps: () => Effect.sync(() => images.slice()),
+          isSafePartialPrefix: (_op, done) => done === 1,
+        };
+        const h = yield* makeHarness({
+          startupInspectors: { setup: observer },
+          wrapSql: (real) => {
+            sqlClient = real;
+            const durable = NodeSqliteClient.withDurableTransaction(real);
+            return Object.assign(real, {
+              withDurableTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                Effect.tap(durable(effect), () =>
+                  Effect.suspend(() => {
+                    if (!failAck) return Effect.void;
+                    failAck = false;
+                    return Effect.fail(sqlFailure("lost ack after step 0 marker commit"));
+                  }),
+                ),
+            });
+          },
+          wrapJournal: (real) => ({
+            ...real,
+            markStepDone: (...args) =>
+              Effect.andThen(
+                real.markStepDone(...args),
+                sqlClient.afterCommit(
+                  Effect.sync(() => {
+                    failAck = true;
+                  }),
+                ),
+              ),
+            finish: (...args) =>
+              Effect.andThen(
+                Effect.sync(() => {
+                  finishCalls += 1;
+                }),
+                real.finish(...args),
+              ),
+          }),
+        });
+        yield* h.executor.classifyOnStart();
+        const rev = yield* issueReview(h.reviews);
+        const reqId = SkillOperationRequestId.make("req-r79-intermediate-ack");
+        const result = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: rev.reviewId,
+          requestId: reqId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer,
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        images[0] = "post-0";
+                        return { kind: "done" as const, receipt: absentReceipt };
+                      }),
+                  },
+                  {
+                    preimage: "pre-1",
+                    postimage: "post-1",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        step1Calls += 1;
+                        return { kind: "done" as const, receipt: absentReceipt };
+                      }),
+                  },
+                ],
+              }),
+            ),
+        });
+        assert.strictEqual(result.receipt, "reserved");
+        assert.strictEqual(result.operation.status, "partial");
+        assert.deepStrictEqual(
+          result.operation.steps.map((step) => step.state),
+          ["done", "pending"],
+        );
+        assert.strictEqual(step1Calls, 0);
+        assert.strictEqual(finishCalls, 1);
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

@@ -2960,4 +2960,118 @@ await runSkillMutationWorker({
         }),
       ),
   );
+
+  it.live(
+    "settles rolled-back non-terminal step 0 marker transaction (SQL, defect, interrupt) live to repair-required with zero publish calls (R-79 / P2-2)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          for (const cut of ["sql", "defect", "interrupt"] as const) {
+            const fx = yield* createFixture();
+            const leaf = `Marker-Rollback-${cut}`;
+            const reqId = SkillOperationRequestId.make(`req-r79-marker-${cut}`);
+            let markAttempts = 0;
+            let liveFinishes = 0;
+            let publishCalls = 0;
+            const sqlErr = new SqlError.SqlError({
+              reason: new SqlError.UnknownError({
+                cause: new Error("injected step-0 marker fail"),
+              }),
+            });
+            const cutLayer = fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                publishCopy: (...args) =>
+                  Effect.andThen(
+                    Effect.sync(() => {
+                      publishCalls += 1;
+                    }),
+                    real.publishCopy(...args),
+                  ),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                markStepDone: (...args) =>
+                  Effect.gen(function* () {
+                    markAttempts += 1;
+                    yield* real.markStepDone(...args);
+                    if (cut === "sql") return yield* Effect.fail(sqlErr);
+                    if (cut === "defect") return yield* Effect.die(new Error("marker defect"));
+                    return yield* Effect.interrupt;
+                  }),
+                finish: (...args) =>
+                  Effect.andThen(
+                    Effect.sync(() => {
+                      liveFinishes += 1;
+                    }),
+                    real.finish(...args),
+                  ),
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              const journal = yield* Journal.SkillOperationJournal;
+              const sql = yield* SqlClient.SqlClient;
+              yield* executor.classifyOnStart();
+
+              const ref = yield* fx.importPackage(library, {
+                packageId: `ws-r79-marker-${cut}`,
+                componentId: "mk",
+                skillMd: "---\nname: mk\ndescription: Step 0 marker rollback\n---\nBody\n",
+              });
+              const preview = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf,
+                ref,
+              });
+              assert.strictEqual(preview.status, "ready");
+              if (preview.status !== "ready") return;
+              assert.deepStrictEqual(preview.steps, ["ensure-git-exclude", "publish-copy"]);
+              const excludePath = fx.path.join(fx.repo, ".git", "info", "exclude");
+              const excludeBefore = NodeFS.readFileSync(excludePath);
+
+              const settled = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: reqId,
+              });
+              assert.strictEqual(settled.receipt, "reserved");
+              assert.strictEqual(settled.operation.status, "repair-required");
+              assert.deepStrictEqual(
+                settled.operation.steps.map((step) => step.state),
+                ["pending", "pending"],
+              );
+              assert.strictEqual(markAttempts, 1);
+              assert.strictEqual(liveFinishes, 1);
+              assert.strictEqual(publishCalls, 0);
+              assert.isFalse(excludeBefore.equals(NodeFS.readFileSync(excludePath)));
+              assert.isFalse(NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", leaf)));
+              const persisted = yield* journal.findByRequest(SESSION.sessionId, reqId);
+              assert.strictEqual(persisted?.status, "repair-required");
+              const [claims] = yield* sql<{ count: number }>`
+                SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${settled.operation.opId}
+              `;
+              assert.isAbove(claims?.count ?? 0, 0);
+
+              const replay = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: reqId,
+              });
+              assert.strictEqual(replay.receipt, "existing");
+              assert.strictEqual(replay.operation.opId, settled.operation.opId);
+              assert.strictEqual(replay.operation.status, "repair-required");
+            }).pipe(Effect.provide(cutLayer));
+          }
+        }),
+      ),
+  );
 });
