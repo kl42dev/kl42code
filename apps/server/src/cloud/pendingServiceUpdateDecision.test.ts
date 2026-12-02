@@ -200,6 +200,39 @@ it.each([
     },
     { action: "restore", reason: "update-abandoned" },
   ],
+  ...(
+    [
+      ["a different image", { snapshot: "different-image" }, "database-image-changed"],
+      ["a compatible live database", { fallback: "ready" }, "live-database-compatible"],
+      ["a missing snapshot", { snapshot: "absent" }, "snapshot-not-eligible"],
+      ["a proved snapshot", { snapshot: "matches" }, "snapshot-not-eligible"],
+      ["a blocked snapshot", { unprovedSnapshotReady: false }, "snapshot-not-eligible"],
+      [
+        "an unsafe database path",
+        { database: "unsafe", interrupted: true },
+        "database-target-unproved",
+      ],
+      [
+        "a missing live database without a restore marker",
+        { database: "missing" },
+        "database-target-unproved",
+      ],
+    ] as const
+  ).map(
+    ([label, facts, reason]) =>
+      [
+        `operator snapshot assertion refuses ${label}`,
+        {
+          phase: "operator-abandon",
+          snapshot: "unproved",
+          fallback: "blocked",
+          unprovedSnapshotReady: true,
+          acceptUnprovedSnapshot: true,
+          ...facts,
+        },
+        { action: "park", reason },
+      ] as const,
+  ),
 ] satisfies ReadonlyArray<
   readonly [string, Partial<PendingUpdateFacts>, ReturnType<typeof decidePendingServiceUpdate>]
 >)("decides %s", (_label, facts, expected) => {

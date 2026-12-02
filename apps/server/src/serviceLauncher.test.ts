@@ -544,15 +544,16 @@ it.effect.each(["missing", "unreadable"] as const)(
 );
 
 it.effect.each([
-  { snapshot: "unproved", live: "ready" },
-  { snapshot: "unproved", live: "blocked" },
-  { snapshot: "different-image", live: "ready" },
-  { snapshot: "different-image", live: "missing-runtime" },
-  { snapshot: "missing", live: "ready" },
-  { snapshot: "irregular", live: "ready" },
+  { snapshot: "unproved", live: "ready", flagRefusal: "live-database-compatible" },
+  { snapshot: "unproved", live: "blocked", flagRefusal: undefined },
+  { snapshot: "different-image", live: "ready", flagRefusal: "database-image-changed" },
+  { snapshot: "different-image", live: "missing-runtime", flagRefusal: "database-image-changed" },
+  { snapshot: "absent", live: "ready", flagRefusal: "snapshot-not-eligible" },
+  { snapshot: "missing", live: "ready", flagRefusal: "live-database-compatible" },
+  { snapshot: "irregular", live: "ready", flagRefusal: "live-database-compatible" },
 ] as const)(
   "abandon-update with a $snapshot snapshot and $live live preflight",
-  ({ snapshot, live }) =>
+  ({ snapshot, live, flagRefusal }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -564,10 +565,11 @@ it.effect.each([
       const snapshotDir = path.join(baseDir, "runtime", "db-backup", "pending");
       const snapshotPath = path.join(snapshotDir, "database");
       const fence = path.join(stateDir, ".service-update-pending");
-      yield* fs.makeDirectory(snapshotDir, { recursive: true });
+      if (snapshot !== "absent") yield* fs.makeDirectory(snapshotDir, { recursive: true });
       yield* fs.writeFileString(dbPath, "unrelated live image");
       if (snapshot === "irregular") yield* fs.makeDirectory(snapshotPath);
-      else if (snapshot !== "missing") yield* fs.writeFileString(snapshotPath, "previous image");
+      else if (snapshot !== "missing" && snapshot !== "absent")
+        yield* fs.writeFileString(snapshotPath, "previous image");
       if (snapshot === "different-image") {
         yield* fs.writeFileString(dbPath + ".image-id", "05261566-92f7-405b-ad66-4207a3541497\n");
       }
@@ -617,10 +619,11 @@ it.effect.each([
       if (useAssertion) {
         const refused = yield* abandon(false);
         assert.include("reason" in refused ? refused.reason : "", "--accept-unproved-snapshot");
-      } else if (live !== "missing-runtime") {
+      } else {
         const refused = yield* abandon(true);
-        assert.property(refused, "reason");
-        assert.notInclude("reason" in refused ? refused.reason : "", "--accept-unproved-snapshot");
+        if (!("reason" in refused)) assert.fail("The snapshot assertion should have been refused.");
+        assert.include(refused.reason, `The update could not be abandoned (${flagRefusal}).`);
+        assert.notInclude(refused.reason, "--accept-unproved-snapshot");
       }
       assert.equal(yield* fs.readFileString(dbPath), "unrelated live image");
       assert.equal(
@@ -632,7 +635,8 @@ it.effect.each([
       const abandoned = live !== "missing-runtime";
       if (abandoned) assert.deepEqual(result, { outcome: "abandoned" });
       else assert.include("reason" in result ? result.reason : "", "fallback-preflight-blocked");
-      if (snapshot === "missing") assert.isFalse(yield* fs.exists(snapshotPath));
+      if (snapshot === "missing" || snapshot === "absent")
+        assert.isFalse(yield* fs.exists(snapshotPath));
       else if (snapshot === "irregular")
         assert.equal((yield* fs.stat(snapshotPath)).type, "Directory");
       else assert.equal(yield* fs.readFileString(snapshotPath), "previous image");

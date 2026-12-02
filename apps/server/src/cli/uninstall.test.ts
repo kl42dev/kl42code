@@ -93,13 +93,20 @@ it.live("reports failure when the Windows cleanup shell cannot start", () =>
 );
 
 it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall command", (it) => {
-  it.effect.each(["owned", "database alias", "unreadable", "published during stop"] as const)(
+  const fenceCases = [
+    "owned",
+    "database alias",
+    "unreadable",
+    "published during planning",
+    "published during stop",
+    "published during launcher removal",
+  ] as const;
+  it.effect.each(fenceCases)(
     "keeps launcher recovery files when uninstall finds an update fence (%s)",
     (kind) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const platform = yield* HostProcess.Platform;
         const fixture = yield* acquireIsolatedHomeFixture("t3-uninstall-fence-", {
           createStateDir: true,
         });
@@ -119,12 +126,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
           kind === "unreadable"
             ? "{bad-json"
             : JSON.stringify({ launcherBaseDir: owner.baseDir, updateId: "pending" });
-        if (kind !== "published during stop") yield* fs.writeFileString(fence, contents);
+        const publishFence = fs.writeFileString(fence, contents);
+        const fencedBeforePlan =
+          kind === "owned" || kind === "database alias" || kind === "unreadable";
+        if (fencedBeforePlan) yield* publishFence;
         const runtime = path.join(fixture.baseDir, "runtime");
         const selection = path.join(runtime, "service-state.json");
         const snapshotDir = path.join(runtime, "db-backup", "pending");
         const snapshot = path.join(snapshotDir, "database");
+        const version = path.join(runtime, "versions", "1.0.0", "t3");
+        const launcher = path.join(fixture.fixtureRoot, "t3");
         yield* fs.makeDirectory(snapshotDir, { recursive: true });
+        yield* fs.makeDirectory(path.dirname(version), { recursive: true });
+        yield* fs.writeFileString(version, "owned runtime");
+        yield* fs.writeFileString(launcher, posixLauncherScript(version));
+        yield* fs.writeFileString(path.join(runtime, "launchers"), `${launcher}\n`);
         yield* fs.writeFileString(selection, "selection");
         yield* fs.writeFileString(snapshot, "previous image");
         let serviceRemoved = false;
@@ -132,21 +148,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
           Layer.succeed(
             BootService.BootService,
             BootService.BootService.of({
-              status: Effect.succeed({
-                supported: true,
-                installed: true,
-                current: true,
-                installedBaseDir: fixture.baseDir,
-                unitPath: path.join(fixture.fixtureRoot, "t3code.service"),
-                logPath: path.join(fixture.stateDir, "logs", "boot-service.log"),
+              status: Effect.gen(function* () {
+                if (kind === "published during planning") yield* publishFence.pipe(Effect.orDie);
+                return {
+                  supported: true,
+                  installed: true,
+                  current: true,
+                  installedBaseDir: fixture.baseDir,
+                  unitPath: path.join(fixture.fixtureRoot, "t3code.service"),
+                  logPath: path.join(fixture.stateDir, "logs", "boot-service.log"),
+                };
               }),
               withStopped: (operation) => operation,
               restart: Effect.die("unexpected restart"),
               install: () => Effect.die("unexpected install"),
               uninstall: Effect.gen(function* () {
-                if (kind === "published during stop") {
-                  yield* fs.writeFileString(fence, contents).pipe(Effect.orDie);
-                }
+                if (kind === "published during stop") yield* publishFence.pipe(Effect.orDie);
                 serviceRemoved = true;
                 return true;
               }),
@@ -154,10 +171,29 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
           ),
         );
 
-        const result = yield* Command.runWith(uninstallCommand, {
+        const filesystem = FileSystem.make({
+          ...fs,
+          remove: (target, options) =>
+            fs
+              .remove(target, options)
+              .pipe(
+                Effect.andThen(
+                  target === launcher && kind === "published during launcher removal"
+                    ? publishFence
+                    : Effect.void,
+                ),
+              ),
+        });
+        const { result, lines } = yield* Command.runWith(uninstallCommand, {
           version: packageJson.version,
         })(["--base-dir", fixture.baseDir, "--yes"]).pipe(
           Effect.result,
+          Effect.flatMap((result) =>
+            Effect.map(TestConsole.logLines, (lines) => ({ result, lines })),
+          ),
+          Effect.provideService(FileSystem.FileSystem, filesystem),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.IsExecutable, false),
           Effect.provide(
             Layer.mergeAll(
               fixture.hostLayer,
@@ -170,11 +206,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
           assert.fail("Uninstall succeeded while an update owned the database.");
         }
         const refusal = result.failure;
-        const baseFlag = `--base-dir ${hostShellWord(platform, owner.baseDir)}`;
+        const baseFlag = `--base-dir ${hostShellWord("linux", owner.baseDir)}`;
         assert.include(String(refusal), `t3 service status ${baseFlag}`);
         assert.include(String(refusal), `t3 service abandon-update ${baseFlag}`);
         if (kind === "unreadable") assert.include(String(refusal), fence);
-        assert.equal(serviceRemoved, kind === "published during stop");
+        assert.equal(lines.includes("This will remove:"), !fencedBeforePlan);
+        assert.equal(
+          serviceRemoved,
+          kind === "published during stop" || kind === "published during launcher removal",
+        );
+        assert.equal(yield* fs.exists(launcher), kind !== "published during launcher removal");
         assert.equal(yield* fs.readFileString(selection), "selection");
         assert.equal(yield* fs.readFileString(snapshot), "previous image");
         assert.equal(yield* fs.readFileString(fence), contents);
