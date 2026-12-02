@@ -652,7 +652,7 @@ const layerHttpPolicy = (
           ),
         );
         return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
-          VaultApi.isVaultPath(request.url)
+          VaultApi.isVaultRequest(request)
             ? (vault?.(request) ?? Effect.succeed(VaultApi.absentVault))
             : ordinary,
         );
@@ -661,8 +661,8 @@ const layerHttpPolicy = (
     { global: true },
   );
 
-const layerVaultTracingPolicy = Layer.succeed(HttpMiddleware.TracerDisabledWhen)((request) =>
-  VaultApi.isVaultPath(request.url),
+const layerVaultTracingPolicy = Layer.succeed(HttpMiddleware.TracerDisabledWhen)(
+  VaultApi.isVaultRequest,
 );
 
 const layerNotFoundRoute = HttpRouter.add("*", "/*", HttpServerResponse.empty({ status: 404 }));

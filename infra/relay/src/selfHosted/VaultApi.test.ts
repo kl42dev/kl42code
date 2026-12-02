@@ -149,12 +149,12 @@ describe("Vault transport admission", () => {
         method: "OPTIONS",
         rawHeaders: [...preflight, "Access-Control-Request-Headers", "Authorization, content-type"],
       },
-      { kind: "serve", origin, preflight: true },
+      { kind: "serve", origin, preflight: "PATCH" },
     ],
     [
       "OPTIONS valid without requested headers",
       { method: "OPTIONS", rawHeaders: preflight },
-      { kind: "serve", origin, preflight: true },
+      { kind: "serve", origin, preflight: "PATCH" },
     ],
     [
       "unsupported actual method",

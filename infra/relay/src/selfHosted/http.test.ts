@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
+import * as NodeNet from "node:net";
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { describe, expect, it } from "@effect/vitest";
@@ -1450,6 +1451,60 @@ const sendLoopback = Effect.fn("VaultHttpTest.sendLoopback")(function* (
   });
 });
 
+type RawLoopbackRequest = {
+  readonly method: string;
+  readonly target: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: string;
+};
+
+const sendRawLoopback = Effect.fn("VaultHttpTest.sendRawLoopback")(function* (
+  port: number,
+  { method, target, headers, body }: RawLoopbackRequest,
+) {
+  return yield* Effect.callback<
+    { readonly status: number; readonly body: string; readonly headers: Record<string, string> },
+    Error
+  >((resume) => {
+    const message = [
+      `${method} ${target} HTTP/1.1`,
+      "Host: 127.0.0.1",
+      "Connection: close",
+      ...Object.entries(headers ?? {}).map(([name, value]) => `${name}: ${value}`),
+      ...(body === undefined ? [] : [`Content-Length: ${Buffer.byteLength(body)}`]),
+      "",
+      body ?? "",
+    ].join("\r\n");
+    let response = "";
+    const socket = NodeNet.createConnection({ host: "127.0.0.1", port }, () => {
+      socket.write(message);
+    });
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      response += chunk;
+    });
+    socket.once("error", (error) => resume(Effect.fail(error)));
+    socket.once("end", () => {
+      const bodyStart = response.indexOf("\r\n\r\n");
+      const [statusLine, ...lines] = response.slice(0, bodyStart).split("\r\n");
+      const status = Number(statusLine?.split(" ")[1]);
+      if (bodyStart === -1 || !Number.isInteger(status)) {
+        resume(Effect.die("Expected a complete loopback HTTP response"));
+        return;
+      }
+      const headers = Object.fromEntries(
+        lines.map((line) => {
+          const separator = line.indexOf(":");
+          return [line.slice(0, separator).toLowerCase(), line.slice(separator + 1).trim()];
+        }),
+      );
+      const body = response.slice(bodyStart + 4);
+      resume(Effect.succeed({ status, headers, body: body === "0\r\n\r\n" ? "" : body }));
+    });
+    return Effect.sync(() => socket.destroy());
+  });
+});
+
 const makeVaultHttpFixture = Effect.fn("VaultHttpTest.fixture")(function* () {
   const db = yield* RelayDb.RelayDb;
   const auth = yield* LocalAuth.LocalAuth;
@@ -1514,22 +1569,6 @@ describe("WS Connect Vault loopback HTTP", () => {
               expect(reply.headers["access-control-allow-origin"]).toBeUndefined();
             }
           }
-          for (const path of [
-            WS_CONNECT_VAULT_PREFIX,
-            WS_CONNECT_VAULT_PREFIX + "/",
-            "/v1/ws-connect/VAULT/status",
-            "/v1//ws-connect///vault/status/",
-            "/v1/ws-connect/va%75lt/status",
-            "/v1/ws-connect/va%75lt/items/%invalid",
-            "/v1/ws-connect/vault;ignored",
-          ]) {
-            const reply = yield* sendLoopback(port, path, {
-              method: "OPTIONS",
-              headers: { ...vaultHeader, "access-control-request-method": "GET" },
-            });
-            expect(reply.status).toBe(404);
-            expect(reply.headers["access-control-allow-origin"]).toBeUndefined();
-          }
         }
       }).pipe(Effect.scoped, withDatabase),
   );
@@ -1575,41 +1614,102 @@ describe("WS Connect Vault loopback HTTP", () => {
     }).pipe(Effect.scoped, withDatabase),
   );
 
-  it.live("isolates normalized Vault aliases and serves only canonical routes", () =>
+  it.live("serves only allowlisted raw Vault targets without ordinary access logs or spans", () =>
     Effect.gen(function* () {
-      const { vault, authorization } = yield* makeVaultHttpFixture();
-      for (const options of [{ trustedProxy }, { trustedProxy, vault }]) {
-        const port = yield* startLoopback(options);
-        for (const path of [
-          "/v1/ws-connect/./vault/status",
-          "/v1/ws-connect/x/../vault/status",
-          "/v1;a=1/ws-connect/vault/status",
-          "/v1/ws-connect;a=1/vault/status",
-          "/v1/ws-connect/%2e/vault/status",
-          "/v1/ws-connect/%76ault/../capabilities",
-          vaultPaths.status + "/",
-          vaultPaths.status + ";view=1",
-        ]) {
-          for (const method of ["GET", "OPTIONS"]) {
-            const response = yield* sendLoopback(port, path, {
-              method,
-              headers: { ...vaultHeader, authorization, "access-control-request-method": "GET" },
-            });
-            expect(response.status, path).toBe(404);
-            expect(response.headers["access-control-allow-origin"]).not.toBe("*");
-          }
-        }
-        const ordinary = yield* sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, {
-          headers: vaultHeader,
-        });
-        expect(ordinary.headers["access-control-allow-origin"]).toBe("*");
-      }
-    }).pipe(Effect.scoped, withDatabase),
-  );
-
-  it.live("excludes canonical and alternate Vault paths from HTTP and child tracing", () =>
-    Effect.gen(function* () {
-      const { vault, authorization } = yield* makeVaultHttpFixture();
+      const { auth, db, grant, vault, authorization } = yield* makeVaultHttpFixture();
+      const spaceId = "a0000000-0000-4000-8000-000000000022";
+      yield* db.$client`
+        INSERT INTO ws_vault_spaces (space_id, kind, owner_user_id)
+        VALUES (${spaceId}, 'private', ${grant.account.userId})
+      `;
+      const item = vaultItemPath(vaultPaths.item, spaceId);
+      type RouteCase = {
+        readonly method: string;
+        readonly target: string;
+        readonly status: number;
+        readonly body?: object;
+        readonly result?: object;
+        readonly preflight?: string;
+      };
+      const canonical: ReadonlyArray<RouteCase> = [
+        {
+          method: "GET",
+          target: vaultPaths.status,
+          status: 200,
+          result: { mode: "exception", admitted: true },
+        },
+        {
+          method: "GET",
+          target: vaultPaths.spaces + "?limit=%31",
+          status: 200,
+          result: { spaces: [{ kind: "private", spaceId }] },
+        },
+        {
+          method: "POST",
+          target: vaultPaths.createItem,
+          body: vaultCreate,
+          status: 201,
+          result: { itemId: vaultItemId, title: vaultCreate.title, version: 1 },
+        },
+        {
+          method: "GET",
+          target: vaultItemPath(vaultPaths.items, spaceId) + "?archived=false&limit=1",
+          status: 200,
+          result: { items: [{ itemId: vaultItemId, version: 1 }] },
+        },
+        {
+          method: "GET",
+          target: item,
+          status: 200,
+          result: { itemId: vaultItemId, version: 1 },
+        },
+        {
+          method: "PUT",
+          target: item,
+          body: {
+            expectedVersion: 1,
+            title: "Edited through the Vault API",
+            tags: [],
+            fields: [{ op: "keep", id: "f_1", label: "Field" }],
+          },
+          status: 200,
+          result: { itemId: vaultItemId, title: "Edited through the Vault API", version: 2 },
+        },
+        {
+          method: "POST",
+          target: vaultItemPath(vaultPaths.revealField, spaceId),
+          body: { expectedVersion: 2, fieldId: "f_1" },
+          status: 200,
+          result: { itemId: vaultItemId, fieldId: "f_1", value: vaultValue, version: 2 },
+        },
+        {
+          method: "PATCH",
+          target: item,
+          body: { expectedVersion: 2, action: "archive" },
+          status: 200,
+          result: { itemId: vaultItemId, archivedAt: expect.any(String), version: 3 },
+        },
+        {
+          method: "POST",
+          target: vaultItemPath(vaultPaths.purgeItem, spaceId),
+          body: { expectedVersion: 3 },
+          status: 204,
+        },
+        {
+          method: "GET",
+          target: vaultItemPath(vaultPaths.spaceAudit, spaceId) + "?limit=5",
+          status: 200,
+          result: {
+            events: ["delete", "archive", "reveal", "edit", "create"].map((action) => ({ action })),
+          },
+        },
+        {
+          method: "GET",
+          target: vaultPaths.adminAudit + "?limit=1",
+          status: 200,
+          result: { events: [] },
+        },
+      ];
       const spans: Array<string> = [];
       const logs: Array<string> = [];
       const tracer = Tracer.make({
@@ -1618,12 +1718,34 @@ describe("WS Connect Vault loopback HTTP", () => {
           return Tracer.nativeTracer.span(options);
         },
       });
-      const headers = { ...vaultHeader, authorization };
-      for (const [options, status] of [
-        [{ trustedProxy }, 404],
-        [{ trustedProxy, vault }, 200],
-      ] as const) {
+      const ordinaryTargets = [
+        ["/health", 200, '{"ok":true,"service":"relay"}'],
+        ["/health?from=" + vaultPaths.status, 200, '{"ok":true,"service":"relay"}'],
+        [WS_CONNECT_CAPABILITIES_PATH, 200, legacyCapabilities],
+        [WS_CONNECT_CAPABILITIES_PATH + "?next=" + vaultPaths.status, 200, legacyCapabilities],
+        [
+          WS_CONNECT_CAPABILITIES_PATH + "?a=/v1/ws-connect/./vault/status",
+          200,
+          legacyCapabilities,
+        ],
+        [WS_CONNECT_AUTH_PATHS.session, 200],
+        [WS_CONNECT_TEAM_PATHS.teams, 200],
+        ["/v1/ws-connect/admin/audit", 200],
+        ["/v1/ws-connect/admin/users", 200],
+        ["/v1/ws-connect/admin/teams", 200],
+        ["/v1/ws-connect/admin/closed-libraries", 200],
+        ["/v1/ws-connect/vaults", 404, ""],
+        ["/v1/ws-connect/vault-other", 404, ""],
+      ] as const;
+      const headers = { ...bodyHeaders, authorization };
+      let dormantOrdinary: ReadonlyArray<unknown> = [];
+      for (const enabled of [false, true]) {
+        const options = enabled ? { trustedProxy, vault } : { trustedProxy };
         const port = yield* startLoopback(options).pipe(
+          Effect.provideService(
+            LocalAuth.LocalAuth,
+            LocalAuth.LocalAuth.of({ ...auth, startAuditCleanup: Effect.succeed(false) }),
+          ),
           Effect.provideService(Tracer.Tracer, tracer),
           Effect.provide(
             Logger.layer([
@@ -1633,36 +1755,155 @@ describe("WS Connect Vault loopback HTTP", () => {
             ]),
           ),
         );
-        yield* sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, { headers });
-        expect(spans.length).toBeGreaterThan(0);
-        expect(logs.some((entry) => entry.includes("WS Connect HTTP response"))).toBe(true);
-        spans.length = 0;
-        logs.length = 0;
-        expect((yield* sendLoopback(port, vaultPaths.status, { headers })).status).toBe(status);
-        expect(
-          (yield* sendLoopback(port, "/v1/ws-connect/./vault/status", { headers })).status,
-        ).toBe(404);
-        expect(spans).toEqual([]);
-        expect(logs).toEqual([]);
-      }
-    }).pipe(Effect.scoped, withDatabase),
-  );
+        const ordinary: Array<unknown> = [];
+        for (const [target, status, body] of ordinaryTargets) {
+          for (const method of ["GET", "OPTIONS"]) {
+            spans.length = 0;
+            logs.length = 0;
+            const reply = yield* sendRawLoopback(port, {
+              method,
+              target,
+              headers: { ...headers, "access-control-request-method": "GET" },
+            });
+            expect(reply.status, target).toBe(method === "GET" ? status : 204);
+            expect(reply.headers["access-control-allow-origin"], target).toBe("*");
+            if (method === "GET" && body !== undefined) expect(reply.body, target).toBe(body);
+            expect(spans.length, target).toBeGreaterThan(0);
+            if (method === "GET")
+              expect(
+                logs.some((entry) => entry.includes("WS Connect HTTP response")),
+                target,
+              ).toBe(true);
+            const { date: _date, ...responseHeaders } = reply.headers;
+            ordinary.push({ ...reply, headers: responseHeaders });
+          }
+        }
+        if (enabled) expect(ordinary).toEqual(dormantOrdinary);
+        else dormantOrdinary = ordinary;
 
-  it.live("rejects unexpected query members on queryless Vault routes", () =>
-    Effect.gen(function* () {
-      const { vault, authorization } = yield* makeVaultHttpFixture();
-      const port = yield* startLoopback({ trustedProxy, vault });
-      for (const query of ["?unknown=1", "?__proto__=1"]) {
-        const status = yield* sendLoopback(port, vaultPaths.status + query, {
-          headers: { ...vaultHeader, authorization },
-        });
-        expect([status.status, JSON.parse(status.body)]).toEqual([400, { code: "invalid_input" }]);
-        const create = yield* sendLoopback(port, vaultPaths.createItem + query, {
-          method: "POST",
-          headers: { ...bodyHeaders, authorization },
-          body: JSON.stringify(vaultCreate),
-        });
-        expect([create.status, JSON.parse(create.body)]).toEqual([400, { code: "invalid_input" }]);
+        const aliases = [
+          "/v1/ws-connect/./vault/status",
+          "/v1/ws-connect/x/../vault/status",
+          "/./v1/ws-connect/vault/status",
+          "/a/../v1/ws-connect/vault/status",
+          "/v1/ws-connect/vault/../vault/status",
+          "/v1/ws-connect/%2e/vault/status",
+          "/v1/ws-connect/%2E/vault/status",
+          "/v1/ws-connect/x/%2e%2e/vault/status",
+          "/v1/ws-connect/x/%2E%2E/vault/status",
+          "/v1/ws-connect/.%2e/vault/status",
+          "/v1/ws-connect/%2576ault/status",
+          "/v1/ws-connect/%252e/vault/status",
+          "/v1/ws-connect/x/%252e%252e/vault/status",
+          "/v1/ws-connect/vault%252fstatus",
+          "/v1/ws-connect%252fvault/status",
+          "/v1%2fws-connect%2fvault%2fstatus",
+          "/v1/ws-connect%2fvault/status",
+          "/v1/ws-connect/vault%2fstatus",
+          "/v1%2Fws-connect%2Fvault%2Fstatus",
+          "/v1/ws-connect\\vault/status",
+          "/v1\\ws-connect\\vault\\status",
+          "/v1/ws-connect/%5cvault/status",
+          "/v1/ws-connect/x/..%5cvault/status",
+          "/v1;a=1/ws-connect/vault/status",
+          "/v1/ws-connect;a=1/vault/status",
+          "/v1/ws-connect/vault;a=1/status",
+          "/v1/ws-connect/vault/status;a=1",
+          "/v1/ws-connect/.;a=1/vault/status",
+          "/v1/ws-connect/x/..;a=1/vault/status",
+          "/v1/ws-connect/;a=1/vault/status",
+          "/v1/ws-connect%3ba=1/vault/status",
+          "//v1/ws-connect/vault/status",
+          "/v1//ws-connect///vault//status",
+          "/v1/ws-connect/%56ault/status",
+          "/V1/WS-CONNECT/VAULT/STATUS",
+          "/v1/ws-connect/vault/STATUS",
+          vaultPaths.status + "/",
+          vaultPaths.spaces + "/",
+          WS_CONNECT_VAULT_PREFIX + "/%73tatus",
+          vaultPaths.status + "#foo",
+          vaultPaths.status + "#unknown=1",
+          vaultPaths.status + "#__proto__=1",
+          vaultPaths.spaces + "#limit=1",
+          `http://127.0.0.1:${port}${vaultPaths.status}`,
+          `http://127.0.0.1:${port}/v1/ws-connect/./vault/status`,
+          `http://127.0.0.1:${port}/v1/ws-connect/x/../vault/status`,
+          `http://127.0.0.1:${port}${vaultPaths.status}#foo`,
+          "http://127.0.0.1:99999" + vaultPaths.status,
+          "http://[bad]" + vaultPaths.status,
+          "http://evil:bad" + vaultPaths.status,
+          WS_CONNECT_VAULT_PREFIX,
+          WS_CONNECT_VAULT_PREFIX + "/",
+          "/v1/ws-connect/va%75lt/items/%invalid",
+          WS_CONNECT_VAULT_PREFIX + ";ignored",
+          "/v1/ws-connect/%76ault/../capabilities",
+          "/nested" + vaultPaths.status,
+          "/outside/%2525252576",
+          vaultItemPath(vaultPaths.item, spaceId.toUpperCase()),
+          WS_CONNECT_VAULT_PREFIX + "//status",
+          vaultPaths.spaces + "?",
+        ];
+        const notFound = { status: 404, result: { code: "not_found" } };
+        const cases: ReadonlyArray<RouteCase> = [
+          ...aliases.flatMap((target) => [
+            { method: "GET", target, ...notFound },
+            { method: "OPTIONS", target, preflight: "GET", ...notFound },
+          ]),
+          { method: "HEAD", target: vaultPaths.status, status: 404 },
+          { method: "DELETE", target: vaultPaths.status, ...notFound },
+          {
+            method: "POST",
+            target: vaultPaths.createItem + "#foo",
+            body: { ...vaultCreate, itemId: "00000000-0000-4000-8000-000000000777" },
+            ...notFound,
+          },
+          ...canonical.flatMap((row) =>
+            row.target.includes("?")
+              ? []
+              : ["?unknown=1", "?__proto__=1", "?", "#unknown=1"].map((suffix) => ({
+                  ...row,
+                  target: row.target + suffix,
+                  ...notFound,
+                })),
+          ),
+          ...canonical.flatMap((row) => [
+            { method: "OPTIONS", preflight: row.method, target: row.target, status: 204 },
+            row,
+          ]),
+        ];
+        for (const row of cases) {
+          spans.length = 0;
+          logs.length = 0;
+          const label = `${enabled ? "enabled" : "dormant"} ${row.method} ${row.target}`;
+          const reply = yield* sendRawLoopback(port, {
+            method: row.method,
+            target: row.target,
+            headers: {
+              ...headers,
+              ...(row.preflight === undefined
+                ? {}
+                : { "access-control-request-method": row.preflight }),
+            },
+            ...(row.body === undefined ? {} : { body: JSON.stringify(row.body) }),
+          });
+          expect(
+            [reply.status, reply.headers["access-control-allow-origin"], spans, logs],
+            label,
+          ).toEqual([enabled ? row.status : 404, enabled ? vaultOrigin : undefined, [], []]);
+          if (enabled) {
+            expectVaultPolicy(reply);
+            if (row.result) expect(JSON.parse(reply.body), label).toMatchObject(row.result);
+            else expect(reply.body, label).toBe("");
+            if (row.preflight !== undefined && row.status === 204)
+              expect(reply.headers["access-control-allow-methods"]?.split(", ")).toContain(
+                row.preflight,
+              );
+          } else {
+            expect([reply.body, reply.headers["cache-control"], reply.headers.vary], label).toEqual(
+              ["", "no-store", undefined],
+            );
+          }
+        }
       }
     }).pipe(Effect.scoped, withDatabase),
   );

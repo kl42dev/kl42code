@@ -5,10 +5,10 @@ import {
   WS_CONNECT_VAULT_ERROR_STATUSES,
   WS_CONNECT_VAULT_LIMITS,
   WS_CONNECT_VAULT_PATHS,
+  WS_CONNECT_VAULT_PREFIX,
   WsConnectVaultAuditQuery,
   WsConnectVaultCreateItem,
   WsConnectVaultEditItem,
-  WsConnectVaultId,
   WsConnectVaultItemsQuery,
   WsConnectVaultPurgeItem,
   WsConnectVaultRevealField,
@@ -25,10 +25,9 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as Semaphore from "effect/Semaphore";
-import * as HttpRouter from "effect/http/HttpRouter";
-import * as HttpServerError from "effect/http/HttpServerError";
-import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as UrlParams from "effect/http/UrlParams";
 import * as NetAddress from "effect/net/NetAddress";
 
 import { readBearer } from "./httpAuth.ts";
@@ -58,7 +57,11 @@ const isVaultMethod = (method: string): method is VaultMethod =>
 const allowedHeaders: ReadonlyArray<string> = ["authorization", "content-type"];
 
 type TransportDecision =
-  | { readonly kind: "serve"; readonly origin: string | undefined; readonly preflight: boolean }
+  | {
+      readonly kind: "serve";
+      readonly origin: string | undefined;
+      readonly preflight: false | VaultMethod;
+    }
   | {
       readonly kind: "deny";
       readonly code: "vault_unavailable" | "forbidden";
@@ -102,11 +105,13 @@ export function decideVaultTransport(input: VaultTransportInput): TransportDecis
 
   if (method === "OPTIONS") {
     const requestedMethods = occurrences.get("access-control-request-method");
+    const requestedMethod = requestedMethods?.[0];
     const requestedHeaders = occurrences.get("access-control-request-headers");
     if (
       origin === undefined ||
       requestedMethods?.length !== 1 ||
-      !isVaultMethod(requestedMethods[0]!) ||
+      requestedMethod === undefined ||
+      !isVaultMethod(requestedMethod) ||
       (requestedHeaders !== undefined &&
         (requestedHeaders.length !== 1 ||
           !requestedHeaders[0]!
@@ -115,7 +120,7 @@ export function decideVaultTransport(input: VaultTransportInput): TransportDecis
     ) {
       return forbidden;
     }
-    return { kind: "serve", origin, preflight: true };
+    return { kind: "serve", origin, preflight: requestedMethod };
   }
   return { kind: "serve", origin, preflight: false };
 }
@@ -125,37 +130,43 @@ export interface VaultApiOptions extends VaultServiceOptions {
   readonly installedAppOrigin?: string;
 }
 
-const vaultPrefix = /^\/+v1\/+ws-connect\/+vault(?:[/#?;\\]|$)/iu;
-const pathEnd = /[?#]/u;
-const pathAlias = /[%\\;]|\/\/|(?:^|\/)\.{1,2}(?:\/|$)/u;
+const schemeAndAuthority = /^[a-z][a-z0-9+.-]*:[/\\]{2}[^/?#\\]*/iu;
+const escapeByte = /%([0-9a-f]{2})/giu;
+const boundaryPrefix = new RegExp(`${WS_CONNECT_VAULT_PREFIX}(?:[/#?]|$)`, "u");
 
-function requestPath(url: string) {
-  const end = url.search(pathEnd);
-  return end === -1 ? url : url.slice(0, end);
+function nodeRequest(request: HttpServerRequest.HttpServerRequest) {
+  return request.source instanceof NodeHttp.IncomingMessage ? request.source : undefined;
 }
 
-export function isVaultPath(url: string): boolean {
-  const path = requestPath(url);
-  if (vaultPrefix.test(path)) return true;
-  if (!pathAlias.test(path)) return false;
-  const decoded = path
-    .replace(/%([0-9a-f]{2})/giu, (_escape, byte: string) =>
-      String.fromCharCode(parseInt(byte, 16)),
-    )
-    .replaceAll("\\", "/");
-  if (vaultPrefix.test(decoded)) return true;
-  const segments: Array<string> = [];
-  for (const rawSegment of decoded.split("/")) {
-    const segment = rawSegment.split(";", 1)[0];
-    if (segment === "..") segments.pop();
-    else if (segment && segment !== ".") segments.push(segment);
+export function isVaultRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+  const rawTarget = nodeRequest(request)?.url ?? request.url;
+  let path = rawTarget.split(/[?#]/u, 1)[0]!.replace(schemeAndAuthority, "");
+  for (let round = 0; round < 4; round++) {
+    const decoded = path.replace(escapeByte, (_escape, byte: string) =>
+      String.fromCharCode(Number.parseInt(byte, 16)),
+    );
+    if (decoded === path) break;
+    path = decoded;
   }
-  return vaultPrefix.test(`/${segments.join("/")}`);
-}
-
-function hasCanonicalPath(url: string) {
-  const path = requestPath(url);
-  return path === path.toLowerCase() && !path.endsWith("/") && !pathAlias.test(path);
+  if (/%[0-9a-f]{2}/iu.test(path)) return true;
+  const parts = path
+    .replace(schemeAndAuthority, "")
+    .toLowerCase()
+    .replaceAll("\\", "/")
+    .split("/")
+    .map((part) => part.split(";", 1)[0]!)
+    .filter(Boolean);
+  const resolved: Array<string> = [];
+  const withoutDots: Array<string> = [];
+  for (const part of parts) {
+    if (part === ".") continue;
+    if (part === "..") resolved.pop();
+    else {
+      withoutDots.push(part);
+      resolved.push(part);
+    }
+  }
+  return [resolved, withoutDots].some((segments) => boundaryPrefix.test(`/${segments.join("/")}`));
 }
 
 export const absentVault = HttpServerResponse.empty({
@@ -214,7 +225,8 @@ function mapVaultError(error: unknown) {
 
 function readQuery<S extends Schema.Decoder<unknown>>(schema: S) {
   const decode = Schema.decodeEffect(schema, { onExcessProperty: "error" });
-  return Effect.flatMap(HttpServerRequest.ParsedSearchParams, (query) => {
+  return (search: string | undefined) => {
+    const query = UrlParams.toRecord(UrlParams.fromInput(new URLSearchParams(search)));
     const limit = query.limit;
     const archived = query.archived;
     const parsed: Record<string, unknown> = {
@@ -225,19 +237,12 @@ function readQuery<S extends Schema.Decoder<unknown>>(schema: S) {
       ...(archived === "true" || archived === "false" ? { archived: archived === "true" } : {}),
     };
     return decode(parsed);
-  });
+  };
 }
 
-const noQuery = Effect.flatMap(HttpServerRequest.HttpServerRequest, ({ url }) =>
-  url.includes("?") ? Effect.fail(new VaultServiceError({ code: "invalid_input" })) : Effect.void,
-);
 const spaceQuery = readQuery(WsConnectVaultSpaceQuery);
 const itemsQuery = readQuery(WsConnectVaultItemsQuery);
 const auditQuery = readQuery(WsConnectVaultAuditQuery);
-const spaceParams = HttpRouter.schemaPathParams(Schema.Struct({ spaceId: WsConnectVaultId }));
-const itemParams = HttpRouter.schemaPathParams(
-  Schema.Struct({ spaceId: WsConnectVaultId, itemId: WsConnectVaultId }),
-);
 export const readVaultBody = <S extends Schema.Decoder<unknown>>(schema: S) =>
   body(strictJsonDecoder(schema), SHORT_BODY_DEADLINE, {
     limit: WS_CONNECT_VAULT_LIMITS.bodyBytes,
@@ -250,166 +255,152 @@ const archiveBody = readVaultBody(WsConnectVaultSetArchive);
 const purgeBody = readVaultBody(WsConnectVaultPurgeItem);
 const revealBody = readVaultBody(WsConnectVaultRevealField);
 
+const paths = WS_CONNECT_VAULT_PATHS;
+type VaultPath = (typeof paths)[keyof typeof paths];
+type PathIds<Path extends VaultPath> = {
+  readonly [
+    Id in "spaceId" | "itemId" as Path extends `${string}:${Id}${string}` ? Id : never
+  ]: string;
+};
+type CommandReader<Path extends VaultPath> = (
+  ids: PathIds<Path>,
+  search: string | undefined,
+) => Effect.Effect<
+  VaultCommand,
+  Schema.SchemaError | LocalAuth.LocalAuthError,
+  HttpServerRequest.HttpServerRequest
+>;
+const canonicalId = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
+const optionalQuery = /(?<search>\?(?:[A-Za-z0-9._~!$&'()*+,;=:@/?-]|%[A-Fa-f0-9]{2})+)?/u.source;
+
+function route<Path extends VaultPath>(
+  path: Path,
+  commands: Partial<Record<VaultMethod, CommandReader<Path>>>,
+  { query = false, status = 200 } = {},
+) {
+  const pathPattern = path
+    .split("/")
+    .map((segment) =>
+      segment.startsWith(":")
+        ? `(?<${segment.slice(1)}>${canonicalId})`
+        : segment.replace(/[\\^$.*+?()[\]{}|]/gu, "\\$&"),
+    )
+    .join("/");
+  const target = new RegExp(`^${pathPattern}${query ? optionalQuery : ""}$`, "u");
+  const methods = Object.keys(commands).join(", ");
+  return (method: VaultMethod, rawTarget: string) => {
+    const command = commands[method];
+    if (command === undefined) return undefined;
+    const match = target.exec(rawTarget);
+    if (match === null) return undefined;
+    const { search, ...ids } = match.groups ?? {};
+    return { methods, status, read: () => command(ids as PathIds<Path>, search) };
+  };
+}
+
+const routes = [
+  route(paths.status, { GET: () => Effect.succeed({ action: "status" }) }),
+  route(
+    paths.spaces,
+    {
+      GET: (_, search) =>
+        spaceQuery(search).pipe(Effect.map((query) => ({ action: "list_spaces", query }))),
+    },
+    { query: true },
+  ),
+  route(
+    paths.items,
+    {
+      GET: (ids, search) =>
+        itemsQuery(search).pipe(Effect.map((query) => ({ action: "list_items", ...ids, query }))),
+    },
+    { query: true },
+  ),
+  route(paths.item, {
+    GET: (ids) => Effect.succeed({ action: "get_item", ...ids }),
+    PUT: (ids) => editBody.pipe(Effect.map((input) => ({ action: "edit", ...ids, input }))),
+    PATCH: (ids) =>
+      archiveBody.pipe(Effect.map((input) => ({ action: "set_archive", ...ids, input }))),
+  }),
+  route(
+    paths.createItem,
+    { POST: () => createBody.pipe(Effect.map((input) => ({ action: "create", input }))) },
+    { status: 201 },
+  ),
+  route(paths.purgeItem, {
+    POST: (ids) => purgeBody.pipe(Effect.map((input) => ({ action: "purge", ...ids, input }))),
+  }),
+  route(paths.revealField, {
+    POST: (ids) => revealBody.pipe(Effect.map((input) => ({ action: "reveal", ...ids, input }))),
+  }),
+  route(
+    paths.spaceAudit,
+    {
+      GET: (ids, search) =>
+        auditQuery(search).pipe(Effect.map((query) => ({ action: "read_audit", ...ids, query }))),
+    },
+    { query: true },
+  ),
+  route(
+    paths.adminAudit,
+    {
+      GET: (_, search) =>
+        auditQuery(search).pipe(
+          Effect.map((query) => ({ action: "read_installation_audit", query })),
+        ),
+    },
+    { query: true },
+  ),
+];
+
+function matchVaultRoute(target: string | undefined, method: string) {
+  if (target === undefined || !isVaultMethod(method)) return undefined;
+  for (const route of routes) {
+    const match = route(method, target);
+    if (match !== undefined) return match;
+  }
+  return undefined;
+}
+
 const makeVaultHandler = Effect.fn("wsConnect.vaultApi.routes")(function* (
   options: VaultApiOptions,
 ) {
   const auth = yield* LocalAuth.LocalAuth;
   const service = yield* makeVaultService(options);
-  const router = yield* HttpRouter.make;
-  const paths = WS_CONNECT_VAULT_PATHS;
-
-  const routeMethods = new Map<(typeof paths)[keyof typeof paths], Array<VaultMethod>>();
-  const route = <E, R>(
-    method: VaultMethod,
-    path: (typeof paths)[keyof typeof paths],
-    command: Effect.Effect<VaultCommand, E, R>,
-    status = 200,
-  ) => {
-    const methods = routeMethods.get(path);
-    if (methods === undefined) routeMethods.set(path, [method]);
-    else methods.push(method);
-    return HttpRouter.route(
-      method,
-      path,
-      Effect.gen(function* () {
-        const token = yield* readBearer.pipe(Effect.orElseSucceed(() => Redacted.make("")));
-        const precheck = method === "GET" ? undefined : yield* Effect.result(auth.session(token));
-        const result = yield* precheck?._tag === "Failure"
-          ? service.executeRequest(token, Effect.fail(precheck.failure), precheck.failure)
-          : service.executeRequest(token, command);
-        return result === undefined
-          ? HttpServerResponse.empty({ status: 204 })
-          : HttpServerResponse.jsonUnsafe(result, { status });
-      }).pipe(Effect.catch(mapVaultError)),
-    );
-  };
-
-  yield* router.addAll([
-    route("GET", paths.status, noQuery.pipe(Effect.as({ action: "status" }))),
-    route(
-      "GET",
-      paths.spaces,
-      spaceQuery.pipe(Effect.map((query) => ({ action: "list_spaces", query }))),
-    ),
-    route(
-      "GET",
-      paths.items,
-      Effect.gen(function* () {
-        const params = yield* spaceParams;
-        const query = yield* itemsQuery;
-        return { action: "list_items", ...params, query } as const;
-      }),
-    ),
-    route(
-      "GET",
-      paths.item,
-      Effect.gen(function* () {
-        yield* noQuery;
-        return { action: "get_item", ...(yield* itemParams) } as const;
-      }),
-    ),
-    route(
-      "POST",
-      paths.createItem,
-      Effect.gen(function* () {
-        yield* noQuery;
-        const input = yield* createBody;
-        return { action: "create", input } as const;
-      }),
-      201,
-    ),
-    route(
-      "PUT",
-      paths.item,
-      Effect.gen(function* () {
-        yield* noQuery;
-        const params = yield* itemParams;
-        const input = yield* editBody;
-        return { action: "edit", ...params, input } as const;
-      }),
-    ),
-    route(
-      "PATCH",
-      paths.item,
-      Effect.gen(function* () {
-        yield* noQuery;
-        const params = yield* itemParams;
-        const input = yield* archiveBody;
-        return { action: "set_archive", ...params, input } as const;
-      }),
-    ),
-    route(
-      "POST",
-      paths.purgeItem,
-      Effect.gen(function* () {
-        yield* noQuery;
-        const params = yield* itemParams;
-        const input = yield* purgeBody;
-        return { action: "purge", ...params, input } as const;
-      }),
-    ),
-    route(
-      "POST",
-      paths.revealField,
-      Effect.gen(function* () {
-        yield* noQuery;
-        const params = yield* itemParams;
-        const input = yield* revealBody;
-        return { action: "reveal", ...params, input } as const;
-      }),
-    ),
-    route(
-      "GET",
-      paths.spaceAudit,
-      Effect.gen(function* () {
-        const params = yield* spaceParams;
-        const query = yield* auditQuery;
-        return { action: "read_audit", ...params, query } as const;
-      }),
-    ),
-    route(
-      "GET",
-      paths.adminAudit,
-      auditQuery.pipe(Effect.map((query) => ({ action: "read_installation_audit", query }))),
-    ),
-  ]);
   const withoutAction = (response: HttpServerResponse.HttpServerResponse) =>
     service.checkAvailability.pipe(
       Effect.map((code) =>
         code === "not_found" ? absentVault : code === undefined ? response : vaultError(code),
       ),
-      Effect.catch(() => internalError),
     );
-  for (const [path, methods] of routeMethods) {
-    yield* router.add("OPTIONS", path, (request) => {
-      const method = request.headers["access-control-request-method"];
-      return withoutAction(
-        method !== undefined && isVaultMethod(method) && methods.includes(method)
-          ? HttpServerResponse.empty({
-              status: 204,
-              headers: {
-                "access-control-allow-methods": methods.join(", "),
-                "access-control-allow-headers": allowedHeaders.join(", "),
-              },
-            })
-          : vaultError("not_found"),
+  // The admitted request already disables all Vault spans.
+  return Effect.fnUntraced(function* (
+    target: string | undefined,
+    method: string,
+    preflight: boolean,
+  ) {
+    const selected = matchVaultRoute(target, method);
+    if (selected === undefined) return yield* withoutAction(vaultError("not_found"));
+    if (preflight) {
+      return yield* withoutAction(
+        HttpServerResponse.empty({
+          status: 204,
+          headers: {
+            "access-control-allow-methods": selected.methods,
+            "access-control-allow-headers": allowedHeaders.join(", "),
+          },
+        }),
       );
-    });
-  }
-  yield* router.add("*", "/*", withoutAction(vaultError("not_found")));
-  const handle = Effect.catch(
-    // @effect-diagnostics-next-line anyUnknownInErrorContext:off -- The router erases its registered error types.
-    router.asHttpEffect(),
-    (error) =>
-      HttpServerError.isHttpServerError(error) && error.reason._tag === "RouteNotFound"
-        ? withoutAction(vaultError("not_found"))
-        : mapVaultError(error),
-  );
-  return Effect.flatMap(HttpServerRequest.HttpServerRequest, ({ method, url }) =>
-    hasCanonicalPath(url) && (method === "OPTIONS" || isVaultMethod(method))
-      ? handle
-      : withoutAction(vaultError("not_found")),
-  );
+    }
+    const token = yield* readBearer.pipe(Effect.orElseSucceed(() => Redacted.make("")));
+    const precheck = method === "GET" ? undefined : yield* Effect.result(auth.session(token));
+    const result = yield* precheck?._tag === "Failure"
+      ? service.executeRequest(token, Effect.fail(precheck.failure), precheck.failure)
+      : service.executeRequest(token, selected.read());
+    return result === undefined
+      ? HttpServerResponse.empty({ status: 204 })
+      : HttpServerResponse.jsonUnsafe(result, { status: selected.status });
+  }, Effect.catch(mapVaultError));
 });
 
 export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
@@ -419,9 +410,10 @@ export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
 ) {
   const vault = yield* makeVaultHandler(options);
   return (request: HttpServerRequest.HttpServerRequest) => {
-    const source = request.source instanceof NodeHttp.IncomingMessage ? request.source : undefined;
+    const source = nodeRequest(request);
+    const method = source?.method ?? request.method;
     const admission = decideVaultTransport({
-      method: request.method,
+      method,
       rawHeaders: source?.rawHeaders,
       peer: source?.socket.remoteAddress,
       trustedProxy,
@@ -432,12 +424,16 @@ export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
     const complete = (response: HttpServerResponse.HttpServerResponse) => {
       if (response === absentVault) return response;
       const secured = vaultResponse(response, admission.origin);
-      return response.status >= 400 && request.method !== "GET" && request.method !== "OPTIONS"
+      return response.status >= 400 && method !== "GET" && method !== "OPTIONS"
         ? HttpServerResponse.setHeader(secured, "connection", "close")
         : secured;
     };
     if (admission.kind === "deny") return Effect.succeed(complete(vaultError(admission.code)));
-    const admitted = vault.pipe(Effect.map(complete));
+    const admitted = vault(
+      source?.url,
+      admission.preflight || method,
+      admission.preflight !== false,
+    ).pipe(Effect.map(complete));
     return permits
       .withPermitsIfAvailable(1)(admitted)
       .pipe(
