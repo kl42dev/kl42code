@@ -165,8 +165,9 @@ function readEnvCaseInsensitive(
   return undefined;
 }
 
-function isNonEmptyEnvString(value: unknown): boolean {
-  return typeof value === "string" && value.trim().length > 0;
+/** Matches Claude Code 2.1.332 raw env truthiness (`!!process.env[k]` in `Ae` and `W`). */
+function isRawPresentEnvString(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0;
 }
 
 type ClaudeRouteEnvKey =
@@ -575,7 +576,7 @@ export const findClaudeCustomEndpointPinBlocker = Effect.fn("findClaudeCustomEnd
     // Unix-socket transport can come from launch process.env or any settings tier.
     for (const socketVar of CLAUDE_UNIX_SOCKET_TRANSPORT_ENV_VARS) {
       if (
-        allEnvTiers.some((tier) => isNonEmptyEnvString(readEnvCaseInsensitive(tier, socketVar)))
+        allEnvTiers.some((tier) => isRawPresentEnvString(readEnvCaseInsensitive(tier, socketVar)))
       ) {
         return socketVar;
       }
@@ -588,15 +589,12 @@ export const findClaudeCustomEndpointPinBlocker = Effect.fn("findClaudeCustomEnd
       }
     }
     for (const nonEmptyVar of CLAUDE_PIN_SUPPRESSING_NON_EMPTY_ENV_VARS) {
-      if (isNonEmptyEnvString(readEnvCaseInsensitive(input.environment, nonEmptyVar))) {
+      if (isRawPresentEnvString(readEnvCaseInsensitive(input.environment, nonEmptyVar))) {
         return nonEmptyVar;
       }
     }
     const envKind = readEnvCaseInsensitive(input.environment, "CLAUDE_CODE_ENVIRONMENT_KIND");
-    if (
-      typeof envKind === "string" &&
-      CLAUDE_PIN_SUPPRESSING_ENVIRONMENT_KINDS.has(envKind.trim().toLowerCase())
-    ) {
+    if (typeof envKind === "string" && CLAUDE_PIN_SUPPRESSING_ENVIRONMENT_KINDS.has(envKind)) {
       return "CLAUDE_CODE_ENVIRONMENT_KIND";
     }
     const entrypoint = readEnvCaseInsensitive(input.environment, "CLAUDE_CODE_ENTRYPOINT");

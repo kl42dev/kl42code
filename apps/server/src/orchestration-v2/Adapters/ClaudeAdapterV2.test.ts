@@ -7963,6 +7963,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       readonly extraEnv?: NodeJS.ProcessEnv;
       readonly homeSettingsEnv?: Readonly<Record<string, string>>;
       readonly launchArgs?: string;
+      readonly expectedApplied?: boolean;
     }>([
       {
         name: "managed settings sets ANTHROPIC_BASE_URL (different)",
@@ -7981,6 +7982,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         extraEnv: { ANTHROPIC_UNIX_SOCKET: "/tmp/claude-proxy.sock" },
       },
       {
+        name: "ANTHROPIC_UNIX_SOCKET whitespace-only in process env blocks (raw JS truthy in Ae)",
+        extraEnv: { ANTHROPIC_UNIX_SOCKET: "   " },
+      },
+      {
+        name: "ANTHROPIC_UNIX_SOCKET empty string in process env does not block",
+        extraEnv: { ANTHROPIC_UNIX_SOCKET: "" },
+        expectedApplied: true,
+      },
+      {
         name: "ANTHROPIC_UNIX_SOCKET in user settings.json",
         homeSettingsEnv: { ANTHROPIC_UNIX_SOCKET: "/tmp/claude-proxy.sock" },
       },
@@ -7989,12 +7999,30 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         extraEnv: { CLAUDE_CODE_RUNNER_MODEL_SOCKET: "/tmp/runner-model.sock" },
       },
       {
+        name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET whitespace-only in process env blocks",
+        extraEnv: { CLAUDE_CODE_RUNNER_MODEL_SOCKET: "   " },
+      },
+      {
+        name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET empty string in process env does not block",
+        extraEnv: { CLAUDE_CODE_RUNNER_MODEL_SOCKET: "" },
+        expectedApplied: true,
+      },
+      {
         name: "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST in process env",
         extraEnv: { CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" },
       },
       {
         name: "CLAUDE_CODE_HOST_AUTH_ENV_VAR in process env",
         extraEnv: { CLAUDE_CODE_HOST_AUTH_ENV_VAR: "ANTHROPIC_AUTH_TOKEN" },
+      },
+      {
+        name: "CLAUDE_CODE_HOST_AUTH_ENV_VAR whitespace-only in process env blocks (raw JS truthy in W)",
+        extraEnv: { CLAUDE_CODE_HOST_AUTH_ENV_VAR: "   " },
+      },
+      {
+        name: "CLAUDE_CODE_HOST_AUTH_ENV_VAR empty string in process env does not block",
+        extraEnv: { CLAUDE_CODE_HOST_AUTH_ENV_VAR: "" },
+        expectedApplied: true,
       },
       {
         name: "CLAUDE_CODE_ENTRYPOINT=claude-desktop in process env",
@@ -8042,7 +8070,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       },
     ])(
       "refuses custom-route qualification when a source outranks the pin, changes transport, or carries an irreconcilable flag ($name)",
-      ({ managedEnv, extraEnv, homeSettingsEnv, launchArgs }) =>
+      ({ managedEnv, extraEnv, homeSettingsEnv, launchArgs, expectedApplied = false }) =>
         Effect.gen(function* () {
           const fileSystem = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;
@@ -8109,12 +8137,21 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ),
           );
           yield* result(harness, 1);
-          assert.isUndefined(launchWindow(harness.getOpenedOptions()));
-          assert.isUndefined(pinnedBaseUrl(harness.getOpenedOptions()));
-          assert.deepEqual(binding(harness)?.result, {
-            status: "parked",
-            reason: "unsupportedThreshold",
-          });
+          if (expectedApplied) {
+            assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+            assert.equal(pinnedBaseUrl(harness.getOpenedOptions()), rowEndpoint);
+            assert.deepEqual(binding(harness)?.result, {
+              status: "applied",
+              target: { mode: "threshold", atTokens: 100_000 },
+            });
+          } else {
+            assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+            assert.isUndefined(pinnedBaseUrl(harness.getOpenedOptions()));
+            assert.deepEqual(binding(harness)?.result, {
+              status: "parked",
+              reason: "unsupportedThreshold",
+            });
+          }
         }).pipe(Effect.provide(services)),
     );
 
