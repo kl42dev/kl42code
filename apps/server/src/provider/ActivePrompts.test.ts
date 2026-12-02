@@ -19,6 +19,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Deferred from "effect/Deferred";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -3848,7 +3849,6 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       const first = yield* writeSkill(path.join(root, "home/.agents/skills"), "first", "First.");
       const slow = yield* writeSkill(path.join(root, "home/.agents/skills"), "slow", "Slow.");
       const slowReal = yield* fs.realPath(slow.file);
-      const slowStarted = yield* Deferred.make<void>();
       const fixture = registryFixture({
         discovering: ["omp", "cursor"],
         providers: [
@@ -3868,15 +3868,21 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         },
       });
       // A read that never finishes, as on a hung network folder.
-      const stalling = Layer.succeed(FileSystem.FileSystem, {
-        ...fs,
-        stream: (file, options) =>
-          file === slowReal
-            ? Stream.unwrap(
-                Deferred.succeed(slowStarted, undefined).pipe(Effect.andThen(Effect.never)),
-              )
-            : fs.stream(file, options),
+      const slowReadStarted = Promise.withResolvers<void>();
+      const nativeFsp = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+        const handle = await nativeFsp.open(target, ...rest);
+        if (String(target) === slowReal) {
+          handle.read = (() => {
+            slowReadStarted.resolve();
+            return new Promise<never>(() => {});
+          }) as typeof handle.read;
+        }
+        return handle;
       });
+      yield* Effect.addFinalizer(() => Effect.sync(() => openSpy.mockRestore()));
       yield* Effect.gen(function* () {
         const service = yield* ActivePrompts.ActivePrompts;
         const pull = yield* Effect.forkChild(
@@ -3889,13 +3895,13 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
             Effect.sleep("2 seconds").pipe(Effect.as("pull timed out" as const)),
           ),
         );
-        yield* Deferred.await(slowStarted);
+        yield* Effect.promise(() => slowReadStarted.promise);
         yield* TestClock.adjust("2 seconds");
         assert.deepEqual(yield* Fiber.join(client), [
           "own",
           { name: "first", path: first.file, body: "First." },
         ]);
-      }).pipe(Effect.provide(layerFixture(fixture, stalling)));
+      }).pipe(Effect.provide(layerFixture(fixture)));
     }),
   );
 
@@ -3925,11 +3931,17 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           activePromptSkills: ["own", "slow"],
         },
       });
-      const stalling = Layer.succeed(FileSystem.FileSystem, {
-        ...fs,
-        stream: (file, options) =>
-          file === slowReal ? Stream.unwrap(Effect.never) : fs.stream(file, options),
+      const nativeFsp = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+        const handle = await nativeFsp.open(target, ...rest);
+        if (String(target) === slowReal) {
+          handle.read = (() => new Promise<never>(() => {})) as typeof handle.read;
+        }
+        return handle;
       });
+      yield* Effect.addFinalizer(() => Effect.sync(() => openSpy.mockRestore()));
       yield* Effect.gen(function* () {
         const service = yield* ActivePrompts.ActivePrompts;
         const pull = yield* Effect.forkChild(
@@ -3944,7 +3956,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         yield* TestClock.adjust("1500 millis");
         yield* TestClock.adjust("500 millis");
         assert.deepEqual(yield* Fiber.join(client), ["own"]);
-      }).pipe(Effect.provide(layerFixture(fixture, stalling)));
+      }).pipe(Effect.provide(layerFixture(fixture)));
     }),
   );
 
@@ -4214,36 +4226,30 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       let linkAfterRead = false;
       let acpPending = false;
       const acp = providerOf("acpRegistry", {});
-      const replaceShown = Effect.gen(function* () {
+      const nativeFsp = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const replaceShownAsync = async () => {
         if (!replaceAfterRead) return;
         replaceAfterRead = false;
-        yield* fs.rename(shown.file, path.join(workspace, "original.md"));
-        if (linkAfterRead) yield* fs.symlink(plugin.file, shown.file);
-        else yield* fs.writeFileString(shown.file, "Shown.");
-      }).pipe(Effect.orDie);
-      const racingFs = FileSystem.make({
-        ...fs,
-        open: (file, options) =>
-          fs.open(file, options).pipe(
-            Effect.map((handle): FileSystem.File =>
-              file === shownReal
-                ? Object.create(handle, {
-                    read: {
-                      value: (buffer: Uint8Array) =>
-                        handle.read(buffer).pipe(Effect.tap(() => replaceShown)),
-                    },
-                  })
-                : handle,
-            ),
-          ),
-      });
-      const serviceFs = {
-        ...racingFs,
-        stream: (file: string, options?: Parameters<typeof fs.stream>[1]) =>
-          file === shownReal
-            ? fs.stream(file, options).pipe(Stream.onEnd(replaceShown))
-            : fs.stream(file, options),
+        await nativeFsp.rename(shown.file, path.join(workspace, "original.md"));
+        if (linkAfterRead) await nativeFsp.symlink(plugin.file, shown.file);
+        else await nativeFsp.writeFile(shown.file, "Shown.");
       };
+      const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+        const handle = await nativeFsp.open(target, ...rest);
+        if (String(target) === shownReal) {
+          const realRead = handle.read.bind(handle);
+          handle.read = (async (...args: Parameters<typeof handle.read>) => {
+            const readResult = await realRead(...args);
+            await replaceShownAsync();
+            return readResult;
+          }) as typeof handle.read;
+        }
+        return handle;
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => openSpy.mockRestore()));
+      const serviceFs = fs;
       const current = () =>
         Effect.gen(function* () {
           const exists = (file: string) => fs.exists(file).pipe(Effect.orElseSucceed(() => false));
@@ -5087,6 +5093,226 @@ it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted dr
             conversationHasEarlierTurns: false,
           });
           assert.include(pushed!, "Review rule.");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "blocks new protected roots, hard-link aliases, and deterministic ancestor swaps across forTurn, readSkill, and writeSkill while allowing ordinary hard links",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-l2-" }),
+        );
+        const workspace = path.join(root, "workspace");
+        const home = path.join(root, "home");
+        const baseDir = path.join(root, ".t3");
+        const serverConfigLayer = ServerConfig.layerTest(workspace, baseDir).pipe(
+          Layer.provide(NodeServices.layer),
+        );
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(serverConfigLayer));
+        const protectedDir = path.join(config.stateDir, "secret-request-files");
+        const privateKeysDir = path.join(config.baseDir, "private-keys");
+        yield* fs.makeDirectory(workspace, { recursive: true });
+        yield* fs.makeDirectory(home, { recursive: true });
+        yield* fs.makeDirectory(protectedDir, { recursive: true });
+        yield* fs.makeDirectory(privateKeysDir, { recursive: true });
+
+        // 1. Ordinary hard-linked skill inside workspace must still work.
+        const ordinarySrc = path.join(workspace, "ordinary-src.md");
+        const ordinaryDir = path.join(workspace, ".claude", "skills", "ordinary");
+        const ordinarySkillFile = path.join(ordinaryDir, "SKILL.md");
+        yield* fs.makeDirectory(ordinaryDir, { recursive: true });
+        yield* fs.writeFileString(ordinarySrc, "---\nname: ordinary\n---\nOrdinary body.\n");
+        yield* fs.link(ordinarySrc, ordinarySkillFile);
+
+        // 2. Protected files and a hard-link alias to a protected file.
+        const protectedSkill = path.join(protectedDir, "SKILL.md");
+        const privateKeySkill = path.join(privateKeysDir, "SKILL.md");
+        yield* fs.writeFileString(
+          protectedSkill,
+          "---\nname: secret\n---\nPROTECTED_SKILL_SECRET\n",
+        );
+        yield* fs.writeFileString(privateKeySkill, "---\nname: key\n---\nPRIVATE_KEY_SECRET\n");
+        const aliasDir = path.join(workspace, ".claude", "skills", "aliased");
+        const aliasedSkillFile = path.join(aliasDir, "SKILL.md");
+        yield* fs.makeDirectory(aliasDir, { recursive: true });
+        yield* fs.link(protectedSkill, aliasedSkillFile);
+
+        // 3. Race target: swapped right before NodeFSP.open.
+        const raceSub = path.join(workspace, ".claude", "skills", "raced");
+        const raceParked = path.join(workspace, ".claude", "skills", "raced-parked");
+        const raceSkillFile = path.join(raceSub, "SKILL.md");
+        yield* fs.makeDirectory(raceSub, { recursive: true });
+        yield* fs.writeFileString(raceSkillFile, "---\nname: raced\n---\nSafe raced body.\n");
+        const canonicalRaceFile = yield* fs.realPath(raceSkillFile);
+
+        const projectId = ProjectId.make("project-active-prompts-l2");
+        const skills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "ordinary", path: ordinarySkillFile, enabled: true, scope: "project" },
+          { name: "protected-req", path: protectedSkill, enabled: true, scope: "project" },
+          { name: "protected-key", path: privateKeySkill, enabled: true, scope: "project" },
+          { name: "aliased", path: aliasedSkillFile, enabled: true, scope: "project" },
+          { name: "raced", path: raceSkillFile, enabled: true, scope: "project" },
+        ];
+        const providers = [makeProvider({ skills, workspace: { cwd: workspace, skills } })];
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              serverConfigLayer,
+              ServerSettings.layerTest({ activePromptsEnabled: true }),
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, { HOME: home }),
+              Layer.mock(KnownWorkspaces)({
+                contains: (candidate) => Effect.succeed(candidate === workspace),
+              }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+                refreshInstance: () => Effect.succeed(providers),
+                refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+                invalidateWorkspaceCatalogs: () => Effect.void,
+                personalSkillReaders: () => Effect.succeed(new Set()),
+                workspaceSkillInventory: () =>
+                  Effect.succeed({
+                    outcome: "current" as const,
+                    snapshot: providers[0]?.workspaceSnapshots?.[0],
+                  }),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: (id) =>
+                  Effect.succeed({
+                    id,
+                    projectId,
+                    worktreePath: null,
+                    activePromptSkills: undefined,
+                    activePromptsReset: false,
+                  } as unknown as OrchestrationV2AppThread),
+              }),
+              Layer.mock(ProjectStore.ProjectStoreV2)({
+                get: () =>
+                  Effect.succeed(
+                    Option.some({
+                      id: projectId,
+                      workspaceRoot: workspace,
+                    }) as never,
+                  ),
+              }),
+            ),
+          ),
+        );
+
+        const nativeFsp = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+
+          // Ordinary hard-linked skill reads and delivers cleanly.
+          const ordinaryRead = yield* service.readSkill({
+            instanceId,
+            cwd: workspace,
+            skillName: "ordinary",
+          });
+          assert.isTrue(ordinaryRead.found);
+          assert.include(ordinaryRead.body ?? "", "Ordinary body.");
+
+          // Direct protected roots and hard-link alias must fail readSkill and deliver nothing in forTurn.
+          for (const skillName of ["protected-req", "protected-key", "aliased"] as const) {
+            const read = yield* service.readSkill({ instanceId, cwd: workspace, skillName });
+            assert.equal(
+              read.unavailableReason,
+              "unreadable",
+              `readSkill should refuse ${skillName}`,
+            );
+            assert.isNull(read.rawContent);
+            assert.isNull(read.body);
+          }
+          const block = yield* service.forTurn({
+            appThread: {
+              id: threadId,
+              projectId,
+              activePromptSkills: ["ordinary", "protected-req", "protected-key", "aliased"],
+            },
+            instanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: workspace,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(block ?? "", "Ordinary body.");
+          assert.notInclude(block ?? "", "PROTECTED_SKILL_SECRET");
+          assert.notInclude(block ?? "", "PRIVATE_KEY_SECRET");
+
+          // Read valid race skill once to obtain its revision/fileId before injecting swap.
+          const initialRaceRead = yield* service.readSkill({
+            instanceId,
+            cwd: workspace,
+            skillName: "raced",
+          });
+          assert.isTrue(initialRaceRead.found);
+
+          // Swap right before NodeFSP.open during readSkill -> refused.
+          let swappedForRead = false;
+          const readSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+            if (!swappedForRead && String(target) === canonicalRaceFile) {
+              swappedForRead = true;
+              await nativeFsp.rename(raceSub, raceParked);
+              await nativeFsp.symlink(protectedDir, raceSub, "junction");
+            }
+            return nativeFsp.open(target, ...rest);
+          });
+          const restoreRace = Effect.suspend(() =>
+            Effect.gen(function* () {
+              readSpy.mockRestore();
+              if (swappedForRead) {
+                yield* fs.remove(raceSub, { force: true }).pipe(Effect.ignore);
+                yield* fs.rename(raceParked, raceSub).pipe(Effect.ignore);
+              }
+            }),
+          );
+          const racedRead = yield* service
+            .readSkill({ instanceId, cwd: workspace, skillName: "raced" })
+            .pipe(Effect.ensuring(restoreRace));
+          assert.isTrue(swappedForRead);
+          assert.equal(racedRead.unavailableReason, "unreadable");
+          assert.isNull(racedRead.rawContent);
+          assert.isNull(racedRead.body);
+
+          // Swap right before NodeFSP.open during writeSkill -> conflict, protectedSkill untouched.
+          let swappedForWrite = false;
+          const writeSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+            if (!swappedForWrite && String(target) === canonicalRaceFile) {
+              swappedForWrite = true;
+              await nativeFsp.rename(raceSub, raceParked);
+              await nativeFsp.symlink(protectedDir, raceSub, "junction");
+            }
+            return nativeFsp.open(target, ...rest);
+          });
+          const restoreWriteRace = Effect.suspend(() =>
+            Effect.gen(function* () {
+              writeSpy.mockRestore();
+              if (swappedForWrite) {
+                yield* fs.remove(raceSub, { force: true }).pipe(Effect.ignore);
+                yield* fs.rename(raceParked, raceSub).pipe(Effect.ignore);
+              }
+            }),
+          );
+          const writeError = yield* service
+            .writeSkill({
+              instanceId,
+              cwd: workspace,
+              skillName: "raced",
+              expectedRevision: initialRaceRead.revision!,
+              expectedFileId: initialRaceRead.fileId!,
+              content: "OVERWRITTEN_BY_RACE",
+            })
+            .pipe(Effect.flip, Effect.ensuring(restoreWriteRace));
+          assert.isTrue(swappedForWrite);
+          assert.equal(writeError.code, "conflict");
+          assert.include(yield* fs.readFileString(protectedSkill), "PROTECTED_SKILL_SECRET");
         }).pipe(Effect.provide(layer));
       }),
   );

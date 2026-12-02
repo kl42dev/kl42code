@@ -50,9 +50,11 @@ import {
 } from "@t3tools/contracts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ByteSize from "effect/ByteSize";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -65,7 +67,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
-import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import { openMediaFile, statMediaFile, type MediaFileIdentity } from "../assets/MediaFile.ts";
+import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -571,18 +574,32 @@ const readDirNamesBounded = (dirPath: string, remainingCap: number) =>
     (dir) => Effect.promise(() => dir.close()).pipe(Effect.ignore),
   ).pipe(Effect.result);
 
-const readHandleBounded = Effect.fnUntraced(function* (
-  handle: FileSystem.File,
+const mediaIdentityFromFileStatId = (expected: FileStatId): MediaFileIdentity | undefined => {
+  if (expected.ino === undefined || expected.ino === 0n) return undefined;
+  return { device: String(expected.dev), inode: expected.ino.toString() };
+};
+
+class SkillHandleReadError extends Data.TaggedError("SkillHandleReadError")<{
+  readonly filePath: string;
+  readonly cause: unknown;
+}> {}
+
+const readMediaHandleBounded = Effect.fnUntraced(function* (
+  filePath: string,
+  handle: NodeFSP.FileHandle,
   toRead: number,
   onChunk?: (n: number) => void,
 ) {
   const buf = new Uint8Array(toRead);
   let off = 0;
   while (off < toRead) {
-    const n = yield* handle.read(buf.subarray(off));
-    if (n === 0) break;
-    off += n;
-    onChunk?.(n);
+    const { bytesRead } = yield* Effect.tryPromise({
+      try: () => handle.read(buf, off, toRead - off, off),
+      catch: (cause) => new SkillHandleReadError({ filePath, cause }),
+    });
+    if (bytesRead <= 0) break;
+    off += bytesRead;
+    onChunk?.(bytesRead);
   }
   return buf.subarray(0, off);
 });
@@ -617,11 +634,13 @@ const make = Effect.gen(function* () {
   const resolveTrackedFolders = yield* provideFsPath(makeResolveSkillTrackedFolders).pipe(
     Effect.provideService(TaskFolderStore, taskFolderStore),
   );
-  const isInternalPath = Option.isSome(serverConfig)
-    ? yield* makeIsServerInternalPath.pipe(
+  const internalPathGuard = Option.isSome(serverConfig)
+    ? yield* makeServerInternalPathGuard.pipe(
         Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
       )
-    : (_filePath: string) => Effect.succeed(false);
+    : undefined;
+  const isInternalPath = (filePath: string) =>
+    internalPathGuard ? internalPathGuard.isProtectedPath(filePath) : Effect.succeed(false);
   const currentEnvironmentId = Option.isSome(serverEnvironment)
     ? serverEnvironment.value.getEnvironmentId
     : Effect.succeed("local-environment" as EnvironmentId);
@@ -1579,19 +1598,26 @@ const make = Effect.gen(function* () {
       return { bytes: null as Uint8Array | null, readLength: 0, truncatedByBudget: true };
     let readLength = 0;
     let truncatedByBudget = false;
+    const identity = mediaIdentityFromFileStatId(expectedStat);
     const result = yield* Effect.gen(function* () {
-      const handle = yield* fileSystem.open(canonicalPath, { flag: "r" });
-      const stat = yield* handle.stat;
-      if (!sameFileIdentity(expectedStat, stat)) return null;
-      if (maxBytes < MAX_PREFIX_BYTES && stat.size > BigInt(maxBytes)) truncatedByBudget = true;
+      const opened = yield* openMediaFile(canonicalPath, {
+        ...(identity === undefined ? {} : { identity }),
+        ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+      });
+      if (opened === null) return null;
+      if (BigInt(expectedStat.dev) !== opened.info.dev) return null;
+      if (expectedStat.ino !== undefined && expectedStat.ino !== opened.info.ino) return null;
+      if (maxBytes < MAX_PREFIX_BYTES && opened.info.size > BigInt(maxBytes)) {
+        truncatedByBudget = true;
+      }
       const toRead = Math.min(
         maxBytes,
         MAX_PREFIX_BYTES,
-        stat.size > BigInt(MAX_PREFIX_BYTES) ? MAX_PREFIX_BYTES : Number(stat.size),
+        opened.info.size > BigInt(MAX_PREFIX_BYTES) ? MAX_PREFIX_BYTES : Number(opened.info.size),
       );
       return toRead <= 0
         ? new Uint8Array(0)
-        : yield* readHandleBounded(handle, toRead, (n) => {
+        : yield* readMediaHandleBounded(canonicalPath, opened.handle, toRead, (n) => {
             readLength += n;
           });
     }).pipe(Effect.scoped, Effect.result);
@@ -2277,26 +2303,70 @@ const make = Effect.gen(function* () {
           if (!sameFileIdentity(expectedStat, preOpen.success))
             return yield* new SkillInventoryError({ reason: "snapshot-changed" });
 
+          const identity = mediaIdentityFromFileStatId(expectedStat);
           return yield* Effect.gen(function* () {
-            const handleFd = yield* fileSystem.open(canonicalPath, { flag: "r" });
-            const openedStat = yield* handleFd.stat;
-            if (openedStat.type !== "File")
+            const opened = yield* openMediaFile(canonicalPath, {
+              ...(identity === undefined ? {} : { identity }),
+              ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+            }).pipe(
+              Effect.catchTags({
+                MediaFileOpenError: (err) => {
+                  const code =
+                    err.cause instanceof Error && "code" in err.cause
+                      ? (err.cause as { code?: unknown }).code
+                      : undefined;
+                  if (code === "ENOENT") return Effect.succeed("missing" as const);
+                  if (code === "EACCES" || code === "EPERM") {
+                    return Effect.succeed("forbidden" as const);
+                  }
+                  return Effect.succeed("unreadable" as const);
+                },
+              }),
+            );
+            if (opened === "missing" || opened === "forbidden" || opened === "unreadable") {
+              return { status: opened, copyId: input.copyId };
+            }
+            if (opened === null) {
+              const afterOpen = yield* fileSystem.lstat(canonicalPath).pipe(Effect.result);
+              if (afterOpen._tag === "Failure") {
+                return {
+                  status: fsFailureStatus(afterOpen.failure.reason._tag),
+                  copyId: input.copyId,
+                };
+              }
+              if (afterOpen.success.type !== "File" || (yield* isInternalPath(canonicalPath))) {
+                return { status: "forbidden" as const, copyId: input.copyId };
+              }
+              if (!sameFileIdentity(expectedStat, afterOpen.success)) {
+                return yield* new SkillInventoryError({ reason: "snapshot-changed" });
+              }
               return { status: "forbidden" as const, copyId: input.copyId };
-            if (!sameFileIdentity(expectedStat, openedStat))
+            }
+            if (
+              BigInt(expectedStat.dev) !== opened.info.dev ||
+              (expectedStat.ino !== undefined && expectedStat.ino !== opened.info.ino)
+            ) {
               return yield* new SkillInventoryError({ reason: "snapshot-changed" });
-            if (openedStat.size < 0n || openedStat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+            }
+            if (opened.info.size < 0n || opened.info.size > BigInt(Number.MAX_SAFE_INTEGER)) {
               return { status: "unreadable" as const, copyId: input.copyId };
             }
-            let fullByteLength = Number(openedStat.size);
-            const previewBytes = yield* readHandleBounded(
-              handleFd,
+            let fullByteLength = Number(opened.info.size);
+            const previewBytes = yield* readMediaHandleBounded(
+              canonicalPath,
+              opened.handle,
               ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES,
-            );
+            ).pipe(Effect.orElseSucceed(() => null));
+            if (previewBytes === null) {
+              return { status: "unreadable" as const, copyId: input.copyId };
+            }
             if (
               previewBytes.length === ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES &&
               fullByteLength <= ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES
             ) {
-              const afterStat = yield* handleFd.stat;
+              const afterStat = yield* statMediaFile(canonicalPath, opened).pipe(
+                Effect.orElseSucceed(() => opened.info),
+              );
               if (afterStat.size > BigInt(fullByteLength)) {
                 fullByteLength =
                   afterStat.size > BigInt(Number.MAX_SAFE_INTEGER)
@@ -2304,6 +2374,13 @@ const make = Effect.gen(function* () {
                     : Number(afterStat.size);
               }
             }
+            const openedStat: FileSystem.File.Info = {
+              ...preOpen.success,
+              type: "File",
+              size: ByteSize.bytes(opened.info.size),
+              dev: opened.info.dev,
+              ino: Option.some(opened.info.ino),
+            };
             const truncated = fullByteLength > ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES;
             const { content, validUtf8 } = decodePreviewBytes(previewBytes, truncated);
             let s0EditContext: SkillS0EditContext | undefined;
@@ -2332,13 +2409,7 @@ const make = Effect.gen(function* () {
               byteLength: Math.max(fullByteLength, previewBytes.length),
               ...(s0EditContext === undefined ? {} : { s0EditContext }),
             };
-          }).pipe(
-            Effect.scoped,
-            Effect.catchTags({
-              PlatformError: (err) =>
-                Effect.succeed({ status: fsFailureStatus(err.reason._tag), copyId: input.copyId }),
-            }),
-          );
+          }).pipe(Effect.scoped);
         }),
       );
     },
