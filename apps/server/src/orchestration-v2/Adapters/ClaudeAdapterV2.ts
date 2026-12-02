@@ -5747,6 +5747,7 @@ interface ClaudeLiveQueryContext {
     proof?: ClaudeLaunchProof;
     checkedRequest?: RejectedClaudeLaunchRequest["fingerprint"];
     clearedFromNativeThreadId?: string;
+    clearedSession?: ClearedClaudeLaunchSession;
   };
   rejectedContextPolicyRequest?: RejectedClaudeLaunchRequest;
   contextPolicyBinding?: ContextPolicyBinding;
@@ -7056,10 +7057,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           nativeThreadId: string | null | undefined,
         ) => {
           if (live?.claudeLaunch === undefined || nativeThreadId == null) return false;
-          const cleared = clearedNativeSessions.get(live.nativeThreadId);
           return (
             live.nativeThreadId === nativeThreadId ||
-            (typeof cleared === "object" && cleared.aliases.has(nativeThreadId))
+            live.claudeLaunch.clearedSession?.aliases.has(nativeThreadId) === true
           );
         };
         const recordClearedNativeSession = (live: ClaudeLiveQueryContext, nativeId: string) => {
@@ -7068,25 +7068,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             clearedNativeSessions.set(original, nativeId);
             return;
           }
-          const recorded = clearedNativeSessions.get(original);
-          const cleared =
-            typeof recorded === "object"
-              ? recorded
-              : { latestNativeThreadId: original, aliases: new Set([original]) };
+          const cleared = (live.claudeLaunch.clearedSession ??= {
+            latestNativeThreadId: original,
+            aliases: new Set([original]),
+          });
           cleared.latestNativeThreadId = nativeId;
           cleared.aliases.add(nativeId);
           clearedNativeSessions.set(original, cleared);
           clearedNativeSessions.set(nativeId, cleared);
         };
-        const forgetClearedNativeSession = (nativeId: string) => {
-          const cleared = clearedNativeSessions.get(nativeId);
-          if (typeof cleared !== "object") {
-            clearedNativeSessions.delete(nativeId);
-            return;
-          }
+        const forgetClearedClaudeLaunchSession = (live: ClaudeLiveQueryContext) => {
+          const launch = live.claudeLaunch;
+          if (launch?.clearedSession === undefined) return;
+          const cleared = launch.clearedSession;
           for (const alias of cleared.aliases) {
             if (clearedNativeSessions.get(alias) === cleared) clearedNativeSessions.delete(alias);
           }
+          delete launch.clearedSession;
         };
         const runtimeContext = yield* Effect.context<never>();
         const runPromise = Effect.runPromiseWith(runtimeContext);
@@ -15212,7 +15210,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const { launchWindow: _window, ...ordinary } = contextPolicyPlan;
             contextPolicyPlan = ordinary;
           }
-          forgetClearedNativeSession(nativeThreadId);
+          if (typeof clearedNativeSessions.get(nativeThreadId) === "string")
+            clearedNativeSessions.delete(nativeThreadId);
 
           const openedWithResume = (yield* Ref.get(openedNativeThreads)).has(nativeThreadId);
           // Idle release loses openedNativeThreads; persisted turns still require resume to avoid "already in use".
@@ -15754,9 +15753,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return consumeMessages;
           }).pipe(
             Effect.ensuring(
-              Effect.sync(() => openClaudeLaunchQueries.delete(context)).pipe(
-                Effect.andThen(Deferred.succeed(closed, undefined)),
-              ),
+              Effect.sync(() => {
+                forgetClearedClaudeLaunchSession(context);
+                openClaudeLaunchQueries.delete(context);
+              }).pipe(Effect.andThen(Deferred.succeed(closed, undefined))),
             ),
           );
           yield* sdkMessageLock.withPermits(1)(

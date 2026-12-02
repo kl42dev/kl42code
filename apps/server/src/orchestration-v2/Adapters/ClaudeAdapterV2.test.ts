@@ -6828,6 +6828,126 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.provide(services)),
     );
 
+    it.effect("drops /clear aliases when a different native session replaces the query", () =>
+      Effect.gen(function* () {
+        const readers: Array<Fiber.Fiber<unknown, unknown>> = [];
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          freshQueueOnReopen: true,
+          close: () => Effect.void,
+          observeReaderStart: Effect.sync(() => {
+            const reader = Fiber.getCurrent();
+            assert(reader !== undefined);
+            readers.push(reader);
+          }),
+        });
+        const now = yield* DateTime.now;
+        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+        const desired = policy(1, fixed(100_000), basis);
+        yield* harness.runtime.startTurn(turn(harness, now, 1, desired));
+        yield* result(harness, 1);
+
+        const clearedNativeId = "cleared-before-other-native";
+        const clear = turn(harness, now, 2, desired);
+        yield* harness.runtime.startTurn({
+          ...clear,
+          message: { ...clear.message, text: "/clear" },
+        });
+        const recorded: { map?: ReadonlyMap<unknown, unknown> } = {};
+        {
+          const set = Map.prototype.set;
+          using _aliasMap = vi.spyOn(Map.prototype, "set").mockImplementation(function (
+            this: Map<unknown, unknown>,
+            key: unknown,
+            value: unknown,
+          ) {
+            if (
+              key === clearedNativeId &&
+              typeof value === "object" &&
+              value !== null &&
+              "aliases" in value
+            )
+              recorded.map = this;
+            return set.call(this, key, value);
+          });
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              session_id: clearedNativeId,
+              claude_code_version: version,
+            }),
+          );
+        }
+        const aliasMap = recorded.map;
+        assert(aliasMap !== undefined);
+        assert.deepEqual([...aliasMap.keys()], [WAKE_NATIVE_SESSION, clearedNativeId]);
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...turnOneResult,
+            uuid: "00000000-0000-4000-8000-000000001081",
+            session_id: clearedNativeId,
+          }),
+        );
+        yield* Queue.take(harness.terminalReceipts);
+        assert.equal(
+          harness.events.findLast((event) => event.type === "provider_thread.updated")
+            ?.providerThread.nativeThreadRef?.nativeId,
+          clearedNativeId,
+        );
+
+        const allocator = yield* IdAllocator.IdAllocatorV2;
+        const replacementNativeId = "unrelated-replacement-session";
+        const replacement = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: {
+            ...harness.providerThread,
+            id: allocator.derive.providerThread({
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              nativeThreadId: replacementNativeId,
+            }),
+            nativeThreadRef: {
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              nativeId: replacementNativeId,
+              strength: "strong",
+            },
+          },
+          now,
+          attemptId: RunAttemptId.make("attempt-replaces-cleared-query"),
+          text: "Start a different native conversation.",
+          attachments: [],
+          providerTurnOrdinal: 1,
+          modelSelection: basis.modelSelection,
+          runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+        });
+        yield* harness.runtime.startTurn(replacement);
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...turnOneResult,
+            uuid: "00000000-0000-4000-8000-000000001082",
+            session_id: replacementNativeId,
+          }),
+        );
+        yield* Queue.take(harness.terminalReceipts);
+        assert.deepEqual(harness.openedQueries.map(optionsNativeId), [
+          WAKE_NATIVE_SESSION,
+          replacementNativeId,
+        ]);
+        assert.equal(aliasMap.size, 2);
+        yield* Queue.shutdown(harness.processQueues[0]!);
+        yield* Fiber.await(readers[0]!);
+        assert.equal(aliasMap.size, 0);
+
+        const afterExit = harness.events.length;
+        yield* harness.runtime.startTurn(turn(harness, now, 4, policy(4, undefined, basis)));
+        yield* result(harness, 4);
+        const update = harness.events
+          .slice(afterExit)
+          .findLast((event) => event.type === "provider_thread.updated");
+        assert.equal(update?.providerThread.nativeThreadRef?.nativeId, WAKE_NATIVE_SESSION);
+      }).pipe(Effect.provide(services)),
+    );
+
     it.effect(
       "derives capability bounds, launch window, revalidation, and displayed threshold from the qualified reserve",
       () =>
