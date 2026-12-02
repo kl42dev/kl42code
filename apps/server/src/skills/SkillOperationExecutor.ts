@@ -22,9 +22,11 @@ import * as Target from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import {
+  classifyObservedLivePrefix,
   decodeOperationEnvelope,
   isSqlError,
   logSettlementWarning,
+  observeOperation,
   prepareFinishDetails,
   proveOperationUnchanged,
   SkillOperationExecutorError,
@@ -307,6 +309,19 @@ function canInterruptOnStop(owner: ActiveOperationOwner): boolean {
   return owner.phase === "preparing" || owner.phase === "reserving";
 }
 
+function withStepDone(
+  operation: SkillJournalOperation,
+  ordinal: number,
+  receipt: Journal.SkillStepReceipt | null,
+): SkillJournalOperation {
+  return {
+    ...operation,
+    steps: operation.steps.map((step) =>
+      step.ordinal === ordinal ? { ...step, state: "done" as const, receipt } : step,
+    ),
+  };
+}
+
 function isPlanValidForReview(
   direction: SkillOperationDirection,
   claimedReview: Reviews.ClaimedSkillOperationReview,
@@ -424,19 +439,16 @@ const make = Effect.gen(function* () {
   ) {
     const { opId } = reservedOperation;
     const observer = observerForPlan(sealedPlan);
-    const isSafePartialPrefix = observer?.isSafePartialPrefix;
     const buildFinishDetails = observer?.buildFinishDetails;
+    let currentOperation = reservedOperation;
     let completedSteps = 0;
 
-    const prefixFailureStatus = (completedCount: number): SkillOps.SkillOperationFinishedStatus => {
-      if (completedCount === 0) {
-        return "conflict";
-      }
-      if (isSafePartialPrefix?.(reservedOperation, completedCount, sealedPlan.plan)) {
-        return "partial";
-      }
-      return "repair-required";
-    };
+    const settlePrefixFailure = (
+      allowZeroConflictWithoutObserve: boolean,
+    ): Effect.Effect<SkillOps.SkillOperationFinishedStatus, never> =>
+      completedSteps === 0 && allowZeroConflictWithoutObserve
+        ? Effect.succeed("conflict")
+        : classifyObservedLivePrefix(worker, currentOperation, observer);
 
     const handleTransactionFailure = (error: SkillOperationJournalFailure) =>
       Effect.andThen(
@@ -448,7 +460,7 @@ const make = Effect.gen(function* () {
 
     const asReservedResult = (persisted?: SkillJournalOperation): SkillOperationExecuteResult => ({
       receipt: "reserved",
-      operation: persisted ?? reservedOperation,
+      operation: persisted ?? currentOperation,
     });
 
     const finishOperation = (
@@ -457,7 +469,7 @@ const make = Effect.gen(function* () {
     ): Effect.Effect<SkillOperationExecuteResult, SkillOperationExecutorError> =>
       prepareFinishDetails(
         journal,
-        buildFinishDetails?.(reservedOperation, status, completedSteps, reason),
+        buildFinishDetails?.(currentOperation, status, completedSteps, reason),
       ).pipe(
         Effect.tap(() =>
           Effect.sync(() => {
@@ -472,7 +484,7 @@ const make = Effect.gen(function* () {
 
     for (let ordinal = 0; ordinal < sealedPlan.steps.length; ordinal += 1) {
       if (stopping) {
-        return yield* finishOperation(prefixFailureStatus(completedSteps), "stopped");
+        return yield* finishOperation(yield* settlePrefixFailure(false), "stopped");
       }
 
       const stepResult = yield* Effect.result(sealedPlan.steps[ordinal]!.run(opId, ordinal));
@@ -483,13 +495,9 @@ const make = Effect.gen(function* () {
           const isDeliveryLost =
             error.reason === "worker-lost" || error.reason === "result-undeliverable";
           if (PRE_DISPATCH_WORKER_REASONS.has(error.reason)) {
-            failureStatus = prefixFailureStatus(completedSteps);
-          } else if (
-            isDeliveryLost &&
-            (yield* proveOperationUnchanged(worker, reservedOperation, observer)) &&
-            completedSteps === 0
-          ) {
-            failureStatus = "conflict";
+            failureStatus = yield* settlePrefixFailure(true);
+          } else if (isDeliveryLost && completedSteps === 0) {
+            failureStatus = yield* settlePrefixFailure(false);
           }
         }
         return yield* finishOperation(failureStatus, error.reason);
@@ -498,27 +506,48 @@ const make = Effect.gen(function* () {
       const stepOutcome = stepResult.success;
       if (stepOutcome.kind !== "done") {
         const failureStatus: SkillOps.SkillOperationFinishedStatus =
-          stepOutcome.kind === "conflict" ? prefixFailureStatus(completedSteps) : "repair-required";
+          stepOutcome.kind === "conflict" ? yield* settlePrefixFailure(true) : "repair-required";
         return yield* finishOperation(failureStatus, stepOutcome.reason);
-      }
-
-      const nextCompletedSteps = ordinal + 1;
-      const isLastStep = ordinal === sealedPlan.steps.length - 1;
-      let terminalStatus: SkillOps.SkillOperationFinishedStatus | null = null;
-      if (isLastStep) {
-        terminalStatus = "applied";
-      } else if (stopping) {
-        terminalStatus = prefixFailureStatus(nextCompletedSteps);
       }
 
       const preparedReceipt = stepOutcome.receipt
         ? yield* Effect.option(journal.prepareStepReceipt(stepOutcome.receipt))
         : null;
+      if (preparedReceipt !== null && Option.isNone(preparedReceipt)) {
+        return yield* finishOperation("repair-required", "invalid-receipt");
+      }
+
+      const nextCompletedSteps = ordinal + 1;
+      const isLastStep = ordinal === sealedPlan.steps.length - 1;
+      const candidateOperation = withStepDone(
+        currentOperation,
+        ordinal,
+        stepOutcome.receipt ?? null,
+      );
+      const decodedPlans = new Map<SkillOps.SkillOperationId, Schema.Json>();
+      const verified = yield* observeOperation(worker, candidateOperation, observer, decodedPlans);
+      if (verified === null) {
+        return yield* finishOperation("repair-required", "postimage-mismatch");
+      }
+
+      const innerPlan = decodedPlans.get(opId);
+      let terminalStatus: SkillOps.SkillOperationFinishedStatus | null = null;
+      if (isLastStep) {
+        terminalStatus = "applied";
+      } else if (stopping) {
+        terminalStatus =
+          innerPlan !== undefined &&
+          observer?.isSafePartialPrefix?.(candidateOperation, nextCompletedSteps, innerPlan) ===
+            true
+            ? "partial"
+            : "repair-required";
+      }
+
       const finishReason = !isLastStep && stopping ? "stopped" : undefined;
       const rawFinishDetails =
         terminalStatus !== null
           ? buildFinishDetails?.(
-              reservedOperation,
+              candidateOperation,
               terminalStatus,
               nextCompletedSteps,
               finishReason,
@@ -528,9 +557,6 @@ const make = Effect.gen(function* () {
         ? yield* Effect.option(journal.prepareFinishDetails(rawFinishDetails))
         : null;
 
-      if (preparedReceipt !== null && Option.isNone(preparedReceipt)) {
-        return yield* finishOperation("repair-required", "invalid-receipt");
-      }
       if (preparedDetails !== null && Option.isNone(preparedDetails)) {
         return yield* finishOperation("repair-required", "invalid-finish-details");
       }
@@ -557,6 +583,7 @@ const make = Effect.gen(function* () {
         }
       });
       yield* Effect.catch(durable(settlementTransaction), handleTransactionFailure);
+      currentOperation = candidateOperation;
       completedSteps = nextCompletedSteps;
       if (terminalStatus !== null) {
         return asReservedResult(yield* findOperationByRequest(context.request));

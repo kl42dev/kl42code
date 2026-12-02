@@ -8,9 +8,11 @@ import {
   SkillOperationRequestId,
 } from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Worker from "./SkillMutationWorker.ts";
@@ -482,6 +484,209 @@ describe("skillSetup", () => {
           assert.strictEqual(createCalls, 1, `${scenarioName} must never resend`);
           assert.strictEqual(result.operation.status, expectedStatus, scenarioName);
         }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "keeps claims in repair-required when a marked Setup prefix drifts or a worker effect no longer maps to the reviewed names (R-55)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+        const registeredDestination = {
+          kind: "registered",
+          projectId: PRIMARY_PROJECT_ID,
+        } as const;
+
+        // 1. Marked forward prefix drifts before step 1 conflict: move .agents after step 0 marker commits -> repair-required, claims kept.
+        let driftedRepoPath = "";
+        const driftedPrefixFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapJournal: (base) => ({
+            ...base,
+            markStepDone: (opId, ordinal, receipt) =>
+              Effect.tap(base.markStepDone(opId, ordinal, receipt), () =>
+                Effect.sync(() => {
+                  if (ordinal === 0) {
+                    NodeFS.renameSync(
+                      `${driftedRepoPath}/.agents`,
+                      `${driftedRepoPath}/.agents-moved-after-marker`,
+                    );
+                  }
+                }),
+              ),
+          }),
+        });
+        driftedRepoPath = driftedPrefixFixture.repository;
+        const driftedPreview = yield* driftedPrefixFixture.setup.previewSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          destination: registeredDestination,
+          includeClaudeAlias: false,
+        });
+        assert.strictEqual(driftedPreview.status, "ready");
+        if (driftedPreview.status !== "ready") return;
+        const driftedResult = yield* driftedPrefixFixture.setup.applySetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: driftedPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r55-setup-drifted-prefix"),
+        });
+        assert.strictEqual(driftedResult.operation.status, "repair-required");
+        assert.strictEqual(driftedResult.operation.steps[0]?.state, "done");
+        assert.strictEqual(driftedResult.operation.steps[1]?.state, "pending");
+        assert.isTrue(
+          NodeFS.existsSync(
+            driftedPrefixFixture.path.join(
+              driftedPrefixFixture.repository,
+              ".agents-moved-after-marker",
+            ),
+          ),
+        );
+        // Root claim must remain held after repair-required.
+        const followUpPreview = yield* driftedPrefixFixture.setup.previewSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          destination: registeredDestination,
+          includeClaudeAlias: false,
+        });
+        assert.strictEqual(followUpPreview.status, "ready");
+        if (followUpPreview.status !== "ready") return;
+        const followUpError = yield* Effect.flip(
+          driftedPrefixFixture.setup.applySetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            reviewId: followUpPreview.reviewId,
+            requestId: SkillOperationRequestId.make("req-r55-setup-blocked-by-claim"),
+          }),
+        );
+        assert.strictEqual(followUpError.reason, "target-conflict");
+
+        // 2. Worker creates .agents, then .agents moves BEFORE step 0 marker -> step 0 stays pending, repair-required, claims kept.
+        let movedBeforeMarkerRepo = "";
+        const movedBeforeMarkerFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapWorker: (base) => ({
+            ...base,
+            createSetupParent: (proof, expected) =>
+              Effect.tap(base.createSetupParent(proof, expected), () =>
+                Effect.sync(() => {
+                  if (expected[0] === null) {
+                    NodeFS.renameSync(
+                      `${movedBeforeMarkerRepo}/.agents`,
+                      `${movedBeforeMarkerRepo}/.agents-moved-before-marker`,
+                    );
+                  }
+                }),
+              ),
+          }),
+        });
+        movedBeforeMarkerRepo = movedBeforeMarkerFixture.repository;
+        const beforeMarkerPreview = yield* movedBeforeMarkerFixture.setup.previewSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          destination: registeredDestination,
+          includeClaudeAlias: false,
+        });
+        assert.strictEqual(beforeMarkerPreview.status, "ready");
+        if (beforeMarkerPreview.status !== "ready") return;
+        const beforeMarkerResult = yield* movedBeforeMarkerFixture.setup.applySetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: beforeMarkerPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r55-setup-moved-before-marker"),
+        });
+        assert.strictEqual(beforeMarkerResult.operation.status, "repair-required");
+        assert.strictEqual(beforeMarkerResult.operation.steps[0]?.state, "pending");
+
+        // 3. Final Claude alias step succeeds in held renamed directory while reviewed .claude points to a decoy symlink -> NOT applied, step stays pending, repair-required, decoy untouched.
+        let swapRepo = "";
+        let decoyClaude = "";
+        const swappedAliasFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapWorker: (base) => ({
+            ...base,
+            createSetupClaudeAlias: (proof, expected, claudeParent) =>
+              Effect.tap(base.createSetupClaudeAlias(proof, expected, claudeParent), () =>
+                Effect.sync(() => {
+                  NodeFS.renameSync(`${swapRepo}/.claude`, `${swapRepo}/.held-claude`);
+                  NodeFS.symlinkSync(decoyClaude, `${swapRepo}/.claude`);
+                }),
+              ),
+          }),
+        });
+        swapRepo = swappedAliasFixture.repository;
+        decoyClaude = swappedAliasFixture.path.join(swappedAliasFixture.root, "decoy-claude");
+        NodeFS.mkdirSync(decoyClaude);
+        NodeFS.mkdirSync(swappedAliasFixture.path.join(swapRepo, ".agents", "skills"), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(swappedAliasFixture.path.join(swapRepo, ".claude"));
+        const swapPreview = yield* swappedAliasFixture.setup.previewSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          destination: registeredDestination,
+          includeClaudeAlias: true,
+        });
+        assert.strictEqual(swapPreview.status, "ready");
+        if (swapPreview.status !== "ready") return;
+        assert.deepStrictEqual(swapPreview.steps, ["create-claude-skills"]);
+        const swapResult = yield* swappedAliasFixture.setup.applySetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: swapPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r55-setup-swapped-claude"),
+        });
+        assert.strictEqual(swapResult.operation.status, "repair-required");
+        assert.strictEqual(swapResult.operation.steps[0]?.state, "pending");
+        assert.deepStrictEqual(NodeFS.readdirSync(decoyClaude), []);
+        assert.strictEqual(
+          NodeFS.readlinkSync(swappedAliasFixture.path.join(swapRepo, ".held-claude", "skills")),
+          "../.agents/skills",
+        );
+
+        // 4. Stop during step 0 with intact .agents settles partial (step 0 done, step 1 pending, claim released).
+        const step0Entered = Deferred.makeUnsafe<void>();
+        const releaseStep0 = Deferred.makeUnsafe<void>();
+        const stopIntactFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapWorker: (base) => ({
+            ...base,
+            createSetupParent: (proof, expected) =>
+              expected[0] === null
+                ? Deferred.succeed(step0Entered, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseStep0)),
+                    Effect.andThen(base.createSetupParent(proof, expected)),
+                  )
+                : base.createSetupParent(proof, expected),
+          }),
+        });
+        const stopPreview = yield* stopIntactFixture.setup.previewSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          destination: registeredDestination,
+          includeClaudeAlias: false,
+        });
+        assert.strictEqual(stopPreview.status, "ready");
+        if (stopPreview.status !== "ready") return;
+        const stopApplyFiber = yield* Effect.forkScoped(
+          stopIntactFixture.setup.applySetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            reviewId: stopPreview.reviewId,
+            requestId: SkillOperationRequestId.make("req-r55-setup-stop-intact"),
+          }),
+        );
+        yield* Deferred.await(step0Entered);
+        const stopExecutorFiber = yield* Effect.forkScoped(stopIntactFixture.executor.stop(), {
+          startImmediately: true,
+        });
+        yield* Deferred.succeed(releaseStep0, undefined);
+        yield* Fiber.join(stopExecutorFiber);
+        const stopResult = yield* Fiber.join(stopApplyFiber);
+        assert.strictEqual(stopResult.operation.status, "partial");
+        assert.strictEqual(stopResult.operation.steps[0]?.state, "done");
+        assert.strictEqual(stopResult.operation.steps[1]?.state, "pending");
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

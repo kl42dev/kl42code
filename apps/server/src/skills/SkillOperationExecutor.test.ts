@@ -17,6 +17,7 @@ import {
   SkillOperationRefusalReason,
   SkillOperationRequestId,
   SkillOperationTargetIdentity,
+  type SkillOperationId,
   type SkillOperationKind,
 } from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -370,7 +371,10 @@ const makeSimplePlan = (
   ],
   observer: {
     proveTargets: () => Effect.succeed([fakeProof()]),
-    observeSteps: () => Effect.succeed(["pre-0"]),
+    observeSteps: (operation) =>
+      Effect.succeed(
+        operation.steps.map((step) => (step.state === "done" ? step.postimage : step.preimage)),
+      ),
     buildFinishDetails: (_op, status, _done, reason) => ({
       version: 1,
       ...(reason ? { reason } : {}),
@@ -1415,6 +1419,7 @@ describe("SkillOperationExecutor", () => {
 
         const step0Entered = Deferred.makeUnsafe<void>();
         const releaseStep0 = yield* makeGate();
+        let step0Applied = false;
         let step1Calls = 0;
 
         const rev1 = yield* issueReview(h1.reviews);
@@ -1432,8 +1437,10 @@ describe("SkillOperationExecutor", () => {
                 makeSimplePlan({
                   observer: {
                     proveTargets: () => Effect.succeed([fakeProof()]),
-                    observeSteps: () => Effect.succeed(["pre-0", "pre-1"]),
-                    isSafePartialPrefix: (_op, done) => done === 1,
+                    observeSteps: () =>
+                      Effect.succeed([step0Applied ? "post-0" : "pre-0", "pre-1"]),
+                    isSafePartialPrefix: (operation, done) =>
+                      done === 1 && operation.steps[0]?.state === "done",
                   },
                   steps: [
                     {
@@ -1443,6 +1450,11 @@ describe("SkillOperationExecutor", () => {
                       run: () =>
                         Deferred.succeed(step0Entered, undefined).pipe(
                           Effect.andThen(Deferred.await(releaseStep0)),
+                          Effect.tap(() =>
+                            Effect.sync(() => {
+                              step0Applied = true;
+                            }),
+                          ),
                           Effect.as({ kind: "done" as const, receipt: absentReceipt }),
                         ),
                     },
@@ -4049,6 +4061,19 @@ describe("SkillOperationExecutor", () => {
               makeSimplePlan({
                 targetIdentity: observedTarget,
                 claims: [defaultClaim("observed-skill")],
+                observer: {
+                  proveTargets: () => Effect.succeed([proof]),
+                  observeSteps: (operation) =>
+                    worker
+                      .observe(proof)
+                      .pipe(
+                        Effect.map((img) =>
+                          img.kind === "absent"
+                            ? [operation.steps[0]?.state === "done" ? "post-0" : "pre-0"]
+                            : null,
+                        ),
+                      ),
+                },
                 steps: [
                   {
                     preimage: "pre-0",
@@ -4341,5 +4366,279 @@ describe("SkillOperationExecutor caller reads answer from what they read (R-59, 
         },
       );
     }).pipe(Effect.provide(runLayer)),
+  );
+});
+
+describe("SkillOperationExecutor unified live settlement (R-55)", () => {
+  it.effect(
+    "settles live conflicts, stops, and step effects with the same observation and slot proof as start-up recovery (R-55)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Changed prefix under conflict after step 0 marked done -> repair-required with claim kept.
+        let diskImages: ReadonlyArray<string | null> | null = ["pre-0", "pre-1"];
+        const driftedConflictHarness = yield* makeHarness();
+        yield* driftedConflictHarness.executor.classifyOnStart();
+        const driftedReview = yield* issueReview(driftedConflictHarness.reviews);
+        const driftedResult = yield* driftedConflictHarness.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: driftedReview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r55-drifted-conflict"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer: {
+                  proveTargets: () => Effect.succeed([fakeProof()]),
+                  observeSteps: () => Effect.succeed(diskImages),
+                  isSafePartialPrefix: (_operation, done) => done === 1,
+                },
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        diskImages = ["post-0", "pre-1"];
+                        return { kind: "done" as const, receipt: absentReceipt };
+                      }),
+                  },
+                  {
+                    preimage: "pre-1",
+                    postimage: "post-1",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        diskImages = ["drifted-0", "pre-1"];
+                        return { kind: "conflict" as const, reason: "changed" };
+                      }),
+                  },
+                ],
+              }),
+            ),
+        });
+        assert.strictEqual(driftedResult.operation.status, "repair-required");
+        assert.strictEqual(driftedResult.operation.steps[0]?.state, "done");
+        assert.strictEqual(driftedResult.operation.steps[1]?.state, "pending");
+        const blockedByRepairReview = yield* issueReview(driftedConflictHarness.reviews);
+        assert.strictEqual(
+          failReason(
+            yield* Effect.exit(
+              driftedConflictHarness.executor.execute({
+                session: ordinarySession(),
+                environmentId: ENV_ID,
+                reviewId: blockedByRepairReview.reviewId,
+                requestId: SkillOperationRequestId.make("req-r55-after-drifted"),
+                operationClass: "filesystem",
+                direction: "forward",
+                seal: () => Effect.succeed(makeSimplePlan()),
+              }),
+            ),
+          ),
+          "target-conflict",
+        );
+
+        // 2. Leftover slot under conflict after step 0 marked done -> repair-required with claim kept.
+        let leftoverImages: ReadonlyArray<string | null> = ["pre-0", "pre-1"];
+        let injectedLeftoverOpId: SkillOperationId | null = null;
+        const leftoverHarness = yield* makeHarness({
+          worker: {
+            dispatch: (job) => {
+              if (job.op === "listLeftovers") {
+                return Effect.succeed(
+                  injectedLeftoverOpId === null
+                    ? []
+                    : [{ operationId: injectedLeftoverOpId, kind: "stage" as const }],
+                );
+              }
+              return Effect.succeed({ kind: "absent" });
+            },
+          },
+        });
+        yield* leftoverHarness.executor.classifyOnStart();
+        const leftoverReview = yield* issueReview(leftoverHarness.reviews);
+        const leftoverResult = yield* leftoverHarness.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: leftoverReview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r55-leftover-conflict"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer: {
+                  proveTargets: () => Effect.succeed([fakeProof()]),
+                  observeSteps: () => Effect.succeed(leftoverImages),
+                  isSafePartialPrefix: (_operation, done) => done === 1,
+                },
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        leftoverImages = ["post-0", "pre-1"];
+                        return { kind: "done" as const, receipt: absentReceipt };
+                      }),
+                  },
+                  {
+                    preimage: "pre-1",
+                    postimage: "post-1",
+                    undo: null,
+                    run: (opId) =>
+                      Effect.sync(() => {
+                        injectedLeftoverOpId = opId;
+                        return { kind: "conflict" as const, reason: "leftover-present" };
+                      }),
+                  },
+                ],
+              }),
+            ),
+        });
+        assert.strictEqual(leftoverResult.operation.status, "repair-required");
+
+        // 3. Successful worker step whose postimage no longer maps to reviewed names -> NOT marked done, repair-required, claim kept.
+        const unmappedHarness = yield* makeHarness();
+        yield* unmappedHarness.executor.classifyOnStart();
+        const unmappedReview = yield* issueReview(unmappedHarness.reviews);
+        const unmappedResult = yield* unmappedHarness.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: unmappedReview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r55-unmapped-effect"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer: {
+                  proveTargets: () => Effect.succeed([fakeProof()]),
+                  observeSteps: () => Effect.succeed(["wrong-reviewed-name"]),
+                },
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () => Effect.succeed({ kind: "done" as const, receipt: absentReceipt }),
+                  },
+                ],
+              }),
+            ),
+        });
+        assert.strictEqual(unmappedResult.operation.status, "repair-required");
+        assert.strictEqual(unmappedResult.operation.steps[0]?.state, "pending");
+
+        // 4. Uncertain observation during stop after step 0 -> repair-required (claims kept), NOT partial.
+        const stopUncertainHarness = yield* makeHarness();
+        yield* stopUncertainHarness.executor.classifyOnStart();
+        const step0Entered = Deferred.makeUnsafe<void>();
+        const releaseStep0 = yield* makeGate();
+        const stopUncertainReview = yield* issueReview(stopUncertainHarness.reviews);
+        const stopExecFiber = yield* Effect.forkScoped(
+          stopUncertainHarness.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: stopUncertainReview.reviewId,
+            requestId: SkillOperationRequestId.make("req-r55-stop-uncertain"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  observer: {
+                    proveTargets: () => Effect.succeed([fakeProof()]),
+                    observeSteps: () => Effect.succeed(null),
+                    isSafePartialPrefix: (_operation, done) => done === 1,
+                  },
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () =>
+                        Deferred.succeed(step0Entered, undefined).pipe(
+                          Effect.andThen(Deferred.await(releaseStep0)),
+                          Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                        ),
+                    },
+                    {
+                      preimage: "pre-1",
+                      postimage: "post-1",
+                      undo: null,
+                      run: () => Effect.succeed({ kind: "done" as const, receipt: absentReceipt }),
+                    },
+                  ],
+                }),
+              ),
+          }),
+        );
+        yield* Deferred.await(step0Entered);
+        const stopFiber = yield* Effect.forkScoped(stopUncertainHarness.executor.stop(), {
+          startImmediately: true,
+        });
+        yield* Deferred.succeed(releaseStep0, undefined);
+        yield* Fiber.join(stopFiber);
+        const stopResult = yield* Fiber.join(stopExecFiber);
+        assert.strictEqual(stopResult.operation.status, "repair-required");
+        assert.strictEqual(stopResult.operation.steps[0]?.state, "pending");
+
+        // 5. Verified cumulative prefix under conflict -> settles partial with live receipts passed and claims released.
+        let cleanImages: ReadonlyArray<string | null> = ["pre-0", "pre-1"];
+        let sawLiveDoneReceipt = false;
+        const cleanPartialHarness = yield* makeHarness();
+        yield* cleanPartialHarness.executor.classifyOnStart();
+        const cleanReview = yield* issueReview(cleanPartialHarness.reviews);
+        const cleanResult = yield* cleanPartialHarness.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: cleanReview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r55-clean-partial"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer: {
+                  proveTargets: () => Effect.succeed([fakeProof()]),
+                  observeSteps: () => Effect.succeed(cleanImages),
+                  isSafePartialPrefix: (operation, done) => {
+                    sawLiveDoneReceipt =
+                      done === 1 &&
+                      operation.steps[0]?.state === "done" &&
+                      operation.steps[0]?.receipt !== null;
+                    return sawLiveDoneReceipt;
+                  },
+                },
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        cleanImages = ["post-0", "pre-1"];
+                        return { kind: "done" as const, receipt: absentReceipt };
+                      }),
+                  },
+                  {
+                    preimage: "pre-1",
+                    postimage: "post-1",
+                    undo: null,
+                    run: () => Effect.succeed({ kind: "conflict" as const, reason: "blocked" }),
+                  },
+                ],
+              }),
+            ),
+        });
+        assert.isTrue(sawLiveDoneReceipt);
+        assert.strictEqual(cleanResult.operation.status, "partial");
+        assert.strictEqual(cleanResult.operation.steps[0]?.state, "done");
+        assert.strictEqual(cleanResult.operation.steps[1]?.state, "pending");
+      }).pipe(Effect.provide(runLayer)),
   );
 });

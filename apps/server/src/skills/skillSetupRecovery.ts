@@ -928,7 +928,16 @@ export function createSetupObserver(
       if (completedSteps <= 0 || completedSteps >= operation.steps.length) {
         return false;
       }
-      return Option.isSome(decodeSetupPersistedPlan(rawInnerPlan));
+      const planOption = decodeSetupPersistedPlan(rawInnerPlan);
+      if (Option.isNone(planOption)) {
+        return false;
+      }
+      const plan = planOption.value;
+      const interpreted =
+        plan.mode === "forward"
+          ? interpretForwardReceiptPrefix(operation, plan)
+          : interpretUndoReceiptPrefix(operation, plan);
+      return interpreted !== null && interpreted.doneCount === completedSteps;
     },
 
     buildFinishDetails: (_operation, status, _completedSteps, reason) => {

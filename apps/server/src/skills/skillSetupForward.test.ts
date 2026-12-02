@@ -387,7 +387,7 @@ describe("skillSetupForward", () => {
           readonly setupCommittedAlias: boolean;
           readonly triggerPoint: "after-reserve" | "after-step-0";
           readonly drift: (repository: string) => void;
-          readonly expectedStatus: "conflict" | "partial";
+          readonly expectedStatus: "conflict" | "partial" | "repair-required";
           readonly expectAgentsCreated: boolean;
         };
 
@@ -420,7 +420,8 @@ describe("skillSetupForward", () => {
               NodeFS.unlinkSync(`${repository}/.claude/skills`);
               NodeFS.symlinkSync("../.agents/skills", `${repository}/.claude/skills`);
             },
-            expectedStatus: "partial",
+            // Disk identity of the reviewed tracked alias drifted, so R-55 keeps claims in repair-required.
+            expectedStatus: "repair-required",
             expectAgentsCreated: true,
           },
           {

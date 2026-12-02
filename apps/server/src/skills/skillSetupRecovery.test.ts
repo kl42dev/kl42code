@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
 import { sha256Digest } from "../library/libraryRevision.ts";
+import type * as Target from "./SkillMutationTarget.ts";
 import type * as Tree from "./SkillMutationTree.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import type * as Journal from "./SkillOperationJournal.ts";
@@ -28,6 +29,7 @@ import {
 } from "./skillSetup.fixture.ts";
 import {
   CLAUDE_TARGET_DIGEST,
+  createSetupObserver,
   forwardStepImages,
   interpretForwardReceiptPrefix,
   interpretUndoReceiptPrefix,
@@ -375,6 +377,35 @@ describe("skillSetupRecovery", () => {
         assert.lengthOf(result!.remainingSteps, 4 - testCase.expectedDone, testCase.name);
       }
     }
+
+    // isSafePartialPrefix rejects stale reservation rows and malformed receipts through the same interpreter.
+    const observer = createSetupObserver(
+      {} as Target.SkillMutationTarget["Service"],
+      {} as Worker.SkillMutationWorker["Service"],
+    );
+    assert.isTrue(
+      observer.isSafePartialPrefix?.(makeSyntheticForwardOperation(1), 1, FORWARD_PLAN),
+    );
+    assert.isFalse(
+      observer.isSafePartialPrefix?.(makeSyntheticForwardOperation(0), 1, FORWARD_PLAN),
+    );
+    assert.isFalse(
+      observer.isSafePartialPrefix?.(
+        makeSyntheticForwardOperation(1, {
+          ordinal: 0,
+          receipt: {
+            version: 1,
+            kind: "setup",
+            parents: [AGENTS_ID, AGENTS_SKILLS_ID],
+            alias: null,
+          },
+        }),
+        1,
+        FORWARD_PLAN,
+      ),
+    );
+    assert.isTrue(observer.isSafePartialPrefix?.(makeSyntheticUndoOperation(2), 2, UNDO_PLAN));
+    assert.isFalse(observer.isSafePartialPrefix?.(makeSyntheticUndoOperation(0), 2, UNDO_PLAN));
   });
 
   it("table-tests exact step-image observation for forward and undo prefixes without facade fixtures", () => {
