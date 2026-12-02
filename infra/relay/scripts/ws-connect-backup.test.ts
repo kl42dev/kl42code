@@ -986,6 +986,43 @@ if (available.length > 0) {
           expect(publicAccess.status).toBe(1);
           expect(publicAccess.stderr).toContain("CONNECT on the quarantine database from PUBLIC");
           sql("postgres", `REVOKE CONNECT ON DATABASE ${restoredDatabase} FROM PUBLIC`);
+          makeKey(targetKey);
+          const originalSigner = NodeFS.readFileSync(targetKey);
+          const oldHabit = command(
+            backupScript,
+            ["restore", archive, ...decryption, "--purge-sessions"],
+            {
+              ...environment,
+              WS_CONNECT_DATABASE_URL: databaseUrl(restoredDatabase),
+              WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: targetKey,
+            },
+          );
+          expect(oldHabit.status).toBe(1);
+          expect(oldHabit.stderr).toBe(
+            "Set WS_CONNECT_RESTORE_DATABASE_URL to an explicit PostgreSQL URL.\n" +
+              "The target signing key was left untouched.\n",
+          );
+          expect(sql(restoredDatabase, "SELECT to_regnamespace('drizzle') IS NULL")).toBe("t");
+          expect(NodeFS.readFileSync(targetKey).equals(originalSigner)).toBe(true);
+
+          sql(
+            restoredDatabase,
+            `
+            CREATE TABLE public.quarantine_probe (value text);
+            INSERT INTO public.quarantine_probe VALUES ('retained');
+          `,
+          );
+          const nonempty = restore(targetEnv, "--force");
+          expect(nonempty.status).toBe(1);
+          expect(nonempty.stderr).toContain("The quarantine database already contains objects.");
+          expect(sql(restoredDatabase, "SELECT value FROM public.quarantine_probe")).toBe(
+            "retained",
+          );
+          expect(sql(restoredDatabase, "SELECT to_regnamespace('drizzle') IS NULL")).toBe("t");
+          expect(NodeFS.readFileSync(targetKey).equals(originalSigner)).toBe(true);
+          sql(restoredDatabase, "DROP TABLE public.quarantine_probe");
+          NodeFS.unlinkSync(targetKey);
+
           const group = `quarantine_acl_${NodeCrypto.randomBytes(6).toString("hex")}`;
           const login = `${group}_login`;
           fixture.sqlAs(

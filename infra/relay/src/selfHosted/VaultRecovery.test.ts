@@ -48,7 +48,8 @@ const readRestoredAuthority = Effect.fn("VaultRecoveryFixture.read")(function* (
   const { $client: sql } = yield* RelayDb.RelayDb;
   const [authority] = yield* sql`
     SELECT lifecycle, authority_mode, restore_incarnation, admitted_incarnation, recovered_incarnation,
-      auth_epoch::int, (SELECT count(*)::int FROM ws_connect_sessions) AS sessions,
+      active_kek_id, kek_generation::text, auth_epoch::int,
+      (SELECT count(*)::int FROM ws_connect_sessions) AS sessions,
       (SELECT count(*)::int FROM ws_connect_invitations) AS invitations,
       (SELECT count(*)::int FROM ws_vault_recovery_receipts) AS receipts
     FROM ws_vault_state CROSS JOIN ws_vault_accounts
@@ -64,16 +65,35 @@ const layer =
     ? layerTestDatabase
     : layerNativeTeamDatabase;
 
-it.effect(
-  "commits recovery, authority reset, credential purge and the fixed installation audit together",
-  () =>
+it.effect.each([
+  { lifecycle: "unprovisioned", mode: "disabled", provisioned: false },
+  { lifecycle: "ready", mode: "disabled", provisioned: true },
+  { lifecycle: "ready", mode: "exception", provisioned: true },
+  { lifecycle: "recovery", mode: "disabled", provisioned: true },
+] as const)(
+  "commits the recovery fence from $lifecycle/$mode",
+  ({ lifecycle, mode, provisioned }) =>
     Effect.gen(function* () {
       const sql = yield* seedRestoredAuthority();
+      const keyId = provisioned ? "00000000-0000-4000-a000-000000000024" : null;
+      const generation = provisioned ? 1 : 0;
+      if (keyId !== null) {
+        yield* sql`
+          INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+          VALUES (${keyId}, decode(repeat('00', 12), 'hex'), decode(repeat('00', 48), 'hex'))
+        `;
+      }
+      yield* sql`
+        UPDATE ws_vault_state SET lifecycle = ${lifecycle}, authority_mode = ${mode},
+          active_kek_id = ${keyId}, kek_generation = ${generation}
+      `;
       yield* VaultRecovery.fenceRestoredAuthority();
       const { authority, events } = yield* readRestoredAuthority();
       expect(authority).toMatchObject({
         lifecycle: "recovery",
         authority_mode: "disabled",
+        active_kek_id: keyId,
+        kek_generation: String(generation),
         admitted_incarnation: null,
         recovered_incarnation: null,
         auth_epoch: 13,
