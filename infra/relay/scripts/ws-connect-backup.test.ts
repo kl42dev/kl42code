@@ -410,57 +410,91 @@ if [ "$1" = --decrypt ]; then : > "${marker}"; fi
   },
 );
 
-it.for(["relative path", "missing parent", "unwritable parent"] as const)(
-  "rejects a restore key path with a $0 before decrypting",
-  (kind, context) => {
-    if (kind === "unwritable parent" && process.getuid?.() === 0) {
-      return context.skip("A privileged process can write the test directory.");
-    }
-    const directory = NodeFS.mkdtempSync(
-      NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "ws-connect-key-path-"),
-    );
-    try {
-      for (const name of ["archive", "identity"])
-        NodeFS.writeFileSync(NodePath.join(directory, name), "");
-      for (const name of ["pg_restore", "psql"]) {
-        NodeFS.writeFileSync(NodePath.join(directory, name), "#!/bin/sh\nexit 1\n", {
-          mode: 0o700,
-        });
-      }
-      const marker = NodePath.join(directory, "age-called");
+it.for([
+  "relative path",
+  "missing parent",
+  "unwritable parent",
+  "Vault key directory",
+  "0755 directory",
+  "symlink directory",
+] as const)("rejects a restore key path with a $0 before decrypting", (kind, context) => {
+  if (kind === "unwritable parent" && process.getuid?.() === 0) {
+    return context.skip("A privileged process can write the test directory.");
+  }
+  const directory = NodeFS.mkdtempSync(
+    NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "ws-connect-key-path-"),
+  );
+  try {
+    for (const name of ["archive", "identity"])
+      NodeFS.writeFileSync(NodePath.join(directory, name), "");
+    for (const program of ["pg_restore", "psql"]) {
       NodeFS.writeFileSync(
-        NodePath.join(directory, "age"),
-        `#!/bin/sh\n: > "${marker}"\nexit 1\n`,
+        NodePath.join(directory, program),
+        `#!/bin/sh
+if [ "$1" = --version ]; then printf '%s (PostgreSQL) 18.6\n' "${program}"; else cat >/dev/null; printf '18\n'; fi
+`,
         { mode: 0o700 },
       );
-      const parent = NodePath.join(directory, "key-parent");
-      if (kind === "unwritable parent") NodeFS.mkdirSync(parent, { mode: 0o500 });
-      const result = command(
-        backupScript,
-        [
-          "restore",
-          NodePath.join(directory, "archive"),
-          "--identity-file",
-          NodePath.join(directory, "identity"),
-        ],
-        {
-          ...fixtureEnv,
-          PATH: `${directory}${NodePath.delimiter}${fixtureEnv.PATH}`,
-          TMPDIR: directory,
-          WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE:
-            kind === "relative path" ? "key.pem" : NodePath.join(parent, "key.pem"),
-        },
-      );
-      expect(result.status).toBe(1);
-      expect(NodeFS.existsSync(marker), result.stderr).toBe(false);
-      expect(result.stderr).toContain(
-        kind === "relative path" ? "to an absolute path" : "directory must exist and be writable",
-      );
-    } finally {
-      NodeFS.rmSync(directory, { recursive: true, force: true });
     }
-  },
-);
+    const marker = NodePath.join(directory, "age-called");
+    NodeFS.writeFileSync(NodePath.join(directory, "age"), `#!/bin/sh\n: > "${marker}"\nexit 1\n`, {
+      mode: 0o700,
+    });
+    const parent = NodePath.join(directory, "key-parent");
+    const validParent = NodePath.join(directory, "private-parent");
+    let signerParent = parent;
+    const unsafePlacement =
+      kind === "Vault key directory" || kind === "0755 directory" || kind === "symlink directory";
+    if (kind === "unwritable parent") NodeFS.mkdirSync(parent, { mode: 0o500 });
+    if (unsafePlacement) {
+      NodeFS.mkdirSync(validParent, { mode: 0o700 });
+      if (kind === "symlink directory") NodeFS.symlinkSync(validParent, parent);
+      else if (kind === "0755 directory") NodeFS.mkdirSync(parent, { mode: 0o755 });
+      else signerParent = validParent;
+      const workMarker = NodePath.join(directory, "work-called");
+      NodeFS.writeFileSync(
+        NodePath.join(directory, "node"),
+        `#!/bin/sh
+if [ "$2" = make-work ]; then : > "${workMarker}"; fi
+exec "${process.execPath}" "$@"
+`,
+        { mode: 0o700 },
+      );
+    }
+    const result = command(
+      backupScript,
+      [
+        "restore",
+        NodePath.join(directory, "archive"),
+        "--identity-file",
+        NodePath.join(directory, "identity"),
+      ],
+      {
+        ...fixtureEnv,
+        PATH: `${directory}${NodePath.delimiter}${fixtureEnv.PATH}`,
+        TMPDIR: directory,
+        WS_CONNECT_RESTORE_DATABASE_URL: "postgresql://relay_fixture@127.0.0.1/fixture",
+        WS_CONNECT_VAULT_KEY_FILE:
+          kind === "Vault key directory" ? NodePath.join(validParent, "ring.json") : undefined,
+        WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE:
+          kind === "relative path" ? "key.pem" : NodePath.join(signerParent, "key.pem"),
+      },
+    );
+    expect(result.status).toBe(1);
+    expect(NodeFS.existsSync(marker), result.stderr).toBe(false);
+    if (unsafePlacement) {
+      expect(NodeFS.existsSync(NodePath.join(directory, "work-called"))).toBe(false);
+      expect(NodeFS.readdirSync(signerParent)).toEqual([]);
+      expect(result.stderr).toContain("private, owned 0700 quarantine directory");
+      return;
+    }
+    expect(result.stderr).toContain(
+      kind === "relative path" ? "to an absolute path" : "directory must exist and be writable",
+    );
+  } finally {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 it("cleans private backup staging when only the script receives SIGTERM", async (context) => {
   const directory = NodeFS.mkdtempSync(
@@ -1782,8 +1816,17 @@ if (recipientCase !== undefined) {
           ).toBe(true);
         }
         expect(NodeFS.readdirSync(scratch)).toEqual([]);
-        expect(NodeFS.readdirSync(NodePath.dirname(targetKey))).toEqual(
+        const signerDirectory = NodePath.dirname(targetKey);
+        const entries = NodeFS.readdirSync(signerDirectory);
+        const staging = entries.find((entry) => entry.startsWith(".vault-key-"));
+        expect(entries.filter((entry) => entry !== staging)).toEqual(
           cut === "after" ? ["restored.pem"] : [],
+        );
+        expect(staging).toBeDefined();
+        const stagedDirectory = NodePath.join(signerDirectory, staging!);
+        expect(NodeFS.statSync(stagedDirectory).mode & 0o777).toBe(0o700);
+        expect(NodeFS.statSync(NodePath.join(stagedDirectory, "artifact")).mode & 0o777).toBe(
+          0o600,
         );
       }),
   );

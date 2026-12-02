@@ -22,6 +22,7 @@ import {
   assertVaultStagingTarget,
   captureVaultFileTarget,
   isVaultKeyId,
+  publishVaultFile,
 } from "../src/selfHosted/vaultKeyFiles.ts";
 
 const relayRoot = NodeURL.fileURLToPath(new URL("../", import.meta.url));
@@ -807,7 +808,7 @@ async function runMaintenance(action: "migrate" | "restore-fence", target: Conne
   );
 }
 
-function signingKeyTarget(force: boolean) {
+async function signingKeyTarget(force: boolean) {
   const path = process.env[keyVariable] ?? "";
   requireBackup(NodePath.isAbsolute(path), `Set ${keyVariable} to an absolute path.`);
   try {
@@ -817,6 +818,11 @@ function signingKeyTarget(force: boolean) {
       !target.file || force,
       "The signing key already exists. Use --force to replace it.",
     );
+    await requireLocalDirectory(
+      target.directory,
+      "Use a local filesystem for the quarantine signer.",
+    );
+    assertVaultFileTarget(target);
     return target;
   } catch (error) {
     if (error instanceof BackupError) throw error;
@@ -826,7 +832,7 @@ function signingKeyTarget(force: boolean) {
   }
 }
 
-async function restore(directory: string, stagedKey: string, force: boolean) {
+async function restore(directory: string, force: boolean) {
   const retry = "Keep the quarantine offline and retry with a fresh empty database.";
   let imported = false;
   let fenced = false;
@@ -846,15 +852,8 @@ async function restore(directory: string, stagedKey: string, force: boolean) {
       sourceMajor === undefined || sourceMajor === restoreMajor,
       "Restore to the archive's PostgreSQL server major version.",
     );
-    const keyTarget = signingKeyTarget(force);
-    const staging = captureVaultFileTarget(stagedKey);
-    requireBackup(
-      staging.file === undefined && NodePath.dirname(staging.directory) === keyTarget.directory,
-      "Use an empty private signing key staging directory beside the quarantine key.",
-    );
+    const keyTarget = await signingKeyTarget(force);
     const signer = readSigningKey(NodePath.join(directory, "signing-key.pem"));
-    NodeFS.writeFileSync(stagedKey, signer, { flag: "wx", mode: 0o600, flush: true });
-    const stagedSigner = captureVaultFileTarget(stagedKey);
 
     await importDump(dump, target, env);
     imported = true;
@@ -891,19 +890,7 @@ async function restore(directory: string, stagedKey: string, force: boolean) {
     fenced = true;
 
     requireBackup(!interrupted, "Restore interrupted.");
-    assertVaultFileTarget(keyTarget);
-    assertVaultFileTarget(stagedSigner);
-    if (keyTarget.file) NodeFS.renameSync(stagedKey, keyTarget.path);
-    else NodeFS.linkSync(stagedKey, keyTarget.path);
-    const parent = NodeFS.openSync(
-      keyTarget.directory,
-      NodeFS.constants.O_RDONLY | NodeFS.constants.O_DIRECTORY,
-    );
-    try {
-      NodeFS.fsyncSync(parent);
-    } finally {
-      NodeFS.closeSync(parent);
-    }
+    publishVaultFile(keyTarget, signer, force);
     process.stdout.write(
       "Restored WS Connect backup into quarantine. Keep it offline in recovery.\n",
     );
@@ -924,6 +911,11 @@ async function restore(directory: string, stagedKey: string, force: boolean) {
   }
 }
 
+async function requireLocalDirectory(directory: string, failure: string) {
+  const listing = await run("df", ["-P", "-l", "--", directory], failure);
+  requireBackup(listing.split("\n").length === 2, failure);
+}
+
 async function makePlaintextWork(parent: string) {
   const invalid =
     "Use a local temporary parent that is nonsymlink and either owned mode 0700 or root-owned sticky mode 1777.";
@@ -939,7 +931,7 @@ async function makePlaintextWork(parent: string) {
       invalid,
     );
     const canonical = NodeFS.realpathSync(requested);
-    const filesystem = await run("df", ["-P", "-l", "--", canonical], invalid);
+    await requireLocalDirectory(canonical, invalid);
     const sameParent = () => {
       const current = NodeFS.lstatSync(canonical);
       return (
@@ -950,7 +942,7 @@ async function makePlaintextWork(parent: string) {
         current.mode === original.mode
       );
     };
-    requireBackup(filesystem.split("\n").length === 2 && sameParent(), invalid);
+    requireBackup(sameParent(), invalid);
     const work = NodeFS.mkdtempSync(NodePath.join(canonical, "ws-connect-backup."));
     const info = NodeFS.lstatSync(work);
     requireBackup(
@@ -979,7 +971,7 @@ if (import.meta.main) {
       for (const child of activeChildren) child.kill();
     });
   }
-  const [action, directory, path, force] = process.argv.slice(2);
+  const [action, directory, path] = process.argv.slice(2);
   try {
     requireBackup(directory, "Missing backup directory.");
     switch (action) {
@@ -1002,9 +994,11 @@ if (import.meta.main) {
       case "verify":
         await verifyArchive(directory, true);
         break;
+      case "check-signer":
+        await signingKeyTarget(directory === "true");
+        break;
       case "restore":
-        requireBackup(path, "Missing restore staging path.");
-        await restore(directory, path, force === "true");
+        await restore(directory, path === "true");
         break;
       case "publish":
         requireBackup(path, "Missing archive output path.");
@@ -1029,7 +1023,7 @@ if (import.meta.main) {
         : "Could not read or write the backup files.";
     if (!interrupted) {
       process.stderr.write(message + "\n");
-      if (action === "check-postgres" && directory === "restore") {
+      if (action === "check-signer" || (action === "check-postgres" && directory === "restore")) {
         process.stderr.write("The target signing key was left untouched.\n");
       }
       process.exitCode = 1;

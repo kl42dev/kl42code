@@ -161,6 +161,9 @@ backup_command() {
       export WS_CONNECT_RESTORE_DATABASE_URL WS_CONNECT_DATABASE_URL
       export WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE WS_CONNECT_VAULT_KEY_FILE
       ;;
+    check-signer)
+      export WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE WS_CONNECT_VAULT_KEY_FILE
+      ;;
     check-postgres)
       if [[ "$2" == backup ]]; then
         export WS_CONNECT_BACKUP_DATABASE_URL
@@ -215,6 +218,9 @@ if [[ "$operation" == restore ]]; then
 fi
 if [[ "$operation" != verify ]]; then
   backup_helper check-postgres "$operation"
+fi
+if [[ "$operation" == restore ]]; then
+  backup_helper check-signer "$force"
 fi
 work=$(backup_command make-work "$tmp_root")
 [[ -n "$work" ]] || die "Could not create a private temporary work directory."
@@ -329,9 +335,7 @@ case "$operation" in
     printf '%s\n' "Verified WS Connect backup."
     ;;
   restore)
-    stage=$(mktemp -d "$key_parent/.ws-connect-key.XXXXXXXX") ||
-      die "Could not create a private signing key staging directory."
     decrypt_and_check_members
-    backup_helper restore "$work" "$stage/signing-key.pem" "$force"
+    backup_helper restore "$work" "$force"
     ;;
 esac
