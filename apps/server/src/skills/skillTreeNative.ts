@@ -270,6 +270,38 @@ export function openSkillTreeNative(
       mkdir: (fd: number, name: string, mode = 0o700) => {
         call("mkdirat", [I32, String, I32], [fd, leaf(name), mode]);
       },
+      link: (from: number, source: string, to: number, target: string) => {
+        call("linkat", [I32, String, I32, String, I32], [from, leaf(source), to, leaf(target), 0]);
+      },
+      isLocalStoreVolume: (fd: number) => {
+        const raw = Buffer.alloc(darwin ? 4096 : 256);
+        call(
+          darwin && architecture === "x64" ? "fstatfs$INODE64" : "fstatfs",
+          [I32, U8Array],
+          [fd, raw],
+        );
+        if (darwin) {
+          const local = (raw.readUInt32LE(64) & 0x1000) !== 0;
+          const type = raw.subarray(72, 88).toString("ascii").split("\0")[0];
+          return local && (type === "apfs" || type === "hfs");
+        }
+        return [
+          0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0xf2f52010, 0x01021994, 0x794c7630,
+        ].includes(raw.readUInt32LE(0));
+      },
+      setModifiedTime: (fd: number, nanoseconds: bigint) => {
+        const timestamp = Buffer.alloc(32);
+        const seconds = nanoseconds / 1_000_000_000n;
+        const remainder = nanoseconds % 1_000_000_000n;
+        for (const offset of [0, 16]) {
+          timestamp.writeBigInt64LE(remainder < 0n ? seconds - 1n : seconds, offset);
+          timestamp.writeBigInt64LE(
+            remainder < 0n ? remainder + 1_000_000_000n : remainder,
+            offset + 8,
+          );
+        }
+        call("futimens", [I32, U8Array], [fd, timestamp]);
+      },
       symlink: (literal: string, fd: number, name: string) => {
         if (
           Buffer.byteLength(literal) >= 4096 ||

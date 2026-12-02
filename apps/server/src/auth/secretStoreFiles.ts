@@ -1,0 +1,401 @@
+// @effect-diagnostics nodeBuiltinImport:off - POSIX descriptor checks, reads and writes for the local store protocol.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import * as Schema from "effect/Schema";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+
+import {
+  openSkillTreeNative,
+  type SkillTreeNative,
+  type SkillTreeStat,
+} from "../skills/skillTreeNative.ts";
+import { ensureProtectedDirectoryAt, isProtectedDirectoryError } from "./protectedDirectory.ts";
+import type { RecordSource } from "./SecretStoreFormat.ts";
+
+export const SecretStoreFileIdentity = Schema.Struct({
+  device: Schema.String,
+  inode: Schema.String,
+});
+export type SecretStoreFileIdentity = typeof SecretStoreFileIdentity.Type;
+
+export class SecretStoreDiskError extends Schema.TaggedError<SecretStoreDiskError>()(
+  "SecretStoreDiskError",
+  {
+    reason: Schema.Literals([
+      "already_exists",
+      "identity_mismatch",
+      "unsafe_home",
+      "unsafe_image",
+      "unsupported_filesystem",
+      "unexpected_artifact",
+    ]),
+  },
+) {
+  override get message(): string {
+    return `The secret store disk check failed (${this.reason}).`;
+  }
+}
+
+export const isSecretStoreDiskError = Schema.is(SecretStoreDiskError);
+
+export type StoreBoundary = (boundary: string) => void;
+
+const identityOf = (entry: Pick<SkillTreeStat, "dev" | "ino">): SecretStoreFileIdentity => ({
+  device: entry.dev.toString(),
+  inode: entry.ino.toString(),
+});
+
+export const sameIdentity = (
+  left: SecretStoreFileIdentity,
+  right: SecretStoreFileIdentity,
+): boolean => left.device === right.device && left.inode === right.inode;
+
+const sameInode = (
+  left: Pick<SkillTreeStat, "dev" | "ino">,
+  right: Pick<SkillTreeStat, "dev" | "ino">,
+) => left.dev === right.dev && left.ino === right.ino;
+
+const owned = (stat: NodeFS.BigIntStats) => {
+  const uid = process.geteuid?.();
+  return uid !== undefined && stat.uid === BigInt(uid);
+};
+
+type AttachedEntry = { readonly parent: StoreDirectory; readonly name: string };
+type PrivateMode = "private" | "trusted";
+
+export class StoreDirectory implements Disposable {
+  readonly stat: NodeFS.BigIntStats;
+  readonly native: SkillTreeNative;
+  readonly fd: number;
+  readonly location: AttachedEntry | { readonly absolutePath: string };
+
+  constructor(
+    native: SkillTreeNative,
+    fd: number,
+    location: AttachedEntry | { readonly absolutePath: string },
+    expected: Pick<SkillTreeStat, "dev" | "ino">,
+    mode: PrivateMode,
+  ) {
+    this.native = native;
+    this.fd = fd;
+    this.location = location;
+    try {
+      this.stat = NodeFS.fstatSync(fd, { bigint: true });
+      if (
+        !this.stat.isDirectory() ||
+        !owned(this.stat) ||
+        !sameInode(this.stat, expected) ||
+        (mode === "private"
+          ? (this.stat.mode & 0o7777n) !== 0o700n
+          : (this.stat.mode & 0o022n) !== 0n)
+      ) {
+        throw new SecretStoreDiskError({ reason: "unsafe_image" });
+      }
+      this.assertAttached();
+    } catch (error) {
+      native.close(fd);
+      throw error;
+    }
+  }
+
+  get identity() {
+    return identityOf(this.stat);
+  }
+
+  assertAttached() {
+    let entry;
+    if ("parent" in this.location) {
+      const { parent, name } = this.location;
+      parent.assertAttached();
+      entry = this.native.statAt(parent.fd, name);
+    } else {
+      entry = NodeFS.lstatSync(this.location.absolutePath, { bigint: true, throwIfNoEntry: false });
+    }
+    const current = NodeFS.fstatSync(this.fd, { bigint: true });
+    if (
+      entry == null ||
+      !sameInode(entry, this.stat) ||
+      current.mode !== this.stat.mode ||
+      !owned(current)
+    ) {
+      throw new SecretStoreDiskError({ reason: "identity_mismatch" });
+    }
+  }
+
+  names() {
+    this.assertAttached();
+    return [...this.native.names(this.fd)];
+  }
+
+  statAt(name: string) {
+    this.assertAttached();
+    return this.native.statAt(this.fd, name);
+  }
+
+  requireExactName(name: string) {
+    if (![...this.native.names(this.fd, { asciiOnly: true })].includes(name)) {
+      throw new SecretStoreDiskError({ reason: "unexpected_artifact" });
+    }
+  }
+
+  directory(name: string, mode: PrivateMode = "private", create = false) {
+    const stat = this.statAt(name);
+    if (stat === null && !create) return undefined;
+    if (stat !== null) {
+      this.requireExactName(name);
+      if (stat.kind !== "directory" || stat.dev !== this.stat.dev) {
+        throw new SecretStoreDiskError({ reason: "unsafe_image" });
+      }
+    }
+    const location = { parent: this, name };
+    if (stat !== null) {
+      return new StoreDirectory(
+        this.native,
+        this.native.openDirectory(this.fd, name),
+        location,
+        stat,
+        mode,
+      );
+    }
+    let fd: number;
+    try {
+      fd = ensureProtectedDirectoryAt(this.native, this.fd, name);
+    } catch (cause) {
+      if (isProtectedDirectoryError(cause))
+        throw new SecretStoreDiskError({ reason: "unsafe_image" });
+      throw cause;
+    }
+    const created = this.native.stat(fd);
+    return new StoreDirectory(this.native, fd, location, created, "private");
+  }
+
+  file(name: string, expected: SkillTreeStat, mode: PrivateMode = "private", links: number = 1) {
+    if (expected.kind !== "file" || expected.dev !== this.stat.dev) {
+      throw new SecretStoreDiskError({ reason: "unsafe_image" });
+    }
+    return new StoreFile(this, name, this.native.openFile(this.fd, name), expected, mode, links);
+  }
+
+  createFile(name: string) {
+    this.assertAttached();
+    const fd = this.native.create(this.fd, name, 0o600);
+    let created: SkillTreeStat;
+    try {
+      this.native.chmod(fd, 0o600);
+      created = this.native.stat(fd);
+    } catch (error) {
+      this.native.close(fd);
+      throw error;
+    }
+    return new StoreFile(this, name, fd, created, "private", 1);
+  }
+
+  sync(boundary: string, fault: StoreBoundary) {
+    this.assertAttached();
+    syncStoreDescriptor(this.native, this.fd, boundary, fault);
+  }
+
+  [Symbol.dispose]() {
+    this.native.close(this.fd);
+  }
+}
+
+export class StoreFile implements Disposable {
+  readonly stat: NodeFS.BigIntStats;
+  readonly parent: StoreDirectory;
+  readonly name: string;
+  readonly fd: number;
+
+  constructor(
+    parent: StoreDirectory,
+    name: string,
+    fd: number,
+    expected: SkillTreeStat,
+    mode: PrivateMode,
+    links: number,
+  ) {
+    this.parent = parent;
+    this.name = name;
+    this.fd = fd;
+    try {
+      this.stat = NodeFS.fstatSync(fd, { bigint: true });
+      if (
+        !this.stat.isFile() ||
+        !owned(this.stat) ||
+        this.stat.dev !== parent.stat.dev ||
+        !sameInode(this.stat, expected) ||
+        this.stat.nlink > links ||
+        (mode === "private"
+          ? (this.stat.mode & 0o7777n) !== 0o600n
+          : (this.stat.mode & 0o022n) !== 0n)
+      ) {
+        throw new SecretStoreDiskError({ reason: "unsafe_image" });
+      }
+      this.assertAttached();
+    } catch (error) {
+      parent.native.close(fd);
+      throw error;
+    }
+  }
+
+  get identity() {
+    return identityOf(this.stat);
+  }
+
+  assertAttached() {
+    const entry = this.parent.statAt(this.name);
+    const current = NodeFS.fstatSync(this.fd, { bigint: true });
+    if (
+      entry === null ||
+      !sameInode(entry, this.stat) ||
+      current.mode !== this.stat.mode ||
+      !owned(current)
+    ) {
+      throw new SecretStoreDiskError({ reason: "identity_mismatch" });
+    }
+  }
+
+  assertUnchanged() {
+    this.assertAttached();
+    const current = NodeFS.fstatSync(this.fd, { bigint: true });
+    if (
+      current.size !== this.stat.size ||
+      current.mtimeNs !== this.stat.mtimeNs ||
+      current.ctimeNs !== this.stat.ctimeNs ||
+      current.nlink !== this.stat.nlink
+    ) {
+      throw new SecretStoreDiskError({ reason: "identity_mismatch" });
+    }
+  }
+
+  assertDataUnchanged() {
+    const current = NodeFS.fstatSync(this.fd, { bigint: true });
+    if (
+      current.size !== this.stat.size ||
+      current.mtimeNs !== this.stat.mtimeNs ||
+      current.mode !== this.stat.mode
+    ) {
+      throw new SecretStoreDiskError({ reason: "identity_mismatch" });
+    }
+  }
+
+  source(): RecordSource {
+    return {
+      size: this.stat.size,
+      read: (buffer, position) =>
+        new Promise((resolve, reject) => {
+          NodeFS.read(this.fd, buffer, 0, buffer.length, position, (error, bytes) =>
+            error ? reject(error) : resolve(bytes),
+          );
+        }),
+    };
+  }
+
+  async write(buffer: Buffer): Promise<void> {
+    let offset = 0;
+    while (offset < buffer.length) {
+      const written = await new Promise<number>((resolve, reject) => {
+        NodeFS.write(this.fd, buffer, offset, buffer.length - offset, null, (error, bytes) =>
+          error ? reject(error) : resolve(bytes),
+        );
+      });
+      if (written === 0) throw new SecretStoreDiskError({ reason: "unsafe_image" });
+      offset += written;
+    }
+  }
+
+  readBounded(maximum: number): Buffer {
+    if (this.stat.size > BigInt(maximum))
+      throw new SecretStoreDiskError({ reason: "unsafe_image" });
+    const data = Buffer.alloc(Number(this.stat.size));
+    try {
+      let offset = 0;
+      while (offset < data.length) {
+        const size = NodeFS.readSync(this.fd, data, offset, data.length - offset, offset);
+        if (size === 0) throw new SecretStoreDiskError({ reason: "identity_mismatch" });
+        offset += size;
+      }
+      this.assertUnchanged();
+      return data;
+    } catch (error) {
+      data.fill(0);
+      throw error;
+    }
+  }
+
+  writeSmall(buffer: Uint8Array) {
+    let offset = 0;
+    while (offset < buffer.length) {
+      const written = NodeFS.writeSync(this.fd, buffer, offset, buffer.length - offset, null);
+      if (written === 0) throw new SecretStoreDiskError({ reason: "unsafe_image" });
+      offset += written;
+    }
+  }
+
+  sync(boundary: string, fault: StoreBoundary) {
+    this.assertAttached();
+    syncStoreDescriptor(this.parent.native, this.fd, boundary, fault);
+  }
+
+  [Symbol.dispose]() {
+    this.parent.native.close(this.fd);
+  }
+}
+
+function syncStoreDescriptor(
+  native: SkillTreeNative,
+  fd: number,
+  boundary: string,
+  fault: StoreBoundary,
+) {
+  fault(`${boundary}:before-sync`);
+  native.sync(fd);
+  fault(`${boundary}:after-sync`);
+}
+
+export function openSecretStoreHome(
+  baseDir: string,
+  stateDir: string,
+  platform = HostProcess.Platform.defaultValue(),
+  architecture = HostProcess.Architecture.defaultValue(),
+  createStateIfMissing = false,
+) {
+  if (
+    !NodePath.isAbsolute(baseDir) ||
+    NodePath.normalize(baseDir) !== baseDir ||
+    stateDir !== NodePath.join(baseDir, "userdata") ||
+    NodeFS.realpathSync.native(baseDir) !== baseDir
+  ) {
+    throw new SecretStoreDiskError({ reason: "unsafe_home" });
+  }
+  const scope = new DisposableStack();
+  try {
+    const { native } = scope.use(openSkillTreeNative(platform, architecture));
+    const stat = NodeFS.lstatSync(baseDir, { bigint: true });
+    const base = scope.use(
+      new StoreDirectory(
+        native,
+        native.openRoot(baseDir),
+        { absolutePath: baseDir },
+        stat,
+        "trusted",
+      ),
+    );
+    if (!native.isLocalStoreVolume(base.fd)) {
+      throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
+    }
+    const state = scope.use(base.directory("userdata", "trusted", createStateIfMissing));
+    if (state === undefined) throw new SecretStoreDiskError({ reason: "unsafe_home" });
+    if (!native.isLocalStoreVolume(state.fd)) {
+      throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
+    }
+    if (createStateIfMissing) base.sync("state-parent", () => {});
+    const lifetime = scope.move();
+    return { base, state, [Symbol.dispose]: () => lifetime.dispose() };
+  } finally {
+    scope.dispose();
+  }
+}
+
+export type OpenSecretStoreHome = ReturnType<typeof openSecretStoreHome>;
