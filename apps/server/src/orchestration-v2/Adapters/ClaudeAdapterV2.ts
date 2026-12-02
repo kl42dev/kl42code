@@ -14508,7 +14508,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (
             plan.observedApiProvider !== undefined &&
             live.observedApiProvider === undefined &&
-            result.status !== "parked"
+            (!isCustomContextPolicyPlan(plan) || result.status !== "parked")
           ) {
             live.observedApiProvider = plan.observedApiProvider;
           }

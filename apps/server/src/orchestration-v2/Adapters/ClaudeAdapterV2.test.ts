@@ -8432,6 +8432,101 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.isUndefined(launchWindow(busyHarness.offeredToQueries[2]));
         }).pipe(Effect.provide(services)),
     );
+
+    it.effect(
+      "scopes the parked provider-cache guard to custom routes across two successive turns",
+      () =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const runTwoTurns = (input: {
+            readonly endpoint: string;
+            readonly launchArgs?: string;
+          }) =>
+            Effect.gen(function* () {
+              let recheckCalls = 0;
+              const harness = yield* makeWakeHarnessWithOptions({
+                freshQueueOnReopen: true,
+                close: Queue.shutdown,
+                ...(input.launchArgs === undefined
+                  ? {}
+                  : { settings: { ...DEFAULT_CLAUDE_SETTINGS, launchArgs: input.launchArgs } }),
+                contextPolicyQualification: Effect.succeed({
+                  ...qualification,
+                  endpoint: input.endpoint,
+                  models: new Map([[model, new Set([200_000])]]),
+                  route: {
+                    normalizedEndpoint: input.endpoint,
+                    apiProvider: "firstParty",
+                    usesCloudBackendEnv: false,
+                  },
+                }),
+                recheckContextPolicyApiProvider: () =>
+                  Effect.sync(() => {
+                    recheckCalls += 1;
+                    return recheckCalls === 1 ? "firstParty" : undefined;
+                  }),
+                readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+              });
+
+              // Turn 1: recheck succeeds positively, then parks on an unqualified 500K window
+              // without running readback, while background work holds the query for Turn 2.
+              yield* harness.runtime.startTurn(
+                turn(
+                  harness,
+                  now,
+                  1,
+                  policy(1, fixed(100_000), {
+                    modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                    windowTokens: 500_000,
+                  }),
+                ),
+              );
+              yield* harness.offerAndWait(wakeTaskStarted);
+              yield* result(harness, 1);
+              assert.equal(recheckCalls, 1);
+              assert.deepEqual(binding(harness)?.result, {
+                status: "parked",
+                reason: "unsupportedThreshold",
+              });
+
+              // Turn 2: qualified 200K window restored while the query is reused; a second recheck
+              // returns undefined (transient miss).
+              yield* harness.runtime.startTurn(
+                turn(
+                  harness,
+                  now,
+                  2,
+                  policy(2, fixed(100_000), {
+                    modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                    windowTokens: 200_000,
+                  }),
+                ),
+              );
+              yield* result(harness, 2);
+              return { recheckCalls, turn2Result: binding(harness)?.result };
+            });
+
+          // First-party keeps the old cache write on parked Turn 1 so Turn 2 reuses the observation.
+          const firstParty = yield* runTwoTurns({ endpoint: "https://api.anthropic.com" });
+          assert.equal(firstParty.recheckCalls, 1);
+          assert.deepEqual(firstParty.turn2Result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+
+          // Custom route retains the cache guard on parked Turn 1 so Turn 2 rechecks and parks on miss.
+          const customEndpoint = "https://proxy.example.test";
+          const custom = yield* runTwoTurns({
+            endpoint: customEndpoint,
+            launchArgs: `--settings ${JSON.stringify(JSON.stringify({ env: { ANTHROPIC_BASE_URL: customEndpoint } }))}`,
+          });
+          assert.equal(custom.recheckCalls, 2);
+          assert.deepEqual(custom.turn2Result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+        }).pipe(Effect.provide(services)),
+    );
   });
 
   describe("Claude Library session inputs", () => {
