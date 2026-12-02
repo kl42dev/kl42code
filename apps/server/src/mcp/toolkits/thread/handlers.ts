@@ -1,20 +1,42 @@
 import {
   type CommandId,
-  type RuntimeRequestId,
-  ThreadId,
-  type OrchestrationV2ThreadProjection,
-  type RunId,
-  OrchestratorMcpFailure,
+  type ContextPolicyAttachment,
+  type ContextPolicyBinding,
+  type ContextPolicyCapability,
+  isProviderNativeSubagentThread,
+  type OrchestrationV2AppThread,
   type OrchestrationV2Command,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2ThreadProjection,
+  OrchestratorMcpFailure,
+  resolveContextPoint,
+  resolveContextPolicy,
+  type RunId,
+  type RuntimeRequestId,
+  type ServerSettings as ServerSettingsValue,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import { modelSelectionCommandType } from "@t3tools/shared/model";
+import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
+import { modelSelectionCommandType, modelSelectionsEqual } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
+import { withoutIncompleteProjectContextDefaults } from "@t3tools/shared/projectSettings";
 import { canDismissUserInput, userInputQuestionText } from "@t3tools/shared/userInputForm";
 
+import { matchesContextPolicyAttachment } from "../../../orchestration-v2/ContextPolicyAttachment.ts";
+import { resolveEffectiveContextPolicy } from "../../../orchestration-v2/EffectiveContextPolicy.ts";
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import { assertSameLink } from "../../linkOrigin.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  assertLiveCaller,
+  assertTargetWithinLimits,
+  type Caller,
   dispatchFailure,
   newCommandId,
   readCaller,
@@ -107,6 +129,348 @@ const required = <A>(value: A | undefined, name: string) =>
 const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
 ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle);
+
+type ThreadConfigureContextPolicyState = NonNullable<
+  Extract<
+    typeof ThreadToolkit.tools.t3_thread_configure.successSchema.Type,
+    { readonly contextPolicyState?: unknown }
+  >["contextPolicyState"]
+>;
+
+type T3TurnBoundaryStatusAssessment =
+  | { readonly kind: "not_established" }
+  | { readonly kind: "applied" }
+  | { readonly kind: "paused_after_attempt" };
+
+/**
+ * Integration seam for `t3/context-policy-g3b`: returns `"not_established"` until G3b's boundary
+ * evidence predicate is wired here. Projection lookups added here must fail in Effect so callers
+ * report `unavailable` instead of missing usage.
+ */
+const assessT3TurnBoundaryStatus = (input: {
+  readonly threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getProjectThreadRecords"
+  >;
+  readonly thread: OrchestrationV2AppThread;
+  readonly activeProviderThread: OrchestrationV2ProviderThread | undefined;
+  readonly providerSessions: ReadonlyArray<OrchestrationV2ProviderSession>;
+  readonly effective: ReturnType<typeof resolveEffectiveContextPolicy>;
+  readonly capability: ContextPolicyCapability | undefined;
+}): Effect.Effect<
+  T3TurnBoundaryStatusAssessment,
+  ThreadManagement.ThreadManagementProjectionLoadError
+> => {
+  void input;
+  return Effect.succeed({ kind: "not_established" });
+};
+
+const buildThreadContextPolicyState = (input: {
+  readonly thread: OrchestrationV2AppThread;
+  readonly activeProviderThread: OrchestrationV2ProviderThread | undefined;
+  readonly providerSessions: ReadonlyArray<OrchestrationV2ProviderSession>;
+  readonly providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
+  readonly effective: ReturnType<typeof resolveEffectiveContextPolicy>;
+  readonly t3BoundaryStatus: T3TurnBoundaryStatusAssessment;
+  readonly settings: Pick<ServerSettingsValue, "projectSettingsOverrides">;
+  readonly capability: ContextPolicyCapability | undefined;
+  readonly editable: boolean;
+}): ThreadConfigureContextPolicyState => {
+  const {
+    thread,
+    activeProviderThread,
+    providerSessions,
+    providerTurns,
+    effective,
+    t3BoundaryStatus,
+    settings,
+    capability,
+    editable,
+  } = input;
+  const rawProjectOverrides = settings.projectSettingsOverrides[thread.projectId];
+  const projectOverrides =
+    rawProjectOverrides === undefined
+      ? undefined
+      : withoutIncompleteProjectContextDefaults(rawProjectOverrides);
+  const projectPolicy = projectOverrides?.contextPolicy ?? null;
+  const projectRevision = projectOverrides?.contextPolicyRevision;
+  const threadRevision = thread.contextPolicyRevision ?? null;
+
+  const isLiveEvidence = (attachment: ContextPolicyAttachment) => {
+    if (activeProviderThread === undefined) return false;
+    if (!matchesContextPolicyAttachment(attachment, activeProviderThread)) return false;
+    const session = providerSessions.find((entry) => entry.id === attachment.providerSessionId);
+    return session === undefined || (session.status !== "stopped" && session.status !== "error");
+  };
+
+  const sameInstance =
+    activeProviderThread !== undefined &&
+    activeProviderThread.providerInstanceId === thread.modelSelection.instanceId;
+  const rawNegotiation = sameInstance ? activeProviderThread.contextPolicyNegotiation : undefined;
+  const liveNegotiation =
+    rawNegotiation !== undefined &&
+    isLiveEvidence(rawNegotiation.attachment) &&
+    modelSelectionsEqual(rawNegotiation.basis.modelSelection, thread.modelSelection)
+      ? rawNegotiation
+      : undefined;
+  const rawBinding = activeProviderThread?.contextPolicyBinding;
+  const liveBinding =
+    rawBinding !== undefined && isLiveEvidence(rawBinding.attachment) ? rawBinding : undefined;
+  const rawMeasurement = sameInstance
+    ? activeProviderThread.contextUsage?.policyMeasurement
+    : undefined;
+  const liveMeasurement =
+    rawMeasurement !== undefined &&
+    isLiveEvidence(rawMeasurement.attachment) &&
+    modelSelectionsEqual(rawMeasurement.basis.modelSelection, thread.modelSelection)
+      ? rawMeasurement
+      : undefined;
+
+  const sessionQualified = liveNegotiation?.canCompact ?? false;
+  let windowTokens = liveNegotiation?.basis.windowTokens;
+  if (
+    windowTokens === undefined &&
+    sameInstance &&
+    liveBinding?.basis.windowTokens !== undefined &&
+    modelSelectionsEqual(liveBinding.basis.modelSelection, thread.modelSelection)
+  ) {
+    windowTokens = liveBinding.basis.windowTokens;
+  }
+  if (windowTokens === undefined) {
+    windowTokens = liveMeasurement?.basis.windowTokens;
+  }
+
+  const currentLiveApplied: ContextPolicyBinding["previousApplied"] =
+    liveBinding === undefined
+      ? undefined
+      : liveBinding.result.status === "applied"
+        ? {
+            key: liveBinding.key,
+            ...(liveBinding.threadRevision === undefined
+              ? {}
+              : { threadRevision: liveBinding.threadRevision }),
+            basis: liveBinding.basis,
+            target: liveBinding.result.target,
+          }
+        : liveBinding.previousApplied;
+
+  const bindingMatchesCurrent =
+    liveBinding !== undefined &&
+    sameInstance &&
+    Equal.equals(liveBinding.key, effective.key) &&
+    liveBinding.threadRevision === effective.threadRevision &&
+    modelSelectionsEqual(liveBinding.basis.modelSelection, thread.modelSelection) &&
+    (windowTokens === undefined ||
+      liveBinding.basis.windowTokens === undefined ||
+      liveBinding.basis.windowTokens === windowTokens);
+
+  let effectiveStatus: ThreadConfigureContextPolicyState["effectiveStatus"];
+  let previousApplied: ContextPolicyBinding["previousApplied"];
+  if (bindingMatchesCurrent) {
+    effectiveStatus = liveBinding.result;
+    previousApplied = liveBinding.previousApplied;
+  } else {
+    const resolution = resolveContextPolicy({
+      policy: effective.policy,
+      capability,
+      windowTokens,
+      sessionQualified,
+    });
+    if (resolution.status === "parked" || resolution.status === "pending") {
+      effectiveStatus = resolution;
+      previousApplied = currentLiveApplied;
+    } else if (resolution.target.mode === "defaults") {
+      if (currentLiveApplied !== undefined && currentLiveApplied.target.mode !== "defaults") {
+        effectiveStatus = { status: "pending", reason: "safeSession" };
+        previousApplied = currentLiveApplied;
+      } else {
+        effectiveStatus = { status: "defaults" };
+      }
+    } else if (capability?.mode === "native") {
+      effectiveStatus = { status: "pending", reason: "safeSession" };
+      previousApplied = currentLiveApplied;
+    } else if (resolution.target.mode === "off") {
+      effectiveStatus = { status: "applied", target: resolution.target };
+      previousApplied = currentLiveApplied;
+    } else if (t3BoundaryStatus.kind === "paused_after_attempt") {
+      effectiveStatus = { status: "parked", reason: "pausedAfterAttempt" };
+      previousApplied = currentLiveApplied;
+    } else if (t3BoundaryStatus.kind === "applied") {
+      effectiveStatus = { status: "applied", target: resolution.target };
+      previousApplied = currentLiveApplied;
+    } else {
+      effectiveStatus = { status: "pending", reason: "qualifiedUsage" };
+      previousApplied = currentLiveApplied;
+    }
+  }
+
+  const effectivePolicy = effective.policy ?? null;
+  const resolvedTokens =
+    effectivePolicy?.mode === "threshold"
+      ? {
+          atTokens: resolveContextPoint(effectivePolicy.at, windowTokens) ?? null,
+          ...(effectivePolicy.backgroundAt === undefined
+            ? {}
+            : {
+                backgroundAtTokens:
+                  resolveContextPoint(effectivePolicy.backgroundAt, windowTokens) ?? null,
+              }),
+        }
+      : undefined;
+  const backgroundPointInactive =
+    effectivePolicy?.mode === "threshold" &&
+    effectivePolicy.backgroundAt !== undefined &&
+    capability !== undefined &&
+    capability.mode !== "none" &&
+    capability.thresholds < 2
+      ? (true as const)
+      : undefined;
+
+  const latestActiveTurn =
+    activeProviderThread === undefined
+      ? undefined
+      : providerTurns
+          .filter(
+            (turn) =>
+              turn.providerThreadId === activeProviderThread.id && turn.tokenUsage !== undefined,
+          )
+          .toSorted(
+            (left, right) =>
+              Date.parse(right.tokenUsage!.updatedAt) - Date.parse(left.tokenUsage!.updatedAt),
+          )[0];
+  const observedAutoCompactThreshold =
+    latestActiveTurn?.tokenUsage?.autoCompactThreshold ??
+    activeProviderThread?.contextUsage?.autoCompactThreshold ??
+    null;
+
+  const reportedActiveSelection = activeProviderThread?.nativeMetadata?.modelSelection;
+  const activeModelSelection =
+    reportedActiveSelection !== undefined &&
+    reportedActiveSelection.instanceId === activeProviderThread?.providerInstanceId &&
+    !modelSelectionsEqual(reportedActiveSelection, thread.modelSelection)
+      ? reportedActiveSelection
+      : undefined;
+  const activeProviderInstanceId =
+    activeModelSelection === undefined &&
+    activeProviderThread !== undefined &&
+    activeProviderThread.providerInstanceId !== thread.modelSelection.instanceId
+      ? activeProviderThread.providerInstanceId
+      : undefined;
+
+  return {
+    effectiveSource: effective.key.source,
+    effectivePolicy,
+    projectPolicy,
+    threadRevision,
+    ...(projectRevision === undefined ? {} : { projectRevision }),
+    ...(resolvedTokens === undefined ? {} : { resolvedTokens }),
+    ...(backgroundPointInactive === undefined ? {} : { backgroundPointInactive }),
+    windowTokens: windowTokens ?? null,
+    capability: capability ?? null,
+    editable,
+    effectiveStatus,
+    ...(previousApplied === undefined ? {} : { previousApplied }),
+    observedAutoCompactThreshold,
+    ...(activeProviderInstanceId === undefined ? {} : { activeProviderInstanceId }),
+    ...(activeModelSelection === undefined ? {} : { activeModelSelection }),
+  };
+};
+
+// Reads cached project context defaults without materializing unrelated provider secrets.
+const readProjectContextPolicies = Effect.fn("mcp.readProjectContextPolicies")(function* () {
+  const service = yield* ServerSettings.ServerSettingsService;
+  return yield* Effect.scoped(
+    service.subscribeProjectContextPolicies.pipe(Effect.flatMap((observed) => observed.current)),
+  );
+});
+
+const canEditThreadContextPolicy = Effect.fn("mcp.canEditThreadContextPolicy")(function* (
+  caller: Caller,
+  thread: OrchestrationV2AppThread,
+) {
+  if (
+    thread.deletedAt !== null ||
+    thread.lineage?.relationshipToParent === "subagent" ||
+    caller.scope.client?.access === "read-only"
+  ) {
+    return false;
+  }
+  return yield* assertLiveCaller(caller).pipe(
+    Effect.andThen(
+      thread.id === caller.scope.thread?.threadId
+        ? Effect.void
+        : assertTargetWithinLimits(caller.limits, thread).pipe(
+            Effect.andThen(assertSameLink(caller, thread)),
+          ),
+    ),
+    Effect.as(true),
+    Effect.orElseSucceed(() => false),
+  );
+});
+
+const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState")(
+  function* (input: {
+    readonly threads: Pick<
+      ThreadManagement.ThreadManagementService["Service"],
+      "getProjectThreadRecords"
+    >;
+    readonly thread: OrchestrationV2AppThread;
+    readonly editable: boolean;
+    readonly providerThreads?: ReadonlyArray<OrchestrationV2ProviderThread> | undefined;
+    readonly providerSessions?: ReadonlyArray<OrchestrationV2ProviderSession> | undefined;
+  }) {
+    const settings = yield* readProjectContextPolicies().pipe(Effect.mapError(unavailable));
+    const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+    const capability = yield* providerAdapters.get(input.thread.modelSelection.instanceId).pipe(
+      Effect.flatMap((adapter) => adapter.threadContextPolicy ?? Effect.undefined),
+      Effect.orElseSucceed(() => undefined),
+    );
+    const providerThreads = input.providerThreads ?? [];
+    const activeProviderThread =
+      input.thread.activeProviderThreadId === null
+        ? undefined
+        : providerThreads.find((candidate) => candidate.id === input.thread.activeProviderThreadId);
+    const usageTurns =
+      activeProviderThread === undefined
+        ? []
+        : yield* input.threads
+            .getProjectThreadRecords(
+              { projectId: input.thread.projectId, threadId: input.thread.id },
+              ["providerTurns"],
+              {
+                providerTurnThreadIds: [activeProviderThread.id],
+                latestProviderTurnUsageOnly: true,
+              },
+            )
+            .pipe(
+              Effect.map((records) => records.providerTurns ?? []),
+              Effect.mapError(unavailable),
+            );
+    const effective = resolveEffectiveContextPolicy(input.thread, settings);
+    const t3BoundaryStatus =
+      capability?.mode === "t3"
+        ? yield* assessT3TurnBoundaryStatus({
+            threads: input.threads,
+            thread: input.thread,
+            activeProviderThread,
+            providerSessions: input.providerSessions ?? [],
+            effective,
+            capability,
+          }).pipe(Effect.mapError(unavailable))
+        : ({ kind: "not_established" } as const);
+    return buildThreadContextPolicyState({
+      thread: input.thread,
+      activeProviderThread,
+      providerSessions: input.providerSessions ?? [],
+      providerTurns: usageTurns,
+      effective,
+      t3BoundaryStatus,
+      settings,
+      capability,
+      editable: input.editable,
+    });
+  },
+);
 
 export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   run_scheduled_task_now: McpToolAccess.writesEnvironment((input) =>
@@ -216,59 +580,193 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         }),
     ),
   ),
-  t3_thread_configure: McpToolAccess.either(
-    (input) => input.modelSelection === undefined && input.activePromptSkills === undefined,
-    McpToolAccess.reads((input) =>
-      Effect.gen(function* () {
-        const {
-          projection: { thread },
-        } = yield* readThread(input.threadId);
-        return {
-          threadId: thread.id,
-          modelSelection: thread.modelSelection,
-          runtimeMode: thread.runtimeMode,
-          interactionMode: thread.interactionMode,
-          // [] is an explicit off, distinct from an absent override that inherits defaults.
-          ...(thread.activePromptSkills !== undefined
-            ? { activePromptSkills: thread.activePromptSkills }
-            : {}),
-        };
-      }),
+  t3_thread_configure: McpToolAccess.afterForwarding(
+    McpToolAccess.either(
+      (input) =>
+        input.modelSelection === undefined &&
+        input.activePromptSkills === undefined &&
+        input.contextPolicy === undefined,
+      McpToolAccess.reads((input) =>
+        Effect.gen(function* () {
+          const readContext = yield* readThread(input.threadId, [
+            "providerThreads",
+            "providerSessions",
+          ]);
+          const { threads, projection } = readContext;
+          const { thread } = projection;
+          const nativeSubagent =
+            thread.lineage !== undefined && isProviderNativeSubagentThread(thread);
+          const contextPolicyState = nativeSubagent
+            ? undefined
+            : yield* readThreadContextPolicyState({
+                ...projection,
+                threads,
+                thread,
+                editable: yield* canEditThreadContextPolicy(readContext, thread),
+              });
+          return {
+            threadId: thread.id,
+            modelSelection: thread.modelSelection,
+            runtimeMode: thread.runtimeMode,
+            interactionMode: thread.interactionMode,
+            // [] is an explicit off, distinct from an absent override that inherits defaults.
+            ...(thread.activePromptSkills !== undefined
+              ? { activePromptSkills: thread.activePromptSkills }
+              : {}),
+            ...(contextPolicyState === undefined
+              ? {}
+              : {
+                  contextPolicy: thread.contextPolicy ?? null,
+                  contextPolicyState,
+                }),
+          };
+        }),
+      ),
+      writesThread((input) =>
+        Effect.gen(function* () {
+          if (input.contextPolicy !== undefined) {
+            if (input.modelSelection !== undefined || input.activePromptSkills !== undefined) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message:
+                  "Set `contextPolicy` in its own `t3_thread_configure` call, separate from `modelSelection` and `activePromptSkills`.",
+              });
+            }
+            const { threads, projection } = yield* readThread(input.threadId, [
+              "providerThreads",
+              "providerSessions",
+            ]);
+            const { thread } = projection;
+            if (thread.lineage?.relationshipToParent === "subagent") {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: "Context policy cannot be edited on a subagent thread.",
+              });
+            }
+            const commandId = yield* newCommandId();
+            const result = yield* threads
+              .dispatch({
+                type: "thread.context-policy.set",
+                threadId: thread.id,
+                commandId,
+                contextPolicy: input.contextPolicy,
+              })
+              .pipe(Effect.mapError(dispatchFailure));
+            let nextThread: OrchestrationV2AppThread | undefined;
+            for (const stored of result.storedEvents ?? []) {
+              if (
+                stored.event.type === "thread.metadata-updated" &&
+                stored.event.threadId === thread.id &&
+                Equal.equals(stored.event.payload.contextPolicy ?? null, input.contextPolicy)
+              ) {
+                nextThread = stored.event.payload;
+                break;
+              }
+            }
+            if (
+              nextThread === undefined &&
+              result.unchangedThread !== undefined &&
+              result.unchangedThread.id === thread.id &&
+              Equal.equals(result.unchangedThread.contextPolicy ?? null, input.contextPolicy)
+            ) {
+              nextThread = result.unchangedThread;
+            }
+            if (
+              nextThread === undefined ||
+              (nextThread.contextPolicy !== undefined &&
+                nextThread.contextPolicyRevision === undefined)
+            ) {
+              return yield* new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: `Thread "${thread.id}" accepted the context policy command (sequence ${result.sequence}), but its committed revision could not be verified, so the outcome is unconfirmed. Call \`t3_thread_configure\` without write arguments to read the thread's current policy.`,
+              });
+            }
+            const state = yield* Effect.option(
+              readThreadContextPolicyState({
+                ...projection,
+                threads,
+                thread: nextThread,
+                editable: true,
+              }),
+            );
+            const effectiveStatus = Option.isSome(state)
+              ? state.value.effectiveStatus
+              : ({ status: "unavailable" } as const);
+            if (
+              nextThread.contextPolicy !== undefined &&
+              nextThread.contextPolicyRevision !== undefined
+            ) {
+              return {
+                sequence: result.sequence,
+                contextPolicyAck: {
+                  threadId: nextThread.id,
+                  contextPolicy: nextThread.contextPolicy,
+                  revision: nextThread.contextPolicyRevision,
+                  effectiveSource: "thread" as const,
+                  effectiveStatus,
+                },
+              };
+            }
+            return {
+              sequence: result.sequence,
+              contextPolicyAck: {
+                threadId: nextThread.id,
+                contextPolicy: null,
+                revision: nextThread.contextPolicyRevision ?? null,
+                effectiveSource:
+                  Option.isSome(state) && state.value.effectiveSource !== "thread"
+                    ? state.value.effectiveSource
+                    : ("unavailable" as const),
+                effectiveStatus,
+              },
+            };
+          }
+          const {
+            threads,
+            projection: { thread },
+          } = yield* readThread(input.threadId);
+          let sequence = 0;
+          if (input.activePromptSkills !== undefined) {
+            const result = yield* threads
+              .dispatch({
+                type: "thread.active-prompts.set",
+                threadId: thread.id,
+                commandId: yield* newCommandId(),
+                skillNames: input.activePromptSkills,
+              })
+              .pipe(Effect.mapError(dispatchFailure));
+            sequence = result.sequence;
+          }
+          if (input.modelSelection !== undefined) {
+            const modelSelection = input.modelSelection;
+            const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
+            const result = yield* threads
+              .dispatch({
+                type,
+                threadId: thread.id,
+                commandId: yield* newCommandId(),
+                modelSelection,
+              })
+              .pipe(Effect.mapError(dispatchFailure));
+            sequence = result.sequence;
+          }
+          return { sequence };
+        }),
+      ),
     ),
-    writesThread((input) =>
-      Effect.gen(function* () {
-        const {
-          threads,
-          projection: { thread },
-        } = yield* readThread(input.threadId);
-        let sequence = 0;
-        if (input.activePromptSkills !== undefined) {
-          const result = yield* threads
-            .dispatch({
-              type: "thread.active-prompts.set",
-              threadId: thread.id,
-              commandId: yield* newCommandId(),
-              skillNames: input.activePromptSkills,
-            })
-            .pipe(Effect.mapError(dispatchFailure));
-          sequence = result.sequence;
-        }
-        if (input.modelSelection !== undefined) {
-          const modelSelection = input.modelSelection;
-          const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
-          const result = yield* threads
-            .dispatch({
-              type,
-              threadId: thread.id,
-              commandId: yield* newCommandId(),
-              modelSelection,
-            })
-            .pipe(Effect.mapError(dispatchFailure));
-          sequence = result.sequence;
-        }
-        return { sequence };
-      }),
-    ),
+    (_input, _environmentId, result) =>
+      "contextPolicyState" in result && result.contextPolicyState?.editable === true
+        ? McpToolAccess.canForwardThreadWrite.pipe(
+            Effect.map((senderCanWrite) =>
+              senderCanWrite
+                ? result
+                : {
+                    ...result,
+                    contextPolicyState: { ...result.contextPolicyState!, editable: false },
+                  },
+            ),
+          )
+        : Effect.succeed(result),
   ),
   t3_pending_request: McpToolAccess.either(
     (input) => input.action === "list" || input.action === "read",

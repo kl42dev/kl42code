@@ -8,29 +8,41 @@ import {
   ChatImageAttachment,
   CommandId,
   EnvironmentId,
+  EventId,
+  MessageId,
   NodeId,
   OrchestratorMcpThreadReadResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   ScheduledTaskError,
   ScheduledTask,
+  ServerSettingsError,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  type ContextPolicyCapability,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
 import * as DateTime from "effect/DateTime";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { McpAttachmentInput } from "./attachment/input.ts";
 import { McpSchema, McpServer } from "effect/ai";
 import { FetchHttpClient } from "effect/http";
@@ -40,10 +52,19 @@ import {
   OrchestratorDispatchError,
   OrchestratorProjectionError,
   OrchestratorProviderSelectionBusyError,
+  OrchestratorV2,
 } from "../../orchestration-v2/Orchestrator.ts";
+import { CodexProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import { DispatchModeLimit } from "../../orchestration-v2/DispatchModeLimit.ts";
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
+import { makeSubagentChildThread } from "@t3tools/provider-core/server/subagentProjection";
+import * as ProviderReplayHarness from "../../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
@@ -92,6 +113,8 @@ const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
   Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+  Layer.provide(ServerSettings.layerTest()),
+  Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
 );
 
 const threadId = ThreadId.make("mcp-core-thread");
@@ -950,6 +973,8 @@ it.effect("search names the calling thread, so an agent can tell its own match a
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
       ),
     ),
   ),
@@ -989,6 +1014,8 @@ it.effect("a read-only client reads threads and is refused every write before it
     for (const write of [
       { modelSelection: { instanceId: "codex", model: "gpt-5" } },
       { activePromptSkills: [] },
+      { contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } } },
+      { contextPolicy: null },
     ]) {
       const configure = yield* call("t3_thread_configure", {
         threadId: "other-project-thread",
@@ -1186,6 +1213,8 @@ it.effect.each([
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
         Layer.provide(
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({
             list: () => Effect.succeed({ tasks }),
@@ -1225,6 +1254,8 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
         Layer.provide(
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({
             list: () =>
@@ -1695,6 +1726,2409 @@ it.effect(
           Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
         ),
       ),
+    );
+  },
+);
+
+const decodeThreadConfigureResult = Schema.decodeUnknownEffect(
+  ThreadToolkit.tools.t3_thread_configure.successSchema,
+);
+
+const makeContextPolicyAdapter = (
+  instanceId: ProviderInstanceId,
+  capability: ContextPolicyCapability | undefined,
+): ProviderAdapter.ProviderAdapterV2["Service"] =>
+  ({
+    instanceId,
+    driver: ProviderDriverKind.make("codex"),
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () => Effect.die("No provider process needed for context-policy MCP tests"),
+    ...(capability === undefined ? {} : { threadContextPolicy: Effect.succeed(capability) }),
+  }) as ProviderAdapter.ProviderAdapterV2["Service"];
+
+const layerRealContextPolicyConfigure = (
+  adapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>,
+) => {
+  const database = SqlitePersistence.layerMemory;
+  const adapterRegistry = ProviderAdapterRegistry.layerFromAdapters(adapters);
+  const settings = ServerSettings.layerTest();
+  const orchestration = ProviderReplayHarness.layerWithRegistry(
+    { name: "mcp-context-policy" },
+    adapterRegistry,
+    { databaseLayer: database, runEffectWorker: false },
+  ).pipe(Layer.provideMerge(settings));
+  const threadManagement = ThreadManagement.layer.pipe(
+    Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+    Layer.provideMerge(orchestration),
+  );
+  return McpHttpServer.layerThreadToolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+    Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+    Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+    Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+    Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+    Layer.provide(NodeCrypto.layer),
+    Layer.provideMerge(adapterRegistry),
+    Layer.provideMerge(threadManagement),
+  );
+};
+
+it.effect(
+  "t3_thread_configure reads thread policy, project default, resolved amount, capability, status and legacy replies",
+  () => {
+    const nativeId = ProviderInstanceId.make("native-one");
+    const twoMarkerId = ProviderInstanceId.make("native-two");
+    const nativeCap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: true,
+      scope: "session",
+      applies: "nextSession",
+      limits: { minTokens: 10_000, maxTokens: 500_000, windowReserveTokens: 10_000 },
+    };
+    const twoMarkerCap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 2,
+      canDisableRoutine: true,
+      scope: "request",
+      applies: "nextRequest",
+      limits: { minTokens: 10_000, maxTokens: 500_000 },
+    };
+    const projectId = ProjectId.make("project:context-policy-read");
+    const targetId = ThreadId.make("thread:context-policy-read");
+    const subagentId = ThreadId.make("thread:context-policy-subagent");
+    const selection = { instanceId: nativeId, model: "model-a" };
+    const providerThreadId = ProviderThreadId.make("pt:read");
+    const providerSessionId = ProviderSessionId.make("ps:read");
+    const generation = "gen-read-1";
+    const nativeThreadId = "native-read-1";
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const now = yield* DateTime.now;
+      const read = (id: ThreadId) =>
+        server
+          .callTool({ name: "t3_thread_configure", arguments: { threadId: id } })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("read-only"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cp-read-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId: targetId,
+        projectId,
+        title: "Policy read",
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+
+      // Baseline default with an observed provider threshold, distinct from Off and overrides.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("cp-read-attach"),
+            type: "provider-session.attached",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: {
+              id: providerSessionId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: nativeId,
+              status: "ready",
+              cwd: "/repo",
+              model: selection.model,
+              capabilities: CodexProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+          },
+          {
+            id: EventId.make("cp-read-pt"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: {
+              id: providerThreadId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: nativeId,
+              providerSessionId,
+              appThreadId: targetId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver: ProviderDriverKind.make("codex"),
+                nativeId: nativeThreadId,
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              contextUsage: {
+                usedTokens: 40_000,
+                maxTokens: 200_000,
+                autoCompactThreshold: 167_000,
+              },
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+
+      const baseline = yield* read(targetId);
+      expect(baseline.isError).toBe(false);
+      expect(baseline.structuredContent).toMatchObject({
+        threadId: targetId,
+        contextPolicy: null,
+        contextPolicyState: {
+          effectiveSource: "baseline",
+          effectivePolicy: null,
+          projectPolicy: null,
+          threadRevision: null,
+          windowTokens: null,
+          capability: nativeCap,
+          editable: false,
+          effectiveStatus: { status: "defaults" },
+          observedAutoCompactThreshold: 167_000,
+        },
+      });
+      const writableBaseline = yield* server
+        .callTool({ name: "t3_thread_configure", arguments: { threadId: targetId } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(writableBaseline.structuredContent).toMatchObject({
+        contextPolicyState: { editable: true },
+      });
+
+      // Project default share resolves once qualified window evidence arrives; unknown window stays pending.
+      const projectPolicy = {
+        mode: "threshold",
+        at: { unit: "windowShare", basisPoints: 7_500 },
+      } as const;
+      const savedSettings = yield* settings.updateSettings({
+        projectContextDefaults: { [projectId]: { contextPolicy: projectPolicy } },
+      });
+      const projectRevision =
+        savedSettings.projectSettingsOverrides[projectId]!.contextPolicyRevision!;
+
+      const inheritedPendingWindow = yield* read(targetId);
+      expect(inheritedPendingWindow.structuredContent).toMatchObject({
+        contextPolicy: null,
+        contextPolicyState: {
+          effectiveSource: "project",
+          effectivePolicy: projectPolicy,
+          projectPolicy,
+          projectRevision,
+          resolvedTokens: { atTokens: null },
+          windowTokens: null,
+          effectiveStatus: { status: "pending", reason: "unknownWindow" },
+        },
+      });
+
+      // Qualified binding confirms the inherited project threshold on the live attachment.
+      const attachment = { providerSessionId, providerThreadId, nativeThreadId, generation };
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("cp-read-binding"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: {
+              id: providerThreadId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: nativeId,
+              providerSessionId,
+              appThreadId: targetId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver: ProviderDriverKind.make("codex"),
+                nativeId: nativeThreadId,
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              contextUsage: {
+                usedTokens: 40_000,
+                maxTokens: 200_000,
+                autoCompactThreshold: 150_000,
+                policyMeasurement: {
+                  boundary: {
+                    runId: RunId.make("run:cp-1"),
+                    attemptId: RunAttemptId.make("att:cp-1"),
+                    providerTurnId: ProviderTurnId.make("pturn:cp-1"),
+                  },
+                  attachment,
+                  basis: { modelSelection: selection, windowTokens: 200_000 },
+                  quality: "exact",
+                  source: "modelStep",
+                  sampleOrdinal: 1,
+                },
+              },
+              contextPolicyBinding: {
+                key: { source: "project", projectId, revision: projectRevision },
+                basis: { modelSelection: selection, windowTokens: 200_000 },
+                attachment,
+                result: {
+                  status: "applied",
+                  target: { mode: "threshold", atTokens: 150_000 },
+                },
+              },
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+
+      const appliedInherited = yield* read(targetId);
+      expect(appliedInherited.structuredContent).toMatchObject({
+        contextPolicy: null,
+        contextPolicyState: {
+          effectiveSource: "project",
+          effectivePolicy: projectPolicy,
+          projectPolicy,
+          resolvedTokens: { atTokens: 150_000 },
+          windowTokens: 200_000,
+          effectiveStatus: { status: "applied", target: { mode: "threshold", atTokens: 150_000 } },
+          observedAutoCompactThreshold: 150_000,
+        },
+      });
+
+      // Explicit providerDefaults bypass while the previous native binding is still live reports pending + previousApplied.
+      const bypassCmd = CommandId.make("cp-read-bypass");
+      yield* orchestrator.dispatch({
+        type: "thread.context-policy.set",
+        commandId: bypassCmd,
+        threadId: targetId,
+        contextPolicy: { mode: "providerDefaults" },
+      });
+      const bypassPending = yield* read(targetId);
+      expect(bypassPending.structuredContent).toMatchObject({
+        contextPolicy: { mode: "providerDefaults" },
+        contextPolicyState: {
+          effectiveSource: "thread",
+          effectivePolicy: { mode: "providerDefaults" },
+          projectPolicy,
+          threadRevision: bypassCmd,
+          effectiveStatus: { status: "pending", reason: "safeSession" },
+          previousApplied: {
+            key: { source: "project", projectId, revision: projectRevision },
+            target: { mode: "threshold", atTokens: 150_000 },
+          },
+        },
+      });
+
+      // Detaching the live session discards stale binding/window evidence; bypass now resolves to defaults.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("cp-read-detach"),
+            type: "provider-session.detached",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: { providerSessionId, detachedAt: now },
+          },
+        ],
+      });
+      const afterDetach = yield* read(targetId);
+      expect(afterDetach.structuredContent).toMatchObject({
+        contextPolicy: { mode: "providerDefaults" },
+        contextPolicyState: {
+          effectiveSource: "thread",
+          effectivePolicy: { mode: "providerDefaults" },
+          projectPolicy,
+          windowTokens: null,
+          effectiveStatus: { status: "defaults" },
+        },
+      });
+      expect(
+        (afterDetach.structuredContent as { contextPolicyState?: Record<string, unknown> })
+          .contextPolicyState,
+      ).not.toHaveProperty("previousApplied");
+
+      // Carried 2-marker threshold on a 1-marker provider marks backgroundPointInactive,
+      // and a pending provider handoff reports activeProviderInstanceId for the still-active thread.
+      yield* orchestrator.dispatch({
+        type: "provider.switch",
+        commandId: CommandId.make("cp-read-switch-two"),
+        threadId: targetId,
+        modelSelection: { instanceId: twoMarkerId, model: "model-b" },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.context-policy.set",
+        commandId: CommandId.make("cp-read-two-markers"),
+        threadId: targetId,
+        contextPolicy: {
+          mode: "threshold",
+          at: { unit: "tokens", value: 120_000 },
+          backgroundAt: { unit: "tokens", value: 80_000 },
+        },
+      });
+      const pendingHandoff = yield* read(targetId);
+      expect(pendingHandoff.structuredContent).toMatchObject({
+        contextPolicyState: {
+          effectiveSource: "thread",
+          capability: twoMarkerCap,
+          activeProviderInstanceId: nativeId,
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "provider.switch",
+        commandId: CommandId.make("cp-read-switch-back"),
+        threadId: targetId,
+        modelSelection: selection,
+      });
+      const carriedTwoMarker = yield* read(targetId);
+      expect(carriedTwoMarker.structuredContent).toMatchObject({
+        contextPolicy: {
+          mode: "threshold",
+          at: { unit: "tokens", value: 120_000 },
+          backgroundAt: { unit: "tokens", value: 80_000 },
+        },
+        contextPolicyState: {
+          effectiveSource: "thread",
+          resolvedTokens: { atTokens: 120_000, backgroundAtTokens: 80_000 },
+          backgroundPointInactive: true,
+        },
+      });
+
+      // Native subagent projections suppress app-level policy fields even when copied from parent;
+      // app-owned subagents report the stored policy their row holds and their runs are admitted under.
+      const parentProjection = yield* ThreadManagement.ThreadManagementService.pipe(
+        Effect.flatMap((threads) => threads.getThreadProjection(targetId)),
+      );
+      const subagentThread = makeSubagentChildThread({
+        parentThread: parentProjection.thread,
+        childThreadId: subagentId,
+        parentNodeId: NodeId.make("node:cp-read-subagent"),
+        activeProviderThreadId: null,
+        providerInstanceId: nativeId,
+        modelSelection: selection,
+        title: "Subagent",
+        now,
+        createdBy: "agent",
+        creationSource: "provider",
+      });
+      const appSubagentId = ThreadId.make("thread:context-policy-app-subagent");
+      const appSubagentThread = makeSubagentChildThread({
+        parentThread: parentProjection.thread,
+        childThreadId: appSubagentId,
+        parentNodeId: NodeId.make("node:cp-read-app-subagent"),
+        activeProviderThreadId: null,
+        providerInstanceId: nativeId,
+        modelSelection: selection,
+        title: "App subagent",
+        now,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const baselineAppSubagentId = ThreadId.make("thread:context-policy-app-subagent-baseline");
+      const {
+        contextPolicy: _copiedPolicy,
+        contextPolicyRevision: _copiedRevision,
+        ...parentWithoutOverride
+      } = parentProjection.thread;
+      const baselineAppSubagentThread = {
+        ...makeSubagentChildThread({
+          parentThread: parentWithoutOverride,
+          childThreadId: baselineAppSubagentId,
+          parentNodeId: NodeId.make("node:cp-read-app-subagent-baseline"),
+          activeProviderThreadId: null,
+          providerInstanceId: nativeId,
+          modelSelection: selection,
+          title: "App subagent in baseline project",
+          now,
+          createdBy: "agent",
+          creationSource: "mcp",
+        }),
+        projectId: ProjectId.make("project:context-policy-baseline-dest"),
+      };
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("cp-read-subagent-created"),
+            type: "thread.created",
+            threadId: subagentId,
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: subagentThread,
+          },
+          {
+            id: EventId.make("cp-read-app-subagent-created"),
+            type: "thread.created",
+            threadId: appSubagentId,
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: appSubagentThread,
+          },
+          {
+            id: EventId.make("cp-read-app-subagent-baseline-created"),
+            type: "thread.created",
+            threadId: baselineAppSubagentId,
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: baselineAppSubagentThread,
+          },
+        ],
+      });
+      const subagentRead = yield* read(subagentId);
+      expect(subagentRead.structuredContent).toEqual({
+        threadId: subagentId,
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+      });
+      const appSubagentRead = yield* read(appSubagentId);
+      expect(appSubagentRead.structuredContent).toMatchObject({
+        threadId: appSubagentId,
+        contextPolicy: parentProjection.thread.contextPolicy,
+        contextPolicyState: {
+          effectiveSource: "thread",
+          effectivePolicy: parentProjection.thread.contextPolicy,
+          projectPolicy,
+          projectRevision,
+          threadRevision: parentProjection.thread.contextPolicyRevision,
+          editable: false,
+          effectiveStatus: { status: "pending", reason: "unknownWindow" },
+        },
+      });
+      const baselineAppSubagentRead = yield* read(baselineAppSubagentId);
+      expect(baselineAppSubagentRead.structuredContent).toMatchObject({
+        threadId: baselineAppSubagentId,
+        contextPolicy: null,
+        contextPolicyState: {
+          effectiveSource: "baseline",
+          effectivePolicy: null,
+          projectPolicy: null,
+          threadRevision: null,
+          editable: false,
+          effectiveStatus: { status: "defaults" },
+        },
+      });
+
+      // Legacy peer read response without contextPolicy fields still decodes cleanly.
+      const legacy = yield* decodeThreadConfigureResult({
+        threadId: targetId,
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+      });
+      expect(legacy).toEqual({
+        threadId: targetId,
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+      });
+    }).pipe(
+      Effect.provide(
+        layerRealContextPolicyConfigure([
+          makeContextPolicyAdapter(nativeId, nativeCap),
+          makeContextPolicyAdapter(twoMarkerId, twoMarkerCap),
+        ]),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_configure sets and resets contextPolicy with acknowledgement, no-op, mixed-edit, subagent, and provider checks",
+  () => {
+    const noOffId = ProviderInstanceId.make("native-no-off");
+    const sessionCheckId = ProviderInstanceId.make("t3-session-check");
+    const noOffCap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "session",
+      applies: "nextSession",
+      limits: { minTokens: 10_000, maxTokens: 500_000 },
+    };
+    const sessionCheckCap: ContextPolicyCapability = {
+      mode: "t3",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "turnBoundary",
+      requiresSessionCheck: true,
+    };
+    const projectId = ProjectId.make("project:context-policy-write");
+    const ownId = ThreadId.make("thread:context-policy-write-own");
+    const nativeSubId = ThreadId.make("thread:context-policy-write-sub-native");
+    const appSubId = ThreadId.make("thread:context-policy-write-sub-app");
+    const checkId = ThreadId.make("thread:context-policy-write-check");
+    const selection = { instanceId: noOffId, model: "model-a" };
+    const ownScope: McpInvocationContext.McpInvocationScope = {
+      environmentId: EnvironmentId.make("mcp-core-environment"),
+      requestNamespace: "mcp-cp-write-session",
+      thread: {
+        threadId: ownId,
+        providerSessionId: "mcp-cp-write-session",
+        providerInstanceId: noOffId,
+      },
+      client: undefined,
+      issuedAt: 0,
+      capabilities: new Set(["orchestration"]),
+    };
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const now = yield* DateTime.now;
+      const configure = (
+        args: Record<string, unknown>,
+        callScope: McpInvocationContext.McpInvocationScope = ownScope,
+      ) =>
+        server
+          .callTool({ name: "t3_thread_configure", arguments: args })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, callScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      for (const [id, modelSelection] of [
+        [ownId, selection],
+        [checkId, { instanceId: sessionCheckId, model: "model-c" }],
+      ] as const) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${id}`),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: id,
+          projectId,
+          title: id,
+          modelSelection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+      }
+
+      // Give the calling thread an active run so thread-scoped MCP writes are authorized.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cp-write-caller-run"),
+        threadId: ownId,
+        messageId: MessageId.make("msg:cp-write-caller-run"),
+        text: "Configure context policy",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      // Reset on a never-configured thread is an acknowledged no-op with revision: null.
+      const initialReset = yield* configure({ contextPolicy: null });
+      expect(initialReset.isError).toBe(false);
+      expect(initialReset.structuredContent).toMatchObject({
+        contextPolicyAck: {
+          threadId: ownId,
+          contextPolicy: null,
+          revision: null,
+          effectiveSource: "baseline",
+          effectiveStatus: { status: "defaults" },
+        },
+      });
+
+      // Set exact token threshold on calling thread (omitted threadId defaults to caller).
+      const tokensPolicy = { mode: "threshold", at: { unit: "tokens", value: 120_000 } } as const;
+      const setTokens = yield* configure({ contextPolicy: tokensPolicy });
+      expect(setTokens.isError).toBe(false);
+      const setAck = (
+        setTokens.structuredContent as {
+          sequence: number;
+          contextPolicyAck: {
+            threadId: string;
+            contextPolicy: unknown;
+            revision: string | null;
+            effectiveSource: string;
+            effectiveStatus: unknown;
+          };
+        }
+      ).contextPolicyAck;
+      expect(setAck).toMatchObject({
+        threadId: ownId,
+        contextPolicy: tokensPolicy,
+        effectiveSource: "thread",
+        effectiveStatus: { status: "pending", reason: "unknownWindow" },
+      });
+      expect(setAck.revision).not.toBeNull();
+
+      // Equal no-op write keeps the existing revision and sequence.
+      const repeatSet = yield* configure({ contextPolicy: tokensPolicy });
+      expect(repeatSet.isError).toBe(false);
+      expect(repeatSet.structuredContent).toEqual(setTokens.structuredContent);
+
+      // Subsequent read agrees with the acknowledgement.
+      const afterSetRead = yield* configure({});
+      expect(afterSetRead.structuredContent).toMatchObject({
+        threadId: ownId,
+        contextPolicy: tokensPolicy,
+        contextPolicyState: {
+          effectiveSource: "thread",
+          threadRevision: setAck.revision,
+          effectiveStatus: { status: "pending", reason: "unknownWindow" },
+        },
+      });
+
+      // Set explicit providerDefaults bypass.
+      const setBypass = yield* configure({ contextPolicy: { mode: "providerDefaults" } });
+      expect(setBypass.isError).toBe(false);
+      expect(setBypass.structuredContent).toMatchObject({
+        contextPolicyAck: {
+          threadId: ownId,
+          contextPolicy: { mode: "providerDefaults" },
+          effectiveSource: "thread",
+          effectiveStatus: { status: "defaults" },
+        },
+      });
+
+      // Reset onto a project default of "off" when provider cannot disable routine compaction
+      // still succeeds as a reset and reports parked unsupportedOff in the ack.
+      yield* settings.updateSettings({
+        projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+      });
+      const resetOntoParked = yield* configure({ contextPolicy: null });
+      expect(resetOntoParked.isError).toBe(false);
+      const resetAck = (
+        resetOntoParked.structuredContent as {
+          contextPolicyAck: { revision: string | null };
+        }
+      ).contextPolicyAck;
+      expect(resetOntoParked.structuredContent).toMatchObject({
+        contextPolicyAck: {
+          threadId: ownId,
+          contextPolicy: null,
+          effectiveSource: "project",
+          effectiveStatus: { status: "parked", reason: "unsupportedOff" },
+        },
+      });
+      expect(resetAck.revision).not.toBeNull();
+      expect(resetAck.revision).not.toBe(setAck.revision);
+
+      // Repeated reset keeps the reset revision.
+      const repeatReset = yield* configure({ contextPolicy: null });
+      expect(repeatReset.isError).toBe(false);
+      expect(repeatReset.structuredContent).toEqual(resetOntoParked.structuredContent);
+
+      // Mixed edits with modelSelection or activePromptSkills fail before mutating anything.
+      for (const mixed of [
+        {
+          contextPolicy: tokensPolicy,
+          modelSelection: { instanceId: sessionCheckId, model: "model-c" },
+        },
+        { contextPolicy: tokensPolicy, activePromptSkills: [] },
+        { contextPolicy: null, activePromptSkills: null },
+      ]) {
+        const refused = yield* configure(mixed);
+        expect(declaredFailure(refused)).toMatchObject({ code: "invalid_request" });
+      }
+      const afterMixed = yield* configure({});
+      expect(afterMixed.structuredContent).toMatchObject({
+        modelSelection: selection,
+        contextPolicy: null,
+      });
+      expect(
+        (afterMixed.structuredContent as Record<string, unknown>).activePromptSkills,
+      ).toBeUndefined();
+
+      // Provider validation refusals (unsupported off, out of range, extra marker, unverified live check)
+      // return clear errors and leave the thread untouched.
+      const unsupportedOff = yield* configure({ contextPolicy: { mode: "off" } });
+      expect(declaredFailure(unsupportedOff)).toMatchObject({
+        code: "orchestration_error",
+        message: expect.stringContaining("off"),
+      });
+      const outOfRange = yield* configure({
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 1_000 } },
+      });
+      expect(declaredFailure(outOfRange)).toMatchObject({
+        code: "orchestration_error",
+        message: expect.stringContaining("range"),
+      });
+      const extraBackground = yield* configure({
+        contextPolicy: {
+          mode: "threshold",
+          at: { unit: "tokens", value: 120_000 },
+          backgroundAt: { unit: "tokens", value: 80_000 },
+        },
+      });
+      expect(declaredFailure(extraBackground)).toMatchObject({
+        code: "orchestration_error",
+        message: expect.stringContaining("background"),
+      });
+      const unverifiedSession = yield* configure({
+        threadId: checkId,
+        contextPolicy: tokensPolicy,
+      });
+      expect(declaredFailure(unverifiedSession)).toMatchObject({
+        code: "orchestration_error",
+        message: expect.stringContaining("live compaction"),
+      });
+
+      // Native and app-owned subagent projections cannot be edited.
+      const parentProjection = yield* ThreadManagement.ThreadManagementService.pipe(
+        Effect.flatMap((threads) => threads.getThreadProjection(ownId)),
+      );
+      for (const [subId, creationSource] of [
+        [nativeSubId, "provider"],
+        [appSubId, "mcp"],
+      ] as const) {
+        const subThread = makeSubagentChildThread({
+          parentThread: parentProjection.thread,
+          childThreadId: subId,
+          parentNodeId: NodeId.make(`node:${subId}`),
+          activeProviderThreadId: null,
+          providerInstanceId: noOffId,
+          modelSelection: selection,
+          title: subId,
+          now,
+          createdBy: "agent",
+          creationSource,
+        });
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`event:${subId}`),
+              type: "thread.created",
+              threadId: subId,
+              providerInstanceId: noOffId,
+              occurredAt: now,
+              payload: subThread,
+            },
+          ],
+        });
+        const refusedSub = yield* configure({ threadId: subId, contextPolicy: tokensPolicy });
+        expect(declaredFailure(refusedSub), creationSource).toMatchObject({
+          code: "invalid_request",
+        });
+      }
+    }).pipe(
+      Effect.provide(
+        layerRealContextPolicyConfigure([
+          makeContextPolicyAdapter(noOffId, noOffCap),
+          makeContextPolicyAdapter(sessionCheckId, sessionCheckCap),
+        ]),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_configure enforces cross-thread mode limits, under-lock mode raises, and link fences on policy writes",
+  () => {
+    const nativeId = ProviderInstanceId.make("native-acl");
+    const cap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: true,
+      scope: "session",
+      applies: "nextSession",
+    };
+    const projectId = ProjectId.make("project:context-policy-acl");
+    const autoCallerId = ThreadId.make("thread:cp-acl-caller-auto");
+    const planCallerId = ThreadId.make("thread:cp-acl-caller-plan");
+    const supervisedTargetId = ThreadId.make("thread:cp-acl-target-supervised");
+    const fullTargetId = ThreadId.make("thread:cp-acl-target-full");
+    const raceTargetId = ThreadId.make("thread:cp-acl-target-race");
+    const linkedOwnId = ThreadId.make("thread:cp-acl-linked-own");
+    const linkedOtherId = ThreadId.make("thread:cp-acl-linked-other");
+    const selection = { instanceId: nativeId, model: "model-a" };
+    const tokensPolicy = { mode: "threshold", at: { unit: "tokens", value: 100_000 } } as const;
+
+    const database = SqlitePersistence.layerMemory;
+    const adapterRegistry = ProviderAdapterRegistry.layerFromAdapters([
+      makeContextPolicyAdapter(nativeId, cap),
+    ]);
+    const settings = ServerSettings.layerTest();
+    const orchestration = ProviderReplayHarness.layerWithRegistry(
+      { name: "mcp-context-policy-acl" },
+      adapterRegistry,
+      { databaseLayer: database, runEffectWorker: false },
+    ).pipe(Layer.provideMerge(settings));
+    const baseThreadManagement = ThreadManagement.layer.pipe(
+      Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+      Layer.provideMerge(orchestration),
+    );
+    const raiseBeforeDispatch = Layer.effect(
+      ThreadManagement.ThreadManagementService,
+      Effect.gen(function* () {
+        const inner = yield* ThreadManagement.ThreadManagementService;
+        const orchestrator = yield* OrchestratorV2;
+        return ThreadManagement.ThreadManagementService.of({
+          ...inner,
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (
+                command.type === "thread.context-policy.set" &&
+                command.threadId === raceTargetId
+              ) {
+                yield* orchestrator
+                  .dispatch({
+                    type: "thread.runtime-mode.set",
+                    commandId: CommandId.make("user-raise-race"),
+                    threadId: raceTargetId,
+                    runtimeMode: "full-access",
+                  })
+                  .pipe(Effect.provideService(DispatchModeLimit, undefined), Effect.orDie);
+              }
+              return yield* inner.dispatch(command);
+            }),
+        });
+      }),
+    ).pipe(Layer.provideMerge(baseThreadManagement));
+
+    const layer = McpHttpServer.layerThreadToolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+      Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+      Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+      Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+      Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+      Layer.provide(NodeCrypto.layer),
+      Layer.provideMerge(adapterRegistry),
+      Layer.provideMerge(raiseBeforeDispatch),
+    );
+
+    const threadScopeFor = (id: ThreadId): McpInvocationContext.McpInvocationScope => ({
+      environmentId: EnvironmentId.make("mcp-core-environment"),
+      requestNamespace: `session:${id}`,
+      thread: {
+        threadId: id,
+        providerSessionId: `session:${id}`,
+        providerInstanceId: nativeId,
+      },
+      client: undefined,
+      issuedAt: 0,
+      capabilities: new Set(["orchestration"]),
+    });
+
+    const linkedClientScope: McpInvocationContext.McpInvocationScope = {
+      environmentId: EnvironmentId.make("mcp-core-environment"),
+      requestNamespace: "link:a",
+      thread: undefined,
+      client: { sessionId: "link-a", label: "T3 Code · Peer A", access: "auto", linked: true },
+      issuedAt: 0,
+      capabilities: new Set(["orchestration"]),
+    };
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const configure = (
+        args: Record<string, unknown>,
+        callScope: McpInvocationContext.McpInvocationScope,
+      ) =>
+        server
+          .callTool({ name: "t3_thread_configure", arguments: args })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, callScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      for (const spec of [
+        { id: autoCallerId, runtimeMode: "auto", interactionMode: "default" },
+        { id: planCallerId, runtimeMode: "full-access", interactionMode: "plan" },
+        { id: supervisedTargetId, runtimeMode: "approval-required", interactionMode: "default" },
+        { id: fullTargetId, runtimeMode: "full-access", interactionMode: "default" },
+        { id: raceTargetId, runtimeMode: "approval-required", interactionMode: "default" },
+        {
+          id: linkedOwnId,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          linkOrigin: { sessionId: "link-a", label: "T3 Code · Peer A", access: "auto" as const },
+        },
+        {
+          id: linkedOtherId,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          linkOrigin: { sessionId: "link-b", label: "T3 Code · Peer B", access: "auto" as const },
+        },
+      ] as const) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${spec.id}`),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: spec.id,
+          projectId,
+          title: spec.id,
+          modelSelection: selection,
+          runtimeMode: spec.runtimeMode,
+          interactionMode: spec.interactionMode,
+          branch: null,
+          worktreePath: null,
+          ...("linkOrigin" in spec ? { linkOrigin: spec.linkOrigin } : {}),
+        });
+      }
+
+      for (const callerId of [autoCallerId, planCallerId]) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`run:${callerId}`),
+          threadId: callerId,
+          messageId: MessageId.make(`msg:${callerId}`),
+          text: "Configure context policy",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      }
+
+      // Read editability mirrors caller grant, mode ceiling, and link fence without taking a write permit.
+      const readOnlyLinkedScope: McpInvocationContext.McpInvocationScope = {
+        ...linkedClientScope,
+        client: { ...linkedClientScope.client!, access: "read-only" },
+      };
+      for (const [label, targetId, callScope, expectedEditable] of [
+        ["within ceiling", supervisedTargetId, threadScopeFor(autoCallerId), true],
+        ["above runtime ceiling", fullTargetId, threadScopeFor(autoCallerId), false],
+        ["above interaction ceiling", supervisedTargetId, threadScopeFor(planCallerId), false],
+        ["linked own thread", linkedOwnId, linkedClientScope, true],
+        ["linked outside fence (user)", supervisedTargetId, linkedClientScope, false],
+        ["linked outside fence (other link)", linkedOtherId, linkedClientScope, false],
+        ["read-only linked reader", linkedOwnId, readOnlyLinkedScope, false],
+      ] as const) {
+        const readResult = yield* configure({ threadId: targetId }, callScope);
+        expect(readResult.isError, label).toBe(false);
+        expect(readResult.structuredContent, label).toMatchObject({
+          contextPolicyState: { editable: expectedEditable },
+        });
+      }
+
+      // Cross-thread write within caller's mode ceiling succeeds.
+      const allowed = yield* configure(
+        { threadId: supervisedTargetId, contextPolicy: tokensPolicy },
+        threadScopeFor(autoCallerId),
+      );
+      expect(allowed.isError).toBe(false);
+      expect(allowed.structuredContent).toMatchObject({
+        contextPolicyAck: { threadId: supervisedTargetId, contextPolicy: tokensPolicy },
+      });
+
+      // Cross-thread set and reset above caller's runtime or interaction ceiling are refused.
+      for (const policy of [tokensPolicy, null]) {
+        const runtimeDenied = yield* configure(
+          { threadId: fullTargetId, contextPolicy: policy },
+          threadScopeFor(autoCallerId),
+        );
+        expect(declaredFailure(runtimeDenied)).toMatchObject({
+          code: "runtime_mode_escalation_denied",
+        });
+        const planDenied = yield* configure(
+          { threadId: supervisedTargetId, contextPolicy: policy },
+          threadScopeFor(planCallerId),
+        );
+        expect(declaredFailure(planDenied)).toMatchObject({
+          code: "interaction_mode_escalation_denied",
+        });
+      }
+
+      // Under-lock mode raise between preflight and dispatch refuses the policy write.
+      const raced = yield* configure(
+        { threadId: raceTargetId, contextPolicy: tokensPolicy },
+        threadScopeFor(autoCallerId),
+      );
+      expect(declaredFailure(raced)).toMatchObject({ code: "runtime_mode_escalation_denied" });
+      const racedRead = yield* configure({ threadId: raceTargetId }, clientScope("read-only"));
+      expect(racedRead.structuredContent).toMatchObject({ contextPolicy: null });
+
+      // Link fence: a linked caller may edit its own link's thread, but not the user's or another link's.
+      const linkedOwn = yield* configure(
+        { threadId: linkedOwnId, contextPolicy: tokensPolicy },
+        linkedClientScope,
+      );
+      expect(linkedOwn.isError).toBe(false);
+      for (const fencedId of [supervisedTargetId, linkedOtherId]) {
+        const fenced = yield* configure(
+          { threadId: fencedId, contextPolicy: null },
+          linkedClientScope,
+        );
+        expect(declaredFailure(fenced), fencedId).toMatchObject({ code: "capability_denied" });
+      }
+      const afterFenced = yield* configure(
+        { threadId: supervisedTargetId },
+        clientScope("read-only"),
+      );
+      expect(afterFenced.structuredContent).toMatchObject({ contextPolicy: tokensPolicy });
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "t3_thread_configure derives no-op policy acks under lock, flags unverified sequence-only replies, keeps committed receipts when status fails, and skips unrelated secrets",
+  () => {
+    const nativeId = ProviderInstanceId.make("native-noop-race");
+    const cap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: true,
+      scope: "session",
+      applies: "nextSession",
+    };
+    const selection = { instanceId: nativeId, model: "model-a" };
+    const threshold = { mode: "threshold", at: { unit: "tokens", value: 120_000 } } as const;
+    const projectId = ProjectId.make("project:cp-p2-1");
+    const raceThreadId = ThreadId.make("thread:cp-p2-1-race");
+    const unverifiedThreadId = ThreadId.make("thread:cp-p2-1-unverified");
+    const postCommitThreadId = ThreadId.make("thread:cp-p2-1-post-commit");
+    const secretThreadId = ThreadId.make("thread:cp-p2-1-secret");
+    const writableScope = clientScope("auto");
+
+    return Effect.gen(function* () {
+      // 1. Ordered no-op interleaving: user B writes 120k (rev user-b) at seq 2, MCP's 120k
+      //    write commits a 0-event no-op at seq 2 under lock, then user C saves providerDefaults
+      //    at seq 3 before the handler finishes. Ack must carry seq 2 + user-b, never mcp:*.
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const orchestrator = yield* OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("p2-1-race-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: raceThreadId,
+          projectId,
+          title: "No-op race",
+          modelSelection: selection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const reply = yield* server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: { threadId: raceThreadId, contextPolicy: threshold },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        expect(reply.isError).toBe(false);
+        expect(reply.structuredContent).toMatchObject({
+          sequence: 2,
+          contextPolicyAck: {
+            threadId: raceThreadId,
+            contextPolicy: threshold,
+            revision: "p2-1-user-b",
+            effectiveSource: "thread",
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          (() => {
+            const database = SqlitePersistence.layerMemory;
+            const adapters = ProviderAdapterRegistry.layerFromAdapters([
+              makeContextPolicyAdapter(nativeId, cap),
+            ]);
+            const orchestration = ProviderReplayHarness.layerWithRegistry(
+              { name: "mcp-cp-p2-1-race" },
+              adapters,
+              { databaseLayer: database, runEffectWorker: false },
+            ).pipe(Layer.provideMerge(ServerSettings.layerTest()));
+            const baseMgmt = ThreadManagement.layer.pipe(
+              Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+              Layer.provideMerge(orchestration),
+            );
+            const raceMgmt = Layer.effect(
+              ThreadManagement.ThreadManagementService,
+              Effect.gen(function* () {
+                const inner = yield* ThreadManagement.ThreadManagementService;
+                const orchestrator = yield* OrchestratorV2;
+                return ThreadManagement.ThreadManagementService.of({
+                  ...inner,
+                  dispatch: (command) =>
+                    Effect.gen(function* () {
+                      if (command.type !== "thread.context-policy.set") {
+                        return yield* inner.dispatch(command);
+                      }
+                      yield* orchestrator
+                        .dispatch({
+                          type: "thread.context-policy.set",
+                          commandId: CommandId.make("p2-1-user-b"),
+                          threadId: raceThreadId,
+                          contextPolicy: threshold,
+                        })
+                        .pipe(Effect.provideService(DispatchModeLimit, undefined), Effect.orDie);
+                      const receipt = yield* inner.dispatch(command);
+                      yield* orchestrator
+                        .dispatch({
+                          type: "thread.context-policy.set",
+                          commandId: CommandId.make("p2-1-user-c"),
+                          threadId: raceThreadId,
+                          contextPolicy: { mode: "providerDefaults" },
+                        })
+                        .pipe(Effect.provideService(DispatchModeLimit, undefined), Effect.orDie);
+                      return receipt;
+                    }),
+                });
+              }),
+            ).pipe(Layer.provideMerge(baseMgmt));
+            return McpHttpServer.layerThreadToolkit.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+              Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+              Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+              Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+              Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+              Layer.provide(NodeCrypto.layer),
+              Layer.provideMerge(adapters),
+              Layer.provideMerge(raceMgmt),
+            );
+          })(),
+        ),
+      );
+
+      // 2. A dispatch service returning only { sequence, storedEvents: [] } (no event and no
+      //    authoritative lock snapshot) returns an unconfirmed error telling the agent to read.
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const orchestrator = yield* OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("p2-1-unverified-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: unverifiedThreadId,
+          projectId,
+          title: "Sequence-only service",
+          modelSelection: selection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        for (const requested of [null, threshold] as const) {
+          const reply = yield* server
+            .callTool({
+              name: "t3_thread_configure",
+              arguments: { threadId: unverifiedThreadId, contextPolicy: requested },
+            })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+          const failure = declaredFailure(reply);
+          expect(failure).toMatchObject({ code: "orchestration_error" });
+          expect(failure.message).toMatch(/unconfirmed|could not be verified/i);
+          expect(failure.message).toContain("t3_thread_configure");
+        }
+      }).pipe(
+        Effect.provide(
+          (() => {
+            const database = SqlitePersistence.layerMemory;
+            const adapters = ProviderAdapterRegistry.layerFromAdapters([
+              makeContextPolicyAdapter(nativeId, cap),
+            ]);
+            const orchestration = ProviderReplayHarness.layerWithRegistry(
+              { name: "mcp-cp-p2-1-unverified" },
+              adapters,
+              { databaseLayer: database, runEffectWorker: false },
+            ).pipe(Layer.provideMerge(ServerSettings.layerTest()));
+            const baseMgmt = ThreadManagement.layer.pipe(
+              Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+              Layer.provideMerge(orchestration),
+            );
+            const sequenceOnlyMgmt = Layer.effect(
+              ThreadManagement.ThreadManagementService,
+              Effect.gen(function* () {
+                const inner = yield* ThreadManagement.ThreadManagementService;
+                return ThreadManagement.ThreadManagementService.of({
+                  ...inner,
+                  dispatch: (command) =>
+                    command.type === "thread.context-policy.set"
+                      ? Effect.succeed({ sequence: 9, storedEvents: [] })
+                      : inner.dispatch(command),
+                });
+              }),
+            ).pipe(Layer.provideMerge(baseMgmt));
+            return McpHttpServer.layerThreadToolkit.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+              Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+              Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+              Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+              Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+              Layer.provide(NodeCrypto.layer),
+              Layer.provideMerge(adapters),
+              Layer.provideMerge(sequenceOnlyMgmt),
+            );
+          })(),
+        ),
+      );
+
+      // 3. Post-commit status lookup failure still returns the saved receipt with status unavailable.
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const orchestrator = yield* OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("p2-1-post-commit-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: postCommitThreadId,
+          projectId,
+          title: "Post-commit status failure",
+          modelSelection: selection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const bypassReply = yield* server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: {
+              threadId: postCommitThreadId,
+              contextPolicy: { mode: "providerDefaults" },
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        expect(bypassReply.isError).toBe(false);
+        expect(bypassReply.structuredContent).toMatchObject({
+          contextPolicyAck: {
+            threadId: postCommitThreadId,
+            contextPolicy: { mode: "providerDefaults" },
+            effectiveSource: "thread",
+            effectiveStatus: { status: "unavailable" },
+          },
+        });
+        expect(
+          (bypassReply.structuredContent as { contextPolicyAck: { revision: unknown } })
+            .contextPolicyAck.revision,
+        ).toEqual(expect.any(String));
+
+        const resetReply = yield* server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: { threadId: postCommitThreadId, contextPolicy: null },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        expect(resetReply.isError).toBe(false);
+        expect(resetReply.structuredContent).toMatchObject({
+          contextPolicyAck: {
+            threadId: postCommitThreadId,
+            contextPolicy: null,
+            effectiveSource: "unavailable",
+            effectiveStatus: { status: "unavailable" },
+          },
+        });
+        expect(
+          (resetReply.structuredContent as { contextPolicyAck: { revision: unknown } })
+            .contextPolicyAck.revision,
+        ).toEqual(expect.any(String));
+      }).pipe(
+        Effect.provide(
+          (() => {
+            const database = SqlitePersistence.layerMemory;
+            const adapters = ProviderAdapterRegistry.layerFromAdapters([
+              makeContextPolicyAdapter(nativeId, cap),
+            ]);
+            const settingsFailure = new ServerSettingsError({
+              settingsPath: "/broken/settings.json",
+              operation: "read-file",
+            });
+            const failingSettings = Layer.effect(
+              ServerSettings.ServerSettingsService,
+              Effect.gen(function* () {
+                const base = yield* ServerSettings.ServerSettingsService;
+                return {
+                  ...base,
+                  getSettings: Effect.fail(settingsFailure),
+                  subscribeProjectContextPolicies: Effect.succeed({
+                    current: Effect.fail(settingsFailure),
+                    changes: Stream.empty,
+                  }),
+                };
+              }),
+            ).pipe(Layer.provide(ServerSettings.layerTest()));
+            const orchestration = ProviderReplayHarness.layerWithRegistry(
+              { name: "mcp-cp-p2-1-post-commit" },
+              adapters,
+              { databaseLayer: database, runEffectWorker: false },
+            );
+            const threadMgmt = ThreadManagement.layer.pipe(
+              Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+              Layer.provideMerge(orchestration),
+            );
+            return McpHttpServer.layerThreadToolkit.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+              Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+              Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+              Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+              Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+              Layer.provide(NodeCrypto.layer),
+              Layer.provideMerge(adapters),
+              Layer.provideMerge(threadMgmt),
+              Layer.provideMerge(failingSettings),
+            );
+          })(),
+        ),
+      );
+
+      // 4. Real ServerSettings.layer with a redacted unrelated provider secret and a failing
+      //    ServerSecretStore: getSettings fails, while t3_thread_configure read & write succeed
+      //    without calling secretStore.get.
+      const secretReads = yield* Ref.make(0);
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const server = yield* McpServer.McpServer;
+        const orchestrator = yield* OrchestratorV2;
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            providerInstances: {
+              codex: {
+                driver: "codex",
+                config: {},
+                environment: [
+                  {
+                    name: "UNRELATED_API_KEY",
+                    value: "",
+                    sensitive: true,
+                    valueRedacted: true,
+                  },
+                ],
+              },
+            },
+            projectSettingsOverrides: {
+              [projectId]: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 95_000 } },
+                contextPolicyRevision: "proj-rev-secret-test",
+              },
+            },
+          }),
+        );
+        const materializedExit = yield* Effect.exit(settings.getSettings);
+        expect(materializedExit._tag).toBe("Failure");
+        expect(yield* Ref.get(secretReads)).toBeGreaterThan(0);
+
+        yield* Ref.set(secretReads, 0);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("p2-1-secret-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: secretThreadId,
+          projectId,
+          title: "No secret materialization",
+          modelSelection: selection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const readReply = yield* server
+          .callTool({ name: "t3_thread_configure", arguments: { threadId: secretThreadId } })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        expect(readReply.isError).toBe(false);
+        expect(readReply.structuredContent).toMatchObject({
+          contextPolicy: null,
+          contextPolicyState: {
+            effectiveSource: "project",
+            projectPolicy: { mode: "threshold", at: { unit: "tokens", value: 95_000 } },
+            projectRevision: "proj-rev-secret-test",
+          },
+        });
+        const writeReply = yield* server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: { threadId: secretThreadId, contextPolicy: threshold },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        expect(writeReply.isError).toBe(false);
+        expect(writeReply.structuredContent).toMatchObject({
+          contextPolicyAck: {
+            threadId: secretThreadId,
+            contextPolicy: threshold,
+            effectiveSource: "thread",
+          },
+        });
+        expect(yield* Ref.get(secretReads)).toBe(0);
+      }).pipe(
+        Effect.provide(
+          (() => {
+            const database = SqlitePersistence.layerMemory;
+            const adapters = ProviderAdapterRegistry.layerFromAdapters([
+              makeContextPolicyAdapter(nativeId, cap),
+            ]);
+            const serverConfig = ServerConfig.layerTest(process.cwd(), {
+              prefix: "t3-mcp-cp-secrets-",
+            }).pipe(Layer.provideMerge(NodeServices.layer));
+            const failingSecretStore = Layer.mock(ServerSecretStore.ServerSecretStore)({
+              get: (name) =>
+                Ref.update(secretReads, (count) => count + 1).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new ServerSecretStore.SecretStoreReadError({
+                        resource: name,
+                        cause: new Error("secret store unavailable"),
+                      }),
+                    ),
+                  ),
+                ),
+            });
+            const realSettings = ServerSettings.layer.pipe(
+              Layer.provide(failingSecretStore),
+              Layer.provide(ManagedPolicy.layerTest()),
+              Layer.provideMerge(database),
+              Layer.provideMerge(serverConfig),
+            );
+            const orchestration = ProviderReplayHarness.layerWithRegistry(
+              { name: "mcp-cp-p2-1-secrets" },
+              adapters,
+              { databaseLayer: database, runEffectWorker: false },
+            );
+            const threadMgmt = ThreadManagement.layer.pipe(
+              Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+              Layer.provideMerge(orchestration),
+            );
+            return McpHttpServer.layerThreadToolkit.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+              Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+              Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+              Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+              Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+              Layer.provide(NodeCrypto.layer),
+              Layer.provideMerge(adapters),
+              Layer.provideMerge(threadMgmt),
+              Layer.provideMerge(realSettings),
+            );
+          })(),
+        ),
+      );
+    });
+  },
+);
+
+it.effect(
+  "t3_thread_configure reports T3 turn-boundary thresholds as pending/qualifiedUsage via the G3b seam while preserving native binding status",
+  () => {
+    const t3Id = ProviderInstanceId.make("t3-boundary-provider");
+    const t3Cap: ContextPolicyCapability = {
+      mode: "t3",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "turnBoundary",
+    };
+    const projectId = ProjectId.make("project:cp-p2-2");
+    const targetId = ThreadId.make("thread:cp-p2-2");
+    const selection = { instanceId: t3Id, model: "model-t3" };
+    const providerThreadId = ProviderThreadId.make("pt:p2-2");
+    const providerSessionId = ProviderSessionId.make("ps:p2-2");
+    const nativeThreadId = "native-p2-2";
+    const attachment = {
+      providerSessionId,
+      providerThreadId,
+      nativeThreadId,
+      generation: "gen-p2-2",
+    };
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const read = () =>
+        server
+          .callTool({ name: "t3_thread_configure", arguments: { threadId: targetId } })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("p2-2-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId: targetId,
+        projectId,
+        title: "T3 boundary status",
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+
+      const rev1 = CommandId.make("p2-2-rev-1");
+      const policy100k = { mode: "threshold", at: { unit: "tokens", value: 100_000 } } as const;
+      yield* orchestrator.dispatch({
+        type: "thread.context-policy.set",
+        commandId: rev1,
+        threadId: targetId,
+        contextPolicy: policy100k,
+      });
+
+      const runId = RunId.make("run:p2-2-completed");
+      const attemptId = RunAttemptId.make("att:p2-2-completed");
+      const turnId = ProviderTurnId.make("pturn:p2-2-completed");
+      const basis = { modelSelection: selection, windowTokens: 200_000 };
+      const admittedSnapshot = {
+        key: { source: "thread" as const, revision: rev1 },
+        threadRevision: rev1,
+        basis,
+        policy: policy100k,
+        capability: t3Cap,
+        resolution: {
+          status: "ready" as const,
+          target: { mode: "threshold" as const, atTokens: 100_000 },
+        },
+      };
+      const baseProviderThread = {
+        id: providerThreadId,
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: t3Id,
+        providerSessionId,
+        appThreadId: targetId,
+        ownerNodeId: null,
+        nativeThreadRef: {
+          driver: ProviderDriverKind.make("codex"),
+          nativeId: nativeThreadId,
+          strength: "strong" as const,
+        },
+        nativeConversationHeadRef: null,
+        status: "idle" as const,
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const baseTurn = {
+        id: turnId,
+        providerThreadId,
+        nodeId: NodeId.make("node:p2-2-completed"),
+        runAttemptId: attemptId,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed" as const,
+        startedAt: now,
+        completedAt: now,
+      };
+      const baseMeasurement = {
+        boundary: { runId, attemptId, providerTurnId: turnId },
+        attachment,
+        basis,
+        quality: "exact" as const,
+        source: "modelStep" as const,
+        sampleOrdinal: 1,
+      };
+
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("p2-2-session"),
+            type: "provider-session.attached",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: t3Id,
+            occurredAt: now,
+            payload: {
+              id: providerSessionId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: t3Id,
+              status: "ready",
+              cwd: "/repo",
+              model: selection.model,
+              capabilities: CodexProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+          },
+          {
+            id: EventId.make("p2-2-run"),
+            type: "run.created",
+            threadId: targetId,
+            runId,
+            providerInstanceId: t3Id,
+            occurredAt: now,
+            payload: {
+              id: runId,
+              threadId: targetId,
+              ordinal: 1,
+              providerInstanceId: t3Id,
+              modelSelection: selection,
+              providerThreadId,
+              userMessageId: MessageId.make("msg:p2-2-completed"),
+              rootNodeId: NodeId.make("node:p2-2-completed"),
+              activeAttemptId: attemptId,
+              status: "completed",
+              contextPolicy: admittedSnapshot,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+          {
+            id: EventId.make("p2-2-attempt"),
+            type: "run-attempt.updated",
+            threadId: targetId,
+            runId,
+            providerInstanceId: t3Id,
+            occurredAt: now,
+            payload: {
+              id: attemptId,
+              runId,
+              attemptOrdinal: 1,
+              rootNodeId: NodeId.make("node:p2-2-completed"),
+              providerInstanceId: t3Id,
+              providerThreadId,
+              providerTurnId: turnId,
+              reason: "initial",
+              status: "completed",
+              startedAt: now,
+              completedAt: now,
+            },
+          },
+          {
+            id: EventId.make("p2-2-turn"),
+            type: "provider-turn.updated",
+            threadId: targetId,
+            runId,
+            providerInstanceId: t3Id,
+            driver: ProviderDriverKind.make("codex"),
+            occurredAt: now,
+            payload: baseTurn,
+          },
+          {
+            id: EventId.make("p2-2-pt"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: t3Id,
+            occurredAt: now,
+            payload: baseProviderThread,
+          },
+        ],
+      });
+
+      const checkBoundaryCase = (
+        label: string,
+        threadMeasurement:
+          | typeof baseMeasurement
+          | (Omit<typeof baseMeasurement, "quality"> & { quality: "lowerBound" })
+          | (typeof baseMeasurement & { nativeHeadId: string })
+          | undefined,
+        turnMeasurement: typeof baseMeasurement | undefined,
+        negotiation?: {
+          readonly attachment: typeof attachment;
+          readonly basis: typeof basis;
+          readonly canCompact: boolean;
+        },
+      ) =>
+        Effect.gen(function* () {
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`p2-2-pt-${label}`),
+                type: "provider-thread.updated",
+                threadId: targetId,
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: t3Id,
+                occurredAt: now,
+                payload: {
+                  ...baseProviderThread,
+                  ...(negotiation === undefined ? {} : { contextPolicyNegotiation: negotiation }),
+                  contextUsage: {
+                    usedTokens: 120_000,
+                    maxTokens: 200_000,
+                    ...(threadMeasurement === undefined
+                      ? {}
+                      : { policyMeasurement: threadMeasurement }),
+                  },
+                },
+              },
+              {
+                id: EventId.make(`p2-2-turn-${label}`),
+                type: "provider-turn.updated",
+                threadId: targetId,
+                runId,
+                providerInstanceId: t3Id,
+                driver: ProviderDriverKind.make("codex"),
+                occurredAt: now,
+                payload: {
+                  ...baseTurn,
+                  tokenUsage: {
+                    usedTokens: 120_000,
+                    maxTokens: 200_000,
+                    updatedAt: DateTime.formatIso(now),
+                    ...(turnMeasurement === undefined
+                      ? {}
+                      : { policyMeasurement: turnMeasurement }),
+                  },
+                },
+              },
+            ],
+          });
+          const reply = yield* read();
+          expect(reply.isError, label).toBe(false);
+          expect(reply.structuredContent, label).toMatchObject({
+            contextPolicy: policy100k,
+            contextPolicyState: {
+              threadRevision: rev1,
+              windowTokens: 200_000,
+              resolvedTokens: { atTokens: 100_000 },
+              effectiveStatus: { status: "pending", reason: "qualifiedUsage" },
+            },
+          });
+        });
+
+      // G3h never reports `applied` for a T3-enforced threshold on its own evidence:
+      // all boundary variants stay pending/qualifiedUsage with stored policy & resolvedTokens visible.
+      yield* checkBoundaryCase("exact-thread", baseMeasurement, undefined);
+      yield* checkBoundaryCase(
+        "lower-bound-only",
+        { ...baseMeasurement, quality: "lowerBound", sampleOrdinal: 2 },
+        undefined,
+      );
+      yield* checkBoundaryCase(
+        "exact-turn-only",
+        undefined,
+        { ...baseMeasurement, sampleOrdinal: 3 },
+        { attachment, basis, canCompact: true },
+      );
+      yield* checkBoundaryCase(
+        "unsaved-native-head",
+        { ...baseMeasurement, sampleOrdinal: 4, nativeHeadId: "qa-recorded-head" },
+        undefined,
+      );
+
+      // A spent gate from an earlier session on the same native conversation never reports applied either.
+      const { thread: withPolicy } = yield* orchestrator.getThreadRecords(targetId, []);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("p2-2-spent-reattached"),
+            type: "thread.metadata-updated",
+            threadId: targetId,
+            providerInstanceId: t3Id,
+            occurredAt: now,
+            payload: {
+              ...withPolicy,
+              contextPolicyGate: {
+                key: { source: "thread", revision: rev1 },
+                disposition: "spent",
+                boundary: baseMeasurement.boundary,
+                basis,
+                attachment: {
+                  ...attachment,
+                  providerSessionId: ProviderSessionId.make("ps:p2-2-before-restart"),
+                  generation: "gen-before-restart",
+                },
+              },
+            },
+          },
+        ],
+      });
+      yield* checkBoundaryCase(
+        "spent-same-conversation-reattached",
+        { ...baseMeasurement, sampleOrdinal: 5 },
+        undefined,
+      );
+
+      // Where a provider thread publishes its own live binding matching the current policy, keep reporting it.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("p2-2-binding-control"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: t3Id,
+            occurredAt: now,
+            payload: {
+              ...baseProviderThread,
+              contextPolicyBinding: {
+                key: { source: "thread", revision: rev1 },
+                threadRevision: rev1,
+                basis,
+                attachment,
+                result: {
+                  status: "applied",
+                  target: { mode: "threshold", atTokens: 100_000 },
+                },
+              },
+            },
+          },
+        ],
+      });
+      const bindingReply = yield* read();
+      expect(bindingReply.isError).toBe(false);
+      expect(bindingReply.structuredContent).toMatchObject({
+        contextPolicy: policy100k,
+        contextPolicyState: {
+          threadRevision: rev1,
+          windowTokens: 200_000,
+          resolvedTokens: { atTokens: 100_000 },
+          effectiveStatus: {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          },
+        },
+      });
+    }).pipe(
+      Effect.provide(layerRealContextPolicyConfigure([makeContextPolicyAdapter(t3Id, t3Cap)])),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_configure preserves active observedAutoCompactThreshold when a retired provider thread reports newer usage",
+  () => {
+    const activeInstanceId = ProviderInstanceId.make("native-p3-1-active");
+    const retiredInstanceId = ProviderInstanceId.make("native-p3-1-retired");
+    const cap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: true,
+      scope: "session",
+      applies: "nextSession",
+    };
+    const projectId = ProjectId.make("project:cp-p3-1");
+    const targetId = ThreadId.make("thread:cp-p3-1");
+    const selection = { instanceId: activeInstanceId, model: "model-a" };
+    const activePtId = ProviderThreadId.make("pt:p3-1-active");
+    const retiredPtId = ProviderThreadId.make("pt:p3-1-retired");
+    const sessionId = ProviderSessionId.make("ps:p3-1");
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const t0 = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
+      const t1 = DateTime.makeUnsafe("2026-01-01T00:00:01Z");
+      const read = () =>
+        server
+          .callTool({ name: "t3_thread_configure", arguments: { threadId: targetId } })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("p3-1-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId: targetId,
+        projectId,
+        title: "Active usage isolation",
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+
+      const activePt = {
+        id: activePtId,
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: activeInstanceId,
+        providerSessionId: sessionId,
+        appThreadId: targetId,
+        ownerNodeId: null,
+        nativeThreadRef: {
+          driver: ProviderDriverKind.make("codex"),
+          nativeId: "native-p3-1-active",
+          strength: "strong" as const,
+        },
+        nativeConversationHeadRef: null,
+        status: "idle" as const,
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: t0,
+        updatedAt: t0,
+      };
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("p3-1-active-pt"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: activeInstanceId,
+            occurredAt: t0,
+            payload: activePt,
+          },
+          {
+            id: EventId.make("p3-1-active-turn"),
+            type: "provider-turn.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: activeInstanceId,
+            occurredAt: t0,
+            payload: {
+              id: ProviderTurnId.make("pturn:p3-1-active"),
+              providerThreadId: activePtId,
+              nodeId: NodeId.make("node:p3-1-active"),
+              runAttemptId: null,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "completed",
+              startedAt: t0,
+              completedAt: t0,
+              tokenUsage: {
+                usedTokens: 10_000,
+                maxTokens: 200_000,
+                autoCompactThreshold: 167_000,
+                updatedAt: DateTime.formatIso(t0),
+              },
+            },
+          },
+        ],
+      });
+
+      const beforeRetired = yield* read();
+      expect(beforeRetired.structuredContent).toMatchObject({
+        contextPolicyState: { observedAutoCompactThreshold: 167_000 },
+      });
+
+      // Late usage from a retired provider thread with a newer timestamp must not hide the active turn's threshold.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("p3-1-retired-pt"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: retiredInstanceId,
+            occurredAt: t1,
+            payload: {
+              ...activePt,
+              id: retiredPtId,
+              providerInstanceId: retiredInstanceId,
+              nativeThreadRef: {
+                driver: ProviderDriverKind.make("codex"),
+                nativeId: "native-p3-1-retired",
+                strength: "strong",
+              },
+              status: "closed",
+              updatedAt: t1,
+            },
+          },
+          {
+            id: EventId.make("p3-1-retired-turn"),
+            type: "provider-turn.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: retiredInstanceId,
+            occurredAt: t1,
+            payload: {
+              id: ProviderTurnId.make("pturn:p3-1-retired"),
+              providerThreadId: retiredPtId,
+              nodeId: NodeId.make("node:p3-1-retired"),
+              runAttemptId: null,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "completed",
+              startedAt: t1,
+              completedAt: t1,
+              tokenUsage: {
+                usedTokens: 10_000,
+                maxTokens: 200_000,
+                autoCompactThreshold: 88_000,
+                updatedAt: DateTime.formatIso(t1),
+              },
+            },
+          },
+        ],
+      });
+
+      const afterRetired = yield* read();
+      expect(afterRetired.structuredContent).toMatchObject({
+        contextPolicyState: { observedAutoCompactThreshold: 167_000 },
+      });
+    }).pipe(
+      Effect.provide(
+        layerRealContextPolicyConfigure([makeContextPolicyAdapter(activeInstanceId, cap)]),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_configure propagates remaining projection lookup failures to unavailable status rather than missing usage",
+  () => {
+    const t3Id = ProviderInstanceId.make("t3-lookup-failure");
+    const t3Cap: ContextPolicyCapability = {
+      mode: "t3",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "turnBoundary",
+    };
+    const projectId = ProjectId.make("project:cp-f3");
+    const targetId = ThreadId.make("thread:cp-f3");
+    const selection = { instanceId: t3Id, model: "model-t3" };
+    const providerThreadId = ProviderThreadId.make("pt:cp-f3");
+    const providerSessionId = ProviderSessionId.make("ps:cp-f3");
+    const policy100k = { mode: "threshold", at: { unit: "tokens", value: 100_000 } } as const;
+    const rev1 = CommandId.make("cp-f3-current-rev");
+
+    return Effect.gen(function* () {
+      const failProviderTurnsLookup = yield* Ref.make(false);
+      const database = SqlitePersistence.layerMemory;
+      const adapters = ProviderAdapterRegistry.layerFromAdapters([
+        makeContextPolicyAdapter(t3Id, t3Cap),
+      ]);
+      const orchestration = ProviderReplayHarness.layerWithRegistry(
+        { name: "mcp-cp-f3" },
+        adapters,
+        { databaseLayer: database, runEffectWorker: false },
+      ).pipe(Layer.provideMerge(ServerSettings.layerTest()));
+      const baseMgmt = ThreadManagement.layer.pipe(
+        Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+        Layer.provideMerge(orchestration),
+      );
+      const flakyMgmt = Layer.effect(
+        ThreadManagement.ThreadManagementService,
+        Effect.gen(function* () {
+          const inner = yield* ThreadManagement.ThreadManagementService;
+          return ThreadManagement.ThreadManagementService.of({
+            ...inner,
+            getProjectThreadRecords: (target, fields, filter) =>
+              Ref.get(failProviderTurnsLookup).pipe(
+                Effect.flatMap((shouldFail) =>
+                  shouldFail && fields.some((field) => field === "providerTurns")
+                    ? Effect.fail(
+                        new ThreadManagement.ThreadManagementProjectionLoadError({
+                          ...target,
+                          cause: new Error("fixture: providerTurns lookup unavailable"),
+                        }),
+                      )
+                    : inner.getProjectThreadRecords(target, fields, filter),
+                ),
+              ),
+          });
+        }),
+      ).pipe(Layer.provideMerge(baseMgmt));
+      const layer = McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provideMerge(adapters),
+        Layer.provideMerge(flakyMgmt),
+      );
+
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const orchestrator = yield* OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const configure = (args: Record<string, unknown> = {}) =>
+          server
+            .callTool({ name: "t3_thread_configure", arguments: { threadId: targetId, ...args } })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cp-f3-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: targetId,
+          projectId,
+          title: "Lookup failure fallback",
+          modelSelection: selection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.context-policy.set",
+          commandId: rev1,
+          threadId: targetId,
+          contextPolicy: policy100k,
+        });
+        const seeded = yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("cp-f3-pt"),
+              type: "provider-thread.updated",
+              threadId: targetId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: t3Id,
+              occurredAt: now,
+              payload: {
+                id: providerThreadId,
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: t3Id,
+                providerSessionId,
+                appThreadId: targetId,
+                ownerNodeId: null,
+                nativeThreadRef: {
+                  driver: ProviderDriverKind.make("codex"),
+                  nativeId: "native-cp-f3",
+                  strength: "strong",
+                },
+                nativeConversationHeadRef: null,
+                status: "idle",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                contextUsage: {
+                  usedTokens: 120_000,
+                  maxTokens: 200_000,
+                  policyMeasurement: {
+                    boundary: {
+                      runId: RunId.make("run:cp-f3"),
+                      attemptId: RunAttemptId.make("att:cp-f3"),
+                      providerTurnId: ProviderTurnId.make("pturn:cp-f3"),
+                    },
+                    attachment: {
+                      providerSessionId,
+                      providerThreadId,
+                      nativeThreadId: "native-cp-f3",
+                      generation: "gen-f3",
+                    },
+                    basis: { modelSelection: selection, windowTokens: 200_000 },
+                    quality: "exact",
+                    source: "modelStep",
+                    sampleOrdinal: 1,
+                  },
+                },
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("cp-f3-turn"),
+              type: "provider-turn.updated",
+              threadId: targetId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: t3Id,
+              occurredAt: now,
+              payload: {
+                id: ProviderTurnId.make("pturn:cp-f3"),
+                providerThreadId,
+                nodeId: NodeId.make("node:cp-f3"),
+                runAttemptId: null,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "completed",
+                startedAt: now,
+                completedAt: now,
+                tokenUsage: {
+                  usedTokens: 120_000,
+                  maxTokens: 200_000,
+                  autoCompactThreshold: 167_000,
+                  updatedAt: DateTime.formatIso(now),
+                },
+              },
+            },
+          ],
+        });
+
+        const healthyRead = yield* configure();
+        expect(healthyRead.isError).toBe(false);
+        expect(healthyRead.structuredContent).toMatchObject({
+          contextPolicyState: {
+            observedAutoCompactThreshold: 167_000,
+            effectiveStatus: { status: "pending", reason: "qualifiedUsage" },
+          },
+        });
+
+        yield* Ref.set(failProviderTurnsLookup, true);
+        const noOpWrite = yield* configure({ contextPolicy: policy100k });
+        expect(noOpWrite.isError).toBe(false);
+        expect(noOpWrite.structuredContent).toEqual({
+          sequence: seeded.at(-1)!.sequence,
+          contextPolicyAck: {
+            threadId: targetId,
+            contextPolicy: policy100k,
+            revision: rev1,
+            effectiveSource: "thread",
+            effectiveStatus: { status: "unavailable" },
+          },
+        });
+
+        const failedRead = yield* configure();
+        expect(declaredFailure(failedRead)).toMatchObject({ code: "orchestration_error" });
+      }).pipe(Effect.provide(layer));
+    });
+  },
+);
+
+it.effect(
+  "t3_thread_configure agrees with the stored policy and admitted run on a delegated app-owned child",
+  () => {
+    const t3Id = ProviderInstanceId.make("t3-delegation-truth");
+    const t3Cap: ContextPolicyCapability = {
+      mode: "t3",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "turnBoundary",
+    };
+    const projectId = ProjectId.make("project:cp-f4-delegation");
+    const parentId = ThreadId.make("thread:cp-f4-parent");
+    const selection = { instanceId: t3Id, model: "model-t3" };
+    const projectPolicy = { mode: "threshold", at: { unit: "tokens", value: 140_000 } } as const;
+    const parentPolicy = { mode: "threshold", at: { unit: "tokens", value: 100_000 } } as const;
+    const parentRevision = CommandId.make("cp-f4-parent-rev");
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        projectContextDefaults: { [projectId]: { contextPolicy: projectPolicy } },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cp-f4-create-parent"),
+        threadId: parentId,
+        projectId,
+        title: "Delegation parent",
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.context-policy.set",
+        commandId: parentRevision,
+        threadId: parentId,
+        contextPolicy: parentPolicy,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cp-f4-parent-msg"),
+        threadId: parentId,
+        messageId: MessageId.make("msg:cp-f4-parent"),
+        text: "Review this parser",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const [parentRun] = (yield* orchestrator.getThreadRecords(parentId, ["runs"])).runs;
+      expect(parentRun?.rootNodeId).not.toBeNull();
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("cp-f4-delegate"),
+        parentThreadId: parentId,
+        parentRunId: parentRun!.id,
+        parentNodeId: parentRun!.rootNodeId!,
+        task: "Review the parser",
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const [delegated] = (yield* orchestrator.getThreadRecords(parentId, ["subagents"])).subagents;
+      const childThreadId = delegated?.childThreadId;
+      expect(childThreadId).not.toBeNull();
+      const { thread: childThread, runs: childRuns } = yield* orchestrator.getThreadRecords(
+        childThreadId!,
+        ["runs"],
+      );
+      expect(childThread.contextPolicy).toEqual(parentPolicy);
+      expect(childThread.contextPolicyRevision).toBe(parentRevision);
+      expect(childRuns[0]?.contextPolicy).toMatchObject({
+        key: { source: "thread", revision: parentRevision },
+        threadRevision: parentRevision,
+        policy: parentPolicy,
+      });
+
+      const read = yield* server
+        .callTool({
+          name: "t3_thread_configure",
+          arguments: { threadId: childThreadId! },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(read.isError).toBe(false);
+      expect(read.structuredContent).toMatchObject({
+        threadId: childThreadId!,
+        contextPolicy: childThread.contextPolicy,
+        contextPolicyState: {
+          effectiveSource: childRuns[0]?.contextPolicy?.key.source,
+          effectivePolicy: childRuns[0]?.contextPolicy?.policy,
+          projectPolicy,
+          threadRevision: childThread.contextPolicyRevision,
+          editable: false,
+        },
+      });
+    }).pipe(
+      Effect.provide(layerRealContextPolicyConfigure([makeContextPolicyAdapter(t3Id, t3Cap)])),
     );
   },
 );

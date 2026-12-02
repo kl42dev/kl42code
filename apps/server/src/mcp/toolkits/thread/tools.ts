@@ -1,13 +1,20 @@
 import {
   ActivePromptSkillName,
+  CommandId,
+  ContextPolicy,
+  ContextPolicyBinding,
+  ContextPolicyCapability,
   MAX_ACTIVE_PROMPT_SKILLS,
   OrchestratorMcpEnvironmentTarget,
+  PositiveInt,
+  ProviderInstanceId,
   ScheduledTaskId,
   ScheduledTask,
   OrchestrationSearchThreadsInput,
   OrchestrationThreadSearchMatch,
   OrchestrationV2ThreadForkSourcePoint,
   OrchestrationV2ContextTransfer,
+  ThreadContextPolicy,
   TrimmedNonEmptyString,
   ModelSelection,
   RuntimeMode,
@@ -28,9 +35,12 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import { AdvertisedPropertySchemas } from "../../advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
@@ -154,17 +164,68 @@ const PendingRequestTool = Tool.make("t3_pending_request", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
+const ThreadContextPolicyEffectiveStatus = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("defaults") }),
+  ContextPolicyBinding.fields.result,
+]);
+const ThreadConfigureAckEffectiveStatus = Schema.Union([
+  ThreadContextPolicyEffectiveStatus,
+  Schema.Struct({ status: Schema.Literal("unavailable") }),
+]);
+const ThreadContextPolicyState = Schema.Struct({
+  effectiveSource: Schema.Literals(["thread", "project", "baseline"]),
+  effectivePolicy: Schema.NullOr(ThreadContextPolicy),
+  projectPolicy: Schema.NullOr(ContextPolicy),
+  threadRevision: Schema.NullOr(CommandId),
+  projectRevision: Schema.optionalKey(TrimmedNonEmptyString),
+  resolvedTokens: Schema.optionalKey(
+    Schema.Struct({
+      atTokens: Schema.NullOr(NonNegativeInt),
+      backgroundAtTokens: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+    }),
+  ),
+  backgroundPointInactive: Schema.optionalKey(Schema.Literal(true)),
+  windowTokens: Schema.NullOr(PositiveInt),
+  capability: Schema.NullOr(ContextPolicyCapability),
+  editable: Schema.Boolean,
+  effectiveStatus: ThreadContextPolicyEffectiveStatus,
+  previousApplied: ContextPolicyBinding.fields.previousApplied,
+  observedAutoCompactThreshold: Schema.NullOr(PositiveInt),
+  activeProviderInstanceId: Schema.optionalKey(ProviderInstanceId),
+  activeModelSelection: Schema.optionalKey(ModelSelection),
+});
 const threadConfiguration = Schema.Struct({
   threadId: ThreadId,
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   activePromptSkills: Schema.optional(Schema.Array(Schema.String)),
+  contextPolicy: Schema.optional(Schema.NullOr(ThreadContextPolicy)),
+  contextPolicyState: Schema.optional(ThreadContextPolicyState),
+});
+export const ThreadConfigureContextPolicyResult = Schema.Struct({
+  sequence: NonNegativeInt,
+  contextPolicyAck: Schema.Union([
+    Schema.Struct({
+      threadId: ThreadId,
+      contextPolicy: ThreadContextPolicy,
+      revision: CommandId,
+      effectiveSource: Schema.Literal("thread"),
+      effectiveStatus: ThreadConfigureAckEffectiveStatus,
+    }),
+    Schema.Struct({
+      threadId: ThreadId,
+      contextPolicy: Schema.Null,
+      revision: Schema.NullOr(CommandId),
+      effectiveSource: Schema.Literals(["project", "baseline", "unavailable"]),
+      effectiveStatus: ThreadConfigureAckEffectiveStatus,
+    }),
+  ]),
 });
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
-    'Read thread settings. Change active prompts only when asked. Send {"activePromptSkills":[]} for off, {"activePromptSkills":null} to inherit project or environment defaults, or a list of skill names to pin. Omitting the field keeps the selection. Reads omit inherited pins. Set provider, model and options with `modelSelection` from `orchestrator_capabilities`. Permission modes stay. Omit `threadId` for this thread.',
+    "Read settings (threadId defaults here). Edit activePromptSkills or contextPolicy only on request. activePromptSkills: [] off, null inherit project/env, names pin (inherited reads omit). modelSelection from orchestrator_capabilities. Modes stay. Set contextPolicy alone. Null inherits project. Never edit provider config. Threshold needs at: {unit:'tokens',value:N} or {unit:'windowShare',basisPoints:1..9999}. Optional backgroundAt: same unit, lower.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -174,9 +235,32 @@ const ThreadConfigureTool = Tool.make("t3_thread_configure", {
         Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
       ),
     ),
+    contextPolicy: Schema.optional(Schema.NullOr(ThreadContextPolicy)),
   }),
-  success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),
-}).annotate(Tool.Destructive, true);
+  success: Schema.Union([
+    threadConfiguration,
+    ThreadConfigureContextPolicyResult,
+    OrchestrationV2DispatchCommandResult,
+  ]),
+  dependencies: [
+    ...commandTool.dependencies,
+    ServerSettings.ServerSettingsService,
+    ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+  ],
+})
+  .annotate(Tool.Destructive, true)
+  // Advertise the compact point shape in the tool catalog while decoding with ThreadContextPolicy directly.
+  .annotate(AdvertisedPropertySchemas, {
+    contextPolicy: {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["off", "threshold", "providerDefaults"] },
+        at: { type: "object" },
+        backgroundAt: { type: "object" },
+      },
+      required: ["mode"],
+    },
+  });
 
 const ThreadTransferTool = Tool.make("t3_thread_transfer", {
   ...commandTool,

@@ -500,6 +500,8 @@ export interface OrchestratorV2DispatchResult {
   readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
   /** The command id was already accepted; analytics skip it. */
   readonly replayed?: true;
+  /** Authoritative thread snapshot taken under the thread lock when a policy write was a no-op. */
+  readonly unchangedThread?: OrchestrationV2AppThread;
 }
 
 export interface ThreadTaskStopPlanTargetInput {
@@ -2481,7 +2483,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: "Invalid context policy.",
       });
     }
-    if (Equal.equals(thread.contextPolicy ?? null, contextPolicy)) return;
+    if (Equal.equals(thread.contextPolicy ?? null, contextPolicy)) return thread;
     if (contextPolicy !== null && contextPolicy.mode !== "providerDefaults") {
       const activeProviderThreadId = thread.activeProviderThreadId;
       const providerThread =
@@ -2530,6 +2532,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         contextPolicyRevision: commandId,
       },
     });
+    return undefined;
   });
 
   const mapDelegatedCompletionError = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -18617,6 +18620,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         EventSinkV2Shape["commitCommand"]
       >[0]["piDurableCancelLinkedStart"];
       readonly rescueComposerMessageId?: MessageId;
+      readonly unchangedThread?: OrchestrationV2AppThread;
     },
     OrchestratorV2Error
   > {
@@ -18644,6 +18648,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerHostQueueResume = resume;
     };
     const composerStamp = yield* Ref.make<MessageId | undefined>(undefined);
+    let unchangedThread: OrchestrationV2AppThread | undefined;
     switch (command.type) {
       case "thread.create": {
         yield* dispatchThreadCreate(command, events);
@@ -18880,7 +18885,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       }
       case "thread.context-policy.set":
-        yield* dispatchContextPolicySet(command, events);
+        unchangedThread = yield* dispatchContextPolicySet(command, events);
         break;
       case "thread.context-rescue-order.set": {
         const thread = (yield* loadProjectionForCommand(command, [])).thread;
@@ -19262,6 +19267,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(providerHostQueueResume === undefined ? {} : { providerHostQueueResume }),
       ...(piDurableQueueRecheckSource === undefined ? {} : { piDurableQueueRecheckSource }),
       ...(piDurableCancelLinkedStart === undefined ? {} : { piDurableCancelLinkedStart }),
+      ...(unchangedThread === undefined ? {} : { unchangedThread }),
     };
   });
 
@@ -19315,10 +19321,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
+    let unchangedThread: OrchestrationV2AppThread | undefined;
+    if (command.type === "thread.context-policy.set" && storedEvents.length === 0) {
+      const latestSequence = yield* mapDispatchError(command)(
+        eventSink.latestSequence({ threadId: command.threadId }),
+      );
+      if (latestSequence === receipt.resultSequence) {
+        unchangedThread = yield* mapDispatchError(command)(
+          projectionStore.getThread(command.threadId),
+        );
+      }
+    }
     return {
       sequence: receipt.resultSequence,
       storedEvents,
       replayed: true,
+      ...(unchangedThread === undefined ? {} : { unchangedThread }),
     } satisfies OrchestratorV2DispatchResult;
   });
 
@@ -19547,6 +19565,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return {
         sequence: resultSequence,
         storedEvents: [],
+        ...(plan.unchangedThread === undefined ? {} : { unchangedThread: plan.unchangedThread }),
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);

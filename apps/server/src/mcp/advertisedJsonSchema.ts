@@ -1,3 +1,4 @@
+import * as Context from "effect/Context";
 import * as Predicate from "effect/Predicate";
 import { Tool } from "effect/ai";
 
@@ -102,10 +103,40 @@ const compact = (schema: Json, optional: boolean): Json => {
 };
 
 /**
+ * Optional compact advertised JSON schemas for specific top-level parameters of a tool.
+ * Affects only the advertised catalog schema; decoding still runs the tool's full schema.
+ */
+export const AdvertisedPropertySchemas = Context.Reference<Readonly<Record<string, JsonObject>>>(
+  "t3/mcp/AdvertisedPropertySchemas",
+  {
+    defaultValue: () => ({}),
+  },
+);
+
+/**
  * The input schema T3 advertises for a tool. Drops JSON noise that every thread pays for:
  * `additionalProperties: true`, safe-integer bounds, nested `anyOf`, JSON-string fallbacks, and
  * the `null` branch of optional properties. A tagged union of objects becomes one object.
  * Decoding still uses the full schema, so each tag's own required fields still apply.
  */
-export const advertisedJsonSchema = (tool: Tool.Any) =>
-  compact(Tool.getJsonSchema(tool), false) as ReturnType<typeof Tool.getJsonSchema>;
+export const advertisedJsonSchema = (tool: Tool.Any) => {
+  const compacted = compact(Tool.getJsonSchema(tool), false);
+  const overrides = Context.get(tool.annotations, AdvertisedPropertySchemas);
+  if (
+    Object.keys(overrides).length > 0 &&
+    Predicate.isObject(compacted) &&
+    Predicate.isObject(compacted.properties)
+  ) {
+    const properties = compacted.properties;
+    return {
+      ...compacted,
+      properties: {
+        ...properties,
+        ...Object.fromEntries(
+          Object.entries(overrides).filter(([key]) => Object.hasOwn(properties, key)),
+        ),
+      },
+    } as ReturnType<typeof Tool.getJsonSchema>;
+  }
+  return compacted as ReturnType<typeof Tool.getJsonSchema>;
+};
