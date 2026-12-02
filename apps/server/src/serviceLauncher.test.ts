@@ -2613,6 +2613,66 @@ process.send("ready");
     }),
   );
 
+  it.effect("refuses an expired IPC request from a still-connected child", () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-expired-update-", {
+        createStateDir: true,
+      });
+      const { baseDir, stateDir } = fixture;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const statePath = path.join(baseDir, "runtime", "service-state.json");
+      const databasePath = path.join(stateDir, "statev2.sqlite");
+      const replyPath = path.join(baseDir, "update-reply");
+      yield* fs.writeFileString(databasePath, "live database");
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(baseDir, "runtime", "versions", "1.0.0"),
+        `
+process.on("message", (value) => {
+  require("node:fs").writeFileSync(${JSON.stringify(replyPath)}, value.type);
+  process.send("reply");
+});
+process.send({
+  type: "request-update",
+  targetVersion: "1.1.0",
+  dbPath: ${JSON.stringify(databasePath)},
+  deadline: { requestId: "expired-update", expiresAt: 1 },
+});
+`,
+      );
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(baseDir, "runtime", "versions", "1.1.0"),
+        "process.exit(79);",
+      );
+      const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.0.0" } as const;
+      yield* Effect.promise(() => writeServiceState(statePath, state));
+      const replied = Promise.withResolvers<void>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          spawnHook.current = (child) =>
+            child.on("message", (value) => {
+              if (value === "reply") replied.resolve();
+            });
+        }),
+        () =>
+          Effect.sync(() => {
+            spawnHook.current = undefined;
+          }),
+      );
+      const launcher = new Launcher(baseDir, state, { environment: fixture.childEnv() });
+      const running = launcher.run();
+      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+      yield* Effect.promise(() => Promise.race([replied.promise, running]));
+      assert.equal(yield* fs.readFileString(replyPath), "update-rejected");
+      assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), state);
+      assert.isFalse(yield* fs.exists(path.join(stateDir, ".service-update-pending")));
+    }),
+  );
+
   it.effect("stops a running preflight before releasing admission and starts no child", () =>
     Effect.gen(function* () {
       const fixture = yield* acquireIsolatedHomeFixture("t3-guard-stop-probe-", {

@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import packageJson from "../../package.json" with { type: "json" };
 import {
@@ -19,7 +20,10 @@ import {
 import {
   decodeServiceLauncherContext,
   decodeServiceLauncherParentMessage,
+  parseServiceState,
   SERVICE_LAUNCHER_CONTEXT_ENV,
+  SERVICE_UPDATE_REQUEST_WAIT_MS,
+  serviceUpdateRequestClock,
   type ServiceLauncherChildMessage,
   type ServiceLauncherParentMessage,
   type SupportedLauncherProtocol,
@@ -35,6 +39,7 @@ export class ServiceLauncherClientError extends Schema.TaggedError<ServiceLaunch
       "send",
       "disconnect",
       "timeout",
+      "decision-unreadable",
     ]),
     cause: Schema.optional(Schema.Defect()),
   },
@@ -53,6 +58,8 @@ export class ServiceLauncherClientError extends Schema.TaggedError<ServiceLaunch
         return "The service launcher disconnected before acknowledging the request.";
       case "timeout":
         return "The service launcher did not respond within 30 seconds.";
+      case "decision-unreadable":
+        return "Could not verify the update decision. Run t3 service status before retrying.";
     }
   }
 }
@@ -267,6 +274,8 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
   const exchange = (
     message: ServiceLauncherChildMessage,
     accept: (reply: ServiceLauncherParentMessage) => boolean,
+    onTimeout = (): Effect.Effect<ServiceLauncherParentMessage, ServiceLauncherClientError> =>
+      Effect.fail(new ServiceLauncherClientError({ operation: "timeout" })),
   ) =>
     Effect.callback<ServiceLauncherParentMessage, ServiceLauncherClientError>((resume) => {
       if (!managed) {
@@ -311,29 +320,69 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
       return Effect.sync(cleanup);
     }).pipe(
       Effect.timeoutOrElse({
-        duration: "30 seconds",
-        orElse: () => Effect.fail(new ServiceLauncherClientError({ operation: "timeout" })),
+        duration: SERVICE_UPDATE_REQUEST_WAIT_MS,
+        orElse: onTimeout,
       }),
     );
 
-  const requestUpdate = (input: { readonly targetVersion: string; readonly dbPath: string }) =>
-    exchange(
-      { type: "request-update", ...input },
-      (reply) => reply.type === "update-accepted" || reply.type === "update-rejected",
-    ).pipe(
-      Effect.flatMap((reply) =>
-        reply.type === "update-accepted"
-          ? Effect.succeed(reply.updateId)
-          : reply.type === "update-rejected"
-            ? Effect.fail(
-                new ServiceLauncherRejectedError({
-                  targetVersion: input.targetVersion,
-                  reason: reply.reason,
+  const requestUpdate = Effect.fn("cloud.service_launcher_client.request_update")(
+    function* (input: { readonly targetVersion: string; readonly dbPath: string }) {
+      const statePath = context?.updateStatePath;
+      const deadline =
+        statePath === undefined
+          ? undefined
+          : {
+              requestId: yield* SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
+                Effect.provide(NodeCrypto.layer),
+              ),
+              expiresAt: serviceUpdateRequestClock() + SERVICE_UPDATE_REQUEST_WAIT_MS,
+            };
+      const checkDecision =
+        statePath === undefined || deadline === undefined
+          ? undefined
+          : () =>
+              fs.readFileString(statePath).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ServiceLauncherClientError({ operation: "decision-unreadable", cause }),
+                ),
+                Effect.flatMap((contents) => {
+                  const selection = parseServiceState(contents);
+                  if (selection === undefined) {
+                    return Effect.fail(
+                      new ServiceLauncherClientError({ operation: "decision-unreadable" }),
+                    );
+                  }
+                  return selection.update?.id === deadline.requestId
+                    ? Effect.succeed({
+                        type: "update-accepted",
+                        updateId: deadline.requestId,
+                      } as const)
+                    : Effect.fail(new ServiceLauncherClientError({ operation: "timeout" }));
                 }),
-              )
-            : Effect.die("service launcher returned an impossible update response"),
-      ),
-    );
+              );
+      return yield* exchange(
+        { type: "request-update", ...input, ...(deadline === undefined ? {} : { deadline }) },
+        (reply) =>
+          (reply.type === "update-accepted" || reply.type === "update-rejected") &&
+          reply.requestId === deadline?.requestId,
+        checkDecision,
+      ).pipe(
+        Effect.flatMap((reply) =>
+          reply.type === "update-accepted"
+            ? Effect.succeed(reply.updateId)
+            : reply.type === "update-rejected"
+              ? Effect.fail(
+                  new ServiceLauncherRejectedError({
+                    targetVersion: input.targetVersion,
+                    reason: reply.reason,
+                  }),
+                )
+              : Effect.die("service launcher returned an impossible update response"),
+        ),
+      );
+    },
+  );
 
   const pending = context?.update?.status === "pending" ? context.update : undefined;
   const outcome =
@@ -377,3 +426,4 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
 });
 
 export const layer = Layer.effect(ServiceLauncherClient, make());
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";

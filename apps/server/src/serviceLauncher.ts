@@ -89,6 +89,8 @@ import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_STATE_FILE,
+  SERVICE_UPDATE_REQUEST_WAIT_MS,
+  serviceUpdateRequestClock,
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STOP_MARKER_FILE,
   SERVICE_UNIT_ENV,
@@ -100,6 +102,7 @@ import {
 } from "./legacyServerOwner.ts";
 
 const HANDOFF_DELAY_MS = 2_000;
+const UPDATE_REPLY_WINDOW_MS = 1_000;
 /**
  * Migrations count toward it and can scale with the database: tens of GB on a cold page cache
  * take minutes. A missed window rolls back the database, so the next attempt pays the same cost.
@@ -450,7 +453,12 @@ async function statDatabaseFiles(dbPath: string): Promise<ReadonlyArray<NodeFS.S
 }
 
 // cp -c silently copies across volumes; require one device matching the APFS system volume's filesystem type.
-async function backupCanClone(dbPath: string, backupRoot: string): Promise<boolean> {
+async function backupCanClone(
+  dbPath: string,
+  backupRoot: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  signal?.throwIfAborted();
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const platform = process.platform;
   if (platform === "darwin") {
@@ -470,7 +478,7 @@ async function backupCanClone(dbPath: string, backupRoot: string): Promise<boole
     for (const suffix of DATABASE_FILE_SUFFIXES) {
       const source = `${dbPath}${suffix}`;
       if (suffix !== "" && !(await pathExists(source))) continue;
-      if (!(await runCp(["--reflink=always", source, `${probe}${suffix}`]))) return false;
+      if (!(await runCp(["--reflink=always", source, `${probe}${suffix}`], signal))) return false;
     }
     return true;
   } finally {
@@ -482,7 +490,7 @@ async function backupCanClone(dbPath: string, backupRoot: string): Promise<boole
 
 export interface BackupSpaceProbe {
   readonly readFreeBytes: (directory: string) => Promise<number>;
-  readonly canClone: (dbPath: string, backupRoot: string) => Promise<boolean>;
+  readonly canClone: (dbPath: string, backupRoot: string, signal?: AbortSignal) => Promise<boolean>;
 }
 
 const filesystemBackupSpaceProbe: BackupSpaceProbe = {
@@ -509,12 +517,12 @@ export async function databaseBackupBlocker(
   baseDir: string,
   dbPath: string,
   probe: Partial<BackupSpaceProbe> = {},
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
   const { readFreeBytes, canClone } = { ...filesystemBackupSpaceProbe, ...probe };
   const backupRoot = NodePath.join(baseDir, "runtime", "db-backup");
   await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
-  if (await isNoCopyOnWrite(dbPath)) await markNoCopyOnWrite(backupRoot);
-  await removeAbandonedBackupCopies(backupRoot);
+  signal?.throwIfAborted();
   const [files, free] = await Promise.all([statDatabaseFiles(dbPath), readFreeBytes(backupRoot)]);
   const size = files.reduce((total, file) => total + file.size, 0);
   const fullCopyBytes = size * 1.05 + ONLINE_BACKUP_WAL_HEADROOM_BYTES;
@@ -523,7 +531,7 @@ export async function databaseBackupBlocker(
     CLONED_BACKUP_MIN_HEADROOM_BYTES,
     size * CLONED_BACKUP_HEADROOM_FRACTION,
   );
-  const needed = (await canClone(dbPath, backupRoot)) ? clonedBytes : fullCopyBytes;
+  const needed = (await canClone(dbPath, backupRoot, signal)) ? clonedBytes : fullCopyBytes;
   if (free >= needed) return undefined;
   const gb = (bytes: number) => (bytes / GIB).toFixed(1);
   return `Not enough free disk space to back up the database before updating: ${gb(needed)} GB needed, ${gb(free)} GB free. Free up disk space and try again. The server was not stopped.`;
@@ -1005,7 +1013,8 @@ type CheckedPendingUpdate = {
   readonly candidate: RuntimeProof;
   readonly fallback: RuntimeProof;
   readonly assertAdmitted: (imageIdentity?: string, restored?: boolean) => void;
-  readonly publishFence: () => Promise<void>;
+  readonly publishFence: (beforePublish?: () => void) => Promise<void>;
+  readonly clearUnselectedFence: () => Promise<void>;
 };
 type OnlineSnapshot = {
   readonly target: ServiceDatabaseTarget;
@@ -1019,6 +1028,7 @@ type PendingExecution =
 type PendingExecutionOptions = {
   readonly phase: PendingUpdateFacts["phase"];
   readonly online?: OnlineSnapshot | undefined;
+  readonly expiresAt?: number;
   readonly failure?:
     | { readonly status: "rolled-back" | "failed"; readonly reason: string }
     | undefined;
@@ -1400,6 +1410,7 @@ export class Launcher {
     pending: PendingServiceUpdate,
     perform: (decision: PendingUpdateDecision, proof?: CheckedPendingUpdate) => Promise<A>,
     child?: ManagedChild,
+    signal = this.#stopSignal.signal,
   ): Promise<A> {
     const stopped = () =>
       this.#stopRequested ||
@@ -1420,10 +1431,9 @@ export class Launcher {
       fallback: "blocked",
     };
     if (facts.stopped) return perform(decidePendingServiceUpdate(facts));
-    const releaseSelection = await acquireServiceSelectionLock(
-      this.#statePath,
-      this.#stopSignal.signal,
-    ).catch(() => undefined);
+    const releaseSelection = await acquireServiceSelectionLock(this.#statePath, signal).catch(
+      () => undefined,
+    );
     if (releaseSelection === undefined) {
       const current = {
         ...facts,
@@ -1484,11 +1494,18 @@ export class Launcher {
             }
           }
         };
-        const publishFence = () =>
+        const publishFence = (beforePublish?: () => void) =>
           publishServiceUpdateFence(directory, fence, () => {
+            beforePublish?.();
             admission.assertHeld();
             assertFenceOwner();
           });
+        const clearUnselectedFence = async () => {
+          const installed = await readServiceState(this.#statePath);
+          if (sameServiceSelection(installed, this.#state) && installed.update?.id !== pending.id) {
+            await clearServiceUpdateFence(directory, fence);
+          }
+        };
         try {
           assertFenceOwner();
           if (phase !== "accept") await publishFence();
@@ -1505,7 +1522,16 @@ export class Launcher {
         const checked = { ...admitted, snapshot: snapshot.status, interrupted };
         let fallback: RuntimeProof = { status: "blocked" };
         let candidate: RuntimeProof = { status: "blocked" };
-        if (
+        if (phase === "accept") {
+          fallback = {
+            status: "ready",
+            stillInstalled: () => runtimeExists(this.#baseDir, pending.fromVersion),
+          };
+          candidate = {
+            status: "ready",
+            stillInstalled: () => runtimeExists(this.#baseDir, pending.targetVersion),
+          };
+        } else if (
           phase !== "commit" &&
           !stopped() &&
           (snapshot.status === "absent" ||
@@ -1576,6 +1602,7 @@ export class Launcher {
           fallback,
           assertAdmitted,
           publishFence,
+          clearUnselectedFence,
         });
       } finally {
         admission.release();
@@ -1665,6 +1692,7 @@ export class Launcher {
         pending,
         (decision, proof) => this.#executePendingDecision(pending, options, decision, proof),
         child,
+        this.#updateRequestSignal(options.expiresAt),
       );
     } catch (cause) {
       return this.#executePendingDecision(
@@ -1687,6 +1715,21 @@ export class Launcher {
     }
   }
 
+  #updateRequestSignal(expiresAt: number | undefined): AbortSignal {
+    if (expiresAt === undefined) return this.#stopSignal.signal;
+    return AbortSignal.any([
+      this.#stopSignal.signal,
+      AbortSignal.timeout(Math.max(0, expiresAt - serviceUpdateRequestClock())),
+    ]);
+  }
+
+  async #prepareBackupDirectory(pending: PendingServiceUpdate, target: ServiceDatabaseTarget) {
+    const directory = NodePath.dirname(databaseBackupDir(this.#baseDir, pending.id));
+    await NodeFSP.mkdir(directory, { recursive: true, mode: 0o700 });
+    if (await isNoCopyOnWrite(target.location.databasePath)) await markNoCopyOnWrite(directory);
+    await removeAbandonedBackupCopies(directory);
+  }
+
   async #executePendingDecision(
     pending: PendingServiceUpdate,
     options: PendingExecutionOptions,
@@ -1700,21 +1743,40 @@ export class Launcher {
     const { phase } = options;
     switch (decision.action) {
       case "accept": {
+        const assertRequestAlive = () => {
+          if (options.expiresAt !== undefined && serviceUpdateRequestClock() >= options.expiresAt) {
+            throw new PendingUpdateBlocked(
+              "The update request expired. Retry when the service is ready.",
+            );
+          }
+        };
+        assertRequestAlive();
         const blocker = await databaseBackupBlocker(
           this.#baseDir,
           proof.target.location.databasePath,
           this.#backupSpaceProbe,
+          this.#updateRequestSignal(options.expiresAt),
         ).catch(
           () =>
             "Could not check that the database backup fits before updating. The server was not stopped.",
         );
+        assertRequestAlive();
         if (blocker !== undefined) throw new PendingUpdateBlocked(blocker);
-        await proof.publishFence();
-        await this.#writeSelection({ ...this.#state, update: pending }, proof.assertAdmitted);
+        try {
+          await proof.publishFence(assertRequestAlive);
+          await this.#writeSelection({ ...this.#state, update: pending }, () => {
+            proof.assertAdmitted();
+            assertRequestAlive();
+          });
+        } catch (cause) {
+          await proof.clearUnselectedFence().catch(() => undefined);
+          throw cause;
+        }
         return { action: "accepted" };
       }
       case "capture": {
         if (phase === "online") {
+          await this.#prepareBackupDirectory(pending, proof.target);
           const copy = await startOnlineDatabaseBackup(
             databaseBackupDir(this.#baseDir, pending.id),
             proof.target.location.databasePath,
@@ -1733,6 +1795,7 @@ export class Launcher {
               ? online.target
               : undefined;
           online?.copy?.release();
+          if (onlineTarget === undefined) await this.#prepareBackupDirectory(pending, proof.target);
           imageIdentity = await captureServiceSnapshot({
             baseDir: this.#baseDir,
             pending,
@@ -2013,6 +2076,7 @@ export class Launcher {
     const context: ServiceLauncherContext = {
       protocol: SERVICE_LAUNCHER_PROTOCOL,
       childVersion: version,
+      updateStatePath: this.#statePath,
       ...(update === undefined ? {} : { update }),
     };
     const spawnArguments = runtimeSpawnArguments(paths);
@@ -2049,7 +2113,10 @@ export class Launcher {
     this.#child = managed;
     child.on("message", (value) => {
       const message = decodeServiceLauncherChildMessage(value);
-      if (message !== undefined) this.#enqueue(() => this.#handleMessage(managed, message));
+      if (message !== undefined) {
+        const receivedAt = serviceUpdateRequestClock();
+        this.#enqueue(() => this.#handleMessage(managed, message, receivedAt));
+      }
     });
     child.once("exit", (code, signal) =>
       this.#enqueue(() => this.#handleExit(managed, code, signal)),
@@ -2064,10 +2131,14 @@ export class Launcher {
     return true;
   }
 
-  async #handleMessage(child: ManagedChild, message: ServiceLauncherChildMessage): Promise<void> {
+  async #handleMessage(
+    child: ManagedChild,
+    message: ServiceLauncherChildMessage,
+    receivedAt: number,
+  ): Promise<void> {
     if (this.#child !== child || this.#stopping) return;
     if (message.type === "request-update") {
-      await this.#handleUpdateRequest(child, message);
+      await this.#handleUpdateRequest(child, message, receivedAt);
       return;
     }
     await this.#handlePrepared(child, message.updateId);
@@ -2076,9 +2147,23 @@ export class Launcher {
   async #handleUpdateRequest(
     child: ManagedChild,
     message: Extract<ServiceLauncherChildMessage, { readonly type: "request-update" }>,
+    receivedAt: number,
   ): Promise<void> {
+    const deadline = Math.min(
+      message.deadline?.expiresAt ?? Infinity,
+      receivedAt + SERVICE_UPDATE_REQUEST_WAIT_MS,
+    );
+    const expiresAt = deadline - UPDATE_REPLY_WINDOW_MS;
+    const correlation =
+      message.deadline === undefined ? {} : { requestId: message.deadline.requestId };
     const reject = (reason: string) =>
-      sendMessage(child.process, { type: "update-rejected", reason }).catch(() => undefined);
+      sendMessage(child.process, { type: "update-rejected", reason, ...correlation }).catch(
+        () => undefined,
+      );
+    if (serviceUpdateRequestClock() >= expiresAt) {
+      await reject("The update request expired. Retry when the service is ready.");
+      return;
+    }
     if (child.role !== "active") {
       await reject("Only the active server can request an update.");
       return;
@@ -2108,13 +2193,17 @@ export class Launcher {
       return;
     }
     const pending: PendingServiceUpdate = {
-      id: NodeCrypto.randomUUID(),
+      id: message.deadline?.requestId ?? NodeCrypto.randomUUID(),
       fromVersion: child.version,
       targetVersion: message.targetVersion,
       dbPath: message.dbPath,
       status: "pending",
     };
-    const outcome = await this.#runPendingDecision(pending, { phase: "accept" }, child);
+    if (this.#state.update?.id === pending.id) {
+      await reject("This update request was already handled. Check service status.");
+      return;
+    }
+    const outcome = await this.#runPendingDecision(pending, { phase: "accept", expiresAt }, child);
     if (outcome?.action === "park" && child.process.connected) {
       const message =
         outcome.reason === "selection-changed"
@@ -2125,9 +2214,11 @@ export class Launcher {
       await reject(message).catch(() => undefined);
     }
     if (outcome?.action !== "accepted" || this.#stopRequested) return;
-    await sendMessage(child.process, { type: "update-accepted", updateId: pending.id }).catch(
-      () => undefined,
-    );
+    await sendMessage(child.process, {
+      type: "update-accepted",
+      updateId: pending.id,
+      ...correlation,
+    }).catch(() => undefined);
     if (this.#stopRequested) return;
     this.#timer = setTimeout(() => this.#enqueue(() => this.#beginTrial(child)), HANDOFF_DELAY_MS);
   }

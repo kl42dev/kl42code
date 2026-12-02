@@ -7,6 +7,7 @@ import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
@@ -155,6 +156,60 @@ it.effect("preserves a launcher rejection as a distinct error", () =>
       reason: "requires local update",
     });
   }),
+);
+
+it.effect.each([true, false])(
+  "reads the durable deadline decision when acceptance is %s and no reply arrives",
+  (accepted) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-decision-" });
+      const updateStatePath = path.join(root, "service-state.json");
+      const dbPath = path.join(root, "statev2.sqlite");
+      const host = new FakeLauncherProcess({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        childVersion: "1.0.0",
+        updateStatePath,
+      });
+      const sent = Promise.withResolvers<ServiceLauncherChildMessage>();
+      const send = host.send;
+      host.send = (message, callback) => {
+        sent.resolve(message);
+        return send(message, callback);
+      };
+      const client = yield* makeClient(host, "1.0.0");
+      const request = yield* Effect.forkChild(
+        client.requestUpdate({ targetVersion: "1.1.0", dbPath }),
+      );
+      const message = yield* Effect.promise(() => sent.promise);
+      assert.equal(message.type, "request-update");
+      if (message.type !== "request-update" || message.deadline === undefined) {
+        return yield* Effect.die("Missing request deadline");
+      }
+      const { requestId } = message.deadline;
+      yield* fs.writeFileString(
+        updateStatePath,
+        JSON.stringify({
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          ...(accepted
+            ? {
+                update: {
+                  id: requestId,
+                  status: "pending",
+                  fromVersion: "1.0.0",
+                  targetVersion: "1.1.0",
+                  dbPath,
+                },
+              }
+            : {}),
+        }),
+      );
+      yield* TestClock.adjust("30 seconds");
+      if (accepted) assert.equal(yield* Fiber.join(request), requestId);
+      else assert.propertyVal(yield* Fiber.join(request).pipe(Effect.flip), "operation", "timeout");
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("stops the server when the launcher asks over IPC", () =>
