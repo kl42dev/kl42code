@@ -298,9 +298,9 @@ The gated Vault API requires the configured proxy as the actual TCP peer and
 one `X-Forwarded-Proto: https` header. The proxy must strip incoming forwarded
 headers and add its own HTTPS assertion. Browser requests use exact approved
 origins. A native request may omit Origin under the same proxy check. The
-backup bridge recognizes `WS_CONNECT_VAULT_ALLOWED_ORIGINS` as public
-configuration. Use comma-separated canonical HTTPS origins without path
-components. The installed backup wrapper omits the variable from exports.
+backup archives `WS_CONNECT_VAULT_ALLOWED_ORIGINS` as public configuration
+when supplied. Use comma-separated canonical HTTPS origins without path
+components.
 
 ### Backup and restore
 
