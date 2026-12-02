@@ -705,6 +705,11 @@ it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "
       );
       assert.equal(created.status, "created");
       assert.equal(yield* fs.readFileString(nestedFile), "held-parent");
+      // Default directory mode remains 0700 (used by skills and recovery directories).
+      assert.equal(
+        (yield* Effect.promise(() => NodeFSP.stat(path.join(workspace, "deep")))).mode & 0o777,
+        0o700,
+      );
 
       // Re-creating the same file reports exists without clobbering.
       const duplicate = yield* createExclusiveFileInCheckedDirectory(

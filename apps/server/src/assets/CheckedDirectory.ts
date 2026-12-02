@@ -96,6 +96,7 @@ export const withCheckedDirectoryTail = Effect.fn("withCheckedDirectoryTail")(fu
     readonly canonicalDirectory: string;
     readonly guard?: OpenMediaFileGuard | undefined;
     readonly validatePath?: ((canonicalPath: string) => boolean) | undefined;
+    readonly directoryMode?: number | undefined;
   },
   use: (dir: {
     readonly fd: number;
@@ -103,7 +104,7 @@ export const withCheckedDirectoryTail = Effect.fn("withCheckedDirectoryTail")(fu
     readonly canonicalDirectory: string;
   }) => A,
 ) {
-  const { canonicalDirectory, guard, validatePath } = options;
+  const { canonicalDirectory, guard, validatePath, directoryMode = 0o700 } = options;
   const platform = HostProcess.Platform.defaultValue();
   const architecture = HostProcess.Architecture.defaultValue();
   if (platform === "win32") return { status: "unsupported" } as const;
@@ -159,7 +160,7 @@ export const withCheckedDirectoryTail = Effect.fn("withCheckedDirectoryTail")(fu
               let currentFd = baseDir.handle.fd;
               for (const segment of discovered.missingTail) {
                 try {
-                  native.mkdir(currentFd, segment);
+                  native.mkdir(currentFd, segment, directoryMode);
                 } catch (cause) {
                   if (isNativeRefusal(cause)) return { status: "refused" } as const;
                   if (!isSkillTreeNativeError(cause) || cause.reason !== "exists") throw cause;
@@ -202,6 +203,7 @@ export const createExclusiveFileInCheckedDirectory = Effect.fn(
     readonly guard?: OpenMediaFileGuard | undefined;
     readonly validatePath?: ((canonicalPath: string) => boolean) | undefined;
     readonly mode?: number | undefined;
+    readonly directoryMode?: number | undefined;
   } = {},
 ) {
   const leafName = NodePath.basename(canonicalFilePath);
@@ -218,6 +220,7 @@ export const createExclusiveFileInCheckedDirectory = Effect.fn(
       canonicalDirectory: NodePath.dirname(canonicalFilePath),
       guard: options.guard,
       validatePath: options.validatePath,
+      directoryMode: options.directoryMode,
     },
     ({ fd, native }) => {
       let fileFd: number;

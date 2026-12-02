@@ -1249,5 +1249,31 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           expect(yield* fileSystem.readDirectory(parkedDir)).toEqual([]);
         }),
     );
+
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "creates workspace write intermediate directories with the process umask mode matching mkdir -p",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const baselineDir = path.join(cwd, "baseline", "nested");
+          yield* Effect.promise(() => NodeFSP.mkdir(baselineDir, { recursive: true }));
+          const baselineMode =
+            (yield* Effect.promise(() => NodeFSP.stat(baselineDir))).mode & 0o777;
+
+          yield* workspaceFileSystem.writeFile({
+            cwd,
+            relativePath: "src/new/file.ts",
+            contents: "export const ok = true;\n",
+          });
+          const srcMode =
+            (yield* Effect.promise(() => NodeFSP.stat(path.join(cwd, "src")))).mode & 0o777;
+          const nestedMode =
+            (yield* Effect.promise(() => NodeFSP.stat(path.join(cwd, "src", "new")))).mode & 0o777;
+          expect(srcMode).toBe(baselineMode);
+          expect(nestedMode).toBe(baselineMode);
+        }),
+    );
   });
 });

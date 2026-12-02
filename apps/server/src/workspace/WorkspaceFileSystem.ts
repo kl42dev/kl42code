@@ -711,6 +711,7 @@ export const make = Effect.gen(function* () {
       const created = yield* createExclusiveFileInCheckedDirectory(realTargetPath, bytes, {
         guard,
         validatePath: (candidate) => isInsideRealRoot(target.realWorkspaceRoot, candidate),
+        directoryMode: 0o777,
       }).pipe(Effect.mapError((error) => writeError("write-file", realTargetPath)(error.cause)));
       if (created.status === "created") return true;
       if (created.status === "exists") return "exists" as const;
