@@ -579,7 +579,6 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
   let publishedImage: SkillTreeImage | null = null;
   const steps = yield* buildCopyInstallSteps(deps, {
     environmentId: input.environmentId,
-    proved,
     witness: meta.witness,
     targetIdentity: proved.targetIdentity,
     leaf: meta.leaf,

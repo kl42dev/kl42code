@@ -917,6 +917,54 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
     }),
   );
 
+  it.effect(
+    "runs the folded-name scan before the final stage identity and mode check immediately preceding rename (R-78)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        let afterChmod = false;
+        const postChmodCalls: Array<string> = [];
+        const load: typeof openSkillTreeNative = (...args) => {
+          const library = openSkillTreeNative(...args);
+          return {
+            ...library,
+            native: {
+              ...library.native,
+              chmod(fd, mode) {
+                afterChmod = true;
+                postChmodCalls.length = 0;
+                return library.native.chmod(fd, mode);
+              },
+              names(fd, options) {
+                if (afterChmod) postChmodCalls.push("scan");
+                return library.native.names(fd, options);
+              },
+              statAt(fd, name) {
+                if (afterChmod && name === stage) postChmodCalls.push("stat-stage");
+                return library.native.statAt(fd, name);
+              },
+              rename(sourceFd, sourceName, destinationFd, destinationName, mode) {
+                if (afterChmod && sourceName === stage) postChmodCalls.push("rename");
+                return library.native.rename(
+                  sourceFd,
+                  sourceName,
+                  destinationFd,
+                  destinationName,
+                  mode,
+                );
+              },
+            },
+          };
+        };
+        const image = yield* onTree((tree) =>
+          tree.publishCopy(fx.proof(), absent, opId, copy),
+        ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.LoadSkillTreeNative, load));
+        expect(image.descriptorDigest).toBe(copy.descriptorDigest);
+        expect(postChmodCalls.slice(0, 3)).toEqual(["scan", "stat-stage", "rename"]);
+      }),
+  );
+
   it.effect("keeps the stage private until publishing with checkout modes", () =>
     Effect.gen(function* () {
       if (!(yield* isPosix)) return;

@@ -1114,12 +1114,12 @@ const make = Effect.gen(function* () {
       };
       native.chmod(stage.fd, finalMode);
       native.sync(stage.fd);
+      if (hasFoldedLeafCollision(native, parent, proof.leaf)) conflict();
       const namedStage = native.statAt(root, staging);
       if (
         namedStage?.kind !== "directory" ||
         !sameIdentity(namedStage, stage.identity) ||
-        namedStage.mode !== finalMode ||
-        hasFoldedLeafCollision(native, parent, proof.leaf)
+        namedStage.mode !== finalMode
       )
         conflict();
       native.rename(root, staging, parent, proof.leaf, "exclusive");

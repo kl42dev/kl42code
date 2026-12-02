@@ -796,6 +796,86 @@ describe("SkillPlacements (C3 Copy install)", () => {
   );
 
   it.live(
+    "re-proves the requested destination against the sealed witness before step 0 exclude write (R-78)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          const threadNoWt = ThreadId.make("thread-c3-r78-exclude-cut");
+          fx.rows.threads.set(threadNoWt, fx.makeThread(null, PROJECT_1, threadNoWt));
+          const excludePath = fx.path.join(fx.repo, ".git", "info", "exclude");
+          const excludeBefore = NodeFS.existsSync(excludePath)
+            ? NodeFS.readFileSync(excludePath, "utf8")
+            : null;
+          let excludeSyncCalls = 0;
+
+          const cutLayer = fx.buildRuntimeLayer({
+            wrapJournal: (real) => ({
+              ...real,
+              reserve: (input, admission) =>
+                Effect.tap(real.reserve(input, admission), (reserved) =>
+                  Effect.sync(() => {
+                    if (reserved.kind === "reserved") {
+                      // Remove the thread binding after reservation commits and before step 0 runs.
+                      fx.rows.threads.delete(threadNoWt);
+                    }
+                  }),
+                ),
+            }),
+            wrapExcludes: (real) => ({
+              ...real,
+              sync: (input) => {
+                excludeSyncCalls += 1;
+                return real.sync(input);
+              },
+            }),
+          });
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-r78-exclude-cut",
+              componentId: "r78-cut",
+              skillMd: "---\nname: r78-cut\ndescription: R-78 exclude boundary proof\n---\nBody\n",
+            });
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "checkout", projectId: PROJECT_1, threadId: threadNoWt },
+              leaf: "R78-Exclude-Cut",
+              ref,
+            });
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") return;
+            assert.deepStrictEqual(preview.steps, ["ensure-git-exclude", "publish-copy"]);
+
+            const applied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: preview.reviewId,
+              requestId: SkillOperationRequestId.make("req-r78-exclude-cut"),
+            });
+            assert.strictEqual(excludeSyncCalls, 0);
+            assert.strictEqual(applied.operation.steps[0]?.state, "pending");
+            assert.strictEqual(applied.operation.status, "repair-required");
+            assert.strictEqual(
+              NodeFS.existsSync(excludePath) ? NodeFS.readFileSync(excludePath, "utf8") : null,
+              excludeBefore,
+            );
+            assert.isFalse(
+              NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "R78-Exclude-Cut")),
+            );
+          }).pipe(Effect.provide(cutLayer));
+        }),
+      ),
+  );
+
+  it.live(
     "conflicts when info/exclude drifts before step 0 under lock and blocks stage creation on 2-step negation drift (R-69)",
     () =>
       withNode(

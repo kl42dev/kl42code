@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 
 import type * as Excludes from "./GitSkillExcludes.ts";
-import type { ProvedTarget, SkillMutationTarget } from "./SkillMutationTarget.ts";
+import type { SkillMutationTarget } from "./SkillMutationTarget.ts";
 import type * as Worker from "./SkillMutationWorker.ts";
 import type * as Executor from "./SkillOperationExecutor.ts";
 import { SkillOperationExecutorError } from "./SkillOperationObservation.ts";
@@ -29,7 +29,6 @@ export interface CopyInstallStepDependencies {
 
 export interface BuildCopyInstallStepsInput {
   readonly environmentId: EnvironmentId;
-  readonly proved: ProvedTarget;
   readonly witness: SkillCheckoutWitness;
   readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
   readonly leaf: string;
@@ -48,10 +47,12 @@ function toExecutorError(
 }
 
 function makeEnsureGitExcludeStep(
-  deps: Pick<CopyInstallStepDependencies, "excludes">,
+  deps: Pick<CopyInstallStepDependencies, "targets" | "excludes">,
   input: {
     readonly environmentId: EnvironmentId;
-    readonly proved: ProvedTarget;
+    readonly witness: SkillCheckoutWitness;
+    readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
+    readonly leaf: string;
     readonly ownedGit: Extract<CopyInstallGitPlan, { readonly kind: "owned" }>;
     readonly image: CopyInstallStepImage;
   },
@@ -61,10 +62,29 @@ function makeEnsureGitExcludeStep(
     postimage: input.image.postimage,
     undo: null,
     run: Effect.fn("skillCopySteps.ensureGitExclude")(function* (opId) {
+      // R-78: re-resolve the requested destination against the sealed witness at the exclude
+      // boundary before writing .git/info/exclude, matching the publish step's fresh proof.
+      const freshProofResult = yield* Effect.result(
+        deps.targets.proveDestinationRecovery(input.witness, input.targetIdentity, input.leaf),
+      );
+      if (Result.isFailure(freshProofResult)) {
+        return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
+      }
+      const freshProof = freshProofResult.success;
+      if (
+        freshProof.entry.kind !== "absent" ||
+        !hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)
+      ) {
+        return { kind: "conflict" as const, reason: "target-occupied" };
+      }
+      if (freshProof.git.kind !== "owned") {
+        return { kind: "conflict" as const, reason: "wrong-checkout" };
+      }
+
       const stageSlot = `.t3-skill-stage-${opId}`;
       const outcome = yield* deps.excludes
         .sync({
-          target: input.proved,
+          target: freshProof,
           environmentId: input.environmentId,
           rules: {
             managedLinkLeaves: input.ownedGit.managedLinkLeaves,
@@ -147,9 +167,9 @@ function makePublishCopyStep(
         return { kind: "conflict" as const, reason: "target-occupied" };
       }
 
-      // R-69: unified parent-side gate after fresh destination proof and before worker dispatch
-      // on both 1-step and 2-step Copy plans; a concurrent exclude or .gitignore edit after
-      // this check and before worker stage creation is an accepted limit.
+      // R-69 / R-78: unified parent-side gate after fresh destination proof and before worker
+      // dispatch on both 1-step and 2-step Copy plans; a concurrent exclude or .gitignore edit
+      // after this check — through the worker queue and the stage's lifetime — is an accepted limit.
       if (input.git.kind === "owned") {
         const stageSlot = `.t3-skill-stage-${opId}`;
         const inspected = yield* deps.excludes
@@ -206,7 +226,9 @@ export function buildCopyInstallSteps(
       built.push(
         makeEnsureGitExcludeStep(deps, {
           environmentId: input.environmentId,
-          proved: input.proved,
+          witness: input.witness,
+          targetIdentity: input.targetIdentity,
+          leaf: input.leaf,
           ownedGit: input.git,
           image,
         }),
