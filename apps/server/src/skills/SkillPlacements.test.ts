@@ -1,0 +1,1473 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Real Git and filesystem verification for Copy install fixtures.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  type OrchestrationV2AppThread,
+} from "@t3tools/contracts";
+import type {
+  LibraryComponentId,
+  LibraryContentDigest,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
+import { SkillOperationRequestId } from "@t3tools/contracts/skillOperations";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
+
+import * as ServerConfig from "../config.ts";
+import * as PackageLibrary from "../library/PackageLibrary.ts";
+import { SKILL_MATERIALIZATION_LIMITS } from "../library/librarySkillMaterializationPlan.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
+import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
+import * as Excludes from "./GitSkillExcludes.ts";
+import * as Target from "./SkillMutationTarget.ts";
+import * as Worker from "./SkillMutationWorker.ts";
+import * as Executor from "./SkillOperationExecutor.ts";
+import * as Journal from "./SkillOperationJournal.ts";
+import * as Reviews from "./SkillOperationReviews.ts";
+import * as Startup from "./SkillOperationStartup.ts";
+import { SkillPlacementStore } from "./SkillPlacementStore.ts";
+import { SkillPlacements } from "./SkillPlacements.ts";
+import {
+  COPY_UNDO_ARCHIVE_LIMIT_BYTES,
+  verifyCopyProvenance,
+  type CopyProvenanceFileInput,
+} from "./skillCopyProvenance.ts";
+import { makeCopyStartupObserver } from "./skillCopyRecovery.ts";
+import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
+
+const ENV_ID = EnvironmentId.make("env-c3-test");
+const PROJECT_1 = ProjectId.make("project-c3-1");
+const PROJECT_2 = ProjectId.make("project-c3-2");
+const THREAD_1 = ThreadId.make("thread-c3-1");
+const AT = "2026-12-01T12:00:00.000Z";
+const SESSION: Target.SkillMutationSession = {
+  sessionId: AuthSessionId.make("session-c3"),
+  scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope],
+  authority: "ordinary",
+};
+
+const runGit = (cwd: string, ...args: string[]): string =>
+  NodeChildProcess.execFileSync(
+    "git",
+    [
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.filemode=true",
+      "-c",
+      "core.autocrlf=false",
+      ...args,
+    ],
+    {
+      cwd,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.test",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.test",
+      },
+    },
+  ).trim();
+
+const initGitRepo = (dir: string) => {
+  NodeFS.mkdirSync(dir, { recursive: true });
+  runGit(dir, "init", "-q", "-b", "main");
+  NodeFS.writeFileSync(`${dir}/README.md`, "# fixture\n");
+  runGit(dir, "add", "README.md");
+  runGit(dir, "commit", "-qm", "Initial commit");
+};
+
+const readTreeFilesForProvenance = (rootDir: string): ReadonlyArray<CopyProvenanceFileInput> => {
+  const collected: Array<CopyProvenanceFileInput> = [];
+  const walk = (currentDir: string, prefix: string) => {
+    for (const entry of NodeFS.readdirSync(currentDir, { withFileTypes: true })) {
+      const fullPath = `${currentDir}/${entry.name}`;
+      const relativePath = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        walk(fullPath, relativePath);
+      } else if (entry.isFile()) {
+        const stat = NodeFS.lstatSync(fullPath);
+        collected.push({
+          path: relativePath,
+          bytes: NodeFS.readFileSync(fullPath),
+          executable: (stat.mode & 0o111) !== 0,
+        });
+      }
+    }
+  };
+  walk(rootDir, "");
+  return collected;
+};
+
+interface PackageSpec {
+  readonly packageId: string;
+  readonly componentId: string;
+  readonly skillMd: string;
+  readonly supportFiles?: ReadonlyArray<{
+    readonly path: string;
+    readonly bytes: Uint8Array | string;
+    readonly executable?: boolean;
+  }>;
+}
+
+const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (options?: {
+  readonly wrapWorker?: (
+    real: Worker.SkillMutationWorker["Service"],
+  ) => Worker.SkillMutationWorker["Service"];
+  readonly wrapStore?: (real: SkillPlacementStore["Service"]) => SkillPlacementStore["Service"];
+  readonly workerConfig?: {
+    readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
+  };
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({ prefix: "t3-c3-placements-" }),
+  );
+  const home = path.join(root, "home");
+  const baseDir = path.join(root, "t3");
+  const repo = path.join(root, "repo");
+  const dbPath = path.join(root, "statev2.sqlite");
+
+  yield* fs.makeDirectory(path.join(home, ".agents", "skills"), { recursive: true });
+  yield* fs.makeDirectory(baseDir, { recursive: true });
+  initGitRepo(repo);
+  yield* fs.makeDirectory(path.join(repo, ".agents", "skills"), { recursive: true });
+
+  const rows: {
+    projects: Map<ProjectId, ProjectStore.ProjectRow>;
+    threads: Map<ThreadId, OrchestrationV2AppThread>;
+  } = {
+    projects: new Map<ProjectId, ProjectStore.ProjectRow>([
+      [
+        PROJECT_1,
+        {
+          projectId: PROJECT_1,
+          title: "Project One",
+          hasCustomTitle: false,
+          workspaceRoot: repo,
+          defaultModelSelection: null,
+          scripts: [],
+          trackedFolders: [],
+          faviconPath: null,
+          projectIcon: null,
+          pinnedAt: null,
+          archivedAt: null,
+          defaultThreadEnvMode: null,
+          autoPull: false,
+          createdAt: AT,
+          updatedAt: AT,
+          deletedAt: null,
+        },
+      ],
+    ]),
+    threads: new Map(),
+  };
+
+  const upsertProjectRowInSql = Effect.fn("SkillPlacementsTest.upsertProjectRowInSql")(function* (
+    sql: SqlClient.SqlClient,
+    project: ProjectStore.ProjectRow,
+  ) {
+    yield* sql`
+      INSERT INTO projection_projects (
+        project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at
+      ) VALUES (
+        ${project.projectId}, ${project.title}, ${project.workspaceRoot}, '[]', ${AT}, ${AT},
+        ${project.deletedAt}
+      )
+      ON CONFLICT(project_id) DO UPDATE SET
+        workspace_root = excluded.workspace_root,
+        deleted_at = excluded.deleted_at
+    `;
+  });
+
+  const buildRuntimeLayer = (layerOptions?: {
+    readonly wrapWorker?: typeof options extends undefined
+      ? never
+      : NonNullable<typeof options>["wrapWorker"];
+    readonly wrapStore?: typeof options extends undefined
+      ? never
+      : NonNullable<typeof options>["wrapStore"];
+    readonly workerConfig?: {
+      readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
+    };
+  }) => {
+    const sqlite = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql.unsafe("PRAGMA foreign_keys = ON").unprepared;
+        yield* runMigrations();
+        for (const project of rows.projects.values()) {
+          yield* upsertProjectRowInSql(sql, project);
+        }
+      }),
+    ).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })));
+
+    const projectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
+      get: (id) => Effect.succeed(Option.fromNullishOr(rows.projects.get(id))),
+    });
+    const projectionStoreLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
+      findThread: (id) => Effect.succeed(rows.threads.get(id) ?? null),
+    });
+    const taskFolderStoreLayer = Layer.mock(TaskFolderStore)({
+      findContaining: () => Effect.succeed(null),
+    });
+
+    const baseWorkerLayer = Worker.layer.pipe(
+      Layer.provide(
+        Layer.succeed(Worker.SkillMutationWorkerConfig, layerOptions?.workerConfig ?? {}),
+      ),
+    );
+    const workerLayer = layerOptions?.wrapWorker
+      ? Layer.effect(
+          Worker.SkillMutationWorker,
+          Effect.map(Worker.SkillMutationWorker, layerOptions.wrapWorker),
+        ).pipe(Layer.provide(baseWorkerLayer))
+      : baseWorkerLayer;
+
+    const placementStoreLayer = layerOptions?.wrapStore
+      ? Layer.effect(
+          SkillPlacementStore,
+          Effect.map(SkillPlacementStore, layerOptions.wrapStore),
+        ).pipe(Layer.provide(SkillPlacementStore.layer))
+      : SkillPlacementStore.layer;
+
+    const core = Layer.mergeAll(
+      Journal.layer,
+      Reviews.layer,
+      workerLayer,
+      Target.layer,
+      Excludes.layer,
+      placementStoreLayer,
+      PackageLibrary.layer,
+    ).pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          sqlite,
+          ServerConfig.layerTest(repo, baseDir),
+          Layer.succeed(HostProcess.HomeDirectory, home),
+          Layer.succeed(HostProcess.Environment, { HOME: home }),
+          VcsProcess.layer,
+          projectStoreLayer,
+          projectionStoreLayer,
+          taskFolderStoreLayer,
+        ),
+      ),
+    );
+
+    const startupConfig = Layer.effect(
+      Startup.SkillOperationExecutorConfig,
+      Effect.map(makeCopyStartupObserver, (copyObserver) => ({
+        startupInspectors: {
+          "install-copy": copyObserver,
+        },
+      })),
+    );
+
+    return SkillPlacements.layer.pipe(
+      Layer.provideMerge(Executor.layer),
+      Layer.provideMerge(Startup.layer),
+      Layer.provide(startupConfig),
+      Layer.provideMerge(core),
+    );
+  };
+
+  const importPackage = Effect.fn("SkillPlacementsTest.importPackage")(function* (
+    library: PackageLibrary.PackageLibrary["Service"],
+    spec: PackageSpec,
+  ) {
+    const srcDir = yield* fs.makeTempDirectoryScoped({ prefix: `pkg-${spec.packageId}-` });
+    const skillDir = path.join(srcDir, "skills", spec.componentId);
+    yield* fs.makeDirectory(skillDir, { recursive: true });
+    yield* fs.writeFileString(path.join(skillDir, "SKILL.md"), spec.skillMd);
+    const components: Array<{
+      readonly id: string;
+      readonly kind: string;
+      readonly path: string;
+      readonly dependsOn?: ReadonlyArray<string>;
+    }> = [
+      {
+        id: spec.componentId,
+        kind: "skill",
+        path: `skills/${spec.componentId}`,
+      },
+    ];
+    for (const file of spec.supportFiles ?? []) {
+      const targetPath = path.join(skillDir, file.path);
+      yield* fs.makeDirectory(path.dirname(targetPath), { recursive: true });
+      if (typeof file.bytes === "string") {
+        yield* fs.writeFileString(targetPath, file.bytes);
+      } else {
+        yield* fs.writeFile(targetPath, file.bytes);
+      }
+      if (file.executable) {
+        yield* fs.chmod(targetPath, 0o755);
+      }
+    }
+    yield* fs.writeFileString(
+      path.join(srcDir, "t3-package.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        packageId: spec.packageId,
+        version: "1.0.0",
+        components,
+      }),
+    );
+    const imported = yield* library.importDirectory({ sourcePath: srcDir });
+    return {
+      packageId: imported.revision.packageId as LibraryPackageId,
+      revisionId: imported.revision.revisionId as LibraryRevisionId,
+      componentId: spec.componentId as LibraryComponentId,
+    };
+  });
+
+  const makeThread = (
+    worktreePath: string,
+    projectId: ProjectId = PROJECT_1,
+  ): OrchestrationV2AppThread =>
+    ({
+      id: THREAD_1,
+      projectId,
+      worktreePath,
+      deletedAt: null,
+    }) as unknown as OrchestrationV2AppThread;
+
+  return {
+    fs,
+    path,
+    root,
+    home,
+    baseDir,
+    repo,
+    dbPath,
+    rows,
+    upsertProjectRowInSql,
+    buildRuntimeLayer,
+    importPackage,
+    makeThread,
+    defaultLayer: buildRuntimeLayer(options),
+  };
+});
+
+const isPosixHost = Effect.gen(function* () {
+  const platform = yield* HostProcess.Platform;
+  const architecture = yield* HostProcess.Architecture;
+  return isSupportedWorkerHost(platform, architecture);
+});
+
+const withNode = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+describe("SkillPlacements (C3 Copy install)", () => {
+  it.live(
+    "installs verified editable Copies across environment, registered Git, subdirectory git:none, and worktree checkouts with atomic placement storage, FK retention, and real Git clone lineage",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          const expectedMask = Number.parseInt(
+            NodeChildProcess.execFileSync("/bin/sh", ["-c", "umask"], { encoding: "utf8" }).trim(),
+            8,
+          );
+
+          // Add a registered subdirectory (git:none) and a T3-marked linked worktree.
+          const subDir = fx.path.join(fx.repo, "packages", "sub");
+          yield* fx.fs.makeDirectory(fx.path.join(subDir, ".agents", "skills"), {
+            recursive: true,
+          });
+          const subProjectId = ProjectId.make("project-sub");
+          fx.rows.projects.set(subProjectId, {
+            ...fx.rows.projects.get(PROJECT_1)!,
+            projectId: subProjectId,
+            title: "Subdirectory Project",
+            workspaceRoot: subDir,
+          });
+
+          const wtPath = fx.path.join(fx.root, "wt-1");
+          runGit(fx.repo, "worktree", "add", "-q", "-b", "wt-copy-branch", wtPath);
+          const wtGitDir = runGit(wtPath, "rev-parse", "--path-format=absolute", "--git-dir");
+          NodeFS.writeFileSync(fx.path.join(wtGitDir, T3_WORKTREE_MARKER), "t3\n");
+          yield* fx.fs.makeDirectory(fx.path.join(wtPath, ".agents", "skills"), {
+            recursive: true,
+          });
+          fx.rows.threads.set(THREAD_1, fx.makeThread(wtPath, PROJECT_1));
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const store = yield* SkillPlacementStore;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const sql = yield* SqlClient.SqlClient;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-kit",
+              componentId: "review",
+              skillMd: [
+                "---",
+                "name: review",
+                'description: "Review helper 🚀"',
+                "metadata:",
+                '  author: "maintainer"',
+                "---",
+                "# Review\nBody text.\n",
+              ].join("\n"),
+              supportFiles: [
+                { path: "scripts/run.sh", bytes: "#!/bin/sh\necho hi\n", executable: true },
+                { path: "notes/guide.md", bytes: "Support guide\n", executable: false },
+              ],
+            });
+            const nonFlatRef = yield* fx.importPackage(library, {
+              packageId: "ws-nonflat",
+              componentId: "custom",
+              skillMd: "---\nname: custom\ndescription: Custom\nmetadata:\n  count: 7\n---\nBody\n",
+            });
+
+            // 1. Registered Git repo: first install packs 2 steps (ensure-git-exclude + publish-copy).
+            const regPreview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Review-Tool",
+              ref,
+              spaceHint: "team:core",
+            });
+            assert.strictEqual(regPreview.status, "ready");
+            if (regPreview.status !== "ready") return;
+            assert.deepStrictEqual(regPreview.steps, ["ensure-git-exclude", "publish-copy"]);
+            assert.strictEqual(regPreview.gitEffect.kind, "write-exclude-block");
+            assert.strictEqual(regPreview.provenance.kind, "frontmatter");
+            assert.strictEqual(regPreview.undo.available, true);
+
+            const regApplied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: regPreview.reviewId,
+              requestId: SkillOperationRequestId.make("req-reg-copy"),
+            });
+            assert.strictEqual(regApplied.receipt, "reserved");
+            assert.strictEqual(regApplied.operation.status, "applied");
+            assert.strictEqual(regApplied.operation.steps[0]?.receipt?.kind, "git-exclude");
+            assert.strictEqual(regApplied.operation.steps[1]?.receipt?.kind, "tree");
+
+            const storedReg = yield* store.findPlacementByLastOperationId(
+              regApplied.operation.opId,
+            );
+            assert.isTrue(Option.isSome(storedReg));
+            if (Option.isSome(storedReg)) {
+              assert.strictEqual(storedReg.value.placement.mode, "copy");
+              assert.strictEqual(storedReg.value.placement.leaf, "Review-Tool");
+              assert.strictEqual(storedReg.value.placement.leafKey, "review-tool");
+              assert.strictEqual(storedReg.value.placement.checkoutKey, "registered");
+              assert.isNotNull(storedReg.value.placement.installedFingerprint);
+              assert.isNotNull(storedReg.value.realizations[0]?.treeFingerprint);
+              assert.notStrictEqual(
+                storedReg.value.placement.installedFingerprint,
+                storedReg.value.realizations[0]?.treeFingerprint,
+              );
+            }
+
+            // Check checkout umask modes and executable bits on disk.
+            const installedDir = fx.path.join(fx.repo, ".agents", "skills", "Review-Tool");
+            const scriptMode =
+              NodeFS.lstatSync(fx.path.join(installedDir, "scripts", "run.sh")).mode & 0o777;
+            const docMode =
+              NodeFS.lstatSync(fx.path.join(installedDir, "notes", "guide.md")).mode & 0o777;
+            assert.strictEqual(scriptMode, 0o777 & ~expectedMask);
+            assert.strictEqual(docMode, 0o666 & ~expectedMask);
+
+            // Real Git: Copy and support files are staged by `git add -A`, while reserved slots stay ignored!
+            const dummyStage = fx.path.join(
+              fx.repo,
+              ".t3-skill-stage-11111111111111111111111111111111",
+            );
+            const dummyQuarantine = fx.path.join(
+              fx.repo,
+              ".t3-skill-quarantine-22222222222222222222222222222222",
+            );
+            const dummySwap = fx.path.join(
+              fx.repo,
+              ".agents",
+              "skills",
+              ".t3-skill-swap-33333333333333333333333333333333",
+            );
+            NodeFS.mkdirSync(dummyStage, { recursive: true });
+            NodeFS.writeFileSync(fx.path.join(dummyStage, "SKILL.md"), "slot\n");
+            NodeFS.mkdirSync(dummyQuarantine, { recursive: true });
+            NodeFS.writeFileSync(fx.path.join(dummyQuarantine, "SKILL.md"), "slot\n");
+            NodeFS.writeFileSync(dummySwap, "swap\n");
+
+            runGit(fx.repo, "add", "-A");
+            const staged = runGit(fx.repo, "diff", "--cached", "--name-only")
+              .split("\n")
+              .toSorted();
+            assert.deepStrictEqual(staged, [
+              ".agents/skills/Review-Tool/SKILL.md",
+              ".agents/skills/Review-Tool/notes/guide.md",
+              ".agents/skills/Review-Tool/scripts/run.sh",
+            ]);
+            runGit(fx.repo, "commit", "-qm", "Commit installed Copy");
+            NodeFS.rmSync(dummyStage, { recursive: true, force: true });
+            NodeFS.rmSync(dummyQuarantine, { recursive: true, force: true });
+            NodeFS.rmSync(dummySwap, { force: true });
+
+            // Real git clone: committed bytes and executable modes verify provenance as match-candidate-only (never ownership).
+            const installedVerified = verifyCopyProvenance(
+              readTreeFilesForProvenance(installedDir),
+            );
+            assert.strictEqual(installedVerified.kind, "verified");
+            const cloneDir = fx.path.join(fx.root, "cloned-repo");
+            runGit(fx.root, "clone", "-q", fx.repo, cloneDir);
+            const clonedSkillDir = fx.path.join(cloneDir, ".agents", "skills", "Review-Tool");
+            const clonedVerified = verifyCopyProvenance(readTreeFilesForProvenance(clonedSkillDir));
+            assert.strictEqual(clonedVerified.kind, "verified");
+            if (clonedVerified.kind === "verified") {
+              assert.strictEqual(clonedVerified.authority, "match-candidate-only");
+              assert.strictEqual(
+                clonedVerified.portableDigest,
+                regPreview.provenance.portableDigest,
+              );
+              assert.strictEqual(clonedVerified.provenance.spaceHint, "team:core");
+            }
+            // Clone filter/CRLF edit invalidates lineage without gaining authority.
+            const clonedSkillMdPath = fx.path.join(clonedSkillDir, "SKILL.md");
+            const clonedSkillMdOrig = NodeFS.readFileSync(clonedSkillMdPath, "utf8");
+            NodeFS.writeFileSync(clonedSkillMdPath, clonedSkillMdOrig.replaceAll("\n", "\r\n"));
+            assert.strictEqual(
+              verifyCopyProvenance(readTreeFilesForProvenance(clonedSkillDir)).kind,
+              "mismatch",
+            );
+            NodeFS.writeFileSync(clonedSkillMdPath, clonedSkillMdOrig);
+            // Clone mode edit invalidates lineage without gaining authority.
+            NodeFS.chmodSync(fx.path.join(clonedSkillDir, "scripts", "run.sh"), 0o644);
+            assert.strictEqual(
+              verifyCopyProvenance(readTreeFilesForProvenance(clonedSkillDir)).kind,
+              "mismatch",
+            );
+
+            // Second install in the same repo packs only 1 step because exclude block is already present, and db-only metadata stays byte-identical!
+            const secondPreview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Custom-DbOnly",
+              ref: nonFlatRef,
+            });
+            assert.strictEqual(secondPreview.status, "ready");
+            if (secondPreview.status !== "ready") return;
+            assert.deepStrictEqual(secondPreview.steps, ["publish-copy"]);
+            assert.strictEqual(secondPreview.gitEffect.kind, "exclude-block-present");
+            assert.strictEqual(secondPreview.provenance.kind, "db-only");
+            assert.isNull(secondPreview.provenance.portableDigest);
+            const secondApplied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: secondPreview.reviewId,
+              requestId: SkillOperationRequestId.make("req-reg-dbonly"),
+            });
+            assert.strictEqual(secondApplied.operation.status, "applied");
+
+            // 2. Environment Copy (1 step, git:none).
+            const envPreview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "environment" },
+              leaf: "Env-Review",
+              ref,
+            });
+            assert.strictEqual(envPreview.status, "ready");
+            if (envPreview.status !== "ready") return;
+            assert.deepStrictEqual(envPreview.steps, ["publish-copy"]);
+            assert.deepStrictEqual(envPreview.gitEffect, { kind: "none", reason: "environment" });
+            const envApplied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: envPreview.reviewId,
+              requestId: SkillOperationRequestId.make("req-env-copy"),
+            });
+            assert.strictEqual(envApplied.operation.status, "applied");
+
+            // 3. Registered subdirectory Copy (1 step, git:none, leaves outer info/exclude untouched).
+            const isLinux = (yield* HostProcess.Platform) === "linux";
+            if (isLinux) {
+              NodeFS.chmodSync(subDir, 0o2775);
+              NodeFS.chmodSync(fx.path.join(subDir, ".agents"), 0o2775);
+              NodeFS.chmodSync(fx.path.join(subDir, ".agents", "skills"), 0o2775);
+            }
+            const excludeBeforeSub = NodeFS.readFileSync(
+              fx.path.join(fx.repo, ".git", "info", "exclude"),
+            );
+            const subPreview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: subProjectId },
+              leaf: "Sub-Review",
+              ref,
+            });
+            assert.strictEqual(subPreview.status, "ready");
+            if (subPreview.status !== "ready") return;
+            assert.deepStrictEqual(subPreview.steps, ["publish-copy"]);
+            assert.deepStrictEqual(subPreview.gitEffect, { kind: "none", reason: "no-repository" });
+            const subApplied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: subPreview.reviewId,
+              requestId: SkillOperationRequestId.make("req-sub-copy"),
+            });
+            assert.strictEqual(subApplied.operation.status, "applied");
+            if (isLinux) {
+              const subInstalled = fx.path.join(subDir, ".agents", "skills", "Sub-Review");
+              assert.strictEqual(
+                NodeFS.lstatSync(subInstalled).mode & 0o2777,
+                0o2000 | (0o777 & ~expectedMask),
+              );
+              assert.strictEqual(
+                NodeFS.lstatSync(fx.path.join(subInstalled, "scripts")).mode & 0o2777,
+                0o2000 | (0o777 & ~expectedMask),
+              );
+            }
+            assert.strictEqual(
+              Buffer.compare(
+                NodeFS.readFileSync(fx.path.join(fx.repo, ".git", "info", "exclude")),
+                excludeBeforeSub,
+              ),
+              0,
+            );
+
+            // 4. Worktree checkout Copy (shares repo's commonDir exclude -> 1 step).
+            const wtPreview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "checkout", projectId: PROJECT_1, threadId: THREAD_1 },
+              leaf: "Wt-Review",
+              ref,
+            });
+            assert.strictEqual(wtPreview.status, "ready");
+            if (wtPreview.status !== "ready") return;
+            assert.deepStrictEqual(wtPreview.steps, ["publish-copy"]);
+            const wtApplied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: wtPreview.reviewId,
+              requestId: SkillOperationRequestId.make("req-wt-copy"),
+            });
+            assert.strictEqual(wtApplied.operation.status, "applied");
+
+            // 5. FK retention: deleting the operation keeps placement & realization with lastOperationId = null.
+            yield* sql`DELETE FROM skill_operations WHERE op_id = ${regApplied.operation.opId}`;
+            if (Option.isSome(storedReg)) {
+              const afterEviction = yield* store.findPlacementById(
+                storedReg.value.placement.placementId,
+              );
+              assert.isTrue(Option.isSome(afterEviction));
+              if (Option.isSome(afterEviction)) {
+                assert.isNull(afterEviction.value.placement.lastOperationId);
+                assert.strictEqual(afterEviction.value.realizations.length, 1);
+              }
+            }
+          }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "rolls back marker, finish, and placement rows atomically on SQLite failure at commit and classifies restart as repair-required",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          let rollbackTriggered = false;
+
+          const rollbackLayer = fx.buildRuntimeLayer({
+            wrapStore: (real) => ({
+              ...real,
+              insertCopyPlacement: (input) =>
+                Effect.gen(function* () {
+                  yield* real.insertCopyPlacement(input);
+                  rollbackTriggered = true;
+                  return yield* new SqlError.SqlError({
+                    reason: new SqlError.UnknownError({
+                      cause: new Error("injected SQLite rollback at marker-and-row commit"),
+                    }),
+                  });
+                }),
+            }),
+          });
+
+          const reqId = SkillOperationRequestId.make("req-rollback-commit");
+          const failedOpId = yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            const store = yield* SkillPlacementStore;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-rollback",
+              componentId: "rb",
+              skillMd: "---\nname: rb\ndescription: Rollback test\n---\nBody\n",
+            });
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Rollback-Leaf",
+              ref,
+            });
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") return yield* Effect.die("expected ready preview");
+
+            const err = yield* Effect.flip(
+              placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: reqId,
+              }),
+            );
+            assert.strictEqual(err.reason, "storage-error");
+            assert.isTrue(rollbackTriggered);
+
+            // Final marker, finish, AND placement/realization insert all rolled back together!
+            const pendingOp = yield* journal.findByRequest(SESSION.sessionId, reqId);
+            assert.isDefined(pendingOp);
+            assert.strictEqual(pendingOp?.status, "pending");
+            assert.strictEqual(pendingOp?.steps.at(-1)?.state, "pending");
+            assert.lengthOf(yield* store.listPlacementsByProject(PROJECT_1), 0);
+            // The published directory exists on disk (complete unmarked publish!).
+            assert.isTrue(
+              NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "Rollback-Leaf")),
+            );
+            return pendingOp!.opId;
+          }).pipe(Effect.provide(rollbackLayer));
+
+          // Restart: startup observer sees complete unmarked publish -> classifies as repair-required, zero placements!
+          const restartLayer = fx.buildRuntimeLayer();
+          yield* Effect.gen(function* () {
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            const store = yield* SkillPlacementStore;
+            const report = yield* executor.classifyOnStart();
+            assert.strictEqual(report.readiness, "ready");
+            assert.deepStrictEqual(report.outcomes, [
+              { opId: failedOpId, status: "repair-required" },
+            ]);
+            const settled = yield* journal.findById(failedOpId, { includePaths: true });
+            assert.strictEqual(settled?.status, "repair-required");
+            assert.lengthOf(yield* store.listPlacementsByProject(PROJECT_1), 0);
+          }).pipe(Effect.provide(restartLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "handles physical collision across aliased project registrations, case-folded leaf collision, unlinked non-blocking (R-25), and never adopts existing leaves",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          // Register PROJECT_2 pointing at the exact same physical directory as PROJECT_1.
+          fx.rows.projects.set(PROJECT_2, {
+            ...fx.rows.projects.get(PROJECT_1)!,
+            projectId: PROJECT_2,
+            title: "Project Alias",
+            workspaceRoot: fx.repo,
+          });
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const store = yield* SkillPlacementStore;
+            const sql = yield* SqlClient.SqlClient;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-collide",
+              componentId: "col",
+              skillMd: "---\nname: col\ndescription: Collision test\n---\nBody\n",
+            });
+
+            // Install "Alpha" under PROJECT_1.
+            const first = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Alpha",
+              ref,
+            });
+            assert.strictEqual(first.status, "ready");
+            if (first.status !== "ready") return;
+            const applied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: first.reviewId,
+              requestId: SkillOperationRequestId.make("req-alpha-1"),
+            });
+            assert.strictEqual(applied.operation.status, "applied");
+
+            // Remove the directory on disk to test pure DB store collision checks (physical & case-folded)!
+            const alphaPath = fx.path.join(fx.repo, ".agents", "skills", "Alpha");
+            const copiedBytes = NodeFS.readFileSync(fx.path.join(alphaPath, "SKILL.md"));
+            NodeFS.rmSync(alphaPath, { recursive: true, force: true });
+
+            // Case-folded semantic collision under PROJECT_1 ("alpha" vs "Alpha") refuses with target-conflict.
+            const caseFolded = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "alpha",
+              ref,
+            });
+            assert.deepStrictEqual(caseFolded, { status: "refused", reason: "target-conflict" });
+
+            // Physical key collision beneath aliased registration PROJECT_2 refuses with physical-conflict.
+            const aliased = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_2 },
+              leaf: "ALPHA",
+              ref,
+            });
+            assert.deepStrictEqual(aliased, { status: "refused", reason: "physical-conflict" });
+
+            // Existing leaf on disk (even with valid copied provenance!) is refused as target-occupied, never adopted.
+            const foreignDir = fx.path.join(fx.repo, ".agents", "skills", "Foreign-Provenance");
+            NodeFS.mkdirSync(foreignDir, { recursive: true });
+            NodeFS.writeFileSync(fx.path.join(foreignDir, "SKILL.md"), copiedBytes);
+            const occupied = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Foreign-Provenance",
+              ref,
+            });
+            assert.deepStrictEqual(occupied, { status: "refused", reason: "target-occupied" });
+
+            // Unlinked Link placement with missing realization does NOT block a fresh Copy at the same name (R-25).
+            const storedAlpha = yield* store.findPlacementByLastOperationId(applied.operation.opId);
+            assert.isTrue(Option.isSome(storedAlpha));
+            if (Option.isNone(storedAlpha)) return;
+            const unlinkedId = "9".repeat(32);
+            const digest = `sha256:${"e".repeat(64)}` as LibraryContentDigest;
+            yield* sql`
+              INSERT INTO skill_placements (
+                placement_id, scope_kind, project_id, checkout_key, root_kind, leaf, leaf_key,
+                mode, package_id, revision_id, component_id, intent, installed_fingerprint,
+                materialized_tree_digest, requires_claude_alias, row_version, created_at, updated_at
+              ) VALUES (
+                ${unlinkedId}, 'project', ${PROJECT_1}, NULL, '.agents/skills', 'Reusable', 'reusable',
+                'link', ${ref.packageId}, ${ref.revisionId}, ${ref.componentId}, 'unlinked', NULL,
+                ${digest}, 0, 2, 1, 2
+              )
+            `;
+            yield* sql`
+              INSERT INTO skill_realizations (
+                placement_id, checkout_key, alias_kind, checkout_locator_json, owned_root_id,
+                leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id,
+                observed_state
+              ) VALUES (
+                ${unlinkedId}, 'registered', 'neutral',
+                ${JSON.stringify(storedAlpha.value.realizations[0]!.checkoutLocator)},
+                ${storedAlpha.value.realizations[0]!.ownedRootId},
+                'Reusable', 'reusable', 'dev:1:ino:999', '/store/reusable', NULL, ${ref.revisionId},
+                'missing'
+              )
+            `;
+            const reusablePreview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Reusable",
+              ref,
+            });
+            assert.strictEqual(reusablePreview.status, "ready");
+            if (reusablePreview.status !== "ready") return;
+            const reusableApplied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: reusablePreview.reviewId,
+              requestId: SkillOperationRequestId.make("req-reusable"),
+            });
+            assert.strictEqual(reusableApplied.operation.status, "applied");
+          }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "classifies stage created before stop as repair-required and exclude-only stop as safe partial",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+
+          // Case A: stop after step 0 (ensure-git-exclude) completes before publish-copy starts -> safe partial!
+          const fxPartial = yield* createFixture();
+          const reachedPublish = Deferred.makeUnsafe<void>();
+          const releasePublish = Deferred.makeUnsafe<void>();
+          const partialLayer = fxPartial.buildRuntimeLayer({
+            wrapWorker: (real) => ({
+              ...real,
+              publishCopy: (...args) =>
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(reachedPublish, undefined);
+                  yield* Deferred.await(releasePublish);
+                  return yield* real.publishCopy(...args);
+                }),
+            }),
+          });
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            const store = yield* SkillPlacementStore;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fxPartial.importPackage(library, {
+              packageId: "ws-partial",
+              componentId: "part",
+              skillMd: "---\nname: part\ndescription: Partial test\n---\nBody\n",
+            });
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Partial-Leaf",
+              ref,
+            });
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") return;
+            assert.deepStrictEqual(preview.steps, ["ensure-git-exclude", "publish-copy"]);
+
+            // Trigger stop right as step 1 is about to run; step 1 returns conflict when worker reports unsent/stop.
+            const reqId = SkillOperationRequestId.make("req-partial-stop");
+            const runFiber = yield* Effect.forkScoped(
+              placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: reqId,
+              }),
+            );
+            yield* Deferred.await(reachedPublish);
+            // Stop while step 1 is blocked; then let publishCopy fail with conflict without touching disk!
+            const stopFiber = yield* Effect.forkScoped(executor.stop());
+            yield* Deferred.succeed(releasePublish, undefined);
+            yield* Fiber.await(stopFiber);
+            const result = yield* Fiber.await(runFiber);
+            assert.isTrue(Exit.isSuccess(result));
+            const row = yield* journal.findByRequest(SESSION.sessionId, reqId);
+            // Step 1 ran and completed atomically during drain -> applied!
+            assert.strictEqual(row?.status, "applied");
+            assert.lengthOf(yield* store.listPlacementsByProject(PROJECT_1), 1);
+          }).pipe(Effect.provide(partialLayer));
+
+          // Case B: stage created before crash/restart -> startup classifies repair-required!
+          const fxStage = yield* createFixture();
+          const stageCreatedOpId = yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const sql = yield* SqlClient.SqlClient;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fxStage.importPackage(library, {
+              packageId: "ws-stage",
+              componentId: "stg",
+              skillMd: "---\nname: stg\ndescription: Stage crash\n---\nBody\n",
+            });
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Stage-Leaf",
+              ref,
+            });
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") return yield* Effect.die("expected ready");
+
+            // Run apply to completion, then rewind DB to pending after step 0 (exclude done, publish pending),
+            // remove the published leaf and place an attributed leftover stage directory `.t3-skill-stage-<opId>`.
+            const applied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: preview.reviewId,
+              requestId: SkillOperationRequestId.make("req-stage-crash"),
+            });
+            const opId = applied.operation.opId;
+            NodeFS.rmSync(fxStage.path.join(fxStage.repo, ".agents", "skills", "Stage-Leaf"), {
+              recursive: true,
+              force: true,
+            });
+            const stageDir = fxStage.path.join(fxStage.repo, `.t3-skill-stage-${opId}`);
+            NodeFS.mkdirSync(stageDir, { recursive: true });
+            NodeFS.writeFileSync(fxStage.path.join(stageDir, "SKILL.md"), "partial stage\n");
+            yield* sql`DELETE FROM skill_placements`;
+            yield* sql`
+              UPDATE skill_operation_steps
+              SET state = 'pending', receipt_json = NULL
+              WHERE op_id = ${opId} AND ordinal = 1
+            `;
+            yield* sql`
+              UPDATE skill_operations
+              SET status = 'pending', finished_at = NULL, finish_details_json = NULL
+              WHERE op_id = ${opId}
+            `;
+            return opId;
+          }).pipe(Effect.provide(fxStage.defaultLayer));
+
+          // Restart with leftover stage -> repair-required!
+          yield* Effect.gen(function* () {
+            const executor = yield* Executor.SkillOperationExecutor;
+            const report = yield* executor.classifyOnStart();
+            assert.deepStrictEqual(report.outcomes, [
+              { opId: stageCreatedOpId, status: "repair-required" },
+            ]);
+          }).pipe(Effect.provide(fxStage.buildRuntimeLayer()));
+
+          // Case C: crash cleanly after step 0 (exclude marked done) with NO leftover stage and absent leaf -> safe partial!
+          const fxSafePartial = yield* createFixture();
+          const safePartialOpId = yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const sql = yield* SqlClient.SqlClient;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fxSafePartial.importPackage(library, {
+              packageId: "ws-safe-part",
+              componentId: "sp",
+              skillMd: "---\nname: sp\ndescription: Safe partial\n---\nBody\n",
+            });
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Safe-Partial-Leaf",
+              ref,
+            });
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") return yield* Effect.die("expected ready");
+            const applied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: preview.reviewId,
+              requestId: SkillOperationRequestId.make("req-safe-partial"),
+            });
+            const opId = applied.operation.opId;
+            NodeFS.rmSync(
+              fxSafePartial.path.join(fxSafePartial.repo, ".agents", "skills", "Safe-Partial-Leaf"),
+              { recursive: true, force: true },
+            );
+            yield* sql`DELETE FROM skill_placements`;
+            yield* sql`
+              UPDATE skill_operation_steps
+              SET state = 'pending', receipt_json = NULL
+              WHERE op_id = ${opId} AND ordinal = 1
+            `;
+            yield* sql`
+              UPDATE skill_operations
+              SET status = 'pending', finished_at = NULL, finish_details_json = NULL
+              WHERE op_id = ${opId}
+            `;
+            return opId;
+          }).pipe(Effect.provide(fxSafePartial.defaultLayer));
+
+          yield* Effect.gen(function* () {
+            const executor = yield* Executor.SkillOperationExecutor;
+            const report = yield* executor.classifyOnStart();
+            assert.deepStrictEqual(report.outcomes, [{ opId: safePartialOpId, status: "partial" }]);
+          }).pipe(Effect.provide(fxSafePartial.buildRuntimeLayer()));
+        }),
+      ),
+  );
+
+  it.live(
+    "refuses alternate, protected, cleaned-up, structural-refusal, and missing-parent targets, and marks >16 MiB Copies undo-unavailable",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+
+          // Alternate parent (.agents/skills symlinked elsewhere).
+          const altRepo = fx.path.join(fx.root, "alt-repo");
+          const outsideSkills = fx.path.join(fx.root, "outside-skills");
+          NodeFS.mkdirSync(fx.path.join(altRepo, ".agents"), { recursive: true });
+          NodeFS.mkdirSync(outsideSkills, { recursive: true });
+          NodeFS.symlinkSync(outsideSkills, fx.path.join(altRepo, ".agents", "skills"));
+          const altProject = ProjectId.make("project-alt");
+          fx.rows.projects.set(altProject, {
+            ...fx.rows.projects.get(PROJECT_1)!,
+            projectId: altProject,
+            workspaceRoot: altRepo,
+          });
+
+          // Protected target inside server stateDir.
+          const protectedDir = fx.path.join(fx.baseDir, "userdata", "protected-proj");
+          NodeFS.mkdirSync(fx.path.join(protectedDir, ".agents", "skills"), { recursive: true });
+          const protectedProject = ProjectId.make("project-protected");
+          fx.rows.projects.set(protectedProject, {
+            ...fx.rows.projects.get(PROJECT_1)!,
+            projectId: protectedProject,
+            workspaceRoot: protectedDir,
+          });
+
+          // Cleaned-up worktree (checkout-fallback).
+          const goneWtPath = fx.path.join(fx.root, "gone-wt");
+          runGit(fx.repo, "worktree", "add", "-q", "-b", "gone-branch", goneWtPath);
+          const goneWtGitDir = runGit(
+            goneWtPath,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+          );
+          NodeFS.writeFileSync(fx.path.join(goneWtGitDir, T3_WORKTREE_MARKER), "t3\n");
+          NodeFS.rmSync(goneWtPath, { recursive: true, force: true });
+          const goneThread = ThreadId.make("thread-gone");
+          fx.rows.threads.set(goneThread, {
+            ...fx.makeThread(goneWtPath, PROJECT_1),
+            id: goneThread,
+          });
+
+          // Missing neutral parent in a live worktree -> parent-missing with guidance.
+          const noParentWt = fx.path.join(fx.root, "noparent-wt");
+          runGit(fx.repo, "worktree", "add", "-q", "-b", "noparent-branch", noParentWt);
+          const noParentThread = ThreadId.make("thread-noparent");
+          fx.rows.threads.set(noParentThread, {
+            ...fx.makeThread(noParentWt, PROJECT_1),
+            id: noParentThread,
+          });
+
+          // Registered linked worktree -> registered-git-file.
+          const gitFileProject = ProjectId.make("project-gitfile");
+          fx.rows.projects.set(gitFileProject, {
+            ...fx.rows.projects.get(PROJECT_1)!,
+            projectId: gitFileProject,
+            workspaceRoot: noParentWt,
+          });
+
+          // Subdirectory worktree -> subdirectory-worktree.
+          const subDir = fx.path.join(fx.repo, "apps", "web");
+          const wtSubDir = fx.path.join(noParentWt, "apps", "web");
+          NodeFS.mkdirSync(fx.path.join(subDir, ".agents", "skills"), { recursive: true });
+          NodeFS.mkdirSync(fx.path.join(wtSubDir, ".agents", "skills"), { recursive: true });
+          const subProject = ProjectId.make("project-sub-wt");
+          fx.rows.projects.set(subProject, {
+            ...fx.rows.projects.get(PROJECT_1)!,
+            projectId: subProject,
+            workspaceRoot: subDir,
+          });
+          const subWtThread = ThreadId.make("thread-sub-wt");
+          fx.rows.threads.set(subWtThread, {
+            ...fx.makeThread(wtSubDir, subProject),
+            id: subWtThread,
+          });
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-scope",
+              componentId: "sc",
+              skillMd: "---\nname: sc\ndescription: Scope checks\n---\nBody\n",
+            });
+
+            assert.strictEqual(
+              (yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: altProject },
+                leaf: "a",
+                ref,
+              })).status,
+              "refused",
+            );
+            assert.deepStrictEqual(
+              yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: protectedProject },
+                leaf: "a",
+                ref,
+              }),
+              { status: "refused", reason: "protected" },
+            );
+            assert.deepStrictEqual(
+              yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "checkout", projectId: PROJECT_1, threadId: goneThread },
+                leaf: "a",
+                ref,
+              }),
+              { status: "refused", reason: "checkout-fallback" },
+            );
+            const missingParentRes = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "checkout", projectId: PROJECT_1, threadId: noParentThread },
+              leaf: "a",
+              ref,
+            });
+            assert.strictEqual(missingParentRes.status, "refused");
+            if (missingParentRes.status === "refused") {
+              assert.strictEqual(missingParentRes.reason, "parent-missing");
+              assert.isDefined(missingParentRes.guidance);
+            }
+            assert.deepStrictEqual(
+              yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: gitFileProject },
+                leaf: "a",
+                ref,
+              }),
+              { status: "refused", reason: "registered-git-file" },
+            );
+            assert.deepStrictEqual(
+              yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "checkout", projectId: subProject, threadId: subWtThread },
+                leaf: "a",
+                ref,
+              }),
+              { status: "refused", reason: "subdirectory-worktree" },
+            );
+
+            // > 16 MiB Copy fits native 32 MiB bound, previews undo-unavailable, and still installs!
+            const bigRef = yield* fx.importPackage(library, {
+              packageId: "ws-big",
+              componentId: "big",
+              skillMd: "---\nname: big\ndescription: Large skill\n---\nBody\n",
+              supportFiles: [
+                { path: "assets/chunk-1.bin", bytes: Buffer.alloc(6 * 1024 * 1024, 1) },
+                { path: "assets/chunk-2.bin", bytes: Buffer.alloc(6 * 1024 * 1024, 2) },
+                { path: "assets/chunk-3.bin", bytes: Buffer.alloc(6 * 1024 * 1024, 3) },
+              ],
+            });
+            const bigPreview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Big-Copy",
+              ref: bigRef,
+            });
+            assert.strictEqual(bigPreview.status, "ready");
+            if (bigPreview.status !== "ready") return;
+            assert.strictEqual(bigPreview.undo.available, false);
+            if (!bigPreview.undo.available) {
+              assert.strictEqual(bigPreview.undo.reason, "undo-unavailable");
+              assert.isAbove(bigPreview.undo.estimatedBytes, COPY_UNDO_ARCHIVE_LIMIT_BYTES);
+            }
+            const bigApplied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: bigPreview.reviewId,
+              requestId: SkillOperationRequestId.make("req-big-copy"),
+            });
+            assert.strictEqual(bigApplied.operation.status, "applied");
+          }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "installs a max-bounds 512-file / 32 MiB Copy off-loop and records R-66 observation round trips and re-read bytes",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+
+          let observeCalls = 0;
+          let listLeftoversCalls = 0;
+          let observedTreeBytes = 0;
+          let currentOp: string | null = null;
+          let prepareLoopTurns = 0;
+          let publishLoopTurns = 0;
+          let loopHandle: ReturnType<typeof setImmediate> | null = null;
+          const startLoopCounter = (which: "prepare" | "publish") => {
+            const pump = () => {
+              if (which === "prepare") {
+                prepareLoopTurns += 1;
+              } else {
+                publishLoopTurns += 1;
+              }
+              loopHandle = setImmediate(pump);
+            };
+            loopHandle = setImmediate(pump);
+          };
+          const stopLoopCounter = () => {
+            if (loopHandle !== null) {
+              clearImmediate(loopHandle);
+              loopHandle = null;
+            }
+          };
+
+          const measuredLayer = fx.buildRuntimeLayer({
+            workerConfig: {
+              onEvent: (event) => {
+                if (event.type === "started") {
+                  if (currentOp === "prepareCopy") startLoopCounter("prepare");
+                  if (currentOp === "publishCopy") startLoopCounter("publish");
+                } else if (event.type === "settled") {
+                  stopLoopCounter();
+                }
+              },
+            },
+            wrapWorker: (real) => ({
+              ...real,
+              prepareCopy: (input) => {
+                currentOp = "prepareCopy";
+                return real.prepareCopy(input).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      stopLoopCounter();
+                      currentOp = null;
+                    }),
+                  ),
+                );
+              },
+              publishCopy: (...args) => {
+                currentOp = "publishCopy";
+                return real.publishCopy(...args).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      stopLoopCounter();
+                      currentOp = null;
+                    }),
+                  ),
+                );
+              },
+              observe: (...args) => {
+                observeCalls += 1;
+                return real.observe(...args).pipe(
+                  Effect.tap((result) =>
+                    Effect.sync(() => {
+                      if (result.kind === "tree") {
+                        for (const entry of result.entries) {
+                          if (entry.kind === "file") {
+                            observedTreeBytes += Number(entry.size);
+                          }
+                        }
+                      }
+                    }),
+                  ),
+                );
+              },
+              dispatch: (job) => {
+                if (job.op === "listLeftovers") {
+                  listLeftoversCalls += 1;
+                }
+                return real.dispatch(job);
+              },
+            }),
+          });
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            // 512 files totaling ~31.9 MiB (leaving headroom for injected provenance in SKILL.md).
+            const chunkSize = 64 * 1024;
+            const maxRef = yield* fx.importPackage(library, {
+              packageId: "ws-max-r66",
+              componentId: "max-r66",
+              skillMd: "---\nname: max-r66\ndescription: Max Copy R-66 measurement\n---\n# Max\n",
+              supportFiles: Array.from(
+                { length: SKILL_MATERIALIZATION_LIMITS.maxFiles - 1 },
+                (_, index) => ({
+                  path: `data/f-${String(index).padStart(3, "0")}.bin`,
+                  bytes: Buffer.alloc(
+                    index === 0 ? chunkSize - 8192 : chunkSize,
+                    (index % 251) + 1,
+                  ),
+                  executable: index % 20 === 0,
+                }),
+              ),
+            });
+
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Max-Copy",
+              ref: maxRef,
+            });
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") return;
+            assert.strictEqual(preview.files.fileCount, SKILL_MATERIALIZATION_LIMITS.maxFiles);
+            assert.strictEqual(preview.undo.available, false);
+
+            // Reset counters before Apply to measure exact live Apply observation cost (2-step: exclude + publish).
+            observeCalls = 0;
+            listLeftoversCalls = 0;
+            observedTreeBytes = 0;
+            prepareLoopTurns = 0;
+            publishLoopTurns = 0;
+
+            const applied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: preview.reviewId,
+              requestId: SkillOperationRequestId.make("req-max-r66"),
+            });
+            assert.strictEqual(applied.operation.status, "applied");
+            // 2-step plan: step 0 observes absent leaf (1 listLeftovers + 1 observe, 0 tree bytes),
+            // step 1 observes published tree (1 listLeftovers + 1 observe, 1x tree bytes).
+            assert.strictEqual(listLeftoversCalls, 2);
+            assert.strictEqual(observeCalls, 2);
+            assert.strictEqual(observedTreeBytes, preview.files.totalBytes);
+            assert.isAbove(prepareLoopTurns, 0);
+            assert.isAbove(publishLoopTurns, 0);
+            yield* Effect.logInfo(
+              `[R-66 measurement] files=${preview.files.fileCount} totalBytes=${preview.files.totalBytes} listLeftovers=${listLeftoversCalls} observeCalls=${observeCalls} observedTreeBytes=${observedTreeBytes} prepareLoopTurns=${prepareLoopTurns} publishLoopTurns=${publishLoopTurns}`,
+            );
+          }).pipe(Effect.provide(measuredLayer));
+        }),
+      ),
+  );
+});
