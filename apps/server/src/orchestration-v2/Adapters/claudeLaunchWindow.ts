@@ -192,6 +192,48 @@ interface ClaudeLaunchFacts {
   readonly checkedRequest?: ClaudeLaunchFingerprint;
 }
 
+type ClaudeLaunchTurnSource =
+  | {
+      readonly stage: "live";
+      readonly apiModelId: string;
+      readonly instanceId: ModelSelection["instanceId"];
+      readonly previousSelection: ModelSelection | undefined;
+      readonly observedWindow: { readonly model: string; readonly tokens: number } | undefined;
+    }
+  | {
+      readonly stage: "turn";
+      readonly windowTokens: number | undefined;
+      readonly routingSelection: ModelSelection;
+    };
+
+export function deriveClaudeLaunchTurnContext(
+  launch: Pick<ClaudeLaunchFacts, "modelSelection" | "proof">,
+  source: ClaudeLaunchTurnSource,
+) {
+  const { modelSelection: acceptedSelection, proof } = launch;
+  if (source.stage === "turn") {
+    return {
+      acceptedSelection,
+      routingSelection: acceptedSelection ?? source.routingSelection,
+      windowTokens: source.windowTokens,
+    };
+  }
+  const { apiModelId, observedWindow } = source;
+  const windowTokens =
+    acceptedSelection === null
+      ? undefined
+      : observedWindow?.model === apiModelId
+        ? observedWindow.tokens
+        : proof?.applied.basis.windowTokens;
+  return {
+    acceptedSelection,
+    // Routing still needs a model while the live selection is unknown.
+    routingSelection: acceptedSelection ??
+      source.previousSelection ?? { instanceId: source.instanceId, model: apiModelId },
+    windowTokens,
+  };
+}
+
 interface ClaudeLaunchQueryFacts {
   readonly selection: LaunchSelection;
   readonly claudeLaunch?: ClaudeLaunchFacts;

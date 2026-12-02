@@ -247,6 +247,7 @@ import {
   claudeThreadContextPolicyCapabilityFor,
   contradictsClaudeLaunchProof,
   decideClaudeLaunchReopen,
+  deriveClaudeLaunchTurnContext,
   matchesClaudeRootModel,
   matchingClaudeLaunchRejection,
   prepareClaudeContextPolicyConfirmation,
@@ -7344,12 +7345,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // Only message_start marks the request start; an assistant snapshot
           // arrives after generation, so it leaves the cache expiry unknown.
           if (requestStarted && context.streamUsage !== null) context.streamUsage.requestedAt = now;
+          const launchTurn =
+            context.claudeLaunch === undefined
+              ? undefined
+              : deriveClaudeLaunchTurnContext(context.claudeLaunch, {
+                  stage: "turn",
+                  windowTokens: context.contextPolicyWindowTokens,
+                  routingSelection: context.input.modelSelection,
+                });
           const maxTokens =
-            context.contextPolicyWindowTokens ??
+            (launchTurn === undefined
+              ? context.contextPolicyWindowTokens
+              : launchTurn.windowTokens) ??
             claudeContextWindow(
-              context.claudeLaunch === undefined
+              launchTurn === undefined
                 ? context.input.modelSelection
-                : context.claudeLaunch.modelSelection,
+                : launchTurn.acceptedSelection,
             );
           const boundThreshold =
             context.contextPolicyThresholdTokens !== undefined &&
@@ -15054,16 +15065,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return yield* new ClaudeBackgroundWorkBlocksQueryReplacementError();
           }
 
-          const retainAfterPreparationFailure = (live: ClaudeLiveQueryContext) => {
-            const held =
-              decideReopen(contextPolicyPlan, { stage: "preparationFailed" }).action ===
-              "reuseHeld";
-            return reuseQuery(
+          const reuseAfterPreparation = (live: ClaudeLiveQueryContext, held: boolean) =>
+            reuseQuery(
               live,
               held ? (contextPolicyPlan ?? initialContextPolicyPlan) : initialContextPolicyPlan,
               held,
             );
-          };
+          const retainAfterPreparationFailure = (live: ClaudeLiveQueryContext) =>
+            reuseAfterPreparation(
+              live,
+              decideReopen(contextPolicyPlan, { stage: "preparationFailed" }).action ===
+                "reuseHeld",
+            );
           if (reuseLaunchSettings) {
             const reloaded = yield* readLaunchSettings.pipe(Effect.result);
             if (reloaded._tag === "Failure") {
@@ -15168,13 +15181,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   detail: CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
                 });
               }
-              return yield* reuseQuery(
-                liveToReuse!,
-                decision.action === "reuseHeld"
-                  ? (contextPolicyPlan ?? initialContextPolicyPlan)
-                  : initialContextPolicyPlan,
-                decision.action === "reuseHeld",
-              );
+              return yield* reuseAfterPreparation(liveToReuse!, decision.action === "reuseHeld");
             case "waitForClosing":
               if (decision.initiateClose) yield* closingQuery!.query.close.pipe(Effect.ignore);
               yield* Deferred.await(closingQuery!.closed).pipe(
@@ -15946,15 +15953,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             yield* applySessionTitle(querySession.query, nativeThreadId, turnInput.appThread.title);
             const liveBinding = querySession.contextPolicyBinding;
             const launch = querySession.claudeLaunch;
+            const launchTurn =
+              launch === undefined
+                ? undefined
+                : deriveClaudeLaunchTurnContext(launch, {
+                    stage: "live",
+                    apiModelId: querySession.selection.apiModelId,
+                    instanceId: adapterOptions.instanceId,
+                    previousSelection: querySession.lastTurn?.input.modelSelection,
+                    observedWindow: querySession.contextPolicyWindow,
+                  });
             let contextPolicyWindowTokens: number | undefined;
-            if (launch !== undefined) {
-              const observed = querySession.contextPolicyWindow;
-              if (launch.modelSelection !== null) {
-                contextPolicyWindowTokens =
-                  observed?.model === querySession.selection.apiModelId
-                    ? observed.tokens
-                    : launch.proof?.applied.basis.windowTokens;
-              }
+            if (launchTurn !== undefined) {
+              contextPolicyWindowTokens = launchTurn.windowTokens;
             } else if (
               liveBinding !== undefined &&
               modelSelectionsEqual(liveBinding.basis.modelSelection, turnInput.modelSelection)
@@ -15978,15 +15989,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     querySession.launchArgSettings,
                   )
                 : "";
-            // Routing still needs a model when the live selection cannot yet be reported.
-            const turnModelSelection =
-              launch === undefined
-                ? turnInput.modelSelection
-                : (launch.modelSelection ??
-                  querySession.lastTurn?.input.modelSelection ?? {
-                    instanceId: adapterOptions.instanceId,
-                    model: querySession.selection.apiModelId,
-                  });
+            const turnModelSelection = launchTurn?.routingSelection ?? turnInput.modelSelection;
             const context: ActiveClaudeTurnContext = {
               input:
                 turnModelSelection === turnInput.modelSelection

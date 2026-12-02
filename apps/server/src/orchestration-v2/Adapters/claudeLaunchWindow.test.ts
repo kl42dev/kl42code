@@ -15,6 +15,7 @@ import {
   claudeLaunchRevocation,
   contradictsClaudeLaunchProof,
   decideClaudeLaunchReopen,
+  deriveClaudeLaunchTurnContext,
   isClaudeLaunchProofValid,
   prepareClaudeContextPolicyConfirmation,
   sameClaudeLaunchRequest,
@@ -95,8 +96,82 @@ const readback = {
   autoCompactThreshold: target.atTokens,
   isAutoCompactEnabled: true,
 };
+const liveTurn = {
+  stage: "live",
+  apiModelId: compiled.apiModelId,
+  instanceId: modelSelection.instanceId,
+  previousSelection: effortSelection,
+  observedWindow: undefined,
+} as const;
 
 describe("Claude launch-window decisions", () => {
+  it.each([
+    [
+      "matching live observation takes precedence over proof",
+      launch,
+      { ...liveTurn, observedWindow: { model: compiled.apiModelId, tokens: 400_000 } },
+      {
+        windowTokens: 400_000,
+        acceptedSelection: modelSelection,
+        routingSelection: modelSelection,
+      },
+    ],
+    [
+      "another model's observation leaves the accepted proof in place",
+      launch,
+      { ...liveTurn, observedWindow: { model: "other-model", tokens: 1_000_000 } },
+      {
+        windowTokens: 200_000,
+        acceptedSelection: modelSelection,
+        routingSelection: modelSelection,
+      },
+    ],
+    [
+      "an accepted selection can lack live window evidence",
+      { modelSelection },
+      liveTurn,
+      {
+        windowTokens: undefined,
+        acceptedSelection: modelSelection,
+        routingSelection: modelSelection,
+      },
+    ],
+    [
+      "an uncertain selection has a route through the last turn",
+      { ...launch, modelSelection: null },
+      { ...liveTurn, observedWindow: { model: compiled.apiModelId, tokens: 400_000 } },
+      { windowTokens: undefined, acceptedSelection: null, routingSelection: effortSelection },
+    ],
+    [
+      "an uncertain first turn uses the compiled model for routing",
+      { modelSelection: null },
+      { ...liveTurn, previousSelection: undefined, apiModelId: "compiled-model" },
+      {
+        windowTokens: undefined,
+        acceptedSelection: null,
+        routingSelection: { instanceId: modelSelection.instanceId, model: "compiled-model" },
+      },
+    ],
+    [
+      "streaming uses the recorded turn window and current accepted selection",
+      launch,
+      { stage: "turn", windowTokens: 400_000, routingSelection: effortSelection },
+      {
+        windowTokens: 400_000,
+        acceptedSelection: modelSelection,
+        routingSelection: modelSelection,
+      },
+    ],
+    [
+      "streaming leaves an uncertain model and window unknown",
+      { modelSelection: null },
+      { stage: "turn", windowTokens: undefined, routingSelection: effortSelection },
+      { windowTokens: undefined, acceptedSelection: null, routingSelection: effortSelection },
+    ],
+  ] as const)("derives qualified turn context when %s", (_, facts, source, expected) => {
+    expect(deriveClaudeLaunchTurnContext(facts, source)).toEqual(expected);
+  });
+
   it.each([
     ["ordinary", null, plan, { stage: "initial", blocked: false }, "reopenWithWindow"],
     ["unchanged and proved", live, plan, { stage: "initial", blocked: false }, "reuse"],
