@@ -4,17 +4,20 @@ import { configuredPins, createSkillsPinEdits, pinTarget } from "./skillsPinEdit
 import {
   skillCapability,
   failure,
+  type LocalRef,
+  type SkillsLocalToolsReopen,
   type SkillsPinsView,
   type SkillsTargetId,
   type SkillsPackageTarget,
   type SkillsFileReceipt,
   type SkillsDetailOperation,
 } from "./skillsManagerTypes.ts";
-import { type SkillsAuthority } from "./skillsAuthority.ts";
+import type { Authorization, SkillsAuthority } from "./skillsAuthority.ts";
 import { invalidCursor, type SkillsSources } from "./skillsSources.ts";
 import { createSkillsActionRuns, type ActionScope } from "./skillsActionRuns.ts";
 import type {
   SkillsManagerAdapter,
+  SkillsManagerParityAdapter,
   SkillsResult,
   SkillsRowView,
   SkillsOwner,
@@ -37,6 +40,7 @@ import { createSkillsRelayReview } from "./skillsRelayReview.ts";
 import { revalidateSkillsDetail } from "./skillsActionRevalidation.ts";
 import { createSkillsToolsLaunch } from "./skillsToolsLaunch.ts";
 import { createSkillsDetailProjection } from "./skillsDetailProjection.ts";
+import type { SkillsDeliveryRow } from "./skillsSourceRows.ts";
 
 const denied = { ok: false, error: "denied" } as const;
 const stale = { ok: false, error: "stale" } as const;
@@ -52,6 +56,20 @@ const revisionInput = ({
   packageId: Detail<"local">["ref"]["packageId"];
   revisionId: Detail<"local">["ref"]["revisionId"];
 }) => ({ packageId, revisionId });
+const sameLocalRevision = (before: LocalRef, after: LocalRef) =>
+  before.environmentId === after.environmentId &&
+  before.packageId === after.packageId &&
+  before.revisionId === after.revisionId;
+
+type LocalToolsRecall = {
+  readonly state: "open" | "closed" | "unavailable";
+  readonly ref: LocalRef;
+  readonly displayName: string;
+  readonly context: SkillsView["context"];
+  readonly launch: SkillsView["launch"];
+  readonly socket: Authorization["socket"];
+  readonly route: Authorization["route"];
+};
 export type SkillsPanelOpen = (
   owners: ActionPanel["owners"],
   row: SkillsRowView | undefined,
@@ -70,6 +88,7 @@ export function createSkillsActions(
   let panel: ActionPanel | null = null;
   const pins = createSkillsPinEdits(read, auth, selectedDriver, () => panel);
   let tools: ActionPanel | null = null;
+  let localToolsRecall: LocalToolsRecall | null = null;
   const toolsTarget = () => (tools?.detail.kind === "package" ? tools.detail.target : null);
   const detail = () => panel?.detail ?? null;
   const canAct = () => read().visible && (!panel || panel.state.kind === "current");
@@ -304,6 +323,7 @@ export function createSkillsActions(
     else settle(result);
   }
   function sourceChanged() {
+    currentLocalToolsRecall();
     toolsLaunch.advance();
     advance();
   }
@@ -370,7 +390,77 @@ export function createSkillsActions(
     actionRow,
     spaceLabel: sources.spaceLabel,
   });
-  function openTools(target: SkillsPackageTarget, row?: SkillsRowView, notify = true) {
+  function currentLocalToolsRecall() {
+    const recall = localToolsRecall;
+    const { visible, context, launch } = read();
+    if (!recall || !visible) return null;
+    const { authorization, restricted } = auth.value();
+    if (
+      restricted ||
+      recall.context !== context ||
+      !sameSkillsTarget(recall.launch, launch) ||
+      authorization?.socket !== recall.socket ||
+      authorization.route !== recall.route ||
+      localToolsReason() ||
+      !auth.allows("readRevision", revisionInput(recall.ref)) ||
+      sources.localRevisionRemoved(recall.ref)
+    ) {
+      localToolsRecall = null;
+      return null;
+    }
+    return recall;
+  }
+  function localToolsName(ref: LocalRef, fallback: string) {
+    const current = detail();
+    return (
+      (current?.kind === "local" &&
+        sameLocalRevision(current.ref, ref) &&
+        current.revision.summary.name) ||
+      sources.localRevisionName(ref) ||
+      fallback
+    );
+  }
+  function rememberClosedLocalTools() {
+    const target = toolsTarget();
+    const recall = currentLocalToolsRecall();
+    if (
+      recall?.state === "open" &&
+      target?.kind === "local" &&
+      target.ref &&
+      sameLocalRevision(recall.ref, target.ref)
+    )
+      localToolsRecall = {
+        ...recall,
+        state: "closed",
+        displayName: localToolsName(target.ref, recall.displayName),
+      };
+  }
+  function openTools(
+    target: SkillsPackageTarget,
+    row?: SkillsRowView,
+    notify = true,
+    displayName?: string,
+  ) {
+    const prior = currentLocalToolsRecall();
+    localToolsRecall = null;
+    const ref = target.kind === "local" ? target.ref : null;
+    const { context, launch } = read();
+    const { authorization } = auth.value();
+    if (ref && authorization && auth.allows("readRevision", revisionInput(ref))) {
+      const { socket, route } = authorization;
+      localToolsRecall = {
+        state:
+          prior?.state === "unavailable" && sameLocalRevision(prior.ref, ref)
+            ? "unavailable"
+            : "open",
+        ref,
+        displayName: localToolsName(ref, displayName ?? ref.packageId),
+        context,
+        launch,
+        socket,
+        route,
+      };
+    }
     const owners =
       target.kind === "local"
         ? ["local" as const]
@@ -387,7 +477,10 @@ export function createSkillsActions(
   }
   function leaveDetail() {
     const parent = panel === tools ? null : tools;
-    if (!parent) tools = null;
+    if (!parent) {
+      tools = null;
+      if (localToolsRecall?.state === "open") localToolsRecall = null;
+    }
     close();
     if (parent) {
       transitionSkillsPanel(parent, { kind: "restore" });
@@ -406,13 +499,29 @@ export function createSkillsActions(
     if (ref.kind === "local")
       return open(["local"], row.view, operation, async (signal) => {
         const { launch } = read();
-        const revision = await auth.call("readRevision", revisionInput(ref), signal);
+        const revision = await auth
+          .call("readRevision", revisionInput(ref), signal)
+          .catch((error: unknown) => {
+            const reason = failure(error);
+            const recall = localToolsRecall;
+            if (
+              !signal.aborted &&
+              recall &&
+              sameLocalRevision(recall.ref, ref) &&
+              (reason === "revision-unavailable" || reason === "revision-gone")
+            )
+              localToolsRecall = { ...recall, state: "unavailable" };
+            throw error;
+          });
         if (
           signal.aborted ||
           revision.summary.revisionId !== ref.revisionId ||
           revision.summary.packageId !== ref.packageId
         )
           throw stale;
+        const recall = localToolsRecall;
+        if (recall?.state === "unavailable" && sameLocalRevision(recall.ref, ref))
+          localToolsRecall = toolsTarget()?.kind === "local" ? { ...recall, state: "open" } : null;
         const projectId = launch.project?.projectId;
         const selection =
           projectId && auth.allows("getSelection")
@@ -517,17 +626,27 @@ export function createSkillsActions(
     openLocalTools() {
       if (!localToolsReason()) openTools({ kind: "local", ref: null });
     },
+    reopenLocalTools() {
+      const reason = openingReason();
+      if (reason) return { ok: false, error: reason } as const;
+      const recall = currentLocalToolsRecall();
+      if (recall?.state !== "closed") return { ok: false, error: "not-applicable" } as const;
+      openTools({ kind: "local", ref: recall.ref }, undefined, true, recall.displayName);
+      return done;
+    },
     openConnectTools(scope) {
       toolsLaunch.openConnect(scope);
       changed();
     },
     closePackageTools() {
       toolsLaunch.reset();
+      rememberClosedLocalTools();
       tools = null;
       close();
       changed();
     },
     closeDetail() {
+      if (panel === tools) rememberClosedLocalTools();
       leaveDetail();
       changed();
     },
@@ -702,11 +821,12 @@ export function createSkillsActions(
       );
     },
   } satisfies Pick<
-    SkillsManagerAdapter,
+    SkillsManagerParityAdapter,
     | "openDetail"
     | "openPackageTools"
     | "openConnectTools"
     | "openLocalTools"
+    | "reopenLocalTools"
     | "closePackageTools"
     | "closeDetail"
     | "loadPackageHistory"
@@ -723,6 +843,7 @@ export function createSkillsActions(
     | "clearPins"
     | "createSkill"
     | "openCreatedSkill"
+    | "openInventoryFile"
     | "saveFile"
     | "deleteFile"
     | "rereadFile"
@@ -792,9 +913,14 @@ export function createSkillsActions(
       }
     },
     sourceChanged,
-    reset(seed: boolean, scope?: Parameters<typeof toolsLaunch.reset>[1]) {
+    reset(
+      seed: boolean,
+      scope?: Parameters<typeof toolsLaunch.reset>[1],
+      { keepClosedTools = false } = {},
+    ) {
       close();
       tools = null;
+      if (!keepClosedTools || localToolsRecall?.state === "open") localToolsRecall = null;
       toolsLaunch.reset(seed, scope);
     },
     portable(id: SkillsView["context"]["environmentId"]) {
@@ -803,7 +929,7 @@ export function createSkillsActions(
         (active?.mode === "relay" ? active.owner?.detail.kind : undefined) ?? detail()?.kind;
       return auth.allows(kind === "pull" ? "importRevision" : "exportRevision", undefined, id);
     },
-    snapshot() {
+    snapshot(deliveryRow: SkillsDeliveryRow) {
       const p = canAct() ? detail() : null;
       const current = detail();
       const editing = edited();
@@ -812,12 +938,30 @@ export function createSkillsActions(
       const remote = remoteAffordance(true);
       const fileRow = current?.kind === "inventory" ? actionRow(current.row.ref) : undefined;
       const filePins = fileRow ? pinAffordance()(fileRow) : [];
+      const recall = currentLocalToolsRecall();
+      const reopenLocalTools: SkillsLocalToolsReopen | null =
+        recall?.state === "closed"
+          ? {
+              ...revisionInput(recall.ref),
+              displayName: recall.displayName,
+              capability: skillCapability(openingReason()),
+            }
+          : null;
+      const projectedDetail = projectDetail(
+        current,
+        read().visible,
+        editing,
+        writeLock,
+        remote,
+        deliveryRow,
+      );
       return {
-        detail: projectDetail(current, read().visible, editing, writeLock, remote),
+        detail: projectedDetail,
         busy: runs.busy() || p?.kind === "loading",
         detailStatus: panel?.state.kind === "current" ? undefined : panel?.state.kind,
         packageTools: panel !== null && tools !== null,
         toolsTarget: panel ? toolsTarget() : null,
+        reopenLocalTools,
         connectToolsLaunch: toolsLaunch.snapshot(),
         controls: {
           openLocalTools: skillCapability(localToolsReason()),
@@ -833,9 +977,8 @@ export function createSkillsActions(
           saveFile: skillCapability(fileEditReason(current, "save")),
           deleteFile: skillCapability(fileEditReason(current, "delete")),
           rereadFile:
-            current?.kind === "inventory"
-              ? files.describe(current).reread
-              : skillCapability("needs-detail"),
+            (projectedDetail?.kind === "inventory" && projectedDetail.reread) ||
+            skillCapability("needs-detail"),
           loadPackageHistory: skillCapability(historyReason()),
           retryDetail: skillCapability(
             retryReason(current?.kind === "error" ? current.operation : null),

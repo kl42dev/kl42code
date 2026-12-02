@@ -22,20 +22,24 @@ const current = (detail?: PanelDetail, row?: ActionPanel["row"]): Result => ({
 });
 
 function verifyInventoryDetail(detail: Detail<"inventory">, latest: Detail<"inventory">): Result {
+  const { fileOpenEvidence: previousRead } = detail;
+  const { fileOpenEvidence: currentRead } = latest;
   if (
     detail.status !== latest.status ||
     detail.content !== latest.content ||
     detail.truncated !== latest.truncated ||
+    (previousRead && currentRead && previousRead.fileId !== currentRead.fileId) ||
     reuseUnchanged(detail.binding, latest.binding) !== detail.binding
   )
     return identityChanged;
   return current(
     {
       ...latest,
-      ...(detail.displayPath && {
-        displayPath: detail.displayPath,
-        copyIdentity: { ...latest.copyIdentity, path: detail.displayPath },
-      }),
+      ...(!latest.fileOpenEvidence &&
+        detail.displayPath && {
+          displayPath: detail.displayPath,
+          copyIdentity: { ...latest.copyIdentity, path: detail.displayPath },
+        }),
     },
     latest.createdCopyRef ? undefined : latest.row,
   );

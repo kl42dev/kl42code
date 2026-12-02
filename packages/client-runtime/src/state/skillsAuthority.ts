@@ -1,6 +1,7 @@
 import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   activePromptSkillCreationRoots,
   activePromptSkillSlug,
@@ -363,6 +364,12 @@ export function createSkillsAuthority(
     return result.value;
   }
   const settings = () => value().config?.settings;
+  const ordinarySession = () => {
+    if (!read().visible || disabled(read().id)) return null;
+    const { authorization, restricted } = value(read().id);
+    const session = authorization?.session;
+    return !restricted && session?.authenticated && !session.teamHost ? authorization : null;
+  };
   const paused = () => settings()?.activePromptsEnabled === false;
   const defaultPinsLocked = () =>
     isManagedSettingPath(value().config?.managedPolicy, "defaultActivePromptSkills");
@@ -544,6 +551,13 @@ export function createSkillsAuthority(
       return input && allows("inspectCheckout", input) ? null : ("denied" as const);
     },
     settings,
+    pinCountSettings() {
+      const authority = ordinarySession();
+      return authority?.config.environment.capabilities.activePrompts === true &&
+        sessionGrantsScope(authority.session, AuthOrchestrationReadScope)
+        ? settings()
+        : undefined;
+    },
     paused,
     locked,
     defaultPinsLocked,
@@ -582,6 +596,16 @@ export function createSkillsAuthority(
     },
     allowsCreatedCopyRead: (input: CommandInput<"readActivePromptSkill">) =>
       allows("readActivePromptSkill", input, undefined, true),
+    fileReadAuthority(kind: "legacy" | "created", input: CommandInput<"readActivePromptSkill">) {
+      const authority = ordinarySession();
+      return authority && allows("readActivePromptSkill", input, undefined, kind === "created")
+        ? authority
+        : null;
+    },
+    allowsFileViewer() {
+      const authority = ordinarySession();
+      return authority !== null && sessionGrantsScope(authority.session, AuthFilesystemReadScope);
+    },
     readCreatedCopy: (input: CommandInput<"readActivePromptSkill">, signal: AbortSignal) =>
       call("readActivePromptSkill", input, signal, true),
     call,

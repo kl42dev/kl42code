@@ -1,4 +1,4 @@
-import type { SkillsManagerSnapshot, SkillsResult } from "./skillsManager.ts";
+import type { SkillsCapability, SkillsManagerSnapshot, SkillsResult } from "./skillsManager.ts";
 import fixture from "./skillsManager.fixture.json" with { type: "json" };
 
 function freeze<T>(value: T): T {
@@ -11,7 +11,36 @@ function freeze<T>(value: T): T {
 
 type FixtureChange = readonly [pointer: string, value?: unknown];
 
-function snapshot(changes: readonly FixtureChange[]) {
+export function withSkillsParityFixtureDefaults(
+  snapshot: SkillsManagerSnapshot,
+): SkillsManagerSnapshot {
+  const { detail, target } = snapshot;
+  const { deliveryBadge, openFile, reopenLocalTools, tabCount } = fixture.parityDefaults;
+  const clear = fixture.parityDefaults.clear as SkillsCapability;
+  return {
+    ...snapshot,
+    reopenLocalTools,
+    tabs: snapshot.tabs.map((tab) => ({ ...tab, count: tabCount })),
+    rows: snapshot.rows.map((row) => ({ ...row, deliveryBadge })),
+    localSelectionEdits: { ...snapshot.localSelectionEdits, clear },
+    detail:
+      detail?.kind === "inventory"
+        ? { ...detail, openFile, row: { ...detail.row, deliveryBadge } }
+        : detail?.kind === "connect"
+          ? { ...detail, row: { ...detail.row, deliveryBadge } }
+          : detail?.kind === "local"
+            ? {
+                ...detail,
+                ...(detail.review && { review: { ...detail.review, target: target.id } }),
+                ...(detail.selectionEdits && {
+                  selectionEdits: { ...detail.selectionEdits, clear },
+                }),
+              }
+            : detail,
+  };
+}
+
+function patchedSnapshot(changes: readonly FixtureChange[]) {
   const result: Record<string, unknown> = structuredClone(fixture.base);
   for (const change of changes) {
     const [pointer, value] = change;
@@ -25,18 +54,26 @@ function snapshot(changes: readonly FixtureChange[]) {
     if (change.length === 1) delete parent[key];
     else parent[key] = value;
   }
-  return freeze(result) as unknown as SkillsManagerSnapshot;
+  return result as unknown as SkillsManagerSnapshot;
 }
 
 export const skillsManagerFixture = Object.freeze(
   Object.fromEntries(
     Object.entries(fixture.snapshots).map(([name, changes]) => [
       name,
-      snapshot(changes as unknown as readonly FixtureChange[]),
+      freeze(
+        withSkillsParityFixtureDefaults(
+          patchedSnapshot(changes as unknown as readonly FixtureChange[]),
+        ),
+      ),
     ]),
   ),
 ) as {
   readonly [Key in keyof typeof fixture.snapshots]: SkillsManagerSnapshot;
+};
+
+export const skillsManagerParityFixture = freeze(fixture.paritySnapshots) as unknown as {
+  readonly [Key in keyof typeof fixture.paritySnapshots]: SkillsManagerSnapshot;
 };
 
 export const skillsManagerFixtureResults = freeze(fixture.results) as unknown as {

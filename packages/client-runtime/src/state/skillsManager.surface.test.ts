@@ -42,7 +42,11 @@ import type {
   ConnectSkillsSpace,
   ConnectSkillsStore,
 } from "./connectRegistry.ts";
-import { createSkillsShellAdapter, type SkillsManagerSnapshot } from "./skillsManager.ts";
+import {
+  createSkillsShellAdapter,
+  type SkillsFileOpenOfferId,
+  type SkillsManagerSnapshot,
+} from "./skillsManager.ts";
 import { wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
 
 type Inputs = Parameters<typeof createSkillsShellAdapter>[0];
@@ -2665,6 +2669,273 @@ describe("Skills published surface", () => {
     expect(h.adapter.getSnapshot().controls.retryTeams.enabled).toBe(true);
   });
 
+  it.each([
+    ["foreign winner", "delivered-by-t3"],
+    ["native virtual winner", null],
+    ["native disabled", null],
+    ["competing rank zero", null],
+    ["no rank", null],
+    ["partial generation", null],
+    ["truncated observations", null],
+    ["stale instance", null],
+  ] as const)("badges only the exact resolved inventory copy with %s", async (scenario, badge) => {
+    const own = ProviderInstanceId.make("codex");
+    const foreign = ProviderInstanceId.make("claudeAgent");
+    const base = basePage.rows[0]!;
+    const observation = {
+      ...base.observations[0]!,
+      instanceId: foreign,
+      driver: claudeDriver,
+      enabled: true,
+      resolution: "winner" as const,
+      pinKey: "review",
+    };
+    const winner = {
+      ...base,
+      name: "Exact winner",
+      observations: [scenario === "no rank" ? observation : { ...observation, foreignRank: 0 }],
+      observationsTruncated: scenario === "truncated observations",
+    };
+    const native = scenario === "native virtual winner" || scenario === "native disabled";
+    const competitor = {
+      ...base,
+      copyId: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      name: "Other copy",
+      kind: scenario === "native virtual winner" ? ("virtual" as const) : ("file" as const),
+      observations: native
+        ? [
+            {
+              ...observation,
+              driver: codexDriver,
+              instanceId: own,
+              enabled: scenario === "native virtual winner",
+              resolution:
+                scenario === "native disabled" ? ("disabled" as const) : ("winner" as const),
+            },
+          ]
+        : [{ ...observation, foreignRank: scenario === "competing rank zero" ? 0 : 1 }],
+    };
+    const page: SkillInventoryPage = {
+      ...basePage,
+      coverage: scenario === "partial generation" ? "partial-pending" : "held",
+      rows: [winner, competitor],
+      instances: [
+        { instanceId: own, driver: codexDriver, status: "held" },
+        {
+          instanceId: foreign,
+          driver: claudeDriver,
+          status: scenario === "stale instance" ? "stale" : "held",
+        },
+      ],
+    };
+    using h = setup({
+      context: { ...baseContext, fileViewer: "thread" },
+      held: { ...baseHeld, thread: { ...baseHeld.thread!, activePromptSkills: ["REVIEW"] } },
+      capabilities: {
+        providers: [creatableProvider(codexDriver), creatableProvider(claudeDriver)],
+      },
+      replies: { listSkillInventory: fake(page), readSkillInventoryFile: fake(inventory.found) },
+    });
+    h.adapter.setVisible(true);
+    const { rows } = await h.when(({ rows }) => rows.length === 2);
+    expect(rows.map(({ deliveryBadge }) => deliveryBadge)).toEqual([badge, null]);
+    h.adapter.openDetail(rows[0]!.ref);
+    await h.when(({ detail }) => detail?.kind === "inventory");
+    h.adapter.setQuery("only other copy");
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "inventory",
+      row: { deliveryBadge: badge },
+      openFile: null,
+    });
+    expect(h.counts.some(({ name }) => name === "readActivePromptSkill")).toBe(false);
+    h.registry.set(h.projection, {
+      ...baseHeld,
+      thread: { ...baseHeld.thread!, activePromptSkills: [] },
+    });
+    expect(h.adapter.getSnapshot().detail).toMatchObject({ row: { deliveryBadge: null } });
+  });
+
+  it.each(["settled", "pending", "own disabled"] as const)(
+    "uses the pinned elsewhere catalog copy only with settled held listings (%s)",
+    (status) => {
+      const personal = {
+        name: "review",
+        path: "/user/review/SKILL.md",
+        enabled: true,
+        scope: "user",
+      };
+      const projectCopy = {
+        ...personal,
+        path: "/worktree/.agents/skills/review/SKILL.md",
+        scope: "project",
+      };
+      const own = status === "own disabled" ? [{ ...projectCopy, enabled: false }] : [];
+      const provider = (
+        driver: ProviderDriverKind,
+        skills: readonly (typeof personal)[],
+        pending = false,
+      ) => ({
+        ...creatableProvider(driver),
+        skills,
+        workspaceSnapshots: [
+          {
+            cwd: "/worktree",
+            checkedAt: "2026-01-01T00:00:00.000Z",
+            skills,
+            slashCommands: [],
+            ...(pending && { skillsPending: true as const }),
+          },
+        ],
+      });
+      using h = setup({
+        old: true,
+        held: { ...baseHeld, thread: { ...baseHeld.thread!, activePromptSkills: ["REVIEW"] } },
+        capabilities: {
+          providers: [
+            provider(codexDriver, own, status === "pending"),
+            provider(claudeDriver, [personal]),
+            {
+              ...provider(claudeDriver, [projectCopy]),
+              instanceId: ProviderInstanceId.make("other-claude"),
+            },
+          ],
+        },
+      });
+      h.adapter.setVisible(true);
+      const { rows } = h.adapter.getSnapshot();
+      expect(rows).toHaveLength(2);
+      expect(
+        rows
+          .filter(({ deliveryBadge }) => deliveryBadge !== null)
+          .map(({ copyIdentity }) => copyIdentity?.path),
+      ).toEqual(status === "settled" ? [personal.path] : []);
+      expect(
+        h.counts.some(
+          ({ name }) => name === "listSkillInventory" || name === "readActivePromptSkill",
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it.each([
+    "thread",
+    "draft",
+    "browse",
+    "scratch",
+    "wrong path",
+    "relative path",
+    "protected",
+    "truncated",
+    "viewer denied",
+    "wrong read name",
+  ] as const)(
+    "offers legacy file navigation only from checked evidence in %s",
+    async (scenario) => {
+      const draft = scenario === "draft" || scenario === "browse" || scenario === "scratch";
+      const cwd = draft ? "/registered" : "/worktree";
+      const path =
+        scenario === "relative path" ? "review/SKILL.md" : `${cwd}/.agents/skills/review/SKILL.md`;
+      const skill = { name: "review", path, enabled: true, scope: draft ? "user" : "project" };
+      const provider = {
+        ...creatableProvider(codexDriver),
+        skills: [skill],
+        workspaceSnapshots: [
+          { cwd, checkedAt: "2026-01-01T00:00:00.000Z", skills: [skill], slashCommands: [] },
+        ],
+      };
+      using h = setup({
+        old: true,
+        context: {
+          ...baseContext,
+          ...(draft && { savedThreadId: null, draftProjectId: project }),
+          isScratch: scenario === "scratch",
+          fileViewer: scenario === "browse" ? "none" : draft ? "thread-and-draft" : "thread",
+        },
+        grants:
+          scenario === "viewer denied"
+            ? fullScopes.filter((scope) => scope !== AuthFilesystemReadScope)
+            : fullScopes,
+        capabilities: { providers: [provider] },
+        replies: {
+          readActivePromptSkill: fake({
+            found: true,
+            name: scenario === "wrong read name" ? "other" : "review",
+            filePath: scenario === "wrong path" ? `${cwd}/other/SKILL.md` : path,
+            rawContent: "Checked content",
+            body: "Checked content",
+            editable: false,
+            deletable: false,
+            truncated: scenario === "truncated",
+            ...(scenario === "protected" && { managed: "builtIn" }),
+            fileId: "checked-file",
+            revision: "checked-revision",
+          }),
+        },
+      });
+      const { adapter } = h;
+      adapter.setVisible(true);
+      const { rows } = await h.when(({ rows }) => rows.length > 0);
+      adapter.openDetail(rows[0]!.ref);
+      await h.when(({ detail }) => detail?.kind === "inventory");
+      const currentOffer = () => {
+        const { detail } = adapter.getSnapshot();
+        return detail?.kind === "inventory" ? detail.openFile : null;
+      };
+      const offer = currentOffer();
+      if (scenario !== "thread" && scenario !== "draft") {
+        expect(offer).toBeNull();
+        if (scenario === "viewer denied")
+          expect(h.counts.some(({ name }) => name === "readActivePromptSkill")).toBe(false);
+        return;
+      }
+      expect(offer).toMatchObject({
+        viewer: scenario,
+        capability: { enabled: true, reason: null },
+      });
+      expect(offer!.id).not.toContain(path);
+      const calls = h.counts.slice();
+      const intent = {
+        environmentId: host,
+        ...(draft
+          ? { kind: "draft", projectId: project, cwd }
+          : { kind: "thread", threadId: thread }),
+        path,
+      };
+      expect(adapter.openInventoryFile(offer!.id)).toEqual({ ok: true, value: intent });
+      expect(adapter.openInventoryFile(path as SkillsFileOpenOfferId)).toMatchObject({ ok: false });
+      adapter.setQuery("hidden by query");
+      expect(currentOffer()).toBe(offer);
+      expect(h.counts).toEqual(calls);
+
+      const environment = h.envs(host);
+      const before = h.registry.get(environment);
+      h.registry.set(environment, {
+        ...before,
+        authorization: { ...before.authorization!, route: {} },
+      });
+      expect(adapter.openInventoryFile(offer!.id)).toMatchObject({ ok: false });
+      await h.when(({ detailStatus }) => detailStatus === undefined);
+      expect(currentOffer()?.id).not.toBe(offer!.id);
+      expect(adapter.openInventoryFile(currentOffer()!.id)).toEqual({ ok: true, value: intent });
+      const latest = currentOffer()!;
+      h.registry.set(environment, {
+        ...before,
+        authorization: {
+          ...before.authorization!,
+          session: makeAuth(fullScopes.filter((scope) => scope !== AuthFilesystemReadScope)),
+        },
+      });
+      expect(currentOffer()).toBeNull();
+      expect(adapter.openInventoryFile(latest.id)).toMatchObject({ ok: false });
+      adapter.setContext({
+        ...baseContext,
+        environmentId: EnvironmentId.make("replacement"),
+        fileViewer: "thread",
+      });
+      expect(adapter.openInventoryFile(offer!.id)).toMatchObject({ ok: false });
+    },
+  );
+
   it.each([false, true])(
     "opens the exact created copy outside the row window (older server %s)",
     async (old) => {
@@ -2672,6 +2943,7 @@ describe("Skills published surface", () => {
       const instanceId = ProviderInstanceId.make("codex");
       let resolvedPath = "/other/.agents/skills/fresh/SKILL.md";
       using h = setup({
+        context: { ...baseContext, fileViewer: "thread" },
         old,
         capabilities: { providers: [creatableProvider(codexDriver)] },
         replies: {
@@ -2739,6 +3011,13 @@ describe("Skills published surface", () => {
         copyIdentity: { name: "fresh", path: filePath },
         binding: { fileId: "created-file", revision: "created-revision" },
       });
+      const detail = h.adapter.getSnapshot().detail;
+      const offer = detail?.kind === "inventory" ? detail.openFile : null;
+      expect(offer?.capability.enabled).toBe(true);
+      expect(h.adapter.openInventoryFile(offer!.id)).toEqual({
+        ok: true,
+        value: { kind: "thread", environmentId: host, threadId: thread, path: filePath },
+      });
       expect(
         h.counts
           .filter(({ name }) => name === "readActivePromptSkill")
@@ -2751,12 +3030,14 @@ describe("Skills published surface", () => {
       );
 
       h.adapter.setSuspended(true);
+      expect(h.adapter.openInventoryFile(offer!.id)).toEqual({ ok: false, error: "suspended" });
       await expect(h.adapter.openCreatedSkill(ref)).resolves.toMatchObject({
         ok: false,
         error: "suspended",
       });
       h.adapter.setSuspended(false);
       await h.when(({ detailStatus }) => detailStatus === undefined);
+      expect(h.adapter.openInventoryFile(offer!.id)).toMatchObject({ ok: false });
       expect(h.adapter.getSnapshot().detail).toMatchObject({
         kind: "inventory",
         content: "Created",
@@ -2772,6 +3053,68 @@ describe("Skills published surface", () => {
       });
     },
   );
+
+  it("opens a created file in a genuine registered draft even when rich inventory has no locator", async () => {
+    const path = "/registered/.agents/skills/fresh/SKILL.md";
+    const read = {
+      found: true,
+      name: "fresh",
+      filePath: path,
+      editable: false,
+      deletable: false,
+      rawContent: "Created",
+      body: "Created",
+      truncated: false,
+      fileId: "created-file",
+    };
+    using h = setup({
+      context: {
+        ...baseContext,
+        savedThreadId: null,
+        draftProjectId: project,
+        fileViewer: "thread-and-draft",
+      },
+      capabilities: { providers: [creatableProvider(codexDriver)] },
+      replies: {
+        createActivePromptSkill: fake({
+          name: "fresh",
+          filePath: path,
+          scope: "project",
+          discovered: true,
+        }),
+        readActivePromptSkill: fake(read),
+      },
+    });
+    const { adapter } = h;
+    adapter.setVisible(true);
+    const created = await adapter.createSkill(
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        scope: "project",
+        name: "Fresh",
+        body: "Created",
+      },
+      false,
+      adapter.getSnapshot().target.id,
+    );
+    if (!created.ok || created.value.createdCopy.kind !== "discovered")
+      throw new Error("Expected a creation receipt");
+    const { ref } = created.value.createdCopy;
+    await adapter.openCreatedSkill({ ...ref });
+    expect(adapter.getSnapshot().detail).toMatchObject({ kind: "inventory", openFile: null });
+    await adapter.openCreatedSkill(ref);
+    const { detail } = adapter.getSnapshot();
+    expect(detail).toMatchObject({
+      kind: "inventory",
+      row: { deliveryBadge: null },
+      openFile: { viewer: "draft" },
+    });
+    if (detail?.kind !== "inventory" || !detail.openFile) throw new Error("Expected a draft offer");
+    expect(adapter.openInventoryFile(detail.openFile.id)).toEqual({
+      ok: true,
+      value: { kind: "draft", environmentId: host, projectId: project, cwd: "/registered", path },
+    });
+  });
 
   it("updates the matching live created receipt when a Create completes during suspension", async () => {
     const completed = {

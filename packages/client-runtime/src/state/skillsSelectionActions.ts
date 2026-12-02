@@ -8,7 +8,7 @@ import {
   type LocalRef,
   type SkillsManagerAdapter,
   type SkillsSelectedComponents,
-  type SkillsSelectionIntent,
+  type SkillsSelectionEditIntent,
   type SkillsTargetId,
   type SkillsUnavailable,
 } from "./skillsManagerTypes.ts";
@@ -27,7 +27,8 @@ function selected(p: Detail<"local">, draft = false): SkillsSelectedComponents {
       ? { kind: "components", ids: match.componentIds }
       : { kind: "whole" };
 }
-function propose(p: Detail<"local">, intent: SkillsSelectionIntent) {
+function propose(p: Detail<"local">, intent: SkillsSelectionEditIntent) {
+  if (intent === "clear") return [];
   const { packageId, revisionId, componentId } = p.ref;
   const before = entries(p);
   const existing = before.find((entry) => matches(p.ref, entry));
@@ -66,13 +67,14 @@ export function createSkillsSelectionActions({
     const value = panel()?.detail;
     return value?.kind === "local" ? value : null;
   };
+  const projectId = () => read().launch.project?.projectId;
   const previewReason = (p: Detail<"local"> | null) =>
     blocked() ??
     (!p
       ? "needs-detail"
-      : !read().launch.project
+      : !projectId()
         ? "needs-project"
-        : p.selection && auth.allows("previewSelection")
+        : p.selection?.projectId === projectId() && auth.allows("previewSelection")
           ? null
           : "denied");
   function edits(p: Detail<"local"> | null) {
@@ -96,15 +98,21 @@ export function createSkillsSelectionActions({
             : "not-selected"),
       ),
       "remove-package": skillCapability(reason ?? (draft.kind === "none" ? "not-selected" : null)),
+      clear: skillCapability(
+        reason ?? (p?.selection?.entries.length && entries(p).length ? null : "not-selected"),
+      ),
       commit: skillCapability(
         blocked() ??
           (!p?.review
             ? "no-review"
-            : !canCommitLibrarySelection(p.review.preview)
-              ? "blocked-selection"
-              : auth.allows("commitSelection")
-                ? null
-                : "denied"),
+            : p.review.target !== targetId() ||
+                p.review.preview.baseGeneration !== p.selection?.generation
+              ? "stale"
+              : !canCommitLibrarySelection(p.review.preview)
+                ? "blocked-selection"
+                : auth.allows("commitSelection")
+                  ? null
+                  : "denied"),
       ),
       discard: skillCapability(!read().visible ? blocked() : !p?.review ? "no-review" : null),
     };
@@ -112,19 +120,27 @@ export function createSkillsSelectionActions({
   function preview(submittedEntries: readonly LibrarySelectionEntry[]) {
     const p = panel();
     const value = p?.detail;
-    if (!p || value?.kind !== "local" || !value.selection) return Promise.resolve(denied);
-    const projectId = value.selection.projectId;
+    const project = projectId();
+    if (!p || value?.kind !== "local" || !project || value.selection?.projectId !== project)
+      return Promise.resolve(denied);
+    const target = targetId();
     return run("read", async (s) => {
       const submitted = structuredClone(submittedEntries);
-      const preview = await auth.call("previewSelection", { projectId, entries: submitted }, s);
+      const preview = await auth.call(
+        "previewSelection",
+        { projectId: project, entries: submitted },
+        s,
+      );
       if (
         s.aborted ||
+        panel() !== p ||
         p.detail !== value ||
-        preview.projectId !== projectId ||
+        target !== targetId() ||
+        preview.projectId !== project ||
         preview.baseGeneration !== value.selection?.generation
       )
         throw stale;
-      p.detail = { ...value, review: { entries: submitted, preview } };
+      p.detail = { ...value, review: { entries: submitted, preview, target } };
     });
   }
   const methods = {
@@ -155,13 +171,10 @@ export function createSkillsSelectionActions({
         return Promise.resolve({ ok: false, error: "target-changed" } as const);
       const p = panel();
       const value = p?.detail;
-      if (
-        !p ||
-        value?.kind !== "local" ||
-        !value.review ||
-        !canCommitLibrarySelection(value.review.preview)
-      )
-        return Promise.resolve(denied);
+      const { commit } = edits(value?.kind === "local" ? value : null);
+      if (!commit.enabled) return Promise.resolve({ ok: false, error: commit.reason } as const);
+      if (!p || value?.kind !== "local" || !value.review)
+        return Promise.resolve({ ok: false, error: "no-review" } as const);
       const { review, ...previous } = value;
       return run("write", async (_, receipt) => {
         p.detail = previous;

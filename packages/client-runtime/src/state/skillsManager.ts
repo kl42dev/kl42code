@@ -54,11 +54,12 @@ import { reuseUnchanged } from "./serverConfigProjection.ts";
 import {
   skillCapability,
   type SkillsFileReceipt,
-  type SkillsManagerAdapter,
+  type SkillsManagerParityAdapter,
   type SkillsManagerLaunchContext,
   type SkillsManagerSnapshot,
   type SkillsManagerRow,
   type SkillsInventoryPin,
+  type SkillsTabCount,
   type SkillsTargetId,
 } from "./skillsManagerTypes.ts";
 export type * from "./skillsManagerTypes.ts";
@@ -109,6 +110,7 @@ export interface SkillsRowView {
   readonly description: string | null;
   readonly badges: readonly string[];
   readonly chips: readonly SkillsRemoteChip[];
+  readonly deliveryBadge: "delivered-by-t3" | null;
 }
 export interface SkillsRemoteChip {
   readonly ref: ConnectSkillsActionRef;
@@ -176,7 +178,7 @@ export function createSkillsManager<R, E>(options: {
     ConnectRegistryWorkflowOptions,
     "registry" | "portableAvailable" | "commands"
   >;
-}): SkillsManagerAdapter {
+}): SkillsManagerParityAdapter {
   const { runtime, registry, context, held, server, library, threads } = options;
   const destinations = destinationCatalog(runtime);
   return createSkillsShellAdapter({
@@ -239,7 +241,7 @@ export interface SkillsView {
   readonly query: string;
 }
 
-export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapter {
+export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerParityAdapter {
   const { registry } = input;
   const connectConfig = Atom.make(
     (get) => input.hasCloudPublicConfig === true || get(wsConnectOriginAtom) !== null,
@@ -360,6 +362,35 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
   }
   function update() {
     const previous = snapshot;
+    const frozen = view.suspended && previous?.context === view.context ? previous : undefined;
+    const { launch, tab } = view;
+    const settings = authority.pinCountSettings();
+    const driver =
+      settings &&
+      (selectedDriver() ??
+        (launch.instanceId && settings.providerInstances[launch.instanceId]?.driver));
+    const projectId = launch.project?.projectId ?? null;
+    const driverOverrides =
+      projectId === null
+        ? undefined
+        : settings?.projectSettingsOverrides[projectId]?.activePromptSkillsByDriver;
+    const inheritanceKnown =
+      !settings?.activePromptsEnabled ||
+      driver !== undefined ||
+      !launch.instanceId ||
+      !Object.keys(driverOverrides ?? {}).length;
+    const threadPins =
+      settings &&
+      launch.thread &&
+      (inheritanceKnown || launch.thread.activePromptSkills !== undefined)
+        ? resolveSkillsPins(settings, projectId, driver, launch.thread.activePromptSkills)
+        : null;
+    const pinCount = (pins: ReturnType<typeof resolveSkillsPins> | null): SkillsTabCount | null =>
+      pins && { kind: "pins", value: pins.effective.length };
+    const deliveryRow = sources.deliveryRows(
+      tab === "thread" ? launch.thread?.providerInstanceId : undefined,
+      threadPins?.effective ?? [],
+    );
     const rawRows = sources.readRows();
     const {
       detail,
@@ -368,6 +399,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       packageTools,
       actionPermissions,
       toolsTarget,
+      reopenLocalTools,
       connectToolsLaunch,
       controls,
       pinEditors,
@@ -376,9 +408,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       filePins,
       localSelectionEdits,
       publishTo,
-    } = actions.snapshot();
-    const frozen = view.suspended && previous?.context === view.context ? previous : undefined;
-    const { launch, tab } = view;
+    } = actions.snapshot(deliveryRow);
     const projectTarget = tab === "environment" ? null : launch.project;
     const instances = view.visible
       ? authority.creatableInstances(tab === "environment" ? null : launch.cwd)
@@ -390,7 +420,17 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     const create = skillCapability(createReason);
     const edited = view.visible ? actions.edited() : null;
     const evidence = edited && configuredPins(edited).length ? sources.inventoryEvidence() : null;
-    const { teams, ...sourceState } = sources.snapshot();
+    const { counts, teams, ...sourceState } = sources.snapshot();
+    const tabCounts = {
+      ...counts,
+      thread: pinCount(threadPins),
+      project: pinCount(
+        settings && projectId !== null && inheritanceKnown
+          ? resolveSkillsPins(settings, projectId, driver)
+          : null,
+      ),
+      environment: pinCount(settings ? resolveSkillsPins(settings, null, undefined) : null),
+    };
     const inactive = view.suspended ? "suspended" : view.visible ? null : "hidden";
     const surface = skillCapability(inactive);
     const rowPin = actions.pinAffordance();
@@ -399,7 +439,8 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     const rendered =
       frozen?.rows ??
       reuseProjectedArray(rawRows, previous?.rows, (entry) => {
-        const { view: row, package: parent } = entry;
+        const { package: parent } = entry;
+        const row = deliveryRow(entry.view);
         const prior = rowViews.get(row);
         const options = row.ref.kind === "inventory" ? rowPin(entry, prior?.pins) : undefined;
         const open = skillCapability(rowCapabilities.open(row.ref));
@@ -470,6 +511,9 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       fileReceipt: receipt,
       packageTools,
       toolsTarget,
+      reopenLocalTools: frozen
+        ? frozen.reopenLocalTools
+        : reuseUnchanged(previous?.reopenLocalTools, reopenLocalTools),
       connectToolsLaunch: frozen
         ? frozen.connectToolsLaunch
         : reuseUnchanged(previous?.connectToolsLaunch, connectToolsLaunch),
@@ -502,11 +546,12 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         reuseUnchanged(previous?.localSelectionEdits, localSelectionEdits),
       tabs: reuseUnchanged(
         previous?.tabs,
-        tabs.map((id) => ({
+        tabs.map((id, index) => ({
           id,
           selected: tab === id,
           available: !tabReason(id, launch),
           select: skillCapability(inactive ?? tabReason(id, launch)),
+          count: frozen ? (frozen.tabs[index]?.count ?? null) : tabCounts[id],
         })),
       ),
       projectChoices: reuseUnchanged(
@@ -682,7 +727,11 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       unwatch = undefined;
       authority.clear();
       if (!suspending) {
-        actions.reset(wantsDefaultTools(view.context) && view.context.requestedTab !== "connect");
+        actions.reset(
+          wantsDefaultTools(view.context) && view.context.requestedTab !== "connect",
+          undefined,
+          { keepClosedTools: true },
+        );
         view = { ...view, launch: resolveSkillsLaunch(view.context, { projects: [] }) };
       }
       sources.close(suspending);
@@ -754,7 +803,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         return;
       const restart = (tab === "environment") !== (view.tab === "environment");
       view = { ...view, tab };
-      actions.reset(false);
+      actions.reset(false, undefined, { keepClosedTools: true });
       if (view.visible && restart) sources.start("inventory");
       else onSourcesChanged();
     },
