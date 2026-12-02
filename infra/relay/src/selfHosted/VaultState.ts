@@ -297,12 +297,12 @@ export function decideVaultModeTransition({
   command,
   state,
   ring,
-  receipt,
+  currentReceipt,
 }: {
   readonly command: VaultModeCommand;
-  readonly state: Omit<RecoveryState, "revision">;
+  readonly state: Omit<RecoveryState, "revision" | "restoreIncarnation">;
   readonly ring: VaultRing | undefined;
-  readonly receipt: Pick<RecoveryReceipt, "restoreIncarnation" | "kekGeneration"> | undefined;
+  readonly currentReceipt: Pick<RecoveryReceipt, "kekGeneration"> | undefined;
 }) {
   if (state.lifecycle !== "ready") return { kind: "refuse", reason: "not_ready" } as const;
   const enable = command === "enable";
@@ -312,11 +312,7 @@ export function decideVaultModeTransition({
   if (!ring || !matchesKeyWitness(state, ring)) {
     return { kind: "refuse", reason: "ring_mismatch" } as const;
   }
-  if (
-    receipt &&
-    (receipt.restoreIncarnation !== state.restoreIncarnation ||
-      receipt.kekGeneration !== state.kekGeneration)
-  ) {
+  if (currentReceipt && currentReceipt.kekGeneration !== state.kekGeneration) {
     return { kind: "refuse", reason: "invalid_receipt" } as const;
   }
   return {

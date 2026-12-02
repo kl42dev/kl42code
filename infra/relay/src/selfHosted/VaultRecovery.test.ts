@@ -187,8 +187,8 @@ describe("Vault mode transition", () => {
     activeKeyId: keyId,
     keys: new Map([[keyId, NodeCrypto.createSecretKey(Buffer.alloc(32, 1))]]),
   };
-  const receipt = { restoreIncarnation: previousIncarnation, kekGeneration: 1n };
-  const enable = { command: "enable", state: ready, ring, receipt: undefined } as const;
+  const currentReceipt = { kekGeneration: 1n };
+  const enable = { command: "enable", state: ready, ring, currentReceipt: undefined } as const;
   const disable = { ...enable, command: "disable", state: enabled } as const;
   const enabledChange = {
     kind: "change",
@@ -198,7 +198,7 @@ describe("Vault mode transition", () => {
   };
   it.each([
     ["first enable", enable, enabledChange],
-    ["enable after reconciled exit", { ...enable, receipt }, enabledChange],
+    ["enable after reconciled exit", { ...enable, currentReceipt }, enabledChange],
     [
       "disable",
       disable,
@@ -228,17 +228,16 @@ describe("Vault mode transition", () => {
     ["missing key", { ...enable, ring: undefined }, { kind: "refuse", reason: "ring_mismatch" }],
     [
       "wrong key before stale receipt",
-      { ...disable, ring: { ...ring, generation: 2n }, receipt: { ...receipt, kekGeneration: 2n } },
+      {
+        ...disable,
+        ring: { ...ring, generation: 2n },
+        currentReceipt: { ...currentReceipt, kekGeneration: 2n },
+      },
       { kind: "refuse", reason: "ring_mismatch" },
     ],
     [
-      "previous incarnation",
-      { ...enable, receipt: { ...receipt, restoreIncarnation: userId } },
-      { kind: "refuse", reason: "invalid_receipt" },
-    ],
-    [
       "previous generation",
-      { ...disable, receipt: { ...receipt, kekGeneration: 0n } },
+      { ...disable, currentReceipt: { ...currentReceipt, kekGeneration: 0n } },
       { kind: "refuse", reason: "invalid_receipt" },
     ],
   ] as const)("%s", (_name, input, expected) => {
@@ -1681,6 +1680,28 @@ Server.prototype.listen = function (options, callback) {
   );
 }
 
+it.effect("allows a ready first provision with no reconciliation receipt", () =>
+  withRecovery(
+    Effect.gen(function* () {
+      const fixture = yield* restore(true);
+      yield* fixture.sql`UPDATE ws_vault_state SET lifecycle = 'ready'`;
+      expect(yield* fixture.receipts).toEqual([]);
+      yield* asQuarantine(
+        VaultRecovery.changeMode({
+          ...recoveryOptions,
+          command: "enable",
+          liveFile: fixture.ringFile,
+          signerFile: undefined,
+        }),
+      );
+      expect(yield* fixture.lifecycle).toEqual([
+        { lifecycle: "ready", authority_mode: "exception" },
+      ]);
+      expect((yield* fixture.vaultActions).at(-1)?.action).toBe("authority_enable");
+    }),
+  ),
+);
+
 it.effect(
   "fences both mode cuts after reconciliation without losing activation codes or items",
   () =>
@@ -1707,12 +1728,9 @@ it.effect(
           failure: { message: expect.stringContaining("ready") },
         });
         yield* asQuarantine(fixture.exit());
-        yield* sql`UPDATE ws_vault_recovery_receipts SET kek_generation = 1`;
-        expect(yield* Effect.result(changeMode("enable"))).toMatchObject({
-          failure: { message: expect.stringContaining("receipt") },
-        });
-        yield* sql`UPDATE ws_vault_recovery_receipts SET kek_generation =
-        (SELECT kek_generation FROM ws_vault_state)`;
+        expect(yield* sql`SELECT restore_incarnation FROM ws_vault_recovery_receipts`).toEqual([
+          { restore_incarnation: incarnation },
+        ]);
         const old = yield* auth.login({ username: "historical-admin", password: newPassword });
         yield* auth.awaitAuditCleanup;
         const { code: activation } = yield* auth.issueInvitation(old.accessToken, {
@@ -1730,6 +1748,21 @@ it.effect(
         const oldAuthorities = yield* authorities;
         const oldAudit = yield* fixture.vaultActions;
         const oldItems = yield* sql`SELECT * FROM ws_vault_items`;
+
+        yield* sql`UPDATE ws_vault_recovery_receipts SET kek_generation = 1`;
+        expect(yield* Effect.result(changeMode("enable"))).toMatchObject({
+          failure: { message: expect.stringContaining("receipt") },
+        });
+        expect(yield* fixture.lifecycle).toEqual([
+          { lifecycle: "ready", authority_mode: "disabled" },
+        ]);
+        expect(yield* authorities).toEqual(oldAuthorities);
+        expect(yield* fixture.vaultActions).toEqual(oldAudit);
+        expect(yield* sql`SELECT * FROM ws_vault_items`).toEqual(oldItems);
+        yield* auth.authorizeActivation(ticket);
+        yield* auth.session(old.accessToken);
+        yield* sql`UPDATE ws_vault_recovery_receipts SET kek_generation =
+        (SELECT kek_generation FROM ws_vault_state)`;
 
         expect(
           yield* Effect.result(

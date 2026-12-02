@@ -545,12 +545,12 @@ export const changeMode = Effect.fn("wsConnect.vaultRecovery.changeMode")(functi
         state,
         loaded.status === "loaded" ? loaded.ring : undefined,
       );
-      const receipt = yield* VaultState.readRecoveryReceipt(state.restoreIncarnation);
+      const currentReceipt = yield* VaultState.readRecoveryReceipt(state.restoreIncarnation);
       const next = VaultState.decideVaultModeTransition({
         command: input.command,
         state,
         ring,
-        receipt,
+        currentReceipt,
       });
       if (next.kind === "refuse") {
         return yield* new VaultRecoveryError({
