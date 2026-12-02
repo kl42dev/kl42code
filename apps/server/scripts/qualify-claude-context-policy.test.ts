@@ -1133,46 +1133,79 @@ describe("qualify-claude-context-policy probe", () => {
   );
 
   it.live.each([
-    { name: "ANTHROPIC_UNIX_SOCKET", envVar: "ANTHROPIC_UNIX_SOCKET" },
-    { name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET", envVar: "CLAUDE_CODE_RUNNER_MODEL_SOCKET" },
-  ])("refuses before launch when $name redirects transport over a Unix socket", ({ envVar }) =>
-    Effect.gen(function* () {
-      if (yield* HostProcess.isWindows) return;
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-sock-" });
-      const stubPath = path.join(root, "fake-claude");
-      const logFile = path.join(root, "invocations.jsonl");
-      const outputDir = path.join(root, "out");
-      const socketPath = "/tmp/secret-socket-path.sock";
-      yield* fs.writeFileString(
-        stubPath,
-        buildFakeClaudeStub({ nodeExecutable: process.execPath, logFile }),
-      );
-      yield* fs.chmod(stubPath, 0o700);
+    {
+      name: "ANTHROPIC_UNIX_SOCKET",
+      envVar: "ANTHROPIC_UNIX_SOCKET",
+      value: "/tmp/secret-socket-path.sock",
+      expectRefused: true,
+    },
+    {
+      name: "ANTHROPIC_UNIX_SOCKET whitespace-only (raw presence)",
+      envVar: "ANTHROPIC_UNIX_SOCKET",
+      value: "   ",
+      expectRefused: true,
+    },
+    {
+      name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET",
+      envVar: "CLAUDE_CODE_RUNNER_MODEL_SOCKET",
+      value: "/tmp/secret-socket-path.sock",
+      expectRefused: true,
+    },
+    {
+      name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET whitespace-only (trimmed presence)",
+      envVar: "CLAUDE_CODE_RUNNER_MODEL_SOCKET",
+      value: "   ",
+      expectRefused: false,
+    },
+  ])(
+    "applies native Unix-socket transport presence rules before launch ($name)",
+    ({ envVar, value, expectRefused }) =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-sock-" });
+        const stubPath = path.join(root, "fake-claude");
+        const logFile = path.join(root, "invocations.jsonl");
+        const outputDir = path.join(root, "out");
+        yield* fs.writeFileString(
+          stubPath,
+          buildFakeClaudeStub({ nodeExecutable: process.execPath, logFile }),
+        );
+        yield* fs.chmod(stubPath, 0o700);
 
-      const hostEnv = yield* HostProcess.Environment;
-      const res = yield* runProbe({
-        args: [outputDir],
-        env: {
-          PATH: hostEnv.PATH,
-          T3_CLAUDE_QUALIFICATION_BINARY: stubPath,
-          T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
-          T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
-          [envVar]: socketPath,
-        },
-      });
-      assert.notEqual(res.exitCode, 0);
-      assert.isFalse(yield* fs.exists(logFile), "stub binary must never be launched");
-      const preflightRaw = yield* fs.readFileString(path.join(outputDir, "preflight.jsonl"));
-      const preflightRecord = JSON.parse(preflightRaw.trim()) as Record<string, unknown>;
-      assert.equal(preflightRecord.endpoint, "https://proxy.example.test");
-      assert.equal(preflightRecord.transport, "unix");
-      assert.equal(preflightRecord.transportRefused, true);
-      assert.equal(preflightRecord.turns, 0);
-      assert.notInclude(preflightRaw, socketPath);
-      assert.notInclude(res.stderr, socketPath);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        const hostEnv = yield* HostProcess.Environment;
+        const res = yield* runProbe({
+          args: [outputDir],
+          env: {
+            PATH: hostEnv.PATH,
+            T3_CLAUDE_QUALIFICATION_BINARY: stubPath,
+            T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+            T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+            [envVar]: value,
+          },
+        });
+        const preflightRaw = yield* fs.readFileString(path.join(outputDir, "preflight.jsonl"));
+        const preflightRecord = JSON.parse(preflightRaw.trim()) as Record<string, unknown>;
+        assert.equal(preflightRecord.endpoint, "https://proxy.example.test");
+        if (expectRefused) {
+          assert.notEqual(res.exitCode, 0);
+          assert.isFalse(yield* fs.exists(logFile), "stub binary must never be launched");
+          assert.equal(preflightRecord.transport, "unix");
+          assert.equal(preflightRecord.transportRefused, true);
+          assert.equal(preflightRecord.turns, 0);
+          if (value.trim().length > 0) {
+            assert.notInclude(preflightRaw, value);
+            assert.notInclude(res.stderr, value);
+          }
+        } else {
+          assert.equal(res.exitCode, 0, res.stderr);
+          assert.isTrue(yield* fs.exists(logFile));
+          assert.equal(preflightRecord.transport, "http");
+          assert.equal(preflightRecord.managedSettings, "absent");
+          assert.equal(preflightRecord.apiProvider, "firstParty");
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.live(

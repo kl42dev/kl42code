@@ -114,10 +114,8 @@ const CLAUDE_NON_FIRST_PARTY_BACKEND_ENV_VARS = [
  * Claude Code 2.1.332 transport env vars that redirect the Anthropic inference client
  * over a Unix socket (`fetchOptions.unix`) while `account.apiProvider` still reports `"firstParty"`.
  */
-const CLAUDE_UNIX_SOCKET_TRANSPORT_ENV_VARS = [
-  "ANTHROPIC_UNIX_SOCKET",
-  "CLAUDE_CODE_RUNNER_MODEL_SOCKET",
-] as const;
+const CLAUDE_RAW_UNIX_SOCKET_ENV_VAR = "ANTHROPIC_UNIX_SOCKET";
+const CLAUDE_TRIMMED_UNIX_SOCKET_ENV_VAR = "CLAUDE_CODE_RUNNER_MODEL_SOCKET";
 
 /**
  * Claude Code 2.1.332 host-orchestration env vars that cause `strippedSettingsEnv`
@@ -168,6 +166,11 @@ function readEnvCaseInsensitive(
 /** Matches Claude Code 2.1.332 raw env truthiness (`!!process.env[k]` in `Ae` and `W`). */
 function isRawPresentEnvString(value: unknown): boolean {
   return typeof value === "string" && value.length > 0;
+}
+
+/** Matches Claude Code 2.1.332 trimmed `L.str()` accessor (e.g. `CLAUDE_CODE_RUNNER_MODEL_SOCKET`). */
+function isTrimmedNonEmptyEnvString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
 }
 
 type ClaudeRouteEnvKey =
@@ -579,12 +582,21 @@ export const findClaudeCustomEndpointPinBlocker = Effect.fn("findClaudeCustomEnd
     ];
 
     // Unix-socket transport can come from launch process.env or any settings tier.
-    for (const socketVar of CLAUDE_UNIX_SOCKET_TRANSPORT_ENV_VARS) {
-      if (
-        allEnvTiers.some((tier) => isRawPresentEnvString(readEnvCaseInsensitive(tier, socketVar)))
-      ) {
-        return socketVar;
-      }
+    if (
+      allEnvTiers.some((tier) =>
+        isRawPresentEnvString(readEnvCaseInsensitive(tier, CLAUDE_RAW_UNIX_SOCKET_ENV_VAR)),
+      )
+    ) {
+      return CLAUDE_RAW_UNIX_SOCKET_ENV_VAR;
+    }
+    if (
+      allEnvTiers.some((tier) =>
+        isTrimmedNonEmptyEnvString(
+          readEnvCaseInsensitive(tier, CLAUDE_TRIMMED_UNIX_SOCKET_ENV_VAR),
+        ),
+      )
+    ) {
+      return CLAUDE_TRIMMED_UNIX_SOCKET_ENV_VAR;
     }
 
     // Host-orchestration env vars cause Claude Code's `ve`/`Ie`/`withholdsEnvFrom` to drop flagSettings.

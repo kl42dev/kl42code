@@ -18,10 +18,8 @@ const maxUserSends = 12;
 const modelPattern = /^claude-haiku-(?:4-5(?:-20251001)?|5-5)(?:\[1m\])?$/u;
 const safeIdentifier = /^[\w.:[\]-]{1,120}$/u;
 const invalidMacOsUsernamePattern = /[/\u0000-\u001F\u007F]/u;
-const unixSocketTransportEnvVars = [
-  "ANTHROPIC_UNIX_SOCKET",
-  "CLAUDE_CODE_RUNNER_MODEL_SOCKET",
-] as const;
+const rawUnixSocketEnvVar = "ANTHROPIC_UNIX_SOCKET";
+const trimmedUnixSocketEnvVar = "CLAUDE_CODE_RUNNER_MODEL_SOCKET";
 const knownApiProviders = new Set<string>([
   "firstParty",
   "bedrock",
@@ -212,12 +210,14 @@ export function checkHostManagedSettings(options?: {
 }
 
 function detectCallerTransport(env: NodeJS.ProcessEnv): "http" | "unix" {
-  for (const key of unixSocketTransportEnvVars) {
-    const value = env[key];
-    // Raw presence matches Claude Code 2.1.332's `Ae` filter (`!process.env.ANTHROPIC_UNIX_SOCKET`).
-    if (typeof value === "string" && value.length > 0) {
-      return "unix";
-    }
+  // ANTHROPIC_UNIX_SOCKET uses raw presence (`Ae`); CLAUDE_CODE_RUNNER_MODEL_SOCKET uses trimmed `L.str()`.
+  const directSocket = env[rawUnixSocketEnvVar];
+  if (typeof directSocket === "string" && directSocket.length > 0) {
+    return "unix";
+  }
+  const runnerSocket = env[trimmedUnixSocketEnvVar];
+  if (typeof runnerSocket === "string" && runnerSocket.trim().length > 0) {
+    return "unix";
   }
   return "http";
 }

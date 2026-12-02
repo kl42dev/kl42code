@@ -8003,8 +8003,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         extraEnv: { CLAUDE_CODE_RUNNER_MODEL_SOCKET: "/tmp/runner-model.sock" },
       },
       {
-        name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET whitespace-only in process env blocks",
+        name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET whitespace-only in process env does not block (trimmed L.str() in CLI)",
         extraEnv: { CLAUDE_CODE_RUNNER_MODEL_SOCKET: "   " },
+        expectedApplied: true,
       },
       {
         name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET empty string in process env does not block",
