@@ -22,12 +22,14 @@ import {
   type SkillTreeNative,
 } from "./skillTreeNative.ts";
 import {
+  captureSkillTree,
   digestSkillTreeEntries,
   holdDescriptor,
   observeSkillTree,
   sameIdentity,
   sameStat,
   SkillTreeObservationError,
+  type SkillTreeCaptureResult,
   type SkillTreeIdentity,
   type SkillTreeImage,
 } from "./skillTreeObservation.ts";
@@ -88,7 +90,7 @@ export type SetupObservation = {
   readonly claude: SetupDirectoryObservation;
   readonly claudeSkills: SetupAliasObservation;
 };
-type TreePreimage = Pick<SkillTreeImage, "identity" | "digest">;
+export type TreePreimage = Pick<SkillTreeImage, "identity" | "digest">;
 type CopyFile = { readonly path: string; readonly bytes: Uint8Array; readonly executable: boolean };
 type CopyPlan = {
   readonly files: ReadonlyArray<CopyFile>;
@@ -146,6 +148,13 @@ export class SkillMutationTree extends Context.Service<
     ) => Mutation<Link>;
     readonly removeLink: (proof: ProvedTarget, expected: Link) => Mutation<Absent>;
     readonly observe: (...args: ObserveArgs) => Mutation<Entry | SkillTreeImage>;
+    readonly captureTree: (
+      proof: ProvedTarget,
+      options?: {
+        readonly expected?: TreePreimage;
+        readonly maxArchiveBytes?: number;
+      },
+    ) => Mutation<SkillTreeCaptureResult>;
     readonly publishCopy: (
       proof: ProvedTarget,
       expected: Absent,
@@ -1059,6 +1068,54 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const captureTree = Effect.fn("SkillMutationTree.captureTree")(function* (
+    proof: ProvedTarget,
+    options?: {
+      readonly expected?: TreePreimage;
+      readonly maxArchiveBytes?: number;
+    },
+  ) {
+    return yield* atRoot(proof, (held, _root, parent) => {
+      const { native } = held;
+      const entry = readTarget(native, parent, proof);
+      if (entry.kind !== "directory") {
+        conflict();
+      }
+      const expectedRoot = options?.expected?.identity ?? entry.identity;
+      if (!sameIdentity(expectedRoot, entry.identity)) {
+        conflict();
+      }
+      const captured = captureSkillTree(native, parent, proof.leaf, entry.identity.dev, {
+        expectedRoot,
+        ...(options?.maxArchiveBytes === undefined
+          ? {}
+          : { maxArchiveBytes: options.maxArchiveBytes }),
+      });
+      if (captured.kind === "too-large") {
+        return captured;
+      }
+      if (!sameIdentity(captured.image.identity, entry.identity)) {
+        conflict();
+      }
+      const definition = proof.sourceDefinition;
+      if (
+        definition !== null &&
+        !captured.image.entries.some(
+          (item) =>
+            item.kind === "file" &&
+            item.path === definition.name &&
+            sameIdentity(item, definition.identity),
+        )
+      ) {
+        conflict();
+      }
+      if (options?.expected !== undefined) {
+        expectTree(captured.image, options.expected);
+      }
+      return captured;
+    });
+  });
+
   const hasFoldedLeafCollision = (
     native: SkillTreeNative,
     parent: number,
@@ -1223,6 +1280,7 @@ const make = Effect.gen(function* () {
     replaceLink,
     removeLink,
     observe,
+    captureTree,
     publishCopy,
     quarantine,
     restore,

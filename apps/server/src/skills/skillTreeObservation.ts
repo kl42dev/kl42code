@@ -6,6 +6,17 @@ import {
   digestSkillFileDescriptors,
   SKILL_MATERIALIZATION_LIMITS,
 } from "../library/librarySkillMaterializationPlan.ts";
+import {
+  SKILL_TREE_ARCHIVE_HEADER_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_BYTES,
+  encodeSkillTreeArchive,
+  isPermittedSkillTreeArchiveMode,
+  maskSkillTreeArchiveMode,
+  skillTreeArchiveRecordByteLength,
+  validateSkillTreeArchivePath,
+  type EncodedSkillTreeArchive,
+  type SkillTreeArchiveEntry,
+} from "./skillTreeArchive.ts";
 import type { SkillTreeNative, SkillTreeStat } from "./skillTreeNative.ts";
 
 export class SkillTreeObservationError extends Schema.TaggedError<
@@ -67,29 +78,119 @@ type ObservedNode =
       readonly stat: SkillTreeStat;
     };
 
-export function observeSkillTree(
+export type SkillTreeCaptureResult =
+  | {
+      readonly kind: "captured";
+      readonly image: SkillTreeImage;
+      readonly archive: EncodedSkillTreeArchive;
+    }
+  | {
+      readonly kind: "too-large";
+      readonly limitBytes: number;
+      readonly requiredBytes: number;
+      readonly path: string;
+    };
+
+class ArchiveTooLargeSignal {
+  readonly limitBytes: number;
+  readonly requiredBytes: number;
+  readonly path: string;
+
+  constructor(limitBytes: number, requiredBytes: number, path: string) {
+    this.limitBytes = limitBytes;
+    this.requiredBytes = requiredBytes;
+    this.path = path;
+  }
+}
+
+function walkSkillTree(
   native: SkillTreeNative,
   parent: number,
   leaf: string,
   device: bigint,
-  afterRead?: (fd: number) => void,
-  expectedRoot?: SkillTreeIdentity,
-): SkillTreeImage {
+  afterRead: ((fd: number) => void) | undefined,
+  expectedRoot: SkillTreeIdentity | undefined,
+  captureLimitBytes: number | undefined,
+): {
+  readonly image: SkillTreeImage;
+  readonly capturedEntries: ReadonlyArray<SkillTreeArchiveEntry>;
+} {
   const entries: TreeEntry[] = [];
+  const capturedEntries: Array<SkillTreeArchiveEntry> = [];
   let files = 0;
   let total = 0;
+  let archiveEncodedBytes: number = SKILL_TREE_ARCHIVE_HEADER_BYTES;
+
+  if (
+    captureLimitBytes !== undefined &&
+    (!Number.isInteger(captureLimitBytes) ||
+      captureLimitBytes < 0 ||
+      captureLimitBytes > SKILL_TREE_ARCHIVE_MAX_BYTES)
+  ) {
+    throw new SkillTreeObservationError({ reason: "limit" });
+  }
 
   function walk(dir: number, name: string, path: string, depth: number): ObservedNode {
     const observed = native.statAt(dir, name);
-    if (observed === null || (depth === 0 && expectedRoot && !sameIdentity(observed, expectedRoot)))
+    if (
+      observed === null ||
+      (depth === 0 && expectedRoot && !sameIdentity(observed, expectedRoot))
+    ) {
       throw new SkillTreeObservationError({ reason: "changed" });
-    if (observed.dev !== device) throw new SkillTreeObservationError({ reason: "cross-device" });
-    if (entries.length > maxEntries) throw new SkillTreeObservationError({ reason: "limit" });
+    }
+    if (observed.dev !== device) {
+      throw new SkillTreeObservationError({ reason: "cross-device" });
+    }
+    if (entries.length > maxEntries) {
+      throw new SkillTreeObservationError({ reason: "limit" });
+    }
     if (
       name.toLowerCase() === ".git" ||
       (observed.kind !== "directory" && observed.kind !== "file")
     ) {
       throw new SkillTreeObservationError({ reason: "unsupported-entry" });
+    }
+
+    let fileSize = 0;
+    if (observed.kind === "directory") {
+      if (depth > limits.maxDepth) {
+        throw new SkillTreeObservationError({ reason: "limit" });
+      }
+    } else {
+      if (path === "" || observed.nlink !== 1) {
+        throw new SkillTreeObservationError({ reason: "unsupported-entry" });
+      }
+      if (observed.size < 0n || observed.size > BigInt(limits.maxFileBytes)) {
+        throw new SkillTreeObservationError({ reason: "limit" });
+      }
+      fileSize = Number(observed.size);
+      if (files + 1 > limits.maxFiles || total + fileSize > limits.maxTotalBytes) {
+        throw new SkillTreeObservationError({ reason: "limit" });
+      }
+    }
+
+    let maskedMode = 0;
+    if (captureLimitBytes !== undefined) {
+      maskedMode = maskSkillTreeArchiveMode(observed.mode);
+      if (!isPermittedSkillTreeArchiveMode(observed.kind, maskedMode)) {
+        throw new SkillTreeObservationError({ reason: "unsupported-entry" });
+      }
+      const validatedPath = validateSkillTreeArchivePath(path, observed.kind);
+      if (!validatedPath.ok) {
+        throw new SkillTreeObservationError({
+          reason: validatedPath.reason === "limit-exceeded" ? "limit" : "unsupported-entry",
+        });
+      }
+      const nextEncodedBytes =
+        archiveEncodedBytes +
+        skillTreeArchiveRecordByteLength(
+          validatedPath.pathByteLength,
+          observed.kind === "file" ? fileSize : 0,
+        );
+      if (nextEncodedBytes > captureLimitBytes) {
+        throw new ArchiveTooLargeSignal(captureLimitBytes, nextEncodedBytes, path);
+      }
+      archiveEncodedBytes = nextEncodedBytes;
     }
 
     using scope = new DisposableStack();
@@ -103,43 +204,41 @@ export function observeSkillTree(
     }
     let node: ObservedNode;
     if (observed.kind === "directory") {
-      if (depth > limits.maxDepth) throw new SkillTreeObservationError({ reason: "limit" });
       entries.push({ ...observed, path, kind: "directory", sha256: null });
+      if (captureLimitBytes !== undefined) {
+        capturedEntries.push({ kind: "directory", path, mode: maskedMode });
+      }
       const children = new Map<string, ObservedNode>();
       for (const child of native.names(fd)) {
-        if (children.has(child)) throw new SkillTreeObservationError({ reason: "changed" });
+        if (children.has(child)) {
+          throw new SkillTreeObservationError({ reason: "changed" });
+        }
         children.set(child, walk(fd, child, path === "" ? child : `${path}/${child}`, depth + 1));
       }
       node = { kind: "directory", stat: observed, children };
     } else {
-      if (path === "" || observed.nlink !== 1) {
-        throw new SkillTreeObservationError({ reason: "unsupported-entry" });
-      }
-      const size = Number(observed.size);
-      files++;
-      total += size;
-      if (
-        size < 0 ||
-        size > limits.maxFileBytes ||
-        files > limits.maxFiles ||
-        total > limits.maxTotalBytes
-      ) {
-        throw new SkillTreeObservationError({ reason: "limit" });
-      }
-      const bytes = Buffer.allocUnsafe(size + 1);
+      files += 1;
+      total += fileSize;
+      const bytes = Buffer.allocUnsafe(fileSize + 1);
       let offset = 0;
       while (offset < bytes.length) {
         const read = native.read(fd, bytes.subarray(offset));
         if (read === 0) break;
         offset += read;
       }
-      if (offset !== size) throw new SkillTreeObservationError({ reason: "changed" });
+      if (offset !== fileSize) {
+        throw new SkillTreeObservationError({ reason: "changed" });
+      }
+      const content = bytes.subarray(0, fileSize);
       entries.push({
         ...observed,
         path,
         kind: "file",
-        sha256: sha256Digest(bytes.subarray(0, size)),
+        sha256: sha256Digest(content),
       });
+      if (captureLimitBytes !== undefined) {
+        capturedEntries.push({ kind: "file", path, mode: maskedMode, bytes: content });
+      }
       node = { kind: "file", stat: observed };
     }
     afterRead?.(fd);
@@ -188,7 +287,7 @@ export function observeSkillTree(
   recheck(parent, leaf, root);
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const { dev, ino } = entries[0]!;
-  return {
+  const image: SkillTreeImage = {
     kind: "tree",
     identity: { dev, ino },
     digest: digestSkillTreeEntries(entries, entries[0]!.mode),
@@ -202,6 +301,68 @@ export function observeSkillTree(
     rawFingerprint: computeRawCopyFingerprint(entries),
     entries,
   };
+  return { image, capturedEntries };
+}
+
+export function observeSkillTree(
+  native: SkillTreeNative,
+  parent: number,
+  leaf: string,
+  device: bigint,
+  afterRead?: (fd: number) => void,
+  expectedRoot?: SkillTreeIdentity,
+): SkillTreeImage {
+  return walkSkillTree(native, parent, leaf, device, afterRead, expectedRoot, undefined).image;
+}
+
+export function captureSkillTree(
+  native: SkillTreeNative,
+  parent: number,
+  leaf: string,
+  device: bigint,
+  options?: {
+    readonly afterRead?: (fd: number) => void;
+    readonly expectedRoot?: SkillTreeIdentity;
+    readonly maxArchiveBytes?: number;
+  },
+): SkillTreeCaptureResult {
+  const maxArchiveBytes = options?.maxArchiveBytes ?? SKILL_TREE_ARCHIVE_MAX_BYTES;
+  try {
+    const walked = walkSkillTree(
+      native,
+      parent,
+      leaf,
+      device,
+      options?.afterRead,
+      options?.expectedRoot,
+      maxArchiveBytes,
+    );
+    const encoded = encodeSkillTreeArchive(walked.capturedEntries, { maxArchiveBytes });
+    if (!encoded.ok) {
+      if (encoded.reason === "too-large") {
+        return {
+          kind: "too-large",
+          limitBytes: maxArchiveBytes,
+          requiredBytes: maxArchiveBytes + 1,
+          path: "",
+        };
+      }
+      throw new SkillTreeObservationError({
+        reason: encoded.reason === "limit-exceeded" ? "limit" : "unsupported-entry",
+      });
+    }
+    return { kind: "captured", image: walked.image, archive: encoded.archive };
+  } catch (caught) {
+    if (caught instanceof ArchiveTooLargeSignal) {
+      return {
+        kind: "too-large",
+        limitBytes: caught.limitBytes,
+        requiredBytes: caught.requiredBytes,
+        path: caught.path,
+      };
+    }
+    throw caught;
+  }
 }
 
 function compareUtf8Bytes(left: string, right: string): number {

@@ -171,6 +171,7 @@ const actions = [
   "replace",
   "remove",
   "observe",
+  "capture",
   "publish",
   "quarantine",
   "restore",
@@ -203,13 +204,18 @@ const scenario = Effect.fn("SkillMutationTree.testScenario")(function* (action: 
         : invoke((tree) => tree.removeLink(proof, link));
     }
     case "observe":
+    case "capture":
     case "quarantine": {
       makeTree(fx);
       const proof = fx.proof();
       const image = yield* treeImage(proof);
-      return action === "observe"
-        ? invoke((tree) => tree.observe(proof))
-        : invoke((tree) => tree.quarantine(proof, image, opId));
+      if (action === "observe") {
+        return invoke((tree) => tree.observe(proof));
+      }
+      if (action === "capture") {
+        return invoke((tree) => tree.captureTree(proof, { expected: image }));
+      }
+      return invoke((tree) => tree.quarantine(proof, image, opId));
     }
     case "publish": {
       const proof = fx.proof();
@@ -273,6 +279,25 @@ function checkHeldAction(action: Action, fx: Fixture, result: unknown) {
           { path: "", kind: "directory" },
           { path: "SKILL.md", kind: "file" },
         ],
+      });
+      assertTree(fx, leaf);
+      break;
+    case "capture":
+      expect(result).toMatchObject({
+        kind: "captured",
+        image: {
+          kind: "tree",
+          entries: [
+            { path: "", kind: "directory" },
+            { path: "SKILL.md", kind: "file" },
+          ],
+        },
+        archive: {
+          version: 1,
+          entryCount: 2,
+          fileCount: 1,
+          directoryCount: 1,
+        },
       });
       assertTree(fx, leaf);
       break;
@@ -2000,5 +2025,63 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
           NodeFS.rmSync(stagePath, { recursive: true, force: true });
         }
       }),
+  );
+
+  it.effect(
+    "captureTree checks expected preimage, sourceDefinition, directory kind, and returns typed too-large over cap",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        const tree = yield* Tree.SkillMutationTree;
+
+        // Absent leaf conflicts.
+        expect((yield* Effect.flip(tree.captureTree(fx.proof()))).reason).toBe("conflict");
+
+        makeTree(fx);
+        const proof = fx.proof();
+        const image = yield* treeImage(proof);
+
+        // Matching expected preimage succeeds.
+        const captured = yield* tree.captureTree(proof, { expected: image });
+        expect(captured.kind).toBe("captured");
+
+        // Mismatched expected digest conflicts.
+        expect(
+          (yield* Effect.flip(
+            tree.captureTree(proof, {
+              expected: { identity: image.identity, digest: sha256Digest("wrong") },
+            }),
+          )).reason,
+        ).toBe("conflict");
+
+        // Mismatched sourceDefinition inode conflicts.
+        const skillFile = image.entries.find((item) => item.path === "SKILL.md")!;
+        const wrongDefProof: ProvedTarget = {
+          ...proof,
+          sourceDefinition: {
+            name: "SKILL.md",
+            identity: { dev: skillFile.dev, ino: skillFile.ino + 1n },
+          },
+        };
+        expect((yield* Effect.flip(tree.captureTree(wrongDefProof))).reason).toBe("conflict");
+
+        // Over maxArchiveBytes returns typed too-large.
+        const tooLarge = yield* tree.captureTree(proof, { maxArchiveBytes: 35 });
+        expect(tooLarge).toMatchObject({
+          kind: "too-large",
+          limitBytes: 35,
+          path: "SKILL.md",
+        });
+      }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect(
+    "capture preserves fault alignment and closes descriptors across short directory-read batches",
+    () =>
+      Effect.andThen(
+        verifyActionFaultPrefix("capture", { splitFaultDirectoryBatches: true }),
+        verifyActionFaultPrefix("capture", { splitMonitorDirectoryBatches: true }),
+      ),
   );
 });
