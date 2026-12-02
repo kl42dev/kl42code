@@ -369,6 +369,17 @@ describe("ClaudeAdapterV2 native resume history", () => {
       messages: [prompt, completed, entry("stop", "user", "[Request interrupted by user]")],
       head: "completed-tool",
     },
+    {
+      name: "a stopped turn that absorbed a steer",
+      messages: [
+        prompt,
+        call,
+        completed,
+        { ...entry("steer", "user", "Also tell me what 2+2 is."), isQueuedCommand: true },
+        entry("stop", "user", [{ type: "text", text: "[Request interrupted by user]" }]),
+      ],
+      head: "completed-tool",
+    },
     { name: "an explicit refusal", messages: [prompt, call, interrupted], head: undefined },
     {
       name: "ordinary conversation text",
