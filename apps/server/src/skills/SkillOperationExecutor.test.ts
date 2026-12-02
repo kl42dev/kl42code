@@ -5731,4 +5731,212 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         }
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "captures step construction throws, observer/worker defects and interrupts, and isSafePartialPrefix throws to durable receipts and keeps no-observer matrix (R-79 / P3-1 / P3-2)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Synchronous throw while constructing step effect settles via observation (conflict when unchanged).
+        const hSync = yield* makeHarness();
+        yield* hSync.executor.classifyOnStart();
+        const revSync = yield* issueReview(hSync.reviews);
+        const syncRes = yield* hSync.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revSync.reviewId,
+          requestId: SkillOperationRequestId.make("req-r79-step-sync-throw"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer: {
+                  proveTargets: () => Effect.succeed([fakeProof()]),
+                  observeSteps: () => Effect.succeed(["pre-0"]),
+                },
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () => {
+                      throw new Error("sync throw building step effect");
+                    },
+                  },
+                ],
+              }),
+            ),
+        });
+        assert.strictEqual(syncRes.receipt, "reserved");
+        assert.strictEqual(syncRes.operation.status, "conflict");
+
+        // 2. Observer defect/interrupt (proveTargets, listLeftovers, observeSteps) and
+        // isSafePartialPrefix throw settle live to repair-required with a receipt.
+        for (const cut of [
+          "prove-defect",
+          "prove-interrupt",
+          "leftovers-defect",
+          "leftovers-interrupt",
+          "observe-defect",
+          "observe-interrupt",
+          "safe-partial-throw",
+        ] as const) {
+          const hObs = yield* makeHarness({
+            worker: {
+              dispatch: (job) => {
+                if (job.op === "listLeftovers") {
+                  if (cut === "leftovers-defect") return Effect.die(new Error("leftovers defect"));
+                  if (cut === "leftovers-interrupt") return Effect.interrupt;
+                  return Effect.succeed([]);
+                }
+                return Effect.succeed({ kind: "absent" });
+              },
+            },
+          });
+          yield* hObs.executor.classifyOnStart();
+          const targetId = SkillOperationTargetIdentity.make(`skill:v1:r79-obs-${cut}`);
+          const revObs = yield* issueReview(hObs.reviews, {
+            evidence: { targetIdentity: targetId, version: "v1" },
+          });
+          let step0Done = false;
+          const resObs = yield* hObs.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revObs.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r79-obs-${cut}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  targetIdentity: targetId,
+                  claims: [defaultClaim(`obs-${cut}`)],
+                  observer: {
+                    proveTargets: () => {
+                      if (cut === "prove-defect") return Effect.die(new Error("prove defect"));
+                      if (cut === "prove-interrupt") return Effect.interrupt;
+                      return Effect.succeed([fakeProof()]);
+                    },
+                    observeSteps: (op) => {
+                      if (cut === "observe-defect" && op.steps[0]?.state === "pending") {
+                        return Effect.die(new Error("observe defect"));
+                      }
+                      if (cut === "observe-interrupt" && op.steps[0]?.state === "pending") {
+                        return Effect.interrupt;
+                      }
+                      return Effect.succeed([step0Done ? "post-0" : "pre-0", "pre-1"]);
+                    },
+                    isSafePartialPrefix: () => {
+                      if (cut === "safe-partial-throw") {
+                        throw new Error("isSafePartialPrefix throw");
+                      }
+                      return true;
+                    },
+                  },
+                  steps:
+                    cut === "safe-partial-throw"
+                      ? [
+                          {
+                            preimage: "pre-0",
+                            postimage: "post-0",
+                            undo: null,
+                            run: () =>
+                              Effect.sync(() => {
+                                step0Done = true;
+                                return { kind: "done" as const, receipt: absentReceipt };
+                              }),
+                          },
+                          {
+                            preimage: "pre-1",
+                            postimage: "post-1",
+                            undo: null,
+                            run: () =>
+                              Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                          },
+                        ]
+                      : [
+                          {
+                            preimage: "pre-0",
+                            postimage: "post-0",
+                            undo: null,
+                            run: () =>
+                              Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                          },
+                        ],
+                }),
+              ),
+          });
+          assert.strictEqual(resObs.receipt, "reserved", cut);
+          assert.strictEqual(resObs.operation.status, "repair-required", cut);
+          const rowObs = yield* hObs.journal.findByRequest(
+            SESSION_1,
+            SkillOperationRequestId.make(`req-r79-obs-${cut}`),
+          );
+          assert.strictEqual(rowObs?.status, "repair-required", cut);
+        }
+
+        // 3. P3-2 / R-79 no-observer matrix: valid done -> applied, unsent -> conflict, all other exits -> repair-required.
+        const hNoObs = yield* makeHarness();
+        yield* hNoObs.executor.classifyOnStart();
+        const { observer: _omitted, ...noObsBase } = makeSimplePlan();
+        const doneStep = Effect.succeed({ kind: "done" as const, receipt: absentReceipt });
+        const noObsCases = [
+          ["done", () => doneStep, undefined, "applied"],
+          [
+            "unsent",
+            () =>
+              Effect.fail(
+                new Worker.SkillMutationWorkerError({ reason: "message-too-large", unsent: true }),
+              ),
+            undefined,
+            "conflict",
+          ],
+          [
+            "worker-io",
+            () => Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+            undefined,
+            "repair-required",
+          ],
+          [
+            "step-defect",
+            () => Effect.die(new Error("no-obs defect")),
+            undefined,
+            "repair-required",
+          ],
+          ["step-interrupt", () => Effect.interrupt, undefined, "repair-required"],
+          ["tx-sql", () => doneStep, () => Effect.fail(sqlFailure()), "repair-required"],
+          [
+            "tx-defect",
+            () => doneStep,
+            () => Effect.die(new Error("no-obs tx defect")),
+            "repair-required",
+          ],
+          ["tx-interrupt", () => doneStep, () => Effect.interrupt, "repair-required"],
+        ] as const;
+        for (const [name, runStep, commitApplied, expected] of noObsCases) {
+          const targetId = SkillOperationTargetIdentity.make(`skill:v1:r79-noobs-${name}`);
+          const rev = yield* issueReview(hNoObs.reviews, {
+            evidence: { targetIdentity: targetId, version: "v1" },
+          });
+          const res = yield* hNoObs.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r79-noobs-${name}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed({
+                ...noObsBase,
+                targetIdentity: targetId,
+                claims: [],
+                steps: [{ preimage: "pre-0", postimage: "post-0", undo: null, run: runStep }],
+                ...(commitApplied ? { commitApplied } : {}),
+              }),
+          });
+          assert.strictEqual(res.operation.status, expected, `no-observer ${name}`);
+        }
+        assert.lengthOf(hNoObs.dispatches, 0);
+      }).pipe(Effect.provide(runLayer)),
+  );
 });
