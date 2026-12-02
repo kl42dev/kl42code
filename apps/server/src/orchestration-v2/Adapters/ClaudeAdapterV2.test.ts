@@ -8068,6 +8068,27 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         name: "--sdk-url launch flag",
         launchArgs: "--sdk-url https://sdk.example.test",
       },
+      {
+        name: "--initialize-fields=settings launch flag",
+        launchArgs: "--initialize-fields=settings",
+      },
+      {
+        name: "--initialize-fields settings (space-separated) launch flag",
+        launchArgs: "--initialize-fields settings",
+      },
+      {
+        name: "--initialize-fields comma-list containing settings",
+        launchArgs: "--initialize-fields=disallowedTools,settings",
+      },
+      {
+        name: "repeated --initialize-fields where an earlier occurrence names settings",
+        launchArgs: "--initialize-fields=settings --initialize-fields=disallowedTools",
+      },
+      {
+        name: "--initialize-fields without settings does not block",
+        launchArgs: "--initialize-fields=disallowedTools",
+        expectedApplied: true,
+      },
     ])(
       "refuses custom-route qualification when a source outranks the pin, changes transport, or carries an irreconcilable flag ($name)",
       ({ managedEnv, extraEnv, homeSettingsEnv, launchArgs, expectedApplied = false }) =>
