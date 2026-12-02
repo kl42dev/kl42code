@@ -311,6 +311,28 @@ const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefi
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
   { defaultValue: () => undefined },
 );
+interface ClaudeLaunchBindingLocation {
+  readonly threadId: ThreadId | null;
+  readonly providerSessionId: ProviderSessionId | null;
+}
+
+const ClaudeLaunchBindingChanges = Context.Reference<
+  Map<ProviderThreadId, ClaudeLaunchBindingLocation | null> | undefined
+>("t3/orchestration-v2/EventSink/ClaudeLaunchBindingChanges", { defaultValue: () => undefined });
+
+function clearedContextPolicySessionId(
+  event: OrchestrationV2DomainEvent,
+): ProviderSessionId | undefined {
+  if (event.type === "provider-session.detached") return event.payload.providerSessionId;
+  if (
+    event.type === "provider-session.attached" ||
+    (event.type === "provider-session.updated" &&
+      (event.payload.status === "stopped" || event.payload.status === "error"))
+  )
+    return event.payload.id;
+  return undefined;
+}
+
 const OwnedTransaction = Context.Reference<SqlClient.TransactionConnection.Service | undefined>(
   "t3/orchestration-v2/EventSink/OwnedTransaction",
   { defaultValue: () => undefined },
@@ -795,6 +817,29 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const storedClaudeLaunchBindings = yield* sql<{
+      readonly provider_thread_id: ProviderThreadId;
+      readonly thread_id: ThreadId | null;
+      readonly provider_session_id: ProviderSessionId | null;
+    }>`
+      SELECT provider_thread_id, thread_id, provider_session_id
+      FROM orchestration_v2_projection_provider_threads
+      WHERE driver = 'claudeAgent'
+        AND json_type(payload_json, '$.contextPolicyBinding.claudeLaunch') IS NOT NULL
+    `.pipe(Effect.orDie);
+    const claudeLaunchBindingThreadIds = new Set(
+      storedClaudeLaunchBindings.map((row) => row.provider_thread_id),
+    );
+    // Locations let committed session clears evict memberships without another SQL read.
+    const claudeLaunchBindingLocations = new Map(
+      storedClaudeLaunchBindings.map(
+        (row) =>
+          [
+            row.provider_thread_id,
+            { threadId: row.thread_id, providerSessionId: row.provider_session_id },
+          ] as const,
+      ),
+    );
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const rescueStore = yield* ContextRescueStore.ContextRescueStore;
@@ -1023,6 +1068,7 @@ const layerBase: Layer.Layer<
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
+    let publishingClaudeLaunchBindings = false;
     // The turn's projection supplies the initial value. Only owner changes need an overlay.
     const committedThreadPolicyOwners = new Map<ThreadId, ThreadPolicyOwner | null>();
     let committingThreadPolicyOwners: ReadonlySet<ThreadId> | undefined;
@@ -1074,10 +1120,12 @@ const layerBase: Layer.Layer<
     ) =>
       Effect.uninterruptibleMask((restore) => {
         let holdsLane = false;
+        const changes = new Map<ProviderThreadId, ClaudeLaunchBindingLocation | null>();
         const takeLane = publishLane.take(1).pipe(
           Effect.andThen(
             Effect.sync(() => {
               holdsLane = true;
+              publishingClaudeLaunchBindings = changes.size > 0;
               committingThreadPolicyOwners = threadPolicyOwners?.();
             }),
           ),
@@ -1086,16 +1134,36 @@ const layerBase: Layer.Layer<
         // Cancellation may roll back the transaction's work. Once it commits,
         // every subscriber must hear about it before this writer can exit.
         // Otherwise a failed child run can leave its parent's task running.
-        return sql.withTransaction(Effect.tap(restore(transaction), () => takeLane)).pipe(
-          Effect.tap(publish),
-          Effect.ensuring(
-            Effect.suspend(() => {
-              if (!holdsLane) return Effect.void;
-              committingThreadPolicyOwners = undefined;
-              return publishLane.release(1);
-            }),
-          ),
-        );
+        return sql
+          .withTransaction(
+            Effect.tap(restore(transaction), () => takeLane).pipe(
+              Effect.provideService(ClaudeLaunchBindingChanges, changes),
+            ),
+          )
+          .pipe(
+            Effect.tap((committed) =>
+              Effect.sync(() => {
+                for (const [id, location] of changes) {
+                  if (location === null) {
+                    claudeLaunchBindingThreadIds.delete(id);
+                    claudeLaunchBindingLocations.delete(id);
+                  } else {
+                    claudeLaunchBindingThreadIds.add(id);
+                    claudeLaunchBindingLocations.set(id, location);
+                  }
+                }
+                publishingClaudeLaunchBindings = false;
+              }).pipe(Effect.andThen(publish(committed))),
+            ),
+            Effect.ensuring(
+              Effect.suspend(() => {
+                if (!holdsLane) return Effect.void;
+                publishingClaudeLaunchBindings = false;
+                committingThreadPolicyOwners = undefined;
+                return publishLane.release(1);
+              }),
+            ),
+          );
       });
 
     // A user can answer after terminal normalization reads the pending request.
@@ -1165,7 +1233,6 @@ const layerBase: Layer.Layer<
 
     const readStoredProviderThreadBindingState = Effect.fnUntraced(function* (
       providerThreadId: ProviderThreadId,
-      claudeLaunchOnly = false,
     ) {
       const rows = yield* sql<{
         readonly payload_json: string;
@@ -1174,7 +1241,6 @@ const layerBase: Layer.Layer<
         SELECT payload_json, context_policy_binding_epoch_json
         FROM orchestration_v2_projection_provider_threads
         WHERE provider_thread_id = ${providerThreadId}
-          AND (${!claudeLaunchOnly} OR json_type(payload_json, '$.contextPolicyBinding.claudeLaunch') IS NOT NULL)
         LIMIT 1
       `;
       const row = rows[0];
@@ -1189,10 +1255,49 @@ const layerBase: Layer.Layer<
       return { thread, watermark };
     });
 
+    // The transaction's projected events supply a local overlay until commit publishes it.
+    const recordClaudeLaunchBindingChanges = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2StoredEvent>,
+    ) {
+      const changes = yield* ClaudeLaunchBindingChanges;
+      if (changes === undefined) return;
+      if (publishingClaudeLaunchBindings) yield* publishLane.withPermit(Effect.void);
+      for (const { event } of events) {
+        if (event.type === "provider-thread.updated") {
+          const { id, driver, appThreadId, providerSessionId, contextPolicyBinding } =
+            event.payload;
+          const pending = changes.get(id);
+          const current = pending === undefined ? claudeLaunchBindingLocations.get(id) : pending;
+          if (driver === "claudeAgent" && contextPolicyBinding?.claudeLaunch !== undefined) {
+            if (
+              current?.threadId !== appThreadId ||
+              current?.providerSessionId !== providerSessionId
+            )
+              changes.set(id, { threadId: appThreadId, providerSessionId });
+          } else if (current != null) {
+            changes.set(id, null);
+          }
+          continue;
+        }
+        const clearedSession = clearedContextPolicySessionId(event);
+        if (clearedSession === undefined) continue;
+        const matches = (location: ClaudeLaunchBindingLocation | null) =>
+          location?.threadId === event.threadId && location.providerSessionId === clearedSession;
+        for (const [id, location] of claudeLaunchBindingLocations) {
+          if (!changes.has(id) && matches(location)) changes.set(id, null);
+        }
+        for (const [id, location] of changes) {
+          if (matches(location)) changes.set(id, null);
+        }
+      }
+    });
+
     // The calling write already traces normalization, including streaming event batches.
     const normalizeEvents = Effect.fnUntraced(function* (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
     ) {
+      if (publishingClaudeLaunchBindings) yield* publishLane.withPermit(Effect.void);
+      const launchChanges = yield* ClaudeLaunchBindingChanges;
       const runOrdinals = new Map(
         events.flatMap((event) =>
           event.type === "run.created" || event.type === "run.updated"
@@ -1224,19 +1329,11 @@ const layerBase: Layer.Layer<
       return yield* Effect.forEach(
         events,
         (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
-          if (
-            event.type === "provider-session.detached" ||
-            event.type === "provider-session.attached" ||
-            (event.type === "provider-session.updated" &&
-              (event.payload.status === "stopped" || event.payload.status === "error"))
-          ) {
+          const clearedSession = clearedContextPolicySessionId(event);
+          if (clearedSession !== undefined) {
             retiredClaudeAttachments ??= new Map();
             const retired = retiredClaudeAttachments.get(event.threadId) ?? new Set();
-            retired.add(
-              event.type === "provider-session.detached"
-                ? event.payload.providerSessionId
-                : event.payload.id,
-            );
+            retired.add(clearedSession);
             retiredClaudeAttachments.set(event.threadId, retired);
           }
           if (event.type === "turn-item.updated") {
@@ -1251,8 +1348,14 @@ const layerBase: Layer.Layer<
           if (event.type === "provider-thread.updated") {
             const { id, appThreadId, contextPolicyBinding } = event.payload;
             const tracksBatchBinding = boundProviderThreadIds?.has(id) === true;
+            const pendingLaunch = launchChanges?.get(id);
+            const indexedLaunch =
+              pendingLaunch === undefined
+                ? claudeLaunchBindingThreadIds.has(id)
+                : pendingLaunch !== null;
             const canPreserveClaudeBinding =
               event.payload.driver === "claudeAgent" &&
+              indexedLaunch &&
               event.contextPolicyBindingEpoch === undefined &&
               event.payload.contextRescueRetired !== true &&
               event.payload.status !== "closed" &&
@@ -1270,19 +1373,20 @@ const layerBase: Layer.Layer<
               batchBindingStates ??= new Map();
               let state = batchBindingStates.get(id);
               if (state === undefined) {
-                const stored = yield* readStoredProviderThreadBindingState(
-                  id,
-                  contextPolicyBinding === undefined && !tracksBatchBinding,
-                );
+                const stored = yield* readStoredProviderThreadBindingState(id);
                 state = {
                   binding: stored?.thread.contextPolicyBinding,
                   watermark: stored?.watermark,
                   appThreadId: stored?.thread.appThreadId,
                 };
               }
+              const incomingBinding =
+                contextPolicyBinding?.claudeLaunch === undefined ? contextPolicyBinding : undefined;
               if (
                 canPreserveClaudeBinding &&
                 state.binding?.claudeLaunch !== undefined &&
+                (incomingBinding === undefined ||
+                  (incomingBinding.epoch ?? 0) <= (state.binding.epoch ?? 0)) &&
                 state.appThreadId === appThreadId &&
                 retiredClaudeAttachments
                   ?.get(event.threadId)
@@ -1296,8 +1400,6 @@ const layerBase: Layer.Layer<
                 };
               }
               const { contextPolicyBinding: _binding, ...withoutBinding } = event.payload;
-              const incomingBinding =
-                contextPolicyBinding?.claudeLaunch === undefined ? contextPolicyBinding : undefined;
               if (incomingBinding === undefined) {
                 batchBindingStates.set(id, {
                   appThreadId,
@@ -1494,6 +1596,7 @@ const layerBase: Layer.Layer<
         });
         return stored;
       }).pipe(Effect.provideService(ProjectionStore.ProjectionOwnerThreadIds, ownershipThreadIds));
+      yield* recordClaudeLaunchBindingChanges(storedEvents);
       const sequence = storedEvents.at(-1)?.sequence;
       if (sequence !== undefined) {
         const batch = yield* CurrentProviderBatch;

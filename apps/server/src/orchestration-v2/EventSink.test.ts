@@ -35,7 +35,9 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import { vi } from "vite-plus/test";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -1356,6 +1358,59 @@ it.effect("keeps the invalidated binding epoch watermark across a server restart
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("uses the base SQL statement count across an ordinary Claude turn", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const { threadCreated, snapshot } = makeBindingWatermarkFixture(now);
+    yield* sink.write({
+      events: [threadCreated, snapshot({ id: "ordinary-idle", withBinding: false })],
+    });
+
+    const counts: Array<{ phase: string; statements: number; transactionControls: number }> = [];
+    for (const [phase, status] of [
+      ["start", "active"],
+      ["update", "active"],
+      ["settlement", "idle"],
+    ] as const) {
+      let statements = 0;
+      let transactionControls = 0;
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          const end = span.end.bind(span);
+          span.end = (endTime, exit) => {
+            end(endTime, exit);
+            const operation = span.attributes.get("db.operation.name");
+            if (operation === "BEGIN" || operation === "COMMIT") transactionControls += 1;
+          };
+          return span;
+        },
+      });
+      yield* sink
+        .write({
+          events: [snapshot({ id: `ordinary-${phase}`, withBinding: false, status })],
+        })
+        .pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) =>
+            Effect.sync(() => {
+              statements += 1;
+              return statement;
+            }),
+          ),
+          Effect.withTracer(tracer),
+        );
+      counts.push({ phase, statements, transactionControls });
+    }
+
+    assert.deepEqual(counts, [
+      { phase: "start", statements: 7, transactionControls: 2 },
+      { phase: "update", statements: 7, transactionControls: 2 },
+      { phase: "settlement", statements: 7, transactionControls: 2 },
+    ]);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "preserves live Claude launch evidence through snapshots and fences it on exit or detach",
   () =>
@@ -1418,9 +1473,18 @@ it.effect(
           binding: value,
           occurredAt: now,
         });
-      const [bound] = yield* write("launch-confirmed", binding);
+      const [bound] = yield* sink.withProviderBatch(
+        Effect.gen(function* () {
+          const bound = yield* write("launch-confirmed", binding);
+          yield* sink.write({
+            events: [snapshot({ id: "launch-same-transaction", withBinding: false })],
+          });
+          return bound;
+        }),
+      );
       assert(bound?.event.type === "provider-thread.updated");
       assert.isTrue(bound.event.preserveActiveProviderThread);
+      assert.deepEqual((yield* projected())?.contextPolicyBinding, binding);
       const omitted = snapshot({ id: "launch-omitted", withBinding: false, lastRunOrdinal: 2 });
       yield* sink.write({
         events: [omitted, snapshot({ id: "launch-old", epoch: 3, lastRunOrdinal: 3 })],
@@ -1471,6 +1535,26 @@ it.effect(
         ],
       });
       assert.deepEqual((yield* projected())?.contextPolicyBinding, rebound);
+      const newer = snapshot({ id: "launch-replaced-by-newer-binding", epoch: 2 });
+      assert(newer.type === "provider-thread.updated");
+      const newerBinding = {
+        ...newer.payload.contextPolicyBinding!,
+        attachment: rebound.attachment,
+      };
+      yield* sink.write({
+        events: [{ ...newer, payload: { ...newer.payload, contextPolicyBinding: newerBinding } }],
+      });
+      assert.deepEqual((yield* projected())?.contextPolicyBinding, newerBinding);
+      yield* sink.invalidateContextPolicyBinding({
+        eventId: EventId.make("old-launch-invalidated-after-replacement"),
+        threadId,
+        attachment: rebound.attachment,
+        throughEpoch: 1,
+        occurredAt: now,
+      });
+      assert.deepEqual((yield* projected())?.contextPolicyBinding, newerBinding);
+      yield* write("launch-rebound-after-ordinary-replacement", { ...rebound, epoch: 3 });
+      assert.equal((yield* projected())?.contextPolicyBinding?.epoch, 3);
       yield* sink.write({
         events: [
           {
@@ -1482,7 +1566,7 @@ it.effect(
         ],
       });
       assert.isUndefined((yield* projected())?.contextPolicyBinding);
-      assert.deepEqual(yield* write("launch-after-server-stop", { ...rebound, epoch: 2 }), []);
+      assert.deepEqual(yield* write("launch-after-server-stop", { ...rebound, epoch: 4 }), []);
     }).pipe(Effect.provide(layer)),
 );
 
