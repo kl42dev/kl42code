@@ -58,6 +58,7 @@ import {
 } from "./ContextRescueSeeds.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { provideDeterministicTestRuntime } from "./testkit/DeterministicRuntime.ts";
+import { buildLargeSnapcompactTurn } from "./testkit/LargeSnapcompactTurn.ts";
 import { GROK_PROMPT_ERROR_PROMPT } from "./testkit/fixtures/grok_prompt_error/input.ts";
 import { messageRestartInput } from "./testkit/fixtures/message_steering/input.ts";
 import {
@@ -282,20 +283,10 @@ it("Snapcompact binds ordered PNGs and the exact sidecar to a fitting vision rou
   expect(longGoalPayload.readable[0]?.text).toContain("TAIL_CANARY");
 
   // G3r1 per-format bounds: Snapcompact frames seeds fit up to 6 MiB JSON (> 1 MiB).
-  let prng = 0x5eed_cafe;
-  const nextChar = () => {
-    prng = (Math.imul(prng, 1_664_525) + 1_013_904_223) >>> 0;
-    return String.fromCharCode(33 + (prng % 94));
-  };
-  const denseLines = Array.from({ length: 374 }, (_, row) => {
-    const prefix = `r${row}:`;
-    let body = prefix;
-    while (body.length < 133) body += nextChar();
-    return body;
-  }).join("\n");
+  const dense = await buildLargeSnapcompactTurn();
   const denseArchive = [
-    record("dense-goal", "user", "Preserve every dense token."),
-    record("dense-reply", "assistant", denseLines),
+    record("dense-goal", "user", dense.user),
+    record("dense-reply", "assistant", dense.assistant),
   ];
   const largeVisionRoute = {
     ...destination,
