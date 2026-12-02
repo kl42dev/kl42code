@@ -134,6 +134,18 @@ function permissionAction(rules: ReturnType<typeof openCodePermissionRules>, per
     ?.action;
 }
 
+const editPermissionForPath = (written: ReturnType<typeof openCodePermissionRules>, path: string) =>
+  written.findLast(
+    (rule) =>
+      (rule.permission === "*" || rule.permission === "edit") &&
+      new RegExp(
+        `^${rule.pattern
+          .split("*")
+          .map((part) => RegExp.escape(part))
+          .join(".*")}$`,
+      ).test(path),
+  )?.action;
+
 function providerTurn(input: {
   readonly id: string;
   readonly ordinal: number;
@@ -686,6 +698,7 @@ describe("OpenCodeAdapterV2", () => {
       const updates: Array<{ sessionID: string; permission: unknown }> = [];
       const fullAccess = runtimePolicy("full-access", { cwd: "/workspace" });
       const supervised = runtimePolicy("approval-required", { cwd: "/workspace" });
+      const autoAcceptEdits = runtimePolicy("auto-accept-edits", { cwd: "/workspace" });
       const harness = yield* makeOpenCodeRuntimeHarness("policy-change", "root", {
         event: { subscribe: async () => ({ stream: asyncEventStream().stream }) },
         session: {
@@ -727,8 +740,30 @@ describe("OpenCodeAdapterV2", () => {
         { sessionID: "root", permission: openCodePermissionRules(supervised) },
       ]);
 
+      yield* harness.runtime.resumeThread({
+        providerThread: harness.providerThread,
+        runtimePolicy: autoAcceptEdits,
+      });
+      const written = updates[1]?.permission as ReturnType<typeof openCodePermissionRules>;
+      for (const path of [".gitignore", ".git.txt", ".github", "GIT~1.txt", "scripts//check.sh"]) {
+        assert.equal(editPermissionForPath(written, path), "allow", path);
+      }
+      for (const path of [
+        ".git",
+        ".git/config",
+        "sub/.git",
+        "sub/.git/hooks/create",
+        ".GIT/config",
+      ]) {
+        assert.equal(editPermissionForPath(written, path), "ask", path);
+      }
+      assert.deepEqual(
+        written.filter((rule) => rule.permission !== "edit" || rule.pattern === "*"),
+        openCodePermissionRules(autoAcceptEdits),
+      );
+
       yield* harness.startTurn("hello", harness.providerThread, fullAccess);
-      assert.deepStrictEqual(updates.slice(1), [
+      assert.deepStrictEqual(updates.slice(2), [
         { sessionID: "root", permission: openCodePermissionRules(fullAccess) },
       ]);
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
@@ -744,12 +779,14 @@ describe("OpenCodeAdapterV2", () => {
       }> = [];
       const fullAccess = runtimePolicy("full-access", { cwd: "/workspace" });
       const supervised = runtimePolicy("approval-required", { cwd: "/workspace" });
+      const autoAcceptEdits = runtimePolicy("auto-accept-edits", { cwd: "/workspace" });
       const root = "ses_root";
       const child = "ses_child";
       const taskDeny = { permission: "task", pattern: "*", action: "deny" as const };
+      const childGitAsk = { permission: "edit", pattern: ".git", action: "ask" as const };
       const nativePermissions = new Map<string, (typeof updates)[number]["permission"]>([
         [root, openCodePermissionRules(fullAccess)],
-        [child, [taskDeny]],
+        [child, [taskDeny, childGitAsk]],
       ]);
       let failNextChildUpdate = false;
       const harness = yield* makeOpenCodeRuntimeHarness("child-policy-change", root, {
@@ -812,13 +849,28 @@ describe("OpenCodeAdapterV2", () => {
       assert.equal(childUpdates().length, 2);
       assert.equal(permissionAction(childRules, "bash"), "ask");
       assert.equal(permissionAction(childRules, "task"), "deny");
-      assert.deepStrictEqual(childRules, openCodeChildPermissionRules(supervised, [taskDeny]));
+      assert.deepStrictEqual(
+        childRules,
+        openCodeChildPermissionRules(supervised, [taskDeny, childGitAsk]),
+      );
+
+      yield* harness.runtime.resumeThread({
+        providerThread: harness.providerThread,
+        runtimePolicy: autoAcceptEdits,
+      });
+      const childAutoRules = nativePermissions.get(child)!;
+      assert.deepEqual(childAutoRules.slice(-2), [taskDeny, childGitAsk]);
+      assert.deepInclude(childAutoRules, { permission: "edit", pattern: ".GIT/**", action: "ask" });
 
       yield* harness.runtime.resumeThread({
         providerThread: harness.providerThread,
         runtimePolicy: fullAccess,
       });
       assert.equal(permissionAction(nativePermissions.get(child)!, "bash"), "allow");
+      assert.deepEqual(
+        nativePermissions.get(child),
+        openCodeChildPermissionRules(fullAccess, [taskDeny, childGitAsk]),
+      );
 
       failNextChildUpdate = true;
       const failed = yield* Effect.exit(
@@ -5263,14 +5315,34 @@ describe("OpenCodeAdapterV2", () => {
       const root = "ses_root";
       const child = "ses_child";
       let promptId = "";
+      const childGitRule = { permission: "edit", pattern: ".git", action: "ask" as const };
+      let childRules: ReturnType<typeof openCodePermissionRules> = [childGitRule];
+      const installedChildRules: Array<typeof childRules> = [];
       const harness = yield* makeOpenCodeRuntimeHarness("resumed-child", root, {
         event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
         session: {
           create: async () => ({ data: { id: root, time: { created: 1, updated: 1 } } }),
           get: async () => ({
-            data: { id: child, parentID: root, permission: [], time: { created: 2, updated: 2 } },
+            data: {
+              id: child,
+              parentID: root,
+              permission: childRules,
+              time: { created: 2, updated: 2 },
+            },
           }),
-          update: async () => ({ data: { id: child, parentID: root } }),
+          update: async ({
+            sessionID,
+            permission,
+          }: {
+            sessionID: string;
+            permission: typeof childRules;
+          }) => {
+            if (sessionID === child) {
+              childRules = permission;
+              installedChildRules.push(permission);
+            }
+            return { data: { id: sessionID, parentID: root } };
+          },
           promptAsync: async (input: { messageID: string }) => {
             promptId = input.messageID;
             return { data: true };
@@ -5286,7 +5358,7 @@ describe("OpenCodeAdapterV2", () => {
           }),
         },
       });
-      yield* harness.startTurn();
+      yield* harness.startTurn("hello", harness.providerThread, runtimePolicy("auto-accept-edits"));
       const childTurns = yield* harness.runtime.events.pipe(
         Stream.filter(
           (event) =>
@@ -5361,6 +5433,16 @@ describe("OpenCodeAdapterV2", () => {
       const turns = Array.from(yield* Fiber.join(childTurns)).flatMap((event) =>
         event.type === "provider_turn.updated" ? [event.providerTurn] : [],
       );
+      assert.lengthOf(installedChildRules, restarted ? 1 : 2);
+      for (const rules of installedChildRules) {
+        const allows = rules.filter(
+          (rule) => rule.permission === "edit" && rule.pattern === "*" && rule.action === "allow",
+        );
+        assert.lengthOf(allows, 1);
+        assert.deepEqual(rules[rules.indexOf(allows[0]!) + 1], childGitRule);
+        assert.deepEqual(rules.at(-1), childGitRule);
+        assert.equal(editPermissionForPath(rules, ".git/config"), "ask");
+      }
       assert.equal(new Set(turns.map((turn) => turn.providerThreadId)).size, 1);
       assert.deepEqual(
         turns.map((turn) => turn.ordinal),

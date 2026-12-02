@@ -21,6 +21,7 @@ import {
   OpenCode2OrchestratorReplayHarness,
 } from "./Adapters/OpenCode2AdapterV2.testkit.ts";
 import { OPENCODE_PROVIDER } from "@t3tools/provider-opencode/testing";
+import { GIT_METADATA_GLOB_PATTERNS } from "@t3tools/shared/gitMetadataPath";
 import { provideDeterministicTestRuntime } from "./testkit/DeterministicRuntime.ts";
 import type { OrchestratorV2ScenarioStep } from "./testkit/OrchestratorScenario.ts";
 import { runOrchestratorV2ProviderReplayScenario } from "./testkit/ProviderReplayHarness.ts";
@@ -112,6 +113,7 @@ const agentList = (directory: string) => ({
 const autoEditRules = (name: string) => [
   { action: "shell", resource: "*", effect: "ask" },
   { action: "edit", resource: "*", effect: "allow" },
+  ...GIT_METADATA_GLOB_PATTERNS.map((resource) => ({ action: "edit", resource, effect: "ask" })),
   { action: "external_directory", resource: "*", effect: "ask" },
   ...BUILD_PATHS,
   ...mcpRules(name),

@@ -1,5 +1,9 @@
 import { ACTIVE_PROMPTS_EXTENSION_SOURCE } from "@t3tools/provider-core/server/activePrompts";
 import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
+import {
+  GIT_METADATA_APPROVAL_REASON,
+  GIT_METADATA_EXTENSION_SOURCE,
+} from "@t3tools/shared/gitMetadataPath";
 // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
 import {
   T3_INSTRUCTION_DRIVERS,
@@ -20,6 +24,7 @@ export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
 export const PI_T3_MCP_EXTENSION_SOURCE = `\
 import { stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { Type } from "typebox";
@@ -34,6 +39,8 @@ const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
+const GIT_METADATA_REASON = ${JSON.stringify(GIT_METADATA_APPROVAL_REASON)};
+${GIT_METADATA_EXTENSION_SOURCE}
 
 type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 
@@ -387,12 +394,20 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName)) {
       return;
     }
+    let gitMetadata = false;
     if (mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) {
-      return;
+      try {
+        const input = event.input;
+        const targets = [input?.path, ...(Array.isArray(input?.paths) ? input.paths : [])];
+        gitMetadata = overlayGitMetadataEdit("allow", targets, ctx?.cwd) === "ask";
+      } catch {
+        return;
+      }
+      if (!gitMetadata || ctx === undefined) return;
     }
     const approved = await ctx.ui.confirm(
       \`Allow \${event.toolName}?\`,
-      toolInputSummary(event.input),
+      (gitMetadata ? GIT_METADATA_REASON + "\\n\\n" : "") + toolInputSummary(event.input),
       { signal: ctx.signal },
     );
     if (!approved) {

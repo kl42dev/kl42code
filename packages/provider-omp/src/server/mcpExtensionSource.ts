@@ -1,5 +1,9 @@
 import { ACTIVE_PROMPTS_EXTENSION_SOURCE } from "@t3tools/provider-core/server/activePrompts";
 import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
+import {
+  GIT_METADATA_APPROVAL_REASON,
+  GIT_METADATA_EXTENSION_SOURCE,
+} from "@t3tools/shared/gitMetadataPath";
 // No T3 imports inside the string; resolve Omp and typebox from the user's Omp install.
 import {
   T3_INSTRUCTION_DRIVERS,
@@ -18,7 +22,9 @@ export const OMP_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
 
 export const OMP_T3_MCP_EXTENSION_SOURCE = `\
 import { type ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import { Type } from "@sinclair/typebox";
 
 const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
@@ -29,6 +35,8 @@ const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3ExtensionSystemProm
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(OMP_FILE_CHANGE_TOOLS)});
+const GIT_METADATA_REASON = ${JSON.stringify(GIT_METADATA_APPROVAL_REASON)};
+${GIT_METADATA_EXTENSION_SOURCE}
 
 type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 
@@ -262,9 +270,25 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
   omp.on("tool_call", async (event, ctx) => {
     const mode = runtimeMode();
     if (mode === "full-access" || READ_ONLY_TOOLS.has(event.toolName) || readOnlyMcpTools.has(event.toolName)) return;
-    if (mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) return;
+    let gitMetadata = false;
+    if (mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) {
+      try {
+        const input = event.input;
+        const targets = [input?.path, ...(Array.isArray(input?.paths) ? input.paths : [])];
+        if (event.toolName === "edit" && typeof input?.path === "string" && Array.isArray(input.edits)) {
+          for (const edit of input.edits) {
+            if (edit?.op === undefined || edit.op === "update") targets.push(edit?.rename);
+          }
+        }
+        gitMetadata = overlayGitMetadataEdit("allow", targets, ctx?.cwd) === "ask";
+      } catch {
+        return;
+      }
+      if (!gitMetadata || ctx === undefined) return;
+    }
     const approved = await ctx.ui.confirm(
-      \`Allow \${event.toolName}?\`, toolInputSummary(event.input),
+      \`Allow \${event.toolName}?\`,
+      (gitMetadata ? GIT_METADATA_REASON + "\\n\\n" : "") + toolInputSummary(event.input),
     );
     if (!approved) return { block: true, reason: \`\${event.toolName} was declined in T3 Code.\` };
   });

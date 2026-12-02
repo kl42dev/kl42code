@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Executes the shipped Pi extension at its native JavaScript boundary.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
@@ -63,6 +64,7 @@ export async function loadMcpBridge(
     readonly activatesOnRegistration?: boolean;
     readonly allowsTool?: (name: string) => boolean;
     readonly runtimeMode?: string;
+    readonly pathApi?: typeof NodePath;
     readonly linkedEnvironmentsEnabled?: boolean;
     readonly inputSchema?: Record<string, unknown>;
     /** The JSON T3 answers to each active-prompts pull; a thrown error is a failed pull. */
@@ -124,8 +126,9 @@ export async function loadMcpBridge(
     AbortSignal,
     console,
     NodeCrypto,
+    NodeFS,
     NodeFSP,
-    NodePath,
+    NodePath: options.pathApi ?? NodePath,
     Type: { Unsafe: (schema: unknown) => schema },
     fetch: async (
       url: string,

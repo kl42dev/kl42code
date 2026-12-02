@@ -36,6 +36,7 @@ import {
 } from "@t3tools/contracts";
 import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { GIT_METADATA_APPROVAL_REASON, overlay } from "@t3tools/shared/gitMetadataPath";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
@@ -1747,6 +1748,62 @@ function selectAutoApprovedPermissionOption(
     selectPermissionOptionId(request, "accept") ??
     selectPermissionOptionId(request, "acceptForSession")
   );
+}
+
+function presentedAcpPermissionTargets(
+  toolCall: {
+    readonly locations?: unknown;
+    readonly content?: unknown;
+    readonly rawInput?: unknown;
+  },
+  move: boolean,
+): ReadonlyArray<unknown> {
+  const targets: unknown[] = [];
+  if (Array.isArray(toolCall.locations)) {
+    for (const location of toolCall.locations) targets.push(unknownRecord(location)?.path);
+  }
+  if (Array.isArray(toolCall.content)) {
+    for (const entry of toolCall.content) {
+      const diff = unknownRecord(entry);
+      if (diff?.type !== "diff") continue;
+      targets.push(diff.oldPath, diff.newPath, diff.path);
+      if (Array.isArray(diff.changes)) {
+        for (const entry of diff.changes) {
+          const change = unknownRecord(entry);
+          targets.push(change?.oldPath, change?.newPath, change?.path);
+        }
+      }
+    }
+  }
+  const input = unknownRecord(toolCall.rawInput);
+  if (input !== undefined) {
+    for (const field of [
+      "path",
+      "filePath",
+      "file_path",
+      "oldPath",
+      "old_path",
+      "newPath",
+      "new_path",
+      "sourcePath",
+      "source_path",
+      "destinationPath",
+      "destination_path",
+      "targetPath",
+      "target_path",
+      "fromPath",
+      "from_path",
+      "toPath",
+      "to_path",
+    ]) {
+      targets.push(input[field]);
+    }
+    if (move) targets.push(input.from, input.to, input.source, input.destination);
+    if (Array.isArray(input.paths)) {
+      for (const target of input.paths) targets.push(target);
+    }
+  }
+  return targets;
 }
 
 interface ActiveTextSegment {
@@ -7021,6 +7078,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           params: EffectAcpSchema.RequestPermissionRequest,
           generation: number,
           transportRequestId: string,
+          reason?: string,
         ) {
           yield* closeTextStreams(context);
           const parsed = parsePermissionRequest(params);
@@ -7099,6 +7157,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             requestId,
             requestKind,
             ...(parsed.detail === undefined ? {} : { prompt: parsed.detail }),
+            ...(reason === undefined ? {} : { reason }),
             ...(approvalOptions === undefined ? {} : { options: approvalOptions }),
           };
           yield* Ref.update(pendingRuntimeRequests, (current) => {
@@ -8110,8 +8169,64 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
                 request: EffectAcpSchema.RequestPermissionRequest = params,
               ) => (flavor.permissionDisposition ?? acpPermissionDisposition)(policy, request);
+              const withGitMetadata = (
+                route: Effect.Success<ReturnType<typeof resolveSessionRoute>>,
+                baseDecision: AcpPermissionDisposition,
+                kind: EffectAcpSchema.RequestPermissionRequest["toolCall"]["kind"],
+              ): AcpPermissionDisposition => {
+                if (
+                  baseDecision !== "allow" ||
+                  (route.policy.runtimeMode === "full-access" &&
+                    unknownRecord(route.policy.sandboxPolicy)?.type !== "workspaceWrite") ||
+                  selectAutoApprovedPermissionOption(answerableParams) === undefined
+                )
+                  return baseDecision;
+
+                const { sessionId, toolCall } = nativeParams;
+                let tracked: AcpToolCallState | undefined;
+                if (route._tag === "ActiveTurn") {
+                  if (sessionId === route.context.nativeThreadId) {
+                    tracked = route.context.tools.get(toolCall.toolCallId);
+                  } else {
+                    const subagent = route.context.subagentsBySessionId.get(sessionId);
+                    tracked = subagent?.toolState.tools.get(
+                      subagentToolKey(subagent, sessionId, toolCall.toolCallId),
+                    );
+                  }
+                }
+                const effectiveKind = kind ?? tracked?.kind;
+                if (
+                  effectiveKind !== "edit" &&
+                  effectiveKind !== "delete" &&
+                  effectiveKind !== "move"
+                )
+                  return baseDecision;
+                const move = effectiveKind === "move";
+                return overlay(
+                  baseDecision,
+                  [
+                    ...presentedAcpPermissionTargets(toolCall, move),
+                    ...(tracked === undefined
+                      ? []
+                      : presentedAcpPermissionTargets(
+                          {
+                            locations: tracked.permissionLocations,
+                            content: tracked.data.content,
+                            rawInput: tracked.data.rawInput,
+                          },
+                          move,
+                        )),
+                  ],
+                  route.policy.cwd,
+                );
+              };
               if (
-                (followsAgentWorkState && dispositionFor(initialRoute.policy) === "ask") ||
+                (followsAgentWorkState &&
+                  withGitMetadata(
+                    initialRoute,
+                    dispositionFor(initialRoute.policy),
+                    params.toolCall.kind,
+                  ) === "ask") ||
                 (postSettleContinuationEnabled && flavor.wakeOnDetachedRequest)
               ) {
                 if (!(yield* awaitRequestTurn(handlerGeneration, params.sessionId)))
@@ -8135,11 +8250,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     route._tag === "ActiveTurn" && params.sessionId === route.context.nativeThreadId
                       ? route.context.tools.get(params.toolCall.toolCallId)?.kind
                       : undefined;
-                  const disposition = dispositionFor(
+                  const baseDecision = dispositionFor(
                     route.policy,
                     params.toolCall.kind == null && knownKind !== undefined
                       ? { ...params, toolCall: { ...params.toolCall, kind: knownKind } }
                       : params,
+                  );
+                  const disposition = withGitMetadata(
+                    route,
+                    baseDecision,
+                    params.toolCall.kind ?? knownKind,
                   );
                   if (disposition === "allow") {
                     const optionId = selectAutoApprovedPermissionOption(answerableParams);
@@ -8175,6 +8295,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       params,
                       handlerGeneration,
                       transportRequestId,
+                      disposition !== baseDecision ? GIT_METADATA_APPROVAL_REASON : undefined,
                     ),
                   };
                 }),
