@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
+import { acquireLiveServiceLayout } from "../cloud/serviceLayoutAdmission.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import {
   acquireLayoutLock,
@@ -38,6 +39,49 @@ import {
 const lockModuleUrl = new URL("./SecretStoreLock.ts", import.meta.url).href;
 const currentPlatform = HostProcess.Platform.defaultValue();
 const isPosix = currentPlatform === "darwin" || currentPlatform === "linux";
+
+it.effect.each(["Effect admission", "service admission"] as const)(
+  "takes the first canonical layout lock before publishing the later logical lock in %s",
+  (admission) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-ordered-layout-locks-");
+      const stateDir = NodePath.join(fixture.fixtureRoot, "z-logical");
+      const physical = NodePath.join(fixture.fixtureRoot, "a-physical");
+      NodeFS.mkdirSync(stateDir);
+      NodeFS.mkdirSync(physical);
+      const databasePath = NodePath.join(stateDir, "statev2.sqlite");
+      const target = NodePath.join(physical, "statev2.sqlite");
+      NodeFS.writeFileSync(target, "");
+      NodeFS.symlinkSync(target, databasePath);
+      const blocker = acquireLayoutLock(physical, {
+        mode: "exclusive",
+        busyTimeoutMs: 0,
+        createIfMissing: true,
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(blocker.release));
+
+      if (admission === "Effect admission") {
+        const failure = yield* Effect.scoped(
+          SecretStoreAdmission.acquireLayoutAdmission({
+            baseDir: fixture.baseDir,
+            stateDir,
+            mode: "shared",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          }),
+        ).pipe(Effect.flip);
+        assert.equal(failure.reason, "busy");
+      } else {
+        const failure = acquireLiveServiceLayout(stateDir, databasePath);
+        if (failure.ok) {
+          failure.release();
+          assert.fail("Service acquired a blocked physical layout.");
+        }
+        assert.equal(failure.reason, "busy");
+      }
+      assert.isFalse(NodeFS.existsSync(secretStoreLockPath(stateDir)));
+    }),
+);
 
 const captureLockError = (fn: () => unknown): SecretStoreLockError => {
   try {

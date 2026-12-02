@@ -460,6 +460,43 @@ const makeLeaseHandle = (
   },
 });
 
+// The physical paths come from database resolution. Insert the logical home before sorting.
+export function acquireLayoutLocks(
+  stateDir: string,
+  canonicalDirectories: ReadonlyArray<string>,
+  options: AcquireLayoutLockOptions,
+) {
+  const canonicalStateDir = resolveExistingStateDir(stateDir, options.createIfMissing ?? false);
+  const directories = [...new Set([canonicalStateDir, ...canonicalDirectories])].sort();
+  const leases: LayoutLockLease[] = [];
+  const release = () => {
+    for (const lease of leases.toReversed()) lease.release();
+  };
+  try {
+    for (const directory of directories) {
+      const lease = acquireLayoutLock(directory, options);
+      leases.push(lease);
+      if (lease.stateDir !== directory) {
+        failLock(
+          "unsafe_lock",
+          directory,
+          secretStoreLockPath(directory),
+          `The state directory at ${directory} changed while taking layout locks.`,
+        );
+      }
+    }
+    const assertHeld = (currentStateDir = stateDir) => {
+      for (const lease of leases) {
+        lease.assertHeld(lease.stateDir === canonicalStateDir ? currentStateDir : lease.stateDir);
+      }
+    };
+    return { directories, stateDir: canonicalStateDir, mode: options.mode, assertHeld, release };
+  } catch (cause) {
+    release();
+    throw cause;
+  }
+}
+
 export function acquireLayoutLock(
   stateDir: string,
   options: AcquireLayoutLockOptions,

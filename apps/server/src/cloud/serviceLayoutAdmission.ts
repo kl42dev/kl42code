@@ -2,7 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import { acquireLayoutLock, SecretStoreLockError } from "../auth/SecretStoreLock.ts";
+import { acquireLayoutLocks, SecretStoreLockError } from "../auth/SecretStoreLock.ts";
 import { classifySecretStoreLayout, resolveStateDirectory } from "../auth/secretStoreLayout.ts";
 import {
   readServiceUpdateFence,
@@ -53,43 +53,25 @@ export function readServiceLayout(stateDir: string) {
 
 export function acquireServiceLayout(
   stateDir: string,
+  directories: ReadonlyArray<string>,
   mode: "shared" | "exclusive",
-  allowAbsent = false,
 ) {
-  const resolved = resolveStateDirectory(stateDir);
-  if (resolved.status === "absent" && allowAbsent) {
-    return {
-      ok: true,
-      assertHeld: () => {
-        if (resolveStateDirectory(stateDir).status !== "absent") {
-          throw new Error("The T3 state directory appeared during preflight.");
-        }
-      },
-      release: () => undefined,
-    } as const;
-  }
-  if (resolved.status !== "directory") return { ok: false, reason: "unsafe_layout" } as const;
-
-  const canonicalStateDir = resolved.canonicalStateDir;
-  const initial = classifySecretStoreLayout(canonicalStateDir).status;
-  if (initial !== "legacy") return { ok: false, reason: initial } as const;
-
+  const classify = (dirs: ReadonlyArray<string>) =>
+    dirs.map(readServiceLayout).find((status) => status !== "legacy");
+  const initial = classify(directories);
+  if (initial !== undefined) return { ok: false, reason: initial } as const;
   try {
-    const lease = acquireLayoutLock(canonicalStateDir, {
+    const lease = acquireLayoutLocks(stateDir, directories, {
       mode,
       busyTimeoutMs: 0,
       createIfMissing: true,
     });
-    const status = classifySecretStoreLayout(lease.stateDir).status;
-    if (status !== "legacy") {
+    const status = classify(lease.directories);
+    if (status !== undefined) {
       lease.release();
       return { ok: false, reason: status } as const;
     }
-    return {
-      ok: true,
-      assertHeld: () => lease.assertHeld(stateDir),
-      release: lease.release,
-    } as const;
+    return { ok: true, assertHeld: lease.assertHeld, release: lease.release } as const;
   } catch (cause) {
     return {
       ok: false,
@@ -114,19 +96,7 @@ export function acquireLiveServiceLayout(
   databasePath: string,
   launcherBaseDir?: string,
 ) {
-  try {
-    if (hasForeignUpdateFence(stateDir, undefined, launcherBaseDir)) {
-      return { ok: false, reason: "service_update_pending" } as const;
-    }
-  } catch (cause) {
-    return cause instanceof ServiceUpdateFenceReadError
-      ? ({ ok: false, reason: cause.reason, path: cause.path } as const)
-      : ({ ok: false, reason: "database-target-unproved" } as const);
-  }
-  const logical = acquireServiceLayout(stateDir, "shared", true);
-  if (!logical.ok) return logical;
-  const assertLogical = () => {
-    logical.assertHeld();
+  const assertFenceAbsent = () => {
     if (hasForeignUpdateFence(stateDir, undefined, launcherBaseDir)) {
       throw new Error("A service update owns this database.");
     }
@@ -141,34 +111,47 @@ export function acquireLiveServiceLayout(
     }
   };
   try {
+    if (hasForeignUpdateFence(stateDir, undefined, launcherBaseDir)) {
+      return { ok: false, reason: "service_update_pending" } as const;
+    }
+    const resolved = resolveStateDirectory(stateDir);
     const databaseDirectory = resolveDatabaseDirectory();
-    if (databaseDirectory === undefined || databaseDirectory === NodeFS.realpathSync(stateDir)) {
-      return { ...logical, assertHeld: assertLogical };
+    if (resolved.status === "absent" && databaseDirectory === undefined) {
+      return {
+        ok: true,
+        assertHeld: () => {
+          if (resolveStateDirectory(stateDir).status !== "absent") {
+            throw new Error("The T3 state directory appeared during preflight.");
+          }
+          assertFenceAbsent();
+        },
+        release: () => undefined,
+      } as const;
     }
-    const physical = acquireServiceLayout(databaseDirectory, "shared");
-    if (!physical.ok) {
-      logical.release();
-      return physical;
+    if (resolved.status !== "directory") {
+      return { ok: false, reason: "unsafe_layout" } as const;
     }
+    const canonical = resolved.canonicalStateDir;
+    const physical = databaseDirectory ?? canonical;
+    const layout = acquireServiceLayout(
+      stateDir,
+      canonical === physical ? [canonical] : [canonical, physical],
+      "shared",
+    );
+    if (!layout.ok) return layout;
     return {
-      ok: true,
+      ...layout,
       assertHeld: () => {
-        assertLogical();
-        physical.assertHeld();
-        if (resolveDatabaseDirectory() !== databaseDirectory) {
+        layout.assertHeld();
+        assertFenceAbsent();
+        if ((resolveDatabaseDirectory() ?? canonical) !== physical) {
           throw new Error("The physical database directory changed.");
         }
       },
-      release: () => {
-        try {
-          physical.release();
-        } finally {
-          logical.release();
-        }
-      },
     } as const;
-  } catch {
-    logical.release();
-    return { ok: false, reason: "database-target-unproved" } as const;
+  } catch (cause) {
+    return cause instanceof ServiceUpdateFenceReadError
+      ? ({ ok: false, reason: cause.reason, path: cause.path } as const)
+      : ({ ok: false, reason: "database-target-unproved" } as const);
   }
 }

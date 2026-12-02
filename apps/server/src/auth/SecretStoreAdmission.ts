@@ -15,9 +15,8 @@ import {
 } from "../cloud/serviceUpdateFence.ts";
 import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import {
-  acquireLayoutLock,
+  acquireLayoutLocks,
   SecretStoreLockError,
-  type LayoutLockLease,
   type LayoutLockMode,
 } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout, probeStateDirectoryStatus } from "./secretStoreLayout.ts";
@@ -223,44 +222,37 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
       input.stateDir,
       input.trialUpdateId,
     );
-    const acquire = (directory: string) =>
-      Effect.acquireRelease(
-        Effect.try({
-          try: () => acquireLayoutLock(directory, input),
-          catch: (cause) => mapLockError(cause, input.baseDir, directory),
-        }),
-        (lease) => Effect.sync(lease.release),
-      );
-    const logical = yield* acquire(input.stateDir);
-    const leases: LayoutLockLease[] = [logical];
-    for (const directory of directories) {
-      if (directory !== logical.stateDir) leases.push(yield* acquire(directory));
-    }
+    const lease = yield* Effect.acquireRelease(
+      Effect.try({
+        try: () => acquireLayoutLocks(input.stateDir, directories, input),
+        catch: (cause) => mapLockError(cause, input.baseDir, input.stateDir),
+      }),
+      (lease) => Effect.sync(lease.release),
+    );
     const checked = yield* checkServiceUpdateAdmission(
       input.baseDir,
       input.stateDir,
       input.trialUpdateId,
     );
     const assertHeld = (stateDir: string) => {
-      logical.assertHeld(stateDir);
+      lease.assertHeld(stateDir);
       if (checked.join("\0") !== serviceDatabaseDirectories(stateDir).join("\0")) {
         throw new Error("The physical database directory changed.");
       }
-      for (const lease of leases) lease.assertHeld(lease.stateDir);
     };
-    if (checked.some((directory) => !leases.some((lease) => lease.stateDir === directory))) {
+    if (checked.join("\0") !== lease.directories.join("\0")) {
       return yield* new SecretStoreAdmissionError({
         reason: "unsafe_layout",
         baseDir: input.baseDir,
         stateDir: input.stateDir,
       });
     }
-    for (const lease of leases) yield* checkLegacyClassification(input.baseDir, lease.stateDir);
+    for (const directory of checked) yield* checkLegacyClassification(input.baseDir, directory);
 
     return {
       baseDir: input.baseDir,
-      stateDir: logical.stateDir,
-      mode: logical.mode,
+      stateDir: lease.stateDir,
+      mode: lease.mode,
       assertHeld,
     } satisfies SecretStoreLayoutLeaseWitness;
   },

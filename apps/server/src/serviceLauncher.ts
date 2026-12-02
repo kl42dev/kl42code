@@ -976,10 +976,10 @@ async function admitServiceDatabase(
   const databaseDir = NodePath.dirname(target.location.databasePath);
   const directories = [...new Set([target.location.stateDir, databaseDir])].sort();
   const owners: Array<{ readonly close: () => void }> = [];
-  const leases: Array<Extract<ServiceDatabaseAdmission, { readonly ok: true }>> = [];
+  let releaseLayout: (() => void) | undefined;
   const release = () => {
     try {
-      for (const lease of leases.toReversed()) lease.release();
+      releaseLayout?.();
     } finally {
       for (const owner of owners.toReversed()) owner.close();
     }
@@ -1003,16 +1003,11 @@ async function admitServiceDatabase(
         if (await hasLiveLegacyRuntimeOwner(directory)) return refuse("home-owned");
       }
     }
-    for (const directory of directories) {
-      const lease = acquireServiceLayout(
-        directory === target.location.stateDir ? statePath : directory,
-        mode,
-      );
-      if (!lease.ok) return refuse(lease.reason);
-      leases.push(lease);
-    }
+    const lease = acquireServiceLayout(statePath, directories, mode);
+    if (!lease.ok) return refuse(lease.reason);
+    releaseLayout = lease.release;
     const assertHeld = (imageIdentity = target.imageIdentity, restored = false) => {
-      for (const lease of leases) lease.assertHeld();
+      lease.assertHeld();
       const current = inspectServiceDatabase(baseDir, target.logicalPath);
       const fileIdentity = restored ? current.fileIdentity : target.fileIdentity;
       if (
