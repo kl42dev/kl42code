@@ -770,4 +770,156 @@ describe("skillSetup", () => {
         }
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "verifies exact Claude parent and alias spelling in shared live and startup observation (R-64)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+        const destination = { kind: "registered", projectId: PRIMARY_PROJECT_ID } as const;
+
+        // Probe volume case-sensitivity using a fixture directory.
+        const probeFixture = yield* makeSetupHarness({ initGit: true });
+        NodeFS.mkdirSync(probeFixture.path.join(probeFixture.repository, ".claude"));
+        const caseInsensitive = NodeFS.existsSync(
+          probeFixture.path.join(probeFixture.repository, ".CLAUDE"),
+        );
+        if (!caseInsensitive) return;
+
+        // 1. Case-only rename of .claude/skills -> .claude/Skills after createSetupClaudeAlias returns:
+        //    both live settlement and startup recovery must keep repair-required with step 0 pending and claim retained.
+        for (const failFinish of [false, true]) {
+          let repository = "";
+          const aliasFixture = yield* makeSetupHarness({
+            initGit: true,
+            wrapWorker: (base) => ({
+              ...base,
+              createSetupClaudeAlias: (...args) =>
+                Effect.tap(base.createSetupClaudeAlias(...args), () =>
+                  Effect.sync(() => {
+                    NodeFS.renameSync(
+                      `${repository}/.claude/skills`,
+                      `${repository}/.claude/Skills`,
+                    );
+                  }),
+                ),
+            }),
+            wrapJournal: (base) => ({
+              ...base,
+              finish: (opId, status, details) =>
+                failFinish
+                  ? Effect.fail(makeSqlFailure("exit before finish"))
+                  : base.finish(opId, status, details),
+            }),
+          });
+          repository = aliasFixture.repository;
+          NodeFS.mkdirSync(`${repository}/.agents/skills`, { recursive: true });
+          NodeFS.mkdirSync(`${repository}/.claude`);
+
+          const input = {
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            destination,
+            includeClaudeAlias: true,
+          };
+          const preview = yield* aliasFixture.setup.previewSetup(input);
+          assert.strictEqual(preview.status, "ready");
+          if (preview.status !== "ready") return;
+          assert.deepStrictEqual(preview.steps, ["create-claude-skills"]);
+
+          const requestId = SkillOperationRequestId.make("req-r64-alias-spelling");
+          const applyExit = yield* Effect.exit(
+            aliasFixture.setup.applySetup({
+              ...input,
+              reviewId: preview.reviewId,
+              requestId,
+            }),
+          );
+
+          let reader = aliasFixture;
+          if (failFinish) {
+            assert.isTrue(Exit.isFailure(applyExit));
+            reader = yield* makeSetupHarness({
+              root: aliasFixture.root,
+              home: aliasFixture.home,
+              repository,
+              dbPath: aliasFixture.dbPath,
+              baseDir: aliasFixture.baseDir,
+              skipStart: true,
+            });
+            const startup = yield* reader.startup.classifyOnStart();
+            assert.deepStrictEqual(
+              startup.outcomes.map((item) => item.status),
+              ["repair-required"],
+            );
+          } else {
+            assert.isTrue(Exit.isSuccess(applyExit));
+          }
+
+          assert.deepStrictEqual(NodeFS.readdirSync(`${repository}/.claude`), ["Skills"]);
+          assert.deepStrictEqual(yield* reader.setup.previewSetup(input), {
+            status: "refused",
+            reason: "claude-entry-conflict",
+          });
+          const operation = yield* reader.journal.findByRequest(PRIMARY_SESSION_ID, requestId);
+          const claims = yield* reader.sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims
+            WHERE op_id = ${operation?.opId ?? ""}
+          `;
+          assert.deepStrictEqual(
+            [operation?.status, operation?.steps[0]?.state, claims[0]?.count],
+            ["repair-required", "pending", 2],
+            failFinish ? "alias spelling startup recovery" : "alias spelling live settlement",
+          );
+        }
+
+        // 2. Case-only rename of .claude -> .CLAUDE after createSetupClaudeParent returns (child skills still absent):
+        //    observer still rejects wrong parent spelling without scanning siblings.
+        let parentRepository = "";
+        const parentFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapWorker: (base) => ({
+            ...base,
+            createSetupClaudeParent: (...args) =>
+              Effect.tap(base.createSetupClaudeParent(...args), () =>
+                Effect.sync(() => {
+                  NodeFS.renameSync(`${parentRepository}/.claude`, `${parentRepository}/.CLAUDE`);
+                }),
+              ),
+          }),
+        });
+        parentRepository = parentFixture.repository;
+        NodeFS.mkdirSync(`${parentRepository}/.agents/skills`, { recursive: true });
+        const parentInput = {
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          destination,
+          includeClaudeAlias: true,
+        };
+        const parentPreview = yield* parentFixture.setup.previewSetup(parentInput);
+        assert.strictEqual(parentPreview.status, "ready");
+        if (parentPreview.status !== "ready") return;
+        assert.deepStrictEqual(parentPreview.steps, ["create-claude", "create-claude-skills"]);
+
+        const parentApplied = yield* parentFixture.setup.applySetup({
+          ...parentInput,
+          reviewId: parentPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r64-parent-spelling"),
+        });
+        const parentClaims = yield* parentFixture.sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM skill_operation_claims
+          WHERE op_id = ${parentApplied.operation.opId}
+        `;
+        assert.deepStrictEqual(
+          [
+            parentApplied.operation.status,
+            parentApplied.operation.steps[0]?.state,
+            parentApplied.operation.steps[1]?.state,
+            parentClaims[0]?.count,
+          ],
+          ["repair-required", "pending", "pending", 2],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

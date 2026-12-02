@@ -918,9 +918,27 @@ export function createSetupObserver(
         if (Result.isFailure(observed)) {
           return null;
         }
+        const observation = observed.success;
+        if (includeClaude && observation.claude.kind === "directory") {
+          const claudeAliasIdentity =
+            observation.claudeSkills.kind !== "absent" &&
+            observation.claudeSkills.kind !== "unexpected"
+              ? observation.claudeSkills.identity
+              : null;
+          const spelling = yield* Effect.result(
+            target.proveSetupClaudeSpelling({
+              boundary: proof.boundary,
+              claudeParentIdentity: observation.claude.identity,
+              claudeAliasIdentity,
+            }),
+          );
+          if (Result.isFailure(spelling)) {
+            return null;
+          }
+        }
         return plan.mode === "forward"
-          ? observeForwardSetupSteps(operation, plan, observed.success)
-          : observeUndoSetupSteps(operation, plan, observed.success);
+          ? observeForwardSetupSteps(operation, plan, observation)
+          : observeUndoSetupSteps(operation, plan, observation);
       },
     ),
 

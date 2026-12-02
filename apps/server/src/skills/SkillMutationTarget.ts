@@ -210,6 +210,12 @@ export type SetupRecoveryLocator =
       readonly targetIdentity: SkillOperationTargetIdentity;
     };
 
+export type SetupClaudeSpellingCheck = {
+  readonly boundary: Directory;
+  readonly claudeParentIdentity: Identity;
+  readonly claudeAliasIdentity: Identity | null;
+};
+
 /** @public Consumed by S2-C when the operation handlers land. */
 export class SkillMutationTarget extends Context.Service<
   SkillMutationTarget,
@@ -232,6 +238,9 @@ export class SkillMutationTarget extends Context.Service<
     readonly proveSetupRecovery: (
       locator: SetupRecoveryLocator,
     ) => Effect.Effect<ProvedSetupParents, SkillMutationTargetError>;
+    readonly proveSetupClaudeSpelling: (
+      input: SetupClaudeSpellingCheck,
+    ) => Effect.Effect<void, SkillMutationTargetError>;
     /** Lower source proof invoked by SkillMutationSource with a binding read from SkillInventory. */
     readonly proveSourceBinding: (
       session: SkillMutationSession,
@@ -976,11 +985,53 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const proveSetupClaudeSpelling: SkillMutationTarget["Service"]["proveSetupClaudeSpelling"] =
+    Effect.fn("SkillMutationTarget.proveSetupClaudeSpelling")(function* (input) {
+      const boundaryStat = yield* lstat(input.boundary.path);
+      if (
+        boundaryStat?.type !== "Directory" ||
+        !sameIdentity(input.boundary.identity, yield* identity(boundaryStat))
+      ) {
+        return yield* refuse("changed");
+      }
+      const claudePath = path.join(input.boundary.path, ".claude");
+      const canonicalParent = yield* realPath(claudePath);
+      if (
+        path.dirname(canonicalParent) !== input.boundary.path ||
+        path.basename(canonicalParent) !== ".claude"
+      ) {
+        return yield* refuse("changed");
+      }
+      const canonicalParentStat = yield* lstat(canonicalParent);
+      if (
+        canonicalParentStat?.type !== "Directory" ||
+        !sameIdentity(input.claudeParentIdentity, yield* identity(canonicalParentStat))
+      ) {
+        return yield* refuse("changed");
+      }
+      if (input.claudeAliasIdentity !== null) {
+        const parentEntries = yield* fs
+          .readDirectory(canonicalParent)
+          .pipe(Effect.mapError(() => refuse("changed")));
+        if (!parentEntries.includes("skills")) {
+          return yield* refuse("changed");
+        }
+        const aliasStat = yield* lstat(path.join(canonicalParent, "skills"));
+        if (
+          aliasStat === null ||
+          !sameIdentity(input.claudeAliasIdentity, yield* identity(aliasStat))
+        ) {
+          return yield* refuse("changed");
+        }
+      }
+    });
+
   return SkillMutationTarget.of({
     proveDestination,
     proveSetupParents,
     proveSetup,
     proveSetupRecovery,
+    proveSetupClaudeSpelling,
     proveSourceBinding,
     sameTarget,
   });

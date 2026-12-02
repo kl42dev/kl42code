@@ -12,7 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
 import { sha256Digest } from "../library/libraryRevision.ts";
-import type * as Target from "./SkillMutationTarget.ts";
+import * as Target from "./SkillMutationTarget.ts";
 import type * as Tree from "./SkillMutationTree.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import type * as Journal from "./SkillOperationJournal.ts";
@@ -931,5 +931,81 @@ describe("skillSetupRecovery", () => {
           );
         }
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "leaves an inconclusive Claude spelling check in repair and skips alias spelling when the child is absent (R-64)",
+    () =>
+      Effect.gen(function* () {
+        const spellingCalls: Array<Target.SetupClaudeSpellingCheck> = [];
+        let failSpelling = false;
+        const fakeProof: Target.ProvedSetupParents = {
+          boundary: { path: "/fake-repo", identity: { dev: 1n, ino: 100n } },
+          parents: [null, null],
+          targetIdentity: SkillOperationTargetIdentity.make("skill:v1:synthetic-target"),
+        };
+        const fakeTarget = {
+          proveSetupClaudeSpelling: (input: Target.SetupClaudeSpellingCheck) => {
+            spellingCalls.push(input);
+            return failSpelling
+              ? Effect.fail(new Target.SkillMutationTargetError({ reason: "unreadable" }))
+              : Effect.void;
+          },
+        } as unknown as Target.SkillMutationTarget["Service"];
+
+        let observation = makeObservation({
+          agents: dirObservation(AGENTS_ID, false),
+          agentsSkills: dirObservation(AGENTS_SKILLS_ID),
+          claude: dirObservation(CLAUDE_ID),
+        });
+        const fakeWorker = {
+          observeSetup: () => Effect.succeed(observation),
+        } as unknown as Worker.SkillMutationWorker["Service"];
+
+        const observer = createSetupObserver(fakeTarget, fakeWorker);
+
+        // 1. Present .claude with absent skills -> passes claudeAliasIdentity: null (no directory scan) and succeeds.
+        const absentChildObserved = yield* observer.observeSteps(
+          makeSyntheticForwardOperation(3),
+          [fakeProof],
+          FORWARD_PLAN,
+        );
+        assert.isNotNull(absentChildObserved);
+        assert.lengthOf(spellingCalls, 1);
+        assert.deepStrictEqual(spellingCalls[0], {
+          boundary: fakeProof.boundary,
+          claudeParentIdentity: { dev: 1n, ino: 103n },
+          claudeAliasIdentity: null,
+        });
+
+        // 2. Present .claude with present skills -> passes both parent and alias identities.
+        observation = makeObservation({
+          agents: dirObservation(AGENTS_ID, false),
+          agentsSkills: dirObservation(AGENTS_SKILLS_ID),
+          claude: dirObservation(CLAUDE_ID, false),
+          claudeSkills: {
+            kind: "link",
+            identity: { dev: 1n, ino: 104n },
+            target: SKILL_SETUP_CLAUDE_ALIAS_TARGET,
+          },
+        });
+        const presentAliasObserved = yield* observer.observeSteps(
+          makeSyntheticForwardOperation(4),
+          [fakeProof],
+          FORWARD_PLAN,
+        );
+        assert.isNotNull(presentAliasObserved);
+        assert.lengthOf(spellingCalls, 2);
+        assert.deepStrictEqual(spellingCalls[1]?.claudeAliasIdentity, { dev: 1n, ino: 104n });
+
+        // 3. Inconclusive spelling check -> observer returns null (leaves operation in repair-required).
+        failSpelling = true;
+        const inconclusiveObserved = yield* observer.observeSteps(
+          makeSyntheticForwardOperation(4),
+          [fakeProof],
+          FORWARD_PLAN,
+        );
+        assert.isNull(inconclusiveObserved);
+      }),
   );
 });

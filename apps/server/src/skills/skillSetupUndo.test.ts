@@ -763,11 +763,88 @@ describe("skillSetupUndo", () => {
           reviewId: lateUndoPreview.reviewId,
           requestId: SkillOperationRequestId.make("req-case-variant-late-undo"),
         });
-        assert.strictEqual(lateUndoResult.operation.status, "conflict");
+        // Under R-63 + R-64, renaming .claude/skills -> .claude/Skills on a case-insensitive host drifts the reviewed exact-spelling preimage into repair-required; on a case-sensitive host exact .claude/skills stays intact and settles conflict.
+        assert.strictEqual(
+          lateUndoResult.operation.status,
+          caseInsensitive ? "repair-required" : "conflict",
+        );
         assert.strictEqual(lateUndoResult.operation.finishDetails?.reason, "alias-tracked-in-git");
         assert.strictEqual(
           NodeFS.readlinkSync(
             lateUndoFixture.path.join(lateUndoFixture.repository, ".claude", "Skills"),
+          ),
+          "../.agents/skills",
+        );
+
+        // 3. Staging .claude/Skills in the index only while leaving exact lowercase .claude/skills intact on disk settles conflict on both case-insensitive and case-sensitive hosts.
+        let indexOnlyRepoPath = "";
+        let stagedIndexOnly = false;
+        const indexOnlyFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapJournal: (base) => ({
+            ...base,
+            reserve: (input, admission) =>
+              Effect.tap(base.reserve(input, admission), () =>
+                Effect.sync(() => {
+                  if (admission?.related?.purpose === "undo" && !stagedIndexOnly) {
+                    stagedIndexOnly = true;
+                    runFixtureGit(indexOnlyRepoPath, "add", "--", ".claude/skills");
+                    const stagedLine = runFixtureGit(
+                      indexOnlyRepoPath,
+                      "ls-files",
+                      "-s",
+                      "--",
+                      ".claude/skills",
+                    );
+                    const blobSha = stagedLine.split(/\s+/u)[1]!;
+                    runFixtureGit(
+                      indexOnlyRepoPath,
+                      "rm",
+                      "--cached",
+                      "-q",
+                      "--",
+                      ".claude/skills",
+                    );
+                    runFixtureGit(
+                      indexOnlyRepoPath,
+                      "update-index",
+                      "--add",
+                      "--cacheinfo",
+                      `120000,${blobSha},.claude/Skills`,
+                    );
+                  }
+                }),
+              ),
+          }),
+        });
+        indexOnlyRepoPath = indexOnlyFixture.repository;
+        NodeFS.mkdirSync(indexOnlyFixture.path.join(indexOnlyFixture.repository, ".claude"));
+        const { applied: indexOnlySetup } = yield* applyFreshSetup(indexOnlyFixture, {
+          session,
+          destination: registeredDestination,
+          includeClaudeAlias: true,
+          requestId: "req-case-variant-index-only-setup",
+        });
+
+        const indexOnlyPreview = yield* indexOnlyFixture.setup.previewUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: indexOnlySetup.operation.opId,
+        });
+        assert.strictEqual(indexOnlyPreview.status, "ready");
+        if (indexOnlyPreview.status !== "ready") return;
+
+        const indexOnlyUndo = yield* indexOnlyFixture.setup.applyUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: indexOnlyPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-case-variant-index-only-undo"),
+        });
+        assert.strictEqual(indexOnlyUndo.operation.status, "conflict");
+        assert.strictEqual(indexOnlyUndo.operation.finishDetails?.reason, "alias-tracked-in-git");
+        assert.strictEqual(
+          NodeFS.readlinkSync(
+            indexOnlyFixture.path.join(indexOnlyFixture.repository, ".claude", "skills"),
           ),
           "../.agents/skills",
         );
