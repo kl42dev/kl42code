@@ -8,6 +8,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { describe, expect, it } from "@effect/vitest";
 import type * as PgClient from "@effect/sql-pg/PgClient";
 import * as Effect from "effect/Effect";
@@ -25,6 +26,80 @@ import {
   migrateBeforeTeams,
   migrateThrough,
 } from "./testDatabase.ts";
+
+it.effect.each([
+  { mode: "verify-full", files: "explicit", tls: true, chainOnly: false },
+  { mode: "verify-ca", files: "explicit", tls: true, chainOnly: true },
+  { mode: "verify-full", files: "system", tls: true, chainOnly: false },
+  { mode: "verify-ca", files: "system", tls: true, chainOnly: true },
+  { mode: "prefer", files: "explicit", tls: true, chainOnly: false },
+  { mode: "allow", files: "explicit", tls: true, chainOnly: false },
+  { mode: "disable", files: "explicit", tls: false, chainOnly: false },
+  { mode: "verify-full", files: "none", tls: false, chainOnly: false },
+  { mode: "verify-ca", files: "none", tls: false, chainOnly: false },
+  { mode: "prefer", files: "none", tls: false, chainOnly: false },
+] as const)(
+  "builds client options lazily with sslmode=$mode and $files TLS files",
+  ({ mode, files, tls, chainOnly }) =>
+    Effect.gen(function* () {
+      const filesystem = yield* FileSystem.FileSystem;
+      const directory = yield* filesystem.makeTempDirectoryScoped();
+      const url = new URL("postgresql://fixture@127.0.0.1:1/fixture");
+      url.searchParams.set("sslmode", mode);
+      const contents = {
+        sslrootcert: "ca-fixture",
+        sslcert: "cert-fixture",
+        sslkey: "key-fixture",
+      };
+      if (files === "system") url.searchParams.set("sslrootcert", "system");
+      if (files === "explicit") {
+        for (const [option, value] of Object.entries(contents)) {
+          const path = NodePath.join(directory, option);
+          yield* filesystem.writeFileString(path, value);
+          url.searchParams.set(option, path);
+        }
+      }
+      const { $client } = yield* RelayDb.RelayDb.pipe(
+        Effect.provide(Database.layer(Redacted.make(url.href))),
+      );
+      const options = $client.config.ssl;
+      if (!tls) {
+        expect(options).toBeUndefined();
+        return;
+      }
+      expect(typeof options).toBe("object");
+      if (typeof options !== "object") return;
+      expect(options.ca === (files === "system" ? undefined : contents.sslrootcert)).toBe(true);
+      expect(options.cert === (files === "system" ? undefined : contents.sslcert)).toBe(true);
+      expect(options.key === (files === "system" ? undefined : contents.sslkey)).toBe(true);
+      expect(options.rejectUnauthorized).not.toBe(false);
+      if (chainOnly) {
+        expect(options.checkServerIdentity?.("fixture", {} as never)).toBeUndefined();
+        expect(options.checkServerIdentity).toBeTypeOf("function");
+      } else {
+        expect(options.checkServerIdentity).toBeUndefined();
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
+);
+
+it.effect("names an unreadable TLS option without exposing the configured path", () =>
+  Effect.gen(function* () {
+    const filesystem = yield* FileSystem.FileSystem;
+    const directory = yield* filesystem.makeTempDirectoryScoped();
+    const path = NodePath.join(directory, "absent-ca");
+    const url = new URL("postgresql://fixture@127.0.0.1/fixture?sslmode=verify-full");
+    url.searchParams.set("sslrootcert", path);
+    const result = yield* RelayDb.RelayDb.pipe(
+      Effect.provide(Database.layer(Redacted.make(url.href))),
+      Effect.result,
+    );
+    expect(result._tag).toBe("Failure");
+    if (result._tag === "Failure") {
+      expect(result.failure.message).toBe("Could not read the PostgreSQL sslrootcert file.");
+      expect(result.failure.message.includes(path)).toBe(false);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
+);
 
 const teamId = "00000000-0000-4000-a000-000000000010";
 const previousVaultMigration = "20261124133716_ws_connect_display_name";
@@ -829,6 +904,22 @@ if (nativePostgresPort !== undefined) {
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
+  it.live("keeps a decoy database untouched when a maintenance child has the wrong target", () =>
+    Effect.gen(function* () {
+      const { sql, run, owner } = yield* nativeRelay();
+      for (const command of ["migrate", "restore-fence"]) {
+        expectRefused(
+          run([command, "--quarantine-database", "expected_quarantine"], owner),
+          "connected to a different database",
+        );
+        expect(yield* sql`SELECT to_regnamespace('drizzle') IS NULL AS untouched`).toEqual([
+          { untouched: true },
+        ]);
+      }
+      expect(run(["restore-fence"], owner).status).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
   it.live("backs up with the serving login and verifies the archive offline", () =>
     Effect.gen(function* () {
       const { sql, group, role, directory, environment } = yield* nativeRelay();
@@ -861,7 +952,7 @@ if (nativePostgresPort !== undefined) {
           cwd: relayRoot,
           env: {
             ...offlineEnvironment,
-            WS_CONNECT_DATABASE_URL: databaseUrl,
+            WS_CONNECT_BACKUP_DATABASE_URL: databaseUrl,
             WS_CONNECT_TEAM_HOST_ISSUER: "https://relay.example.test",
             WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: signer,
           },

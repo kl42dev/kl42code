@@ -28,3 +28,8 @@ export const appendInstallationEvent = Effect.fn("wsConnect.vaultAudit.appendIns
     yield* db.insert(wsVaultAuditEvents).values({ ...event, visibility: "installation" });
   },
 );
+
+export const appendRecoveryFence = appendInstallationEvent({
+  action: "recovery_fence",
+  operatorLabel: "ws-connect-backup",
+});

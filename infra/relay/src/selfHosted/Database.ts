@@ -1,3 +1,4 @@
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as PgClient from "@effect/sql-pg/PgClient";
 import * as PgDrizzle from "drizzle-orm/effect-postgres";
 import { migrate as drizzleMigrate } from "drizzle-orm/effect-postgres/migrator";
@@ -6,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import type * as Redacted from "effect/Redacted";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import * as RelayDb from "../db.ts";
@@ -20,22 +21,12 @@ export const layerFromClient = Layer.effect(
   }),
 );
 
-export const layer = (url: Redacted.Redacted<string>) =>
+export const layer = (url: Redacted.Redacted<string>, maxConnections = 10) =>
   layerFromClient.pipe(
     Layer.provide(
-      PgClient.layer({
-        url,
-        applicationName: "ws-connect",
-        maxConnections: 10,
-        acquireTimeout: "5 seconds",
-        connectTimeout: "5 seconds",
-        startupParameters: {
-          search_path: "public",
-          default_transaction_isolation: "read committed",
-          statement_timeout: "30s",
-          idle_in_transaction_session_timeout: "30s",
-        },
-      }),
+      PgClient.layerFrom(makePostgresClient(url, maxConnections)).pipe(
+        Layer.provide(NodeFileSystem.layer),
+      ),
     ),
   );
 
@@ -78,6 +69,8 @@ export class DatabasePreflightError extends Schema.TaggedError<DatabasePreflight
   "DatabasePreflightError",
   { message: Schema.String },
 ) {}
+
+export const isDatabasePreflightError = Schema.is(DatabasePreflightError);
 
 const migrationFilesError = new DatabasePreflightError({
   message: "WS Connect relay migration files do not match this build.",
@@ -180,6 +173,224 @@ export const assertMaintenanceOwner = Effect.fn("wsConnect.database.assertMainte
         message: "Run the relay migration as the non-superuser maintenance database owner.",
       });
     }
+  },
+);
+
+export interface DatabaseTarget {
+  readonly database: string;
+  readonly role: string;
+}
+
+const clientUrlOptions = new Set([
+  "sslmode",
+  "sslrootcert",
+  "sslcert",
+  "sslkey",
+  "connect_timeout",
+]);
+const sslModes = new Set(["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]);
+
+export function parseDatabaseConnection(raw: string, liveComparison = false) {
+  const invalid = new DatabasePreflightError({
+    message: "Use an explicit PostgreSQL URL with a host, database and username.",
+  });
+  const url = URL.parse(raw);
+  if (!url || !["postgres:", "postgresql:"].includes(url.protocol) || url.hash) throw invalid;
+
+  try {
+    const options = new Map<string, string>();
+    for (const [name, value] of url.searchParams) {
+      if (!liveComparison && (!clientUrlOptions.has(name) || options.has(name))) {
+        throw new DatabasePreflightError({
+          message:
+            "The PostgreSQL URL contains a target override or unsupported connection option.",
+        });
+      }
+      if (value.includes("\0")) throw invalid;
+      options.set(name, value);
+    }
+    const host =
+      (liveComparison ? options.get("host") : undefined) ??
+      decodeURIComponent(url.hostname.replace(/^\[|\]$/gu, ""));
+    const portText = (liveComparison ? options.get("port") : undefined) ?? (url.port || "5432");
+    const port = Number(portText);
+    const database =
+      (liveComparison ? options.get("dbname") : undefined) ??
+      decodeURIComponent(url.pathname.slice(1));
+    const role =
+      (liveComparison ? options.get("user") : undefined) ?? decodeURIComponent(url.username);
+    const password = decodeURIComponent(url.password);
+    if (
+      !host ||
+      host.includes(",") ||
+      !database ||
+      !role ||
+      [host, database, role, password].some((value) => value.includes("\0")) ||
+      !/^\d+$/u.test(portText) ||
+      port < 1 ||
+      port > 65535
+    ) {
+      throw invalid;
+    }
+    const sslmode = options.get("sslmode") ?? "prefer";
+    const timeout = options.get("connect_timeout") ?? "5";
+    if (!liveComparison && (!sslModes.has(sslmode) || !/^[1-9]\d{0,8}$/u.test(timeout))) {
+      throw invalid;
+    }
+    return { raw, host, port, database, role, password, sslmode, timeout, options };
+  } catch (error) {
+    throw isDatabasePreflightError(error) ? error : invalid;
+  }
+}
+
+const readTlsFile = Effect.fn("wsConnect.database.readTlsFile")(function* (
+  options: ReadonlyMap<string, string>,
+  option: "sslrootcert" | "sslcert" | "sslkey",
+) {
+  const path = options.get(option);
+  if (path === undefined) return undefined;
+  const filesystem = yield* FileSystem.FileSystem;
+  return yield* filesystem.readFileString(path).pipe(
+    Effect.mapError(
+      () =>
+        new DatabasePreflightError({
+          message: `Could not read the PostgreSQL ${option} file.`,
+        }),
+    ),
+  );
+});
+
+const makePostgresClient = Effect.fn("wsConnect.database.makePostgresClient")(function* (
+  url: Redacted.Redacted<string>,
+  maxConnections: number,
+) {
+  const { options, sslmode } = yield* Effect.try({
+    try: () => parseDatabaseConnection(Redacted.value(url), true),
+    catch: (error) =>
+      isDatabasePreflightError(error)
+        ? error
+        : new DatabasePreflightError({
+            message: "Use an explicit PostgreSQL URL with a host, database and username.",
+          }),
+  });
+  const configuration = {
+    url,
+    applicationName: "ws-connect",
+    maxConnections,
+    acquireTimeout: "5 seconds",
+    connectTimeout: "5 seconds",
+    startupParameters: {
+      search_path: "public",
+      default_transaction_isolation: "read committed",
+      statement_timeout: "30s",
+      idle_in_transaction_session_timeout: "30s",
+    },
+  } satisfies PgClient.PgPoolConfig;
+  if (
+    sslmode === "disable" ||
+    !["sslrootcert", "sslcert", "sslkey"].some((option) => options.has(option))
+  ) {
+    return yield* PgClient.make(configuration);
+  }
+  const ca =
+    options.get("sslrootcert") === "system"
+      ? undefined
+      : yield* readTlsFile(options, "sslrootcert");
+  const cert = yield* readTlsFile(options, "sslcert");
+  const key = yield* readTlsFile(options, "sslkey");
+  return yield* PgClient.make({
+    ...configuration,
+    ssl: {
+      ca,
+      cert,
+      key,
+      ...(sslmode === "verify-ca" ? { checkServerIdentity: () => undefined } : {}),
+    },
+  });
+});
+
+export interface QuarantineProof extends DatabaseTarget {
+  readonly maintenanceOwner: boolean;
+  readonly ownsOtherDatabase: boolean;
+  readonly publicConnect: boolean;
+  readonly otherLoginConnect: boolean;
+  readonly otherConnections: boolean;
+  readonly empty: boolean;
+}
+
+export const quarantineProofSql = `
+  SELECT database.datname AS database, current_user AS role,
+    session_user = current_user AND NOT login.rolsuper AND login.oid = database.datdba
+      AS "maintenanceOwner",
+    EXISTS (
+      SELECT 1 FROM pg_catalog.pg_database AS other
+      WHERE other.oid <> database.oid
+        AND (other.datdba = login.oid OR pg_catalog.pg_has_role(login.oid, other.datdba, 'MEMBER'))
+    ) AS "ownsOtherDatabase",
+    EXISTS (
+      SELECT 1 FROM pg_catalog.aclexplode(
+        COALESCE(database.datacl, pg_catalog.acldefault('d', database.datdba))
+      )
+      WHERE grantee = 0 AND privilege_type = 'CONNECT'
+    ) AS "publicConnect",
+    EXISTS (
+      SELECT 1 FROM pg_catalog.pg_roles AS other
+      WHERE other.rolcanlogin AND NOT other.rolsuper AND other.oid <> login.oid
+        AND pg_catalog.has_database_privilege(other.oid, database.oid, 'CONNECT')
+    ) AS "otherLoginConnect",
+    EXISTS (
+      SELECT 1 FROM pg_catalog.pg_stat_activity
+      WHERE datid = database.oid AND pid <> pg_catalog.pg_backend_pid()
+    ) AS "otherConnections",
+    NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_namespace
+      WHERE nspname !~ '^pg_' AND nspname NOT IN ('public', 'information_schema')
+    ) AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_depend
+      WHERE refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass
+        AND refobjid = 'public'::pg_catalog.regnamespace
+    ) AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql'
+    ) AS empty
+  FROM pg_catalog.pg_database AS database
+  JOIN pg_catalog.pg_roles AS login ON login.rolname = current_user
+  WHERE database.datname = pg_catalog.current_database()
+`;
+
+export function quarantineRefusal(
+  proof: QuarantineProof | undefined,
+  target: DatabaseTarget,
+  requireEmpty = false,
+) {
+  if (proof?.database !== target.database) {
+    return "The restore child connected to a different database than the quarantine target.";
+  }
+  if (proof.role !== target.role || proof.maintenanceOwner !== true) {
+    return "Use the non-superuser maintenance owner of the quarantine database.";
+  }
+  if (proof.ownsOtherDatabase !== false) {
+    return "Use a quarantine login that owns no other database.";
+  }
+  if (proof.publicConnect !== false) {
+    return "Revoke CONNECT on the quarantine database from PUBLIC.";
+  }
+  if (proof.otherLoginConnect !== false) {
+    return "Another PostgreSQL login has effective CONNECT on the quarantine database.";
+  }
+  if (proof.otherConnections !== false) {
+    return "Another PostgreSQL connection is open to the quarantine database.";
+  }
+  if (requireEmpty && proof.empty !== true) {
+    return "The quarantine database already contains objects. Restore into an empty database.";
+  }
+}
+
+export const assertQuarantineDatabase = Effect.fn("wsConnect.database.assertQuarantineDatabase")(
+  function* (target: DatabaseTarget, requireEmpty = false) {
+    const { $client: sql } = yield* RelayDb.RelayDb;
+    const [proof] = yield* sql.unsafe<QuarantineProof>(quarantineProofSql);
+    const refusal = quarantineRefusal(proof, target, requireEmpty);
+    if (refusal) return yield* new DatabasePreflightError({ message: refusal });
   },
 );
 
@@ -291,12 +502,16 @@ export const assertServingDatabase = Effect.fn("wsConnect.database.assertServing
   },
 );
 
-const runMigrations = Effect.fn("wsConnect.database.migrate")(function* (requireOwner: boolean) {
+const runMigrations = Effect.fn("wsConnect.database.migrate")(function* (
+  requireOwner: boolean,
+  quarantine?: DatabaseTarget,
+) {
   const db = yield* RelayDb.RelayDb;
   const { directory, files } = yield* supportedMigrations();
   yield* db.$client.withTransaction(
     Effect.gen(function* () {
-      if (requireOwner) yield* assertMaintenanceOwner();
+      if (quarantine) yield* assertQuarantineDatabase(quarantine);
+      else if (requireOwner) yield* assertMaintenanceOwner();
       yield* db.$client`SET LOCAL statement_timeout = '0'`;
       yield* db.$client`SET LOCAL search_path = public`;
       yield* db.$client`SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('ws-connect:migrations', 0))`;
@@ -310,3 +525,5 @@ const runMigrations = Effect.fn("wsConnect.database.migrate")(function* (require
 // Existing isolated test databases apply the same migration transaction as their fixture owner.
 export const migrate = runMigrations(false);
 export const migrateAsOwner = runMigrations(true);
+
+export const migrateQuarantine = (target: DatabaseTarget) => runMigrations(true, target);

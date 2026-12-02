@@ -1,15 +1,37 @@
-// @effect-diagnostics nodeBuiltinImport:off -- This offline CLI helper uses Node's standard library only.
+// @effect-diagnostics nodeBuiltinImport:off -- This offline CLI bridge owns Node file and child scopes.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
+import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
+
+import {
+  isDatabasePreflightError,
+  parseDatabaseConnection,
+  quarantineProofSql,
+  quarantineRefusal,
+  vaultMigrationHash,
+  type QuarantineProof,
+} from "../src/selfHosted/Database.ts";
+import {
+  assertVaultFileTarget,
+  assertVaultStagingTarget,
+  captureVaultFileTarget,
+  isVaultKeyId,
+  publishVaultFile,
+} from "../src/selfHosted/vaultKeyFiles.ts";
 
 const relayRoot = NodeURL.fileURLToPath(new URL("../", import.meta.url));
 const issuerVariable = "WS_CONNECT_TEAM_HOST_ISSUER";
 const keyVariable = "WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE";
+const vaultKeyVariable = "WS_CONNECT_VAULT_KEY_FILE";
+const backupUrlVariable = "WS_CONNECT_BACKUP_DATABASE_URL";
+const restoreUrlVariable = "WS_CONNECT_RESTORE_DATABASE_URL";
+const liveUrlVariable = "WS_CONNECT_DATABASE_URL";
 const configVariables = [
   issuerVariable,
   "WS_CONNECT_HOST",
@@ -26,6 +48,7 @@ type RowCount = readonly [schema: string, table: string, count: string];
 interface DatabaseMetadata {
   readonly migrationHashes: ReadonlyArray<string>;
   readonly rowCounts: ReadonlyArray<RowCount>;
+  readonly vaultKeyIds?: ReadonlyArray<string>;
 }
 
 interface LegacyTeam {
@@ -39,7 +62,14 @@ interface ArchivePostgresVersions {
 }
 
 // @effect-diagnostics-next-line extendsNativeError:off -- The standalone CLI has no Effect dependency.
-class BackupError extends Error {}
+class BackupError extends Error {
+  readonly reportOnStop: boolean;
+
+  constructor(message: string, reportOnStop = false) {
+    super(message);
+    this.reportOnStop = reportOnStop;
+  }
+}
 
 function requireBackup(condition: unknown, message: string): asserts condition {
   if (!condition) throw new BackupError(message);
@@ -77,7 +107,15 @@ function configFile(env: NodeJS.ProcessEnv) {
     .flatMap((name) => {
       const value = env[name];
       if (value === undefined) return [];
-      requireBackup(!/[\r\n']/u.test(value), `${name} must be a single value without quotes.`);
+      const valid =
+        name === issuerVariable
+          ? isIssuer(value)
+          : name === "WS_CONNECT_PORT"
+            ? /^\d{1,5}$/u.test(value) && Number(value) <= 65535
+            : name === "WS_CONNECT_TRUSTED_PROXY_IP"
+              ? NodeNet.isIP(value) !== 0
+              : NodeNet.isIP(value) !== 0 || /^[\p{L}\p{N}_.-]+$/u.test(value);
+      requireBackup(valid, `Invalid public relay configuration for ${name}.`);
       return [`${name}='${value}'\n`];
     })
     .join("");
@@ -92,7 +130,11 @@ function readSigningKey(path: string) {
   try {
     const stat = NodeFS.fstatSync(fd);
     requireBackup(
-      stat.isFile() && (stat.mode & 0o077) === 0 && stat.size > 0 && stat.size <= maxKeyBytes,
+      stat.isFile() &&
+        stat.uid === process.getuid?.() &&
+        (stat.mode & 0o077) === 0 &&
+        stat.size > 0 &&
+        stat.size <= maxKeyBytes,
       "The signing key must be an owner-only regular file of at most 16 KiB.",
     );
     const key = NodeFS.readFileSync(fd);
@@ -167,7 +209,11 @@ function isLegacyTeamTable([schema, table]: RowCount) {
   return schema === "public" && table === "ws_team_host_team";
 }
 
-function databaseMetadata(migrationHashes: unknown, rowCounts: unknown): DatabaseMetadata {
+function databaseMetadata(
+  migrationHashes: unknown,
+  rowCounts: unknown,
+  inventory: unknown,
+): DatabaseMetadata {
   requireBackup(
     Array.isArray(migrationHashes) && migrationHashes.length > 0 && migrationHashes.every(isHash),
     "The backup needs a valid, nonempty Drizzle migration ledger.",
@@ -189,7 +235,21 @@ function databaseMetadata(migrationHashes: unknown, rowCounts: unknown): Databas
     new Set(rowCounts.map(rowKey)).size === rowCounts.length,
     "Duplicate table row counts.",
   );
-  return { migrationHashes, rowCounts };
+  if (!migrationHashes.includes(vaultMigrationHash)) {
+    requireBackup(
+      inventory === undefined,
+      "A pre-Vault archive cannot contain a Vault key inventory.",
+    );
+    return { migrationHashes, rowCounts };
+  }
+  requireBackup(
+    Array.isArray(inventory) &&
+      inventory.every(
+        (id, index) => isVaultKeyId(id) && (index === 0 || inventory[index - 1] < id),
+      ),
+    "The R1 backup needs a canonical, sorted and unique Vault key inventory.",
+  );
+  return { migrationHashes, rowCounts, vaultKeyIds: inventory };
 }
 
 export async function verifyBackupMembers(directory: string) {
@@ -205,13 +265,14 @@ export async function verifyBackupMembers(directory: string) {
       isRecord(manifest.sha256),
     "Invalid or unsupported backup manifest.",
   );
-  const { migrationHashes, rowCounts } = databaseMetadata(
+  const metadata = databaseMetadata(
     manifest.migrationHashes,
     manifest.rowCounts,
+    manifest.vaultKeyIds,
   );
   const postgres = archivePostgresVersions(manifest.postgres);
   requireBackup(
-    manifest.latestMigrationHash === migrationHashes.at(-1),
+    manifest.latestMigrationHash === metadata.migrationHashes.at(-1),
     "The latest migration hash does not match the ledger.",
   );
   const checksums = manifest.sha256;
@@ -242,8 +303,7 @@ export async function verifyBackupMembers(directory: string) {
     issuer: manifest.issuer,
     signingKeyThumbprint: manifest.signingKeyThumbprint,
     latestMigrationHash: manifest.latestMigrationHash,
-    migrationHashes,
-    rowCounts,
+    ...metadata,
     sha256: checksums,
     ...(postgres === undefined ? {} : { postgres }),
   };
@@ -251,79 +311,101 @@ export async function verifyBackupMembers(directory: string) {
 
 async function verifyArchive(directory: string, reportVersions = false) {
   const manifest = await verifyBackupMembers(directory);
-  const listing = await run(
-    "pg_restore",
-    ["--list", NodePath.join(directory, "database.pgdump")],
-    "Could not list the PostgreSQL dump.",
-    { ...process.env, LC_ALL: "C" },
-  );
+  const dump = NodePath.join(directory, "database.pgdump");
+  const listing = await run("pg_restore", ["--list", dump], "Could not list the PostgreSQL dump.");
+  await verifyDumpMigrations(dump, manifest.migrationHashes);
+
+  const serverVersion = /^;[ \t]+Dumped from database version: (\d+(?:\.\d+)*)/mu.exec(
+    listing,
+  )?.[1];
+  const dumpVersion = /^;[ \t]+Dumped by pg_dump version: (\d+(?:\.\d+)*)/mu.exec(listing)?.[1];
+  const serverMajor = serverVersion
+    ? Number(serverVersion.split(".")[0])
+    : manifest.postgres?.serverMajor;
+  if (manifest.postgres) {
+    requireBackup(
+      serverVersion !== undefined &&
+        serverMajor === manifest.postgres.serverMajor &&
+        Number(dumpVersion?.split(".")[0]) === manifest.postgres.pgDumpMajor,
+      "The PostgreSQL dump versions differ from the manifest.",
+    );
+  }
   if (reportVersions) {
-    const serverVersion =
-      /^;[ \t]+Dumped from database version: (\d+(?:\.\d+)*)/mu.exec(listing)?.[1] ??
-      manifest.postgres?.serverMajor;
-    const dumpVersion =
-      /^;[ \t]+Dumped by pg_dump version: (\d+(?:\.\d+)*)/mu.exec(listing)?.[1] ??
-      manifest.postgres?.pgDumpMajor;
     process.stdout.write(
       serverVersion !== undefined && dumpVersion !== undefined
         ? `Archive created from PostgreSQL ${serverVersion} with pg_dump ${dumpVersion}.\n`
         : "Archive PostgreSQL version information is unavailable.\n",
     );
+    if (manifest.vaultKeyIds !== undefined) {
+      process.stdout.write(`Vault key IDs: ${manifest.vaultKeyIds.join(", ") || "none"}.\n`);
+    }
   }
-  return manifest;
+  return { manifest, dump, serverMajor };
 }
 
-function databaseEnvironment() {
-  const message =
-    "Set WS_CONNECT_DATABASE_URL to an explicit PostgreSQL URL with a host, database and username.";
-  const url = URL.parse(process.env.WS_CONNECT_DATABASE_URL ?? "");
-  requireBackup(
-    url &&
-      (url.protocol === "postgres:" || url.protocol === "postgresql:") &&
-      url.hostname &&
-      url.username &&
-      url.pathname.length > 1 &&
-      !url.hash,
-    message,
-  );
-  const params = Object.fromEntries(url.searchParams);
-  const host = params.host ?? decodeURIComponent(url.hostname.replace(/^\[|\]$/gu, ""));
-  const port = Number(params.port ?? (url.port || "5432"));
-  const database = params.dbname ?? decodeURIComponent(url.pathname.slice(1));
-  const user = params.user ?? decodeURIComponent(url.username);
-  requireBackup(
-    host &&
-      !host.includes(",") &&
-      user &&
-      database &&
-      Number.isInteger(port) &&
-      port > 0 &&
-      port <= 65535,
-    message,
-  );
+const ordinaryEnvironmentNames = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TERM",
+  "XDG_CONFIG_HOME",
+  "XDG_RUNTIME_DIR",
+];
 
-  // The URL stays out of subprocess arguments. Inherited target settings could redirect libpq.
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(
-      ([name]) => !name.startsWith("PG") && name !== "WS_CONNECT_DATABASE_URL",
-    ),
-  );
+function ordinaryEnvironment(): NodeJS.ProcessEnv {
   return {
-    ...env,
-    PGHOST: host,
-    PGPORT: String(port),
-    PGUSER: user,
-    PGDATABASE: database,
-    PGPASSWORD: params.password ?? decodeURIComponent(url.password),
-    PGPASSFILE: params.passfile ?? process.env.PGPASSFILE,
+    ...Object.fromEntries(ordinaryEnvironmentNames.map((name) => [name, process.env[name]])),
+    LC_ALL: "C",
+  };
+}
+
+function comparisonHost(host: string) {
+  if (host.startsWith("/")) return NodePath.normalize(host);
+  const authority = host.includes(":") ? `[${host}]` : host;
+  const normalized = (URL.parse(`http://${authority}`)?.hostname ?? host)
+    .toLowerCase()
+    .replace(/\.$/u, "");
+  return normalized === "localhost" || normalized === "[::1]" || normalized === "127.0.0.1"
+    ? "loopback"
+    : normalized;
+}
+
+function databaseTarget(operation: "backup" | "restore") {
+  const variable = operation === "backup" ? backupUrlVariable : restoreUrlVariable;
+  const raw = process.env[variable];
+  requireBackup(raw, `Set ${variable} to an explicit PostgreSQL URL.`);
+  const target = parseDatabaseConnection(raw);
+  if (operation === "restore" && process.env[liveUrlVariable]) {
+    const live = parseDatabaseConnection(process.env[liveUrlVariable], true);
+    requireBackup(
+      raw !== live.raw &&
+        (target.database !== live.database ||
+          target.port !== live.port ||
+          comparisonHost(target.host) !== comparisonHost(live.host)),
+      `The restore database must be distinct from ${liveUrlVariable}.`,
+    );
+  }
+  return target;
+}
+
+type ConnectionTarget = ReturnType<typeof databaseTarget>;
+
+function databaseEnvironment(target: ConnectionTarget): NodeJS.ProcessEnv {
+  return {
+    ...ordinaryEnvironment(),
+    PGHOST: target.host,
+    PGPORT: String(target.port),
+    PGUSER: target.role,
+    PGDATABASE: target.database,
+    PGPASSWORD: target.password,
+    PGPASSFILE: "/dev/null",
     PGAPPNAME: "ws-connect-backup",
     PGCLIENTENCODING: "UTF8",
-    PGCONNECT_TIMEOUT: params.connect_timeout ?? "5",
-    PGOPTIONS: params.options,
-    PGSSLMODE: params.sslmode ?? "prefer",
-    PGSSLROOTCERT: params.sslrootcert ?? process.env.PGSSLROOTCERT,
-    PGSSLCERT: params.sslcert ?? process.env.PGSSLCERT,
-    PGSSLKEY: params.sslkey ?? process.env.PGSSLKEY,
+    PGCONNECT_TIMEOUT: target.timeout,
+    PGSSLMODE: target.sslmode,
+    PGSSLROOTCERT: target.options.get("sslrootcert"),
+    PGSSLCERT: target.options.get("sslcert"),
+    PGSSLKEY: target.options.get("sslkey"),
   };
 }
 
@@ -336,17 +418,19 @@ function startCommand(
   args: ReadonlyArray<string>,
   failure: string,
   env: NodeJS.ProcessEnv,
+  preserveSuccessfulExit = false,
+  diagnoseFailure?: (error: unknown) => string | undefined,
 ) {
   requireBackup(!interrupted, failure);
   const result = execFile(program, args, { env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
   const { child } = result;
   const done = result.then(
     ({ stdout }) => {
-      requireBackup(!interrupted, failure);
+      requireBackup(preserveSuccessfulExit || !interrupted, failure);
       return stdout.trim();
     },
-    () => {
-      throw new BackupError(failure);
+    (error: unknown) => {
+      throw new BackupError(diagnoseFailure?.(error) ?? failure);
     },
   );
   activeChildren.add(child);
@@ -360,7 +444,7 @@ function run(
   program: string,
   args: ReadonlyArray<string>,
   failure: string,
-  env = process.env,
+  env = ordinaryEnvironment(),
   input?: string,
 ) {
   const { child, done } = startCommand(program, args, failure, env);
@@ -374,15 +458,39 @@ function psql(env: NodeJS.ProcessEnv, sql: string, failure: string) {
   return run("psql", psqlArgs, failure, env, sql);
 }
 
-async function requireMatchingClient(tool: "psql" | "pg_dump" | "pg_restore", serverMajor: number) {
+const minimumRestoreMinor = new Map([
+  [13, 22],
+  [14, 19],
+  [15, 14],
+  [16, 10],
+  [17, 6],
+]);
+
+async function requireMatchingClient(
+  tool: "psql" | "pg_dump" | "pg_restore",
+  serverMajor: number,
+  restoring: boolean,
+) {
   const failure = `Could not determine the ${tool} major version.`;
-  const version = await run(tool, ["--version"], failure, { ...process.env, LC_ALL: "C" });
-  const major = Number(/^[a-z_]+ \(PostgreSQL\) (\d+)/u.exec(version)?.[1]);
+  const version = await run(tool, ["--version"], failure);
+  const match = /^[a-z_]+ \(PostgreSQL\) (\d+)(?:\.(\d+))?/u.exec(version);
+  const major = Number(match?.[1]);
   requireBackup(isPostgresMajor(major), failure);
   requireBackup(
     major === serverMajor,
     `PostgreSQL server major version ${serverMajor} does not match ${tool} major version ${major}. Use PostgreSQL client tools matching the server's major version.`,
   );
+  if (restoring) {
+    requireBackup(
+      major >= 13,
+      "Restore requires PostgreSQL client tools from major version 13 or later.",
+    );
+    const minimum = minimumRestoreMinor.get(major) ?? 0;
+    requireBackup(
+      Number(match?.[2]) >= minimum,
+      `Restore requires ${tool} ${major}.${minimum} or newer in the server's major version.`,
+    );
+  }
   return major;
 }
 
@@ -396,8 +504,9 @@ async function checkPostgres(tool: "pg_dump" | "pg_restore", env: NodeJS.Process
   );
   const serverMajor = Number(version);
   requireBackup(isPostgresMajor(serverMajor), failure);
-  const toolMajor = await requireMatchingClient(tool, serverMajor);
-  await requireMatchingClient("psql", serverMajor);
+  const restoring = tool === "pg_restore";
+  const toolMajor = await requireMatchingClient(tool, serverMajor, restoring);
+  await requireMatchingClient("psql", serverMajor, restoring);
   return { serverMajor, toolMajor };
 }
 
@@ -410,6 +519,19 @@ const tables = String.raw`
 const metadataSql = String.raw`
   SELECT COALESCE(pg_catalog.json_agg(hash ORDER BY id), '[]'::json)
     FROM drizzle.__drizzle_migrations;
+  SELECT EXISTS (
+    SELECT 1 FROM drizzle.__drizzle_migrations WHERE hash = '${vaultMigrationHash}'
+  ) AS vault_present \gset
+  \if :vault_present
+    SELECT COALESCE(pg_catalog.json_agg(key_id ORDER BY key_id), '[]'::json)
+    FROM (
+      SELECT kek_id AS key_id FROM public.ws_vault_items
+      UNION SELECT kek_id FROM public.ws_vault_kek_canaries
+      UNION SELECT active_kek_id FROM public.ws_vault_state WHERE active_kek_id IS NOT NULL
+    ) AS vault_inventory;
+  \else
+    SELECT 'null';
+  \endif
   SELECT pg_catalog.format(
     'SELECT pg_catalog.json_build_array(%L, %L, count(*)::text) FROM %I.%I',
     n.nspname, c.relname, n.nspname, c.relname
@@ -420,8 +542,10 @@ const metadataSql = String.raw`
 `;
 
 function parseMetadata(text: string) {
-  const [migrationHashes, ...rowCounts] = text.split("\n").map((line): unknown => JSON.parse(line));
-  return databaseMetadata(migrationHashes, rowCounts);
+  const [migrationHashes, inventory, ...rowCounts] = text
+    .split("\n")
+    .map((line): unknown => JSON.parse(line));
+  return databaseMetadata(migrationHashes, rowCounts, inventory === null ? undefined : inventory);
 }
 
 async function dumpSnapshot(directory: string, env: NodeJS.ProcessEnv) {
@@ -480,7 +604,7 @@ async function backup(directory: string) {
   requireBackup(isIssuer(issuer), `Set ${issuerVariable} to the relay's canonical HTTPS origin.`);
   const key = readSigningKey(process.env[keyVariable] ?? "");
   const signingKeyThumbprint = thumbprint(key);
-  const env = databaseEnvironment();
+  const env = databaseEnvironment(databaseTarget("backup"));
   const { serverMajor, toolMajor: pgDumpMajor } = await checkPostgres("pg_dump", env);
   NodeFS.writeFileSync(NodePath.join(directory, "signing-key.pem"), key, { mode: 0o600 });
   NodeFS.writeFileSync(NodePath.join(directory, "config.env"), configFile(process.env), {
@@ -519,19 +643,10 @@ function readMigrationHashes() {
       .digest("hex");
     hashes.set(name, hash);
   }
-  return hashes;
+  return new Map([...hashes].toSorted(([left], [right]) => left.localeCompare(right)));
 }
 
-async function verifyDumpMigrations(
-  dump: string,
-  expected: ReadonlyArray<string>,
-  known: ReadonlySet<string>,
-) {
-  requireBackup(
-    expected.every((hash) => known.has(hash)),
-    "The backup contains an unknown relay migration. Use matching or newer relay code.",
-  );
-
+async function verifyDumpMigrations(dump: string, expected: ReadonlyArray<string>) {
   const sql = await run(
     "pg_restore",
     ["--data-only", "--schema=drizzle", "--table=__drizzle_migrations", "--file=-", dump],
@@ -543,7 +658,7 @@ async function verifyDumpMigrations(
   const columns = copy[1].split(", ");
   const idColumn = columns.indexOf("id");
   const hashColumn = columns.indexOf("hash");
-  const hashes = copy[2]
+  const rows = copy[2]
     .trimEnd()
     .split("\n")
     .map((line) => {
@@ -551,15 +666,15 @@ async function verifyDumpMigrations(
       const id = fields[idColumn];
       const hash = fields[hashColumn];
       requireBackup(
-        id && countPattern.test(id) && isHash(hash),
+        id && /^[1-9][0-9]{0,9}$/u.test(id) && Number(id) <= 2_147_483_647 && isHash(hash),
         "Invalid migration ledger in the database dump.",
       );
       return { id: Number(id), hash };
     })
-    .sort((a, b) => a.id - b.id)
-    .map(({ hash }) => hash);
+    .sort((left, right) => left.id - right.id);
   requireBackup(
-    JSON.stringify(hashes) === JSON.stringify(expected),
+    rows.every(({ id }, index) => index === 0 || rows[index - 1]!.id < id) &&
+      JSON.stringify(rows.map(({ hash }) => hash)) === JSON.stringify(expected),
     "The database dump migration ledger differs from the manifest.",
   );
 }
@@ -572,6 +687,14 @@ async function verifyCounts(
 ) {
   const actual = parseMetadata(
     await psql(env, metadataSql, "Could not read restored table row counts."),
+  );
+  requireBackup(
+    JSON.stringify(actual.migrationHashes) === JSON.stringify(expected.migrationHashes),
+    "The restored database migration ledger differs from the expected ledger.",
+  );
+  requireBackup(
+    JSON.stringify(actual.vaultKeyIds) === JSON.stringify(expected.vaultKeyIds),
+    "The restored Vault key inventory differs from the manifest.",
   );
   const counts = new Map(actual.rowCounts.map((row) => [rowKey(row), row[2]]));
   const matchingCounts = expected.rowCounts.every((row) => {
@@ -602,121 +725,289 @@ async function verifyCounts(
   }
 }
 
-function checkKeyTarget(target: string, force: boolean) {
-  const file = NodeFS.lstatSync(target, { throwIfNoEntry: false });
-  if (!file) return;
-  requireBackup(file.isFile(), "The target signing key must be a regular file.");
-  requireBackup(force, "The signing key already exists. Use --force to replace it.");
+const quarantineSql = `SELECT pg_catalog.row_to_json(proof) FROM (${quarantineProofSql}) AS proof;\n`;
+
+function verifyQuarantine(proof: string, target: ConnectionTarget, requireEmpty = false) {
+  const refusal = quarantineRefusal(JSON.parse(proof) as QuarantineProof, target, requireEmpty);
+  requireBackup(!refusal, refusal ?? "");
 }
 
-async function restore(directory: string, stagedKey: string, force: boolean, purge: boolean) {
-  const targetKey = process.env[keyVariable] ?? "";
-  const retry = "Keep the relay stopped and retry with an empty database.";
-  let databaseRestored = false;
-  let config: string;
-  try {
-    const manifest = await verifyArchive(directory);
-    const dump = NodePath.join(directory, "database.pgdump");
-    const migrationHashes = readMigrationHashes();
-    await verifyDumpMigrations(dump, manifest.migrationHashes, new Set(migrationHashes.values()));
-    requireBackup(NodePath.isAbsolute(targetKey), `Set ${keyVariable} to an absolute path.`);
-    checkKeyTarget(targetKey, force);
-    const env = databaseEnvironment();
-    await checkPostgres("pg_restore", env);
-    config = NodeFS.readFileSync(NodePath.join(directory, "config.env"), "utf8");
-    NodeFS.writeFileSync(stagedKey, readSigningKey(NodePath.join(directory, "signing-key.pem")), {
-      mode: 0o600,
+function startDumpReader(dump: string) {
+  const child = NodeChildProcess.spawn(
+    "pg_restore",
+    [
+      "--no-owner",
+      "--no-privileges",
+      `--restrict-key=${NodeCrypto.randomBytes(24).toString("hex")}`,
+      "--file=-",
+      dump,
+    ],
+    { env: ordinaryEnvironment(), stdio: ["ignore", "pipe", "ignore"] },
+  );
+  activeChildren.add(child);
+  const done = new Promise<void>((resolve, reject) => {
+    const failure = new BackupError("Could not read the PostgreSQL dump for import.");
+    child.once("error", () => reject(failure));
+    child.once("close", (code) => {
+      activeChildren.delete(child);
+      if (code === 0 && !interrupted) resolve();
+      else reject(failure);
     });
+  });
+  return { child, done };
+}
 
-    const state = await psql(
-      env,
-      String.raw`
-      SELECT EXISTS (
-        SELECT 1 FROM pg_catalog.pg_stat_activity
-        WHERE datname = pg_catalog.current_database() AND application_name = 'ws-connect'
-      ), EXISTS (SELECT 1 ${tables} AND c.relkind IN ('r', 'p', 'f', 'm'));
-    `,
-      "Could not check the restore target database.",
+async function importDump(dump: string, target: ConnectionTarget, env: NodeJS.ProcessEnv) {
+  const failure = "The PostgreSQL import failed. Check the quarantine database and dump.";
+  const { child, done } = startCommand("psql", [...psqlArgs, "--file=-"], failure, env);
+  const lines = NodeReadline.createInterface({ input: child.stdout! });
+  const proof = new Promise<string>((resolve) => lines.once("line", resolve));
+  try {
+    // The catalog proof and the import use the same connection and transaction.
+    child.stdin!.write(`BEGIN;\n${quarantineSql}`);
+    verifyQuarantine(
+      await Promise.race([
+        proof,
+        done.then(() => {
+          throw new BackupError(failure);
+        }),
+      ]),
+      target,
+      true,
     );
-    requireBackup(/^[tf]\|[tf]$/u.test(state), "Could not check the restore target database.");
+    requireBackup(!interrupted, failure);
+
+    const reader = startDumpReader(dump);
+    try {
+      await Promise.all([
+        NodeStreamPromises.pipeline(reader.child.stdout!, child.stdin!, { end: false }),
+        reader.done,
+      ]);
+    } catch (error) {
+      reader.child.kill();
+      throw error;
+    } finally {
+      await reader.done.catch(() => {});
+    }
+    requireBackup(!interrupted, failure);
+    child.stdin!.end("\nCOMMIT;\n");
+    await done;
+  } catch (error) {
+    child.kill();
+    await done.catch(() => {});
+    throw error instanceof BackupError ? error : new BackupError(failure);
+  } finally {
+    lines.close();
+  }
+}
+
+function quarantineCheckDiagnostic(error: unknown) {
+  if (!isRecord(error) || typeof error.stdout !== "string") return undefined;
+  try {
+    const log: unknown = JSON.parse(error.stdout);
+    if (isRecord(log) && log.level === "ERROR" && typeof log.message === "string") {
+      return log.message;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+async function runMaintenance(
+  action: "migrate" | "restore-fence" | "check-quarantine",
+  target: ConnectionTarget,
+) {
+  const failure = {
+    migrate: "Quarantine database migration failed.",
+    "restore-fence": "Quarantine authority fencing failed.",
+    "check-quarantine": "Could not verify the quarantine database with the relay client.",
+  }[action];
+  const { child, done } = startCommand(
+    process.execPath,
+    [
+      NodePath.join(relayRoot, "src", "selfHosted", "main.ts"),
+      action,
+      "--quarantine-database",
+      target.database,
+    ],
+    failure,
+    { ...ordinaryEnvironment(), [liveUrlVariable]: target.raw },
+    action === "restore-fence",
+    action === "check-quarantine" ? quarantineCheckDiagnostic : undefined,
+  );
+  child.stdin!.end();
+  await done;
+}
+
+async function signingKeyTarget(force: boolean) {
+  const path = process.env[keyVariable] ?? "";
+  requireBackup(NodePath.isAbsolute(path), `Set ${keyVariable} to an absolute path.`);
+  try {
+    const target = captureVaultFileTarget(path);
+    assertVaultStagingTarget(target, process.env[vaultKeyVariable], undefined);
     requireBackup(
-      !state.startsWith("t"),
-      "The relay is connected to the target database. Stop it before restoring.",
+      !target.file || force,
+      "The signing key already exists. Use --force to replace it.",
     );
+    await requireLocalDirectory(
+      target.directory,
+      "Use a local filesystem for the quarantine signer.",
+    );
+    assertVaultFileTarget(target);
+    return target;
+  } catch (error) {
+    if (error instanceof BackupError) throw error;
+    throw new BackupError(
+      "Use a regular signing key in a private, owned 0700 quarantine directory, separate from the Vault keyring.",
+    );
+  }
+}
+
+async function restore(directory: string, force: boolean) {
+  const retry = "Keep the quarantine offline and retry with a fresh empty database.";
+  let imported = false;
+  let fenced = false;
+  try {
+    const target = databaseTarget("restore");
+    const { manifest, dump, serverMajor: sourceMajor } = await verifyArchive(directory);
+    const migrations = readMigrationHashes();
+    const expectedHashes = [...migrations.values()];
     requireBackup(
-      !state.endsWith("t"),
-      "The target database already contains tables. Restore into an empty database.",
+      manifest.migrationHashes.every((hash, index) => expectedHashes[index] === hash),
+      "The backup contains an unknown relay migration or an incompatible ledger order. Use matching relay code.",
     );
-    await run(
-      "pg_restore",
-      [
-        "--dbname=application_name=ws-connect-backup",
-        "--no-password",
-        "--single-transaction",
-        "--exit-on-error",
-        "--no-owner",
-        "--no-privileges",
-        dump,
-      ],
-      "pg_restore failed. Check the database permissions and PostgreSQL version.",
-      env,
+
+    const env = databaseEnvironment(target);
+    const { serverMajor: restoreMajor } = await checkPostgres("pg_restore", env);
+    requireBackup(
+      sourceMajor === undefined || sourceMajor === restoreMajor,
+      "Restore to the archive's PostgreSQL server major version.",
     );
-    databaseRestored = true;
+    const keyTarget = await signingKeyTarget(force);
+    const signer = readSigningKey(NodePath.join(directory, "signing-key.pem"));
+
+    await importDump(dump, target, env);
+    imported = true;
+    verifyQuarantine(
+      await psql(env, quarantineSql, "Could not verify the imported quarantine."),
+      target,
+    );
     await verifyCounts(env, manifest, false);
-    const teamsMigrationHash = migrationHashes.get(teamsMigration);
-    const legacyTeam =
-      teamsMigrationHash !== undefined &&
-      !manifest.migrationHashes.includes(teamsMigrationHash) &&
-      manifest.rowCounts.some(isLegacyTeamTable)
-        ? {
-            id: await psql(
-              env,
-              "SELECT team_id FROM public.ws_team_host_team;\n",
-              "Could not read the legacy team in the restored database.",
-            ),
-            migrationHash: teamsMigrationHash,
-          }
-        : undefined;
-    await run(
-      process.execPath,
-      [NodePath.join(relayRoot, "src", "selfHosted", "main.ts"), "migrate"],
-      "Relay database migration failed.",
-    );
-    await verifyCounts(env, manifest, true, legacyTeam);
-    if (purge) {
-      await psql(
+
+    if (manifest.vaultKeyIds === undefined) {
+      const teamsMigrationHash = migrations.get(teamsMigration);
+      const legacyTeam =
+        teamsMigrationHash !== undefined &&
+        !manifest.migrationHashes.includes(teamsMigrationHash) &&
+        manifest.rowCounts.some(isLegacyTeamTable)
+          ? {
+              id: await psql(
+                env,
+                "SELECT team_id FROM public.ws_team_host_team;\n",
+                "Could not read the legacy team in the restored database.",
+              ),
+              migrationHash: teamsMigrationHash,
+            }
+          : undefined;
+      await runMaintenance("migrate", target);
+      await verifyCounts(
         env,
-        "DELETE FROM public.ws_connect_sessions;",
-        "Could not purge restored sessions.",
+        { ...manifest, migrationHashes: expectedHashes, vaultKeyIds: [] },
+        true,
+        legacyTeam,
       );
     }
-  } catch (error) {
-    const detail = error instanceof BackupError ? error.message : "Could not restore the archive.";
-    const restored = databaseRestored ? ` The database was restored. ${retry}` : "";
-    throw new BackupError(`${detail} The target signing key was left untouched.${restored}`);
-  }
+    await runMaintenance("restore-fence", target);
+    fenced = true;
 
-  try {
-    checkKeyTarget(targetKey, force);
-    if (force) NodeFS.renameSync(stagedKey, targetKey);
-    else NodeFS.linkSync(stagedKey, targetKey);
+    requireBackup(!interrupted, "Restore interrupted.");
+    publishVaultFile(keyTarget, signer, force);
+    process.stdout.write(
+      "Restored WS Connect backup into quarantine. Keep it offline in recovery.\n",
+    );
+    process.stdout.write(NodeFS.readFileSync(NodePath.join(directory, "config.env"), "utf8"));
   } catch (error) {
-    const detail = error instanceof BackupError ? ` ${error.message}` : "";
+    if (fenced) {
+      throw new BackupError(
+        "The database is fenced in recovery. Signing key publication could not be confirmed. Use only the verified matching signer, or retry with a fresh empty database.",
+        true,
+      );
+    }
+    const detail =
+      error instanceof BackupError || isDatabasePreflightError(error)
+        ? error.message
+        : "Could not restore the archive.";
     throw new BackupError(
-      `The database was restored and the signing key was not installed.${detail} ${retry}`,
+      `${detail} The target signing key was left untouched.${imported ? ` ${retry}` : ""}`,
     );
   }
-  process.stdout.write("Restored WS Connect backup. Use the archived relay configuration below.\n");
-  process.stdout.write(config);
+}
+
+async function requireLocalDirectory(directory: string, failure: string) {
+  const listing = await run("df", ["-P", "-l", "--", directory], failure);
+  requireBackup(listing.split("\n").length === 2, failure);
+}
+
+async function makePlaintextWork(parent: string) {
+  const controlCharacters = /[\u0000-\u001f\u007f]/u;
+  const pathError = "Paths must not contain control characters.";
+  const invalid =
+    "Use a local temporary parent that is nonsymlink and either owned mode 0700 or root-owned sticky mode 1777.";
+  try {
+    requireBackup(!controlCharacters.test(parent), pathError);
+    requireBackup(NodePath.isAbsolute(parent) && !parent.split("/").includes(".."), invalid);
+    const requested = NodePath.resolve(parent);
+    const original = NodeFS.lstatSync(requested);
+    const mode = original.mode & 0o7777;
+    const user = process.getuid?.();
+    requireBackup(
+      original.isDirectory() &&
+        ((original.uid === user && mode === 0o700) || (original.uid === 0 && mode === 0o1777)),
+      invalid,
+    );
+    const canonical = NodeFS.realpathSync(requested);
+    requireBackup(!controlCharacters.test(canonical), pathError);
+    await requireLocalDirectory(canonical, invalid);
+    const sameParent = () => {
+      const current = NodeFS.lstatSync(canonical);
+      return (
+        current.isDirectory() &&
+        current.ino === original.ino &&
+        current.dev === original.dev &&
+        current.uid === original.uid &&
+        current.mode === original.mode
+      );
+    };
+    requireBackup(sameParent(), invalid);
+    const work = NodeFS.mkdtempSync(NodePath.join(canonical, "ws-connect-backup."));
+    const info = NodeFS.lstatSync(work);
+    requireBackup(
+      info.isDirectory() &&
+        (info.mode & 0o7777) === 0o700 &&
+        info.uid === user &&
+        sameParent() &&
+        NodePath.dirname(NodeFS.realpathSync(work)) === canonical,
+      "Could not verify the private temporary work directory.",
+    );
+    return work;
+  } catch (error) {
+    throw error instanceof BackupError ? error : new BackupError(invalid);
+  }
 }
 
 if (import.meta.main) {
-  process.on("SIGTERM", () => {
-    interrupted = true;
-    process.exitCode = 143;
-    for (const child of activeChildren) child.kill();
-  });
-  const [action, directory, path, force, purge] = process.argv.slice(2);
+  for (const [signal, status] of [
+    ["SIGHUP", 129],
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+  ] as const) {
+    process.on(signal, () => {
+      interrupted = true;
+      process.exitCode = status;
+      for (const child of activeChildren) child.kill();
+    });
+  }
+  const [action, directory, path] = process.argv.slice(2);
   try {
     requireBackup(directory, "Missing backup directory.");
     switch (action) {
@@ -730,15 +1021,23 @@ if (import.meta.main) {
         );
         await checkPostgres(
           directory === "backup" ? "pg_dump" : "pg_restore",
-          databaseEnvironment(),
+          databaseEnvironment(databaseTarget(directory)),
         );
+        break;
+      case "make-work":
+        process.stdout.write(await makePlaintextWork(directory));
         break;
       case "verify":
         await verifyArchive(directory, true);
         break;
+      case "check-quarantine":
+        await runMaintenance("check-quarantine", databaseTarget("restore"));
+        break;
+      case "check-signer":
+        await signingKeyTarget(directory === "true");
+        break;
       case "restore":
-        requireBackup(path, "Missing restore staging path.");
-        await restore(directory, path, force === "true", purge === "true");
+        await restore(directory, path === "true");
         break;
       case "publish":
         requireBackup(path, "Missing archive output path.");
@@ -751,23 +1050,26 @@ if (import.meta.main) {
         }
         break;
       case "check-passphrase":
-      case "read-passphrase": {
-        const passphrase = readPassphrase(directory);
-        if (action === "read-passphrase") process.stdout.write(passphrase);
+        readPassphrase(directory);
         break;
-      }
       default:
         throw new BackupError("Unknown backup helper action.");
     }
   } catch (error) {
     const message =
-      error instanceof BackupError ? error.message : "Could not read or write the backup files.";
-    if (!interrupted) {
+      error instanceof BackupError || isDatabasePreflightError(error)
+        ? error.message
+        : "Could not read or write the backup files.";
+    if (!interrupted || (error instanceof BackupError && error.reportOnStop)) {
       process.stderr.write(message + "\n");
-      if (action === "check-postgres" && directory === "restore") {
+      if (
+        action === "check-signer" ||
+        action === "check-quarantine" ||
+        (action === "check-postgres" && directory === "restore")
+      ) {
         process.stderr.write("The target signing key was left untouched.\n");
       }
-      process.exitCode = 1;
     }
+    if (!interrupted) process.exitCode = 1;
   }
 }
