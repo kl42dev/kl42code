@@ -327,25 +327,35 @@ it.for([
   { operation: "backup", tool: "pg_dump" },
   { operation: "restore", tool: "pg_restore" },
   { operation: "backup", tool: "psql" },
-])("rejects mismatched $tool before staging a $operation", ({ operation, tool }) => {
-  const directory = NodeFS.mkdtempSync(
-    NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "ws-connect-postgres-version-"),
-  );
-  try {
-    const marker = NodePath.join(directory, "mktemp-called");
-    const credential = NodePath.join(directory, "credential");
-    const archive = NodePath.join(directory, "archive");
-    NodeFS.writeFileSync(credential, "fixture credential\n", { mode: 0o600 });
-    NodeFS.writeFileSync(archive, "", { mode: 0o600 });
-    const key = NodePath.join(directory, "key.pem");
-    makeKey(key);
-    for (const program of ["psql", "pg_dump", "pg_restore"]) {
-      const major = program === tool ? 18 : 16;
-      NodeFS.writeFileSync(
-        NodePath.join(directory, program),
-        `#!/bin/sh
+  { operation: "restore", tool: "pg_restore", outdated: true },
+  { operation: "restore", tool: "psql", outdated: true },
+])(
+  "rejects incompatible $tool before staging a $operation (outdated=$outdated)",
+  ({ operation, tool, outdated }) => {
+    const directory = NodeFS.mkdtempSync(
+      NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "ws-connect-postgres-version-"),
+    );
+    try {
+      const marker = NodePath.join(directory, "mktemp-called");
+      const credential = NodePath.join(directory, "credential");
+      const archive = NodePath.join(directory, "archive");
+      NodeFS.writeFileSync(credential, "fixture credential\n", { mode: 0o600 });
+      NodeFS.writeFileSync(archive, "", { mode: 0o600 });
+      const key = NodePath.join(directory, "key.pem");
+      makeKey(key);
+      for (const program of ["psql", "pg_dump", "pg_restore"]) {
+        const version = outdated
+          ? program === tool
+            ? "16.9"
+            : "16.10"
+          : program === tool
+            ? "18.6"
+            : "16.6";
+        NodeFS.writeFileSync(
+          NodePath.join(directory, program),
+          `#!/bin/sh
 if [ "$1" = --version ]; then
-  printf '%s (PostgreSQL) %s\\n' "${program}" "${major}.6"
+  printf '%s (PostgreSQL) %s\\n' "${program}" "${version}"
 elif [ "${program}" = psql ]; then
   sql=$(cat)
   case "$sql" in
@@ -356,41 +366,49 @@ else
   exit 1
 fi
 `,
+          { mode: 0o700 },
+        );
+      }
+      NodeFS.writeFileSync(
+        NodePath.join(directory, "age"),
+        `#!/bin/sh
+if [ "$1" = --decrypt ]; then : > "${marker}"; fi
+[ "$1" = --recipients-file ]
+`,
         { mode: 0o700 },
       );
+      NodeFS.writeFileSync(
+        NodePath.join(directory, "mktemp"),
+        `#!/bin/sh\n: > "${marker}"\nexit 1\n`,
+        { mode: 0o700 },
+      );
+      const args =
+        operation === "backup"
+          ? ["backup", "--recipient-file", credential, "--output-dir", directory]
+          : ["restore", archive, "--identity-file", credential, "--force"];
+      const result = command(backupScript, args, {
+        ...fixtureEnv,
+        PATH: `${directory}${NodePath.delimiter}${fixtureEnv.PATH}`,
+        TMPDIR: directory,
+        WS_CONNECT_BACKUP_DATABASE_URL: "postgresql://relay_fixture@127.0.0.1/fixture",
+        WS_CONNECT_RESTORE_DATABASE_URL: "postgresql://relay_fixture@127.0.0.1/fixture",
+        WS_CONNECT_TEAM_HOST_ISSUER: "https://relay.example.test",
+        WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: key,
+      });
+      expect(result.status).toBe(1);
+      expect(NodeFS.existsSync(marker)).toBe(false);
+      if (outdated) {
+        expect(result.stderr).toContain(`${tool} 16.10`);
+        return;
+      }
+      expect(result.stderr).toContain(`${tool} major version 18`);
+      expect(result.stderr).toContain("server major version 16");
+      expect(result.stderr).toContain("matching");
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
     }
-    NodeFS.writeFileSync(
-      NodePath.join(directory, "age"),
-      '#!/bin/sh\n[ "$1" = --recipients-file ]\n',
-      { mode: 0o700 },
-    );
-    NodeFS.writeFileSync(
-      NodePath.join(directory, "mktemp"),
-      `#!/bin/sh\n: > "${marker}"\nexit 1\n`,
-      { mode: 0o700 },
-    );
-    const args =
-      operation === "backup"
-        ? ["backup", "--recipient-file", credential, "--output-dir", directory]
-        : ["restore", archive, "--identity-file", credential, "--force"];
-    const result = command(backupScript, args, {
-      ...fixtureEnv,
-      PATH: `${directory}${NodePath.delimiter}${fixtureEnv.PATH}`,
-      TMPDIR: directory,
-      WS_CONNECT_BACKUP_DATABASE_URL: "postgresql://relay_fixture@127.0.0.1/fixture",
-      WS_CONNECT_RESTORE_DATABASE_URL: "postgresql://relay_fixture@127.0.0.1/fixture",
-      WS_CONNECT_TEAM_HOST_ISSUER: "https://relay.example.test",
-      WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: key,
-    });
-    expect(result.status).toBe(1);
-    expect(NodeFS.existsSync(marker)).toBe(false);
-    expect(result.stderr).toContain(`${tool} major version 18`);
-    expect(result.stderr).toContain("server major version 16");
-    expect(result.stderr).toContain("matching");
-  } finally {
-    NodeFS.rmSync(directory, { recursive: true, force: true });
-  }
-});
+  },
+);
 
 it.for(["relative path", "missing parent", "unwritable parent"] as const)(
   "rejects a restore key path with a $0 before decrypting",
@@ -1307,6 +1325,45 @@ exec "${psql}" "$@"
       for (const unchanged of [database, decoy]) {
         expect(fixture.sql(unchanged, "SELECT to_regnamespace('drizzle') IS NULL")).toBe("t");
       }
+      expect(NodeFS.existsSync(fixture.targetKey)).toBe(false);
+    }),
+  );
+
+  it.live("keeps a guessed unrestrict key from escaping the import stream", () =>
+    Effect.gen(function* () {
+      const fixture = yield* nativeArchiveFixture(recipientCase);
+      const archive = fixture.runBackup(fixture.archiveDirectory);
+      const database = yield* fixture.createDatabase("restricted");
+      const tools = NodePath.join(fixture.directory, "restricted-tools");
+      NodeFS.mkdirSync(tools, { mode: 0o700 });
+      const marker = NodePath.join(tools, "meta-command-ran");
+      writeFixtureExecutable(
+        tools,
+        "pg_restore",
+        `
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+if (args.includes("--file=-") && !args.includes("--data-only")) {
+  const guessed = "FixtureGuess";
+  const key = args.find((argument) => argument.startsWith("--restrict-key="))?.split("=")[1] ?? guessed;
+  process.stdout.write("\\\\restrict " + key + "\\n");
+  process.stdout.write("CREATE TABLE public.import_probe (value integer);\\n");
+  process.stdout.write("\\\\unrestrict " + guessed + "\\n");
+  process.stdout.write("\\\\o " + ${JSON.stringify(marker)} + "\\n\\\\echo marker\\n");
+} else {
+  const result = spawnSync(${JSON.stringify(fixtureExecutable("pg_restore"))}, args, { stdio: "inherit" });
+  process.exitCode = result.status ?? 1;
+}
+`,
+      );
+      const result = fixture.restore(archive, {
+        ...fixture.targetEnv,
+        PATH: `${tools}:${fixture.environment.PATH}`,
+        WS_CONNECT_RESTORE_DATABASE_URL: fixture.databaseUrl(database),
+      });
+      expect(NodeFS.existsSync(marker)).toBe(false);
+      expect(fixture.sql(database, "SELECT to_regclass('public.import_probe') IS NULL")).toBe("t");
+      expect(result.stderr).toContain("The PostgreSQL import failed.");
       expect(NodeFS.existsSync(fixture.targetKey)).toBe(false);
     }),
   );

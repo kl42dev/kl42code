@@ -448,15 +448,39 @@ function psql(env: NodeJS.ProcessEnv, sql: string, failure: string) {
   return run("psql", psqlArgs, failure, env, sql);
 }
 
-async function requireMatchingClient(tool: "psql" | "pg_dump" | "pg_restore", serverMajor: number) {
+const minimumRestoreMinor = new Map([
+  [13, 22],
+  [14, 19],
+  [15, 14],
+  [16, 10],
+  [17, 6],
+]);
+
+async function requireMatchingClient(
+  tool: "psql" | "pg_dump" | "pg_restore",
+  serverMajor: number,
+  restoring: boolean,
+) {
   const failure = `Could not determine the ${tool} major version.`;
   const version = await run(tool, ["--version"], failure);
-  const major = Number(/^[a-z_]+ \(PostgreSQL\) (\d+)/u.exec(version)?.[1]);
+  const match = /^[a-z_]+ \(PostgreSQL\) (\d+)(?:\.(\d+))?/u.exec(version);
+  const major = Number(match?.[1]);
   requireBackup(isPostgresMajor(major), failure);
   requireBackup(
     major === serverMajor,
     `PostgreSQL server major version ${serverMajor} does not match ${tool} major version ${major}. Use PostgreSQL client tools matching the server's major version.`,
   );
+  if (restoring) {
+    requireBackup(
+      major >= 13,
+      "Restore requires PostgreSQL client tools from major version 13 or later.",
+    );
+    const minimum = minimumRestoreMinor.get(major) ?? 0;
+    requireBackup(
+      Number(match?.[2]) >= minimum,
+      `Restore requires ${tool} ${major}.${minimum} or newer in the server's major version.`,
+    );
+  }
   return major;
 }
 
@@ -470,8 +494,9 @@ async function checkPostgres(tool: "pg_dump" | "pg_restore", env: NodeJS.Process
   );
   const serverMajor = Number(version);
   requireBackup(isPostgresMajor(serverMajor), failure);
-  const toolMajor = await requireMatchingClient(tool, serverMajor);
-  await requireMatchingClient("psql", serverMajor);
+  const restoring = tool === "pg_restore";
+  const toolMajor = await requireMatchingClient(tool, serverMajor, restoring);
+  await requireMatchingClient("psql", serverMajor, restoring);
   return { serverMajor, toolMajor };
 }
 
@@ -700,7 +725,13 @@ function verifyQuarantine(proof: string, target: ConnectionTarget, requireEmpty 
 function startDumpReader(dump: string) {
   const child = NodeChildProcess.spawn(
     "pg_restore",
-    ["--no-owner", "--no-privileges", "--file=-", dump],
+    [
+      "--no-owner",
+      "--no-privileges",
+      `--restrict-key=${NodeCrypto.randomBytes(24).toString("hex")}`,
+      "--file=-",
+      dump,
+    ],
     { env: ordinaryEnvironment(), stdio: ["ignore", "pipe", "ignore"] },
   );
   activeChildren.add(child);
