@@ -34,10 +34,12 @@ import {
   IssueTrackerKind,
   MessageId,
   NodeId,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   RuntimeRequestId,
   TurnItemId,
   type ModelSelection,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2CreationSource,
   type OrchestrationV2Run,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2RuntimeRequest,
@@ -149,6 +151,7 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
+import { removeQueueHolds } from "./QueueHolds.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const layerPlatformTest = Layer.mergeAll(
@@ -11930,8 +11933,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
       const dispatcherId = ThreadId.make("runtime-layer-held-queue-worktree");
+      const witnessId = ThreadId.make(`${dispatcherId}:witness`);
       const dispatcher = yield* queueTestThread(dispatcherId);
-      const witness = yield* queueTestThread(ThreadId.make("runtime-layer-held-queue-witness"));
+      const witness = yield* queueTestThread(witnessId);
       yield* dispatcher.send("setup", "agent", true);
       yield* dispatcher.send("issue", "agent", false);
       yield* dispatcher.end("setup", "failed", "", {
@@ -11956,12 +11960,32 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           },
         ],
       });
+      const afterSequence = yield* eventSink.latestSequence();
       yield* dispatcher.end("tick", "completed");
       // One listener handles every thread's completions in order, so the witness starting
       // means the tick's completion was handled too.
       yield* witness.end("active", "completed");
-      assert.equal(yield* Queue.take(witness.startedRunIds), (yield* witness.runFor("queued")).id);
-      assert.isTrue((yield* dispatcher.runFor("issue")).queueHeld);
+      const witnessStarted = yield* Queue.take(witness.startedRunIds);
+      assert.equal(witnessStarted, (yield* witness.runFor("queued")).id);
+      const issue = yield* dispatcher.runFor("issue");
+      assert.isTrue(issue.queueHeld);
+      const updates = yield* eventSink.stream({ afterSequence, eventType: "run.updated" }).pipe(
+        Stream.takeUntil(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.id === witnessStarted &&
+            event.payload.status === "starting",
+        ),
+        Stream.runCollect,
+      );
+      assert.isFalse(
+        updates.some(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.id === issue.id &&
+            event.payload.queueHeld === false,
+        ),
+      );
       const resume = yield* orchestrator
         .dispatch({
           type: "queue.resume",
@@ -14335,6 +14359,397 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 });
+
+it.effect.each([
+  ["1. Resume before progress", "before-progress", "resume"],
+  ["2. No input after boot", "checkout", "none"],
+  ["3. Resume during checkout", "checkout", "resume"],
+  ["4. Resume after graceful shutdown", "shutdown", "resume"],
+  ["5. Send now during checkout", "checkout", "send-now"],
+  ["6. Web send with a held follow-up", "checkout", "web"],
+  ["7. Web send without a follow-up", "checkout", "web-empty"],
+  ["8. Agent and CLI send", "checkout", "mcp"],
+  ["8. Scheduled send", "checkout", "scheduled"],
+  ["8. Mobile outbox send", "checkout", "mobile"],
+  ["11. Resume after attaching a new worktree", "setup-new", "resume"],
+  ["12. Resume during existing worktree setup", "setup-existing", "resume"],
+  ["14. Resume after root branch preparation", "root", "resume"],
+  ["Queue promotion without a hold", "checkout", "promote"],
+  ["Side chat before worktree attachment", "checkout", "fork"],
+] as const)("recovers workspace preparation — %s", ([_name, stage, action]) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const projects = yield* ProjectService.ProjectService;
+    const threadId = ThreadId.make("interrupted-preparation");
+    const projectId = ProjectId.make("interrupted-preparation-project");
+    const commandId = (name: string) => CommandId.make(`${threadId}:${name}`);
+    const messageId = (name: string) => MessageId.make(`${threadId}:${name}`);
+    const projectRoot = "/work/interrupted-preparation/project";
+    const worktreePath = "/work/interrupted-preparation/worktree";
+    const attached = stage === "setup-new" || stage === "setup-existing";
+    const workspaceStrategy =
+      stage === "root"
+        ? ({ type: "root", branch: "feature" } as const)
+        : stage === "setup-existing"
+          ? ({ type: "existing_worktree", worktreePath } as const)
+          : ({ type: "worktree", baseRef: "main" } as const);
+    yield* projects.create({
+      commandId: commandId("project"),
+      projectId,
+      title: "Worktree recovery",
+      workspaceRoot: projectRoot,
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: commandId("create"),
+      threadId,
+      projectId,
+      title: "Worktree recovery",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: stage === "setup-existing" ? "feature" : null,
+      worktreePath: stage === "setup-existing" ? worktreePath : null,
+      createdBy: "user",
+      creationSource: "web",
+      initialMessage: {
+        messageId: messageId("launch"),
+        text: "Launch",
+        attachments: [],
+        workspaceStrategy,
+      },
+    });
+    const read = orchestrator.getThreadProjection(threadId);
+    const [launch] = (yield* read).runs;
+    assert.equal(launch?.status, "preparing");
+    if (stage === "setup-new") {
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: commandId("attach"),
+        threadId,
+        branch: "feature",
+        worktreePath,
+      });
+    }
+    if (attached || stage === "checkout" || stage === "shutdown") {
+      yield* orchestrator.dispatch({
+        type: "prepared-run.progress",
+        commandId: commandId("progress"),
+        threadId,
+        runId: launch!.id,
+        phase: attached ? "setup" : "worktree",
+      });
+    }
+    const send = (
+      name: string,
+      creationSource: OrchestrationV2CreationSource = "web",
+      scheduled = false,
+    ) =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: commandId(name),
+        threadId,
+        messageId: messageId(name),
+        text: name,
+        attachments: [],
+        createdBy: creationSource === "mcp" || scheduled ? "agent" : "user",
+        creationSource,
+        ...(scheduled
+          ? { scheduledTaskId: ScheduledTaskId.make("interrupted-preparation-task") }
+          : {}),
+        dispatchMode: {
+          type:
+            creationSource === "web" && name === "fresh"
+              ? "start_immediately"
+              : "queue_after_active",
+        },
+      });
+    if (action !== "web-empty") yield* send("queued");
+
+    yield* recovery.reconcile(stage === "shutdown" ? "shutdown" : "startup");
+    if (stage === "shutdown") yield* recovery.reconcile("startup");
+    const recovered = yield* read;
+    const [failed, queued] = recovered.runs;
+    assert.deepInclude(failed, { id: launch!.id, status: "failed", startedAt: null });
+    assert.equal(recovered.messages.find(({ id }) => id === messageId("launch"))?.text, "Launch");
+    assert.isTrue(
+      recovered.turnItems.some(
+        (item) =>
+          item.type === "user_message" &&
+          item.messageId === messageId("launch") &&
+          item.status === "completed",
+      ),
+    );
+    assert.equal(
+      recovered.turnItems.find((item) => item.type === "error")?.failure.code,
+      ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+    );
+    if (queued !== undefined) {
+      assert.deepInclude(queued, {
+        status: "queued",
+        queueHeld: true,
+        queueHoldReason: "automatic",
+      });
+    }
+
+    const canResume = attached || stage === "root";
+    if (action === "resume" || action === "send-now") {
+      const start = orchestrator.dispatch({
+        commandId: commandId(action),
+        threadId,
+        ...(action === "resume"
+          ? { type: "queue.resume" }
+          : { type: "queued-run.start", runId: queued!.id }),
+      });
+      if (canResume) yield* start;
+      else assert.include(String((yield* start.pipe(Effect.flip)).cause), "Retry worktree setup");
+    } else if (action === "none") {
+      assert.equal(yield* orchestrator.resumeQueuedRuns, 0);
+    } else if (action === "promote") {
+      // Exercise the admission check independently of the hold written by recovery.
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:queue-without-hold`),
+            type: "run.updated",
+            threadId,
+            runId: queued!.id,
+            occurredAt: yield* DateTime.now,
+            payload: removeQueueHolds(queued!, ["automatic"]),
+          },
+        ],
+      });
+      yield* orchestrator.resumeQueuedRuns;
+    } else if (action === "fork") {
+      const refused = yield* orchestrator
+        .dispatch({
+          type: "thread.fork",
+          commandId: commandId("fork"),
+          sourceThreadId: threadId,
+          targetThreadId: ThreadId.make("interrupted-preparation-fork"),
+          sourcePoint: { type: "latest_stable" },
+          sideChat: true,
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(Effect.flip);
+      assert.include(String(refused.cause), "has no worktree yet");
+    } else {
+      yield* send(
+        "fresh",
+        action === "web-empty" ? "web" : action === "scheduled" ? "server" : action,
+        action === "scheduled",
+      );
+      const afterSend = yield* read;
+      assert.equal(afterSend.messages.find(({ id }) => id === messageId("fresh"))?.text, "fresh");
+      assert.deepInclude(
+        afterSend.runs.find(({ userMessageId }) => userMessageId === messageId("fresh")),
+        {
+          status: "queued",
+          queueHeld: true,
+        },
+      );
+    }
+
+    const after = yield* read;
+    assert.equal(after.thread.worktreePath, attached ? worktreePath : null);
+    assert.isTrue(
+      after.runs.filter(({ status }) => status === "queued").every(({ queueHeld }) => queueHeld),
+    );
+    const starts = (yield* outbox.listByCommandId(
+      CommandId.make(`command:system:start-queued:${queued?.id}`),
+    )).filter(({ request }) => request.type === "provider-turn.start");
+    if (canResume) {
+      assert.deepEqual(
+        starts.map(({ request }) => request),
+        [{ type: "provider-turn.start", runId: queued!.id }],
+      );
+      assert.equal(
+        after.checkpointScopes.find(({ runId }) => runId === queued!.id)?.cwd,
+        attached ? worktreePath : projectRoot,
+      );
+      assert.equal(after.runs[1]?.status, "starting");
+      assert.equal(after.runs[0]?.status, "failed");
+    } else {
+      assert.isEmpty(starts);
+      assert.isEmpty(after.providerTurns);
+      assert.isEmpty(after.checkpointScopes);
+    }
+    assert.equal(
+      yield* projections.hasFailedWorktreeSetup(threadId),
+      workspaceStrategy.type === "worktree",
+    );
+  }).pipe(Effect.provide(layerSharedApplicationDataPlaneTest), Effect.scoped),
+);
+
+it.effect.each([
+  ["scratch failed immediately before adoption", "existing_worktree", "failed", false],
+  ["scratch interrupted immediately before adoption", "existing_worktree", "interrupted", false],
+  ["scratch failed before later work and adoption", "existing_worktree", "failed", true],
+  ["new worktree failed before later work and return to main", "worktree", "failed", true],
+] as const)(
+  "drains the queue after workspace changes — %s",
+  ([_name, strategy, settlement, movedOn]) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projects = yield* ProjectService.ProjectService;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("changed-workspace-thread");
+      const projectId = ProjectId.make("changed-workspace-project");
+      const worktreePath = "/work/changed-workspace/attached";
+      const projectRoot = "/work/changed-workspace/root";
+      const commandId = (name: string) => CommandId.make(`${threadId}:${name}`);
+      const get = orchestrator.getThreadProjection(threadId);
+      yield* projects.create({
+        commandId: commandId("project"),
+        projectId,
+        title: "Original",
+        workspaceRoot: projectRoot,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: commandId("create"),
+        threadId,
+        projectId,
+        title: "Changing workspace",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feature",
+        worktreePath,
+        createdBy: "user",
+        creationSource: "web",
+        initialMessage: {
+          messageId: MessageId.make("changed-workspace:launch"),
+          text: "Launch",
+          attachments: [],
+          workspaceStrategy:
+            strategy === "existing_worktree"
+              ? { type: strategy, worktreePath }
+              : { type: strategy, baseRef: "main" },
+        },
+      });
+      const [launch] = (yield* get).runs;
+      yield* orchestrator.dispatch({
+        commandId: commandId("settle"),
+        threadId,
+        runId: launch!.id,
+        ...(settlement === "interrupted"
+          ? { type: "run.interrupt" }
+          : {
+              type: "prepared-run.fail",
+              failure: {
+                class: "validation_error",
+                code: null,
+                message: "Setup failed",
+                retryable: false,
+              },
+            }),
+      });
+
+      const send = Effect.fn(function* (name: string) {
+        const messageId = MessageId.make(`${threadId}:${name}`);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: commandId(name),
+          threadId,
+          messageId,
+          text: name,
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          dispatchMode: { type: "queue_after_active" },
+        });
+        return (yield* get).runs.find((run) => run.userMessageId === messageId)!;
+      });
+      const complete = Effect.fn(function* (run: OrchestrationV2Run) {
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${run.id}:completed`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+            },
+          ],
+        });
+      });
+
+      if (movedOn) {
+        const inWorktree = yield* send("in-worktree");
+        assert.equal(inWorktree.status, "starting");
+        yield* complete(inWorktree);
+      }
+      const adopted = strategy === "existing_worktree";
+      if (adopted) {
+        const target = ProjectId.make("changed-workspace-adopted-project");
+        yield* projects.create({
+          commandId: commandId("new-project"),
+          projectId: target,
+          title: "Adopted",
+          workspaceRoot: worktreePath,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.project.adopt-folder",
+          commandId: commandId("adopt"),
+          threadId,
+          projectId: target,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.fork",
+          commandId: commandId("side-chat"),
+          sourceThreadId: threadId,
+          targetThreadId: ThreadId.make("changed-workspace-side-chat"),
+          sourcePoint: { type: "latest_stable" },
+          sideChat: true,
+          createdBy: "user",
+          creationSource: "web",
+        });
+      } else {
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: commandId("return-to-main"),
+          threadId,
+          branch: "main",
+          worktreePath: null,
+        });
+      }
+
+      assert.isNull((yield* get).thread.worktreePath);
+      const fresh = yield* send("fresh");
+      assert.equal(fresh.status, "starting");
+      const queued = yield* send("queued");
+      assert.equal(queued.status, "queued");
+      const afterSequence = yield* eventSink.latestSequence();
+      yield* complete(fresh);
+      const promoted = yield* eventSink
+        .stream({ afterSequence, threadId, eventType: "run.updated" })
+        .pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" &&
+              stored.event.payload.id === queued.id &&
+              (stored.event.payload.status === "starting" ||
+                stored.event.payload.queueHeld === true),
+          ),
+          Stream.runHead,
+        );
+      const update = Option.getOrUndefined(promoted)?.event;
+      assert.equal(update?.type === "run.updated" && update.payload.status, "starting");
+      assert.equal(
+        (yield* get).checkpointScopes.find(({ runId }) => runId === queued.id)?.cwd,
+        adopted ? worktreePath : projectRoot,
+      );
+      if (adopted) assert.isFalse(yield* projections.hasFailedWorktreeSetup(threadId));
+    }).pipe(Effect.provide(layerSharedApplicationDataPlaneTest), Effect.scoped),
+);
 
 it.layer(layerSharedApplicationDataPlaneTest)("pending provider interruption", (it) => {
   it.effect("interrupts a pending provider start without launching provider work", () =>
