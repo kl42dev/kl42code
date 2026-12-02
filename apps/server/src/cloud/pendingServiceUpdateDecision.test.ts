@@ -50,7 +50,7 @@ it.each([
     { action: "park", reason: "database-target-unproved" },
   ],
   [
-    "a pre-guard snapshot",
+    "an unproved older snapshot",
     { snapshot: "unproved", candidate: "missing" },
     { action: "park", reason: "snapshot-unproved" },
   ],
@@ -108,6 +108,39 @@ it.each([
     "prepared trial missing its snapshot",
     { phase: "commit" },
     { action: "park", reason: "snapshot-unproved" },
+  ],
+  [
+    "prepared trial with interrupted rollback",
+    { phase: "commit", snapshot: "matches", interrupted: true },
+    { action: "park", reason: "snapshot-unproved" },
+  ],
+  ...(["accept", "online"] as const).map(
+    (phase) =>
+      [
+        `${phase} with interrupted rollback`,
+        { phase, snapshot: "matches", interrupted: true },
+        { action: "park", reason: "rollback-interrupted" },
+      ] as const,
+  ),
+  [
+    "candidate changed after capture",
+    { phase: "post-capture", snapshot: "matches", candidate: "blocked" },
+    { action: "park", reason: "candidate-runtime-changed" },
+  ],
+  [
+    "fallback changed after restore",
+    { phase: "post-restore", fallback: "blocked" },
+    { action: "park", reason: "fallback-preflight-blocked" },
+  ],
+  [
+    "operator abandon selects a compatible subsequent image",
+    { phase: "operator-abandon", snapshot: "different-image" },
+    { action: "select-fallback", reason: "update-abandoned" },
+  ],
+  [
+    "operator abandon refuses an incompatible subsequent image",
+    { phase: "operator-abandon", snapshot: "different-image", fallback: "blocked" },
+    { action: "park", reason: "fallback-preflight-blocked" },
   ],
 ] satisfies ReadonlyArray<
   readonly [string, Partial<PendingUpdateFacts>, ReturnType<typeof decidePendingServiceUpdate>]

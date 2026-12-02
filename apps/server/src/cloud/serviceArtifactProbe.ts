@@ -25,10 +25,18 @@ export interface ServiceArtifactCommand {
 interface ProbeOutput {
   readonly stdout: string;
   readonly code: number | null;
+  readonly stdoutInvalidUtf8?: boolean;
+  readonly stdoutTruncated?: boolean;
 }
 
-function readProbeObject(stdout: string): Record<string, unknown> | undefined {
-  if (Buffer.byteLength(stdout) > SERVICE_PROBE_MAX_BYTES) return undefined;
+function readProbeObject(result: ProbeOutput): Record<string, unknown> | undefined {
+  const { stdout } = result;
+  if (
+    result.stdoutInvalidUtf8 ||
+    result.stdoutTruncated ||
+    Buffer.byteLength(stdout) > SERVICE_PROBE_MAX_BYTES
+  )
+    return undefined;
   const parsed = parseUnambiguousJson(stdout);
   return parsed.ok &&
     typeof parsed.value === "object" &&
@@ -40,7 +48,7 @@ function readProbeObject(stdout: string): Record<string, unknown> | undefined {
 
 export function readRuntimeCapabilities(result: ProbeOutput) {
   if (result.code !== 0) return { status: "missing" } as const;
-  const record = readProbeObject(result.stdout);
+  const record = readProbeObject(result);
   const versions: unknown = record?.secretStoreReadVersions;
   if (
     record === undefined ||
@@ -69,7 +77,7 @@ export function readServicePreflightResult(
   version: string,
 ): ServicePreflightResult | undefined {
   if (result.code !== 0) return undefined;
-  const record = readProbeObject(result.stdout);
+  const record = readProbeObject(result);
   if (record?.version !== version || Object.keys(record).length !== 3) return undefined;
   if (record.status === "ready" && record.launcherProtocol === launcherProtocol) {
     return { status: "ready", version, launcherProtocol };
@@ -143,8 +151,44 @@ export async function runServiceArtifactProbe(
   args: ReadonlyArray<string>,
   timeout: number,
   signal?: AbortSignal,
+  authorizeUpdate = false,
 ): Promise<ProbeOutput> {
   signal?.throwIfAborted();
+  if (authorizeUpdate) {
+    const [entry, ...childArgs] = [...artifact.args, ...args];
+    if (entry === undefined) throw new Error("Missing service preflight entry.");
+    return new Promise((resolve, reject) => {
+      const child = NodeChildProcess.fork(entry, childArgs, {
+        execPath: artifact.command,
+        execArgv: [],
+        env: artifact.env,
+        stdio: ["ignore", "pipe", "ignore", "ipc"],
+      });
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const timeoutSignal = AbortSignal.timeout(timeout);
+      abortServiceSubprocess(
+        child,
+        signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal]),
+      );
+      child.stdout?.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > SERVICE_PROBE_MAX_BYTES) child.kill("SIGKILL");
+        else chunks.push(chunk);
+      });
+      child.once("error", reject);
+      child.once("close", (code) => {
+        try {
+          resolve({
+            code,
+            stdout: new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
+          });
+        } catch (cause) {
+          reject(cause);
+        }
+      });
+    });
+  }
   return new Promise((resolve, reject) => {
     let output:
       | { readonly error: NodeChildProcess.ExecFileException | null; readonly stdout: Buffer }
@@ -189,7 +233,7 @@ export async function runServiceArtifactProbe(
 
 export function launcherGuardPath(result: ProbeOutput): string | undefined {
   if (result.code !== 0) return undefined;
-  const record = readProbeObject(result.stdout);
+  const record = readProbeObject(result);
   return record !== undefined &&
     Object.keys(record).length === 2 &&
     record.secretStoreGuard === 1 &&

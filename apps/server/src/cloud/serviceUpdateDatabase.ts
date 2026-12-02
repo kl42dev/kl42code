@@ -57,9 +57,9 @@ export function inspectServiceDatabase(
   baseDir: string,
   requestedPath: string,
 ): ServiceDatabaseTarget {
-  const stateDir = NodeFS.realpathSync.native(NodePath.join(baseDir, "userdata"));
+  const stateDir = NodeFS.realpathSync(NodePath.join(baseDir, "userdata"));
   const stateDirIdentity = directoryIdentity(stateDir);
-  const requestedParent = NodeFS.realpathSync.native(NodePath.dirname(requestedPath));
+  const requestedParent = NodeFS.realpathSync(NodePath.dirname(requestedPath));
   const filename = NodePath.basename(requestedPath);
   if (
     !NodePath.isAbsolute(requestedPath) ||
@@ -238,11 +238,23 @@ export function inspectServiceSnapshot(
 
 type CopyDatabase = (source: string, destination: string, signal?: AbortSignal) => Promise<void>;
 
+export interface StagedServiceFile {
+  readonly path: string;
+  readonly device: bigint;
+  readonly inode: bigint;
+}
+
+export function inspectStagedServiceFile(path: string): StagedServiceFile {
+  const stat = inspectRegularServiceFile(path);
+  if (stat === undefined) throw new Error("A staged database file is missing.");
+  return { path, device: stat.dev, inode: stat.ino };
+}
+
 export async function captureServiceSnapshot(input: {
   readonly baseDir: string;
   readonly pending: PendingServiceUpdate;
   readonly target: ServiceDatabaseTarget;
-  readonly onlineTarget: ServiceDatabaseTarget | undefined;
+  readonly onlineFiles: ReadonlyArray<StagedServiceFile> | undefined;
   readonly signal: AbortSignal;
   readonly copy: CopyDatabase;
   readonly assertAdmitted: (imageIdentity?: string) => void;
@@ -251,8 +263,7 @@ export async function captureServiceSnapshot(input: {
   const { databasePath } = target.location;
   const backupDir = databaseBackupDir(baseDir, pending.id);
   const stagingDir = `${backupDir}.staging`;
-  const online =
-    input.onlineTarget !== undefined && sameServiceDatabase(input.onlineTarget, target);
+  const online = input.onlineFiles !== undefined;
   const files: ReadonlyArray<DatabaseFileSuffix> = online ? ["", "-wal"] : target.files;
   try {
     signal.throwIfAborted();
@@ -266,12 +277,9 @@ export async function captureServiceSnapshot(input: {
         await syncFile(destination);
       }
     }
-    const staged = files.map((suffix) => {
-      const path = databaseBackupFile(stagingDir, suffix);
-      const stat = inspectRegularServiceFile(path);
-      if (stat === undefined) throw new Error("A staged database file is missing.");
-      return { path, stat };
-    });
+    const staged =
+      input.onlineFiles ??
+      files.map((suffix) => inspectStagedServiceFile(databaseBackupFile(stagingDir, suffix)));
     const stagedDirectory = directoryIdentity(stagingDir);
     input.assertAdmitted();
     signal.throwIfAborted();
@@ -285,9 +293,9 @@ export async function captureServiceSnapshot(input: {
     if (
       !NodeFS.lstatSync(stagingDir).isDirectory() ||
       directoryIdentity(stagingDir) !== stagedDirectory ||
-      staged.some(({ path, stat }) => {
-        const current = inspectRegularServiceFile(path);
-        return current?.dev !== stat.dev || current.ino !== stat.ino;
+      staged.some(({ path, device, inode }) => {
+        const current = inspectStagedServiceFile(path);
+        return current.device !== device || current.inode !== inode;
       })
     ) {
       throw new Error("The staged snapshot changed.");

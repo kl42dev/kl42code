@@ -31,6 +31,7 @@ import {
 } from "./serviceArtifactProbe.ts";
 import {
   acquireLiveServiceLayout,
+  physicalServiceDatabaseDirectory,
   readServiceLayout,
   serviceLayoutMessage,
   serviceUpdateFenceBlocks,
@@ -66,7 +67,16 @@ export function runServicePreflight(input: {
   }
 
   const stateDir = input.stateDir ?? NodePath.dirname(input.databasePath);
-  if (serviceUpdateFenceBlocks(stateDir, input.updateId)) {
+  let physicalDir: string;
+  try {
+    physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
+  } catch {
+    return { status: "blocked", version, reason: serviceLayoutMessage("database-target-unproved") };
+  }
+  if (
+    serviceUpdateFenceBlocks(stateDir, input.updateId) ||
+    (physicalDir !== stateDir && serviceUpdateFenceBlocks(physicalDir, input.updateId))
+  ) {
     return { status: "blocked", version, reason: serviceLayoutMessage("service_update_pending") };
   }
   const layout = readServiceLayout(stateDir);
@@ -74,7 +84,22 @@ export function runServicePreflight(input: {
     return { status: "blocked", version, reason: serviceLayoutMessage(layout) };
   }
 
-  const recorded = recordedMigrations(input.databasePath);
+  const admission =
+    input.updateId === undefined
+      ? acquireLiveServiceLayout(stateDir, input.databasePath)
+      : undefined;
+  if (admission?.ok === false) {
+    return { status: "blocked", version, reason: serviceLayoutMessage(admission.reason) };
+  }
+  let recorded: ReturnType<typeof recordedMigrations>;
+  try {
+    admission?.assertHeld();
+    recorded = recordedMigrations(input.databasePath);
+  } catch {
+    return { status: "blocked", version, reason: serviceLayoutMessage("database-target-unproved") };
+  } finally {
+    admission?.release();
+  }
   if (recorded === null) {
     return {
       status: "blocked",
@@ -130,6 +155,10 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         }),
     );
     if (!admission.ok) return yield* blocked(serviceLayoutMessage(admission.reason));
+    const stateDir = yield* Effect.try({
+      try: () => physicalServiceDatabaseDirectory(input.stateDir, input.databasePath),
+      catch: () => blocked(serviceLayoutMessage("database-target-unproved")),
+    });
 
     const command = pinnedRuntimeCommand(input.runtime);
     const executable = yield* Effect.tryPromise({
@@ -172,6 +201,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     const result = yield* run(
       servicePreflightArgs({
         ...input,
+        stateDir,
         launcherProtocol,
         supportsStateDir: capabilities.status === "ready",
       }),
@@ -228,8 +258,6 @@ export const probeServiceLauncherCapabilities = Effect.fn("cloud.service_preflig
       .pipe(Effect.mapError(failed));
     if (
       launcherGuardPath(result) !== executable.path ||
-      result.stdoutInvalidUtf8 ||
-      result.stdoutTruncated ||
       !(yield* Effect.promise(() => serviceExecutableMatches(artifact.entryPath, executable)))
     )
       return yield* failed();

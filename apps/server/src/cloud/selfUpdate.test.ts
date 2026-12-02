@@ -252,25 +252,36 @@ it.layer(NodeServices.layer)("server self update", (it) => {
   );
 
   // regression: #34502 a remote update never replaces the launcher, so it can be older than the server
-  it.effect("names its launcher's protocol to the staged preflight, not its own", () =>
-    Effect.gen(function* () {
-      const { selfUpdate, preflightProtocols, preflightStateDirectories, stateDir, baseDir } =
-        yield* makeHarness({
-          launcherProtocol: 3,
-        });
-      yield* TestClock.setTime(5_000);
-      expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
-      expect(preflightProtocols).toEqual(["3"]);
-      expect(preflightStateDirectories).toEqual([stateDir]);
-      // That launcher holds no lock between its servers; SSH launches wait on this marker instead.
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      expect(
-        JSON.parse(
-          yield* fs.readFileString(path.join(baseDir, "runtime", "desktop-update-in-progress")),
-        ),
-      ).toEqual({ startedAt: 5_000, expiresAt: 65_000 });
-    }),
+  it.effect.each(["ordinary home", "database-only alias"] as const)(
+    "names the installed launcher protocol and physical state directory for a %s",
+    (location) =>
+      Effect.gen(function* () {
+        const { selfUpdate, preflightProtocols, preflightStateDirectories, stateDir, baseDir } =
+          yield* makeHarness({
+            launcherProtocol: 3,
+          });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const physicalStateDir =
+          location === "ordinary home" ? stateDir : path.join(baseDir, "physical");
+        if (location === "database-only alias") {
+          yield* fs.makeDirectory(stateDir, { recursive: true });
+          yield* fs.makeDirectory(physicalStateDir, { recursive: true });
+          const physicalDatabase = path.join(physicalStateDir, "database.sqlite");
+          yield* fs.writeFileString(physicalDatabase, "");
+          yield* fs.symlink(physicalDatabase, path.join(stateDir, "statev2.sqlite"));
+        }
+        yield* TestClock.setTime(5_000);
+        expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
+        expect(preflightProtocols).toEqual(["3"]);
+        expect(preflightStateDirectories).toEqual([yield* fs.realPath(physicalStateDir)]);
+        // That launcher holds no lock between its servers; SSH launches wait on this marker instead.
+        expect(
+          JSON.parse(
+            yield* fs.readFileString(path.join(baseDir, "runtime", "desktop-update-in-progress")),
+          ),
+        ).toEqual({ startedAt: 5_000, expiresAt: 65_000 });
+      }),
   );
 
   // regression: #5181 make remote updates rollback-safe

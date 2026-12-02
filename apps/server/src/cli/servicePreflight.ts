@@ -5,6 +5,7 @@ import * as Option from "effect/Option";
 import { Command, Flag } from "effect/cli";
 
 import { runServicePreflight } from "../cloud/servicePreflight.ts";
+import { ServiceLauncherHostProcess } from "../cloud/serviceLauncherClient.ts";
 import { SERVICE_PREFLIGHT_UPDATE_ID_ENV } from "../cloud/serviceUpdateFence.ts";
 
 const preflightJson = (input: Parameters<typeof runServicePreflight>[0]) =>
@@ -19,12 +20,13 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
   Command.withHandler(
     Effect.fn(function* ({ databasePath, launcherProtocol, stateDir }) {
       const environment = yield* HostProcess.Environment;
+      const launcher = yield* ServiceLauncherHostProcess;
       yield* Console.log(
         yield* Effect.sync(() =>
           preflightJson({
             databasePath,
             launcherProtocol,
-            updateId: environment[SERVICE_PREFLIGHT_UPDATE_ID_ENV],
+            updateId: launcher.connected ? environment[SERVICE_PREFLIGHT_UPDATE_ID_ENV] : undefined,
             ...(Option.isNone(stateDir) ? {} : { stateDir: stateDir.value }),
           }),
         ),

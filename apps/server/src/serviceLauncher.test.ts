@@ -288,6 +288,33 @@ it.effect.each(["selection-locked", "service-serving-unproved"] as const)(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("treats a corrupt park marker as parked only while the launcher is running", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { baseDir } = yield* acquireIsolatedHomeFixture("t3-corrupt-park-", {
+      createStateDir: true,
+    });
+    const runtime = path.join(baseDir, "runtime");
+    yield* fs.makeDirectory(runtime);
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const owner = yield* Effect.acquireRelease(
+          Effect.sync(() => new NodeSqlite.DatabaseSync(serviceLauncherLockPath(baseDir))),
+          (db) => Effect.sync(() => db.close()),
+        );
+        owner.exec("BEGIN EXCLUSIVE;");
+        assert.isUndefined(yield* Effect.promise(() => readServiceLauncherParkReason(baseDir)));
+        yield* fs.makeDirectory(path.join(runtime, ".service-maintenance-parked"));
+        assert.equal(
+          yield* Effect.promise(() => readServiceLauncherParkReason(baseDir)),
+          "maintenance-parked",
+        );
+      }),
+    );
+    assert.isUndefined(yield* Effect.promise(() => readServiceLauncherParkReason(baseDir)));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 it.effect.each([
   { label: "adopts a pre-fence snapshot", laterRestore: false, fallback: true },
   { label: "keeps the later restored image", laterRestore: true, fallback: true },
@@ -1688,9 +1715,13 @@ if (context.update?.status === "pending") {
       }),
   );
 
-  it.effect.each(["wal", "delete"] as const)(
-    "backs up a %s-mode database (online when WAL) and restores its final state",
-    (journalMode) =>
+  it.effect.each([
+    ["wal", false],
+    ["delete", false],
+    ["wal", true],
+  ] as const)(
+    "backs up a %s-mode database (stop during clone probe: %s)",
+    ([journalMode, stopDuringClone]) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -1761,13 +1792,38 @@ if (context.update?.status === "pending") {
           }),
         );
 
+        const cloneStarted = Promise.withResolvers<AbortSignal | undefined>();
+        const cloneAborted = Promise.withResolvers<boolean>();
         const launcher = new Launcher(
           root,
           yield* Effect.promise(() => readServiceState(statePath)),
           {
-            backupSpaceProbe: { canClone: async () => false },
+            backupSpaceProbe: {
+              canClone: async (_database, _backup, signal) => {
+                if (!stopDuringClone) return false;
+                cloneStarted.resolve(signal);
+                if (signal === undefined) return false;
+                signal.addEventListener("abort", () => cloneAborted.resolve(false), { once: true });
+                return cloneAborted.promise;
+              },
+            },
           },
         );
+        if (stopDuringClone) {
+          const running = launcher.run();
+          yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+          assert.isDefined(
+            yield* Effect.promise(() => Promise.race([cloneStarted.promise, running])),
+          );
+          yield* Effect.promise(() => launcher.stop("SIGTERM"));
+          yield* Effect.promise(() => running);
+          assert.isFalse(yield* Effect.promise(() => cloneAborted.promise));
+          assert.equal(
+            (yield* Effect.promise(() => readServiceState(statePath))).update?.status,
+            "pending",
+          );
+          return;
+        }
         yield* Effect.promise(() =>
           launcher.run().then(
             () => Promise.reject(new Error("launcher unexpectedly completed")),

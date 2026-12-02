@@ -75,7 +75,7 @@ async function runEntry(args: ReadonlyArray<string>): Promise<void> {
     args[1] === "--secret-store-capabilities"
   ) {
     const executablePath = NodeSea.isSea()
-      ? NodeFS.realpathSync.native(process.execPath)
+      ? NodeFS.realpathSync(process.execPath)
       : NodeFS.realpathSync(process.argv[1]!);
     const reply = `${JSON.stringify({ secretStoreGuard: 1, executablePath })}\n`;
     if (Buffer.byteLength(reply) > SERVICE_PROBE_MAX_BYTES) {

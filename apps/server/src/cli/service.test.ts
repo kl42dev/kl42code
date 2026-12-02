@@ -278,6 +278,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       hint: "service restart",
       args: [],
     },
+    {
+      label: "a parked standalone launcher without a service manager",
+      status: {
+        ...status,
+        supported: false,
+        installed: false,
+        current: false,
+        maintenanceReason: "database-image-changed",
+      },
+      hint: "__service-launcher",
+      args: [],
+    },
   ])("status of $label names its next step with --base-dir", (input) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

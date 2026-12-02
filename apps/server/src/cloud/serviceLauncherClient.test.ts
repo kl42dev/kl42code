@@ -8,6 +8,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
+import packageJson from "../../package.json" with { type: "json" };
 
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
@@ -56,6 +57,32 @@ const makeClient = (host: FakeLauncherProcess, currentVersion: string) =>
     Effect.provideService(HostProcess.Environment, host.env),
     Effect.provide(NodeServices.layer),
   );
+
+it.effect.each([true, false])(
+  "only a connected trial startup can use its update admission ID (%s)",
+  (connected) =>
+    Effect.gen(function* () {
+      const host = new FakeLauncherProcess(
+        {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          childVersion: packageJson.version,
+          update: {
+            id: "trial-id",
+            status: "pending",
+            fromVersion: "0.0.1",
+            targetVersion: packageJson.version,
+            dbPath: "/tmp/statev2.sqlite",
+          },
+        },
+        connected,
+      );
+      const trialUpdateId = yield* ServiceLauncherClient.resolveTrialUpdateId.pipe(
+        Effect.provideService(ServiceLauncherClient.ServiceLauncherHostProcess, host),
+        Effect.provideService(HostProcess.Environment, host.env),
+      );
+      expect(trialUpdateId).toBe(connected ? "trial-id" : undefined);
+    }),
+);
 
 // regression: #34502 a remote update never replaces the launcher, so an installed one stays protocol 3
 it.effect.each([3, SERVICE_LAUNCHER_PROTOCOL])(

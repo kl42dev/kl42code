@@ -759,8 +759,8 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
     }),
   );
 
-  it.effect.each(["existing", "absent"] as const)(
-    "preserves an %s target when publication fails partway through",
+  it.effect.each(["existing", "absent", "uncompensated"] as const)(
+    "keeps the correct image for an %s target after interrupted publication",
     (targetState) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -773,14 +773,13 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         yield* writeFixture(fixture.baseDir, `${library}/fixture`, "archived revision");
         const baseDir =
           targetState === "absent" ? path.join(fixture.target, "nested") : fixture.target;
-        if (targetState === "existing") {
+        const previousImage = "8dd61586-a71f-4d34-a118-8882b0da6aa1\n";
+        const targetDatabase = path.join(baseDir, BACKUP_DATABASE);
+        const imagePath = `${targetDatabase}.image-id`;
+        if (targetState !== "absent") {
           yield* writeFixture(baseDir, settings, "previous fixture");
           yield* writeFixture(baseDir, BACKUP_DATABASE, "previous database");
-          yield* writeFixture(
-            baseDir,
-            `${BACKUP_DATABASE}.image-id`,
-            "8dd61586-a71f-4d34-a118-8882b0da6aa1\n",
-          );
+          yield* writeFixture(baseDir, `${BACKUP_DATABASE}.image-id`, previousImage);
           yield* fs.chmod(path.join(baseDir, `${BACKUP_DATABASE}.image-id`), 0o600);
           yield* fs.chmod(path.join(baseDir, "userdata"), 0o755);
         }
@@ -789,19 +788,27 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
 
         const targetLibrary = path.join(baseDir, library);
         const before = yield* snapshotHome(fixture.target);
+        let publishingImage: string | undefined;
         const fault = FileSystem.make({
           ...fs,
           rename: (from, to) =>
-            to === targetLibrary
-              ? Effect.fail(
-                  PlatformError.systemError({
-                    _tag: "PermissionDenied",
-                    module: "FileSystem",
-                    method: "rename",
-                    pathOrDescriptor: to,
-                  }),
-                )
-              : fs.rename(from, to),
+            Effect.gen(function* () {
+              if (to === targetLibrary) publishingImage = yield* fs.readFileString(imagePath);
+              if (
+                to === targetLibrary ||
+                (targetState === "uncompensated" &&
+                  to === targetDatabase &&
+                  from.includes("backup-rollback-"))
+              ) {
+                return yield* PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: to,
+                });
+              }
+              yield* fs.rename(from, to);
+            }),
         });
         const error = yield* EnvironmentBackup.EnvironmentBackup.use((service) =>
           service.restore({ ...archive, baseDir, replace: true, newIdentity: false }),
@@ -811,12 +818,21 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           Effect.flip,
         );
 
-        assert.propertyVal(error, "reason", "publish");
+        assert.isDefined(publishingImage);
+        assert.notEqual(publishingImage, previousImage);
+        assert.propertyVal(
+          error,
+          "reason",
+          targetState === "uncompensated" ? "rollback" : "publish",
+        );
         if (targetState === "existing") {
           assert.deepEqual(
             yield* snapshotHome(fixture.target, { ignoreSecretStoreLock: true }),
             before,
           );
+        } else if (targetState === "uncompensated") {
+          assert.equal(yield* fs.readFileString(imagePath), publishingImage);
+          assert.isFalse(yield* fs.exists(targetDatabase));
         } else {
           // A failed fresh restore keeps only the checked directories and persistent secret-store.lock.
           assert.deepEqual(
@@ -1448,9 +1464,13 @@ process.exit(command === "serve" ? 79 : 1);
 
         // A pre-fence launcher can leave a snapshot without reserving the physical home.
         yield* fs.remove(path.join(target.stateDir, ".service-update-pending"));
+        const imagePath = `${targetDatabase}.image-id`;
+        const priorImage = yield* fs.readFileString(imagePath);
+        yield* fs.writeFileString(path.join(snapshotDir, ".restore-pending"), priorImage);
         yield* backup
           .restore({ ...archive, baseDir: target.baseDir, replace: true, newIdentity: false })
           .pipe(Effect.provide(target.hostLayer));
+        assert.notEqual(yield* fs.readFileString(imagePath), priorImage);
         yield* fs.remove(path.join(launcherBase, "runtime", "versions", "1.1.0"), {
           recursive: true,
         });

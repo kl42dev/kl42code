@@ -4,7 +4,20 @@ import * as NodePath from "node:path";
 
 import { acquireLayoutLock, SecretStoreLockError } from "../auth/SecretStoreLock.ts";
 import { classifySecretStoreLayout, resolveStateDirectory } from "../auth/secretStoreLayout.ts";
-import { readServiceUpdateFence, serviceDatabaseDirectories } from "./serviceUpdateFence.ts";
+import {
+  readServiceUpdateFence,
+  resolveDatabasePath,
+  serviceDatabaseDirectories,
+} from "./serviceUpdateFence.ts";
+
+export function physicalServiceDatabaseDirectory(stateDir: string, databasePath: string): string {
+  try {
+    return NodePath.dirname(resolveDatabasePath(databasePath));
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return stateDir;
+    throw cause;
+  }
+}
 
 export function serviceUpdateFenceBlocks(
   stateDir: string,
@@ -98,9 +111,15 @@ export function acquireLiveServiceLayout(
   }
   const logical = acquireServiceLayout(stateDir, "shared", true);
   if (!logical.ok) return logical;
+  const assertLogical = () => {
+    logical.assertHeld();
+    if (serviceUpdateFenceBlocks(stateDir, undefined, launcherBaseDir)) {
+      throw new Error("A service update owns this database.");
+    }
+  };
   const resolveDatabaseDirectory = () => {
     try {
-      return NodePath.dirname(NodeFS.realpathSync.native(databasePath));
+      return NodePath.dirname(NodeFS.realpathSync(databasePath));
     } catch (cause) {
       if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
       if (NodeFS.lstatSync(databasePath, { throwIfNoEntry: false }) !== undefined) throw cause;
@@ -109,11 +128,8 @@ export function acquireLiveServiceLayout(
   };
   try {
     const databaseDirectory = resolveDatabaseDirectory();
-    if (
-      databaseDirectory === undefined ||
-      databaseDirectory === NodeFS.realpathSync.native(stateDir)
-    ) {
-      return logical;
+    if (databaseDirectory === undefined || databaseDirectory === NodeFS.realpathSync(stateDir)) {
+      return { ...logical, assertHeld: assertLogical };
     }
     const physical = acquireServiceLayout(databaseDirectory, "shared");
     if (!physical.ok) {
@@ -123,7 +139,7 @@ export function acquireLiveServiceLayout(
     return {
       ok: true,
       assertHeld: () => {
-        logical.assertHeld();
+        assertLogical();
         physical.assertHeld();
         if (resolveDatabaseDirectory() !== databaseDirectory) {
           throw new Error("The physical database directory changed.");

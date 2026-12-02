@@ -225,6 +225,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     stateAfterStop?: string;
     afterStop?: Effect.Effect<void>;
     duringPreflight?: Effect.Effect<void>;
+    invalidPreflightUtf8?: boolean;
     launcherProbe?: ProcessRunner.ProcessRunner["Service"]["run"];
     maintenanceActivity?: { readonly code: number; readonly stdout: string };
     /** `undefined` makes `loginctl show-user` fail, as when logind does not know the user. */
@@ -280,7 +281,8 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
           timedOut: false,
           stdoutTruncated: false,
           stderrTruncated: false,
-          stdoutInvalidUtf8: false,
+          stdoutInvalidUtf8:
+            input.args[0] === "__service-preflight" && control.invalidPreflightUtf8 === true,
           stderrInvalidUtf8: false,
         };
       }
@@ -499,6 +501,15 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
 });
 
 it.layer(NodeServices.layer)("boot service install", (it) => {
+  it.effect("rejects staged preflight with invalid UTF-8 even when decoded JSON looks ready", () =>
+    Effect.gen(function* () {
+      const { service, fs, statePath, control } = yield* makeHarness();
+      control.invalidPreflightUtf8 = true;
+      const error = yield* service.install().pipe(Effect.flip);
+      expect(error.message).toContain("could not confirm");
+      expect(yield* fs.exists(statePath)).toBe(false);
+    }),
+  );
   it.effect.each([
     ["unmanaged inactive", 4, "inactive", "unmanaged"],
     ["unmanaged unknown", 4, "unknown", "unmanaged"],
@@ -579,7 +590,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         const path = yield* Path.Path;
         const direct = (version: string) => `#!${process.execPath}
 const fs = require("node:fs");
-console.log(JSON.stringify({ secretStoreGuard: 1, executablePath: fs.realpathSync.native(process.argv[1]) }));
+console.log(JSON.stringify({ secretStoreGuard: 1, executablePath: fs.realpathSync(process.argv[1]) }));
 // fixture version ${version}
 `;
         yield* fs.writeFileString(runtime.entryPath, direct("1.2.3"));

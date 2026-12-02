@@ -236,22 +236,44 @@ function formatServiceMaintenance(
   const next =
     status.installed && status.otherBaseDir === undefined ? commands.restart : commands.launcher;
   const reason = status.maintenanceReason;
-  const recovery =
-    reason === "fallback-preflight-blocked"
-      ? "Repair the previous runtime so it can read the database."
-      : reason === "candidate-preflight-blocked" || reason === "candidate-runtime-changed"
-        ? "Repair the staged runtime, or abandon the update."
-        : reason === "child-exit-79" || reason === "restore_journal" || reason === "layout_recovery"
-          ? "Read the log and finish the maintenance it names."
-          : "Resolve the condition in the log.";
+  const recovery = (() => {
+    switch (reason) {
+      case "fallback-preflight-blocked":
+        return "Repair the previous runtime so it can read the database.";
+      case "candidate-preflight-blocked":
+      case "candidate-runtime-changed":
+        return "Repair the staged runtime, or abandon the update.";
+      case "state-dir-owned":
+      case "home-owned":
+        return "Stop the other T3 Code server for this database.";
+      case "selection-unreadable":
+        return "Restore a valid runtime/service-state.json from the service installation or a backup.";
+      case "update-fence-unreadable":
+        return "Stop the launcher and check the permissions and contents of .service-update-pending beside the database.";
+      case "child-exit-79":
+      case "restore_journal":
+      case "layout_recovery":
+        return "Read the log and finish the maintenance it names.";
+      case "snapshot-unproved":
+        return "Inspect the update snapshot or use the abandon command below.";
+      default:
+        return "Resolve the condition in the log.";
+    }
+  })();
   return [
     reason === undefined
       ? "  Status: service update in progress"
       : `  Status: parked for maintenance (${reason})`,
     `  Logs: ${status.logPath}`,
-    ...(reason === undefined
-      ? [`  Next: Wait for the update, or run \`${next}\` to resume it if the launcher is stopped.`]
-      : [`  Next: ${recovery} Then run \`${next}\`.`]),
+    ...(reason === "waiting-disk-space"
+      ? [
+          "  Next: Free disk space on the home and database volumes. The launcher retries automatically.",
+        ]
+      : reason === undefined
+        ? [
+            `  Next: Wait for the update, or run \`${next}\` to resume it if the launcher is stopped.`,
+          ]
+        : [`  Next: ${recovery} Then run \`${next}\`.`]),
     ...(commands.abandon === undefined
       ? []
       : [`  To give up the update, stop its launcher and run \`${commands.abandon}\`.`]),

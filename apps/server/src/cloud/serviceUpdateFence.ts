@@ -50,7 +50,10 @@ export async function publishServiceUpdateFence(
   fence: ServiceUpdateFence,
   assertAdmitted: () => void,
 ): Promise<void> {
-  if (sameServiceUpdateFence(readServiceUpdateFence(directory), fence)) return;
+  if (sameServiceUpdateFence(readServiceUpdateFence(directory), fence)) {
+    await syncDirectory(directory);
+    return;
+  }
   const path = fencePath(directory);
   const staged = `${path}.${NodeCrypto.randomUUID()}.staging`;
   try {

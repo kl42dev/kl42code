@@ -2171,7 +2171,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
 
   const status: BootService["Service"]["status"] = Effect.gen(function* () {
     const manager = detectedManager;
-    const maintenanceReason = yield* Effect.tryPromise({
+    const parkReason = yield* Effect.tryPromise({
       try: () => readServiceLauncherParkReason(input.baseDir),
       catch: () => admissionFailure("Could not read the launcher's maintenance status."),
     });
@@ -2184,10 +2184,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         admissionFailure(
           "Could not read the service update fence. Check the home and its permissions.",
         ),
-    });
+    }).pipe(Effect.result);
+    const maintenanceReason =
+      parkReason ?? (fence._tag === "Failure" ? "update-fence-unreadable" : undefined);
     const pending = yield* Effect.promise(() => readPendingServiceUpdateState(input.baseDir));
     const pendingUpdateBaseDir =
-      fence?.launcherBaseDir ??
+      (fence._tag === "Success" ? fence.success?.launcherBaseDir : undefined) ??
       (pending !== undefined && pending.kind !== "unreadable_state" ? input.baseDir : undefined);
     const maintenance = {
       ...(maintenanceReason === undefined ? {} : { maintenanceReason }),

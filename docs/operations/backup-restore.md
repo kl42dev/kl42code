@@ -171,14 +171,13 @@ the physical database image identity, even when it preserves the environment
 identity. A leftover trial snapshot from before the restore cannot replace the
 restored image.
 
-If `t3 service status` reports **parked for maintenance**, the launcher is still
-running and its server is stopped. Check the service log for the refusal.
-Preserve any snapshot under `runtime/db-backup` and the pending selection while
-investigating. A `database-image-changed` result ends that update and retains its
-snapshot for inspection. A snapshot from an older launcher without an image
-binding requires offline inspection before recovery. Resolve the condition and
-explicitly restart the service. Start Desktop again only after maintenance is
-complete.
+While a service update is pending, the launcher reserves the physical state
+directory, including for restores addressed through another T3 home. Run
+`t3 service status` or `t3 status` for the home named in the refusal. If it is
+parked, follow the recovery step in the output and keep the snapshot under
+`runtime/db-backup`. For an update that cannot resume, see
+[abandoning a pending update](../user/background-service.md#troubleshooting)
+before retrying a restore or starting Desktop.
 
 - **Move or recover the original.** Restore without `--new-identity` to keep the
   environment ID, link keys, and access state. The restored copy is the original
