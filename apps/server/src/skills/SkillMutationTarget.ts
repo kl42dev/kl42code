@@ -39,6 +39,11 @@ import {
 } from "../workspace/SkillCheckoutTarget.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import {
+  parseSkillIdentity,
+  serializeSkillIdentity,
+  type SkillCheckoutWitness,
+} from "./skillCheckoutWitness.ts";
+import {
   makeReadSkillGitCoreSymlinks,
   makeReadSkillGitHead,
   makeReadSkillGitIndex,
@@ -131,6 +136,7 @@ export type ProvedTarget = {
   readonly checkoutKey: string | null;
   readonly scope?: "environment" | "registered" | "worktree";
   readonly workspaceRoot?: string | null;
+  readonly checkoutWitness?: SkillCheckoutWitness;
   readonly git: Git;
   readonly projectWideLink: ProjectWideLink;
   readonly operationClasses: ReadonlyArray<SkillOperationClass>;
@@ -221,27 +227,6 @@ export type SetupClaudeSpellingCheck = {
   readonly claudeAliasIdentity: Identity | null;
 };
 
-export type DestinationRecoveryLocator = {
-  readonly scope: "environment" | "registered" | "worktree";
-  readonly projectId: ProjectId | null;
-  readonly threadId: ThreadId | null;
-  readonly checkoutKey: string | null;
-  readonly workspaceRoot: string | null;
-  readonly boundaryIdentity: Identity;
-  readonly parentIdentities: ReadonlyArray<Identity>;
-  readonly git:
-    | {
-        readonly kind: "owned";
-        readonly commonDirIdentity: Identity;
-        readonly gitDirIdentity: Identity;
-      }
-    | {
-        readonly kind: "none";
-        readonly reason: "environment" | "no-repository" | "task-folder";
-      };
-  readonly targetIdentity: SkillOperationTargetIdentity;
-};
-
 /** @public Consumed by S2-C when the operation handlers land. */
 export class SkillMutationTarget extends Context.Service<
   SkillMutationTarget,
@@ -253,7 +238,8 @@ export class SkillMutationTarget extends Context.Service<
       options?: { readonly observeLink: true },
     ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
     readonly proveDestinationRecovery: (
-      locator: DestinationRecoveryLocator,
+      witness: SkillCheckoutWitness,
+      targetIdentity: SkillOperationTargetIdentity,
       leaf: string,
     ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
     readonly proveLinkPreflight: (
@@ -684,6 +670,45 @@ const make = Effect.gen(function* () {
     if (!matchesClaudeAliasIndex(stdout)) return yield* refuse("symlink");
   });
 
+  const buildCheckoutWitness = (
+    requested: SkillMutationDestination,
+    owner: Effect.Success<ReturnType<typeof locateOwner>>,
+    rootKind: RootKind,
+    parents: ReadonlyArray<Directory>,
+  ): SkillCheckoutWitness | undefined => {
+    if (rootKind !== NEUTRAL || parents.length !== 2) {
+      return undefined;
+    }
+    return {
+      version: 1,
+      requested,
+      scope: owner.scope,
+      projectId: owner.projectId,
+      checkoutKey: owner.checkoutKey,
+      workspaceRoot: owner.workspaceRoot,
+      rootKind: NEUTRAL,
+      boundaryPath: owner.root.path,
+      boundaryIdentity: serializeSkillIdentity(owner.root.identity),
+      parentIdentities: [
+        serializeSkillIdentity(parents[0]!.identity),
+        serializeSkillIdentity(parents[1]!.identity),
+      ],
+      git:
+        owner.git.kind === "owned"
+          ? {
+              kind: "owned",
+              commonDirPath: owner.git.commonDir.path,
+              commonDirIdentity: serializeSkillIdentity(owner.git.commonDir.identity),
+              gitDirPath: owner.git.gitDir.path,
+              gitDirIdentity: serializeSkillIdentity(owner.git.gitDir.identity),
+            }
+          : {
+              kind: "none",
+              reason: owner.git.reason,
+            },
+    };
+  };
+
   const seal = (
     session: SkillMutationSession,
     intent: SkillMutationDestination,
@@ -702,6 +727,7 @@ const make = Effect.gen(function* () {
           ? FILESYSTEM
           : ALL_CLASSES;
     const { scope, projectId, checkoutKey, workspaceRoot, git, projectWideLink } = owner;
+    const checkoutWitness = buildCheckoutWitness(intent, owner, rootKind, parents);
     return {
       rootKind,
       boundary: owner.root,
@@ -714,6 +740,7 @@ const make = Effect.gen(function* () {
       checkoutKey,
       scope,
       workspaceRoot,
+      ...(checkoutWitness === undefined ? {} : { checkoutWitness }),
       git,
       projectWideLink,
       operationClasses,
@@ -826,104 +853,117 @@ const make = Effect.gen(function* () {
   });
 
   const proveDestinationRecovery: SkillMutationTarget["Service"]["proveDestinationRecovery"] =
-    Effect.fn("SkillMutationTarget.proveDestinationRecovery")(function* (locator, leaf) {
-      if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
-      let destination: SkillMutationDestination;
-      if (locator.scope === "environment") {
-        if (locator.projectId !== null || locator.threadId !== null) {
-          return yield* refuse("changed");
+    Effect.fn("SkillMutationTarget.proveDestinationRecovery")(
+      function* (witness, expectedTargetIdentity, leaf) {
+        if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
+        const threadId = witness.requested.kind === "checkout" ? witness.requested.threadId : null;
+        let destination: SkillMutationDestination;
+        if (witness.scope === "environment") {
+          if (witness.projectId !== null || threadId !== null) {
+            return yield* refuse("changed");
+          }
+          destination = { kind: "environment" };
+        } else if (witness.scope === "registered") {
+          if (witness.projectId === null || threadId !== null) {
+            return yield* refuse("changed");
+          }
+          destination = { kind: "registered", projectId: witness.projectId };
+        } else {
+          if (witness.projectId === null || threadId === null) {
+            return yield* refuse("changed");
+          }
+          destination = {
+            kind: "checkout",
+            projectId: witness.projectId,
+            threadId,
+          };
         }
-        destination = { kind: "environment" };
-      } else if (locator.scope === "registered") {
-        if (locator.projectId === null || locator.threadId !== null) {
-          return yield* refuse("changed");
-        }
-        destination = { kind: "registered", projectId: locator.projectId };
-      } else {
-        if (locator.projectId === null || locator.threadId === null) {
-          return yield* refuse("changed");
-        }
-        destination = {
-          kind: "checkout",
-          projectId: locator.projectId,
-          threadId: locator.threadId,
-        };
-      }
 
-      const owner = yield* locateOwner(destination);
-      if (
-        owner.scope !== locator.scope ||
-        owner.projectId !== locator.projectId ||
-        owner.checkoutKey !== locator.checkoutKey ||
-        owner.workspaceRoot !== locator.workspaceRoot ||
-        !sameIdentity(owner.root.identity, locator.boundaryIdentity)
-      ) {
-        return yield* refuse("changed");
-      }
-      if (owner.git.kind !== locator.git.kind) {
-        return yield* refuse("changed");
-      }
-      if (owner.git.kind === "owned" && locator.git.kind === "owned") {
+        const owner = yield* locateOwner(destination);
         if (
-          !sameIdentity(owner.git.commonDir.identity, locator.git.commonDirIdentity) ||
-          !sameIdentity(owner.git.gitDir.identity, locator.git.gitDirIdentity)
+          owner.scope !== witness.scope ||
+          owner.projectId !== witness.projectId ||
+          owner.checkoutKey !== witness.checkoutKey ||
+          owner.workspaceRoot !== witness.workspaceRoot ||
+          !sameIdentity(owner.root.identity, parseSkillIdentity(witness.boundaryIdentity))
         ) {
           return yield* refuse("changed");
         }
-      } else if (
-        owner.git.kind === "none" &&
-        locator.git.kind === "none" &&
-        owner.git.reason !== locator.git.reason
-      ) {
-        return yield* refuse("changed");
-      }
-
-      yield* rejectPersonalOverlap(owner, NEUTRAL);
-      const observed = yield* proveEntry(owner, NEUTRAL, leaf, true);
-      if (observed.parents.length !== locator.parentIdentities.length) {
-        return yield* refuse("changed");
-      }
-      for (let index = 0; index < observed.parents.length; index += 1) {
-        if (!sameIdentity(observed.parents[index]!.identity, locator.parentIdentities[index]!)) {
+        if (owner.git.kind !== witness.git.kind) {
           return yield* refuse("changed");
         }
-      }
-      const targetIdentity = SkillOperationTargetIdentity.make(
-        `skill:v1:${digest([owner.scope, owner.projectId, owner.checkoutKey, NEUTRAL, observed.leaf.normalize("NFC").toLowerCase()])}`,
-      );
-      if (targetIdentity !== locator.targetIdentity) {
-        return yield* refuse("changed");
-      }
-      return {
-        rootKind: NEUTRAL,
-        boundary: owner.root,
-        parents: observed.parents,
-        parent: observed.parent,
-        leaf: observed.leaf,
-        entry: observed.entry,
-        sourceDefinition: null,
-        projectId: owner.projectId,
-        checkoutKey: owner.checkoutKey,
-        scope: owner.scope,
-        workspaceRoot: owner.workspaceRoot,
-        git: owner.git,
-        projectWideLink: owner.projectWideLink,
-        operationClasses: observed.entry.kind === "absent" ? FILESYSTEM : [],
-        targetIdentity,
-        observedAt: digest([
-          "recovery:v1",
-          snapshotKey(destination),
-          owner.root,
-          owner.registered,
-          observed.parents,
-          observed.parent,
-          observed.leaf,
-          observed.entry,
-          owner.git,
-          owner.projectWideLink,
-        ]),
-      } satisfies ProvedTarget;
-    });
+        if (owner.git.kind === "owned" && witness.git.kind === "owned") {
+          if (
+            !sameIdentity(
+              owner.git.commonDir.identity,
+              parseSkillIdentity(witness.git.commonDirIdentity),
+            ) ||
+            !sameIdentity(owner.git.gitDir.identity, parseSkillIdentity(witness.git.gitDirIdentity))
+          ) {
+            return yield* refuse("changed");
+          }
+        } else if (
+          owner.git.kind === "none" &&
+          witness.git.kind === "none" &&
+          owner.git.reason !== witness.git.reason
+        ) {
+          return yield* refuse("changed");
+        }
+
+        yield* rejectPersonalOverlap(owner, NEUTRAL);
+        const observed = yield* proveEntry(owner, NEUTRAL, leaf, true);
+        if (observed.parents.length !== witness.parentIdentities.length) {
+          return yield* refuse("changed");
+        }
+        for (let index = 0; index < observed.parents.length; index += 1) {
+          if (
+            !sameIdentity(
+              observed.parents[index]!.identity,
+              parseSkillIdentity(witness.parentIdentities[index]!),
+            )
+          ) {
+            return yield* refuse("changed");
+          }
+        }
+        const targetIdentity = SkillOperationTargetIdentity.make(
+          `skill:v1:${digest([owner.scope, owner.projectId, owner.checkoutKey, NEUTRAL, observed.leaf.normalize("NFC").toLowerCase()])}`,
+        );
+        if (targetIdentity !== expectedTargetIdentity) {
+          return yield* refuse("changed");
+        }
+        const checkoutWitness = buildCheckoutWitness(destination, owner, NEUTRAL, observed.parents);
+        return {
+          rootKind: NEUTRAL,
+          boundary: owner.root,
+          parents: observed.parents,
+          parent: observed.parent,
+          leaf: observed.leaf,
+          entry: observed.entry,
+          sourceDefinition: null,
+          projectId: owner.projectId,
+          checkoutKey: owner.checkoutKey,
+          scope: owner.scope,
+          workspaceRoot: owner.workspaceRoot,
+          ...(checkoutWitness === undefined ? {} : { checkoutWitness }),
+          git: owner.git,
+          projectWideLink: owner.projectWideLink,
+          operationClasses: observed.entry.kind === "absent" ? FILESYSTEM : [],
+          targetIdentity,
+          observedAt: digest([
+            "recovery:v1",
+            snapshotKey(destination),
+            owner.root,
+            owner.registered,
+            observed.parents,
+            observed.parent,
+            observed.leaf,
+            observed.entry,
+            owner.git,
+            owner.projectWideLink,
+          ]),
+        } satisfies ProvedTarget;
+      },
+    );
 
   const proveSetupParents: SkillMutationTarget["Service"]["proveSetupParents"] = Effect.fn(
     "SkillMutationTarget.proveSetupParents",

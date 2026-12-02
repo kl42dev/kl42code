@@ -37,18 +37,18 @@ const opOne = SkillOperationId.make("1".repeat(32));
 
 const makeLocator = (overrides?: Partial<SkillCheckoutLocator>): SkillCheckoutLocator => ({
   version: 1,
+  requested: { kind: "registered", projectId: projectOne },
   scope: "registered",
   projectId: projectOne,
-  threadId: null,
   checkoutKey: "registered",
   workspaceRoot: "/workspace/project-1",
   rootKind: ".agents/skills",
-  boundary: { path: "/workspace/project-1", identity: { dev: "1", ino: "100" } },
-  parents: [
-    { path: "/workspace/project-1/.agents", identity: { dev: "1", ino: "101" } },
-    { path: "/workspace/project-1/.agents/skills", identity: { dev: "1", ino: "102" } },
+  boundaryPath: "/workspace/project-1",
+  boundaryIdentity: { dev: "1", ino: "100" },
+  parentIdentities: [
+    { dev: "1", ino: "101" },
+    { dev: "1", ino: "102" },
   ],
-  parent: { path: "/workspace/project-1/.agents/skills", identity: { dev: "1", ino: "102" } },
   git: { kind: "none", reason: "no-repository" },
   ...overrides,
 });
@@ -128,16 +128,17 @@ describe("SkillPlacementStore", () => {
 
           const registered = yield* store.insertCopyPlacement(makeCopyInput());
           const envLocator = makeLocator({
+            requested: { kind: "environment" },
             scope: "environment",
             projectId: null,
-            checkoutKey: "environment",
+            checkoutKey: null,
             workspaceRoot: null,
-            boundary: { path: "/home/tester", identity: { dev: "2", ino: "200" } },
-            parents: [
-              { path: "/home/tester/.agents", identity: { dev: "2", ino: "201" } },
-              { path: "/home/tester/.agents/skills", identity: { dev: "2", ino: "202" } },
+            boundaryPath: "/home/tester",
+            boundaryIdentity: { dev: "2", ino: "200" },
+            parentIdentities: [
+              { dev: "2", ino: "201" },
+              { dev: "2", ino: "202" },
             ],
-            parent: { path: "/home/tester/.agents/skills", identity: { dev: "2", ino: "202" } },
             git: { kind: "none", reason: "environment" },
           });
           const envCopy = yield* store.insertCopyPlacement(
@@ -168,18 +169,15 @@ describe("SkillPlacementStore", () => {
                 rootFamily: "neutral",
               }),
               checkoutLocator: makeLocator({
+                requested: { kind: "checkout", projectId: projectOne, threadId: threadOne },
                 scope: "worktree",
-                threadId: threadOne,
                 checkoutKey: worktreeKey,
-                boundary: { path: "/workspace/wt-1", identity: { dev: "3", ino: "300" } },
-                parents: [
-                  { path: "/workspace/wt-1/.agents", identity: { dev: "3", ino: "301" } },
-                  { path: "/workspace/wt-1/.agents/skills", identity: { dev: "3", ino: "302" } },
+                boundaryPath: "/workspace/wt-1",
+                boundaryIdentity: { dev: "3", ino: "300" },
+                parentIdentities: [
+                  { dev: "3", ino: "301" },
+                  { dev: "3", ino: "302" },
                 ],
-                parent: {
-                  path: "/workspace/wt-1/.agents/skills",
-                  identity: { dev: "3", ino: "302" },
-                },
               }),
               lastOperationId: opWorktree,
             }),
@@ -269,7 +267,10 @@ describe("SkillPlacementStore", () => {
               makeCopyInput({
                 projectId: projectTwo,
                 leaf: "alpha",
-                checkoutLocator: makeLocator({ projectId: projectTwo }),
+                checkoutLocator: makeLocator({
+                  requested: { kind: "registered", projectId: projectTwo },
+                  projectId: projectTwo,
+                }),
                 lastOperationId: null,
               }),
             )

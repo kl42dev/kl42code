@@ -1,14 +1,13 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Domain-separated SHA-256 digests for Copy plans and step images.
 import * as NodeCrypto from "node:crypto";
 
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts";
 import {
   LibraryComponentId,
   LibraryContentDigest,
   LibraryPackageId,
   LibraryRevisionId,
 } from "@t3tools/contracts/library";
-import type * as SkillOps from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -23,33 +22,18 @@ import type {
   SkillOperationWorkerProof,
 } from "./SkillOperationObservation.ts";
 import { SkillPlacementStore } from "./SkillPlacementStore.ts";
-import type { SkillTreeIdentity } from "./skillTreeObservation.ts";
+import {
+  SKILL_WITNESS_STRICT_SCHEMA,
+  SkillCheckoutWitnessSchema,
+  matchesSerializedSkillIdentity,
+} from "./skillCheckoutWitness.ts";
 
-export const COPY_STRICT_SCHEMA = { onExcessProperty: "error" } as const;
+export const COPY_STRICT_SCHEMA = SKILL_WITNESS_STRICT_SCHEMA;
 const SAFE_REASON_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u;
 const RESERVED_SLOT_LEAF_PATTERN = /^\.t3-skill-(?:stage|quarantine|swap)-/u;
 
-const DecimalIdSchema = Schema.String.check(Schema.isPattern(/^-?(?:0|[1-9][0-9]{0,20})$/u));
-
-export const CopySerializedIdentitySchema = Schema.Struct({
-  dev: DecimalIdSchema,
-  ino: DecimalIdSchema,
-});
-export type CopySerializedIdentity = typeof CopySerializedIdentitySchema.Type;
-
 export const CopyInstallStepKindSchema = Schema.Literals(["ensure-git-exclude", "publish-copy"]);
 export type CopyInstallStepKind = typeof CopyInstallStepKindSchema.Type;
-
-export const CopyInstallDestinationSchema = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("environment") }),
-  Schema.Struct({ kind: Schema.Literal("registered"), projectId: ProjectId }),
-  Schema.Struct({
-    kind: Schema.Literal("checkout"),
-    projectId: ProjectId,
-    threadId: ThreadId,
-  }),
-]);
-export type CopyInstallDestination = typeof CopyInstallDestinationSchema.Type;
 
 export const CopyInstallGitPlanSchema = Schema.Union([
   Schema.Struct({
@@ -59,8 +43,6 @@ export const CopyInstallGitPlanSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("owned"),
     environmentId: EnvironmentId,
-    commonDirIdentity: CopySerializedIdentitySchema,
-    gitDirIdentity: CopySerializedIdentitySchema,
     initialBlockPresent: Schema.Boolean,
     initialBlockDigest: Schema.NullOr(LibraryContentDigest),
     expectedBlockDigest: LibraryContentDigest,
@@ -72,19 +54,8 @@ export type CopyInstallGitPlan = typeof CopyInstallGitPlanSchema.Type;
 export const CopyInstallPersistedPlanSchema = Schema.Struct({
   copyVersion: Schema.Literal(1),
   mode: Schema.Literal("install-copy"),
-  destination: CopyInstallDestinationSchema,
-  scope: Schema.Literals(["environment", "registered", "worktree"]),
-  checkoutKey: Schema.NullOr(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024))),
-  workspaceRoot: Schema.NullOr(
-    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096)),
-  ),
-  rootKind: Schema.Literal(".agents/skills"),
+  witness: SkillCheckoutWitnessSchema,
   leaf: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
-  boundaryIdentity: CopySerializedIdentitySchema,
-  parentIdentities: Schema.Array(CopySerializedIdentitySchema).check(
-    Schema.isMinLength(2),
-    Schema.isMaxLength(2),
-  ),
   packageId: LibraryPackageId,
   revisionId: LibraryRevisionId,
   componentId: LibraryComponentId,
@@ -111,27 +82,6 @@ export function copySha256Hex(input: string): string {
   return NodeCrypto.createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-export function serializeCopyIdentity(identity: SkillTreeIdentity): CopySerializedIdentity {
-  return {
-    dev: identity.dev.toString(),
-    ino: identity.ino.toString(),
-  };
-}
-
-function parseCopyIdentity(identity: CopySerializedIdentity): SkillTreeIdentity {
-  return {
-    dev: BigInt(identity.dev),
-    ino: BigInt(identity.ino),
-  };
-}
-
-export function matchesCopySerializedIdentity(
-  actual: SkillTreeIdentity,
-  expected: CopySerializedIdentity,
-): boolean {
-  return actual.dev.toString() === expected.dev && actual.ino.toString() === expected.ino;
-}
-
 export function isReservedSkillLeafName(leaf: string): boolean {
   const folded = leaf.toLowerCase();
   return folded === ".git" || RESERVED_SLOT_LEAF_PATTERN.test(folded);
@@ -156,7 +106,8 @@ function isValidStepSequence(plan: CopyInstallPersistedPlan): boolean {
     plan.steps.length === 2 &&
     plan.steps[0] === "ensure-git-exclude" &&
     plan.steps[1] === "publish-copy" &&
-    plan.git.kind === "owned"
+    plan.git.kind === "owned" &&
+    plan.witness.git.kind === "owned"
   );
 }
 
@@ -169,23 +120,23 @@ export function copyInstallStepImages(
 ): ReadonlyArray<{ readonly preimage: string; readonly postimage: string }> {
   return plan.steps.map((step) => {
     if (step === "ensure-git-exclude") {
-      if (plan.git.kind !== "owned") {
+      if (plan.git.kind !== "owned" || plan.witness.git.kind !== "owned") {
         throw new Error("ensure-git-exclude step requires owned Git plan.");
       }
       return {
         preimage: copyStepImage("preimage", {
           step,
-          boundary: plan.boundaryIdentity,
-          commonDir: plan.git.commonDirIdentity,
-          gitDir: plan.git.gitDirIdentity,
+          boundary: plan.witness.boundaryIdentity,
+          commonDir: plan.witness.git.commonDirIdentity,
+          gitDir: plan.witness.git.gitDirIdentity,
           blockPresent: plan.git.initialBlockPresent,
           blockDigest: plan.git.initialBlockDigest,
         }),
         postimage: copyStepImage("postimage", {
           step,
-          boundary: plan.boundaryIdentity,
-          commonDir: plan.git.commonDirIdentity,
-          gitDir: plan.git.gitDirIdentity,
+          boundary: plan.witness.boundaryIdentity,
+          commonDir: plan.witness.git.commonDirIdentity,
+          gitDir: plan.witness.git.gitDirIdentity,
           blockPresent: true,
           blockDigest: plan.git.expectedBlockDigest,
         }),
@@ -194,49 +145,22 @@ export function copyInstallStepImages(
     return {
       preimage: copyStepImage("preimage", {
         step,
-        boundary: plan.boundaryIdentity,
-        parents: plan.parentIdentities,
+        boundary: plan.witness.boundaryIdentity,
+        parents: plan.witness.parentIdentities,
         leaf: plan.leaf,
         leafState: "absent",
         descriptorDigest: plan.descriptorDigest,
       }),
       postimage: copyStepImage("postimage", {
         step,
-        boundary: plan.boundaryIdentity,
-        parents: plan.parentIdentities,
+        boundary: plan.witness.boundaryIdentity,
+        parents: plan.witness.parentIdentities,
         leaf: plan.leaf,
         leafState: "present",
         descriptorDigest: plan.descriptorDigest,
       }),
     };
   });
-}
-
-export function buildCopyRecoveryLocator(
-  plan: CopyInstallPersistedPlan,
-  targetIdentity: SkillOps.SkillOperationTargetIdentity,
-): Target.DestinationRecoveryLocator {
-  return {
-    scope: plan.scope,
-    projectId: plan.destination.kind === "environment" ? null : plan.destination.projectId,
-    threadId: plan.destination.kind === "checkout" ? plan.destination.threadId : null,
-    checkoutKey: plan.checkoutKey,
-    workspaceRoot: plan.workspaceRoot,
-    boundaryIdentity: parseCopyIdentity(plan.boundaryIdentity),
-    parentIdentities: plan.parentIdentities.map(parseCopyIdentity),
-    git:
-      plan.git.kind === "owned"
-        ? {
-            kind: "owned",
-            commonDirIdentity: parseCopyIdentity(plan.git.commonDirIdentity),
-            gitDirIdentity: parseCopyIdentity(plan.git.gitDirIdentity),
-          }
-        : {
-            kind: "none",
-            reason: plan.git.reason,
-          },
-    targetIdentity,
-  };
 }
 
 function isProvedTarget(proof: SkillOperationWorkerProof): proof is Target.ProvedTarget {
@@ -262,8 +186,11 @@ export function makeCopyInstallObserver(deps: {
     if (!isValidStepSequence(plan) || operation.steps.length !== plan.steps.length) {
       return null;
     }
-    const locator = buildCopyRecoveryLocator(plan, operation.targetIdentity);
-    const proved = yield* deps.targets.proveDestinationRecovery(locator, plan.leaf);
+    const proved = yield* deps.targets.proveDestinationRecovery(
+      plan.witness,
+      operation.targetIdentity,
+      plan.leaf,
+    );
     if (!hasExactNeutralParentPath(proved.boundary.path, proved.parent.path)) {
       return null;
     }
@@ -363,7 +290,7 @@ export function makeCopyInstallObserver(deps: {
       if (
         target.entry.kind !== "present" ||
         target.entry.type !== "Directory" ||
-        !matchesCopySerializedIdentity(target.entry.identity, receipt.identity)
+        !matchesSerializedSkillIdentity(target.entry.identity, receipt.identity)
       ) {
         return null;
       }
@@ -381,7 +308,7 @@ export function makeCopyInstallObserver(deps: {
           realized.leaf !== plan.leaf ||
           realized.treeFingerprint !== receipt.contentModeDigest ||
           realized.entryIdentity === null ||
-          !matchesCopySerializedIdentity(realized.entryIdentity, receipt.identity)
+          !matchesSerializedSkillIdentity(realized.entryIdentity, receipt.identity)
         ) {
           return null;
         }
@@ -391,7 +318,7 @@ export function makeCopyInstallObserver(deps: {
       if (
         Result.isFailure(observedTree) ||
         observedTree.success.kind !== "tree" ||
-        !matchesCopySerializedIdentity(observedTree.success.identity, receipt.identity) ||
+        !matchesSerializedSkillIdentity(observedTree.success.identity, receipt.identity) ||
         observedTree.success.digest !== receipt.contentModeDigest ||
         observedTree.success.descriptorDigest !== plan.descriptorDigest
       ) {

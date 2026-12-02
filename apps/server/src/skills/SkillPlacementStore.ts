@@ -1,7 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Random 32-hex placement identifiers use Node crypto.
 import * as NodeCrypto from "node:crypto";
 
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts";
 import {
   LibraryComponentId,
   LibraryContentDigest,
@@ -20,13 +20,16 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import {
+  decodeSkillCheckoutWitnessJson,
+  encodeSkillCheckoutWitnessJson,
+  type SkillCheckoutWitness,
+} from "./skillCheckoutWitness.ts";
 import { skillLeafKey } from "./skillOperationClaims.ts";
 
-const LOCATOR_JSON_BYTES_LIMIT = 8192;
 const OWNED_ROOT_ID_BYTES_LIMIT = 1024;
 const CHECKOUT_KEY_BYTES_LIMIT = 1024;
 const LIST_LIMIT = 4096;
-const STRICT_SCHEMA = { onExcessProperty: "error" } as const;
 
 export const SkillPlacementId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u)).pipe(
   Schema.brand("SkillPlacementId"),
@@ -56,47 +59,7 @@ export class SkillPlacementStoreError extends Schema.TaggedError<
   }
 }
 
-const DecimalId = Schema.String.check(Schema.isPattern(/^-?(?:0|[1-9][0-9]{0,20})$/u));
-const LocatorIdentitySchema = Schema.Struct({
-  dev: DecimalId,
-  ino: DecimalId,
-});
-const LocatorDirectorySchema = Schema.Struct({
-  path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096)),
-  identity: LocatorIdentitySchema,
-});
-const LocatorGitSchema = Schema.Union([
-  Schema.Struct({
-    kind: Schema.Literal("owned"),
-    commonDir: LocatorDirectorySchema,
-    gitDir: LocatorDirectorySchema,
-  }),
-  Schema.Struct({
-    kind: Schema.Literal("none"),
-    reason: Schema.Literals(["environment", "no-repository", "task-folder"]),
-  }),
-]);
-
-export const SkillCheckoutLocatorSchema = Schema.Struct({
-  version: Schema.Literal(1),
-  scope: Schema.Literals(["environment", "registered", "worktree"]),
-  projectId: Schema.NullOr(ProjectId),
-  threadId: Schema.NullOr(ThreadId),
-  checkoutKey: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
-  workspaceRoot: Schema.NullOr(
-    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096)),
-  ),
-  rootKind: Schema.Literal(".agents/skills"),
-  boundary: LocatorDirectorySchema,
-  parents: Schema.Array(LocatorDirectorySchema).check(Schema.isMinLength(1), Schema.isMaxLength(4)),
-  parent: LocatorDirectorySchema,
-  git: LocatorGitSchema,
-});
-export type SkillCheckoutLocator = typeof SkillCheckoutLocatorSchema.Type;
-
-const StoredLocatorSchema = Schema.fromJsonString(SkillCheckoutLocatorSchema);
-const encodeLocator = Schema.encodeEffect(StoredLocatorSchema);
-const decodeLocator = Schema.decodeUnknownEffect(StoredLocatorSchema);
+export type SkillCheckoutLocator = SkillCheckoutWitness;
 
 const isPlacementId = Schema.is(SkillPlacementId);
 const isPackageId = Schema.is(LibraryPackageId);
@@ -334,7 +297,7 @@ const decodeRealizationRow = Effect.fn("SkillPlacementStore.decodeRealizationRow
       `Invalid entry_identity in skill_realizations for placement ${row.placement_id}`,
     );
   }
-  const checkoutLocator = yield* decodeLocator(row.checkout_locator_json, STRICT_SCHEMA).pipe(
+  const checkoutLocator = yield* decodeSkillCheckoutWitnessJson(row.checkout_locator_json).pipe(
     Effect.mapError((cause) =>
       storeError(
         "corrupt-row",
@@ -482,14 +445,16 @@ const make = Effect.gen(function* () {
     }
 
     const leafKey = skillLeafKey(normalizedLeaf);
-    const locatorJson = yield* encodeLocator(input.checkoutLocator, STRICT_SCHEMA).pipe(
-      Effect.mapError((cause) =>
-        storeError("invalid-input", "Checkout locator failed schema validation.", cause),
+    const locatorJson = yield* encodeSkillCheckoutWitnessJson(input.checkoutLocator).pipe(
+      Effect.mapError((error) =>
+        error.reason === "limit"
+          ? storeError(
+              "invalid-input",
+              `Encoded checkout locator exceeds ${error.limitBytes} bytes.`,
+            )
+          : storeError("invalid-input", "Checkout locator failed schema validation.", error.cause),
       ),
     );
-    if (Buffer.byteLength(locatorJson, "utf8") > LOCATOR_JSON_BYTES_LIMIT) {
-      return yield* storeError("invalid-input", "Encoded checkout locator exceeds 8192 bytes.");
-    }
 
     const placementId =
       input.placementId ?? SkillPlacementId.make(NodeCrypto.randomBytes(16).toString("hex"));

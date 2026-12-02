@@ -1,22 +1,19 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { LibraryContentDigest } from "@t3tools/contracts/library";
+import type * as SkillOps from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 
 import type * as Excludes from "./GitSkillExcludes.ts";
-import type {
-  DestinationRecoveryLocator,
-  ProvedTarget,
-  SkillMutationTarget,
-} from "./SkillMutationTarget.ts";
+import type { ProvedTarget, SkillMutationTarget } from "./SkillMutationTarget.ts";
 import type * as Worker from "./SkillMutationWorker.ts";
 import type * as Executor from "./SkillOperationExecutor.ts";
 import { SkillOperationExecutorError } from "./SkillOperationObservation.ts";
+import { serializeSkillIdentity, type SkillCheckoutWitness } from "./skillCheckoutWitness.ts";
 import type { CopyPlan } from "./skillCopyPacket.ts";
 import {
-  copyInstallStepImages,
+  type copyInstallStepImages,
   hasExactNeutralParentPath,
-  serializeCopyIdentity,
   type CopyInstallGitPlan,
   type CopyInstallStepKind,
 } from "./skillCopyRecovery.ts";
@@ -33,11 +30,12 @@ export interface CopyInstallStepDependencies {
 export interface BuildCopyInstallStepsInput {
   readonly environmentId: EnvironmentId;
   readonly proved: ProvedTarget;
+  readonly witness: SkillCheckoutWitness;
+  readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
   readonly leaf: string;
   readonly git: CopyInstallGitPlan;
   readonly steps: ReadonlyArray<CopyInstallStepKind>;
   readonly stepImages: ReadonlyArray<CopyInstallStepImage>;
-  readonly recoveryLocator: DestinationRecoveryLocator;
   readonly copyPlan: CopyPlan;
   readonly onPublished: (image: SkillTreeImage) => void;
 }
@@ -115,10 +113,11 @@ function makePublishCopyStep(
   input: {
     readonly environmentId: EnvironmentId;
     readonly proved: ProvedTarget;
+    readonly witness: SkillCheckoutWitness;
+    readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
     readonly leaf: string;
     readonly git: CopyInstallGitPlan;
     readonly needsPrePublishExcludeRevalidation: boolean;
-    readonly recoveryLocator: DestinationRecoveryLocator;
     readonly copyPlan: CopyPlan;
     readonly image: CopyInstallStepImage;
     readonly onPublished: (image: SkillTreeImage) => void;
@@ -150,7 +149,7 @@ function makePublishCopyStep(
       }
 
       const freshProofResult = yield* Effect.result(
-        deps.targets.proveDestinationRecovery(input.recoveryLocator, input.leaf),
+        deps.targets.proveDestinationRecovery(input.witness, input.targetIdentity, input.leaf),
       );
       if (Result.isFailure(freshProofResult)) {
         return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
@@ -175,7 +174,7 @@ function makePublishCopyStep(
         receipt: {
           version: 1 as const,
           kind: "tree" as const,
-          identity: serializeCopyIdentity(published.identity),
+          identity: serializeSkillIdentity(published.identity),
           contentModeDigest: published.digest,
           descriptorDigest: published.descriptorDigest,
         },
@@ -211,10 +210,11 @@ export function buildCopyInstallSteps(
       makePublishCopyStep(deps, {
         environmentId: input.environmentId,
         proved: input.proved,
+        witness: input.witness,
+        targetIdentity: input.targetIdentity,
         leaf: input.leaf,
         git: input.git,
         needsPrePublishExcludeRevalidation: input.git.kind === "owned" && input.steps.length === 1,
-        recoveryLocator: input.recoveryLocator,
         copyPlan: input.copyPlan,
         image,
         onPublished: input.onPublished,

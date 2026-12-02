@@ -28,11 +28,12 @@ import type * as Worker from "./SkillMutationWorker.ts";
 import type * as Executor from "./SkillOperationExecutor.ts";
 import { SkillOperationExecutorError } from "./SkillOperationObservation.ts";
 import type * as Reviews from "./SkillOperationReviews.ts";
-import type {
-  SkillCheckoutLocator,
-  SkillPlacementStore,
-  SkillPlacementStoreError,
-} from "./SkillPlacementStore.ts";
+import type { SkillPlacementStore, SkillPlacementStoreError } from "./SkillPlacementStore.ts";
+import {
+  SkillCheckoutWitnessSchema,
+  sameSkillCheckoutWitness,
+  type SkillCheckoutWitness,
+} from "./skillCheckoutWitness.ts";
 import {
   buildCopyPacket,
   prepareCopyPacketForReview,
@@ -42,18 +43,13 @@ import {
 import { computeRawCopyFingerprint, type CopyProvenanceKind } from "./skillCopyProvenance.ts";
 import {
   COPY_STRICT_SCHEMA,
-  CopyInstallDestinationSchema,
   CopyInstallGitPlanSchema,
   CopyInstallStepKindSchema,
-  CopySerializedIdentitySchema,
-  buildCopyRecoveryLocator,
   copyInstallStepImages,
   copySha256Hex,
   hasExactNeutralParentPath,
   isReservedSkillLeafName,
   makeCopyInstallObserver,
-  matchesCopySerializedIdentity,
-  serializeCopyIdentity,
   type CopyInstallGitPlan,
   type CopyInstallPersistedPlan,
   type CopyInstallStepKind,
@@ -75,19 +71,8 @@ const PREVIEW_SAMPLE_STAGE_SLOT = `.t3-skill-stage-${"0".repeat(32)}`;
 const CopyInstallReviewMetadataSchema = Schema.Struct({
   copyReviewVersion: Schema.Literal(1),
   mode: Schema.Literal("install-copy"),
-  destination: CopyInstallDestinationSchema,
-  scope: Schema.Literals(["environment", "registered", "worktree"]),
-  checkoutKey: Schema.NullOr(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024))),
-  workspaceRoot: Schema.NullOr(
-    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096)),
-  ),
-  rootKind: Schema.Literal(".agents/skills"),
+  witness: SkillCheckoutWitnessSchema,
   leaf: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
-  boundaryIdentity: CopySerializedIdentitySchema,
-  parentIdentities: Schema.Array(CopySerializedIdentitySchema).check(
-    Schema.isMinLength(2),
-    Schema.isMaxLength(2),
-  ),
   packageId: LibraryPackageId,
   revisionId: LibraryRevisionId,
   componentId: LibraryComponentId,
@@ -225,11 +210,9 @@ function sameStringArray(left: ReadonlyArray<string>, right: ReadonlyArray<strin
 }
 
 function copyInstallPreconditionDigest(input: {
-  readonly destination: SkillMutationDestination;
+  readonly witness: SkillCheckoutWitness;
   readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
   readonly leaf: string;
-  readonly boundaryIdentity: { readonly dev: string; readonly ino: string };
-  readonly parentIdentities: ReadonlyArray<{ readonly dev: string; readonly ino: string }>;
   readonly ref: LibraryMaterializeRef;
   readonly provenanceKind: CopyProvenanceKind;
   readonly portableDigest: string | null;
@@ -289,7 +272,11 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
     return { status: "refused", reason };
   }
   const proved = provedResult.success;
-  if (!hasExactNeutralParentPath(proved.boundary.path, proved.parent.path)) {
+  const witness = proved.checkoutWitness;
+  if (
+    witness === undefined ||
+    !hasExactNeutralParentPath(proved.boundary.path, proved.parent.path)
+  ) {
     return { status: "refused", reason: "alternate-parent" };
   }
   if (proved.entry.kind !== "absent") {
@@ -299,14 +286,7 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
     return { status: "refused", reason: "wrong-checkout" };
   }
 
-  const scope =
-    proved.scope ??
-    (input.destination.kind === "environment"
-      ? "environment"
-      : input.destination.kind === "registered"
-        ? "registered"
-        : "worktree");
-  const scopeKind = scope === "environment" ? "environment" : "project";
+  const scopeKind = witness.scope === "environment" ? "environment" : "project";
   const ownedRootId = skillPhysicalRootKey({
     boundaryIdentity: proved.boundary.identity,
     rootFamily: "neutral",
@@ -314,8 +294,8 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
   const vacancyResult = yield* Effect.result(
     deps.placementStore.checkFreshCopySlotVacant({
       scopeKind,
-      projectId: proved.projectId,
-      checkoutKey: proved.checkoutKey,
+      projectId: witness.projectId,
+      checkoutKey: witness.checkoutKey,
       rootKind: ".agents/skills",
       ownedRootId,
       leafKey: skillLeafKey(normalizedLeaf),
@@ -374,8 +354,6 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
     gitPlan = {
       kind: "owned",
       environmentId: input.environmentId,
-      commonDirIdentity: serializeCopyIdentity(proved.git.commonDir.identity),
-      gitDirIdentity: serializeCopyIdentity(proved.git.gitDir.identity),
       initialBlockPresent: inspected.blockPresent,
       initialBlockDigest: inspected.blockDigest as LibraryContentDigest | null,
       expectedBlockDigest,
@@ -392,14 +370,10 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
   const steps: ReadonlyArray<CopyInstallStepKind> = needsExcludeWrite
     ? ["ensure-git-exclude", "publish-copy"]
     : ["publish-copy"];
-  const boundaryIdentity = serializeCopyIdentity(proved.boundary.identity);
-  const parentIdentities = proved.parents.map((parent) => serializeCopyIdentity(parent.identity));
   const preconditionDigest = copyInstallPreconditionDigest({
-    destination: input.destination,
+    witness,
     targetIdentity: proved.targetIdentity,
     leaf: normalizedLeaf,
-    boundaryIdentity,
-    parentIdentities,
     ref: input.ref,
     provenanceKind: packet.provenanceKind,
     portableDigest: packet.portableDigest,
@@ -411,14 +385,8 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
   const metadata: CopyInstallReviewMetadata = {
     copyReviewVersion: 1,
     mode: "install-copy",
-    destination: input.destination,
-    scope,
-    checkoutKey: proved.checkoutKey,
-    workspaceRoot: proved.workspaceRoot ?? null,
-    rootKind: ".agents/skills",
+    witness,
     leaf: normalizedLeaf,
-    boundaryIdentity,
-    parentIdentities,
     packageId: input.ref.packageId,
     revisionId: input.ref.revisionId,
     componentId: input.ref.componentId,
@@ -514,19 +482,14 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
   const meta = decoded.value;
 
   const proved = yield* deps.targets
-    .proveDestination(input.session, meta.destination, meta.leaf, { observeLink: true })
+    .proveDestination(input.session, meta.witness.requested, meta.leaf, { observeLink: true })
     .pipe(Effect.mapError((error) => toExecutorError("changed", error)));
   if (
     proved.targetIdentity !== claimedReview.evidence.targetIdentity ||
     proved.entry.kind !== "absent" ||
     !hasExactNeutralParentPath(proved.boundary.path, proved.parent.path) ||
-    !matchesCopySerializedIdentity(proved.boundary.identity, meta.boundaryIdentity) ||
-    proved.parents.length !== meta.parentIdentities.length ||
-    !proved.parents.every((parent, index) =>
-      matchesCopySerializedIdentity(parent.identity, meta.parentIdentities[index]!),
-    ) ||
-    (proved.workspaceRoot ?? null) !== meta.workspaceRoot ||
-    proved.checkoutKey !== meta.checkoutKey ||
+    proved.checkoutWitness === undefined ||
+    !sameSkillCheckoutWitness(proved.checkoutWitness, meta.witness) ||
     !proved.operationClasses.includes("filesystem")
   ) {
     return yield* toExecutorError("changed");
@@ -535,12 +498,6 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
     return yield* toExecutorError("changed");
   }
   if (proved.git.kind === "owned" && meta.git.kind === "owned") {
-    if (
-      !matchesCopySerializedIdentity(proved.git.commonDir.identity, meta.git.commonDirIdentity) ||
-      !matchesCopySerializedIdentity(proved.git.gitDir.identity, meta.git.gitDirIdentity)
-    ) {
-      return yield* toExecutorError("changed");
-    }
     const inspected = yield* deps.excludes
       .inspect({
         target: proved,
@@ -563,7 +520,7 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
     return yield* toExecutorError("changed");
   }
 
-  const scopeKind = meta.scope === "environment" ? "environment" : "project";
+  const scopeKind = meta.witness.scope === "environment" ? "environment" : "project";
   const ownedRootId = skillPhysicalRootKey({
     boundaryIdentity: proved.boundary.identity,
     rootFamily: "neutral",
@@ -572,8 +529,8 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
   const vacancy = yield* deps.placementStore
     .checkFreshCopySlotVacant({
       scopeKind,
-      projectId: proved.projectId,
-      checkoutKey: proved.checkoutKey,
+      projectId: meta.witness.projectId,
+      checkoutKey: meta.witness.checkoutKey,
       rootKind: ".agents/skills",
       ownedRootId,
       leafKey,
@@ -592,14 +549,8 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
   const persistedPlan: CopyInstallPersistedPlan = {
     copyVersion: 1,
     mode: "install-copy",
-    destination: meta.destination,
-    scope: meta.scope,
-    checkoutKey: meta.checkoutKey,
-    workspaceRoot: meta.workspaceRoot,
-    rootKind: ".agents/skills",
+    witness: meta.witness,
     leaf: meta.leaf,
-    boundaryIdentity: meta.boundaryIdentity,
-    parentIdentities: meta.parentIdentities,
     packageId: meta.packageId,
     revisionId: meta.revisionId,
     componentId: meta.componentId,
@@ -612,16 +563,16 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
     steps: meta.steps,
   };
   const stepImages = copyInstallStepImages(persistedPlan);
-  const recoveryLocator = buildCopyRecoveryLocator(persistedPlan, proved.targetIdentity);
   let publishedImage: SkillTreeImage | null = null;
   const steps = yield* buildCopyInstallSteps(deps, {
     environmentId: input.environmentId,
     proved,
+    witness: meta.witness,
+    targetIdentity: proved.targetIdentity,
     leaf: meta.leaf,
     git: meta.git,
     steps: persistedPlan.steps,
     stepImages,
-    recoveryLocator,
     copyPlan: packet.copyPlan,
     onPublished: (image) => {
       publishedImage = image;
@@ -629,58 +580,22 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
   });
 
   const realizationCheckoutKey =
-    meta.scope === "environment" ? "environment" : (meta.checkoutKey ?? "registered");
-  const checkoutLocator: SkillCheckoutLocator = {
-    version: 1,
-    scope: meta.scope,
-    projectId: proved.projectId,
-    threadId: meta.destination.kind === "checkout" ? meta.destination.threadId : null,
-    checkoutKey: realizationCheckoutKey,
-    workspaceRoot: meta.workspaceRoot,
-    rootKind: ".agents/skills",
-    boundary: {
-      path: proved.boundary.path,
-      identity: serializeCopyIdentity(proved.boundary.identity),
-    },
-    parents: proved.parents.map((parent) => ({
-      path: parent.path,
-      identity: serializeCopyIdentity(parent.identity),
-    })),
-    parent: {
-      path: proved.parent.path,
-      identity: serializeCopyIdentity(proved.parent.identity),
-    },
-    git:
-      proved.git.kind === "owned"
-        ? {
-            kind: "owned",
-            commonDir: {
-              path: proved.git.commonDir.path,
-              identity: serializeCopyIdentity(proved.git.commonDir.identity),
-            },
-            gitDir: {
-              path: proved.git.gitDir.path,
-              identity: serializeCopyIdentity(proved.git.gitDir.identity),
-            },
-          }
-        : {
-            kind: "none",
-            reason: proved.git.reason,
-          },
-  };
+    meta.witness.scope === "environment"
+      ? "environment"
+      : (meta.witness.checkoutKey ?? "registered");
 
   const claims = buildSkillRootClaims({
-    scope: meta.scope,
-    projectId: proved.projectId,
-    checkoutKey: proved.checkoutKey,
+    scope: meta.witness.scope,
+    projectId: meta.witness.projectId,
+    checkoutKey: meta.witness.checkoutKey,
     boundaryIdentity: proved.boundary.identity,
     rootFamilies: ["neutral"],
     leafKey,
   });
   const checkLive = composeProjectLiveCheck(
     deps.sql,
-    proved.projectId,
-    meta.workspaceRoot,
+    meta.witness.projectId,
+    meta.witness.workspaceRoot,
     input.checkLive,
   );
 
@@ -689,7 +604,7 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
     targetIdentity: proved.targetIdentity,
     preconditionDigest: meta.preconditionDigest,
     operationClasses: ["filesystem"],
-    projectId: proved.projectId,
+    projectId: meta.witness.projectId,
     claims,
     plan: persistedPlan,
     steps,
@@ -703,8 +618,9 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
       yield* deps.placementStore
         .insertCopyPlacement({
           scopeKind,
-          projectId: proved.projectId,
-          placementCheckoutKey: meta.scope === "environment" ? null : meta.checkoutKey,
+          projectId: meta.witness.projectId,
+          placementCheckoutKey:
+            meta.witness.scope === "environment" ? null : meta.witness.checkoutKey,
           realizationCheckoutKey,
           rootKind: ".agents/skills",
           leaf: meta.leaf,
@@ -715,7 +631,7 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
           treeFingerprint: publishedImage.digest,
           entryIdentity: publishedImage.identity,
           ownedRootId,
-          checkoutLocator,
+          checkoutLocator: meta.witness,
           lastOperationId: opId,
         })
         .pipe(
