@@ -340,6 +340,72 @@ const diskFingerprint = (fx: Fixture) =>
   JSON.stringify(diskImage(fx.root)).replaceAll(fx.temp, "<fixture>");
 const injectedIo = { value: -1, errnoCode: 5, errnoMessage: "I/O error" };
 
+function directoryReadTarget(call: Call): { cursor: number; buffer: Buffer } | null {
+  if (call.funcName === "__getdirentries64") {
+    return { cursor: Number(call.paramsValue[0]), buffer: call.paramsValue[1] as Buffer };
+  }
+  if (
+    call.funcName === "syscall" &&
+    (Number(call.paramsValue[0]) === 217 || Number(call.paramsValue[0]) === 61)
+  ) {
+    return { cursor: Number(call.paramsValue[1]), buffer: call.paramsValue[2] as Buffer };
+  }
+  return null;
+}
+
+// Count and fault only the first directory read per opened directory cursor so fault indices do
+// not shift when the kernel splits directory entries across extra getdents64/getdirentries64 calls.
+function createDirectoryReadTracker() {
+  const seenDirectoryReads = new Set<number>();
+  return {
+    isContinuationRead(call: Call): boolean {
+      const dirRead = directoryReadTarget(call);
+      if (dirRead === null) return false;
+      if (seenDirectoryReads.has(dirRead.cursor)) return true;
+      seenDirectoryReads.add(dirRead.cursor);
+      return false;
+    },
+    onClose(call: Call) {
+      if (call.funcName === "close") {
+        seenDirectoryReads.delete(Number(call.paramsValue[0]));
+      }
+    },
+  };
+}
+
+// Simulate a kernel returning a short directory-read batch (as Linux ext4 getdents64 occasionally
+// does) so names() must issue an extra read on the same directory cursor before reaching EOF.
+function invokeWithShortDirectoryBatch(
+  call: Call,
+  invoke: () => CallResult,
+  pendingRemainder: Map<number, Buffer>,
+): CallResult {
+  if (call.funcName === "close") {
+    pendingRemainder.delete(Number(call.paramsValue[0]));
+    return invoke();
+  }
+  const dirRead = directoryReadTarget(call);
+  if (dirRead === null) return invoke();
+  const saved = pendingRemainder.get(dirRead.cursor);
+  if (saved !== undefined) {
+    pendingRemainder.delete(dirRead.cursor);
+    saved.copy(dirRead.buffer);
+    return { value: saved.length, errnoCode: 0, errnoMessage: "" };
+  }
+  const result = invoke();
+  if (result.value > 0) {
+    const firstRecordLength = dirRead.buffer.readUInt16LE(16);
+    if (firstRecordLength > 0 && firstRecordLength < result.value) {
+      pendingRemainder.set(
+        dirRead.cursor,
+        Buffer.from(dirRead.buffer.subarray(firstRecordLength, result.value)),
+      );
+      return { ...result, value: firstRecordLength };
+    }
+  }
+  return result;
+}
+
 it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
   it.effect("constructs the service with an unavailable native addon", () =>
     Effect.gen(function* () {
@@ -1201,17 +1267,24 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
     }),
   );
 
-  it.effect.each(actions)(
-    "%s preserves the exact disk prefix after every failed native call",
-    (action) =>
-      Effect.gen(function* () {
-        if (!(yield* isPosix)) return;
-        const { fx, run } = yield* scenario(action).pipe(Effect.provide(Tree.layer));
-        const initial = diskFingerprint(fx);
-        const trace: Array<{ call: string; before: string; repair: boolean }> = [];
-        const descriptors = new Set<number>();
-        let inspectingQuarantine = false;
-        const monitor = nativeProbe((call, invoke) => {
+  const verifyActionFaultPrefix = (
+    action: Action,
+    options?: {
+      readonly splitMonitorDirectoryBatches?: boolean;
+      readonly splitFaultDirectoryBatches?: boolean;
+    },
+  ) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const { fx, run } = yield* scenario(action).pipe(Effect.provide(Tree.layer));
+      const initial = diskFingerprint(fx);
+      const trace: Array<{ call: string; before: string; repair: boolean }> = [];
+      const descriptors = new Set<number>();
+      let inspectingQuarantine = false;
+      const monitorReads = createDirectoryReadTracker();
+      const monitorBatches = new Map<number, Buffer>();
+      const monitor = nativeProbe((call, invoke) => {
+        if (!monitorReads.isContinuationRead(call)) {
           const before = diskFingerprint(fx);
           if (action === "discard" && call.paramsValue[1] === quarantine) {
             inspectingQuarantine = true;
@@ -1222,50 +1295,74 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
             before: exchange ? initial : before,
             repair: inspectingQuarantine || (!exchange && before !== initial),
           });
-          const outcome = invoke();
-          countDescriptors(call, outcome, descriptors);
-          return outcome;
-        });
-        yield* run.pipe(
-          Effect.provide(Tree.layer),
-          Effect.provideService(Tree.LoadSkillTreeNative, monitor),
-        );
-        expect(descriptors.size).toBe(0);
-        expect(trace.length).toBeGreaterThan(0);
-        for (const [index, cut] of trace.entries()) {
-          yield* Effect.scoped(
-            Effect.gen(function* () {
-              const next = yield* scenario(action).pipe(Effect.provide(Tree.layer));
-              let position = 0;
-              let reached = false;
-              const fault = nativeProbe((call, invoke) => {
-                const failNow = position++ === index;
-                if (failNow) {
-                  reached = true;
-                  expect(call.funcName).toBe(cut.call);
-                  if (call.funcName !== "close") return injectedIo;
-                }
-                const result = invoke();
-                countDescriptors(call, result, descriptors);
-                return failNow ? injectedIo : result;
-              });
-              const outcome = yield* Effect.flip(
-                next.run.pipe(
-                  Effect.provide(Tree.layer),
-                  Effect.provideService(Tree.LoadSkillTreeNative, fault),
-                  Effect.asVoid,
-                ),
-              );
-              expect(reached, `call ${index}: ${cut.call}`).toBe(true);
-              expect(diskFingerprint(next.fx), `disk after ${index}: ${cut.call}`).toBe(cut.before);
-              expect(outcome.reason, `reason after ${index}: ${cut.call}`).toBe(
-                cut.repair ? "repair-required" : "io",
-              );
-              expect(descriptors.size, `descriptors after ${index}: ${cut.call}`).toBe(0);
-            }),
-          );
         }
-      }),
+        const outcome = options?.splitMonitorDirectoryBatches
+          ? invokeWithShortDirectoryBatch(call, invoke, monitorBatches)
+          : invoke();
+        monitorReads.onClose(call);
+        countDescriptors(call, outcome, descriptors);
+        return outcome;
+      });
+      yield* run.pipe(
+        Effect.provide(Tree.layer),
+        Effect.provideService(Tree.LoadSkillTreeNative, monitor),
+      );
+      expect(descriptors.size).toBe(0);
+      expect(trace.length).toBeGreaterThan(0);
+      for (const [index, cut] of trace.entries()) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const next = yield* scenario(action).pipe(Effect.provide(Tree.layer));
+            let position = 0;
+            let reached = false;
+            let observedCall: string | undefined;
+            const faultReads = createDirectoryReadTracker();
+            const pendingBatches = new Map<number, Buffer>();
+            const fault = nativeProbe((call, invoke) => {
+              const failNow = !faultReads.isContinuationRead(call) && position++ === index;
+              if (failNow) {
+                reached = true;
+                observedCall = call.funcName;
+                if (call.funcName !== "close") return injectedIo;
+              }
+              const result = options?.splitFaultDirectoryBatches
+                ? invokeWithShortDirectoryBatch(call, invoke, pendingBatches)
+                : invoke();
+              faultReads.onClose(call);
+              countDescriptors(call, result, descriptors);
+              return failNow ? injectedIo : result;
+            });
+            const outcome = yield* Effect.flip(
+              next.run.pipe(
+                Effect.provide(Tree.layer),
+                Effect.provideService(Tree.LoadSkillTreeNative, fault),
+                Effect.asVoid,
+              ),
+            );
+            expect(reached, `call ${index}: ${cut.call}`).toBe(true);
+            expect(observedCall, `call ${index}: ${cut.call}`).toBe(cut.call);
+            expect(diskFingerprint(next.fx), `disk after ${index}: ${cut.call}`).toBe(cut.before);
+            expect(outcome.reason, `reason after ${index}: ${cut.call}`).toBe(
+              cut.repair ? "repair-required" : "io",
+            );
+            expect(descriptors.size, `descriptors after ${index}: ${cut.call}`).toBe(0);
+          }),
+        );
+      }
+    });
+
+  it.effect.each(actions)(
+    "%s preserves the exact disk prefix after every failed native call",
+    (action) => verifyActionFaultPrefix(action),
+  );
+
+  it.effect(
+    "publish preserves fault alignment and closes descriptors across short directory-read batches",
+    () =>
+      Effect.andThen(
+        verifyActionFaultPrefix("publish", { splitFaultDirectoryBatches: true }),
+        verifyActionFaultPrefix("publish", { splitMonitorDirectoryBatches: true }),
+      ),
   );
 
   it.effect.each([
