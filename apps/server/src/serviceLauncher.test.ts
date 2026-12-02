@@ -2395,6 +2395,10 @@ process.exit(79);
         if (scenario === "interrupted rollback") {
           assert.equal(yield* fs.readFileString(databaseFile), "pre-trial image");
           assert.isTrue(yield* fs.exists(previousStarted));
+          assert.equal(
+            yield* Effect.promise(() => readServiceLauncherParkReason(baseDir)),
+            "child-exit-79",
+          );
           assert.deepInclude(finalState.update as object, {
             status: "failed",
             reason: "rollback-interrupted",
