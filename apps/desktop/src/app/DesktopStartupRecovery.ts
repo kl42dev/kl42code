@@ -18,6 +18,7 @@ import { m } from "../i18n/messages.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import type { BackendStartupFailure } from "../backend/DesktopBackendManager.ts";
 import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
+import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopState from "./DesktopState.ts";
@@ -231,6 +232,7 @@ export const listen: Effect.Effect<
   | DesktopState.DesktopState
   | DesktopUpdates.DesktopUpdates
   | DesktopEnvironment.DesktopEnvironment
+  | DesktopWindow.DesktopWindow
   | ElectronApp.ElectronApp
   | ElectronShell.ElectronShell
   | ElectronTheme.ElectronTheme
@@ -241,6 +243,7 @@ export const listen: Effect.Effect<
   const { primaryBackendStartup, quitting } = yield* DesktopState.DesktopState;
   const updates = yield* DesktopUpdates.DesktopUpdates;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const desktopWindow = yield* DesktopWindow.DesktopWindow;
   const electronApp = yield* ElectronApp.ElectronApp;
   const electronShell = yield* ElectronShell.ElectronShell;
   const electronTheme = yield* ElectronTheme.ElectronTheme;
@@ -300,7 +303,12 @@ export const listen: Effect.Effect<
     const current = yield* offer;
     switch (action) {
       case "retry": {
-        if (current._tag !== "SecretStoreMaintenance" || Option.isNone(backendPool)) return;
+        if (
+          (yield* Ref.get(quitting)) ||
+          current._tag !== "SecretStoreMaintenance" ||
+          Option.isNone(backendPool)
+        )
+          return;
         yield* Ref.set(maintenanceRetryPendingRef, true);
         yield* Ref.set(failureRef, Option.none());
         yield* SubscriptionRef.set(primaryBackendStartup, { _tag: "Starting" });
@@ -340,9 +348,16 @@ export const listen: Effect.Effect<
         return;
       }
       case "quit":
+        yield* Ref.set(maintenanceRetryPendingRef, false);
         yield* electronApp.quit;
         return;
     }
+  });
+
+  const close = Effect.gen(function* () {
+    const window = yield* Ref.getAndSet(windowRef, Option.none());
+    yield* Ref.set(renderedHtmlRef, "");
+    if (Option.isSome(window) && !window.value.isDestroyed()) window.value.close();
   });
 
   const show = Effect.fn("desktop.startupRecovery.show")(
@@ -361,8 +376,10 @@ export const listen: Effect.Effect<
         Option.isSome(main) &&
         !main.value.isDestroyed() &&
         main.value.isVisible()
-      )
+      ) {
+        yield* close;
         return;
+      }
       const existing = yield* Ref.get(windowRef);
       if (Option.isSome(existing) && !existing.value.isDestroyed()) {
         if (typeof existing.value.setTitle === "function") {
@@ -421,12 +438,6 @@ export const listen: Effect.Effect<
     ),
   );
 
-  const close = Effect.gen(function* () {
-    const window = yield* Ref.getAndSet(windowRef, Option.none());
-    yield* Ref.set(renderedHtmlRef, "");
-    if (Option.isSome(window) && !window.value.isDestroyed()) window.value.close();
-  });
-
   const closeWhenMainReady = Effect.gen(function* () {
     if ((yield* SubscriptionRef.get(primaryBackendStartup))._tag !== "Ready") return;
     const main = yield* electronWindow.main;
@@ -461,24 +472,30 @@ export const listen: Effect.Effect<
           backendHasStarted = true;
           yield* Ref.set(failureRef, Option.none());
           const fromMaintenanceRetry = yield* Ref.getAndSet(maintenanceRetryPendingRef, false);
-          if (fromMaintenanceRetry) {
-            yield* close;
-            const main = yield* electronWindow.main;
-            if (Option.isSome(main) && !main.value.isDestroyed()) {
-              yield* electronWindow.reveal(main.value);
-            }
-          } else {
-            yield* closeWhenMainReady;
+          if (fromMaintenanceRetry && !(yield* Ref.get(quitting))) {
+            yield* desktopWindow.activate.pipe(
+              Effect.catch((error) =>
+                logWarning("could not activate main window after maintenance retry", {
+                  errorTag: error._tag,
+                }),
+              ),
+            );
           }
+          yield* closeWhenMainReady;
           yield* rememberStartedVersion;
           return;
         }
         if (startup._tag !== "Failing") return;
         yield* Ref.set(maintenanceRetryPendingRef, false);
         const currentFailure = yield* Ref.get(failureRef);
-        // Keep the first generic failure stable across retries, but always let maintenance (exit 79)
-        // supersede a generic view or refresh an existing maintenance view.
-        if (Option.isSome(currentFailure) && startup.secretStoreMaintenance !== true) return;
+        // Keep the first generic failure stable across retries, while letting maintenance (exit 79)
+        // refresh or supersede generic recovery and letting a generic failure replace stale maintenance.
+        if (
+          Option.isSome(currentFailure) &&
+          currentFailure.value.secretStoreMaintenance !== true &&
+          startup.secretStoreMaintenance !== true
+        )
+          return;
         const { _tag, ...failure } = startup;
         yield* Ref.set(failureRef, Option.some(failure));
         // The backend manager already logs each failure's reason.
