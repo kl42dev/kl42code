@@ -1,6 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off - Tests inspect filesystem metadata, symlinks, FIFOs, and open/sync order.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   OrchestratorMcpRequestSecretInput,
@@ -29,9 +34,16 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
+import {
+  acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
+} from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SecretRequests from "./SecretRequests.ts";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const threadId = ThreadId.make("thread-orchestrator");
 const turnItemId = TurnItemId.make("turn-item:secret-request:1");
@@ -73,16 +85,22 @@ const withService = <A, E>(
     readonly service: SecretRequests.SecretRequests["Service"];
     readonly stored: Map<string, Uint8Array>;
     readonly dispatched: Array<OrchestrationV2ServerCommand>;
+    readonly setSecretStatus: (status: string) => void;
   }) => Effect.Effect<A, E>,
   options: {
     readonly threadId?: ThreadId;
     readonly delivery?: "file";
     readonly fields?: ReadonlyArray<{ readonly name: string; readonly label: string }>;
     readonly directory?: string;
+    readonly serverConfig?: ServerConfig.ServerConfig["Service"];
     readonly runStatus?: string;
+    readonly initialSecretStatus?: string;
     readonly removeFails?: boolean;
     readonly closedFirst?: boolean;
     readonly failedRecords?: number;
+    readonly failAfterCommit?: boolean;
+    readonly onDispatch?: (command: OrchestrationV2ServerCommand) => Effect.Effect<void>;
+    readonly beforeRemove?: (name: string) => Effect.Effect<void>;
     readonly resolver?: Layer.Layer<SecretResolver.SecretResolver>;
     readonly afterCreate?: Effect.Effect<void>;
   } = {},
@@ -90,10 +108,11 @@ const withService = <A, E>(
   Effect.gen(function* () {
     const stored = new Map<string, Uint8Array>();
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
-    let secretStatus = "pending";
+    let secretStatus = options.initialSecretStatus ?? "pending";
     let failedRecords = options.failedRecords ?? 0;
+    let failAfterCommit = options.failAfterCommit ?? false;
     const requestThreadId = options.threadId ?? threadId;
-    const layerDependencies = Layer.mergeAll(
+    const baseDependencies = Layer.mergeAll(
       NodeCrypto.layer,
       NodeServices.layer,
       options.resolver ?? fakeVault().layer,
@@ -129,14 +148,18 @@ const withService = <A, E>(
               return value;
             }),
           remove: (name) =>
-            options.removeFails
-              ? Effect.fail(
-                  new ServerSecretStore.SecretStorePersistError({
-                    resource: name,
-                    cause: new Error("read-only"),
-                  }),
-                )
-              : Effect.sync(() => void stored.delete(name)),
+            (options.beforeRemove ? options.beforeRemove(name) : Effect.void).pipe(
+              Effect.andThen(
+                options.removeFails
+                  ? Effect.fail(
+                      new ServerSecretStore.SecretStorePersistError({
+                        resource: name,
+                        cause: new Error("read-only"),
+                      }),
+                    )
+                  : Effect.sync(() => void stored.delete(name)),
+              ),
+            ),
         }),
       ),
       Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -168,21 +191,42 @@ const withService = <A, E>(
             failedRecords -= 1;
             return Effect.fail(new Error("orchestrator unavailable") as never);
           }
-          return Effect.sync(() => {
+          return Effect.gen(function* () {
             dispatched.push(command);
             if (options.closedFirst && command.type === "secret_request.record") {
               secretStatus = "cancelled";
             } else if (command.type === "secret_request.record" && secretStatus === "pending") {
               secretStatus = command.secretStatus;
             }
+            if (options.onDispatch !== undefined) {
+              yield* options.onDispatch(command);
+            }
+            if (failAfterCommit && command.type === "secret_request.record") {
+              failAfterCommit = false;
+              return yield* Effect.fail(new Error("result delivery lost") as never);
+            }
             return {} as never;
           });
         },
       }),
     );
+    const layerDependencies =
+      options.serverConfig === undefined
+        ? baseDependencies
+        : Layer.merge(
+            baseDependencies,
+            Layer.succeed(ServerConfig.ServerConfig, options.serverConfig),
+          );
     return yield* Effect.gen(function* () {
       const service = yield* SecretRequests.SecretRequests;
-      return yield* body({ service, stored, dispatched });
+      return yield* body({
+        service,
+        stored,
+        dispatched,
+        setSecretStatus: (status) => {
+          secretStatus = status;
+        },
+      });
     }).pipe(Effect.provide(SecretRequests.layer.pipe(Layer.provide(layerDependencies))));
   });
 
@@ -474,12 +518,31 @@ it.effect("a used value that cannot be deleted is not handed out", () =>
 );
 
 const SECRET_FILE_TTL_MS = 24 * 60 * 60 * 1000;
+const BASE_TEST_TIME_MS = 1_700_000_000_000;
+
+const acquireSecretFixture = (prefix: string) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture(prefix, { createStateDir: true });
+    const serverConfig = yield* makeIsolatedServerConfig(fixture);
+    return { fixture, serverConfig };
+  });
+
+const makeFifoIfSupported = (fifoPath: string, platform: NodeJS.Platform): boolean => {
+  if (platform === "win32") return false;
+  try {
+    NodeChildProcess.execFileSync("mkfifo", [fifoPath], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 it.effect("a file request moves its value to an owner-only file, once", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-test-");
+    const directory = serverConfig.secretsDir;
     const file = yield* withService(
       ({ service, stored, dispatched }) =>
         Effect.gen(function* () {
@@ -490,6 +553,8 @@ it.effect("a file request moves its value to an owner-only file, once", () =>
           });
           assert.include(dispatched[0] as object, { secretStatus: "saved", delivery: "file" });
           const file = singleFile(yield* service.saveToFile({ threadId, turnItemId }));
+          assert.equal(path.dirname(file), path.join(fixture.stateDir, "secret-request-files"));
+          assert.isFalse(yield* fs.exists(path.join(directory, "files")));
           assert.equal(yield* fs.readFileString(file), "cf_token'$(id)");
           assert.deepEqual(valuesOf(stored), []);
           if ((yield* HostProcess.Platform) !== "win32") {
@@ -503,15 +568,15 @@ it.effect("a file request moves its value to an owner-only file, once", () =>
           assert.equal(reused.reason, "ref_unavailable");
           return file;
         }),
-      { delivery: "file", directory },
+      { delivery: "file", directory, serverConfig },
     );
 
     const { mtime } = yield* fs.stat(file);
     yield* TestClock.setTime(Option.getOrThrow(mtime).getTime() + SECRET_FILE_TTL_MS);
-    yield* withService(() => Effect.void, { directory });
+    yield* withService(() => Effect.void, { directory, serverConfig });
     assert.isTrue(yield* fs.exists(file));
     yield* TestClock.setTime(Option.getOrThrow(mtime).getTime() + SECRET_FILE_TTL_MS + 1);
-    yield* withService(() => Effect.void, { directory });
+    yield* withService(() => Effect.void, { directory, serverConfig });
     assert.isFalse(yield* fs.exists(file));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -519,7 +584,8 @@ it.effect("a file request moves its value to an owner-only file, once", () =>
 it.effect("a fields request keeps each value apart and delivers one file per field", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    const { serverConfig } = yield* acquireSecretFixture("secret-files-test-");
+    const directory = serverConfig.secretsDir;
     yield* withService(
       ({ service, stored, dispatched }) =>
         Effect.gen(function* () {
@@ -557,6 +623,7 @@ it.effect("a fields request keeps each value apart and delivers one file per fie
       {
         delivery: "file",
         directory,
+        serverConfig,
         failedRecords: 1,
         fields: [
           { name: "email", label: "Email" },
@@ -570,7 +637,8 @@ it.effect("a fields request keeps each value apart and delivers one file per fie
 it.effect("two racing answers to a fields card never mix their values", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    const { serverConfig } = yield* acquireSecretFixture("secret-files-test-");
+    const directory = serverConfig.secretsDir;
     yield* withService(
       ({ service }) =>
         Effect.gen(function* () {
@@ -593,6 +661,7 @@ it.effect("two racing answers to a fields card never mix their values", () =>
       {
         delivery: "file",
         directory,
+        serverConfig,
         fields: [
           { name: "email", label: "Email" },
           { name: "password", label: "Password" },
@@ -634,7 +703,8 @@ it.effect("a failed file write keeps the value, so the request can retry", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-test-");
+    const directory = serverConfig.secretsDir;
     yield* withService(
       ({ service }) =>
         Effect.gen(function* () {
@@ -646,7 +716,7 @@ it.effect("a failed file write keeps the value, so the request can retry", () =>
           const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
           const name = ref.slice("secret-ref:".length);
           // A non-empty directory where the partial file goes makes the write fail.
-          const partial = path.join(directory, "files", `${name}.partial`);
+          const partial = path.join(fixture.stateDir, "secret-request-files", `${name}.partial`);
           yield* fs.makeDirectory(path.join(partial, "block"), { recursive: true });
           const failed = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
           assert.equal(failed.reason, "store_failed");
@@ -654,15 +724,15 @@ it.effect("a failed file write keeps the value, so the request can retry", () =>
           const file = singleFile(yield* service.saveToFile({ threadId, turnItemId }));
           assert.equal(yield* fs.readFileString(file), "cf_token");
         }),
-      { delivery: "file", directory },
+      { delivery: "file", directory, serverConfig },
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("a file is not delivered while its stored copy cannot be removed", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    const { serverConfig } = yield* acquireSecretFixture("secret-files-test-");
+    const directory = serverConfig.secretsDir;
     yield* withService(
       ({ service }) =>
         Effect.gen(function* () {
@@ -677,7 +747,7 @@ it.effect("a file is not delivered while its stored copy cannot be removed", () 
           const retried = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
           assert.equal(retried.reason, "consume_failed");
         }),
-      { delivery: "file", directory, removeFails: true },
+      { delivery: "file", directory, serverConfig, removeFails: true },
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -701,7 +771,8 @@ it.effect("a pasted secret goes straight to an owner-only file, with no card", (
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-test-");
+    const directory = serverConfig.secretsDir;
     const spans: Array<Tracer.NativeSpan> = [];
     const tracer = Tracer.make({
       span: (options) => {
@@ -720,7 +791,8 @@ it.effect("a pasted secret goes straight to an owner-only file, with no card", (
             requestKey: "key-1",
             value: pasted,
           });
-          assert.equal(path.dirname(file), path.join(directory, "files"));
+          assert.equal(path.dirname(file), path.join(fixture.stateDir, "secret-request-files"));
+          assert.isFalse(yield* fs.exists(path.join(directory, "files")));
           assert.match(path.basename(file), /^[0-9a-f]{32}$/);
           assert.equal(yield* fs.readFileString(file), pasted);
           if ((yield* HostProcess.Platform) !== "win32") {
@@ -763,7 +835,7 @@ it.effect("a pasted secret goes straight to an owner-only file, with no card", (
           assert.equal(reused.reason, "ref_unavailable");
           return file;
         }).pipe(Effect.withTracer(tracer)),
-      { directory },
+      { directory, serverConfig },
     );
     const recorded = spans.flatMap((span) => [
       span.name,
@@ -774,10 +846,10 @@ it.effect("a pasted secret goes straight to an owner-only file, with no card", (
 
     const { mtime } = yield* fs.stat(file);
     yield* TestClock.setTime(Option.getOrThrow(mtime).getTime() + SECRET_FILE_TTL_MS);
-    yield* withService(() => Effect.void, { directory });
+    yield* withService(() => Effect.void, { directory, serverConfig });
     assert.isTrue(yield* fs.exists(file));
     yield* TestClock.setTime(Option.getOrThrow(mtime).getTime() + SECRET_FILE_TTL_MS + 1);
-    yield* withService(() => Effect.void, { directory });
+    yield* withService(() => Effect.void, { directory, serverConfig });
     assert.isFalse(yield* fs.exists(file));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -785,7 +857,8 @@ it.effect("a pasted secret goes straight to an owner-only file, with no card", (
 it.effect("a pasted secret keeps its exact bytes from the tool input to the file", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    const { serverConfig } = yield* acquireSecretFixture("secret-files-test-");
+    const directory = serverConfig.secretsDir;
     const pasted = "  pa ss\tword\t ";
     const input = yield* decodeSecretInput({
       label: "Staging password",
@@ -813,19 +886,672 @@ it.effect("a pasted secret keeps its exact bytes from the tool input to the file
           requestKey: "key-1",
           value: input.value!,
         }),
-      { directory },
+      { directory, serverConfig },
     );
     assert.equal(yield* fs.readFileString(file), pasted);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("a pasted secret is refused without a secrets directory", () =>
-  withService(({ service }) =>
+it.effect("file delivery refuses without ServerConfig and never falls back to secrets/files", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { serverConfig } = yield* acquireSecretFixture("secret-files-no-config-");
+    yield* withService(
+      ({ service }) =>
+        Effect.gen(function* () {
+          const failedPasted = yield* service
+            .savePasted({
+              threadId,
+              requestNamespace: "session-a",
+              requestKey: "key-1",
+              value: "4829",
+            })
+            .pipe(Effect.flip);
+          assert.equal(failedPasted.reason, "store_failed");
+
+          yield* service.answer({
+            threadId,
+            turnItemId,
+            answer: { type: "save", secret: "cf_token" },
+          });
+          const failedSaved = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
+          assert.equal(failedSaved.reason, "store_failed");
+        }),
+      { delivery: "file", directory: serverConfig.secretsDir },
+    );
+    assert.isFalse(yield* fs.exists(path.join(serverConfig.secretsDir, "files")));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "honors proved unexpired legacy V1 paths on retry without copying, and refuses expired, unsafe, or V2-fenced legacy paths",
+  () =>
     Effect.gen(function* () {
-      const failed = yield* service
-        .savePasted({ threadId, requestNamespace: "session-a", requestKey: "key-1", value: "4829" })
-        .pipe(Effect.flip);
-      assert.equal(failed.reason, "store_failed");
-    }),
-  ),
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-legacy-");
+      const legacySecretsDir = serverConfig.secretsDir;
+      const legacyFilesDir = path.join(legacySecretsDir, "files");
+      const relocatedDir = path.join(fixture.stateDir, "secret-request-files");
+      yield* fs.makeDirectory(legacyFilesDir, { recursive: true, mode: 0o700 });
+      yield* TestClock.setTime(BASE_TEST_TIME_MS);
+
+      // Compute exact deterministic filenames for both a file card and a pasted secret.
+      const { savedName, pastedName } = yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            yield* service.answer({
+              threadId,
+              turnItemId,
+              answer: { type: "save", secret: "seed" },
+            });
+            const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+            const pastedFile = yield* service.savePasted({
+              threadId,
+              requestNamespace: "session-legacy",
+              requestKey: "key-legacy",
+              value: "seed-pasted",
+            });
+            yield* fs.remove(pastedFile, { force: true });
+            return {
+              savedName: ref.slice("secret-ref:".length),
+              pastedName: path.basename(pastedFile),
+            };
+          }),
+        { delivery: "file", directory: legacySecretsDir, serverConfig },
+      );
+
+      // Seed live legacy V1 files (mode 0o600, mtime = BASE_TEST_TIME_MS).
+      const legacySavedPath = path.join(legacyFilesDir, savedName);
+      const legacyPastedPath = path.join(legacyFilesDir, pastedName);
+      NodeFS.writeFileSync(legacySavedPath, "legacy-saved-token", { mode: 0o600 });
+      NodeFS.chmodSync(legacySavedPath, 0o600);
+      NodeFS.utimesSync(legacySavedPath, BASE_TEST_TIME_MS / 1000, BASE_TEST_TIME_MS / 1000);
+      NodeFS.writeFileSync(legacyPastedPath, "legacy-pasted-token", { mode: 0o600 });
+      NodeFS.chmodSync(legacyPastedPath, 0o600);
+      NodeFS.utimesSync(legacyPastedPath, BASE_TEST_TIME_MS / 1000, BASE_TEST_TIME_MS / 1000);
+
+      // Retry in V1 returns exact legacy paths without copying to secret-request-files/.
+      yield* withService(
+        ({ service, stored }) =>
+          Effect.gen(function* () {
+            yield* service.answer({
+              threadId,
+              turnItemId,
+              answer: { type: "save", secret: "new-saved-token" },
+            });
+            const delivered = singleFile(yield* service.saveToFile({ threadId, turnItemId }));
+            assert.equal(delivered, legacySavedPath);
+            assert.equal(yield* fs.readFileString(delivered), "legacy-saved-token");
+            assert.deepEqual(valuesOf(stored), []);
+            assert.isFalse(yield* fs.exists(path.join(relocatedDir, savedName)));
+
+            const deliveredPasted = yield* service.savePasted({
+              threadId,
+              requestNamespace: "session-legacy",
+              requestKey: "key-legacy",
+              value: "new-pasted-token",
+            });
+            assert.equal(deliveredPasted, legacyPastedPath);
+            assert.equal(yield* fs.readFileString(deliveredPasted), "legacy-pasted-token");
+            assert.isFalse(yield* fs.exists(path.join(relocatedDir, pastedName)));
+
+            // Advance clock past TTL inside the running service (before any sweep runs):
+            // expired legacy file must NOT be honored.
+            yield* TestClock.setTime(BASE_TEST_TIME_MS + SECRET_FILE_TTL_MS + 1);
+            const expiredRetry = yield* service
+              .saveToFile({ threadId, turnItemId })
+              .pipe(Effect.flip);
+            assert.equal(expiredRetry.reason, "ref_unavailable");
+            yield* TestClock.setTime(BASE_TEST_TIME_MS);
+          }),
+        { delivery: "file", directory: legacySecretsDir, serverConfig },
+      );
+
+      // Expired legacy files are never returned; savePasted writes fresh to relocated dir.
+      const expiredTimeSec = (BASE_TEST_TIME_MS - SECRET_FILE_TTL_MS - 5000) / 1000;
+      NodeFS.utimesSync(legacySavedPath, expiredTimeSec, expiredTimeSec);
+      NodeFS.utimesSync(legacyPastedPath, expiredTimeSec, expiredTimeSec);
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            const failed = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
+            assert.equal(failed.reason, "ref_unavailable");
+
+            const freshPasted = yield* service.savePasted({
+              threadId,
+              requestNamespace: "session-legacy",
+              requestKey: "key-legacy",
+              value: "post-expiry-pasted",
+            });
+            assert.equal(freshPasted, path.join(relocatedDir, pastedName));
+            assert.equal(yield* fs.readFileString(freshPasted), "post-expiry-pasted");
+          }),
+        {
+          delivery: "file",
+          directory: legacySecretsDir,
+          serverConfig,
+          initialSecretStatus: "saved",
+        },
+      );
+
+      // Symlink at legacy file path is refused cleanly.
+      const decoy = path.join(fixture.fixtureRoot, "decoy.txt");
+      NodeFS.writeFileSync(decoy, "decoy", { mode: 0o600 });
+      yield* fs.remove(legacySavedPath, { force: true });
+      NodeFS.symlinkSync(decoy, legacySavedPath);
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            const refused = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
+            assert.equal(refused.reason, "store_failed");
+          }),
+        {
+          delivery: "file",
+          directory: legacySecretsDir,
+          serverConfig,
+          initialSecretStatus: "saved",
+        },
+      );
+
+      // In V2 layout (secrets is a regular-file fence + secrets-v2 dir + phase "v2" marker),
+      // legacy secrets/files is never probed and new files publish to secret-request-files/.
+      yield* fs.remove(legacySecretsDir, { recursive: true, force: true });
+      NodeFS.writeFileSync(legacySecretsDir, "v2-fence\n", { mode: 0o600 });
+      const v2Dir = path.join(fixture.stateDir, "secrets-v2");
+      yield* fs.makeDirectory(v2Dir, { recursive: true, mode: 0o700 });
+      NodeFS.writeFileSync(
+        path.join(fixture.stateDir, "secret-store-layout.json"),
+        JSON.stringify({ version: 1, phase: "v2" }),
+        { mode: 0o600 },
+      );
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            yield* service.answer({
+              threadId,
+              turnItemId,
+              answer: { type: "save", secret: "v2-token" },
+            });
+            const file = singleFile(yield* service.saveToFile({ threadId, turnItemId }));
+            assert.equal(path.dirname(file), relocatedDir);
+            assert.equal(yield* fs.readFileString(file), "v2-token");
+          }),
+        { delivery: "file", directory: v2Dir, serverConfig },
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("awaits file sync and rename durability before deleting the stored ref", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-durability-");
+    const relocatedDir = path.join(fixture.stateDir, "secret-request-files");
+    const events: Array<string> = [];
+    const actualFsp = yield* Effect.promise(() =>
+      vi.importActual<typeof NodeFSP>("node:fs/promises"),
+    );
+    const realOpen = actualFsp.open;
+    const realRename = actualFsp.rename;
+    using _openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (targetPath, ...rest) => {
+      const handle = await realOpen(targetPath, ...rest);
+      const targetString = String(targetPath);
+      if (targetString.endsWith(".partial")) {
+        const realSync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await realSync();
+          events.push("file-sync");
+        };
+      } else if (targetString === relocatedDir) {
+        const realSync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await realSync();
+          events.push("dir-sync");
+        };
+      }
+      return handle;
+    });
+    using _renameSpy = vi.spyOn(NodeFSP, "rename").mockImplementation(async (from, to) => {
+      await realRename(from, to);
+      if (String(from).endsWith(".partial")) {
+        events.push("rename");
+      }
+    });
+
+    yield* withService(
+      ({ service }) =>
+        Effect.gen(function* () {
+          yield* service.answer({
+            threadId,
+            turnItemId,
+            answer: { type: "save", secret: "durable-secret" },
+          });
+          const file = singleFile(yield* service.saveToFile({ threadId, turnItemId }));
+          assert.equal(path.dirname(file), relocatedDir);
+        }),
+      {
+        delivery: "file",
+        directory: serverConfig.secretsDir,
+        serverConfig,
+        beforeRemove: (name) =>
+          Effect.sync(() => {
+            if (name.startsWith("secret-request-")) {
+              events.push("store-remove");
+            }
+          }),
+      },
+    );
+
+    const fileSyncIndex = events.indexOf("file-sync");
+    const renameIndex = events.indexOf("rename");
+    const removeIndex = events.indexOf("store-remove");
+    assert.isAbove(fileSyncIndex, -1);
+    assert.isAbove(renameIndex, fileSyncIndex);
+    assert.isAbove(removeIndex, renameIndex);
+    if ((yield* HostProcess.Platform) !== "win32") {
+      const dirSyncIndex = events.indexOf("dir-sync");
+      assert.isAbove(dirSyncIndex, renameIndex);
+      assert.isAbove(removeIndex, dirSyncIndex);
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "sequential disconnect and Stop cuts settle before publish, before ref delete, and after card commit",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-cuts-");
+      const relocatedDir = path.join(fixture.stateDir, "secret-request-files");
+
+      // Cut 1: interrupt before file publication -> partial cleaned, stored ref kept, reissue publishes.
+      {
+        const enteredPartialWrite = Promise.withResolvers<void>();
+        const releasePartialWrite = Promise.withResolvers<void>();
+        let gateNextPartial = true;
+        const actualFsp = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const realOpen = actualFsp.open;
+        using _openSpy = vi
+          .spyOn(NodeFSP, "open")
+          .mockImplementation(async (targetPath, ...rest) => {
+            const handle = await realOpen(targetPath, ...rest);
+            if (gateNextPartial && String(targetPath).endsWith(".partial")) {
+              gateNextPartial = false;
+              const realSync = handle.sync.bind(handle);
+              handle.sync = async () => {
+                enteredPartialWrite.resolve();
+                await releasePartialWrite.promise;
+                await realSync().catch(() => {});
+              };
+            }
+            return handle;
+          });
+
+        yield* withService(
+          ({ service, stored, setSecretStatus }) =>
+            Effect.gen(function* () {
+              yield* service.answer({
+                threadId,
+                turnItemId,
+                answer: { type: "save", secret: "cut-1-secret" },
+              });
+              const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+              const fileName = ref.slice("secret-ref:".length);
+              const partialPath = path.join(relocatedDir, `${fileName}.partial`);
+              const finalPath = path.join(relocatedDir, fileName);
+
+              const fiber = yield* service
+                .saveToFile({ threadId, turnItemId })
+                .pipe(
+                  Effect.ensuring(
+                    Effect.sync(() =>
+                      enteredPartialWrite.reject(
+                        new Error(
+                          "saveToFile finished without calling handle.sync on partial file",
+                        ),
+                      ),
+                    ),
+                  ),
+                  Effect.forkChild,
+                );
+              yield* Effect.tryPromise(() => enteredPartialWrite.promise);
+              yield* Fiber.interrupt(fiber);
+              releasePartialWrite.resolve();
+              const interruptExit = yield* Fiber.await(fiber);
+              assert.isTrue(Exit.isFailure(interruptExit));
+              assert.isFalse(yield* fs.exists(partialPath));
+              assert.isFalse(yield* fs.exists(finalPath));
+              assert.isTrue(valuesOf(stored).some((value) => value.includes("cut-1-secret")));
+
+              // Reissue publishes cleanly to the relocated directory.
+              const published = singleFile(yield* service.saveToFile({ threadId, turnItemId }));
+              assert.equal(published, finalPath);
+              assert.equal(yield* fs.readFileString(published), "cut-1-secret");
+              assert.deepEqual(valuesOf(stored), []);
+
+              // If Stop cancelled the card instead of saving it, reissue fails terminally.
+              setSecretStatus("cancelled");
+              const cancelled = yield* service
+                .saveToFile({ threadId, turnItemId })
+                .pipe(Effect.flip);
+              assert.equal(cancelled.reason, "not_a_file_request");
+            }),
+          { delivery: "file", directory: serverConfig.secretsDir, serverConfig },
+        );
+      }
+
+      // Cut 2: interrupt AFTER file publication and BEFORE stored-ref deletion ->
+      // file stays valid, reissue returns the exact same path and finishes ref deletion.
+      {
+        const enteredRemove = yield* Deferred.make<void>();
+        let gateFirstRemove = true;
+        yield* withService(
+          ({ service, stored }) =>
+            Effect.gen(function* () {
+              yield* service.answer({
+                threadId,
+                turnItemId,
+                answer: { type: "save", secret: "cut-2-secret" },
+              });
+              const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+              const expectedFile = path.join(relocatedDir, ref.slice("secret-ref:".length));
+              yield* fs.remove(expectedFile, { force: true });
+
+              const fiber = yield* service
+                .saveToFile({ threadId, turnItemId })
+                .pipe(Effect.forkChild);
+              yield* Deferred.await(enteredRemove);
+              yield* Fiber.interrupt(fiber);
+
+              // File is already durably published, stored ref is still present.
+              assert.equal(yield* fs.readFileString(expectedFile), "cut-2-secret");
+              assert.isTrue(valuesOf(stored).some((value) => value.includes("cut-2-secret")));
+
+              // Reissue returns the exact same path and deletes the stored ref.
+              const retried = singleFile(yield* service.saveToFile({ threadId, turnItemId }));
+              assert.equal(retried, expectedFile);
+              assert.deepEqual(valuesOf(stored), []);
+
+              // Cut 3 (lost result delivery after full completion): reissue still returns same path.
+              const reissuedAfterResultLoss = singleFile(
+                yield* service.saveToFile({ threadId, turnItemId }),
+              );
+              assert.equal(reissuedAfterResultLoss, expectedFile);
+            }),
+          {
+            delivery: "file",
+            directory: serverConfig.secretsDir,
+            serverConfig,
+            beforeRemove: (name) =>
+              gateFirstRemove && name.startsWith("secret-request-")
+                ? Effect.sync(() => {
+                    gateFirstRemove = false;
+                  }).pipe(
+                    Effect.andThen(Deferred.succeed(enteredRemove, undefined)),
+                    Effect.andThen(Effect.never),
+                  )
+                : Effect.void,
+          },
+        );
+      }
+
+      // Cut 3a: answer commits "saved", then dispatch result delivery fails ->
+      // stored value is KEPT so savedRef / saveToFile / consume still succeed.
+      yield* withService(
+        ({ service, stored }) =>
+          Effect.gen(function* () {
+            const failed = yield* service
+              .answer({
+                threadId,
+                turnItemId,
+                answer: { type: "save", secret: "cut-3-committed-secret" },
+              })
+              .pipe(Effect.flip);
+            assert.equal(failed.reason, "record_failed");
+            assert.isTrue(
+              valuesOf(stored).some((value) => value.includes("cut-3-committed-secret")),
+            );
+            const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+            assert.equal(yield* service.consume({ ref, projectId }), "cut-3-committed-secret");
+          }),
+        { directory: serverConfig.secretsDir, serverConfig, failAfterCommit: true },
+      );
+
+      // Cut 3b: answer commits "saved" and is interrupted mid-dispatch ->
+      // stored value is KEPT and waiting callers/permits do not block interruption.
+      {
+        const dispatchCommitted = yield* Deferred.make<void>();
+        yield* withService(
+          ({ service, stored }) =>
+            Effect.gen(function* () {
+              const fiber = yield* service
+                .answer({
+                  threadId,
+                  turnItemId,
+                  answer: { type: "save", secret: "cut-3-interrupted-secret" },
+                })
+                .pipe(Effect.forkChild);
+              yield* Deferred.await(dispatchCommitted);
+              // A second caller waiting on answerLock is also interrupted promptly (Stop never hangs).
+              const waiter = yield* service
+                .answer({
+                  threadId,
+                  turnItemId,
+                  answer: { type: "decline" },
+                })
+                .pipe(Effect.forkChild);
+              yield* Effect.yieldNow;
+              yield* Fiber.interrupt(waiter);
+              yield* Fiber.interrupt(fiber);
+              assert.isTrue(
+                valuesOf(stored).some((value) => value.includes("cut-3-interrupted-secret")),
+              );
+              const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+              assert.equal(yield* service.consume({ ref, projectId }), "cut-3-interrupted-secret");
+            }),
+          {
+            directory: serverConfig.secretsDir,
+            serverConfig,
+            onDispatch: () =>
+              Deferred.succeed(dispatchCommitted, undefined).pipe(Effect.andThen(Effect.never)),
+          },
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "sweepExpiredFiles cleans proved expired files in both relocated and legacy V1 roots while leaving unknown, symlink, and FIFO entries untouched",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-sweep-");
+      const relocatedDir = path.join(fixture.stateDir, "secret-request-files");
+      const legacyFilesDir = path.join(serverConfig.secretsDir, "files");
+      yield* fs.makeDirectory(relocatedDir, { recursive: true, mode: 0o700 });
+      yield* fs.makeDirectory(legacyFilesDir, { recursive: true, mode: 0o700 });
+
+      const externalTarget = path.join(fixture.fixtureRoot, "external-target.txt");
+      NodeFS.writeFileSync(externalTarget, "keep-me", { mode: 0o600 });
+      const expiredSec = (BASE_TEST_TIME_MS - SECRET_FILE_TTL_MS - 10_000) / 1000;
+      const liveSec = (BASE_TEST_TIME_MS - 60_000) / 1000;
+      NodeFS.utimesSync(externalTarget, expiredSec, expiredSec);
+
+      const platform = yield* HostProcess.Platform;
+      for (const dir of [relocatedDir, legacyFilesDir]) {
+        const expiredFile = path.join(dir, "a".repeat(32));
+        const expiredPartial = path.join(dir, `${"b".repeat(32)}.partial`);
+        const liveFile = path.join(dir, "c".repeat(32));
+        const unknownFile = path.join(dir, "operator-note.txt");
+        const symlinkEntry = path.join(dir, "d".repeat(32));
+        NodeFS.writeFileSync(expiredFile, "old", { mode: 0o600 });
+        NodeFS.chmodSync(expiredFile, 0o600);
+        NodeFS.utimesSync(expiredFile, expiredSec, expiredSec);
+        NodeFS.writeFileSync(expiredPartial, "old-partial", { mode: 0o600 });
+        NodeFS.chmodSync(expiredPartial, 0o600);
+        NodeFS.utimesSync(expiredPartial, expiredSec, expiredSec);
+        NodeFS.writeFileSync(liveFile, "live", { mode: 0o600 });
+        NodeFS.chmodSync(liveFile, 0o600);
+        NodeFS.utimesSync(liveFile, liveSec, liveSec);
+        NodeFS.writeFileSync(unknownFile, "unknown", { mode: 0o600 });
+        NodeFS.utimesSync(unknownFile, expiredSec, expiredSec);
+        NodeFS.symlinkSync(externalTarget, symlinkEntry);
+        makeFifoIfSupported(path.join(dir, "e".repeat(32)), platform);
+      }
+
+      yield* TestClock.setTime(BASE_TEST_TIME_MS);
+      yield* withService(() => Effect.void, {
+        directory: serverConfig.secretsDir,
+        serverConfig,
+      });
+
+      assert.equal(yield* fs.readFileString(externalTarget), "keep-me");
+      for (const dir of [relocatedDir, legacyFilesDir]) {
+        assert.isFalse(yield* fs.exists(path.join(dir, "a".repeat(32))));
+        assert.isFalse(yield* fs.exists(path.join(dir, `${"b".repeat(32)}.partial`)));
+        assert.isTrue(yield* fs.exists(path.join(dir, "c".repeat(32))));
+        assert.isTrue(yield* fs.exists(path.join(dir, "operator-note.txt")));
+        assert.isTrue(NodeFS.lstatSync(path.join(dir, "d".repeat(32))).isSymbolicLink());
+        if (platform !== "win32") {
+          assert.isTrue(NodeFS.lstatSync(path.join(dir, "e".repeat(32))).isFIFO());
+        }
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "runLegacySecretsPreflight retires expired legacy deliveries, cleans stale UUID temps and empty lease dirs, blocks on live legacy deliveries or unsafe artifacts, and ignores relocated deliveries",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { fixture, serverConfig } = yield* acquireSecretFixture("secret-files-preflight-");
+      const secretsDir = serverConfig.secretsDir;
+      const legacyFilesDir = path.join(secretsDir, "files");
+      const relocatedDir = path.join(fixture.stateDir, "secret-request-files");
+      yield* fs.makeDirectory(legacyFilesDir, { recursive: true, mode: 0o700 });
+      yield* fs.makeDirectory(relocatedDir, { recursive: true, mode: 0o700 });
+
+      const expiredSec = (BASE_TEST_TIME_MS - SECRET_FILE_TTL_MS - 10_000) / 1000;
+      const liveSec = (BASE_TEST_TIME_MS - 60_000) / 1000;
+
+      // Live relocated delivery MUST NOT block upgrade or downgrade.
+      const relocatedLive = path.join(relocatedDir, "9".repeat(32));
+      NodeFS.writeFileSync(relocatedLive, "relocated-live", { mode: 0o600 });
+      NodeFS.chmodSync(relocatedLive, 0o600);
+      NodeFS.utimesSync(relocatedLive, liveSec, liveSec);
+
+      // Valid secret record + stale UUID temp + empty Codex lease dir + live & expired legacy files.
+      const validRecord = path.join(secretsDir, "secret-request-salt.bin");
+      const staleUuidTemp = path.join(
+        secretsDir,
+        "secret-request-salt.bin.123e4567-e89b-42d3-a456-426614174000.tmp",
+      );
+      const emptyLeaseDir = path.join(secretsDir, `provider-auth-${"a".repeat(64)}.bin.lock`);
+      const expiredLegacy = path.join(legacyFilesDir, "1".repeat(32));
+      const liveLegacy = path.join(legacyFilesDir, "2".repeat(32));
+
+      NodeFS.writeFileSync(validRecord, "record-bytes", { mode: 0o600 });
+      NodeFS.chmodSync(validRecord, 0o600);
+      NodeFS.writeFileSync(staleUuidTemp, "partial-temp", { mode: 0o600 });
+      NodeFS.chmodSync(staleUuidTemp, 0o600);
+      NodeFS.mkdirSync(emptyLeaseDir, { mode: 0o700 });
+      NodeFS.writeFileSync(expiredLegacy, "expired-legacy", { mode: 0o600 });
+      NodeFS.chmodSync(expiredLegacy, 0o600);
+      NodeFS.utimesSync(expiredLegacy, expiredSec, expiredSec);
+      NodeFS.writeFileSync(liveLegacy, "live-legacy", { mode: 0o600 });
+      NodeFS.chmodSync(liveLegacy, 0o600);
+      NodeFS.utimesSync(liveLegacy, liveSec, liveSec);
+
+      // First run: live legacy delivery blocks, expired legacy file + stale temp + empty lease dir cleaned.
+      const first = yield* SecretRequests.runLegacySecretsPreflight({
+        secretsDir,
+        nowMs: BASE_TEST_TIME_MS,
+      });
+      assert.equal(first.status, "blocked");
+      assert.deepEqual(first.blockers, [{ reason: "live_legacy_delivery", path: liveLegacy }]);
+      assert.deepEqual(first.retiredExpiredFiles, [expiredLegacy]);
+      assert.deepEqual(first.removedStaleTemps, [staleUuidTemp]);
+      assert.deepEqual(first.removedStaleLocks, [emptyLeaseDir]);
+      assert.isFalse(first.removedFilesDir);
+      assert.isFalse(yield* fs.exists(expiredLegacy));
+      assert.isFalse(yield* fs.exists(staleUuidTemp));
+      assert.isFalse(yield* fs.exists(emptyLeaseDir));
+      assert.isTrue(yield* fs.exists(liveLegacy));
+      assert.isTrue(yield* fs.exists(validRecord));
+      assert.isTrue(yield* fs.exists(relocatedLive));
+
+      // After legacy delivery expires, preflight retires it, removes empty secrets/files/, and returns ready
+      // even though the live relocated file still exists.
+      const second = yield* SecretRequests.runLegacySecretsPreflight({
+        secretsDir,
+        nowMs: BASE_TEST_TIME_MS + SECRET_FILE_TTL_MS + 1,
+      });
+      assert.equal(second.status, "ready");
+      assert.deepEqual(second.blockers, []);
+      assert.deepEqual(second.retiredExpiredFiles, [liveLegacy]);
+      assert.isTrue(second.removedFilesDir);
+      assert.isFalse(yield* fs.exists(legacyFilesDir));
+      assert.isTrue(yield* fs.exists(validRecord));
+      assert.isTrue(yield* fs.exists(relocatedLive));
+
+      // Unknown non-records, symlinks, FIFOs, non-empty lease dirs, and unreadable entries block and stay untouched.
+      const unknownArtifact = path.join(secretsDir, "unexpected.txt");
+      const externalFile = path.join(fixture.fixtureRoot, "outside.txt");
+      const symlinkEntry = path.join(secretsDir, "link.bin");
+      const nonEmptyLeaseDir = path.join(secretsDir, `provider-auth-${"b".repeat(64)}.bin.lock`);
+      const nonEmptyLeaseChild = path.join(nonEmptyLeaseDir, "extra");
+      const fifoEntry = path.join(secretsDir, "fifo.bin");
+      NodeFS.writeFileSync(unknownArtifact, "operator-owned", { mode: 0o600 });
+      NodeFS.writeFileSync(externalFile, "outside", { mode: 0o600 });
+      NodeFS.symlinkSync(externalFile, symlinkEntry);
+      NodeFS.mkdirSync(nonEmptyLeaseDir, { mode: 0o700 });
+      NodeFS.writeFileSync(nonEmptyLeaseChild, "keep", { mode: 0o600 });
+      const platform = yield* HostProcess.Platform;
+      const createdFifo = makeFifoIfSupported(fifoEntry, platform);
+
+      const unreadableRecord = path.join(secretsDir, "unreadable.bin");
+      const canTestUnreadable =
+        platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+      if (canTestUnreadable) {
+        NodeFS.writeFileSync(unreadableRecord, "locked", { mode: 0o000 });
+        NodeFS.chmodSync(unreadableRecord, 0o000);
+      }
+
+      try {
+        const third = yield* SecretRequests.runLegacySecretsPreflight({
+          secretsDir,
+          nowMs: BASE_TEST_TIME_MS + SECRET_FILE_TTL_MS + 1,
+        });
+        assert.equal(third.status, "blocked");
+        const reasonByPath = new Map(
+          third.blockers.map((blocker) => [blocker.path, blocker.reason]),
+        );
+        assert.equal(reasonByPath.get(unknownArtifact), "unknown_artifact");
+        assert.equal(reasonByPath.get(symlinkEntry), "symlink");
+        assert.equal(reasonByPath.get(nonEmptyLeaseDir), "non_empty_lease_dir");
+        if (createdFifo) {
+          assert.equal(reasonByPath.get(fifoEntry), "special_file");
+        }
+        if (canTestUnreadable) {
+          assert.equal(reasonByPath.get(unreadableRecord), "unreadable");
+        }
+        // None of the blocking entries were removed or modified.
+        assert.equal(yield* fs.readFileString(unknownArtifact), "operator-owned");
+        assert.isTrue(NodeFS.lstatSync(symlinkEntry).isSymbolicLink());
+        assert.equal(yield* fs.readFileString(nonEmptyLeaseChild), "keep");
+        if (createdFifo) {
+          assert.isTrue(NodeFS.lstatSync(fifoEntry).isFIFO());
+        }
+      } finally {
+        if (canTestUnreadable) {
+          NodeFS.chmodSync(unreadableRecord, 0o600);
+        }
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
