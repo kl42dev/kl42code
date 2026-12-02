@@ -25,6 +25,7 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -318,6 +319,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
   const config = yield* ServerConfig.ServerConfig;
+  const internalPathGuard = yield* makeServerInternalPathGuard;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const threads = yield* ProjectionStore.ProjectionStoreV2;
   const readIndex = yield* makeReadSkillGitIndex;
@@ -509,12 +511,20 @@ const make = Effect.gen(function* () {
           ? state.canonicalLocation
           : null;
     if (statePath === null) return yield* refuse("unreadable");
-    if (isWithinExactRoot(path, root.path, statePath)) return yield* refuse("protected");
+    if (
+      isWithinExactRoot(path, root.path, statePath) ||
+      (yield* internalPathGuard.isProtectedPath(root.path))
+    )
+      return yield* refuse("protected");
     let requestedParent = root.path;
     const parents: Array<Directory | null> = [];
     for (const component of kind.split("/")) {
       requestedParent = path.join(requestedParent, component);
-      if (isWithinExactRoot(path, requestedParent, statePath)) return yield* refuse("protected");
+      if (
+        isWithinExactRoot(path, requestedParent, statePath) ||
+        (yield* internalPathGuard.isProtectedPath(requestedParent))
+      )
+        return yield* refuse("protected");
       const observed =
         parents.at(-1) === null
           ? null
@@ -546,8 +556,13 @@ const make = Effect.gen(function* () {
       !sameIdentity(parent.identity, parents.at(-1)!.identity)
     )
       return yield* refuse("changed");
-    if (isWithinExactRoot(path, parent.path, statePath)) return yield* refuse("protected");
+    if (
+      isWithinExactRoot(path, parent.path, statePath) ||
+      (yield* internalPathGuard.isProtectedPath(parent.path))
+    )
+      return yield* refuse("protected");
     const requested = path.join(parent.path, requestedLeaf);
+    if (yield* internalPathGuard.isProtectedPath(requested)) return yield* refuse("protected");
     const stat = yield* lstat(requested);
     if (stat?.type === "SymbolicLink") {
       if (!observeLink) return yield* refuse("symlink");
@@ -816,7 +831,9 @@ const make = Effect.gen(function* () {
     const claudeSkillsPath = path.join(claudePath, "skills");
     if (
       isWithinExactRoot(path, claudePath, statePath) ||
-      isWithinExactRoot(path, claudeSkillsPath, statePath)
+      isWithinExactRoot(path, claudeSkillsPath, statePath) ||
+      (yield* internalPathGuard.isProtectedPath(claudePath)) ||
+      (yield* internalPathGuard.isProtectedPath(claudeSkillsPath))
     ) {
       return yield* refuse("protected");
     }

@@ -467,6 +467,16 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           yield* fx.fs.makeDirectory(fx.neutral(library), { recursive: true });
           fx.rows.project = { ...fx.rows.project!, workspaceRoot: target };
           yield* expectRefusal(proofs.proveDestination(SESSION, REGISTERED, "new"), "protected");
+
+          const privateKeysRoot = fx.path.join(config.baseDir, "private-keys");
+          yield* fx.fs.makeDirectory(fx.neutral(privateKeysRoot), { recursive: true });
+          fx.rows.project = { ...fx.rows.project!, workspaceRoot: privateKeysRoot };
+          yield* expectRefusal(proofs.proveDestination(SESSION, REGISTERED, "new"), "protected");
+
+          const rollbackRoot = fx.path.join(config.baseDir, "backup-rollback-1");
+          yield* fx.fs.makeDirectory(fx.neutral(rollbackRoot), { recursive: true });
+          fx.rows.project = { ...fx.rows.project!, workspaceRoot: rollbackRoot };
+          yield* expectRefusal(proofs.proveDestination(SESSION, REGISTERED, "new"), "protected");
         }),
       );
     }),

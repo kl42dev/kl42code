@@ -47,7 +47,7 @@ export const makePiDurableCodingSessionRuntime = Effect.fn("PiDurableCoding.open
     },
   ) {
     const lifecycle = yield* PiDurableHostLifecycle.PiDurableHostLifecycle;
-    const { resolveAttachmentPath, settings } = yield* ProviderHost;
+    const { paths, resolveAttachmentPath, settings } = yield* ProviderHost;
     const random = yield* SecureRandom.SecureRandom;
     const context = (yield* Effect.context<
       ProviderHost | SecretResolver | FileSystem.FileSystem | Path.Path
@@ -111,9 +111,10 @@ export const makePiDurableCodingSessionRuntime = Effect.fn("PiDurableCoding.open
         stageInstructions: Effect.fn("PiDurableCoding.stageInstructions")(
           function* (peer, binding, turn, cwd) {
             const revision = yield* random.uuidV4();
-            const projectRules = yield* readRepositoryInstructions(cwd, "AGENTS.md").pipe(
-              Effect.provideContext(context),
-            );
+            const projectRules = yield* readRepositoryInstructions(cwd, "AGENTS.md", {
+              baseDir: paths.baseDir,
+              stateDir: paths.stateDir,
+            }).pipe(Effect.provideContext(context));
             return yield* stagePiDurableInstructions(peer, binding, revision, {
               cwd,
               date: DateTime.formatIsoDateUtc(yield* DateTime.now),

@@ -82,7 +82,9 @@ import type {
   Page,
 } from "playwright-core";
 
+import { openMediaFile } from "../assets/MediaFile.ts";
 import { PENDING_ATTACHMENT_THREAD_SEGMENT } from "../attachmentStore.ts";
+import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -174,6 +176,7 @@ const UNATTACHED_FILL_VIEWPORT = { width: 1280, height: 800 } as const;
 const NAVIGATION_TIMEOUT_MS = 15_000;
 // Status reads run in the renderer; a busy page must not hold a status past the broker's grace.
 const STATUS_READ_MS = 250;
+const UPLOAD_STREAM_CHUNK_BYTES = 64 * 1024;
 const VIEWER_NAVIGATION_OPTIONS = { waitUntil: "commit", timeout: NAVIGATION_TIMEOUT_MS } as const;
 const ACTION_TIMELINE_LIMIT = 50;
 
@@ -366,6 +369,8 @@ interface ServerTab {
   readonly openerTabId: string | undefined;
 
   readonly downloads: Array<ServerDownload>;
+  readonly uploadStageDirs: Set<string>;
+  uploadStageCleanup: Promise<void>;
   fileChooser: {
     readonly id: string;
     readonly chooser: FileChooser;
@@ -578,6 +583,7 @@ const CLIPBOARD_SCRIPT = `(() => {
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const internalPathGuard = yield* makeServerInternalPathGuard;
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
   const manager = yield* PreviewManager.PreviewManager;
   const gateway = yield* ModelGateway.ModelGateway;
@@ -796,6 +802,7 @@ const make = Effect.gen(function* () {
       tab.page.url() !== url
     )
       return;
+    await tab.uploadStageCleanup;
     report(tab, {
       _tag: "Success",
       url: ServerBrowserPage.withoutDataPayload(url).slice(0, 2048),
@@ -1060,9 +1067,15 @@ const make = Effect.gen(function* () {
     }
     void tab.recording?.encoder.close().catch(constVoid);
     void NodeFSP.rm(downloadDir(tab), { recursive: true, force: true }).catch(constVoid);
+    const stageRemoved = clearUploadStage(tab);
     reportLiveTabs();
     if (closeSession) {
-      runFork(manager.close({ threadId: tab.threadId, tabId: tab.tabId }).pipe(Effect.ignore));
+      runFork(
+        Effect.promise(() => stageRemoved).pipe(
+          Effect.andThen(manager.close({ threadId: tab.threadId, tabId: tab.tabId })),
+          Effect.ignore,
+        ),
+      );
     }
   };
 
@@ -1198,6 +1211,8 @@ const make = Effect.gen(function* () {
       profileId: snapshot.profileId,
       openerTabId: adopted?.openerTabId,
       downloads: [],
+      uploadStageDirs: new Set(),
+      uploadStageCleanup: Promise.resolve(),
       fileChooser: null,
       dialog: null,
       setting: snapshot.viewport ?? FILL_PREVIEW_VIEWPORT,
@@ -1261,6 +1276,12 @@ const make = Effect.gen(function* () {
       });
       await cdp.send("Page.enable");
     }
+    // CDP Page.frameNavigated fires only when a new document commits, never on pushState/replaceState/hash changes.
+    cdp.on("Page.frameNavigated", (event) => {
+      if (!event.frame.parentId) {
+        void clearUploadStage(tab);
+      }
+    });
     // Playwright's `request.frame()` throws for a request issued before its frame exists, and a
     // throw from a page listener is uncaught, so such a request is not a main-frame navigation.
     const isMainNavigation = (request: { isNavigationRequest(): boolean; frame(): unknown }) => {
@@ -1307,8 +1328,10 @@ const make = Effect.gen(function* () {
           if (!current && tab.fileChooser?.chooser === open.chooser) closeFileChooser(tab);
         });
       }
-      // Same-document navigations (SPA routes) fire no load event.
-      if (frame === page.mainFrame() && !tab.loading) void reportLoaded(tab);
+      if (frame === page.mainFrame()) {
+        // Same-document navigations (SPA routes) fire no load event.
+        if (!tab.loading) void reportLoaded(tab);
+      }
       if (!desktop) void recordFrameCopies(tab, frame);
     });
     // An adopted popup's frames may have loaded before the tab listened.
@@ -1424,6 +1447,7 @@ const make = Effect.gen(function* () {
   };
 
   const downloadsRoot = NodePath.join(config.stateDir, "server-browser", "downloads");
+  const uploadStageRoot = NodePath.join(config.stateDir, "server-browser", "upload-stage");
   // Saved downloads are indexed in memory, so an earlier run's files can never be opened again.
   yield* Effect.tryPromise({
     try: () => NodeFSP.rm(downloadsRoot, { recursive: true, force: true }),
@@ -1433,6 +1457,34 @@ const make = Effect.gen(function* () {
       Effect.logWarning("server preview could not clear earlier downloads", { cause }),
     ),
   );
+  // Staged upload copies belong to live pages only; clear any left behind by an earlier run.
+  yield* Effect.tryPromise({
+    try: () => NodeFSP.rm(uploadStageRoot, { recursive: true, force: true }),
+    catch: (cause) => new ServerBrowserDownloadsCleanupError({ cause }),
+  }).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("server preview could not clear earlier upload staging", { cause }),
+    ),
+  );
+  const pendingUploadStageRemovals = new Set<Promise<void>>();
+  const removeUploadStageDir = (dir: string | null): Promise<void> => {
+    if (dir === null) return Promise.resolve();
+    const removal = NodeFSP.rm(dir, { recursive: true, force: true })
+      .catch(constVoid)
+      .finally(() => {
+        pendingUploadStageRemovals.delete(removal);
+      });
+    pendingUploadStageRemovals.add(removal);
+    return removal;
+  };
+  const clearUploadStage = (tab: ServerTab): Promise<void> => {
+    if (tab.uploadStageDirs.size === 0) return Promise.resolve();
+    const dirs = [...tab.uploadStageDirs];
+    tab.uploadStageDirs.clear();
+    const removal = Promise.all(dirs.map((dir) => removeUploadStageDir(dir))).then(constVoid);
+    tab.uploadStageCleanup = tab.uploadStageCleanup.then(() => removal);
+    return removal;
+  };
   // Tab ids are opaque server strings; hashing keeps them out of the path.
   const downloadDir = (tab: ServerTab) =>
     NodePath.join(
@@ -1610,6 +1662,98 @@ const make = Effect.gen(function* () {
     if (tab.fileChooser === open) closeFileChooser(tab);
     return true;
   };
+  const stageVerifiedUploadFiles = Effect.fn("ServerBrowser.stageVerifiedUploadFiles")(function* (
+    paths: ReadonlyArray<string>,
+    batchStageDir: string,
+  ) {
+    const stagedPaths: Array<string> = [];
+    const chunk = Buffer.allocUnsafe(UPLOAD_STREAM_CHUNK_BYTES);
+    for (let index = 0; index < paths.length; index += 1) {
+      const filePath = paths[index]!;
+      if (!NodePath.isAbsolute(filePath)) {
+        return yield* new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: `Upload paths must be absolute: ${filePath}`,
+        });
+      }
+      const canonicalPath = yield* Effect.tryPromise({
+        try: () => NodeFSP.realpath(filePath),
+        catch: () =>
+          new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message: `Upload file could not be read: ${filePath}`,
+          }),
+      });
+      if (internalPathGuard.isProtectedCanonicalPath(canonicalPath)) {
+        return yield* new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: `Upload file could not be read: ${filePath}`,
+        });
+      }
+      const stagedPath = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const opened = yield* openMediaFile(canonicalPath, { guard: internalPathGuard }).pipe(
+            Effect.mapError(
+              () =>
+                new ServerBrowserPage.ServerBrowserOperationError({
+                  tag: "PreviewAutomationExecutionError",
+                  message: `Upload file could not be read: ${filePath}`,
+                }),
+            ),
+          );
+          if (opened === null) {
+            const stat = yield* Effect.promise(() =>
+              NodeFSP.lstat(canonicalPath).catch(() => null),
+            );
+            if (stat?.isDirectory()) {
+              return yield* new ServerBrowserPage.ServerBrowserOperationError({
+                tag: "PreviewAutomationExecutionError",
+                message: `Directories cannot be uploaded; pass regular file paths: ${filePath}`,
+              });
+            }
+            return yield* new ServerBrowserPage.ServerBrowserOperationError({
+              tag: "PreviewAutomationExecutionError",
+              message: `Upload file could not be read: ${filePath}`,
+            });
+          }
+          const entryDir = NodePath.join(batchStageDir, String(index));
+          const targetPath = NodePath.join(entryDir, NodePath.basename(filePath));
+          yield* Effect.tryPromise({
+            try: async () => {
+              await NodeFSP.mkdir(entryDir, { recursive: true, mode: 0o700 });
+              const destination = await NodeFSP.open(targetPath, "wx", 0o600);
+              try {
+                while (true) {
+                  const { bytesRead } = await opened.handle.read(chunk, 0, chunk.length, null);
+                  if (bytesRead === 0) break;
+                  let offset = 0;
+                  while (offset < bytesRead) {
+                    const { bytesWritten } = await destination.write(
+                      chunk,
+                      offset,
+                      bytesRead - offset,
+                    );
+                    offset += bytesWritten;
+                  }
+                }
+              } finally {
+                await destination.close();
+              }
+            },
+            catch: () =>
+              new ServerBrowserPage.ServerBrowserOperationError({
+                tag: "PreviewAutomationExecutionError",
+                message: `Upload file could not be read: ${filePath}`,
+              }),
+          });
+          return targetPath;
+        }),
+      );
+      stagedPaths.push(stagedPath);
+    }
+    return stagedPaths;
+  });
+
   const uploadFiles = async (tab: ServerTab, input: PreviewAutomationUploadInput) => {
     const relative = input.paths.find((path) => !NodePath.isAbsolute(path));
     if (relative !== undefined)
@@ -1617,25 +1761,65 @@ const make = Effect.gen(function* () {
         tag: "PreviewAutomationExecutionError",
         message: `Upload paths must be absolute: ${relative}`,
       });
-    if (await ServerBrowserPage.setInputFiles(tab.page, input)) return undefined;
-    const open = tab.fileChooser;
-    if (!open)
-      throw new ServerBrowserPage.ServerBrowserOperationError({
-        tag: "PreviewAutomationExecutionError",
-        message:
-          "No file picker is open. Click the page's upload control first, or pass the file input's locator.",
-      });
-    if (input.paths.length > 1 && !open.chooser.isMultiple())
-      throw new ServerBrowserPage.ServerBrowserOperationError({
-        tag: "PreviewAutomationExecutionError",
-        message: "This file picker accepts one file.",
-      });
-    if (input.paths.length > 0)
-      await open.chooser.setFiles([...input.paths], {
+    if (input.paths.length === 0) {
+      if (await ServerBrowserPage.setInputFiles(tab.page, input, [])) {
+        return undefined;
+      }
+      const open = tab.fileChooser;
+      if (!open)
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message:
+            "No file picker is open. Click the page's upload control first, or pass the file input's locator.",
+        });
+      if (tab.fileChooser === open) closeFileChooser(tab);
+      return undefined;
+    }
+    const batchStageDir = NodePath.join(uploadStageRoot, NodeCrypto.randomUUID());
+    let adopted = false;
+    try {
+      const stagedResult = await runPromise(
+        Effect.result(stageVerifiedUploadFiles(input.paths, batchStageDir)),
+      );
+      if (stagedResult._tag === "Failure") {
+        throw stagedResult.failure;
+      }
+      const stagedPaths = stagedResult.success;
+      const adoptBatch = async () => {
+        if (tab.closing) {
+          await removeUploadStageDir(batchStageDir);
+          return;
+        }
+        tab.uploadStageDirs.add(batchStageDir);
+        adopted = true;
+      };
+      if (await ServerBrowserPage.setInputFiles(tab.page, input, stagedPaths)) {
+        await adoptBatch();
+        return undefined;
+      }
+      const open = tab.fileChooser;
+      if (!open)
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message:
+            "No file picker is open. Click the page's upload control first, or pass the file input's locator.",
+        });
+      if (stagedPaths.length > 1 && !open.chooser.isMultiple())
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: "This file picker accepts one file.",
+        });
+      await open.chooser.setFiles([...stagedPaths], {
         timeout: input.timeoutMs ?? NAVIGATION_TIMEOUT_MS,
       });
-    if (tab.fileChooser === open) closeFileChooser(tab);
-    return undefined;
+      if (tab.fileChooser === open) closeFileChooser(tab);
+      await adoptBatch();
+      return undefined;
+    } finally {
+      if (!adopted) {
+        await removeUploadStageDir(batchStageDir);
+      }
+    }
   };
 
   const answerFileChooser: ServerBrowser["Service"]["answerFileChooser"] = (input) =>
@@ -3575,7 +3759,10 @@ const make = Effect.gen(function* () {
   );
   yield* Effect.addFinalizer(() =>
     Effect.promise(async () => {
+      for (const tab of tabs.values()) void clearUploadStage(tab);
       await contexts.close();
+      await Promise.all(pendingUploadStageRemovals);
+      await NodeFSP.rm(uploadStageRoot, { recursive: true, force: true }).catch(constVoid);
     }),
   );
 

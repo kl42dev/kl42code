@@ -23,8 +23,14 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import {
+  makeServerInternalPathGuardForDirs,
+  type ServerInternalPathGuard,
+} from "../auth/serverInternalPaths.ts";
+import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
+import { nativeRealPath } from "./resolvedPaths.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 
 /** A tracked folder a thread works in, besides its own cwd. */
@@ -114,7 +120,7 @@ const folderProbes = Effect.gen(function* () {
 
   // Sandboxes and containment checks work on what a path resolves to, not on a symlink's name.
   const realPath = (target: string) =>
-    fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
+    nativeRealPath(target).pipe(Effect.orElseSucceed(() => target));
 
   // A repository is a folder with its own `.git`; a folder deeper inside one is plain files.
   // Untraced: it runs once per folder inside the calling operation's span.
@@ -146,20 +152,46 @@ const folderProbes = Effect.gen(function* () {
   return { exists, realPath, classify, ownsHistory, childFolders };
 });
 
+const optionalInternalPathGuard = Effect.gen(function* () {
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  return Option.isSome(serverConfig)
+    ? yield* makeServerInternalPathGuardForDirs({
+        baseDir: serverConfig.value.baseDir,
+        stateDir: serverConfig.value.stateDir,
+        secretsDir: serverConfig.value.secretsDir,
+      })
+    : undefined;
+});
+
 const readCodeWorkspaceFolders = Effect.fn("WorkspaceFolders.readCodeWorkspaceFolders")(function* (
   root: string,
   fileName: string,
+  internalPathGuard: ServerInternalPathGuard | undefined,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const filePath = path.join(root, fileName);
+  if (internalPathGuard !== undefined) {
+    const canonicalFile = yield* nativeRealPath(filePath).pipe(Effect.option);
+    if (
+      Option.isNone(canonicalFile) ||
+      internalPathGuard.isProtectedCanonicalPath(canonicalFile.value) ||
+      (yield* internalPathGuard.isProtectedPath(filePath))
+    ) {
+      return null;
+    }
+  }
   const document = yield* fileSystem
-    .readFileString(path.join(root, fileName))
+    .readFileString(filePath)
     .pipe(Effect.flatMap(decodeCodeWorkspace), Effect.option);
   if (Option.isNone(document)) return null;
   return (document.value.folders ?? []).flatMap((folder) => {
     const folderPath = folder.path?.trim();
     if (folderPath === undefined || folderPath === "") return [];
     const resolved = path.resolve(root, folderPath);
+    if (internalPathGuard !== undefined && internalPathGuard.isProtectedCanonicalPath(resolved)) {
+      return [];
+    }
     return [
       {
         path: resolved,
@@ -175,6 +207,7 @@ const readCodeWorkspaceFolders = Effect.fn("WorkspaceFolders.readCodeWorkspaceFo
 const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
   input: WorkspaceScanFoldersInput,
   limit: number = PROJECT_TRACKED_FOLDERS_MAX,
+  precomputedGuard?: ServerInternalPathGuard | undefined,
 ): Effect.fn.Return<
   WorkspaceScanFoldersResult,
   WorkspaceFoldersError,
@@ -183,9 +216,16 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const { exists, realPath, classify, ownsHistory, childFolders } = yield* folderProbes;
+  const internalPathGuard = precomputedGuard ?? (yield* optionalInternalPathGuard);
   const root = path.resolve(
     expandHomePath(input.workspaceRoot.trim(), yield* HostProcess.HomeDirectory),
   );
+  if (internalPathGuard !== undefined && (yield* internalPathGuard.isProtectedPath(root))) {
+    return yield* new WorkspaceFoldersError({
+      operation: "scan",
+      detail: `Could not read ${root}.`,
+    });
+  }
   const names = (yield* fileSystem
     .readDirectory(root)
     .pipe(
@@ -193,17 +233,33 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
         () => new WorkspaceFoldersError({ operation: "scan", detail: `Could not read ${root}.` }),
       ),
     )).toSorted();
+  const realRoot = yield* realPath(root);
   const codeWorkspaceFile = names.find((name) => name.endsWith(CODE_WORKSPACE_EXTENSION)) ?? null;
   const listed =
-    codeWorkspaceFile === null ? null : yield* readCodeWorkspaceFolders(root, codeWorkspaceFile);
+    codeWorkspaceFile === null
+      ? null
+      : yield* readCodeWorkspaceFolders(root, codeWorkspaceFile, internalPathGuard);
   // A worktree of another repository is that repository's, so only folders with their own
   // history are offered. A plain child is looked into once: wrappers keep repositories under
   // folders such as `src` or `packages`.
   const children = yield* Effect.forEach(
-    names.filter((name) => !name.startsWith(".") && name !== "node_modules"),
+    names.filter(
+      (name) =>
+        !name.startsWith(".") &&
+        name !== "node_modules" &&
+        (internalPathGuard === undefined ||
+          (!internalPathGuard.isProtectedCanonicalPath(path.join(realRoot, name)) &&
+            !internalPathGuard.isProtectedCanonicalPath(path.join(root, name)))),
+    ),
     (name) => {
       const folderPath = path.join(root, name);
       return Effect.gen(function* () {
+        if (
+          internalPathGuard !== undefined &&
+          (yield* internalPathGuard.isProtectedPath(folderPath))
+        ) {
+          return [];
+        }
         if (yield* ownsHistory(folderPath)) return [{ path: folderPath, name: boundedName(name) }];
         if (yield* exists(path.join(folderPath, ".git"))) return [];
         const nested = yield* Effect.filter(yield* childFolders(folderPath), ownsHistory, {
@@ -224,7 +280,6 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
         .pipe(Effect.orElseSucceed(() => "")),
     ),
   );
-  const realRoot = yield* realPath(root);
   const resolved = yield* Effect.forEach(
     [
       ...(listed ?? []).map((folder) => ({ ...folder, source: "code-workspace" as const })),
@@ -236,7 +291,15 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
   const seen = new Set<string>();
   const candidates = resolved.flatMap(({ folder, real }) => {
     // The scanned folder and its parents are never tracked, however a symlink names them.
-    if (seen.has(real) || isWithinRoot(path, realRoot, real)) return [];
+    if (
+      seen.has(real) ||
+      isWithinRoot(path, realRoot, real) ||
+      (internalPathGuard !== undefined &&
+        (internalPathGuard.isProtectedCanonicalPath(real) ||
+          internalPathGuard.isProtectedCanonicalPath(folder.path)))
+    ) {
+      return [];
+    }
     seen.add(real);
     // Submodules follow their parent repository.
     return submodules.has(path.relative(root, folder.path).split(path.sep).join("/"))
@@ -533,8 +596,9 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const internalPathGuard = yield* optionalInternalPathGuard;
   const scan: WorkspaceFolders["Service"]["scan"] = (input) =>
-    scanFolders(input).pipe(
+    scanFolders(input, PROJECT_TRACKED_FOLDERS_MAX, internalPathGuard).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );

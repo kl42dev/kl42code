@@ -2556,6 +2556,85 @@ const make = Effect.gen(function* () {
     requestSecret: Effect.fn("OrchestratorMcpService.requestSecret")(function* (scope, input) {
       const { scope: threadScope, parent } = yield* loadThreadCaller(scope, "request_secret");
       const threadId = threadScope.thread.threadId;
+      if (
+        input.fields !== undefined &&
+        (input.value !== undefined || input.delivery === "secretRef")
+      ) {
+        return yield* failure(
+          "invalid_request",
+          '`fields` values are saved as files. Leave out `value` and `delivery: "secretRef"`.',
+        );
+      }
+      const delivery = input.fields === undefined ? input.delivery : "file";
+      const requestedDelivery = delivery === "file" ? "file" : "secretRef";
+      const deliverSaved = Effect.fn("OrchestratorMcpService.deliverSaved")(function* (
+        savedTurnItemId: TurnItemId,
+        savedDelivery: "file" | "secretRef",
+      ) {
+        yield* Effect.annotateCurrentSpan({ "secret_request.status": "saved" });
+        yield* Metrics.increment(Metrics.secretRequestsTotal, { status: "saved" });
+        if (savedDelivery === "file") {
+          const saved = yield* secretRequests
+            .saveToFile({ threadId, turnItemId: savedTurnItemId })
+            .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
+          return { status: "saved" as const, ...saved };
+        }
+        const secretRef = yield* secretRequests.savedRef({
+          threadId,
+          turnItemId: savedTurnItemId,
+        });
+        if (Option.isNone(secretRef)) {
+          return yield* failure(
+            "orchestration_error",
+            "The user saved the secret, but it could not be read. Ask again with a new clientRequestId.",
+          );
+        }
+        return { status: "saved" as const, secretRef: secretRef.value };
+      });
+
+      // A saved card must stay recoverable by its request identity and caller binding after Stop,
+      // while fresh requests keep enforcing the live-run requirement below.
+      if (input.value === undefined && input.clientRequestId !== undefined) {
+        const existingRecords = yield* threadManagement
+          .getThreadRecords(threadId, ["runs", "turnItems"], {
+            turnItemTypes: ["secret_request"],
+            messageRoles: [],
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              failure(
+                "orchestration_error",
+                `Unable to read the secret request: ${errorMessage(error)}`,
+              ),
+            ),
+          );
+        for (let index = existingRecords.turnItems.length - 1; index >= 0; index -= 1) {
+          const candidate = existingRecords.turnItems[index];
+          if (
+            candidate?.type !== "secret_request" ||
+            candidate.secretStatus !== "saved" ||
+            candidate.runId === null
+          ) {
+            continue;
+          }
+          const candidateDelivery = candidate.delivery === "file" ? "file" : "secretRef";
+          if (candidateDelivery !== requestedDelivery) continue;
+          const candidateRun = existingRecords.runs.find((entry) => entry.id === candidate.runId);
+          if (
+            candidateRun === undefined ||
+            candidateRun.providerInstanceId !== threadScope.thread.providerInstanceId
+          ) {
+            continue;
+          }
+          const expectedTurnItemId = TurnItemId.make(
+            `turn-item:secret-request:${stablePart(threadId)}:${stablePart(`${candidate.runId}:${input.clientRequestId}`)}`,
+          );
+          if (candidate.id === expectedTurnItemId) {
+            return yield* deliverSaved(candidate.id, requestedDelivery);
+          }
+        }
+      }
+
       const run = ThreadManagementService.latestActiveRun(parent);
       if (
         run === undefined ||
@@ -2567,16 +2646,6 @@ const make = Effect.gen(function* () {
           "Asking for a secret requires an active run owned by this MCP provider session.",
         );
       }
-      if (
-        input.fields !== undefined &&
-        (input.value !== undefined || input.delivery === "secretRef")
-      ) {
-        return yield* failure(
-          "invalid_request",
-          '`fields` values are saved as files. Leave out `value` and `delivery: "secretRef"`.',
-        );
-      }
-      const delivery = input.fields === undefined ? input.delivery : "file";
       // A secret the user already pasted needs no card: it goes straight to a file.
       if (input.value !== undefined) {
         if (input.delivery === "secretRef") {
@@ -2707,23 +2776,12 @@ const make = Effect.gen(function* () {
               }),
               Effect.orElseSucceed(() => "timed_out" as const),
             );
+      if (status === "saved") {
+        return yield* deliverSaved(turnItemId, requestedDelivery);
+      }
       yield* Effect.annotateCurrentSpan({ "secret_request.status": status });
       yield* Metrics.increment(Metrics.secretRequestsTotal, { status });
-      if (status !== "saved") return { status, note: SECRET_REQUEST_UNSAVED_NOTE[status] };
-      if (delivery === "file") {
-        const saved = yield* secretRequests
-          .saveToFile({ threadId, turnItemId })
-          .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
-        return { status, ...saved };
-      }
-      const secretRef = yield* secretRequests.savedRef({ threadId: threadId, turnItemId });
-      if (Option.isNone(secretRef)) {
-        return yield* failure(
-          "orchestration_error",
-          "The user saved the secret, but it could not be read. Ask again with a new clientRequestId.",
-        );
-      }
-      return { status, secretRef: secretRef.value };
+      return { status, note: SECRET_REQUEST_UNSAVED_NOTE[status] };
     }),
 
     capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {

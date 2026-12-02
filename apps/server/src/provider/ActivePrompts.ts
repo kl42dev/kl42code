@@ -1,5 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off - A synchronous digest of bytes already in memory.
+// @effect-diagnostics nodeBuiltinImport:off - Synchronous digest of bytes in memory and checked descriptor writes.
 import * as NodeCrypto from "node:crypto";
+import type * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 
 import {
   ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES,
@@ -63,9 +65,18 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import * as Stream from "effect/Stream";
 
-import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import {
+  createExclusiveFileInCheckedDirectory,
+  unlinkInCheckedDirectory,
+} from "../assets/CheckedDirectory.ts";
+import {
+  openMediaFile,
+  openWritableMediaFile,
+  readMediaFileBytes,
+  type MediaFileIdentity,
+} from "../assets/MediaFile.ts";
+import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -158,10 +169,56 @@ const skillFileId = (real: string, info: FileSystem.File.Info) =>
     .digest("hex")
     .slice(0, 32);
 
+const skillFileIdFromStats = (real: string, info: NodeFS.BigIntStats) =>
+  NodeCrypto.createHash("sha256")
+    .update(`${real}\0${info.ino === 0n ? "" : info.ino.toString()}`)
+    .digest("hex")
+    .slice(0, 32);
+
+const mediaIdentityFromInfo = (info: FileSystem.File.Info): MediaFileIdentity | undefined => {
+  const ino = Option.getOrUndefined(info.ino);
+  if (ino === undefined || ino === 0n) return undefined;
+  return { device: String(info.dev), inode: ino.toString() };
+};
+
 const sameSkillFile = (left: FileSystem.File.Info, right: FileSystem.File.Info) =>
   right.type === "File" &&
   left.dev === right.dev &&
   Option.getOrUndefined(left.ino) === Option.getOrUndefined(right.ino);
+
+const sameSkillFileStats = (left: FileSystem.File.Info, right: NodeFS.BigIntStats) =>
+  right.isFile() &&
+  BigInt(left.dev) === right.dev &&
+  Option.getOrUndefined(left.ino) === (right.ino === 0n ? undefined : right.ino);
+
+async function readHandleBytesBounded(
+  handle: NodeFSP.FileHandle,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const buffer = new Uint8Array(maxBytes);
+  let offset = 0;
+  while (offset < maxBytes) {
+    const { bytesRead } = await handle.read(buffer, offset, maxBytes - offset, offset);
+    if (bytesRead <= 0) break;
+    offset += bytesRead;
+  }
+  return buffer.subarray(0, offset);
+}
+
+async function writeHandleBytesAndTruncate(
+  handle: NodeFSP.FileHandle,
+  bytes: Uint8Array,
+): Promise<void> {
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const { bytesWritten } = await handle.write(bytes, offset, bytes.byteLength - offset, offset);
+    if (bytesWritten <= 0) {
+      throw new Error("Short write while saving skill file.");
+    }
+    offset += bytesWritten;
+  }
+  await handle.truncate(bytes.byteLength);
+}
 
 /**
  * Decodes at most the content cap without splitting a character. Partial or invalid UTF-8 reads
@@ -269,11 +326,15 @@ export const layer = Layer.effect(
     // Without it a cleaned-up managed worktree is scanned as it is, which may list nothing.
     const projectService = yield* Effect.serviceOption(ProjectService);
     const serviceScope = yield* Effect.scope;
-    const isInternalPath = Option.isSome(serverConfig)
-      ? yield* makeIsServerInternalPath.pipe(
+    const internalPathGuard = Option.isSome(serverConfig)
+      ? yield* makeServerInternalPathGuard.pipe(
           Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
         )
-      : (_filePath: string) => Effect.succeed(false);
+      : undefined;
+    const isInternalPath = (filePath: string) =>
+      internalPathGuard ? internalPathGuard.isProtectedPath(filePath) : Effect.succeed(false);
+    const isInternalCanonicalPath = (canonicalPath: string) =>
+      internalPathGuard !== undefined && internalPathGuard.isProtectedCanonicalPath(canonicalPath);
     // Unavailable pins per thread, so a missing skill is logged once per change, not every turn.
     const reportedUnavailable = new Map<OrchestrationV2AppThread["id"], string>();
     // One mutation at a time, so a revision check and its write cannot interleave with another save.
@@ -779,9 +840,33 @@ export const layer = Layer.effect(
     const locateSkillFile = Effect.fn("ActivePrompts.locateSkillFile")(function* (
       skillPath: string,
     ) {
-      const info = yield* fileSystem.stat(skillPath);
-      const file = info.type === "Directory" ? path.join(skillPath, "SKILL.md") : skillPath;
+      if (isInternalCanonicalPath(path.resolve(skillPath))) {
+        return yield* Effect.fail(`'${skillPath}' is managed by T3 Code.`);
+      }
+      const firstReal = yield* realPath(skillPath);
+      if (isInternalCanonicalPath(firstReal)) {
+        return yield* Effect.fail(`'${skillPath}' is managed by T3 Code.`);
+      }
+      const firstInfo = yield* fileSystem.stat(firstReal);
+      if (firstInfo.type === "File") {
+        return {
+          file: skillPath,
+          real: firstReal,
+          fileId: skillFileId(firstReal, firstInfo),
+          info: firstInfo,
+        };
+      }
+      if (firstInfo.type !== "Directory") {
+        return yield* Effect.fail(`'${skillPath}' is not a regular file.`);
+      }
+      const file = path.join(skillPath, "SKILL.md");
+      if (isInternalCanonicalPath(path.resolve(file))) {
+        return yield* Effect.fail(`'${file}' is managed by T3 Code.`);
+      }
       const real = yield* realPath(file);
+      if (isInternalCanonicalPath(real)) {
+        return yield* Effect.fail(`'${file}' is managed by T3 Code.`);
+      }
       const realInfo = yield* fileSystem.stat(real);
       if (realInfo.type !== "File") {
         return yield* Effect.fail(`'${file}' is not a regular file.`);
@@ -852,37 +937,55 @@ export const layer = Layer.effect(
       return managed ?? (locatorsTruncated ? ("builtIn" as const) : undefined);
     });
 
-    const readBytesBounded = (file: string) =>
-      fileSystem.stream(file, { bytesToRead: ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1 }).pipe(
-        Stream.runCollect,
-        Effect.map((parts) => {
-          const bytes = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
-          let offset = 0;
-          for (const part of parts) {
-            bytes.set(part, offset);
-            offset += part.length;
+    const readSkillFile = Effect.fn("ActivePrompts.readSkillFile")(function* (skillPath: string) {
+      const lexical = path.resolve(skillPath);
+      if (isInternalCanonicalPath(lexical)) {
+        return yield* Effect.fail(`'${skillPath}' is managed by T3 Code.`);
+      }
+      let file = skillPath;
+      let real = yield* realPath(skillPath);
+      if (isInternalCanonicalPath(real)) {
+        return yield* Effect.fail(`'${skillPath}' is managed by T3 Code.`);
+      }
+      const readOpened = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const openOptions =
+            internalPathGuard === undefined ? undefined : { guard: internalPathGuard };
+          let opened = yield* openMediaFile(real, openOptions);
+          if (opened === null) {
+            // A provider skill entry can point to the skill folder instead of SKILL.md directly.
+            const dirInfo = yield* fileSystem.stat(real).pipe(Effect.option);
+            if (Option.isSome(dirInfo) && dirInfo.value.type === "Directory") {
+              file = path.join(skillPath, "SKILL.md");
+              if (isInternalCanonicalPath(path.resolve(file))) {
+                return yield* Effect.fail(`'${file}' is managed by T3 Code.`);
+              }
+              real = yield* realPath(file);
+              if (isInternalCanonicalPath(real)) {
+                return yield* Effect.fail(`'${file}' is managed by T3 Code.`);
+              }
+              opened = yield* openMediaFile(real, openOptions);
+            }
           }
-          return bytes;
+          if (opened === null) {
+            return yield* Effect.fail(`'${file}' is not available.`);
+          }
+          const bytes = yield* readMediaFileBytes(
+            real,
+            opened,
+            ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1,
+          );
+          return { bytes, fileId: skillFileIdFromStats(real, opened.info) };
         }),
       );
-
-    const readSkillFile = Effect.fn("ActivePrompts.readSkillFile")(function* (skillPath: string) {
-      const located = yield* locateSkillFile(skillPath);
-      const decoded = decodeSkillBytes(yield* readBytesBounded(located.real));
-      return { ...located, ...decoded, body: stripSkillFrontmatter(decoded.rawContent) };
-    });
-
-    const readOpenedSkillBytes = Effect.fn("ActivePrompts.readOpenedSkillBytes")(function* (
-      file: FileSystem.File,
-    ) {
-      const buffer = new Uint8Array(ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1);
-      let offset = 0;
-      while (offset < buffer.length) {
-        const read = yield* file.read(buffer.subarray(offset));
-        if (read === 0) break;
-        offset += read;
-      }
-      return buffer.subarray(0, offset);
+      const decoded = decodeSkillBytes(readOpened.bytes);
+      return {
+        file,
+        real,
+        fileId: readOpened.fileId,
+        ...decoded,
+        body: stripSkillFrontmatter(decoded.rawContent),
+      };
     });
 
     /**
@@ -903,7 +1006,7 @@ export const layer = Layer.effect(
           reason = String(read.failure);
           continue;
         }
-        if (yield* isInternalPath(read.success.real)) {
+        if (isInternalCanonicalPath(read.success.real)) {
           reason = "is managed by T3 Code";
           continue;
         }
@@ -1327,11 +1430,11 @@ export const layer = Layer.effect(
      * path, so a project skill must still resolve to a SKILL.md inside a trusted root. Server state,
      * including Library revisions, is changed through its own surfaces.
      */
-    const changeRefusal = Effect.fn("ActivePrompts.changeRefusal")(function* (input: {
+    const changeRefusal = (input: {
       readonly real: string;
       readonly managed: ActivePromptManagedSkillKind | undefined;
       readonly roots: ReadonlyArray<{ readonly real: string }>;
-    }) {
+    }) => {
       if (input.managed !== undefined) return "is managed by its provider";
       if (path.basename(input.real).toLowerCase() !== "skill.md") return "is not a SKILL.md file";
       if (!input.roots.some((root) => isWithinRoot(path, input.real, root.real))) {
@@ -1340,9 +1443,9 @@ export const layer = Layer.effect(
       if (stateDirectory !== null && isWithinExactRoot(path, input.real, stateDirectory)) {
         return "is managed by T3 Code";
       }
-      if (yield* isInternalPath(input.real)) return "is managed by T3 Code";
+      if (isInternalCanonicalPath(input.real)) return "is managed by T3 Code";
       return undefined;
-    });
+    };
 
     // Logs a thread's unavailable pins once per change, not at every turn or pull.
     const reportUnavailable = Effect.fnUntraced(function* (
@@ -1649,7 +1752,7 @@ export const layer = Layer.effect(
           workspace,
         });
         const managed = yield* managementOfSkillFile(skill, located, input.cwd);
-        const refusal = yield* changeRefusal({ real: located.real, managed, roots });
+        const refusal = changeRefusal({ real: located.real, managed, roots });
         if (refusal !== undefined) {
           if (input.expectedFileId !== undefined && located.fileId !== input.expectedFileId) {
             return yield* fileConflict(skill.name);
@@ -1675,18 +1778,28 @@ export const layer = Layer.effect(
       if (!path.isAbsolute(skill.path)) return unavailableRead(skill, skill.name, "virtual");
       const read = yield* Effect.gen(function* () {
         const located = yield* locateSkillFile(skill.path);
-        const handle = yield* fileSystem.open(located.real, { flag: "r" });
-        const info = yield* handle.stat;
-        if (!sameSkillFile(located.info, info)) return yield* fileConflict(skill.name);
-        const decoded = decodeSkillBytes(yield* readOpenedSkillBytes(handle));
+        const identity = mediaIdentityFromInfo(located.info);
+        const opened = yield* openMediaFile(located.real, {
+          ...(identity === undefined ? {} : { identity }),
+          ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+        });
+        if (opened === null || !sameSkillFileStats(located.info, opened.info)) {
+          return yield* fileConflict(skill.name);
+        }
+        const bytes = yield* readMediaFileBytes(
+          located.real,
+          opened,
+          ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1,
+        );
+        const decoded = decodeSkillBytes(bytes);
         return {
           ...located,
           ...decoded,
-          fileId: skillFileId(located.real, info),
+          fileId: skillFileIdFromStats(located.real, opened.info),
           body: stripSkillFrontmatter(decoded.rawContent),
         };
       }).pipe(Effect.scoped, Effect.result);
-      if (read._tag === "Failure" || (yield* isInternalPath(read.success.real))) {
+      if (read._tag === "Failure" || isInternalCanonicalPath(read.success.real)) {
         return unavailableRead(skill, skill.name, "unreadable");
       }
       const file = read.success;
@@ -1697,7 +1810,7 @@ export const layer = Layer.effect(
       });
       // What a turn delivers is shown even when T3 may not change it.
       const managed = yield* managementOfSkillFile(skill, file, input.cwd);
-      const refusal = yield* changeRefusal({ real: file.real, managed, roots });
+      const refusal = changeRefusal({ real: file.real, managed, roots });
       const editable = refusal === undefined && file.revision !== undefined;
       return {
         found: true,
@@ -1811,7 +1924,7 @@ export const layer = Layer.effect(
         input.cwd,
         MAX_MANAGED_EDIT_CHECK_ENTRIES,
       );
-      const refusal = yield* changeRefusal({
+      const refusal = changeRefusal({
         real: input.file.real,
         managed,
         roots,
@@ -1904,19 +2017,29 @@ export const layer = Layer.effect(
         yield* requireSameFile(target, input.expectedFileId ?? target.fileId);
         const readError = ioError(`Could not read '${target.file}'`);
         const writeError = ioError(`Failed to save '${target.file}'`);
-        const handle = yield* fileSystem
-          .open(target.real, { flag: "r+" })
-          .pipe(
-            Effect.mapError((cause) =>
-              cause.reason._tag === "NotFound"
-                ? fileConflict(target.skill.name)
-                : writeError(cause),
-            ),
-          );
-        const info = yield* handle.stat.pipe(Effect.mapError(readError));
-        if (!sameSkillFile(target.info, info)) return yield* fileConflict(target.skill.name);
+        const identity = mediaIdentityFromInfo(target.info);
+        const opened = yield* openWritableMediaFile(target.real, {
+          mode: "existing",
+          ...(identity === undefined ? {} : { identity }),
+          ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+        }).pipe(
+          Effect.mapError((error) => {
+            const code =
+              error.cause instanceof Error && "code" in error.cause
+                ? (error.cause as { code?: unknown }).code
+                : undefined;
+            return code === "ENOENT" ? fileConflict(target.skill.name) : writeError(error.cause);
+          }),
+        );
+        if (opened === null || !sameSkillFileStats(target.info, opened.info)) {
+          return yield* fileConflict(target.skill.name);
+        }
         const current = decodeSkillBytes(
-          yield* readOpenedSkillBytes(handle).pipe(Effect.mapError(readError)),
+          yield* Effect.tryPromise({
+            try: () =>
+              readHandleBytesBounded(opened.handle, ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1),
+            catch: readError,
+          }),
         );
         if (current.truncated) {
           return yield* new ActivePromptSkillError({
@@ -1931,9 +2054,10 @@ export const layer = Layer.effect(
           });
         }
         yield* requireSameFile(target, target.fileId);
-        yield* handle.seek(0n, "start").pipe(Effect.mapError(writeError));
-        yield* handle.writeAll(bytes).pipe(Effect.mapError(writeError));
-        yield* handle.truncate(bytes.length).pipe(Effect.mapError(writeError));
+        yield* Effect.tryPromise({
+          try: () => writeHandleBytesAndTruncate(opened.handle, bytes),
+          catch: writeError,
+        });
       }).pipe(Effect.scoped, mutationLock.withPermits(1));
       yield* refreshAfterMutation({
         instanceId: input.instanceId,
@@ -2030,7 +2154,8 @@ export const layer = Layer.effect(
               { path: stateDirectory, missing: 0 },
               ignoreMissingPathCase,
             )) ||
-          (yield* isInternalPath(real.path))
+          isInternalCanonicalPath(path.resolve(directory)) ||
+          (internalPathGuard !== undefined && internalPathGuard.isProtectedResolvedPath(real))
         );
       });
       const refuseLocation = new ActivePromptSkillError({
@@ -2039,6 +2164,43 @@ export const layer = Layer.effect(
       });
       yield* Effect.gen(function* () {
         if (yield* outsideRoot(targetDirectory)) return yield* refuseLocation;
+        const resolvedDirectory = yield* realPathThroughExisting(path, targetDirectory);
+        if (resolvedDirectory === null) return yield* refuseLocation;
+        const canonicalTargetFile = path.join(resolvedDirectory.path, "SKILL.md");
+        const created = yield* createExclusiveFileInCheckedDirectory(canonicalTargetFile, bytes, {
+          ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+          validatePath: (candidate) =>
+            (isWithinRoot(path, candidate, root.real) ||
+              (candidate !== canonicalTargetFile && isWithinRoot(path, root.real, candidate))) &&
+            (stateDirectory === null ||
+              !isWithinResolvedRoot(
+                path,
+                { path: candidate, missing: 0 },
+                { path: stateDirectory, missing: 0 },
+                ignoreMissingPathCase,
+              )),
+          mode: 0o644,
+        }).pipe(
+          Effect.mapError((error) => ioError(`Failed to create '${targetFile}'`)(error.cause)),
+        );
+
+        if (created.status === "created") return;
+        if (created.status === "exists") {
+          return yield* new ActivePromptSkillError({
+            code: "already_exists",
+            detail: `A skill already exists at '${targetFile}'.`,
+          });
+        }
+        if (created.status === "refused") return yield* refuseLocation;
+
+        // Fallback on Windows or when the native addon is unavailable.
+        if (
+          internalPathGuard !== undefined &&
+          (internalPathGuard.isProtectedMutationParentPath(targetDirectory) ||
+            internalPathGuard.isProtectedMutationParentPath(path.dirname(targetDirectory)))
+        ) {
+          return yield* refuseLocation;
+        }
         yield* fileSystem
           .makeDirectory(targetDirectory, { recursive: true })
           .pipe(Effect.mapError(ioError(`Failed to create '${targetDirectory}'`)));
@@ -2092,21 +2254,33 @@ export const layer = Layer.effect(
         const removeError = ioError(`Failed to delete '${target.file}'`);
         const entryError = (cause: PlatformError.PlatformError) =>
           cause.reason._tag === "NotFound" ? conflict : removeError(cause);
-        let verified = target.info;
+        let verifiedStats: NodeFS.BigIntStats | undefined;
         let fileId = target.fileId;
         if (input.expectedRevision !== undefined) {
-          const handle = yield* fileSystem
-            .open(target.real, { flag: "r" })
-            .pipe(
-              Effect.mapError((cause) =>
-                cause.reason._tag === "NotFound" ? conflict : readError(cause),
-              ),
-            );
-          verified = yield* handle.stat.pipe(Effect.mapError(readError));
-          if (!sameSkillFile(target.info, verified)) return yield* conflict;
-          fileId = skillFileId(target.real, verified);
+          const identity = mediaIdentityFromInfo(target.info);
+          const opened = yield* openMediaFile(target.real, {
+            ...(identity === undefined ? {} : { identity }),
+            ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+          }).pipe(
+            Effect.mapError((error) => {
+              const code =
+                error.cause instanceof Error && "code" in error.cause
+                  ? (error.cause as { code?: unknown }).code
+                  : undefined;
+              return code === "ENOENT" ? conflict : readError(error.cause);
+            }),
+          );
+          if (opened === null || !sameSkillFileStats(target.info, opened.info)) {
+            return yield* conflict;
+          }
+          verifiedStats = opened.info;
+          fileId = skillFileIdFromStats(target.real, opened.info);
           const current = decodeSkillBytes(
-            yield* readOpenedSkillBytes(handle).pipe(Effect.mapError(readError)),
+            yield* readMediaFileBytes(
+              target.real,
+              opened,
+              ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1,
+            ).pipe(Effect.mapError(readError)),
           );
           if (current.truncated || current.revision !== input.expectedRevision) {
             return yield* new ActivePromptSkillError({
@@ -2118,21 +2292,65 @@ export const layer = Layer.effect(
         if (input.expectedFileId !== undefined && fileId !== input.expectedFileId) {
           return yield* conflict;
         }
+        const targetIno = Option.getOrUndefined(target.info.ino);
+        const expectedStat =
+          verifiedStats !== undefined
+            ? {
+                dev: verifiedStats.dev,
+                ino: verifiedStats.ino,
+                size: verifiedStats.size,
+                mtimeNs: verifiedStats.mtimeNs,
+              }
+            : targetIno !== undefined
+              ? { dev: BigInt(target.info.dev), ino: targetIno }
+              : undefined;
+        const parentDirectory = path.dirname(target.real);
+        const unlinked = yield* unlinkInCheckedDirectory(target.real, {
+          ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+          kind: "file",
+          ...(expectedStat === undefined ? {} : { expectedStat }),
+        }).pipe(Effect.mapError((error) => removeError(error.cause)));
+
+        if (unlinked.status === "removed") {
+          // Only the `<skills>/<name>/` folder a skill owns, never a skills root itself.
+          if (path.basename(path.dirname(parentDirectory)) === "skills") {
+            yield* unlinkInCheckedDirectory(parentDirectory, {
+              ...(internalPathGuard === undefined ? {} : { guard: internalPathGuard }),
+              kind: "directory",
+            }).pipe(Effect.ignore);
+          }
+          return;
+        }
+        if (unlinked.status !== "unsupported") {
+          return yield* conflict;
+        }
+
+        // Fallback on Windows or when the native addon is unavailable.
         const real = yield* realPath(target.file).pipe(Effect.mapError(entryError));
-        if (real !== target.real) return yield* conflict;
-        const entry = yield* fileSystem.lstat(target.real).pipe(Effect.mapError(entryError));
         if (
-          !sameSkillFile(verified, entry) ||
-          (input.expectedRevision !== undefined &&
-            (verified.size !== entry.size ||
-              Option.getOrUndefined(verified.mtime)?.getTime() !==
-                Option.getOrUndefined(entry.mtime)?.getTime()))
+          real !== target.real ||
+          (yield* isInternalPath(real)) ||
+          (internalPathGuard !== undefined &&
+            internalPathGuard.isProtectedMutationParentPath(parentDirectory))
+        ) {
+          return yield* conflict;
+        }
+        const entry = yield* fileSystem.lstat(target.real).pipe(Effect.mapError(entryError));
+        const nativeLstat = yield* Effect.tryPromise({
+          try: () => NodeFSP.lstat(target.real, { bigint: true }),
+          catch: () => conflict,
+        });
+        if (
+          !sameSkillFile(target.info, entry) ||
+          (verifiedStats !== undefined &&
+            (!sameSkillFileStats(entry, verifiedStats) ||
+              nativeLstat.size !== verifiedStats.size ||
+              nativeLstat.mtimeNs !== verifiedStats.mtimeNs))
         ) {
           return yield* conflict;
         }
         // An external change can still race the final stat and unlink.
         yield* fileSystem.remove(target.real).pipe(Effect.mapError(entryError));
-        const parentDirectory = path.dirname(target.real);
         // Only the `<skills>/<name>/` folder a skill owns, never a skills root itself.
         if (path.basename(path.dirname(parentDirectory)) !== "skills") return;
         yield* removeEmptyDirectory(parentDirectory).pipe(Effect.ignore);

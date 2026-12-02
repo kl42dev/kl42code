@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - realpathSync.native resolves Windows 8.3 short names, which the Effect realPath does not.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
@@ -34,6 +35,7 @@ import * as Tracer from "effect/Tracer";
 import { ChildProcess, ChildProcessSpawner, CommandLine } from "effect/process";
 
 import {
+  CheckpointRef,
   DEFAULT_SERVER_SETTINGS,
   GitCommandError,
   ProjectId,
@@ -56,7 +58,10 @@ import {
 import { autoPullProjects } from "../serverRuntimeStartup.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
+import * as VcsProcess from "./VcsProcess.ts";
 import { gitConfigEnv } from "./VcsProcess.ts";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
 const decodeVcsRef = Schema.decodeUnknownSync(VcsRef);
@@ -4660,6 +4665,377 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           newContents: "",
         });
       }),
+    );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "refuses raced protected working-tree paths, protected symlink aliases, and FIFOs while allowing ordinary hard links",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const pathService = yield* Path.Path;
+          const platform = yield* HostProcess.Platform;
+
+          // 1. Ordinary hard-linked working-tree file continues to expand cleanly.
+          const ordinarySrc = pathService.join(cwd, "ordinary-a.txt");
+          const ordinaryAlias = pathService.join(cwd, "ordinary-b.txt");
+          yield* fileSystem.writeFileString(ordinarySrc, "ordinary working tree content\n");
+          yield* fileSystem.link(ordinarySrc, ordinaryAlias);
+          const ordinaryDiff = yield* driver.getReviewDiffFileContents(
+            makeReviewDiffFileContentsInput(cwd, {
+              changeType: "new",
+              oldPath: "ordinary-b.txt",
+              newPath: "ordinary-b.txt",
+            }),
+          );
+          assert.strictEqual(ordinaryDiff.newContents, "ordinary working tree content\n");
+
+          // 2. Symlink alias to a protected file inside the working tree must yield no diff contents.
+          const protectedDir = pathService.join(config.stateDir, "secret-request-files");
+          yield* fileSystem.makeDirectory(protectedDir, { recursive: true });
+          const protectedSecret = pathService.join(protectedDir, "secret.txt");
+          yield* fileSystem.writeFileString(protectedSecret, "TOP_SECRET_DIFF_VALUE\n");
+          const aliasedPath = pathService.join(cwd, "aliased.txt");
+          yield* fileSystem.symlink(protectedSecret, aliasedPath);
+          const aliasError = yield* driver
+            .getReviewDiffFileContents(
+              makeReviewDiffFileContentsInput(cwd, {
+                changeType: "new",
+                oldPath: "aliased.txt",
+                newPath: "aliased.txt",
+              }),
+            )
+            .pipe(Effect.flip);
+          assert.instanceOf(aliasError, GitCommandError);
+          assert.notInclude(aliasError.message, "TOP_SECRET_DIFF_VALUE");
+
+          // 3. Deterministic ancestor swap right before NodeFSP.open supplies no diff contents.
+          const subDir = pathService.join(cwd, "sub");
+          const parkedDir = pathService.join(cwd, "sub-parked");
+          const safeFile = pathService.join(subDir, "secret.txt");
+          yield* fileSystem.makeDirectory(subDir, { recursive: true });
+          yield* fileSystem.writeFileString(safeFile, "safe working tree\n");
+          const canonicalSafeFile = yield* fileSystem.realPath(safeFile);
+
+          const nativeFsp = yield* Effect.promise(() =>
+            vi.importActual<typeof NodeFSP>("node:fs/promises"),
+          );
+          let swapped = false;
+          const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+            if (!swapped && String(target) === canonicalSafeFile) {
+              swapped = true;
+              await nativeFsp.rename(subDir, parkedDir);
+              await nativeFsp.symlink(protectedDir, subDir, "junction");
+            }
+            return nativeFsp.open(target, ...rest);
+          });
+          const cleanupSwap = Effect.suspend(() =>
+            Effect.gen(function* () {
+              openSpy.mockRestore();
+              if (swapped) {
+                yield* fileSystem.remove(subDir, { force: true }).pipe(Effect.ignore);
+                yield* fileSystem.rename(parkedDir, subDir).pipe(Effect.ignore);
+              }
+            }),
+          );
+          const raceError = yield* driver
+            .getReviewDiffFileContents(
+              makeReviewDiffFileContentsInput(cwd, {
+                changeType: "new",
+                oldPath: "sub/secret.txt",
+                newPath: "sub/secret.txt",
+              }),
+            )
+            .pipe(Effect.flip, Effect.ensuring(cleanupSwap));
+          assert.isTrue(swapped);
+          assert.instanceOf(raceError, GitCommandError);
+          assert.notInclude(raceError.message, "TOP_SECRET_DIFF_VALUE");
+
+          // 4. FIFO in working tree is refused without hanging.
+          if (platform !== "win32") {
+            const fifoPath = pathService.join(cwd, "pipe.txt");
+            yield* Effect.promise(
+              () =>
+                new Promise<void>((resolve, reject) =>
+                  NodeChildProcess.execFile("mkfifo", [fifoPath], (error) =>
+                    error ? reject(error) : resolve(),
+                  ),
+                ),
+            );
+            const fifoError = yield* driver
+              .getReviewDiffFileContents(
+                makeReviewDiffFileContentsInput(cwd, {
+                  changeType: "new",
+                  oldPath: "pipe.txt",
+                  newPath: "pipe.txt",
+                }),
+              )
+              .pipe(Effect.flip);
+            assert.instanceOf(fifoError, GitCommandError);
+          }
+
+          // 5. Case-variant spelling of a protected root inside the work tree returns no bytes (R-L2-I).
+          const nestedBaseDir = pathService.join(cwd, ".t3-live");
+          const nestedConfigLayer = ServerConfig.layerTest(cwd, nestedBaseDir).pipe(
+            Layer.provide(NodeServices.layer),
+          );
+          const nestedConfig = yield* ServerConfig.ServerConfig.pipe(
+            Effect.provide(nestedConfigLayer),
+          );
+          const nestedSecret = pathService.join(nestedConfig.stateDir, "secrets", "cred.bin");
+          yield* fileSystem.makeDirectory(pathService.dirname(nestedSecret), { recursive: true });
+          yield* fileSystem.writeFileString(nestedSecret, "UNIGNORED_WORKTREE_SECRET\n");
+          const nestedDriverLayer = Layer.mergeAll(
+            Layer.fresh(GitVcsDriver.layer),
+            VcsProcess.layer,
+          ).pipe(
+            Layer.provideMerge(Layer.fresh(nestedConfigLayer)),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          );
+          const caseVariantError = yield* Effect.gen(function* () {
+            const nestedDriver = yield* GitVcsDriver.GitVcsDriver;
+            return yield* nestedDriver
+              .getReviewDiffFileContents(
+                makeReviewDiffFileContentsInput(cwd, {
+                  changeType: "new",
+                  oldPath: ".t3-live/userdata/SECRETS/cred.bin",
+                  newPath: ".t3-live/userdata/SECRETS/cred.bin",
+                }),
+              )
+              .pipe(Effect.flip);
+          }).pipe(Effect.provide(nestedDriverLayer));
+          assert.instanceOf(caseVariantError, GitCommandError);
+          assert.notInclude(caseVariantError.message, "UNIGNORED_WORKTREE_SECRET");
+        }),
+    );
+
+    it.effect(
+      "excludes protected roots lying inside a work tree from review preview, checkpoint capture, prepareCommitContext, stage-all, and selected-files commits",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const fileSystem = yield* FileSystem.FileSystem;
+          const pathService = yield* Path.Path;
+
+          // Place T3 server baseDir unignored inside the work tree to simulate a worktree containing protected roots.
+          const nestedBaseDir = pathService.join(cwd, ".t3-live");
+          const nestedConfigLayer = ServerConfig.layerTest(cwd, nestedBaseDir).pipe(
+            Layer.provide(NodeServices.layer),
+          );
+          const nestedConfig = yield* ServerConfig.ServerConfig.pipe(
+            Effect.provide(nestedConfigLayer),
+          );
+          const secretsFile = pathService.join(nestedConfig.stateDir, "secrets", "cred.bin");
+          const sqliteFile = pathService.join(nestedConfig.stateDir, "statev2.sqlite");
+          yield* fileSystem.makeDirectory(pathService.dirname(secretsFile), { recursive: true });
+          yield* fileSystem.writeFileString(secretsFile, "UNIGNORED_WORKTREE_SECRET\n");
+          yield* fileSystem.writeFileString(sqliteFile, "SQLITE_BYTES\n");
+          yield* fileSystem.writeFileString(pathService.join(cwd, "visible.txt"), "visible\n");
+
+          const nestedLayer = Layer.mergeAll(
+            Layer.fresh(GitVcsDriver.layer),
+            VcsProcess.layer,
+          ).pipe(
+            Layer.provideMerge(Layer.fresh(nestedConfigLayer)),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          );
+          const upperCwd = pathService.join(
+            pathService.dirname(cwd),
+            pathService.basename(cwd).toUpperCase(),
+          );
+          const hasCaseVariantCwd =
+            upperCwd !== cwd &&
+            (yield* fileSystem.exists(upperCwd).pipe(Effect.orElseSucceed(() => false)));
+          const reviewCwds = hasCaseVariantCwd ? [cwd, upperCwd] : [cwd];
+          for (const targetCwd of reviewCwds) {
+            const { previewFiles, stagedFiles, commitContext } = yield* Effect.gen(function* () {
+              const driver = yield* GitVcsDriver.GitVcsDriver;
+              const vcsDriver = yield* GitVcsDriver.makeVcsDriverShape();
+
+              // 1. Review preview must exclude protected roots and state files while still showing ordinary files.
+              const preview = yield* driver.getReviewDiffPreview({
+                cwd: targetCwd,
+                sourceKind: "working-tree",
+              });
+              const previewFiles = preview.sources.flatMap((source) =>
+                (source.files ?? []).map((file) => file.path),
+              );
+
+              // 2. Checkpoint capture must exclude protected roots and state files while still staging ordinary files.
+              const checkpointRef = CheckpointRef.make(
+                targetCwd === cwd
+                  ? "refs/t3/checkpoints/test-l2-f"
+                  : "refs/t3/checkpoints/test-l2-f-case",
+              );
+              yield* vcsDriver.checkpoints.captureCheckpoint({ cwd: targetCwd, checkpointRef });
+              const stagedFiles = (yield* vcsDriver.execute({
+                operation: "test.lsTree",
+                cwd: targetCwd,
+                args: ["ls-tree", "-r", "--name-only", checkpointRef],
+              })).stdout
+                .trim()
+                .split("\n")
+                .filter(Boolean);
+
+              // 3. prepareCommitContext (stage-all summary and commit-message patch) must exclude protected roots.
+              const commitContext = yield* driver.prepareCommitContext(targetCwd);
+
+              return { previewFiles, stagedFiles, commitContext };
+            }).pipe(Effect.provide(nestedLayer));
+
+            assert.include(previewFiles, "visible.txt");
+            assert.isFalse(
+              previewFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
+              `unexpected protected files in review preview (${targetCwd}): ${previewFiles.join(", ")}`,
+            );
+            assert.include(stagedFiles, "visible.txt");
+            assert.isFalse(
+              stagedFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
+              `unexpected protected files in checkpoint tree (${targetCwd}): ${stagedFiles.join(", ")}`,
+            );
+            assert.isNotNull(commitContext);
+            assert.include(commitContext!.stagedSummary, "visible.txt");
+            assert.notInclude(commitContext!.stagedSummary, "secrets");
+            assert.notInclude(commitContext!.stagedSummary, ".sqlite");
+            assert.include(commitContext!.stagedPatch, "+visible");
+            assert.notInclude(commitContext!.stagedPatch, "UNIGNORED_WORKTREE_SECRET");
+            assert.notInclude(commitContext!.stagedPatch, "SQLITE_BYTES");
+          }
+
+          // 4. Stage-all commit must exclude protected roots and state files while committing ordinary files.
+          const committedFiles = yield* Effect.gen(function* () {
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            yield* driver.commit(cwd, "feat: add visible file", "", { stage: {} });
+            return (yield* git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"]))
+              .trim()
+              .split("\n")
+              .filter(Boolean);
+          }).pipe(Effect.provide(nestedLayer));
+          assert.include(committedFiles, "visible.txt");
+          assert.isFalse(
+            committedFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
+            `unexpected protected files in committed tree: ${committedFiles.join(", ")}`,
+          );
+
+          // 4b. Selected-files commit (--pathspec-from-file form) with the exact statusDetails
+          // selection (including an untracked parent directory ".t3-live/") must exclude protected
+          // roots while committing ordinary files.
+          yield* fileSystem.writeFileString(pathService.join(cwd, "visible3.txt"), "visible3\n");
+          const selectedFromFileResult = yield* Effect.gen(function* () {
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            const status = yield* driver.statusDetails(cwd);
+            const statusPaths = status.workingTree.files.map((file) => file.path);
+            const selectedContext = yield* driver.prepareCommitContext(cwd, statusPaths);
+            yield* driver.commit(cwd, "feat: selected files via pathspec-from-file", "", {
+              stage: { filePaths: statusPaths },
+            });
+            const tree = (yield* git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"]))
+              .trim()
+              .split("\n")
+              .filter(Boolean);
+            const onlyProtectedDirError = yield* driver
+              .commit(cwd, "feat: protected folder only", "", {
+                stage: { filePaths: [".t3-live/"] },
+              })
+              .pipe(Effect.flip);
+            return { statusPaths, selectedContext, tree, onlyProtectedDirError };
+          }).pipe(Effect.provide(nestedLayer));
+          assert.include(selectedFromFileResult.statusPaths, ".t3-live/");
+          assert.include(selectedFromFileResult.statusPaths, "visible3.txt");
+          assert.isNotNull(selectedFromFileResult.selectedContext);
+          assert.include(selectedFromFileResult.selectedContext!.stagedSummary, "visible3.txt");
+          assert.notInclude(
+            selectedFromFileResult.selectedContext!.stagedPatch,
+            "UNIGNORED_WORKTREE_SECRET",
+          );
+          assert.include(selectedFromFileResult.tree, "visible3.txt");
+          assert.isFalse(
+            selectedFromFileResult.tree.some(
+              (file) => file.includes("secrets") || file.includes(".sqlite"),
+            ),
+            `unexpected protected files in selected (--pathspec-from-file) commit: ${selectedFromFileResult.tree.join(", ")}`,
+          );
+          assert.instanceOf(
+            selectedFromFileResult.onlyProtectedDirError,
+            GitVcsDriver.GitNothingToCommitError,
+          );
+
+          // 4c. Selected-files commit (argv form, Git < 2.25) with the exact statusDetails
+          // selection must also exclude protected roots while committing ordinary files.
+          yield* fileSystem.writeFileString(pathService.join(cwd, "visible4.txt"), "visible4\n");
+          const selectedArgvResult = yield* Effect.gen(function* () {
+            const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const oldGitSpawner = ChildProcessSpawner.make((command) => {
+              if (!ChildProcess.isStandardCommand(command)) {
+                return Effect.die("expected a standard Git command");
+              }
+              if (command.args.at(-1) === "version") {
+                return Effect.succeed(makeSuccessfulHandle("git version 2.24.4\n"));
+              }
+              if (command.args.some((arg) => String(arg).startsWith("--pathspec-from-file"))) {
+                return Effect.succeed(
+                  makeFailedHandle("error: unknown option `pathspec-from-file=-'"),
+                );
+              }
+              return delegate.spawn(command);
+            });
+            const argvDriver = yield* makeGitVcsDriverCore().pipe(
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, oldGitSpawner),
+            );
+            const status = yield* argvDriver.statusDetails(cwd);
+            const statusPaths = status.workingTree.files.map((file) => file.path);
+            yield* argvDriver.commit(cwd, "feat: selected files via argv", "", {
+              stage: { filePaths: statusPaths },
+            });
+            const tree = (yield* git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"]))
+              .trim()
+              .split("\n")
+              .filter(Boolean);
+            return { statusPaths, tree };
+          }).pipe(Effect.provide(nestedLayer));
+          assert.include(selectedArgvResult.statusPaths, ".t3-live/");
+          assert.include(selectedArgvResult.statusPaths, "visible4.txt");
+          assert.include(selectedArgvResult.tree, "visible4.txt");
+          assert.isFalse(
+            selectedArgvResult.tree.some(
+              (file) => file.includes("secrets") || file.includes(".sqlite"),
+            ),
+            `unexpected protected files in selected (argv) commit: ${selectedArgvResult.tree.join(", ")}`,
+          );
+
+          // 5. Same stage-all prepareCommitContext, commit, and checkpoint capture succeed cleanly when .t3-live/ is gitignored.
+          yield* fileSystem.writeFileString(pathService.join(cwd, ".gitignore"), "/.t3-live/\n");
+          yield* fileSystem.writeFileString(pathService.join(cwd, "visible2.txt"), "visible2\n");
+          const ignoredCommitFiles = yield* Effect.gen(function* () {
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            const vcsDriver = yield* GitVcsDriver.makeVcsDriverShape();
+            const context = yield* driver.prepareCommitContext(cwd);
+            assert.isNotNull(context);
+            assert.include(context!.stagedSummary, "visible2.txt");
+            assert.notInclude(context!.stagedPatch, "UNIGNORED_WORKTREE_SECRET");
+            const ignoredCheckpointRef = CheckpointRef.make(
+              "refs/t3/checkpoints/test-l2-f-ignored",
+            );
+            yield* vcsDriver.checkpoints.captureCheckpoint({
+              cwd,
+              checkpointRef: ignoredCheckpointRef,
+            });
+            yield* driver.commit(cwd, "feat: add second visible file", "", { stage: {} });
+            return (yield* git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"]))
+              .trim()
+              .split("\n")
+              .filter(Boolean);
+          }).pipe(Effect.provide(nestedLayer));
+          assert.include(ignoredCommitFiles, "visible2.txt");
+          assert.isFalse(
+            ignoredCommitFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
+            `unexpected protected files after gitignored commit: ${ignoredCommitFiles.join(", ")}`,
+          );
+        }),
     );
 
     it.effect("loads merge-base and disk contents for Changes expansion", () =>

@@ -267,8 +267,8 @@ export function openSkillTreeNative(
           [I32, String, I32, I32],
           [fd, leaf(name), openFileFlags | O_CREAT | O_EXCL | O_WRONLY, mode],
         ),
-      mkdir: (fd: number, name: string) => {
-        call("mkdirat", [I32, String, I32], [fd, leaf(name), 0o700]);
+      mkdir: (fd: number, name: string, mode = 0o700) => {
+        call("mkdirat", [I32, String, I32], [fd, leaf(name), mode]);
       },
       symlink: (literal: string, fd: number, name: string) => {
         if (

@@ -193,7 +193,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         });
         if (options?.command === "status") {
           // Status asks the server for reachability only for a managed link.
-          yield* fs.makeDirectory(`${baseDir}/userdata/secrets`, { recursive: true });
+          yield* fs.makeDirectory(`${baseDir}/userdata/secrets`, { recursive: true, mode: 0o700 });
           yield* options.linkedByApp
             ? Effect.all([
                 fs.writeFileString(

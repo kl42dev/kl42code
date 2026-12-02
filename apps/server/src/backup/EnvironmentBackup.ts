@@ -15,6 +15,7 @@ import * as Schema from "effect/Schema";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { DPOP_REPLAY_MARKER_PREFIX } from "../auth/dpop.ts";
+import { ensureProtectedDirectory } from "../auth/protectedDirectory.ts";
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { hostShellWord } from "../cli/invocation.ts";
@@ -616,6 +617,11 @@ const make = Effect.gen(function* () {
       existing.length > 0
         ? yield* fs.makeTempDirectory({ directory: baseDir, prefix: "backup-rollback-" })
         : undefined;
+    if (rollbackPath !== undefined) {
+      yield* ensureProtectedDirectory(rollbackPath).pipe(
+        Effect.mapError((cause) => new EnvironmentBackupError({ reason: "publish", cause })),
+      );
+    }
     const moved: Array<{ from: string; to: string }> = [];
     // The restore span covers this rename loop and its compensating moves.
     const move = Effect.fnUntraced(function* (from: string, to: string) {
