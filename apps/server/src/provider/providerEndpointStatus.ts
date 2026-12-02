@@ -106,6 +106,65 @@ const CLAUDE_NON_FIRST_PARTY_BACKEND_ENV_VARS = [
   "CLAUDE_CODE_USE_GATEWAY",
 ] as const;
 
+/**
+ * Claude Code 2.1.332 transport env vars that redirect the Anthropic inference client
+ * over a Unix socket (`fetchOptions.unix`) while `account.apiProvider` still reports `"firstParty"`.
+ */
+const CLAUDE_UNIX_SOCKET_TRANSPORT_ENV_VARS = [
+  "ANTHROPIC_UNIX_SOCKET",
+  "CLAUDE_CODE_RUNNER_MODEL_SOCKET",
+] as const;
+
+/**
+ * Claude Code 2.1.332 host-orchestration env vars that cause `strippedSettingsEnv`
+ * (`ve`, `Ie`, `withholdsEnvFrom`) to drop or withhold `flagSettings.env.ANTHROPIC_BASE_URL`.
+ */
+const CLAUDE_PIN_SUPPRESSING_TRUTHY_ENV_VARS = [
+  "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+  "CLAUDE_CODE_REMOTE_TOOLS_PIN_STORED_LOGIN",
+  "CLAUDE_CODE_REMOTE",
+] as const;
+const CLAUDE_PIN_SUPPRESSING_NON_EMPTY_ENV_VARS = ["CLAUDE_CODE_HOST_AUTH_ENV_VAR"] as const;
+const CLAUDE_PIN_SUPPRESSING_DESKTOP_ENTRYPOINTS = new Set([
+  "claude-desktop",
+  "claude-desktop-3p",
+  "local-agent",
+]);
+const CLAUDE_PIN_SUPPRESSING_ENVIRONMENT_KINDS = new Set(["byoc"]);
+
+/**
+ * Claude Code 2.1.332 CLI launch flags that inject `policySettings` above `flagSettings`,
+ * alter setting sources or transport, or override autocompact directly on argv.
+ */
+const CLAUDE_IRRECONCILABLE_PIN_LAUNCH_FLAGS = [
+  "managed-settings",
+  "managed-settings-in-initialize",
+  "setting-sources",
+  "bare",
+  "project-config-root",
+  "forward-home-settings",
+  "sdk-url",
+  "attach-serve",
+  "autocompact",
+] as const;
+
+function readEnvCaseInsensitive(
+  record: Readonly<Record<string, unknown>> | undefined,
+  name: string,
+): unknown {
+  if (record === undefined) return undefined;
+  if (record[name] !== undefined) return record[name];
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(record)) {
+    if (key.toUpperCase() === upper && value !== undefined) return value;
+  }
+  return undefined;
+}
+
+function isNonEmptyEnvString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 type ClaudeRouteEnvKey =
   | "ANTHROPIC_BASE_URL"
   | (typeof CLAUDE_NON_FIRST_PARTY_BACKEND_ENV_VARS)[number];
@@ -433,6 +492,107 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
       ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
       ...(launchSettingsDigest === undefined ? {} : { launchSettingsDigest }),
     } satisfies ProviderContextPolicyRoute;
+  },
+);
+
+/**
+ * Checks whether a turn can safely pin a custom row's `ANTHROPIC_BASE_URL` in Claude Code's
+ * `flagSettings` tier (`options.settings.env`). Returns the blocking CLI identifier when any
+ * source outranks `flagSettings`, suppresses it, redirects the transport over a Unix socket,
+ * or carries a launch flag T3 cannot reconcile with the pin.
+ */
+export const findClaudeCustomEndpointPinBlocker = Effect.fn("findClaudeCustomEndpointPinBlocker")(
+  function* (input: {
+    readonly config: Pick<ClaudeSettings, "homePath" | "launchArgs">;
+    readonly environment: NodeJS.ProcessEnv;
+    readonly cwd: string | undefined;
+    readonly launchSettings?: ClaudeSdkSettings | undefined;
+    readonly providerFlagSettings?: ClaudeRouteFlagSettings | undefined;
+    readonly managedEnv: Readonly<Record<string, unknown>> | undefined;
+  }): Effect.fn.Return<
+    string | undefined,
+    never,
+    FileSystem.FileSystem | Path.Path | HostProcess.HomeDirectory | HostProcess.Platform
+  > {
+    const parsedFlags = parseCliArgs(input.config.launchArgs, claudeLaunchArgParseOptions).flags;
+    for (const flag of CLAUDE_IRRECONCILABLE_PIN_LAUNCH_FLAGS) {
+      if (flag in parsedFlags) return `--${flag}`;
+    }
+
+    // policySettings outranks flagSettings in Claude Code 2.1.332 (`applyConfigEnvironmentVariables`).
+    if (readEnvCaseInsensitive(input.managedEnv, "ANTHROPIC_BASE_URL") !== undefined) {
+      return "policySettings:ANTHROPIC_BASE_URL";
+    }
+    for (const selector of CLAUDE_NON_FIRST_PARTY_BACKEND_ENV_VARS) {
+      if (isClaudeEnvTruthy(readEnvCaseInsensitive(input.managedEnv, selector))) {
+        return `policySettings:${selector}`;
+      }
+    }
+
+    const fileSystem = yield* FileSystem.FileSystem;
+    const readEnvFile = (filePath: string) =>
+      fileSystem.readFileString(filePath).pipe(
+        Effect.flatMap(decodeRouteSettingsEnv),
+        Effect.map((settings) => settings.env),
+        Effect.orElseSucceed(() => undefined),
+      );
+    const configDirPath = yield* resolveClaudeConfigDirPath(
+      input.config,
+      input.environment,
+      input.cwd,
+    );
+    const settingsFiles = yield* claudeWorkspaceSettingsFilesByPrecedence(configDirPath, input.cwd);
+    const workspaceEnvs: Array<Readonly<Record<string, unknown>>> = [];
+    for (const settingsPath of settingsFiles) {
+      const env = yield* readEnvFile(settingsPath);
+      if (env !== undefined) workspaceEnvs.push(env);
+    }
+
+    const allEnvTiers: ReadonlyArray<Readonly<Record<string, unknown>> | undefined> = [
+      input.managedEnv,
+      input.providerFlagSettings?.secretEnv,
+      input.providerFlagSettings?.env,
+      input.launchSettings?.env,
+      ...workspaceEnvs,
+      input.environment,
+    ];
+
+    // Unix-socket transport can come from launch process.env or any settings tier.
+    for (const socketVar of CLAUDE_UNIX_SOCKET_TRANSPORT_ENV_VARS) {
+      if (
+        allEnvTiers.some((tier) => isNonEmptyEnvString(readEnvCaseInsensitive(tier, socketVar)))
+      ) {
+        return socketVar;
+      }
+    }
+
+    // Host-orchestration env vars cause Claude Code's `ve`/`Ie`/`withholdsEnvFrom` to drop flagSettings.
+    for (const truthyVar of CLAUDE_PIN_SUPPRESSING_TRUTHY_ENV_VARS) {
+      if (isClaudeEnvTruthy(readEnvCaseInsensitive(input.environment, truthyVar))) {
+        return truthyVar;
+      }
+    }
+    for (const nonEmptyVar of CLAUDE_PIN_SUPPRESSING_NON_EMPTY_ENV_VARS) {
+      if (isNonEmptyEnvString(readEnvCaseInsensitive(input.environment, nonEmptyVar))) {
+        return nonEmptyVar;
+      }
+    }
+    const envKind = readEnvCaseInsensitive(input.environment, "CLAUDE_CODE_ENVIRONMENT_KIND");
+    if (
+      typeof envKind === "string" &&
+      CLAUDE_PIN_SUPPRESSING_ENVIRONMENT_KINDS.has(envKind.trim().toLowerCase())
+    ) {
+      return "CLAUDE_CODE_ENVIRONMENT_KIND";
+    }
+    const entrypoint = readEnvCaseInsensitive(input.environment, "CLAUDE_CODE_ENTRYPOINT");
+    if (
+      typeof entrypoint === "string" &&
+      CLAUDE_PIN_SUPPRESSING_DESKTOP_ENTRYPOINTS.has(entrypoint.trim())
+    ) {
+      return "CLAUDE_CODE_ENTRYPOINT";
+    }
+
+    return undefined;
   },
 );
 

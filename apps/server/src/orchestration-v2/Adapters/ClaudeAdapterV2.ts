@@ -6,6 +6,7 @@ import {
   claudeSdkLaunchArgSettings,
   claudeWorkspaceSettingsFilesByPrecedence,
   decodeClaudeBypassSettings,
+  findClaudeCustomEndpointPinBlocker,
   isClaudeContextPolicyRouteQualified,
   isClaudeEnvTruthy,
   isolatesClaudeHomeAccount,
@@ -418,7 +419,22 @@ interface ClaudeContextPolicyPlan {
   readonly qualification?: ClaudeContextPolicyModelQualification;
   readonly launchWindow?: string;
   readonly observedApiProvider?: string;
-  readonly requireReadbackApiProvider?: boolean;
+  readonly verifiedEndpoint?: string;
+}
+
+function isCustomContextPolicyPlan(plan: ClaudeContextPolicyPlan): boolean {
+  return (
+    plan.verifiedEndpoint !== undefined && plan.verifiedEndpoint !== CLAUDE_FIRST_PARTY_ENDPOINT
+  );
+}
+
+function claudePinnedContextPolicyEndpoint(
+  plan: ClaudeContextPolicyPlan | undefined,
+): string | undefined {
+  if (plan?.launchWindow === undefined || !isCustomContextPolicyPlan(plan)) {
+    return undefined;
+  }
+  return plan.verifiedEndpoint;
 }
 
 const CLAUDE_MANAGED_FAMILY_PATTERN = /(?:^|[.-])claude-(opus|sonnet|haiku|fable)(?:-|$)/;
@@ -2794,6 +2810,8 @@ export function makeClaudeQueryOptions(input: {
   /** Route Claude Code's internal tier aliases (haiku/sonnet/opus/subagent) to the selected model. */
   readonly pinTierModelsToSelected?: boolean;
   readonly providerFlagSettings?: ClaudeProviderFlagSettings;
+  /** Pin `ANTHROPIC_BASE_URL` in flag settings when applying a custom-endpoint context policy row. */
+  readonly pinnedEndpoint?: string;
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
@@ -2882,7 +2900,8 @@ export function makeClaudeQueryOptions(input: {
       aliasOverrideEnv === undefined &&
       tierOverrideEnv === undefined &&
       providerFlagSettings === undefined &&
-      autoCompactWindow === undefined) ||
+      autoCompactWindow === undefined &&
+      input.pinnedEndpoint === undefined) ||
     typeof compactQuerySettings === "string"
       ? compactQuerySettings
       : ({
@@ -2899,6 +2918,10 @@ export function makeClaudeQueryOptions(input: {
             ...(autoCompactWindow === undefined
               ? {}
               : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: autoCompactWindow }),
+            // Flag settings outrank process.env and every file tier for ANTHROPIC_BASE_URL.
+            ...(input.pinnedEndpoint === undefined
+              ? {}
+              : { ANTHROPIC_BASE_URL: input.pinnedEndpoint }),
             ...(input.toolSearchOverride === undefined
               ? {}
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
@@ -5777,6 +5800,7 @@ interface ClaudeLiveQueryContext {
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
   readonly contextPolicyLaunchWindow?: string;
+  readonly contextPolicyPinnedEndpoint?: string;
   contextPolicyBinding?: ContextPolicyBinding;
   contextPolicyQualification?: ClaudeContextPolicyModelQualification;
   contextPolicyWindow?: { readonly model: string; readonly tokens: number };
@@ -14276,6 +14300,27 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const isCustomEndpoint = qualification.endpoint !== CLAUDE_FIRST_PARTY_ENDPOINT;
             let observedApiProvider: string | undefined;
             if (CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent) {
+              if (isCustomEndpoint) {
+                const pinBlocker = yield* findClaudeCustomEndpointPinBlocker({
+                  config: adapterOptions.settings,
+                  environment,
+                  cwd: cwd ?? undefined,
+                  launchSettings,
+                  providerFlagSettings,
+                  managedEnv: managed.env,
+                }).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                  Effect.provideService(Path.Path, path),
+                  Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+                  Effect.provideService(HostProcess.Platform, hostPlatform),
+                );
+                if (pinBlocker !== undefined) {
+                  return {
+                    identity,
+                    resolution: { status: "parked", reason: "unsupportedThreshold" },
+                  };
+                }
+              }
               const evidence = qualification.route;
               const turnCwd = cwd ?? undefined;
               const evidenceMatchesTurn =
@@ -14284,12 +14329,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 evidence.normalizedEndpoint === turnRoute.normalizedEndpoint &&
                 evidence.usesCloudBackendEnv === turnRoute.usesCloudBackendEnv &&
                 evidence.launchSettingsDigest === turnRoute.launchSettingsDigest;
-              let requireFirstParty = isCustomEndpoint;
               if (evidenceMatchesTurn) {
                 observedApiProvider = evidence.apiProvider;
-                requireFirstParty = true;
               } else if (adapterOptions.recheckContextPolicyApiProvider !== undefined) {
-                requireFirstParty = true;
+                const recheckProviderFlagSettings = isCustomEndpoint
+                  ? {
+                      ...providerFlagSettings,
+                      env: {
+                        ...providerFlagSettings?.env,
+                        ANTHROPIC_BASE_URL: qualification.endpoint,
+                      },
+                    }
+                  : providerFlagSettings;
                 observedApiProvider =
                   observationLive !== null &&
                   observationLive.settingsCwd === cwd &&
@@ -14299,14 +14350,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     : yield* adapterOptions.recheckContextPolicyApiProvider(cwd, {
                         launchSettings,
                         environment,
-                        providerFlagSettings,
+                        providerFlagSettings: recheckProviderFlagSettings,
                       });
-              } else if (evidence !== undefined || isCustomEndpoint) {
-                return {
-                  identity,
-                  resolution: { status: "parked", reason: "unsupportedThreshold" },
-                };
               }
+              const requireFirstParty =
+                isCustomEndpoint ||
+                evidence !== undefined ||
+                adapterOptions.recheckContextPolicyApiProvider !== undefined;
               if (
                 requireFirstParty &&
                 !isClaudeContextPolicyRouteQualified({
@@ -14338,9 +14388,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               identity,
               resolution,
               ...(observedApiProvider === undefined ? {} : { observedApiProvider }),
-              ...(CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent && isCustomEndpoint
-                ? { requireReadbackApiProvider: true }
-                : {}),
+              verifiedEndpoint: qualification.endpoint,
               qualification: {
                 cliVersion: qualification.cliVersion,
                 reserveTokens: qualification.reserveTokens,
@@ -14384,9 +14432,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? previous
               : undefined;
           let result: ContextPolicyBinding["result"];
+          const plannedPinnedEndpoint = claudePinnedContextPolicyEndpoint(plan);
+          const launchMatchesLive =
+            plan.launchWindow === live.contextPolicyLaunchWindow &&
+            plannedPinnedEndpoint === live.contextPolicyPinnedEndpoint;
           if (resolution.status !== "ready") {
             result = resolution;
-          } else if (plan.launchWindow !== live.contextPolicyLaunchWindow) {
+          } else if (!launchMatchesLive) {
             result = { status: "pending", reason: "safeSession" };
           } else if (resolution.target.mode === "defaults") {
             result = { status: "applied", target: resolution.target };
@@ -14406,7 +14458,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (
               CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent &&
               readback !== undefined &&
-              (plan.requireReadbackApiProvider === true
+              (isCustomContextPolicyPlan(plan)
                 ? readback.apiProvider !== "firstParty"
                 : readback.apiProvider !== undefined && readback.apiProvider !== "firstParty")
             ) {
@@ -14441,9 +14493,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...identity,
             epoch: ++nextBindingEpoch,
             result,
-            ...(previousApplied !== undefined &&
-            result.status !== "applied" &&
-            plan.launchWindow !== live.contextPolicyLaunchWindow
+            ...(previousApplied !== undefined && result.status !== "applied" && !launchMatchesLive
               ? { previousApplied }
               : {}),
           };
@@ -14647,7 +14697,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (reusable !== null) {
             const policyNeedsReopen =
               initialContextPolicyPlan !== undefined &&
-              initialContextPolicyPlan.launchWindow !== reusable.contextPolicyLaunchWindow;
+              (initialContextPolicyPlan.launchWindow !== reusable.contextPolicyLaunchWindow ||
+                claudePinnedContextPolicyEndpoint(initialContextPolicyPlan) !==
+                  reusable.contextPolicyPinnedEndpoint);
             if (!policyNeedsReopen || (yield* hasContextPolicyReopenBlockers(reusable))) {
               return yield* reuseQuery(reusable, initialContextPolicyPlan);
             }
@@ -14693,7 +14745,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               compiledSelection.queryIdentity === initialSelection.queryIdentity &&
               Equal.equals(launchArgSettings, reusable.launchArgSettings) &&
               (contextPolicyPlan === undefined ||
-                contextPolicyPlan.launchWindow === reusable.contextPolicyLaunchWindow)
+                (contextPolicyPlan.launchWindow === reusable.contextPolicyLaunchWindow &&
+                  claudePinnedContextPolicyEndpoint(contextPolicyPlan) ===
+                    reusable.contextPolicyPinnedEndpoint))
             ) {
               return yield* reuseQuery(reusable, initialContextPolicyPlan);
             }
@@ -14753,6 +14807,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const initialDialogOwner = turnInput.appThread;
           let openedQuery: ClaudeLiveQueryContext | null = null;
           const onUserDialog = makeOnUserDialog(initialDialogOwner, () => openedQuery);
+          const pinnedEndpoint = claudePinnedContextPolicyEndpoint(contextPolicyPlan);
           const queryOptions = makeClaudeQueryOptions({
             driver: CLAUDE_PROVIDER,
             activePromptsHook: makeClaudeActivePromptsHook(activePrompts),
@@ -14822,6 +14877,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(providerFlagSettings === undefined
               ? {}
               : { providerFlagSettings: providerFlagSettings }),
+            ...(pinnedEndpoint === undefined ? {} : { pinnedEndpoint }),
           });
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
@@ -14876,6 +14932,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ...(contextPolicyPlan?.launchWindow === undefined
                     ? {}
                     : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: contextPolicyPlan.launchWindow }),
+                  ...(pinnedEndpoint === undefined ? {} : { ANTHROPIC_BASE_URL: pinnedEndpoint }),
                 };
           const flagEnvironment = secretFlagEnvironment ?? openedFlagEnvironment;
           if (secretFlagEnvironment !== undefined) {
@@ -14910,6 +14967,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(contextPolicyPlan?.launchWindow === undefined
               ? {}
               : { contextPolicyLaunchWindow: contextPolicyPlan.launchWindow }),
+            ...(pinnedEndpoint === undefined
+              ? {}
+              : { contextPolicyPinnedEndpoint: pinnedEndpoint }),
             dialogOwner: initialDialogOwner,
             selection: compiledSelection,
             flagEnvironment,

@@ -4470,6 +4470,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       typeof options?.settings === "object"
         ? options.settings.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW
         : undefined;
+    const pinnedBaseUrl = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) =>
+      typeof options?.settings === "object" ? options.settings.env?.ANTHROPIC_BASE_URL : undefined;
     const enabled = (apiModel: string, window: number, threshold: number) => ({
       cliVersion: version,
       model: apiModel,
@@ -6633,6 +6635,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* result(harness, 1);
           if (expectedApplied) {
             assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+            if (isCustomEndpoint) {
+              assert.equal(pinnedBaseUrl(harness.getOpenedOptions()), endpoint);
+            }
             assert.deepEqual(binding(harness)?.result, {
               status: "applied",
               target: { mode: "threshold", atTokens: 100_000 },
@@ -7750,6 +7755,290 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               : [],
           );
           assert.equal(turnThresholds.at(-1), 137_000);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "pins the custom row endpoint in flag settings so file-tier disagreement still routes to the row while leaving first-party unpinned",
+      () =>
+        Effect.gen(function* () {
+          if (yield* HostProcess.isWindows) return;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-custom-pin-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          const repoRoot = path.join(baseDir, "repo");
+          const leafCwd = path.join(repoRoot, "packages", "leaf");
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(repoRoot, ".git"), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(repoRoot, ".claude"), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(leafCwd, ".claude"), { recursive: true });
+
+          const rowEndpoint = "https://proxy.example.test";
+          const homeEnv = { ANTHROPIC_BASE_URL: "https://fallback.example.test" };
+          const leafProjectEnv = { ANTHROPIC_BASE_URL: "https://other.example.test" };
+          yield* fileSystem.writeFileString(
+            path.join(homeDir, "settings.json"),
+            JSON.stringify({ env: homeEnv }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(leafCwd, ".claude", "settings.json"),
+            JSON.stringify({ env: leafProjectEnv }),
+          );
+          // Ancestor repo local settings match row A (T3 reads it because it skips the CLI's
+          // ownership check, whereas Claude Code skips an unowned ancestor and falls back to leaf).
+          yield* fileSystem.writeFileString(
+            path.join(repoRoot, ".claude", "settings.local.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://PROXY.EXAMPLE.TEST:443/" } }),
+          );
+
+          const leafPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: leafCwd,
+          });
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const customHarness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: homeDir },
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              endpoint: rowEndpoint,
+              route: {
+                normalizedEndpoint: rowEndpoint,
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: leafCwd,
+              },
+            }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+          });
+          yield* customHarness.runtime.startTurn(turn(customHarness, now, 1, desired, leafPolicy));
+          yield* result(customHarness, 1);
+
+          const opened = customHarness.getOpenedOptions();
+          const openedFlagEnv =
+            typeof opened?.settings === "object" && opened.settings !== null
+              ? opened.settings.env
+              : undefined;
+          assert.equal(launchWindow(opened), "133000");
+          assert.equal(pinnedBaseUrl(opened), rowEndpoint);
+          // Native CLI precedence when ancestor localSettings is skipped:
+          // userSettings < projectSettings (leaf) < flagSettings (T3's pin).
+          const nativeEffectiveEnv = {
+            ...homeEnv,
+            ...leafProjectEnv,
+            ...openedFlagEnv,
+          };
+          assert.equal(nativeEffectiveEnv.ANTHROPIC_BASE_URL, rowEndpoint);
+          assert.deepEqual(binding(customHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          // Control: first-party rows are not pinned in flag settings.
+          const firstPartyCwd = path.join(baseDir, "first-party");
+          yield* fileSystem.makeDirectory(firstPartyCwd, { recursive: true });
+          const firstPartyHome = path.join(baseDir, "first-party-home");
+          yield* fileSystem.makeDirectory(firstPartyHome, { recursive: true });
+          const firstPartyHarness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: firstPartyHome },
+            environment: { HOME: firstPartyHome },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: firstPartyCwd,
+              },
+            }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* firstPartyHarness.runtime.startTurn(
+            turn(
+              firstPartyHarness,
+              now,
+              1,
+              desired,
+              ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: firstPartyCwd,
+              }),
+            ),
+          );
+          yield* result(firstPartyHarness, 1);
+          assert.equal(launchWindow(firstPartyHarness.getOpenedOptions()), "133000");
+          assert.isUndefined(pinnedBaseUrl(firstPartyHarness.getOpenedOptions()));
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each<{
+      readonly name: string;
+      readonly managedEnv?: Readonly<Record<string, string>>;
+      readonly extraEnv?: NodeJS.ProcessEnv;
+      readonly homeSettingsEnv?: Readonly<Record<string, string>>;
+      readonly launchArgs?: string;
+    }>([
+      {
+        name: "managed settings sets ANTHROPIC_BASE_URL (different)",
+        managedEnv: { ANTHROPIC_BASE_URL: "https://managed.example.test" },
+      },
+      {
+        name: "managed settings sets ANTHROPIC_BASE_URL (same endpoint still outranks pin)",
+        managedEnv: { ANTHROPIC_BASE_URL: "https://proxy.example.test" },
+      },
+      {
+        name: "managed settings sets CLAUDE_CODE_USE_BEDROCK",
+        managedEnv: { CLAUDE_CODE_USE_BEDROCK: "1" },
+      },
+      {
+        name: "ANTHROPIC_UNIX_SOCKET in process env",
+        extraEnv: { ANTHROPIC_UNIX_SOCKET: "/tmp/claude-proxy.sock" },
+      },
+      {
+        name: "ANTHROPIC_UNIX_SOCKET in user settings.json",
+        homeSettingsEnv: { ANTHROPIC_UNIX_SOCKET: "/tmp/claude-proxy.sock" },
+      },
+      {
+        name: "CLAUDE_CODE_RUNNER_MODEL_SOCKET in process env",
+        extraEnv: { CLAUDE_CODE_RUNNER_MODEL_SOCKET: "/tmp/runner-model.sock" },
+      },
+      {
+        name: "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST in process env",
+        extraEnv: { CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" },
+      },
+      {
+        name: "CLAUDE_CODE_HOST_AUTH_ENV_VAR in process env",
+        extraEnv: { CLAUDE_CODE_HOST_AUTH_ENV_VAR: "ANTHROPIC_AUTH_TOKEN" },
+      },
+      {
+        name: "CLAUDE_CODE_ENTRYPOINT=claude-desktop in process env",
+        extraEnv: { CLAUDE_CODE_ENTRYPOINT: "claude-desktop" },
+      },
+      {
+        name: "CLAUDE_CODE_ENVIRONMENT_KIND=byoc in process env",
+        extraEnv: { CLAUDE_CODE_ENVIRONMENT_KIND: "byoc" },
+      },
+      {
+        name: "CLAUDE_CODE_REMOTE_TOOLS_PIN_STORED_LOGIN in process env",
+        extraEnv: { CLAUDE_CODE_REMOTE_TOOLS_PIN_STORED_LOGIN: "1" },
+      },
+      {
+        name: "CLAUDE_CODE_REMOTE in process env",
+        extraEnv: { CLAUDE_CODE_REMOTE: "true" },
+      },
+      {
+        name: "--setting-sources launch flag",
+        launchArgs: "--setting-sources local",
+      },
+      {
+        name: "--managed-settings launch flag",
+        launchArgs: `--managed-settings '{"env":{}}'`,
+      },
+      {
+        name: "--managed-settings-in-initialize launch flag",
+        launchArgs: "--managed-settings-in-initialize",
+      },
+      {
+        name: "--bare launch flag",
+        launchArgs: "--bare",
+      },
+      {
+        name: "--project-config-root launch flag",
+        launchArgs: "--project-config-root /tmp/other-root",
+      },
+      {
+        name: "--autocompact launch flag",
+        launchArgs: "--autocompact 150000",
+      },
+      {
+        name: "--sdk-url launch flag",
+        launchArgs: "--sdk-url https://sdk.example.test",
+      },
+    ])(
+      "refuses custom-route qualification when a source outranks the pin, changes transport, or carries an irreconcilable flag ($name)",
+      ({ managedEnv, extraEnv, homeSettingsEnv, launchArgs }) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-pin-refusal-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          const turnCwd = path.join(baseDir, "workspace");
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          yield* fileSystem.makeDirectory(turnCwd, { recursive: true });
+          const rowEndpoint = "https://proxy.example.test";
+          yield* fileSystem.writeFileString(
+            path.join(homeDir, "settings.json"),
+            JSON.stringify({
+              env: { ANTHROPIC_BASE_URL: rowEndpoint, ...homeSettingsEnv },
+            }),
+          );
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const harness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              homePath: homeDir,
+              ...(launchArgs === undefined ? {} : { launchArgs }),
+            },
+            environment: { HOME: homeDir, ...extraEnv },
+            ...(managedEnv === undefined
+              ? {}
+              : {
+                  resolveSettings: async () => ({
+                    effective: { env: managedEnv },
+                    provenance: {},
+                    sources: [{ source: "managed", settings: { env: managedEnv } }],
+                  }),
+                }),
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              endpoint: rowEndpoint,
+              route: {
+                normalizedEndpoint: rowEndpoint,
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: turnCwd,
+              },
+            }),
+            recheckContextPolicyApiProvider: () => Effect.succeed("firstParty"),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+          });
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              now,
+              1,
+              desired,
+              ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: turnCwd,
+              }),
+            ),
+          );
+          yield* result(harness, 1);
+          assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+          assert.isUndefined(pinnedBaseUrl(harness.getOpenedOptions()));
+          assert.deepEqual(binding(harness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
         }).pipe(Effect.provide(services)),
     );
   });
