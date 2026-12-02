@@ -5476,6 +5476,55 @@ it.effect(
       });
       assert.isTrue(invalidReply.is_error);
 
+      // Top-level "null" strings decode as JSON null via the server's shared advertised rule.
+      const resetSample = makeSample(byId.get("context-policy-reset-null")!, base);
+      resetSample.tools.push({ name: "mcp__t3-code__t3_thread_configure" });
+      const stringNullPolicyReply = yield* callConfigure(resetSample, { contextPolicy: "null" });
+      assert.isUndefined(stringNullPolicyReply.is_error);
+      assert.include(String(stringNullPolicyReply.content), '"contextPolicy":null');
+      const stringNullPromptsReply = yield* callConfigure(setSample, {
+        activePromptSkills: "null",
+      });
+      assert.isUndefined(stringNullPromptsReply.is_error);
+      assert.deepEqual(
+        normalizeToolInput("mcp__t3-code__t3_thread_configure", { activePromptSkills: "null" }),
+        { activePromptSkills: null },
+      );
+      assert.deepEqual(
+        normalizeToolInput("mcp__t3-code__t3_thread_configure", { contextPolicy: "null" }),
+        { contextPolicy: null },
+      );
+      assert.deepEqual(
+        normalizeToolInput("mcp__t3-code__t3_project_update", {
+          projectId: "project-1",
+          projectIcon: "null",
+        }),
+        { projectId: "project-1", projectIcon: null },
+      );
+      assert.deepEqual(
+        normalizeToolInput("mcp__t3-code__t3_thread_send", {
+          threadId: "thread-1",
+          message: "null",
+        }),
+        { threadId: "thread-1", message: "null" },
+      );
+      assert.deepEqual(
+        normalizeToolInput("mcp__t3-code__t3_project_update", {
+          projectId: "project-1",
+          projectIcon: "null",
+          bogus: "null",
+        }),
+        { projectId: "project-1", projectIcon: "null", bogus: "null" },
+      );
+      for (const badStringNull of [
+        { contextPolicy: "Null" },
+        { contextPolicy: " null" },
+        { contextPolicy: { mode: "threshold", at: "null" } },
+        { contextPolicy: "null", contextPolciy: "null" },
+      ]) {
+        assert.isTrue((yield* callConfigure(resetSample, badStringNull)).is_error);
+      }
+
       // Target-scoped own-thread mocks do not answer for unrelated thread IDs.
       const wrongOwnTarget = yield* callConfigure(setSample, { threadId: "thread-other" });
       assert.isTrue(wrongOwnTarget.is_error);
