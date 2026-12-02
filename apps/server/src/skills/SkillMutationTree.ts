@@ -274,6 +274,7 @@ function newSetupDirectory(
   if ((targetPermissions & requiredOwnerBits) !== requiredOwnerBits) {
     conflict();
   }
+  // Fixed-name mkdirat returns no inode, leaving a checkout-local replacement window before statAt within the held checkout.
   native.mkdir(parent, name);
   held.changed = true;
   const observed = native.statAt(parent, name);
@@ -789,6 +790,7 @@ const make = Effect.gen(function* () {
         rejectRepository(native, skillsFd);
         rejectRepository(native, claudeFd);
         expectAbsent(native, claudeFd, CLAUDE_SKILLS_NAME);
+        // Fixed-name symlinkat returns no inode, leaving a checkout-local replacement window before readLink within the held checkout.
         native.symlink(CLAUDE_ALIAS_TARGET, claudeFd, CLAUDE_SKILLS_NAME);
         held.changed = true;
         const created = readLink(native, claudeFd, CLAUDE_SKILLS_NAME, CLAUDE_ALIAS_TARGET);
@@ -824,6 +826,7 @@ const make = Effect.gen(function* () {
         if (!sameEntry(readEntry(native, claudeFd, CLAUDE_SKILLS_NAME), expected)) {
           conflict();
         }
+        // Fixed-name unlinkat checks identity separately from unlinking, leaving a checkout-local non-directory replacement window within the held checkout.
         native.unlink(claudeFd, CLAUDE_SKILLS_NAME, "file");
         held.changed = true;
         native.sync(claudeFd);
@@ -875,6 +878,7 @@ const make = Effect.gen(function* () {
         if (beforeUnlink?.kind !== "directory" || !sameIdentity(beforeUnlink, expected)) {
           conflict();
         }
+        // Fixed-name unlinkat(AT_REMOVEDIR) checks identity separately from unlinking, leaving a checkout-local empty-directory replacement window while the kernel preserves non-empty directories.
         native.unlink(parent, name, "directory");
         held.changed = true;
         native.sync(parent);
