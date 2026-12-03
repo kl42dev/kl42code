@@ -106,7 +106,7 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
       if (home === undefined && operation !== "recover") {
         throw new SecretStoreDiskError({ reason: "unsafe_home" });
       }
-      using state = home?.base.directory("userdata", "trusted");
+      using state = home?.base.directory("userdata", "home");
       if (state !== undefined && !state.native.isLocalStoreVolume(state.fd)) {
         throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
       }

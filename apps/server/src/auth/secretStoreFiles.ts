@@ -65,6 +65,7 @@ const owned = (stat: NodeFS.BigIntStats) => {
 type AttachedEntry = { readonly parent: StoreDirectory; readonly name: string };
 type RootEntry = { readonly absolutePath: string; readonly signal?: AbortSignal | undefined };
 type PrivateMode = "private" | "trusted";
+type DirectoryMode = PrivateMode | "home";
 
 export class StoreDirectory implements Disposable {
   readonly stat: NodeFS.BigIntStats;
@@ -78,7 +79,7 @@ export class StoreDirectory implements Disposable {
     fd: number,
     location: AttachedEntry | RootEntry,
     expected: Pick<SkillTreeStat, "dev" | "ino">,
-    mode: PrivateMode,
+    mode: DirectoryMode,
   ) {
     this.native = native;
     this.fd = fd;
@@ -92,7 +93,7 @@ export class StoreDirectory implements Disposable {
         !sameInode(this.stat, expected) ||
         (mode === "private"
           ? (this.stat.mode & 0o7777n) !== 0o700n
-          : (this.stat.mode & 0o022n) !== 0n)
+          : mode === "trusted" && (this.stat.mode & 0o022n) !== 0n)
       ) {
         throw new SecretStoreDiskError({ reason: "unsafe_image" });
       }
@@ -144,7 +145,7 @@ export class StoreDirectory implements Disposable {
     }
   }
 
-  directory(name: string, mode: PrivateMode = "private", create = false) {
+  directory(name: string, mode: DirectoryMode = "private", create = false) {
     const stat = this.statAt(name);
     if (stat === null && !create) return undefined;
     if (stat !== null) {
@@ -398,7 +399,7 @@ export function openSecretStoreBase(
         native.openRoot(baseDir),
         { absolutePath: baseDir, signal },
         stat,
-        "trusted",
+        "home",
       ),
     );
     if (!native.isLocalStoreVolume(base.fd)) {
@@ -428,7 +429,7 @@ export function openSecretStoreHome(
   const home = scope.use(openSecretStoreBase(baseDir, stateDir, platform, architecture, signal));
   if (home === undefined) throw new SecretStoreDiskError({ reason: "unsafe_home" });
   const { base } = home;
-  const state = scope.use(base.directory("userdata", "trusted", createStateIfMissing));
+  const state = scope.use(base.directory("userdata", "home", createStateIfMissing));
   if (state === undefined) throw new SecretStoreDiskError({ reason: "unsafe_home" });
   if (!base.native.isLocalStoreVolume(state.fd)) {
     throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });

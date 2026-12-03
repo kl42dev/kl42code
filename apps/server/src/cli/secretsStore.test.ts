@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -160,6 +161,50 @@ it.effect("upgrade names an unsafe home, unsupported filesystem and unproved leg
     const cleanup = yield* Effect.flip(run("upgrade"));
     expect(cleanup.message).toContain("(unexpected_artifact)");
     expect(yield* fs.exists(unproved)).toBe(true);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("an owned 0775 home converts in both directions while store entries stay private", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-group-home-", { createStateDir: true });
+    const { run } = fixtureCli(fixture);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const output: string[] = [];
+    yield* fs.chmod(fixture.baseDir, 0o775);
+    yield* fs.chmod(fixture.stateDir, 0o775);
+    const legacy = path.join(fixture.stateDir, "secrets");
+    yield* fs.makeDirectory(legacy, { mode: 0o700 });
+    yield* fs.writeFileString(path.join(legacy, "fixture.bin"), "fixture", { mode: 0o600 });
+    yield* run("status").pipe(
+      Effect.provideService(Console.Console, {
+        ...globalThis.console,
+        log: (...args) => {
+          output.push(args.join(" "));
+        },
+      }),
+    );
+    expect(output.join("\n")).toContain("Secret store: legacy (V1)");
+    yield* run("upgrade");
+    const keys = path.join(fixture.baseDir, "private-keys");
+    const sealed = path.join(fixture.stateDir, "secrets-v2");
+    for (const [member, mode] of [
+      [fixture.baseDir, 0o775],
+      [fixture.stateDir, 0o775],
+      [keys, 0o700],
+      [sealed, 0o700],
+      [legacy, 0o600],
+      [path.join(keys, "server-secret-store-key.v1"), 0o600],
+      [path.join(sealed, "fixture.bin"), 0o600],
+    ] as const) {
+      expect((yield* fs.stat(member)).mode & 0o7777).toBe(mode);
+    }
+    yield* fs.chmod(keys, 0o755);
+    expect((yield* Effect.flip(run("downgrade"))).message).toContain("(key_unavailable)");
+    yield* fs.chmod(keys, 0o700);
+    yield* run("downgrade");
+    expect(yield* fs.readFileString(path.join(legacy, "fixture.bin"))).toBe("fixture");
+    expect((yield* fs.stat(fixture.stateDir)).mode & 0o7777).toBe(0o775);
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
