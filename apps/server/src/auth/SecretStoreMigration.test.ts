@@ -1,10 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fault fixtures inspect disposable filesystem images directly.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
-import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 import * as NodeFS from "node:fs";
-import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -32,6 +30,11 @@ import {
   statusSecretStore,
   verifyAdmittedSecretStoreAtStartup,
 } from "./SecretStoreMigration.ts";
+import {
+  buildHistoricalSecretStoreRuntime,
+  L3_SECRET_STORE_BASE,
+  secretStoreRepository,
+} from "./secretStoreHistoricalRuntime.testkit.ts";
 import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
@@ -480,53 +483,19 @@ it.effect.each(["upgrade", "downgrade", "corrupt"] as const)(
 
 it.live(
   "the runtime from the base commit refuses V2 and reads current records after downgrade",
-  () =>
+  (context) =>
     Effect.gen(function* () {
       const fixture = yield* acquireIsolatedHomeFixture("t3-vault-old-reader-", {
         createStateDir: true,
       });
-      const repository = NodePath.resolve(
-        NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
-        "../../../..",
+      const build = yield* Effect.promise(() =>
+        buildHistoricalSecretStoreRuntime(fixture, L3_SECRET_STORE_BASE),
       );
-      const pin = "5312d376d2";
-      const artifact = NodePath.join(fixture.fixtureRoot, "pinned");
-      const archive = NodePath.join(fixture.tmpDir, "pinned-source.tar");
-      NodeFS.mkdirSync(artifact, { mode: 0o700 });
+      if (build === undefined)
+        return context.skip(`Pinned commit ${L3_SECRET_STORE_BASE} is absent from this checkout.`);
+      const { server, entry } = build;
       const execute = NodeUtil.promisify(NodeChildProcess.execFile);
       const env = fixture.childEnv({ T3CODE_PORT: "3773" });
-      yield* Effect.promise(() =>
-        execute(
-          "git",
-          [
-            "-C",
-            repository,
-            "archive",
-            "--format=tar",
-            "-o",
-            archive,
-            pin,
-            "apps/server",
-            "packages/provider-pi-durable",
-          ],
-          { env },
-        ),
-      );
-      yield* Effect.promise(() => execute("tar", ["-xf", archive, "-C", artifact], { env }));
-      const server = NodePath.join(artifact, "apps", "server");
-      NodeFS.symlinkSync(
-        NodePath.join(repository, "apps", "server", "node_modules"),
-        NodePath.join(server, "node_modules"),
-      );
-      const durable = NodePath.join("packages", "provider-pi-durable", "node_modules");
-      NodeFS.symlinkSync(NodePath.join(repository, durable), NodePath.join(artifact, durable));
-      const sourceEntry = NodePath.join(server, "src", "bin.ts");
-      const entry = NodePath.join(server, "src", "bin-fixture.mjs");
-      NodeFS.writeFileSync(
-        entry,
-        NodeModule.stripTypeScriptTypes(NodeFS.readFileSync(sourceEntry, "utf8")),
-        { mode: 0o700 },
-      );
       const sentinel = NodePath.join(fixture.fixtureRoot, "forbid-listener.mjs");
       NodeFS.writeFileSync(
         sentinel,
@@ -549,7 +518,7 @@ globalThis.fetch = async (input) => {
         { mode: 0o600 },
       );
 
-      const currentEntry = NodePath.join(repository, "apps", "server", "src", "bin.ts");
+      const currentEntry = NodePath.join(secretStoreRepository, "apps", "server", "src", "bin.ts");
       const old = (entryPath: string, args: ReadonlyArray<string>) =>
         Effect.promise(async () => {
           try {
