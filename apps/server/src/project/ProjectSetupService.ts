@@ -1,5 +1,4 @@
 import { projectWorktreesDirectoryRelativePath } from "../projectWorktreesDirectory.ts";
-import * as ProcessRunner from "../processRunner.ts";
 import * as GitProcess from "../vcs/GitProcess.ts";
 import { makeReadGitEntry, resolveMainCheckout } from "../vcs/mainCheckout.ts";
 import { createPatch } from "diff";
@@ -15,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import {
@@ -338,24 +338,26 @@ const make = Effect.gen(function* () {
           message:
             'Invalid project worktree location. Use a folder inside the project, such as ".wt", without "~", "..", an absolute path or Git metadata.',
         });
+      // Matches ChildProcessSpawner.string: streams stdout while draining stderr, with no exit-code check, byte cap, or 60s timeout.
       const git = (args: ReadonlyArray<string>) =>
-        ProcessRunner.runProcessWithSpawn(
-          {
-            args,
-            cwd: inventory.root,
-          },
-          (options) =>
-            gitProcess.prepare({
-              ...options,
-              operation: "ProjectSetupService.git",
-              executionClass: "automatic",
-              checkout: inventory.root,
-              resolveExecutable: false,
-            }),
-        ).pipe(
-          Effect.map((result) => (result.code === 0 ? result.stdout : "")),
-          Effect.orElseSucceed(() => ""),
-        );
+        Stream.mkString(
+          Stream.unwrap(
+            gitProcess
+              .spawn({
+                operation: "ProjectSetupService.git",
+                executionClass: "automatic",
+                checkout: inventory.root,
+                args,
+                cwd: inventory.root,
+                resolveExecutable: false,
+              })
+              .pipe(
+                Effect.map((handle) =>
+                  Stream.decodeText(Stream.drainFork(handle.stdout, handle.stderr)),
+                ),
+              ),
+          ),
+        ).pipe(Effect.orElseSucceed(() => ""));
       // Worktree creation reads the main checkout's t3.json, so only that one may set it.
       const [commonDir, topLevel] = (yield* git([
         "rev-parse",
