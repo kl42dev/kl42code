@@ -5,18 +5,21 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
+import { CliError, Command, Flag, GlobalFlag, Prompt } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { upsertServiceEnv } from "../cloud/serviceEnv.ts";
 import * as ServiceProtection from "../cloud/serviceProtection.ts";
 import { compareExactServiceVersions, SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import { Launcher } from "../serviceLauncher.ts";
+import { projectLocationFlags, resolveCliAuthConfig, resolveCliLocationConfig } from "./config.ts";
 import { resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
 
 export const layer = (config: ServerConfig.ServerConfig["Service"]) =>
@@ -37,8 +40,7 @@ export type ServiceReconcileResult =
       readonly plan: BootService.BootServicePlan;
     };
 
-/** `service.env` under `baseDir`, parsed as the service launcher parses it. */
-export const readServiceEnv = Effect.fn("cli.service.read_env")(function* (baseDir: string) {
+const readServiceEnvRaw = Effect.fn("cli.service.read_env_raw")(function* (baseDir: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = (yield* Path.Path).join(baseDir, SERVICE_ENV_FILE);
   const contents = (yield* fs.exists(path)) ? yield* fs.readFileString(path) : "";
@@ -48,16 +50,62 @@ export const readServiceEnv = Effect.fn("cli.service.read_env")(function* (baseD
   return { path, contents, entries: Object.fromEntries(entries) };
 });
 
+/** `service.env` under `baseDir`, parsed as the service launcher parses it. */
+export const readServiceEnv = Effect.fn("cli.service.read_env")(function* (baseDir: string) {
+  const derivedPaths = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+  const read = readServiceEnvRaw(baseDir);
+  return yield* SecretStoreAdmission.withManagedHomeAdmission(
+    {
+      baseDir,
+      stateDir: derivedPaths.stateDir,
+      mode: "shared",
+      busyTimeoutMs: 250,
+      createIfMissing: false,
+      onAbsent: read,
+      onLockMissing: read,
+    },
+    () => read,
+  );
+});
+
+const updateServiceEnv = Effect.fn("cli.service.update_env")(function* (
+  baseDir: string,
+  selectEntries: (
+    entries: Readonly<Record<string, string>>,
+  ) => Readonly<Record<string, string | undefined>> | undefined,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const derivedPaths = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+  return yield* SecretStoreAdmission.withManagedHomeAdmission(
+    {
+      baseDir,
+      stateDir: derivedPaths.stateDir,
+      mode: "shared",
+      busyTimeoutMs: 250,
+      createIfMissing: true,
+      bootstrapRuntimeStatePath: derivedPaths.serverRuntimeStatePath,
+    },
+    () =>
+      Effect.gen(function* () {
+        const current = yield* readServiceEnvRaw(baseDir);
+        const entries = selectEntries(current.entries);
+        if (entries !== undefined) {
+          const next = upsertServiceEnv(current.contents, entries);
+          if (next !== current.contents) {
+            yield* fs.makeDirectory(baseDir, { recursive: true });
+            yield* fs.writeFileString(current.path, next);
+          }
+        }
+        return { previousEntries: current.entries };
+      }),
+  );
+});
+
 export const writeServiceEnv = Effect.fn("cli.service.write_env")(function* (
   baseDir: string,
   entries: Readonly<Record<string, string | undefined>>,
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const current = yield* readServiceEnv(baseDir);
-  const next = upsertServiceEnv(current.contents, entries);
-  if (next === current.contents) return;
-  yield* fs.makeDirectory(baseDir, { recursive: true });
-  yield* fs.writeFileString(current.path, next);
+  return yield* updateServiceEnv(baseDir, () => entries);
 });
 
 export const reconcileService = Effect.fn("cli.service.reconcile")(function* (options?: {
@@ -79,10 +127,11 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
   }
   if (status.supported && !status.installed) {
     // A new service listens on this machine only, until `t3 up` opens the local network.
-    const { entries } = yield* readServiceEnv(baseDir);
-    if (entries.T3CODE_LAN === undefined && entries.T3CODE_HOST === undefined) {
-      yield* writeServiceEnv(baseDir, { T3CODE_LAN: "false" });
-    }
+    yield* updateServiceEnv(baseDir, (entries) =>
+      entries.T3CODE_LAN === undefined && entries.T3CODE_HOST === undefined
+        ? { T3CODE_LAN: "false" }
+        : undefined,
+    );
   }
   if (
     status.installedVersion !== undefined &&
@@ -178,12 +227,106 @@ function formatServiceStatus(
   ].join("\n");
 }
 
+function formatServiceMaintenance(
+  status: BootService.BootServiceStatus,
+  commands: { readonly restart: string; readonly launcher: string; readonly abandon?: string },
+): ReadonlyArray<string> {
+  if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
+    return [];
+  const managed =
+    status.maintenanceManaged ?? (status.installed && status.otherBaseDir === undefined);
+  const next = managed ? commands.restart : commands.launcher;
+  const reason = status.maintenanceReason;
+  const heading = [
+    reason === undefined
+      ? "  Status: service update in progress"
+      : `  Status: parked for maintenance (${reason})`,
+    `  Logs: ${status.logPath}`,
+  ];
+  const snapshotCommand =
+    status.acceptUnprovedSnapshot && commands.abandon !== undefined
+      ? `verify the snapshot belongs to this database, stop the launcher, and run \`${commands.abandon} --accept-unproved-snapshot\`.`
+      : undefined;
+  if (status.restorePending && snapshotCommand !== undefined) {
+    return [...heading, `  To finish the interrupted restore, ${snapshotCommand}`];
+  }
+  const recovery = (() => {
+    switch (reason) {
+      case "fallback-preflight-blocked":
+        return "Repair the previous runtime so it can read the database.";
+      case "candidate-preflight-blocked":
+      case "candidate-runtime-changed":
+        return "Repair the staged runtime, or abandon the update.";
+      case "state-dir-owned":
+      case "home-owned":
+        return "Stop the other T3 Code server for this database.";
+      case "selection-unreadable":
+        return "Restore a valid runtime/service-state.json from the service installation or a backup.";
+      case "update-fence-unreadable":
+        return `Stop the launcher and check the permissions and contents of ${status.maintenancePath ?? ".service-update-pending beside the database"}.`;
+      case "child-exit-79":
+      case "restore_journal":
+      case "layout_recovery":
+        return "Read the log and finish the maintenance it names.";
+      case "snapshot-unproved":
+        if (status.restorePending)
+          return "Check the snapshot and the previous runtime before retrying the restore.";
+        return status.acceptUnprovedSnapshot
+          ? "The previous runtime could read the snapshot but refused the live database."
+          : "Inspect the update snapshot or use the abandon command below.";
+      case "rollback-interrupted":
+        return "Finish the interrupted restore.";
+      default:
+        return "Resolve the condition in the log.";
+    }
+  })();
+  return [
+    ...heading,
+    ...(reason === "waiting-disk-space"
+      ? [
+          "  Next: Free disk space on the home and database volumes. The launcher retries automatically.",
+        ]
+      : reason === undefined
+        ? [
+            `  Next: Wait for the update, or run \`${next}\` to resume it if the launcher is stopped.`,
+          ]
+        : [`  Next: ${recovery} Then run \`${next}\`.`]),
+    ...(snapshotCommand !== undefined
+      ? [`  To replace the live database, ${snapshotCommand}`]
+      : commands.abandon !== undefined && !status.restorePending
+        ? [`  To give up the update, stop its launcher and run \`${commands.abandon}\`.`]
+        : []),
+  ];
+}
+
+export const serviceMaintenanceLines = Effect.fn("cli.service.maintenance_lines")(function* (
+  status: BootService.BootServiceStatus,
+  baseDir: string,
+) {
+  if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
+    return [];
+  const launcherBase = Option.some(status.pendingUpdateBaseDir ?? baseDir);
+  return formatServiceMaintenance(status, {
+    restart: yield* resolveHostCliHint("service restart", launcherBase),
+    launcher: yield* resolveHostCliHint("__service-launcher", launcherBase),
+    ...(status.pendingUpdateBaseDir === undefined
+      ? {}
+      : {
+          abandon: yield* resolveHostCliHint("service abandon-update", launcherBase),
+        }),
+  });
+});
+
 const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(
   flags: { readonly baseDir: Parameters<typeof resolveCliAuthConfig>[0]["baseDir"] },
   run: Effect.Effect<A, E, R>,
+  options?: { readonly locationOnly?: boolean },
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
-  const config = yield* resolveCliAuthConfig(flags, logLevel);
+  const config =
+    options?.locationOnly === true
+      ? yield* resolveCliLocationConfig(flags, logLevel)
+      : yield* resolveCliAuthConfig(flags, logLevel);
   return yield* run.pipe(Effect.provide(Layer.merge(layer(config), ServerConfig.layer(config))));
 });
 
@@ -266,7 +409,42 @@ const serviceRestartCommand = Command.make("restart", projectLocationFlags).pipe
                 : "T3 Code service is not installed.",
         );
       }),
+      { locationOnly: true },
     ),
+  ),
+);
+
+const serviceAbandonUpdateCommand = Command.make("abandon-update", {
+  ...projectLocationFlags,
+  acceptUnprovedSnapshot: Flag.Boolean("accept-unproved-snapshot").pipe(
+    Flag.withDescription(
+      "Use a snapshot you have verified for this database to finish an interrupted restore or replace an unreadable live database.",
+    ),
+    Flag.withDefault(false),
+  ),
+}).pipe(
+  Command.withDescription("Give up a pending update while its launcher is stopped."),
+  Command.withHandler(
+    Effect.fn("cli.service.abandon_update")(function* (flags) {
+      const userError = (reason: string) =>
+        new CliError.UserError({ cause: reason, userMessage: reason });
+      if (Option.isNone(flags.baseDir)) {
+        return yield* userError("Pass --base-dir explicitly to abandon a service update.");
+      }
+      const config = yield* resolveCliLocationConfig(flags, yield* GlobalFlag.LogLevel);
+      const result = yield* Effect.tryPromise({
+        try: () =>
+          Launcher.abandonStoppedUpdate(config.baseDir, {
+            acceptUnprovedSnapshot: flags.acceptUnprovedSnapshot,
+          }),
+        catch: (cause) => userError(cause instanceof Error ? cause.message : String(cause)),
+      });
+      yield* Console.log(
+        result === "abandoned"
+          ? "Abandoned the service update. The previous runtime is selected and any update snapshot was kept."
+          : "This T3 home has no pending service update.",
+      );
+    }),
   ),
 );
 
@@ -298,6 +476,7 @@ const serviceUninstallCommand = Command.make("uninstall", projectLocationFlags).
           removed ? "Removed the T3 Code service." : "T3 Code service is not installed.",
         );
       }),
+      { locationOnly: true },
     ),
   ),
 );
@@ -311,6 +490,12 @@ const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
         const service = yield* BootService.BootService;
         const path = yield* Path.Path;
         const status = yield* service.status;
+        const { baseDir } = yield* ServerConfig.ServerConfig;
+        const maintenance = yield* serviceMaintenanceLines(status, baseDir);
+        if (maintenance.length > 0) {
+          yield* Console.log(["T3 Code service", ...maintenance].join("\n"));
+          return;
+        }
         const protection =
           status.installed && (yield* HostProcess.Platform) === "linux"
             ? yield* ServiceProtection.readProtection(path.dirname(status.unitPath)).pipe(
@@ -326,6 +511,7 @@ const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
         };
         yield* Console.log(formatServiceStatus(status, packageJson.version, commands, protection));
       }),
+      { locationOnly: true },
     ),
   ),
 );
@@ -440,6 +626,7 @@ const serviceProtectCommand = Command.make("protect", {
               : "Protected T3 Code's OOM score; the server takes it after `t3 service restart`. Memory protection applies once the kernel's memory controller is enabled. Undo with `t3 service protect --undo`.",
           );
         }).pipe(Effect.provide(ProcessRunner.layer)),
+        { locationOnly: flags.undo },
       );
     }),
   ),
@@ -450,6 +637,7 @@ export const serviceCommand = Command.make("service").pipe(
   Command.withSubcommands([
     serviceInstallCommand,
     serviceRestartCommand,
+    serviceAbandonUpdateCommand,
     serviceUninstallCommand,
     serviceStatusCommand,
     serviceProtectCommand,

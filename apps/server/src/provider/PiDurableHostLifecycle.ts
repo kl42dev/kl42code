@@ -40,7 +40,8 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
 import { isPiDurableRuntimeUnavailable } from "../../../../packages/provider-pi-durable/runtime/unavailable.ts";
-import { SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
+import { ServiceLauncherStartupContext } from "../cloud/serviceLauncherClient.ts";
+import { SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import type { ShutdownDisposition } from "../cloud/updateHandoff.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as RuntimeAvailability from "./PiDurableRuntimeAvailability.ts";
@@ -122,7 +123,7 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const requiresScope =
     platform === "linux" &&
-    (environment[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined ||
+    ((yield* ServiceLauncherStartupContext) !== undefined ||
       environment[SERVICE_UNIT_ENV] !== undefined);
   const env = {
     PATH: "/usr/bin:/bin",

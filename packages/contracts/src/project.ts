@@ -326,10 +326,13 @@ export const ProjectContentMatch = Schema.Struct({
 });
 export type ProjectContentMatch = typeof ProjectContentMatch.Type;
 
+const ProjectSearchContentsUnavailableReason = Schema.Literals(["protected_root_without_git"]);
+
 export const ProjectSearchContentsResult = Schema.Struct({
   matches: Schema.Array(ProjectContentMatch),
   truncated: Schema.Boolean,
   regexFallbackError: Schema.optional(Schema.String),
+  unavailableReason: Schema.optional(ProjectSearchContentsUnavailableReason),
 });
 export type ProjectSearchContentsResult = typeof ProjectSearchContentsResult.Type;
 

@@ -231,6 +231,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
             runtime,
             targetVersion,
             databasePath: serverConfig.dbPath,
+            stateDir: serverConfig.stateDir,
             launcherProtocol,
           }),
       }).pipe(

@@ -22,7 +22,6 @@ import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
-import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -42,6 +41,13 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, options);
+  const layerCliStorage = SqlitePersistence.layerCliStorage("ordinary");
+  const layerPeerDependencies = Layer.mergeAll(
+    FetchHttpClient.layer,
+    ServerEnvironment.layer,
+    ServerSettings.layer.pipe(Layer.provide(ManagedPolicy.layer)),
+  ).pipe(Layer.provideMerge(layerCliStorage));
+
   return yield* PeerLinks.PeerLinks.pipe(
     Effect.flatMap(run),
     // A refused or unreachable link is an expected outcome: print its message, not a stack.
@@ -50,25 +56,7 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
     ),
     Effect.provide(
       PeerLinks.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            ServerSecretStore.layer,
-            SqlitePersistence.layerCliConfig,
-            FetchHttpClient.layer,
-          ),
-        ),
-        Layer.provide(ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer))),
-        Layer.provide(
-          ServerSettings.layer.pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                ServerSecretStore.layer,
-                SqlitePersistence.layerCliConfig,
-                ManagedPolicy.layer,
-              ),
-            ),
-          ),
-        ),
+        Layer.provide(layerPeerDependencies),
         Layer.provide(ServerConfig.layer(config)),
         Layer.provide(
           Layer.succeed(References.MinimumLogLevel, options?.quietLogs ? "Error" : config.logLevel),

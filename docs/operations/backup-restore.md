@@ -343,6 +343,35 @@ again with fresh owner verification.
 For interactive commands and service control on an installed server, use
 [Running T3 Code in the background](../user/background-service.md#back-up-and-restore-an-environment).
 
+Destructive maintenance (`t3 backup restore`, `t3 doctor --fix`) coordinates
+through the home's owner and layout locks, which older binaries predating the
+layout lock ignore. Before running destructive maintenance, stop the background
+service and desktop app for that home and use the same build for the CLI, the
+backup command, and the service launcher.
+
+For a managed home, settle any pending update or deferred restart before
+maintenance. Confirm the installed unit points to a guard-capable launcher and
+keep the previous complete runtime available. On macOS, the installed launcher
+copy under `runtime/launcher` has its own version witness. A remote update can
+change the selected runtime without replacing that copy. For a Desktop-managed
+home, quit Desktop and retain the previous app bundle. Check its bundled server
+entry directly when qualifying it for rollback.
+
+Before copying or replacing SQLite during a service trial, the launcher checks
+the live layout and both journals and checks the exact candidate and fallback
+builds against the database each would use. An admitted archive restore changes
+the physical database image identity, even when it preserves the environment
+identity. The launcher refuses a trial snapshot from a different image,
+including when you pass `--accept-unproved-snapshot`.
+
+While a service update is pending, the launcher reserves the physical state
+directory, including for restores addressed through another T3 home. Run
+`t3 service status` or `t3 status` for the home named in the refusal. If it is
+parked, follow the recovery step in the output and keep the snapshot under
+`runtime/db-backup`. For an update that cannot resume, see
+[abandoning a pending update](../user/background-service.md#troubleshooting)
+before retrying a restore or starting Desktop.
+
 - **Move or recover the original.** Restore without `--new-identity` to keep the
   environment ID, link keys, and access state. The restored copy is the original
   environment. Keep the old copy stopped from cutover onward. Start at most one

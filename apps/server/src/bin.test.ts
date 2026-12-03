@@ -11,6 +11,8 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { build } from "vite-plus/pack";
 
+import { buildSanitizedChildEnv } from "./auth/secretStoreIsolation.testkit.ts";
+
 const collect = <E>(stream: Stream.Stream<Uint8Array, E>) =>
   stream.pipe(
     Stream.decodeText(),
@@ -32,7 +34,11 @@ it.live.runIf(HostProcess.Platform.defaultValue() !== "win32")(
           const child = yield* spawner.spawn(
             ChildProcess.make(executable, args, {
               cwd: root,
-              env: { T3CODE_HOME: NodePath.join(root, "other home") },
+              env: buildSanitizedChildEnv({
+                fixtureRoot: root,
+                baseDir: NodePath.join(root, "other home"),
+              }),
+              extendEnv: false,
             }),
           );
           const [stdout, stderr, exitCode] = yield* Effect.all(
@@ -148,6 +154,24 @@ export function runCliCommand() {
       assert.deepEqual(yield* run(launcher, ["--version"]), runtimeFailure);
       yield* fs.remove(NodePath.join(root, "runtime/versions/1.0.0"), { recursive: true });
       assert.deepEqual(yield* run(launcher, ["--version"]), runtimeFailure);
+      const capableRuntime = NodePath.join(root, "runtime/versions/1.1.0/t3");
+      const guard = ["__service-launcher", "--secret-store-capabilities"];
+      for (const [command, realPath] of [
+        [link, launcher],
+        [capableRuntime, capableRuntime],
+      ] as const) {
+        assert.deepEqual(yield* run(command, guard), {
+          stdout: `${JSON.stringify({ secretStoreGuard: 1, executablePath: realPath })}\n`,
+          stderr: "",
+          exitCode: 0,
+        });
+      }
+      assert.deepEqual(yield* run(capableRuntime, ["secrets-store", "capabilities", "--json"]), {
+        stdout: '{"secretStoreReadVersions":[1]}\n',
+        stderr: "",
+        exitCode: 0,
+      });
+      assert.isFalse(yield* fs.exists(NodePath.join(root, "other home")));
       const statePath = NodePath.join(root, "runtime/service-state.json");
       yield* fs.writeFileString(statePath, "{broken");
       assert.deepEqual(yield* run(launcher, ["--version"]), {

@@ -164,6 +164,30 @@ Start with `t3 service status` on the host. It prints the log path and, on Linux
 checks whether the installed service is running, enabled, and allowed to survive
 logout.
 
+While a service update is pending, the launcher reserves the database. Starting
+another server, restoring a backup, or repairing the database for that same
+state directory has to wait. `t3 uninstall` refuses while the update is pending
+to preserve its recovery files. `t3 service status` shows the update, any reason
+it parked, and the next step. Pass the home named in the refusal if you reached
+the database through a different path.
+
+To give up a pending update, stop its launcher and run
+`t3 service abandon-update --base-dir <path>`. For a managed service, stop it
+from the service manager. For a launcher you started in a terminal, press
+Ctrl+C. Abandoning keeps the snapshot for recovery. With a proved snapshot, it
+restores that snapshot and selects the previous runtime. If a snapshot lacks
+image metadata and the restore has yet to start, abandoning keeps the live
+database when the previous runtime can read it.
+If it can read only the snapshot, check that the snapshot belongs to this
+database, then run `t3 service abandon-update --base-dir <path> --accept-unproved-snapshot`
+to replace the live database. A snapshot from a different database image, a
+missing snapshot, or an irregular snapshot cannot be accepted with this flag.
+
+After an interrupted restore, restart the service to finish restoring a proved
+snapshot. If status shows `--accept-unproved-snapshot`, stop the launcher,
+verify that the snapshot belongs to this database, and run the command shown
+in status to finish the restore.
+
 If it stops when your SSH session closes, check for `linger-disabled`. An
 administrator can enable lingering with:
 

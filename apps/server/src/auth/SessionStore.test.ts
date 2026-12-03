@@ -285,9 +285,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
           ),
         );
 
-      const original = yield* cookieName("/srv/t3-one", EnvironmentId.make("environment-one"));
-      const moved = yield* cookieName("/srv/t3-moved", EnvironmentId.make("environment-one"));
-      const other = yield* cookieName("/srv/t3-one", EnvironmentId.make("environment-two"));
+      // The secret store admits only a state directory that exists, so both are real.
+      const fs = yield* FileSystem.FileSystem;
+      const stateDirOne = yield* fs.makeTempDirectoryScoped({ prefix: "t3-session-cookie-one-" });
+      const stateDirMoved = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-session-cookie-moved-",
+      });
+      const original = yield* cookieName(stateDirOne, EnvironmentId.make("environment-one"));
+      const moved = yield* cookieName(stateDirMoved, EnvironmentId.make("environment-one"));
+      const other = yield* cookieName(stateDirOne, EnvironmentId.make("environment-two"));
 
       expect(moved).toBe(original);
       expect(other).not.toBe(original);

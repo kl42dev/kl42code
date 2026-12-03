@@ -76,6 +76,7 @@ export const writeTriageSession = Effect.fn("triage.writeTriageSession")(functio
         server: input.server,
         sourceClone: input.sourceClone,
         paths: {
+          baseDir: input.baseDir,
           stateDir: paths.stateDir,
           dbPath: paths.dbPath,
           settingsPath: paths.settingsPath,

@@ -15,8 +15,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as NodeDgram from "node:dgram";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeURL from "node:url";
+import { vi } from "vite-plus/test";
 
 import { resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -24,6 +26,8 @@ import * as HtmlRender from "./HtmlRender.ts";
 import { HtmlRenderBrowserError } from "./headlessChrome.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const TEST_BROWSER_ENV = "T3CODE_TEST_HEADLESS_SHELL";
 
@@ -628,5 +632,162 @@ fs.createReadStream(null, { fd: 3 }).on("end", quit).on("data", (chunk) => {
       expect(requests).toEqual([]);
       expect(datagrams).toEqual([]);
     }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "blocks protected local images, protected symlink aliases, and ancestor swaps in prepare while allowing ordinary hard links",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const htmlRender = yield* HtmlRender.HtmlRender;
+        const workDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-html-l2-img-" });
+        const protectedDir = path.join(config.stateDir, "secret-request-files");
+        yield* fileSystem.makeDirectory(protectedDir, { recursive: true });
+
+        // 1. Ordinary hard-linked local image still inlines cleanly.
+        const ordinarySrc = path.join(workDir, "ordinary-a.svg");
+        const ordinaryAlias = path.join(workDir, "ordinary-b.svg");
+        yield* fileSystem.writeFileString(ordinarySrc, "<svg>ORDINARY_OK</svg>");
+        yield* fileSystem.link(ordinarySrc, ordinaryAlias);
+        const ordinaryPrepared = yield* htmlRender.prepare(`<img src="${ordinaryAlias}">`);
+        expect(ordinaryPrepared).toContain(
+          `data:image/svg+xml;base64,${Base64.encode("<svg>ORDINARY_OK</svg>")}`,
+        );
+
+        // 2. Direct protected SVG and a symlink alias to it must both be refused.
+        const protectedSvg = path.join(protectedDir, "secret.svg");
+        yield* fileSystem.writeFileString(protectedSvg, "<svg>PROTECTED_SVG_SECRET</svg>");
+        const aliasedSvg = path.join(workDir, "aliased.svg");
+        yield* fileSystem.symlink(protectedSvg, aliasedSvg);
+
+        for (const blockedPath of [protectedSvg, aliasedSvg]) {
+          const error = yield* htmlRender.prepare(`<img src="${blockedPath}">`).pipe(Effect.flip);
+          expect(error).toBeInstanceOf(HtmlRender.HtmlRenderImagesNotFoundError);
+          expect(error._tag === "HtmlRenderImagesNotFoundError" && error.paths).toEqual([
+            blockedPath,
+          ]);
+        }
+
+        // 3. Deterministic ancestor swap between phase 1 and phase 2 open must not inline protected bytes.
+        const subDir = path.join(workDir, "img-sub");
+        const parkedDir = path.join(workDir, "img-parked");
+        const safeSvg = path.join(subDir, "secret.svg");
+        yield* fileSystem.makeDirectory(subDir, { recursive: true });
+        yield* fileSystem.writeFileString(safeSvg, "<svg>SAFE_IMAGE</svg>");
+        const canonicalSafeSvg = yield* fileSystem.realPath(safeSvg);
+        const nativeFsp = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+
+        let openCount = 0;
+        const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+          if (String(target) === canonicalSafeSvg) {
+            openCount += 1;
+            if (openCount === 2) {
+              await nativeFsp.rename(subDir, parkedDir);
+              await nativeFsp.symlink(protectedDir, subDir, "junction");
+            }
+          }
+          return nativeFsp.open(target, ...rest);
+        });
+        const cleanupSwap = Effect.suspend(() =>
+          Effect.gen(function* () {
+            openSpy.mockRestore();
+            if (openCount >= 2) {
+              yield* fileSystem.remove(subDir, { force: true }).pipe(Effect.ignore);
+              yield* fileSystem.rename(parkedDir, subDir).pipe(Effect.ignore);
+            }
+          }),
+        );
+        const raceError = yield* htmlRender
+          .prepare(`<img src="${safeSvg}">`)
+          .pipe(Effect.flip, Effect.ensuring(cleanupSwap));
+        expect(openCount).toBe(2);
+        expect(raceError).toBeInstanceOf(HtmlRender.HtmlRenderImagesNotFoundError);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "blocks new protected roots and deterministic ancestor swaps before page open in publish",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const htmlRender = yield* HtmlRender.HtmlRender;
+        const workDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-html-l2-page-" });
+        const protectedDir = path.join(config.stateDir, "secret-request-files");
+        const privateKeysDir = path.join(config.baseDir, "private-keys");
+        yield* fileSystem.makeDirectory(protectedDir, { recursive: true });
+        yield* fileSystem.makeDirectory(privateKeysDir, { recursive: true });
+
+        const protectedPage = path.join(protectedDir, "page.html");
+        const privateKeyPage = path.join(privateKeysDir, "page.html");
+        yield* fileSystem.writeFileString(
+          protectedPage,
+          "<!doctype html><html><body>PROTECTED_PAGE_SECRET</body></html>",
+        );
+        yield* fileSystem.writeFileString(
+          privateKeyPage,
+          "<!doctype html><html><body>PRIVATE_KEY_PAGE</body></html>",
+        );
+
+        for (const blockedPage of [protectedPage, privateKeyPage]) {
+          const error = yield* htmlRender
+            .publish({
+              path: blockedPage,
+              threadId: ThreadId.make("thread-l2"),
+              title: "Blocked",
+              height: 200,
+            })
+            .pipe(Effect.flip);
+          expect(error).toBeInstanceOf(HtmlRender.HtmlRenderFileError);
+        }
+
+        // Deterministic ancestor swap injected right before NodeFSP.open on page file.
+        const pageSub = path.join(workDir, "page-sub");
+        const pageParked = path.join(workDir, "page-parked");
+        const safePage = path.join(pageSub, "page.html");
+        yield* fileSystem.makeDirectory(pageSub, { recursive: true });
+        yield* fileSystem.writeFileString(
+          safePage,
+          "<!doctype html><html><body>SAFE_PAGE</body></html>",
+        );
+        const canonicalSafePage = yield* fileSystem.realPath(safePage);
+        const nativeFsp = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+
+        let swapped = false;
+        const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+          if (!swapped && String(target) === canonicalSafePage) {
+            swapped = true;
+            await nativeFsp.rename(pageSub, pageParked);
+            await nativeFsp.symlink(protectedDir, pageSub, "junction");
+          }
+          return nativeFsp.open(target, ...rest);
+        });
+        const cleanupSwap = Effect.suspend(() =>
+          Effect.gen(function* () {
+            openSpy.mockRestore();
+            if (swapped) {
+              yield* fileSystem.remove(pageSub, { force: true }).pipe(Effect.ignore);
+              yield* fileSystem.rename(pageParked, pageSub).pipe(Effect.ignore);
+            }
+          }),
+        );
+        const raceError = yield* htmlRender
+          .publish({
+            path: safePage,
+            threadId: ThreadId.make("thread-l2"),
+            title: "Raced",
+            height: 200,
+          })
+          .pipe(Effect.flip, Effect.ensuring(cleanupSwap));
+        expect(swapped).toBe(true);
+        expect(raceError).toBeInstanceOf(HtmlRender.HtmlRenderFileError);
+      }).pipe(Effect.provide(layerTest)),
   );
 });

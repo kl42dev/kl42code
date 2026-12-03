@@ -1,5 +1,4 @@
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE, desktopQuitMarkerFile } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -11,8 +10,8 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 
 import * as ServerConfig from "../config.ts";
+import { ServiceLauncherStartupContext } from "./serviceLauncherClient.ts";
 import {
-  SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_STATE_FILE,
   SERVICE_STOP_MARKER_FILE,
   serviceStateHasPendingUpdate,
@@ -50,8 +49,7 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const env = yield* HostProcess.Environment;
-  const managed = env[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined;
+  const managed = (yield* ServiceLauncherStartupContext) !== undefined;
   const explicitDesktopQuit = yield* Ref.make(false);
   const runtimeFile = (file: string) => path.join(config.baseDir, "runtime", file);
 

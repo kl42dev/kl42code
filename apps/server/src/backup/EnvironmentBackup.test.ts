@@ -1,9 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Native SQLite holds a writer open across the backup.
+import type * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, expect, it } from "@effect/vitest";
+import { assert, expect, it, vi } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Digest from "effect/crypto/Digest";
@@ -16,13 +18,31 @@ import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import {
+  acquireLayoutLock,
+  SECRET_STORE_LOCK_FILENAME,
+  SecretStoreLockError,
+  secretStoreLockPath,
+} from "../auth/SecretStoreLock.ts";
+import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
+import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { hostShellWord } from "../cli/invocation.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import { getOrCreateEnvironmentKeyPairFromSecretStore } from "../cloud/environmentKeys.ts";
 import * as ServerConfig from "../config.ts";
 import * as PackageLibrary from "../library/PackageLibrary.ts";
 import { BUILD_MIGRATION_HEAD } from "../persistence/databaseMigrationHead.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import { SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
+import { publishServiceUpdateFence } from "../cloud/serviceUpdateFence.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import {
+  Launcher,
+  readPendingServiceUpdateState,
+  readServiceState,
+  writeServiceState,
+} from "../serviceLauncher.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -76,12 +96,22 @@ const openDb = Effect.fn("EnvironmentBackupTest.openDb")(function* (
   );
 });
 
-const snapshotHome = Effect.fn("EnvironmentBackupTest.snapshotHome")(function* (root: string) {
+const snapshotHome = Effect.fn("EnvironmentBackupTest.snapshotHome")(function* (
+  root: string,
+  options?: { readonly ignoreSecretStoreLock?: boolean },
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const digest = yield* Digest.Digest;
   if (!(yield* fs.exists(root))) return undefined;
-  const members = (yield* fs.readDirectory(root, { recursive: true })).toSorted();
+  const lockSuffix = `userdata/${SECRET_STORE_LOCK_FILENAME}`;
+  const members = (yield* fs.readDirectory(root, { recursive: true }))
+    .filter((name) => {
+      if (!options?.ignoreSecretStoreLock) return true;
+      const normalized = name.replaceAll("\\", "/");
+      return normalized !== lockSuffix && !normalized.endsWith(`/${lockSuffix}`);
+    })
+    .toSorted();
   return yield* Effect.forEach([".", ...members], (name) =>
     Effect.gen(function* () {
       const fullPath = path.join(root, name);
@@ -98,7 +128,21 @@ const snapshotHome = Effect.fn("EnvironmentBackupTest.snapshotHome")(function* (
 });
 
 const fixtureLayer = EnvironmentBackup.layer.pipe(
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(
+    Layer.mergeAll(
+      NodeServices.layer,
+      NodeCrypto.layer,
+      Layer.effect(
+        HostProcess.HomeDirectory,
+        Effect.gen(function* () {
+          return yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+            prefix: "t3-backup-home-",
+          });
+        }),
+      ).pipe(Layer.provide(NodeServices.layer)),
+      Layer.succeed(HostProcess.Environment, {}),
+    ),
+  ),
 );
 
 it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
@@ -394,7 +438,10 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           }),
         );
         assert.propertyVal(error, "reason", "occupied");
-        assert.deepEqual(yield* snapshotHome(fixture.target), before);
+        assert.deepEqual(
+          yield* snapshotHome(fixture.target, { ignoreSecretStoreLock: true }),
+          before,
+        );
       }),
   );
 
@@ -432,10 +479,10 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
       );
       assert.propertyVal(error, "reason", "occupied");
       assert.equal(yield* fs.readFileString(dbPath), "racing fixture");
-      assert.deepEqual(yield* fs.readDirectory(fixture.target, { recursive: true }), [
-        "userdata",
-        BACKUP_DATABASE,
-      ]);
+      assert.deepEqual(
+        (yield* fs.readDirectory(fixture.target, { recursive: true })).toSorted(),
+        ["userdata", `userdata/${SECRET_STORE_LOCK_FILENAME}`, BACKUP_DATABASE].toSorted(),
+      );
     }),
   );
 
@@ -713,8 +760,8 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
     }),
   );
 
-  it.effect.each(["existing", "absent"] as const)(
-    "preserves an %s target when publication fails partway through",
+  it.effect.each(["existing", "absent", "uncompensated"] as const)(
+    "keeps the correct image for an %s target after interrupted publication",
     (targetState) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -727,9 +774,14 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         yield* writeFixture(fixture.baseDir, `${library}/fixture`, "archived revision");
         const baseDir =
           targetState === "absent" ? path.join(fixture.target, "nested") : fixture.target;
-        if (targetState === "existing") {
+        const previousImage = "8dd61586-a71f-4d34-a118-8882b0da6aa1\n";
+        const targetDatabase = path.join(baseDir, BACKUP_DATABASE);
+        const imagePath = `${targetDatabase}.image-id`;
+        if (targetState !== "absent") {
           yield* writeFixture(baseDir, settings, "previous fixture");
           yield* writeFixture(baseDir, BACKUP_DATABASE, "previous database");
+          yield* writeFixture(baseDir, `${BACKUP_DATABASE}.image-id`, previousImage);
+          yield* fs.chmod(path.join(baseDir, `${BACKUP_DATABASE}.image-id`), 0o600);
           yield* fs.chmod(path.join(baseDir, "userdata"), 0o755);
         }
         const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
@@ -737,19 +789,27 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
 
         const targetLibrary = path.join(baseDir, library);
         const before = yield* snapshotHome(fixture.target);
+        let publishingImage: string | undefined;
         const fault = FileSystem.make({
           ...fs,
           rename: (from, to) =>
-            to === targetLibrary
-              ? Effect.fail(
-                  PlatformError.systemError({
-                    _tag: "PermissionDenied",
-                    module: "FileSystem",
-                    method: "rename",
-                    pathOrDescriptor: to,
-                  }),
-                )
-              : fs.rename(from, to),
+            Effect.gen(function* () {
+              if (to === targetLibrary) publishingImage = yield* fs.readFileString(imagePath);
+              if (
+                to === targetLibrary ||
+                (targetState === "uncompensated" &&
+                  to === targetDatabase &&
+                  from.includes("backup-rollback-"))
+              ) {
+                return yield* PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: to,
+                });
+              }
+              yield* fs.rename(from, to);
+            }),
         });
         const error = yield* EnvironmentBackup.EnvironmentBackup.use((service) =>
           service.restore({ ...archive, baseDir, replace: true, newIdentity: false }),
@@ -759,8 +819,32 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           Effect.flip,
         );
 
-        assert.propertyVal(error, "reason", "publish");
-        assert.deepEqual(yield* snapshotHome(fixture.target), before);
+        assert.isDefined(publishingImage);
+        assert.notEqual(publishingImage, previousImage);
+        assert.propertyVal(
+          error,
+          "reason",
+          targetState === "uncompensated" ? "rollback" : "publish",
+        );
+        if (targetState === "existing") {
+          assert.deepEqual(
+            yield* snapshotHome(fixture.target, { ignoreSecretStoreLock: true }),
+            before,
+          );
+        } else if (targetState === "uncompensated") {
+          assert.equal(yield* fs.readFileString(imagePath), publishingImage);
+          assert.isFalse(yield* fs.exists(targetDatabase));
+        } else {
+          // A failed fresh restore keeps only the checked directories and persistent secret-store.lock.
+          assert.deepEqual(
+            (yield* fs.readDirectory(fixture.target, { recursive: true })).toSorted(),
+            [
+              "nested",
+              "nested/userdata",
+              `nested/userdata/${SECRET_STORE_LOCK_FILENAME}`,
+            ].toSorted(),
+          );
+        }
       }),
   );
 
@@ -854,6 +938,943 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           "reason",
           "entry",
         );
+      }),
+  );
+
+  it.effect(
+    "live backup create coexists with shared admission and holds shared exclusion through the last streamed member with typed busy refusal",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup();
+        const sourceStateDir = path.join(fixture.baseDir, "userdata");
+        yield* writeFixture(fixture.baseDir, "userdata/settings.json", '{"ok":true}\n');
+        yield* writeFixture(fixture.baseDir, "userdata/secrets/sample.bin", "secret-bytes");
+
+        // 1. Live create coexists with a shared server/CLI layout lease and excludes secret-store.lock.
+        const sharedLease = acquireLayoutLock(sourceStateDir, {
+          mode: "shared",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        try {
+          yield* backup.create({
+            ...archive,
+            baseDir: fixture.baseDir,
+            includeAttachments: true,
+          });
+        } finally {
+          sharedLease.release();
+        }
+        assert.isFalse(isBackupMemberName(`userdata/${SECRET_STORE_LOCK_FILENAME}`));
+        const manifest = yield* backup.verify(archive);
+        assert.isFalse(
+          manifest.sha256.some(({ name }) => name === `userdata/${SECRET_STORE_LOCK_FILENAME}`),
+        );
+
+        // 2. While create streams live archive members, probe exclusive admission during each
+        //    stream read and verify the ACTUAL last streamed member observes SecretStoreLockError("busy").
+        const secondArchive = path.join(fixture.root, "second.t3backup");
+        const streamedProbes = new Map<string, unknown>();
+        const nodeFsp = NodeModule.createRequire(import.meta.url)(
+          "node:fs/promises",
+        ) as typeof NodeFSP & { open: typeof NodeFSP.open };
+        const origOpen = nodeFsp.open;
+        nodeFsp.open = async function (target: Parameters<typeof origOpen>[0], ...rest: unknown[]) {
+          const handle = await (
+            origOpen as (...args: unknown[]) => ReturnType<typeof origOpen>
+          ).call(nodeFsp, target, ...rest);
+          if (typeof target === "string" && target.startsWith(fixture.baseDir + path.sep)) {
+            const origCreateReadStream = handle.createReadStream.bind(handle);
+            handle.createReadStream = ((
+              options?: Parameters<typeof handle.createReadStream>[0],
+            ) => {
+              const stream = origCreateReadStream(options);
+              const origAsyncIterator = stream[Symbol.asyncIterator].bind(stream);
+              stream[Symbol.asyncIterator] = async function* () {
+                for await (const chunk of { [Symbol.asyncIterator]: origAsyncIterator }) {
+                  if (!streamedProbes.has(target)) {
+                    try {
+                      const lease = acquireLayoutLock(sourceStateDir, {
+                        mode: "exclusive",
+                        busyTimeoutMs: 0,
+                        createIfMissing: false,
+                      });
+                      lease.release();
+                      streamedProbes.set(target, "unexpected_acquired");
+                    } catch (error) {
+                      streamedProbes.set(target, error);
+                    }
+                  }
+                  yield chunk;
+                }
+              } as typeof origAsyncIterator;
+              return stream;
+            }) as typeof handle.createReadStream;
+          }
+          return handle;
+        } as typeof origOpen;
+        NodeModule.syncBuiltinESMExports();
+
+        yield* backup
+          .create({
+            archivePath: secondArchive,
+            passphrase: fixture.passphrase,
+            baseDir: fixture.baseDir,
+            includeAttachments: true,
+          })
+          .pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                nodeFsp.open = origOpen;
+                NodeModule.syncBuiltinESMExports();
+              }),
+            ),
+          );
+
+        const secondManifest = yield* backup.verify({
+          archivePath: secondArchive,
+          passphrase: fixture.passphrase,
+        });
+        const lastMemberName = secondManifest.sha256[secondManifest.sha256.length - 1]?.name;
+        assert.isDefined(lastMemberName);
+        const lastMemberPath = path.join(fixture.baseDir, lastMemberName!);
+        const lastProbeError = streamedProbes.get(lastMemberPath);
+        assert.instanceOf(
+          lastProbeError,
+          SecretStoreLockError,
+          `expected typed SecretStoreLockError while streaming last member ${lastMemberName}, got ${String(lastProbeError)}`,
+        );
+        assert.equal((lastProbeError as SecretStoreLockError).reason, "busy");
+
+        // After create returns, the shared lease is released so exclusive succeeds.
+        const afterCreate = acquireLayoutLock(sourceStateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: false,
+        });
+        afterCreate.release();
+      }),
+  );
+
+  it.effect(
+    "backup create refuses exclusive busy and fenced source homes without writing an archive while verify stays independent",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup();
+        const sourceStateDir = path.join(fixture.baseDir, "userdata");
+        yield* writeFixture(fixture.baseDir, "userdata/settings.json", '{"ok":true}\n');
+        const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+
+        const blockedArchive = path.join(fixture.root, "blocked.t3backup");
+        const exclusiveLease = acquireLayoutLock(sourceStateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: false,
+        });
+        try {
+          const busyErr = yield* backup
+            .create({
+              archivePath: blockedArchive,
+              passphrase: fixture.passphrase,
+              baseDir: fixture.baseDir,
+              includeAttachments: true,
+            })
+            .pipe(Effect.flip);
+          assert.equal(busyErr._tag, "SecretStoreAdmissionError");
+          assert.propertyVal(busyErr, "reason", "busy");
+          assert.isFalse(yield* fs.exists(blockedArchive));
+          assert.equal((yield* backup.verify(archive)).environmentId, fixtureIdentity);
+        } finally {
+          exclusiveLease.release();
+        }
+
+        const fencedJournalPath = path.join(sourceStateDir, "environment-restore-journal.json");
+        yield* fs.writeFileString(fencedJournalPath, '{"version":1}\n');
+        const journalErr = yield* backup
+          .create({
+            archivePath: blockedArchive,
+            passphrase: fixture.passphrase,
+            baseDir: fixture.baseDir,
+            includeAttachments: true,
+          })
+          .pipe(Effect.flip);
+        assert.equal(journalErr._tag, "SecretStoreAdmissionError");
+        assert.propertyVal(journalErr, "reason", "restore_journal");
+        assert.isFalse(yield* fs.exists(blockedArchive));
+        assert.equal((yield* backup.verify(archive)).environmentId, fixtureIdentity);
+        yield* fs.remove(fencedJournalPath);
+
+        const migratePath = path.join(sourceStateDir, SECRET_STORE_TRANSITION_DIR);
+        yield* fs.writeFileString(migratePath, "");
+        const migrateErr = yield* backup
+          .create({
+            archivePath: blockedArchive,
+            passphrase: fixture.passphrase,
+            baseDir: fixture.baseDir,
+            includeAttachments: true,
+          })
+          .pipe(Effect.flip);
+        assert.equal(migrateErr._tag, "SecretStoreAdmissionError");
+        assert.propertyVal(migrateErr, "reason", "layout_recovery");
+        yield* fs.remove(migratePath);
+      }),
+  );
+
+  it.effect(
+    "backup restore refuses fenced, settled V2, busy, and older-service targets before mutating or staging",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup();
+        yield* writeFixture(fixture.baseDir, "userdata/settings.json", '{"restored":true}\n');
+        const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+
+        // 1. Fenced target (restore journal) refuses --replace BEFORE mutating existing legacy files.
+        const fencedTarget = yield* acquireIsolatedHomeFixture("t3-backup-restore-fenced-", {
+          createStateDir: true,
+        });
+        yield* writeFixture(fencedTarget.baseDir, "userdata/settings.json", "keep-me");
+        yield* writeFixture(
+          fencedTarget.baseDir,
+          "userdata/environment-restore-journal.json",
+          '{"version":1}\n',
+        );
+        const journalErr = yield* backup
+          .restore({
+            ...archive,
+            baseDir: fencedTarget.baseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(fencedTarget.hostLayer), Effect.flip);
+        assert.equal(journalErr._tag, "SecretStoreAdmissionError");
+        assert.propertyVal(journalErr, "reason", "restore_journal");
+        assert.equal(
+          yield* fs.readFileString(path.join(fencedTarget.baseDir, "userdata/settings.json")),
+          "keep-me",
+        );
+
+        // 2. Settled V2 target refuses --replace with unsupported_layout before replacing target.
+        const v2Target = yield* acquireIsolatedHomeFixture("t3-backup-restore-v2-", {
+          createStateDir: true,
+        });
+        yield* writeFixture(v2Target.baseDir, "userdata/settings.json", "v2-keep");
+        yield* writeFixture(v2Target.baseDir, "userdata/secrets", "v2-db");
+        yield* fs.makeDirectory(path.join(v2Target.stateDir, "secrets-v2"), { recursive: true });
+        yield* writeFixture(
+          v2Target.baseDir,
+          "userdata/secret-store-layout.json",
+          JSON.stringify({ version: 1, phase: "v2" }),
+        );
+        const v2Err = yield* backup
+          .restore({ ...archive, baseDir: v2Target.baseDir, replace: true, newIdentity: false })
+          .pipe(Effect.provide(v2Target.hostLayer), Effect.flip);
+        assert.equal(v2Err._tag, "SecretStoreAdmissionError");
+        assert.propertyVal(v2Err, "reason", "unsupported_layout");
+        assert.equal(
+          yield* fs.readFileString(path.join(v2Target.baseDir, "userdata/settings.json")),
+          "v2-keep",
+        );
+
+        // 3. Busy shared layout lock refuses restore before staging or mutating target.
+        const busyTarget = yield* acquireIsolatedHomeFixture("t3-backup-restore-busy-", {
+          createStateDir: true,
+        });
+        yield* writeFixture(busyTarget.baseDir, "userdata/settings.json", "busy-keep");
+        const busyLease = acquireLayoutLock(busyTarget.stateDir, {
+          mode: "shared",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        try {
+          const busyErr = yield* backup
+            .restore({
+              ...archive,
+              baseDir: busyTarget.baseDir,
+              replace: true,
+              newIdentity: false,
+            })
+            .pipe(Effect.provide(busyTarget.hostLayer), Effect.flip);
+          assert.equal(busyErr._tag, "SecretStoreAdmissionError");
+          assert.propertyVal(busyErr, "reason", "busy");
+          assert.equal(
+            yield* fs.readFileString(path.join(busyTarget.baseDir, "userdata/settings.json")),
+            "busy-keep",
+          );
+        } finally {
+          busyLease.release();
+        }
+
+        // 4. Older enabled boot service on target refuses restore with reason "live".
+        const olderTarget = yield* acquireIsolatedHomeFixture("t3-backup-restore-older-", {
+          createStateDir: true,
+        });
+        const unitDir = path.join(olderTarget.xdgConfigHome, "systemd", "user");
+        yield* fs.makeDirectory(unitDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(unitDir, "t3code.service"),
+          `[Service]\nEnvironment=T3CODE_HOME=${olderTarget.baseDir}\n`,
+        );
+        yield* fs.makeDirectory(path.join(olderTarget.baseDir, "runtime"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(olderTarget.baseDir, "runtime", "service-state.json"),
+          JSON.stringify({ version: 1, activeVersion: "0.0.9" }),
+        );
+        const olderProcessRunner = Layer.mock(ProcessRunner.ProcessRunner)({
+          run: ({ args }) =>
+            Effect.succeed({
+              stdout: args.includes("is-enabled") ? "enabled\n" : "inactive\n",
+              stderr: "",
+              code: (args.includes("is-enabled") ? 0 : 3) as never,
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            }),
+        });
+        const olderErr = yield* EnvironmentBackup.EnvironmentBackup.use((service) =>
+          service.restore({
+            ...archive,
+            baseDir: olderTarget.baseDir,
+            replace: true,
+            newIdentity: false,
+          }),
+        ).pipe(
+          Effect.provide(
+            Layer.fresh(EnvironmentBackup.layer).pipe(
+              Layer.provideMerge(
+                Layer.mergeAll(
+                  olderTarget.hostLayer,
+                  Layer.succeed(HostProcess.Platform, "linux"),
+                  Layer.succeed(HostProcess.UserId, 501),
+                  olderProcessRunner,
+                ),
+              ),
+            ),
+          ),
+          Effect.flip,
+        );
+        assert.propertyVal(olderErr, "reason", "live");
+      }),
+  );
+
+  it.effect(
+    "backup restore excludes secret-store.lock from rollback and retries cleanly after a failed fresh restore",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup();
+        yield* writeFixture(fixture.baseDir, "userdata/settings.json", '{"restored":true}\n');
+        const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+
+        const freshTarget = yield* acquireIsolatedHomeFixture("t3-backup-restore-fresh-", {
+          createStateDir: false,
+        });
+        const failSettings = path.join(freshTarget.baseDir, "userdata/settings.json");
+        const failRenameFs = FileSystem.make({
+          ...fs,
+          rename: (from, to) =>
+            to === failSettings
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    pathOrDescriptor: to,
+                  }),
+                )
+              : fs.rename(from, to),
+        });
+        const publishErr = yield* EnvironmentBackup.EnvironmentBackup.use((service) =>
+          service.restore({
+            ...archive,
+            baseDir: freshTarget.baseDir,
+            replace: false,
+            newIdentity: false,
+          }),
+        ).pipe(
+          Effect.provide(Layer.fresh(EnvironmentBackup.layer)),
+          Effect.provideService(FileSystem.FileSystem, failRenameFs),
+          Effect.provide(freshTarget.hostLayer),
+          Effect.flip,
+        );
+        assert.propertyVal(publishErr, "reason", "publish");
+        assert.isTrue(
+          yield* fs.exists(secretStoreLockPath(freshTarget.stateDir)),
+          "failed fresh restore keeps persistent secret-store.lock attached",
+        );
+
+        // Retry WITHOUT --replace succeeds as an empty target.
+        const retryResult = yield* backup
+          .restore({
+            ...archive,
+            baseDir: freshTarget.baseDir,
+            replace: false,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(freshTarget.hostLayer));
+        assert.equal(retryResult.rollbackPath, undefined);
+        assert.equal(
+          yield* fs.readFileString(path.join(freshTarget.baseDir, "userdata/settings.json")),
+          '{"restored":true}\n',
+        );
+
+        // Subsequent --replace restore excludes secret-store.lock from rollback directory.
+        const replaceResult = yield* backup
+          .restore({
+            ...archive,
+            baseDir: freshTarget.baseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(freshTarget.hostLayer));
+        assert.isDefined(replaceResult.rollbackPath);
+        assert.isFalse(
+          yield* fs.exists(
+            path.join(replaceResult.rollbackPath!, "userdata", SECRET_STORE_LOCK_FILENAME),
+          ),
+        );
+        assert.isTrue(yield* fs.exists(secretStoreLockPath(freshTarget.stateDir)));
+      }),
+  );
+
+  it.effect.each(["userdata alias", "database alias"] as const)(
+    "preserves the restored archive canary after restarting a pending launcher through a %s",
+    (alias) =>
+      Effect.gen(function* () {
+        const source = yield* setup();
+        const target = yield* acquireIsolatedHomeFixture("t3-backup-image-binding-", {
+          createStateDir: true,
+        });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const archive = { archivePath: source.archivePath, passphrase: source.passphrase };
+        const targetDatabase = path.join(target.baseDir, BACKUP_DATABASE);
+        const launcherBase = path.join(target.fixtureRoot, "launcher-home");
+        const launcherStateDir = path.join(launcherBase, "userdata");
+        const launcherDatabase = path.join(launcherBase, BACKUP_DATABASE);
+        const statePath = path.join(launcherBase, "runtime", "service-state.json");
+        const snapshotDir = path.join(launcherBase, "runtime", "db-backup", "external-update");
+        const setCanary = (dbPath: string, value: string) =>
+          Effect.scoped(
+            openDb(dbPath).pipe(
+              Effect.map((db) => {
+                db.exec("CREATE TABLE image_canary (value TEXT)");
+                db.prepare("INSERT INTO image_canary VALUES (?)").run(value);
+              }),
+            ),
+          );
+        const canary = (dbPath: string) =>
+          Effect.scoped(
+            openDb(dbPath, true).pipe(
+              Effect.map((db) => db.prepare("SELECT value FROM image_canary").get()?.value),
+            ),
+          );
+        yield* setCanary(source.dbPath, "verified archive");
+        yield* backup.create({ ...archive, baseDir: source.baseDir, includeAttachments: false });
+        yield* setCanary(targetDatabase, "old launcher image");
+        yield* fs.makeDirectory(launcherBase);
+        if (alias === "userdata alias") {
+          yield* fs.symlink(target.stateDir, launcherStateDir);
+        } else {
+          yield* fs.makeDirectory(launcherStateDir);
+          yield* fs.symlink(targetDatabase, launcherDatabase);
+        }
+        for (const version of ["1.0.0", "1.1.0"]) {
+          const directory = path.join(launcherBase, "runtime", "versions", version);
+          const entry = path.join(directory, "t3");
+          yield* fs.makeDirectory(directory, { recursive: true });
+          yield* fs.writeFileString(path.join(directory, ".install-complete"), version);
+          yield* fs.writeFileString(
+            entry,
+            `#!${process.execPath}
+const [command, ...args] = process.argv.slice(2);
+if (command === "__service-preflight") {
+  console.log(JSON.stringify({ status: "ready", version: ${JSON.stringify(version)}, launcherProtocol: Number(args[args.indexOf("--launcher-protocol") + 1]) }));
+  process.exit(0);
+}
+process.exit(command === "serve" ? 79 : 1);
+`,
+          );
+          yield* fs.chmod(entry, 0o755);
+        }
+
+        const pending = {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          update: {
+            id: "external-update",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            dbPath: launcherDatabase,
+            status: "pending",
+          },
+        } as const;
+        yield* Effect.promise(() => writeServiceState(statePath, pending));
+        const startAndStop = () =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const parked = Promise.withResolvers<void>();
+              yield* Effect.acquireRelease(
+                Effect.sync(() =>
+                  vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+                    if (String(chunk).includes("Parking without changing the database"))
+                      parked.resolve();
+                    return true;
+                  }),
+                ),
+                (spy) => Effect.sync(() => spy.mockRestore()),
+              );
+              const launcher = new Launcher(launcherBase, pending, {
+                environment: target.childEnv({ T3CODE_HOME: launcherBase }),
+              });
+              const running = launcher.run();
+              yield* Effect.addFinalizer(() =>
+                Effect.promise(async () => {
+                  await launcher.stop("SIGTERM");
+                  await running.catch(() => undefined);
+                }),
+              );
+              yield* Effect.promise(() => Promise.race([parked.promise, running]));
+            }),
+          );
+        yield* startAndStop();
+        assert.equal(yield* canary(path.join(snapshotDir, "database")), "old launcher image");
+
+        const restore = backup
+          .restore({ ...archive, baseDir: target.baseDir, replace: true, newIdentity: false })
+          .pipe(Effect.provide(target.hostLayer));
+        const refusal = yield* restore.pipe(Effect.flip);
+        assert.propertyVal(refusal, "reason", "service_update_pending");
+        const platform = yield* HostProcess.Platform;
+        const launcherHome = hostShellWord(platform, yield* fs.realPath(launcherBase));
+        assert.include(refusal.message, "trial for update external-update (1.0.0 -> 1.1.0)");
+        assert.include(refusal.message, `t3 service status --base-dir ${launcherHome}`);
+        assert.include(refusal.message, `t3 service abandon-update --base-dir ${launcherHome}`);
+        assert.equal(yield* canary(targetDatabase), "old launcher image");
+
+        // A pre-fence launcher can leave a snapshot without reserving the physical home.
+        yield* fs.remove(path.join(target.stateDir, ".service-update-pending"));
+        const imagePath = `${targetDatabase}.image-id`;
+        const priorImage = yield* fs.readFileString(imagePath);
+        yield* fs.writeFileString(path.join(snapshotDir, ".restore-pending"), priorImage);
+        yield* backup
+          .restore({ ...archive, baseDir: target.baseDir, replace: true, newIdentity: false })
+          .pipe(Effect.provide(target.hostLayer));
+        assert.notEqual(yield* fs.readFileString(imagePath), priorImage);
+        yield* fs.remove(path.join(launcherBase, "runtime", "versions", "1.1.0"), {
+          recursive: true,
+        });
+        yield* startAndStop();
+        assert.equal(yield* canary(targetDatabase), "verified archive");
+        assert.equal(yield* canary(path.join(snapshotDir, "database")), "old launcher image");
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.deepEqual(state, pending);
+        assert.equal(
+          yield* fs.readFileString(path.join(snapshotDir, ".restore-pending")),
+          priorImage,
+        );
+        assert.isTrue(yield* fs.exists(path.join(target.stateDir, ".service-update-pending")));
+      }),
+  );
+
+  it.effect(
+    "refuses backup restore when a service update is pending or a rollback is unresolved, preserves preimages, and survives restart once resolved",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup();
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const targetFixture = yield* acquireIsolatedHomeFixture("t3-backup-pending-update-", {
+          createStateDir: false,
+        });
+        const targetBaseDir = path.join(targetFixture.fixtureRoot, "pending home");
+        const targetDatabase = path.join(targetBaseDir, BACKUP_DATABASE);
+        const backupDir = path.join(targetBaseDir, "runtime", "db-backup", "qa2-interrupted");
+        const statePath = path.join(targetBaseDir, "runtime", "service-state.json");
+        const options = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        const platform = yield* HostProcess.Platform;
+        const quotedBase = hostShellWord(platform, targetBaseDir);
+        const assertRefusal = (message: string, phase: "trial" | "rollback") => {
+          assert.include(message, `${phase} for update qa2-interrupted (1.0.0 -> 1.1.0)`);
+          assert.include(message, "before restoring here");
+          assert.include(
+            message,
+            `When the background service is installed for the launcher home, run \`t3 service restart --base-dir ${quotedBase}\``,
+          );
+          assert.include(message, `t3 service status --base-dir ${quotedBase}`);
+          if (phase === "trial") {
+            assert.include(
+              message,
+              `stop the launcher and run \`t3 service abandon-update --base-dir ${quotedBase}\``,
+            );
+          } else {
+            assert.include(message, "must finish rolling back that update");
+            assert.notInclude(message, "abandon-update");
+          }
+          assert.include(message, "separate empty base directory");
+          assert.notInclude(message, "t3 update");
+        };
+
+        const putCanary = (dbPath: string, value: string) =>
+          Effect.scoped(
+            openDb(dbPath).pipe(
+              Effect.map((db) => {
+                db.exec("CREATE TABLE IF NOT EXISTS qa2_restore_marker(value TEXT)");
+                db.exec("DELETE FROM qa2_restore_marker");
+                db.prepare("INSERT INTO qa2_restore_marker VALUES (?)").run(value);
+              }),
+            ),
+          );
+        const readCanary = (dbPath: string) =>
+          Effect.scoped(
+            openDb(dbPath, true).pipe(
+              Effect.map(
+                (db) =>
+                  (
+                    db.prepare("SELECT value FROM qa2_restore_marker").get() as
+                      | { readonly value?: string }
+                      | undefined
+                  )?.value,
+              ),
+            ),
+          );
+
+        yield* putCanary(fixture.dbPath, "from verified archive");
+        yield* backup.create({ ...options, baseDir: fixture.baseDir, includeAttachments: false });
+        yield* fs.makeDirectory(path.dirname(targetDatabase), { recursive: true });
+        yield* fs.makeDirectory(backupDir, { recursive: true });
+        yield* putCanary(targetDatabase, "old live");
+        yield* putCanary(path.join(backupDir, "database"), "old pending launcher snapshot");
+        yield* fs.writeFileString(path.join(backupDir, ".restore-pending"), "");
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+            update: {
+              id: "qa2-interrupted",
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              dbPath: targetDatabase,
+              status: "pending",
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          publishServiceUpdateFence(
+            path.dirname(targetDatabase),
+            {
+              updateId: "qa2-interrupted",
+              launcherBaseDir: targetBaseDir,
+            },
+            () => undefined,
+          ),
+        );
+
+        const rollbackErr = yield* backup
+          .restore({
+            ...options,
+            baseDir: targetBaseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(targetFixture.hostLayer), Effect.flip);
+        assertRefusal(rollbackErr.message, "rollback");
+        assert.equal(rollbackErr._tag, "EnvironmentBackupError");
+        assert.propertyVal(rollbackErr, "reason", "service_update_pending");
+        assert.equal(yield* readCanary(targetDatabase), "old live");
+        assert.equal(
+          yield* readCanary(path.join(backupDir, "database")),
+          "old pending launcher snapshot",
+        );
+        assert.isTrue(yield* fs.exists(path.join(backupDir, ".restore-pending")));
+        const stateAfterRefusal = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(stateAfterRefusal.update?.status, "pending");
+
+        const separateEmptyBaseDir = path.join(targetFixture.fixtureRoot, "separate-empty-home");
+        yield* backup
+          .restore({
+            ...options,
+            baseDir: separateEmptyBaseDir,
+            replace: false,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(targetFixture.hostLayer));
+        assert.equal(
+          yield* readCanary(path.join(separateEmptyBaseDir, BACKUP_DATABASE)),
+          "from verified archive",
+        );
+
+        yield* fs.remove(path.join(backupDir, ".restore-pending"));
+        const pendingErr = yield* backup
+          .restore({
+            ...options,
+            baseDir: targetBaseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(targetFixture.hostLayer), Effect.flip);
+        assertRefusal(pendingErr.message, "trial");
+        assert.equal(pendingErr._tag, "EnvironmentBackupError");
+        assert.propertyVal(pendingErr, "reason", "service_update_pending");
+        assert.equal(yield* readCanary(targetDatabase), "old live");
+
+        yield* fs.writeFileString(path.join(backupDir, ".restore-pending"), "");
+        const fallbackDir = path.join(targetBaseDir, "runtime", "versions", "1.0.0");
+        yield* fs.makeDirectory(fallbackDir, { recursive: true });
+        yield* fs.writeFileString(path.join(fallbackDir, ".install-complete"), "1.0.0\n");
+        const entry = path.join(fallbackDir, "t3");
+        yield* fs.writeFileString(entry, `#!${process.execPath}\nprocess.exit(79);\n`);
+        yield* fs.chmod(entry, 0o755);
+
+        const runLauncherUntilParked = (baseDir: string, launcherStatePath: string) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const parked = Promise.withResolvers<void>();
+              yield* Effect.acquireRelease(
+                Effect.sync(() =>
+                  vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+                    if (String(chunk).includes("Parking without changing the database")) {
+                      parked.resolve();
+                    }
+                    return true;
+                  }),
+                ),
+                (spy) => Effect.sync(() => spy.mockRestore()),
+              );
+              const launcher = new Launcher(
+                baseDir,
+                yield* Effect.promise(() => readServiceState(launcherStatePath)),
+              );
+              const running = launcher.run();
+              yield* Effect.addFinalizer(() =>
+                Effect.promise(async () => {
+                  await launcher.stop("SIGTERM");
+                  await running.catch(() => undefined);
+                }),
+              );
+              yield* Effect.promise(() => Promise.race([parked.promise, running]));
+            }),
+          );
+
+        yield* runLauncherUntilParked(targetBaseDir, statePath);
+        assert.equal(yield* readCanary(targetDatabase), "old live");
+        const parked = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(parked.update?.status, "pending");
+        assert.equal(
+          yield* readCanary(path.join(backupDir, "database")),
+          "old pending launcher snapshot",
+        );
+
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: parked.activeVersion,
+          }),
+        );
+        // Restart reconciles a fence left behind after the terminal selection became durable.
+        yield* runLauncherUntilParked(targetBaseDir, statePath);
+        yield* backup
+          .restore({
+            ...options,
+            baseDir: targetBaseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(targetFixture.hostLayer));
+        assert.equal(yield* readCanary(targetDatabase), "from verified archive");
+
+        yield* runLauncherUntilParked(targetBaseDir, statePath);
+        assert.equal(yield* readCanary(targetDatabase), "from verified archive");
+
+        const orphanFixture = yield* acquireIsolatedHomeFixture("t3-backup-orphan-marker-", {
+          createStateDir: true,
+        });
+        const orphanDb = path.join(orphanFixture.baseDir, BACKUP_DATABASE);
+        const orphanBackupDir = path.join(
+          orphanFixture.baseDir,
+          "runtime",
+          "db-backup",
+          "qa3-orphan",
+        );
+        const orphanStatePath = path.join(orphanFixture.baseDir, "runtime", "service-state.json");
+        const orphanVersionDir = path.join(orphanFixture.baseDir, "runtime", "versions", "1.2.0");
+        yield* fs.makeDirectory(orphanBackupDir, { recursive: true });
+        yield* fs.makeDirectory(orphanVersionDir, { recursive: true });
+        yield* putCanary(orphanDb, "old live");
+        yield* putCanary(path.join(orphanBackupDir, "database"), "stale orphan snapshot");
+        yield* fs.writeFileString(path.join(orphanBackupDir, ".restore-pending"), "");
+        yield* fs.writeFileString(path.join(orphanVersionDir, ".install-complete"), "1.2.0\n");
+        const orphanEntry = path.join(orphanVersionDir, "t3");
+        yield* fs.writeFileString(orphanEntry, `#!${process.execPath}\nprocess.exit(79);\n`);
+        yield* fs.chmod(orphanEntry, 0o755);
+        yield* Effect.promise(() =>
+          writeServiceState(orphanStatePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.2.0",
+          }),
+        );
+        yield* runLauncherUntilParked(orphanFixture.baseDir, orphanStatePath);
+        assert.equal(yield* readCanary(orphanDb), "old live");
+        assert.isTrue(yield* fs.exists(path.join(orphanBackupDir, ".restore-pending")));
+        yield* backup
+          .restore({
+            ...options,
+            baseDir: orphanFixture.baseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(orphanFixture.hostLayer));
+        assert.equal(yield* readCanary(orphanDb), "from verified archive");
+
+        const matrixFixture = yield* acquireIsolatedHomeFixture("t3-backup-pending-matrix-", {
+          createBaseDir: true,
+        });
+        const matrixRuntime = path.join(matrixFixture.baseDir, "runtime");
+        const matrixStatePath = path.join(matrixRuntime, "service-state.json");
+        const matrixBackupRoot = path.join(matrixRuntime, "db-backup");
+        const matrixBackupCopy = path.join(matrixBackupRoot, "update-id");
+        const inspectMatrix = Effect.promise(() =>
+          readPendingServiceUpdateState(matrixFixture.baseDir),
+        );
+        assert.isUndefined(yield* inspectMatrix);
+        yield* fs.makeDirectory(matrixBackupCopy, { recursive: true });
+        yield* fs.writeFileString(path.join(matrixRuntime, ".restart-pending"), "1.1.0");
+        yield* fs.writeFileString(path.join(matrixRuntime, ".service-stopping"), "");
+        yield* fs.writeFileString(path.join(matrixBackupCopy, "database"), "synthetic");
+        yield* fs.writeFileString(path.join(matrixBackupRoot, "ordinary-file"), "synthetic");
+        yield* fs.writeFileString(path.join(matrixBackupCopy, ".restore-pending"), "");
+        assert.isUndefined(yield* inspectMatrix);
+        yield* fs.writeFileString(
+          matrixStatePath,
+          JSON.stringify({ protocol: 2, activeVersion: "1.0.0" }),
+        );
+        assert.isUndefined(yield* inspectMatrix);
+        yield* fs.remove(path.join(matrixBackupCopy, ".restore-pending"));
+        for (const protocol of [3, SERVICE_LAUNCHER_PROTOCOL]) {
+          yield* fs.writeFileString(
+            matrixStatePath,
+            JSON.stringify({
+              protocol,
+              activeVersion: "1.0.0",
+              update: {
+                id: "update-id",
+                dbPath: path.join(matrixFixture.baseDir, BACKUP_DATABASE),
+                fromVersion: "1.0.0",
+                targetVersion: "1.1.0",
+                status: "pending",
+              },
+            }),
+          );
+          assert.deepEqual(yield* inspectMatrix, {
+            kind: "update_pending",
+            updateId: "update-id",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+          });
+          yield* fs.writeFileString(path.join(matrixBackupCopy, ".restore-pending"), "");
+          assert.deepEqual(yield* inspectMatrix, {
+            kind: "rollback_pending",
+            updateId: "update-id",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+          });
+          yield* fs.remove(path.join(matrixBackupCopy, ".restore-pending"));
+        }
+        yield* fs.writeFileString(
+          matrixStatePath,
+          JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+            update: {
+              id: "ordinary-file",
+              dbPath: path.join(matrixFixture.baseDir, BACKUP_DATABASE),
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              status: "pending",
+            },
+          }),
+        );
+        const enotdirState = yield* inspectMatrix;
+        const blockedMarkerPath = path.join(matrixBackupRoot, "ordinary-file", ".restore-pending");
+        assert.equal(enotdirState?.kind, "unreadable_state");
+        assert.equal(
+          enotdirState?.kind === "unreadable_state" ? enotdirState.statePath : undefined,
+          blockedMarkerPath,
+        );
+        const restoreMatrixHome = backup
+          .restore({
+            ...options,
+            baseDir: matrixFixture.baseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(matrixFixture.hostLayer));
+        yield* restoreMatrixHome;
+        assert.equal(
+          yield* readCanary(path.join(matrixFixture.baseDir, BACKUP_DATABASE)),
+          "from verified archive",
+        );
+        yield* Effect.promise(() =>
+          publishServiceUpdateFence(
+            matrixFixture.stateDir,
+            { updateId: "ordinary-file", launcherBaseDir: matrixFixture.baseDir },
+            () => undefined,
+          ),
+        );
+        const enotdirErr = yield* restoreMatrixHome.pipe(Effect.flip);
+        assert.equal(enotdirErr._tag, "EnvironmentBackupError");
+        assert.propertyVal(enotdirErr, "reason", "service_update_pending");
+        assert.include(enotdirErr.message, blockedMarkerPath);
+        assert.include(enotdirErr.message, "separate empty base directory");
+
+        yield* fs.writeFileString(matrixStatePath, "{bad-json");
+        const badJsonState = yield* inspectMatrix;
+        assert.equal(badJsonState?.kind, "unreadable_state");
+        assert.equal(
+          badJsonState?.kind === "unreadable_state" ? badJsonState.statePath : undefined,
+          matrixStatePath,
+        );
+        const badJsonErr = yield* restoreMatrixHome.pipe(Effect.flip);
+        assert.equal(badJsonErr._tag, "EnvironmentBackupError");
+        assert.propertyVal(badJsonErr, "reason", "service_update_pending");
+        assert.include(badJsonErr.message, matrixStatePath);
+        assert.include(badJsonErr.message, "separate empty base directory");
+
+        yield* Effect.promise(() =>
+          writeServiceState(matrixStatePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.1.0",
+            update: {
+              id: "another-update",
+              dbPath: path.join(matrixFixture.baseDir, BACKUP_DATABASE),
+              fromVersion: "1.1.0",
+              targetVersion: "1.2.0",
+              status: "pending",
+            },
+          }),
+        );
+        const unmatchedErr = yield* restoreMatrixHome.pipe(Effect.flip);
+        assert.propertyVal(unmatchedErr, "reason", "service_update_pending");
+        assert.include(unmatchedErr.message, "reserved this database for update ordinary-file");
+        assert.notInclude(unmatchedErr.message, "another-update");
+        assert.notInclude(unmatchedErr.message, "1.1.0 -> 1.2.0");
       }),
   );
 });

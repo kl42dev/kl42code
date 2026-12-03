@@ -18,7 +18,11 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import { renderBootServicePlist, renderBootServiceUnit } from "./cloud/bootService.ts";
-import { ServiceLauncherHostProcess } from "./cloud/serviceLauncherClient.ts";
+import {
+  ServiceLauncherHostProcess,
+  ServiceLauncherStartupContext,
+  takeServiceLauncherContext,
+} from "./cloud/serviceLauncherClient.ts";
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "./cloud/serviceProtocol.ts";
 import * as ProcessRunner from "./processRunner.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
@@ -112,6 +116,8 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
             });
       }),
   });
+  const environment = { ...input.environment };
+  const startupContext = takeServiceLauncherContext(environment);
   const result = yield* Effect.scoped(
     ServerOwnership.acquireServerOwnership(path.join(t3Home, "userdata", "server-runtime.json")),
   ).pipe(
@@ -119,7 +125,8 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
     Effect.provideService(HostProcess.Platform, input.platform),
     Effect.provideService(HostProcess.UserId, 501),
     Effect.provideService(HostProcess.HomeDirectory, root),
-    Effect.provideService(HostProcess.Environment, input.environment ?? {}),
+    Effect.provideService(HostProcess.Environment, environment),
+    Effect.provideService(ServiceLauncherStartupContext, startupContext),
     Effect.provideService(ServiceLauncherHostProcess, {
       connected: input.connected ?? false,
       send: () => false,
@@ -129,7 +136,13 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
     Effect.result,
   );
   assert.includeMembers(
-    ["launchctl print", "launchctl print-disabled", "systemctl is-active", "systemctl is-enabled"],
+    [
+      "busctl get-property",
+      "launchctl print",
+      "launchctl print-disabled",
+      "systemctl is-active",
+      "systemctl is-enabled",
+    ],
     probes,
   );
   return { result, t3Home };

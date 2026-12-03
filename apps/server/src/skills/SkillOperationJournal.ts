@@ -22,12 +22,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import { ensureProtectedDirectory } from "../auth/protectedDirectory.ts";
 import * as ServerConfig from "../config.ts";
 
 const schemaVersion = 1;
@@ -219,7 +219,7 @@ type Refused<A> = Effect.Effect<A, SkillOperationJournalRefused>;
 const sha256 = (bytes: Uint8Array) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 const refuse = (reason: SkillOperationRefusalReason, cause?: unknown) =>
   new SkillOperationJournalRefused(cause === undefined ? { reason } : { reason, cause });
-const undoError = (cause: PlatformError.PlatformError) => refuse("undo-unavailable", cause);
+const undoError = (cause: unknown) => refuse("undo-unavailable", cause);
 const planError = (cause: Schema.SchemaError) => refuse("invalid-plan", cause);
 
 // Pure codec helpers run inside their calling journal operation's span.
@@ -481,6 +481,7 @@ const make = Effect.gen(function* () {
     yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const directory = directoryFor(opId);
+        yield* ensureProtectedDirectory(path.join(stateDir, "library", "undo"));
         yield* fs.makeDirectory(undoRoot, { recursive: true, mode: 0o700 });
         yield* fs.makeDirectory(directory, { mode: 0o700 });
         yield* restore(

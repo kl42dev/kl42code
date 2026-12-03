@@ -67,6 +67,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   const order: string[] = [];
   const urls: string[] = [];
   const preflightProtocols: Array<string | undefined> = [];
+  const preflightStateDirectories: Array<string | undefined> = [];
   const runner = ProcessRunner.ProcessRunner.of({
     run: (input) =>
       Effect.gen(function* () {
@@ -99,6 +100,27 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
             stderrInvalidUtf8: false,
           };
         }
+        if (
+          input.args[0] === "secrets-store" ||
+          input.args.includes("--secret-store-capabilities")
+        ) {
+          return {
+            stdout:
+              input.args[0] === "secrets-store"
+                ? '{"secretStoreReadVersions":[1]}'
+                : JSON.stringify({
+                    secretStoreGuard: 1,
+                    executablePath: yield* fs.realPath(input.command).pipe(Effect.orDie),
+                  }),
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(0),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          };
+        }
         if (options.preflightStarted) yield* Deferred.succeed(options.preflightStarted, undefined);
         if (options.preflightDuration !== undefined) {
           // Like the real runner, fail once the caller's timeout elapses.
@@ -118,6 +140,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
         // Like a release, report back the launcher protocol the server named.
         const named = input.args[input.args.indexOf("--launcher-protocol") + 1];
         preflightProtocols.push(named);
+        preflightStateDirectories.push(input.args[input.args.indexOf("--state-dir") + 1]);
         const result =
           options.preflight === "blocked"
             ? { status: "blocked", version: "1.1.0", reason: "local update required" }
@@ -173,7 +196,15 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
       ),
     ),
   );
-  return { selfUpdate, order, urls, baseDir, preflightProtocols };
+  return {
+    selfUpdate,
+    order,
+    urls,
+    baseDir,
+    preflightProtocols,
+    preflightStateDirectories,
+    stateDir: config.stateDir,
+  };
 });
 
 it.layer(NodeServices.layer)("server self update", (it) => {
@@ -221,23 +252,36 @@ it.layer(NodeServices.layer)("server self update", (it) => {
   );
 
   // regression: #34502 a remote update never replaces the launcher, so it can be older than the server
-  it.effect("names its launcher's protocol to the staged preflight, not its own", () =>
-    Effect.gen(function* () {
-      const { selfUpdate, preflightProtocols, baseDir } = yield* makeHarness({
-        launcherProtocol: 3,
-      });
-      yield* TestClock.setTime(5_000);
-      expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
-      expect(preflightProtocols).toEqual(["3"]);
-      // That launcher holds no lock between its servers; SSH launches wait on this marker instead.
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      expect(
-        JSON.parse(
-          yield* fs.readFileString(path.join(baseDir, "runtime", "desktop-update-in-progress")),
-        ),
-      ).toEqual({ startedAt: 5_000, expiresAt: 65_000 });
-    }),
+  it.effect.each(["ordinary home", "database-only alias"] as const)(
+    "names the installed launcher protocol and physical state directory for a %s",
+    (location) =>
+      Effect.gen(function* () {
+        const { selfUpdate, preflightProtocols, preflightStateDirectories, stateDir, baseDir } =
+          yield* makeHarness({
+            launcherProtocol: 3,
+          });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const physicalStateDir =
+          location === "ordinary home" ? stateDir : path.join(baseDir, "physical");
+        if (location === "database-only alias") {
+          yield* fs.makeDirectory(stateDir, { recursive: true });
+          yield* fs.makeDirectory(physicalStateDir, { recursive: true });
+          const physicalDatabase = path.join(physicalStateDir, "database.sqlite");
+          yield* fs.writeFileString(physicalDatabase, "");
+          yield* fs.symlink(physicalDatabase, path.join(stateDir, "statev2.sqlite"));
+        }
+        yield* TestClock.setTime(5_000);
+        expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
+        expect(preflightProtocols).toEqual(["3"]);
+        expect(preflightStateDirectories).toEqual([yield* fs.realPath(physicalStateDir)]);
+        // That launcher holds no lock between its servers; SSH launches wait on this marker instead.
+        expect(
+          JSON.parse(
+            yield* fs.readFileString(path.join(baseDir, "runtime", "desktop-update-in-progress")),
+          ),
+        ).toEqual({ startedAt: 5_000, expiresAt: 65_000 });
+      }),
   );
 
   // regression: #5181 make remote updates rollback-safe

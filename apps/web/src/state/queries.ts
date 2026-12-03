@@ -458,6 +458,7 @@ export function useProjectContentSearch(
     hasQuery,
     truncated: result.data?.truncated ?? false,
     invalidRegex: target.useRegex && result.data?.regexFallbackError !== undefined,
+    unavailableReason: result.data?.unavailableReason ?? null,
   };
 }
 

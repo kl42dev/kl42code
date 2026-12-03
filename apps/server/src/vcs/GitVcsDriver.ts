@@ -42,6 +42,9 @@ import {
 import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import { makeServerInternalPathGuardForConfig } from "../auth/serverInternalPaths.ts";
+import * as ServerConfig from "../config.ts";
+import { nativeRealPath } from "../workspace/resolvedPaths.ts";
 import {
   makeGitVcsDriverCore,
   PATCH_RENDER_PREFIX_ARGS,
@@ -673,6 +676,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const vcsProcess = yield* VcsProcess.VcsProcess;
   const random = yield* SecureRandom.SecureRandom;
   const hostPlatform = yield* HostProcess.Platform;
+  const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const internalPathGuard = Option.isSome(serverConfigOption)
+    ? yield* makeServerInternalPathGuardForConfig(serverConfigOption.value)
+    : undefined;
   // Returns stdout, or null when there is no work tree. A non-repository exits 128 like a broken
   // one, so only Git's message (pinned to the C locale) or a missing cwd tells them apart.
   const probeWorkTree = Effect.fn("GitVcsDriver.probeWorkTree")(function* (
@@ -1201,12 +1208,54 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const checkpoints: VcsDriver.VcsCheckpointOps = {
     captureCheckpoint: Effect.fn("GitVcsDriver.checkpoints.captureCheckpoint")(function* (input) {
       const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
-      // git add rejects a pathspec naming an ignored folder, and skips that folder anyway.
-      const exclusionPathspecs = excludedPathspecs(
-        input.excludePaths === undefined || input.excludePaths.length === 0
+      const canonicalCwd =
+        internalPathGuard === undefined
           ? undefined
-          : yield* filterIgnoredPaths(input.cwd, input.excludePaths),
-      );
+          : yield* nativeRealPath(input.cwd).pipe(
+              Effect.orElseSucceed(() => path.resolve(input.cwd)),
+            );
+      const protectedSubpaths =
+        canonicalCwd === undefined ? [] : internalPathGuard!.protectedSubpathsWithin(canonicalCwd);
+      const rawProtectedGlobs =
+        canonicalCwd === undefined
+          ? []
+          : internalPathGuard!
+              .gitExcludePathspecsWithin(canonicalCwd)
+              .filter((spec) => spec.startsWith(":(glob,exclude)"));
+      const globDirProbe = (spec: string): string | null => {
+        const pattern = spec.slice(":(glob,exclude)".length);
+        const slashIndex = pattern.lastIndexOf("/");
+        return slashIndex === -1 ? null : `${pattern.slice(0, slashIndex)}/`;
+      };
+      const globDirProbes = [
+        ...new Set(
+          rawProtectedGlobs.flatMap((spec) => {
+            const dir = globDirProbe(spec);
+            return dir === null ? [] : [dir];
+          }),
+        ),
+      ];
+      const unignoredGlobDirs =
+        globDirProbes.length === 0
+          ? new Set<string>()
+          : new Set(yield* filterIgnoredPaths(input.cwd, globDirProbes));
+      const protectedGlobs = rawProtectedGlobs.filter((spec) => {
+        const dir = globDirProbe(spec);
+        return dir === null || unignoredGlobDirs.has(dir);
+      });
+      const combinedExcludePaths =
+        protectedSubpaths.length === 0
+          ? input.excludePaths
+          : [...(input.excludePaths ?? []), ...protectedSubpaths];
+      // git add rejects a pathspec naming an ignored folder, and skips that folder anyway.
+      const exclusionPathspecs = [
+        ...excludedPathspecs(
+          combinedExcludePaths === undefined || combinedExcludePaths.length === 0
+            ? undefined
+            : yield* filterIgnoredPaths(input.cwd, combinedExcludePaths),
+        ),
+        ...protectedGlobs,
+      ];
       // Scratch split-index writes can expire sharedindex files still used by the real index.
       const indexConfig = [
         "-c",

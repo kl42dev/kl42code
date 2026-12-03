@@ -16,13 +16,17 @@ import * as Schema from "effect/Schema";
 
 import {
   BOOT_SERVICE_LAUNCHD_LABEL,
-  BOOT_SERVICE_PLIST_FILE,
   BOOT_SERVICE_UNIT_FILE,
+  StoppedBootService,
   bootServiceBaseDirOf,
+  resolveInstalledBootServiceUnitPath,
+  withLinuxUserManagerEnv,
 } from "./cloud/bootService.ts";
-import { ServiceLauncherHostProcess } from "./cloud/serviceLauncherClient.ts";
 import {
-  SERVICE_LAUNCHER_CONTEXT_ENV,
+  ServiceLauncherHostProcess,
+  ServiceLauncherStartupContext,
+} from "./cloud/serviceLauncherClient.ts";
+import {
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
   compareExactServiceVersions,
@@ -107,7 +111,7 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
   function* (stateDir: string) {
     if (
       (yield* ServiceLauncherHostProcess).connected &&
-      (yield* HostProcess.Environment)[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined
+      (yield* ServiceLauncherStartupContext) !== undefined
     ) {
       return undefined;
     }
@@ -116,19 +120,40 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
     if (platform !== "linux" && (platform !== "darwin" || uid === undefined)) return undefined;
 
     const homeDir = yield* HostProcess.HomeDirectory;
+    const env = yield* HostProcess.Environment;
     const fs = yield* FileSystem.FileSystem;
-    const runner = yield* ProcessRunner.ProcessRunner;
-    const unitPath =
-      platform === "darwin"
-        ? NodePath.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE)
-        : NodePath.join(homeDir, ".config", "systemd", "user", BOOT_SERVICE_UNIT_FILE);
+    const rawRunner = yield* ProcessRunner.ProcessRunner;
+    const runner = withLinuxUserManagerEnv(rawRunner, {
+      platform,
+      uid,
+      xdgRuntimeDir: env.XDG_RUNTIME_DIR ?? "",
+      rootUnderSudo: uid === 0 && (env.SUDO_USER ?? "") !== "",
+    });
+    const unitPath = yield* resolveInstalledBootServiceUnitPath({
+      path: NodePath,
+      platform,
+      homeDir,
+      uid,
+      env,
+      runner,
+    });
+    if (unitPath === undefined) return undefined;
     const baseDir = bootServiceBaseDirOf(yield* fs.readFileString(unitPath));
+    const canonicalStateDir = yield* fs.realPath(stateDir);
     if (
       baseDir === undefined ||
-      (yield* fs.realPath(NodePath.join(baseDir, "userdata"))) !== (yield* fs.realPath(stateDir))
+      (yield* fs.realPath(NodePath.join(baseDir, "userdata"))) !== canonicalStateDir
     ) {
       return undefined;
     }
+    const stoppedWitness = yield* Effect.serviceOption(StoppedBootService);
+    const canonicalUnitPath = yield* fs
+      .realPath(unitPath)
+      .pipe(Effect.orElseSucceed(() => NodePath.resolve(unitPath)));
+    const matchesStoppedWitness =
+      Option.isSome(stoppedWitness) &&
+      stoppedWitness.value.canonicalStateDir === canonicalStateDir &&
+      stoppedWitness.value.canonicalUnitPath === canonicalUnitPath;
     const runtimeDir = NodePath.join(baseDir, "runtime");
     const version = serviceStateActiveVersion(
       yield* fs.readFileString(NodePath.join(runtimeDir, SERVICE_STATE_FILE)),
@@ -141,6 +166,7 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
       loaded =
         (yield* run("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`])).code === 0;
       if (!loaded) {
+        if (matchesStoppedWitness) return undefined;
         const disabled = yield* run("launchctl", ["print-disabled", `gui/${uid}`]);
         // Older macOS versions print `true` instead of `disabled`.
         if (
@@ -155,6 +181,7 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
       // A unit waiting out its Restart= delay is activating, with exit code 3.
       loaded = active.code === 0 || (active.code === 3 && active.stdout.trim() === "activating");
       if (!loaded) {
+        if (matchesStoppedWitness) return undefined;
         const enabled = yield* run("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]);
         if (enabled.code !== 0 || enabled.stdout.trim() !== "enabled") return undefined;
       }
@@ -255,10 +282,30 @@ const openOwnershipLock = (
     catch: (cause) => ownershipLockError(stateDir, cause),
   });
 
+const checkPreLockOwners = Effect.fn("checkPreLockOwners")(function* (
+  statePath: string,
+  stateDir: string,
+) {
+  const previous = yield* readPersistedServerRuntimeState(statePath).pipe(
+    Effect.orElseSucceed(() => Option.none<PersistedServerRuntimeState>()),
+  );
+  if (
+    Option.isSome(previous) &&
+    previous.value.ownerId === undefined &&
+    (yield* legacyOwnerIsLive(previous.value))
+  ) {
+    return yield* new ServerAlreadyRunningError({ stateDir });
+  }
+  const olderServiceHome = yield* olderBootServiceHome(stateDir);
+  if (olderServiceHome !== undefined) {
+    return yield* new OlderBootServiceError({ baseDir: olderServiceHome });
+  }
+});
+
 /** Hold only the ownership lock until the scope closes, without claiming the runtime state. */
 export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(function* (
   statePath: string,
-  options?: { readonly fileMode: number; readonly removeNewLockOnFailure?: boolean },
+  options?: { readonly fileMode?: number | undefined; readonly removeNewLockOnFailure?: boolean },
 ) {
   const stateDir = NodePath.dirname(statePath);
   const lockPath = ownershipLockPath(stateDir);
@@ -279,6 +326,20 @@ export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(func
         }).pipe(Effect.catch(() => Effect.logWarning("Could not remove the unused restore lock.")));
       }).pipe(Effect.ensuring(Effect.sync(() => db.close()))),
   );
+});
+
+/**
+ * Hold the ownership lock for maintenance (reclaim, doctor repair, backup restore)
+ * without claiming or publishing server runtime state. Still checks pre-lock owners
+ * and older boot services.
+ */
+export const acquireMaintenanceOwnership = Effect.fn("acquireMaintenanceOwnership")(function* (
+  statePath: string,
+  options?: { readonly fileMode?: number | undefined; readonly removeNewLockOnFailure?: boolean },
+) {
+  const stateDir = NodePath.dirname(statePath);
+  yield* holdServerOwnershipLock(statePath, options);
+  yield* checkPreLockOwners(statePath, stateDir);
 });
 
 /** Hold an exclusive lock on the state directory until the scope closes. */
@@ -303,20 +364,7 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
     ),
   );
 
-  const previous = yield* readPersistedServerRuntimeState(statePath).pipe(
-    Effect.orElseSucceed(() => Option.none<PersistedServerRuntimeState>()),
-  );
-  if (
-    Option.isSome(previous) &&
-    previous.value.ownerId === undefined &&
-    (yield* legacyOwnerIsLive(previous.value))
-  ) {
-    return yield* new ServerAlreadyRunningError({ stateDir });
-  }
-  const olderServiceHome = yield* olderBootServiceHome(stateDir);
-  if (olderServiceHome !== undefined) {
-    return yield* new OlderBootServiceError({ baseDir: olderServiceHome });
-  }
+  yield* checkPreLockOwners(statePath, stateDir);
 
   yield* Effect.gen(function* () {
     let lost = lock.replacedDuringAcquire;

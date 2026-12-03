@@ -68,9 +68,11 @@ import {
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
 } from "../git/remoteRefs.ts";
-import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import { openMediaFile, readMediaFileBytes } from "../assets/MediaFile.ts";
+import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+import { nativeRealPath } from "../workspace/resolvedPaths.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 /** T3's record of the branch, named as on the host, that a branch was cut from. */
@@ -1071,7 +1073,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
-  const isServerInternalPath = yield* makeIsServerInternalPath;
+  const internalPathGuard = yield* makeServerInternalPathGuard;
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
   const hostPlatform = yield* HostProcess.Platform;
@@ -3121,16 +3123,119 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return pathspecFromFileSupported;
   });
 
+  const toTopLevelExcludePathspec = (spec: string): string => {
+    if (spec.startsWith(":(exclude,literal)")) {
+      return `:(top,exclude,literal)${spec.slice(":(exclude,literal)".length)}`;
+    }
+    if (spec.startsWith(":(glob,exclude)")) {
+      return `:(top,glob,exclude)${spec.slice(":(glob,exclude)".length)}`;
+    }
+    return spec;
+  };
+
+  const protectedCommitExcludesForWorkTree = Effect.fn(
+    "GitVcsDriver.protectedCommitExcludesForWorkTree",
+  )(function* (cwd: string, knownTopLevel?: string) {
+    const rawTopLevel =
+      knownTopLevel ??
+      (yield* runGitStdout("GitVcsDriver.protectedExcludes.topLevel", cwd, [
+        "rev-parse",
+        "--show-toplevel",
+      ]).pipe(
+        Effect.map((stdout) => stdout.trim()),
+        Effect.orElseSucceed(() => cwd),
+      ));
+    const workTreeRoot = rawTopLevel.length > 0 ? rawTopLevel : cwd;
+    const canonicalTop = yield* nativeRealPath(workTreeRoot).pipe(
+      Effect.orElseSucceed(() => path.resolve(workTreeRoot)),
+    );
+    const rawExcludes = internalPathGuard.gitExcludePathspecsWithin(canonicalTop);
+    if (rawExcludes.length === 0) {
+      return {
+        canonicalTop,
+        diffExcludes: [] as ReadonlyArray<string>,
+        addExcludes: [] as ReadonlyArray<string>,
+      };
+    }
+    const diffExcludes = rawExcludes.map(toTopLevelExcludePathspec);
+    const protectedSubpaths = internalPathGuard.protectedSubpathsWithin(canonicalTop);
+    const globSpecs = rawExcludes.filter((spec) => spec.startsWith(":(glob,exclude)"));
+    const globDirProbe = (spec: string): string | null => {
+      const pattern = spec.slice(":(glob,exclude)".length);
+      const slashIndex = pattern.lastIndexOf("/");
+      return slashIndex === -1 ? null : `${pattern.slice(0, slashIndex)}/`;
+    };
+    const ignoreProbes = [
+      ...new Set([
+        ...protectedSubpaths,
+        ...globSpecs.flatMap((spec) => {
+          const dir = globDirProbe(spec);
+          return dir === null ? [] : [dir];
+        }),
+      ]),
+    ];
+    const ignoredProbes = new Set<string>();
+    if (ignoreProbes.length > 0) {
+      // git add rejects pathspecs matching an ignored folder, and skips that folder anyway.
+      const checked = yield* executeGit(
+        "GitVcsDriver.protectedExcludes.checkIgnore",
+        workTreeRoot,
+        ["check-ignore", "--no-index", "-z", "--stdin"],
+        {
+          stdin: `${ignoreProbes.join("\0")}\0`,
+          allowNonZeroExit: true,
+          maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
+        },
+      ).pipe(Effect.orElseSucceed(() => undefined));
+      if (checked?.exitCode === 0) {
+        for (const ignored of splitNullSeparatedGitStdoutPaths(checked)) {
+          ignoredProbes.add(ignored);
+        }
+      }
+    }
+    const addExcludes = [
+      ...protectedSubpaths
+        .filter((subpath) => !ignoredProbes.has(subpath))
+        .map((subpath) => `:(top,exclude,literal)${subpath}`),
+      ...globSpecs
+        .filter((spec) => {
+          const dir = globDirProbe(spec);
+          return dir === null || !ignoredProbes.has(dir);
+        })
+        .map(toTopLevelExcludePathspec),
+    ];
+    return { canonicalTop, diffExcludes, addExcludes };
+  });
+
   const stageCommitChanges = Effect.fnUntraced(function* (
     cwd: string,
     filePaths?: readonly string[],
     env?: NodeJS.ProcessEnv,
+    precomputedExcludes?: {
+      readonly canonicalTop: string;
+      readonly diffExcludes: ReadonlyArray<string>;
+      readonly addExcludes: ReadonlyArray<string>;
+    },
   ) {
     const config = env
       ? ["-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never"]
       : [];
+    const protectedExcludes =
+      precomputedExcludes ?? (yield* protectedCommitExcludesForWorkTree(cwd));
+    const effectiveFilePaths =
+      filePaths && filePaths.length > 0 && protectedExcludes.diffExcludes.length > 0
+        ? filePaths.filter(
+            (file) =>
+              !internalPathGuard.isProtectedCanonicalPath(
+                path.resolve(protectedExcludes.canonicalTop, file),
+              ),
+          )
+        : filePaths;
     let preserveUnselectedConflicts = false;
     if (filePaths && filePaths.length > 0) {
+      if (effectiveFilePaths === undefined || effectiveFilePaths.length === 0) {
+        return undefined;
+      }
       if (env) {
         const head = yield* executeGit(
           "GitVcsDriver.prepareCommitContext.head",
@@ -3206,7 +3311,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             detail: `Cannot commit selected files during a ${operation}. Commit all files to finish the ${operation}.`,
           });
         }
-        const selectedFiles = new Set(filePaths);
+        const selectedFiles = new Set(effectiveFilePaths);
         const unmergedPaths = yield* runGitStdoutWithOptions(
           "GitVcsDriver.commit.unmergedPaths",
           cwd,
@@ -3222,17 +3327,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
       }
       // Status paths are repository-relative, while cwd can be a subdirectory.
-      const pathspecs = filePaths.map((file) => `:(top,literal)${file}`);
+      const pathspecs = effectiveFilePaths.map((file) => `:(top,literal)${file}`);
+      const addPathspecs =
+        protectedExcludes.addExcludes.length === 0
+          ? pathspecs
+          : [...pathspecs, ...protectedExcludes.addExcludes];
       const fromStdin = yield* supportsPathspecFromFile(cwd);
       yield* runGit(
         "GitVcsDriver.commit.addSelected",
         cwd,
         fromStdin
           ? [...config, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]
-          : [...config, "add", "-A", "--", ...pathspecs],
+          : [...config, "add", "-A", "--", ...addPathspecs],
         {
           ...(env ? { env } : {}),
-          ...(fromStdin ? { stdin: pathspecs.map((pathspec) => `${pathspec}\0`).join("") } : {}),
+          ...(fromStdin ? { stdin: addPathspecs.map((pathspec) => `${pathspec}\0`).join("") } : {}),
         },
       );
     } else {
@@ -3331,12 +3440,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       yield* runGit(
         "GitVcsDriver.commit.addAll",
         cwd,
-        [...config, "add", "-A"],
+        protectedExcludes.addExcludes.length === 0
+          ? [...config, "add", "-A"]
+          : [...config, "add", "-A", "--", ":(top)", ...protectedExcludes.addExcludes],
         env ? { env } : {},
       );
     }
-    return preserveUnselectedConflicts && filePaths
-      ? filePaths.map((file) => `:(top,literal)${file}`)
+    return preserveUnselectedConflicts && effectiveFilePaths
+      ? [
+          ...effectiveFilePaths.map((file) => `:(top,literal)${file}`),
+          ...protectedExcludes.addExcludes,
+        ]
       : undefined;
   });
 
@@ -3344,14 +3458,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     Effect.fn("prepareCommitContext")(function* (cwd, filePaths, options) {
       return yield* Effect.scoped(
         Effect.gen(function* () {
-          const [indexValue = "", objectsValue = ""] = (yield* runGitStdout(
+          const [indexValue = "", objectsValue = "", topLevelValue = ""] = (yield* runGitStdout(
             "GitVcsDriver.prepareCommitContext.gitPaths",
             cwd,
-            ["rev-parse", "--git-path", "index", "--git-path", "objects"],
+            ["rev-parse", "--git-path", "index", "--git-path", "objects", "--show-toplevel"],
           )).split("\n");
           // Git's relative paths use the physical cwd, even when the project uses a symlink.
-          const physicalCwd = yield* fileSystem.realPath(cwd);
+          const physicalCwd = yield* nativeRealPath(cwd);
           const indexPath = path.resolve(physicalCwd, indexValue.trim());
+          const protectedExcludes = yield* protectedCommitExcludesForWorkTree(
+            cwd,
+            topLevelValue.trim() || undefined,
+          );
           const directory = yield* fileSystem.makeTempDirectoryScoped({
             prefix: "t3code-commit-index-",
           });
@@ -3399,13 +3517,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               { env },
             );
           }
-          yield* stageCommitChanges(cwd, filePaths, env);
+          yield* stageCommitChanges(cwd, filePaths, env, protectedExcludes);
+          const diffExcludeArgs =
+            protectedExcludes.diffExcludes.length === 0
+              ? []
+              : ["--", ":(top)", ...protectedExcludes.diffExcludes];
 
           const stagedSummary = yield* runGitStdoutWithOptions(
             "GitVcsDriver.prepareCommitContext.stagedSummary",
             cwd,
             // cwd can be a subdirectory; diff.relative would hide changes outside it.
-            ["-c", "diff.relative=false", "diff", "--cached", "--name-status"],
+            ["-c", "diff.relative=false", "diff", "--cached", "--name-status", ...diffExcludeArgs],
             { env, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
           ).pipe(Effect.map((stdout) => stdout.trim()));
           if (stagedSummary.length === 0) {
@@ -3436,6 +3558,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "--cached",
               "--patch",
               "--minimal",
+              ...diffExcludeArgs,
             ],
             {
               env,
@@ -4291,10 +4414,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     onlyPath: string | undefined,
     allowPartial: boolean,
     knownIndexPath?: string,
+    protectedExcludes: ReadonlyArray<string> = [],
   ) {
     // Only the untracked path itself in the pathspec: a rename's tracked previous path needs its
     // real index entry.
     const isolated = onlyPath !== undefined && pathArgs.length === 1;
+    const lsFilesPathArgs =
+      protectedExcludes.length === 0
+        ? pathArgs
+        : pathArgs.length === 0
+          ? [".", ...protectedExcludes]
+          : [...pathArgs, ...protectedExcludes];
     const listUntracked = (withTree: boolean) =>
       executeGit(
         "GitVcsDriver.review.listUntracked",
@@ -4306,7 +4436,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...(withTree ? ["--with-tree=HEAD"] : []),
           "-z",
           "--",
-          ...pathArgs,
+          ...lsFilesPathArgs,
         ],
         { maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES, allowNonZeroExit: withTree },
       );
@@ -4364,10 +4494,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     pathArgs: ReadonlyArray<string>,
     onlyPath?: string,
+    protectedExcludes: ReadonlyArray<string> = [],
   ) =>
-    prepareUntrackedReviewIndexOrReason(cwd, pathArgs, onlyPath, true).pipe(
-      Effect.map((result) => ("unavailable" in result ? null : result)),
-    );
+    prepareUntrackedReviewIndexOrReason(
+      cwd,
+      pathArgs,
+      onlyPath,
+      true,
+      undefined,
+      protectedExcludes,
+    ).pipe(Effect.map((result) => ("unavailable" in result ? null : result)));
 
   const resolveReviewMergeBase = Effect.fn("resolveReviewMergeBase")(function* (
     cwd: string,
@@ -4855,6 +4991,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ...REVIEW_DIFF_ARGS,
       ...(input.ignoreWhitespace ? ["--ignore-all-space"] : []),
     ];
+    const canonicalCwd = yield* nativeRealPath(cwd).pipe(
+      Effect.orElseSucceed(() => path.resolve(cwd)),
+    );
+    const protectedExcludes = internalPathGuard.gitExcludePathspecsWithin(canonicalCwd);
+    const effectivePathArgs =
+      protectedExcludes.length === 0
+        ? pathArgs
+        : pathArgs.length === 0
+          ? [".", ...protectedExcludes]
+          : [...pathArgs, ...protectedExcludes];
     const readStats = Effect.fn("GitVcsDriver.getReviewDiffPreview.stat")(function* (
       ref: string,
       env?: NodeJS.ProcessEnv,
@@ -4863,7 +5009,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const result = yield* executeGit(
         "GitVcsDriver.getReviewDiffPreview.stat",
         cwd,
-        [...args, ref, "--", ...pathArgs],
+        [...args, ref, "--", ...effectivePathArgs],
         { allowNonZeroExit: true, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES, env },
       );
       if (result.exitCode === 0) return { ref, files: parseReviewNumstat(result.stdout) };
@@ -4872,7 +5018,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const stdout = yield* runGitStdoutWithOptions(
           "GitVcsDriver.getReviewDiffPreview.unbornStat",
           cwd,
-          [...args, emptyTree, "--", ...pathArgs],
+          [...args, emptyTree, "--", ...effectivePathArgs],
           { maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES, env },
         );
         return { ref: emptyTree, files: parseReviewNumstat(stdout) };
@@ -4915,7 +5061,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const patch = yield* executeGit(
         "GitVcsDriver.getReviewDiffPreview.patch",
         cwd,
-        [...diffArgs, "--patch", stat.ref, "--", ...pathArgs],
+        [...diffArgs, "--patch", stat.ref, "--", ...effectivePathArgs],
         { maxOutputBytes: patchLimit, appendTruncationMarker: true, env },
       );
       return { ...patch, files: stat.files };
@@ -4924,7 +5070,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const untracked =
         input.trackedOnly || indexed
           ? { env: undefined, omitted: false }
-          : yield* prepareUntrackedReviewIndex(cwd, pathArgs, input.file?.path);
+          : yield* prepareUntrackedReviewIndex(cwd, pathArgs, input.file?.path, protectedExcludes);
       // Untracked files left out make the file list partial, so the bounded patch is sent instead.
       const complete = untracked !== null && !untracked.omitted;
       // With no untracked files to add, the tracked read already is the complete diff.
@@ -5076,8 +5222,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
 
     const [realRepositoryRoot, realTarget] = yield* Effect.all([
-      fileSystem.realPath(repositoryRoot),
-      fileSystem.realPath(requestedPath),
+      nativeRealPath(repositoryRoot),
+      nativeRealPath(requestedPath),
     ]).pipe(
       Effect.mapError((cause) =>
         fileError("fs.realPath", `Could not resolve diff file '${input.newPath}'.`, cause),
@@ -5089,34 +5235,35 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         `Diff file '${input.newPath}' resolves outside the review workspace.`,
       );
     }
-    if (yield* isServerInternalPath(realTarget)) {
+    if (internalPathGuard.isProtectedCanonicalPath(realTarget)) {
       return yield* fileError("fs.realPath", `Diff file '${input.newPath}' is not available.`);
     }
 
-    const info = yield* fileSystem
-      .stat(realTarget)
-      .pipe(
-        Effect.mapError((cause) =>
-          fileError("fs.stat", `Could not inspect diff file '${input.newPath}'.`, cause),
-        ),
-      );
-    if (info.type !== "File") {
-      return yield* fileError("fs.stat", `Diff path '${input.newPath}' is not a file.`);
-    }
-    if (info.size > BigInt(REVIEW_DIFF_FILE_MAX_OUTPUT_BYTES)) {
-      return yield* fileError(
-        "fs.stat",
-        `Diff file '${input.newPath}' exceeds the 1 MB expansion limit.`,
-      );
-    }
-
-    const bytes = yield* fileSystem
-      .readFile(realTarget)
-      .pipe(
-        Effect.mapError((cause) =>
-          fileError("fs.readFile", `Could not read diff file '${input.newPath}'.`, cause),
-        ),
-      );
+    const bytes = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const opened = yield* openMediaFile(realTarget, {
+          guard: internalPathGuard,
+        }).pipe(
+          Effect.mapError((cause) =>
+            fileError("fs.open", `Could not open diff file '${input.newPath}'.`, cause),
+          ),
+        );
+        if (opened === null) {
+          return yield* fileError("fs.open", `Diff file '${input.newPath}' is not available.`);
+        }
+        if (opened.info.size > BigInt(REVIEW_DIFF_FILE_MAX_OUTPUT_BYTES)) {
+          return yield* fileError(
+            "fs.stat",
+            `Diff file '${input.newPath}' exceeds the 1 MB expansion limit.`,
+          );
+        }
+        return yield* readMediaFileBytes(realTarget, opened, Number(opened.info.size)).pipe(
+          Effect.mapError((cause) =>
+            fileError("fs.readFile", `Could not read diff file '${input.newPath}'.`, cause),
+          ),
+        );
+      }),
+    );
     if (bytes.includes(0)) {
       return yield* fileError("fs.readFile", `Cannot expand binary file '${input.newPath}'.`);
     }

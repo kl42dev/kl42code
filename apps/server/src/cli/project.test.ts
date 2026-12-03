@@ -17,20 +17,33 @@ import {
   type ProjectId,
 } from "@t3tools/contracts";
 import * as NetService from "@t3tools/shared/Net";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as References from "effect/References";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { Command } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
+import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
+import {
+  acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
+} from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { cli } from "../binCli.ts";
+import { makeProjectCliRuntimeLayer } from "./project.ts";
 import * as ServerConfig from "../config.ts";
+import { migrationManifest, runMigrations } from "../persistence/Migrations.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -52,6 +65,25 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
 const runCli = (args: ReadonlyArray<string>) =>
   Command.runWith(cli, { version: "0.0.0" })(args).pipe(Effect.provide(layerCliRuntime));
+
+const makeRefusedFetch = (): typeof globalThis.fetch => () =>
+  Promise.reject(
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+    }),
+  );
+
+const makeDropPostFetch =
+  (onPost: () => void): typeof globalThis.fetch =>
+  async (_input, init) => {
+    if (init?.method === "POST") {
+      onPost();
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+      });
+    }
+    return Response.json({ projects: [], updatedAt: "2026-01-01T00:00:00.000Z" });
+  };
 
 const makeConfig = (baseDir: string) =>
   Effect.gen(function* () {
@@ -166,6 +198,17 @@ it.effect.each(["snapshot", "mutation"] as const)(
       const baseDir = NodePath.join(root, "state");
       const workspaceRoot = NodePath.join(root, "workspace");
       yield* fs.makeDirectory(workspaceRoot);
+      const stateDir = NodePath.join(baseDir, "userdata");
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA journal_mode = WAL;`;
+        yield* runMigrations();
+      }).pipe(
+        Effect.provide(
+          NodeSqliteClient.layer({ filename: NodePath.join(stateDir, "statev2.sqlite") }),
+        ),
+      );
       yield* persistServerRuntimeState({
         path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
         state: yield* makePersistedServerRuntimeState({
@@ -583,6 +626,250 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         );
         assert.isTrue(NodeFS.existsSync(workspaceRoot));
       }),
+    );
+
+    it.effect(
+      "falls back locally with pending migration after live scope release, refuses fallback on unanswered send, and refuses fenced homes",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+
+          // 1. Stopped fallback (ECONNREFUSED) closes live shared scope before claiming local ownership
+          //    and succeeds even when DB needs pending migration.
+          const fallbackFixture = yield* acquireIsolatedHomeFixture("t3-project-fallback-", {
+            createStateDir: true,
+          });
+          const workspaceRoot = NodePath.join(fallbackFixture.fixtureRoot, "workspace");
+          yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+          const fallbackDb = NodePath.join(fallbackFixture.stateDir, "statev2.sqlite");
+          const pendingId = migrationManifest.at(-2)![0];
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA journal_mode = WAL;`;
+            yield* runMigrations({ toMigrationInclusive: pendingId });
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: fallbackDb })));
+          yield* persistServerRuntimeState({
+            path: NodePath.join(fallbackFixture.stateDir, "server-runtime.json"),
+            state: {
+              ...(yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port: 3_773,
+              })),
+              ownerId: "dead-owner",
+            },
+          });
+          const unreachableFetch = makeRefusedFetch();
+          yield* runCli([
+            "project",
+            "add",
+            workspaceRoot,
+            "--title",
+            "FallbackMigrated",
+            "--base-dir",
+            fallbackFixture.baseDir,
+          ]).pipe(
+            Effect.provide(fallbackFixture.hostLayer),
+            Effect.provideService(FetchHttpClient.Fetch, unreachableFetch),
+          );
+          assert.equal(
+            (yield* readProjects(fallbackFixture.baseDir)).projects[0]?.title,
+            "FallbackMigrated",
+          );
+          // Exclusive lock succeeds after fallback finishes (all scopes released).
+          const lockAfterFallback = acquireLayoutLock(fallbackFixture.stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: false,
+          });
+          lockAfterFallback.release();
+
+          // 2. Uncertain connected send (socket drop after connect) fails with RunningServerNoReplyError
+          //    and NEVER falls back to local mutation.
+          const uncertainFixture = yield* acquireIsolatedHomeFixture("t3-project-uncertain-", {
+            createStateDir: true,
+          });
+          const uncertainWorkspace = NodePath.join(uncertainFixture.fixtureRoot, "workspace");
+          yield* fs.makeDirectory(uncertainWorkspace, { recursive: true });
+          const uncertainDb = NodePath.join(uncertainFixture.stateDir, "statev2.sqlite");
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA journal_mode = WAL;`;
+            yield* runMigrations();
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: uncertainDb })));
+          yield* persistServerRuntimeState({
+            path: NodePath.join(uncertainFixture.stateDir, "server-runtime.json"),
+            state: {
+              ...(yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port: 3_773,
+              })),
+              ownerId: "live-owner",
+            },
+          });
+          let postSeen = false;
+          const dropAfterConnect = makeDropPostFetch(() => {
+            postSeen = true;
+          });
+          const noReplyErr = yield* runCli([
+            "project",
+            "add",
+            uncertainWorkspace,
+            "--title",
+            "ShouldNotFallback",
+            "--base-dir",
+            uncertainFixture.baseDir,
+          ]).pipe(
+            Effect.provide(uncertainFixture.hostLayer),
+            Effect.provideService(FetchHttpClient.Fetch, dropAfterConnect),
+            Effect.flip,
+          );
+          assert.isTrue(postSeen);
+          assert.isTrue(Predicate.isTagged(noReplyErr, "RunningServerNoReplyError"));
+          assert.deepEqual((yield* readProjects(uncertainFixture.baseDir)).projects, []);
+
+          // 3. Fenced home refuses project mutation before touching DB.
+          const fencedFixture = yield* acquireIsolatedHomeFixture("t3-project-fenced-", {
+            createStateDir: true,
+          });
+          const fencedWorkspace = NodePath.join(fencedFixture.fixtureRoot, "workspace");
+          yield* fs.makeDirectory(fencedWorkspace, { recursive: true });
+          yield* fs.writeFileString(
+            NodePath.join(fencedFixture.stateDir, "environment-restore-journal.json"),
+            '{"version":1}\n',
+          );
+          const fencedErr = yield* runCli([
+            "project",
+            "add",
+            fencedWorkspace,
+            "--base-dir",
+            fencedFixture.baseDir,
+          ]).pipe(Effect.provide(fencedFixture.hostLayer), Effect.flip);
+          assert.isTrue(Predicate.isTagged(fencedErr, "SecretStoreAdmissionError"));
+          assert.isFalse(yield* fs.exists(NodePath.join(fencedFixture.stateDir, "statev2.sqlite")));
+          yield* fs.remove(
+            NodePath.join(fencedFixture.stateDir, "environment-restore-journal.json"),
+          );
+          const updateRecord = NodePath.join(fencedFixture.stateDir, ".service-update-pending");
+          yield* fs.writeFileString(
+            updateRecord,
+            JSON.stringify({
+              updateId: "pending-update",
+              launcherBaseDir: fencedFixture.baseDir,
+            }),
+          );
+          const addProject = runCli([
+            "project",
+            "add",
+            fencedWorkspace,
+            "--base-dir",
+            fencedFixture.baseDir,
+          ]).pipe(Effect.provide(fencedFixture.hostLayer));
+          assert.propertyVal(
+            yield* addProject.pipe(Effect.flip),
+            "reason",
+            "service_update_pending",
+          );
+          assert.isFalse(yield* fs.exists(NodePath.join(fencedFixture.stateDir, "statev2.sqlite")));
+          yield* fs.remove(updateRecord);
+          yield* addProject;
+          assert.equal((yield* readProjects(fencedFixture.baseDir)).projects.length, 1);
+        }),
+    );
+
+    it.effect(
+      "assembles local project storage once through Sqlite.layerOwnedCliStorage requiring an inherited layout lease",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+
+          const unleasedFixture = yield* acquireIsolatedHomeFixture("t3-project-unleased-", {
+            createStateDir: true,
+          });
+          const unleasedConfig = yield* makeIsolatedServerConfig(unleasedFixture);
+          const unleasedLayer = makeProjectCliRuntimeLayer(RuntimeLayer.layerProjectService).pipe(
+            Layer.provide(ServerConfig.layer(unleasedConfig)),
+            Layer.provide(Layer.succeed(References.MinimumLogLevel, unleasedConfig.logLevel)),
+          ) as unknown as Layer.Layer<
+            ProjectService.ProjectService,
+            Error,
+            FileSystem.FileSystem | NodeServices.NodeServices
+          >;
+          const unleasedExit = yield* Effect.scoped(
+            Effect.void.pipe(Effect.provide(unleasedLayer)),
+          ).pipe(Effect.exit);
+          assert.isTrue(
+            Exit.isFailure(unleasedExit),
+            "project CLI runtime layer must require an inherited SecretStoreLayoutLease through Sqlite.layerOwnedCliStorage",
+          );
+          assert.isFalse(yield* fs.exists(secretStoreLockPath(unleasedFixture.stateDir)));
+          assert.isFalse(yield* fs.exists(unleasedConfig.secretsDir));
+
+          const corruptFixture = yield* acquireIsolatedHomeFixture("t3-project-corrupt-db-", {
+            createStateDir: true,
+          });
+          const corruptConfig = yield* makeIsolatedServerConfig(corruptFixture);
+          yield* fs.writeFileString(corruptConfig.dbPath, "not a sqlite database");
+          const corruptExit = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+                baseDir: corruptConfig.baseDir,
+                stateDir: corruptConfig.stateDir,
+                mode: "shared",
+                busyTimeoutMs: 0,
+                createIfMissing: true,
+              });
+              return yield* Effect.void.pipe(
+                Effect.provide(
+                  makeProjectCliRuntimeLayer(RuntimeLayer.layerProjectService).pipe(
+                    Layer.provide(
+                      Layer.succeed(SecretStoreAdmission.SecretStoreLayoutLease, lease),
+                    ),
+                    Layer.provide(ServerConfig.layer(corruptConfig)),
+                    Layer.provide(
+                      Layer.succeed(References.MinimumLogLevel, corruptConfig.logLevel),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          ).pipe(Effect.exit);
+          assert.isTrue(Exit.isFailure(corruptExit));
+          assert.isFalse(yield* fs.exists(corruptConfig.secretsDir));
+
+          const healthyFixture = yield* acquireIsolatedHomeFixture("t3-project-owned-storage-", {
+            createStateDir: true,
+          });
+          const healthyConfig = yield* makeIsolatedServerConfig(healthyFixture);
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+                baseDir: healthyConfig.baseDir,
+                stateDir: healthyConfig.stateDir,
+                mode: "shared",
+                busyTimeoutMs: 0,
+                createIfMissing: true,
+              });
+              return yield* Effect.gen(function* () {
+                const projects = yield* ProjectService.ProjectService;
+                const store = yield* ServerSecretStore.ServerSecretStore;
+                assert.deepEqual((yield* projects.snapshot).projects, []);
+                assert.isTrue(Option.isNone(yield* store.get("absent-key")));
+              }).pipe(
+                Effect.provide(
+                  makeProjectCliRuntimeLayer(RuntimeLayer.layerProjectService).pipe(
+                    Layer.provide(
+                      Layer.succeed(SecretStoreAdmission.SecretStoreLayoutLease, lease),
+                    ),
+                    Layer.provide(ServerConfig.layer(healthyConfig)),
+                    Layer.provide(
+                      Layer.succeed(References.MinimumLogLevel, healthyConfig.logLevel),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          );
+        }),
     );
   },
 );

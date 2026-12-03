@@ -66,6 +66,10 @@
     "./piDurableHost": {
       "types": "./src/piDurableHost.ts",
       "import": "./src/piDurableHost.ts"
+    },
+    "./unambiguousJson": {
+      "types": "./src/unambiguousJson.ts",
+      "import": "./src/unambiguousJson.ts"
     }
   },
   "scripts": {

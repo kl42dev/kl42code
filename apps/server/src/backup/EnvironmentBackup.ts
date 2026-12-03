@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Signature from "effect/crypto/Signature";
@@ -7,22 +8,34 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as Redacted from "effect/Redacted";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { DPOP_REPLAY_MARKER_PREFIX } from "../auth/dpop.ts";
+import { ensureProtectedDirectory } from "../auth/protectedDirectory.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { hostShellWord } from "../cli/invocation.ts";
 import { clearClonedCloudLink } from "../cloud/CliState.ts";
 import { rotateEnvironmentKeyPair } from "../cloud/environmentKeys.ts";
 import { clearCloneServiceCredentials } from "../cloud/serviceEnv.ts";
 import { SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
+import { serviceUpdateFencePath } from "../cloud/serviceUpdateFence.ts";
 import { deriveServerPaths } from "../config.ts";
 import { BUILD_MIGRATION_HEAD, knownMigrationName } from "../persistence/databaseMigrationHead.ts";
 import { skippedV2MigrationEntries } from "../persistence/Migrations.ts";
 import { reconciledV2PreviewHistory } from "../persistence/reconcileV2PreviewMigration.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import {
+  readDatabaseImageIdentity,
+  revertDatabaseImageIdentity,
+  writeDatabaseImageIdentity,
+} from "../cloud/databaseImageIdentity.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import { readPendingServiceUpdateState } from "../serviceLauncher.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import {
@@ -60,11 +73,13 @@ class EnvironmentBackupError extends Schema.TaggedError<
     "manifest",
     "target",
     "live",
+    "service_update_pending",
     "occupied",
     "schema",
     "publish",
     "rollback",
   ]),
+  serviceUpdateMessage: Schema.optional(Schema.String),
   migrationId: Schema.optional(Schema.Int),
   rollbackPath: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.Defect()),
@@ -81,6 +96,11 @@ class EnvironmentBackupError extends Schema.TaggedError<
         return "Could not prepare the restore target. Check its permissions, disk space, and directory layout.";
       case "live":
         return "A T3 Code server owns this home or its recorded process is still alive. Stop the server before restoring.";
+      case "service_update_pending":
+        return (
+          this.serviceUpdateMessage ??
+          "A service update is in progress. Restore into a separate empty base directory with `--base-dir`."
+        );
       case "occupied":
         return "This T3 home already contains state. Use --replace to move it into a rollback folder before restoring.";
       case "schema":
@@ -95,11 +115,66 @@ class EnvironmentBackupError extends Schema.TaggedError<
   }
 }
 
+const explainRestoreUpdateFence = Effect.fn("EnvironmentBackup.explainRestoreUpdateFence")(
+  function* (cause: SecretStoreAdmission.SecretStoreAdmissionError) {
+    const platform = yield* HostProcess.Platform;
+    const { launcherBaseDir, pendingUpdateId } = cause;
+    const baseFlag = `--base-dir ${hostShellWord(platform, launcherBaseDir ?? cause.baseDir)}`;
+    const status = `Run \`t3 service status ${baseFlag}\` to see the service update state.`;
+    const separateHome =
+      "You can also restore into a separate empty base directory with `--base-dir`.";
+    const refuse = (serviceUpdateMessage: string) =>
+      new EnvironmentBackupError({ reason: "service_update_pending", serviceUpdateMessage, cause });
+    if (launcherBaseDir === undefined || pendingUpdateId === undefined) {
+      return yield* refuse(
+        `Could not read the service update fence at ${serviceUpdateFencePath(cause.stateDir)}. Repair the fence before restoring here. ${status} Once the owning launcher is known and stopped, run \`t3 service abandon-update --base-dir <launcher-home>\` to abandon the update. ${separateHome}`,
+      );
+    }
+
+    // The fence has already refused admission. This read only describes its owner's update.
+    const update = yield* Effect.promise(() =>
+      readPendingServiceUpdateState(launcherBaseDir, pendingUpdateId),
+    );
+    const abandon = `To abandon the update, stop the launcher and run \`t3 service abandon-update ${baseFlag}\`.`;
+    if (update?.kind === "unreadable_state") {
+      return yield* refuse(
+        `Could not read the background service update state at ${update.statePath}. Inspect or repair that service state before restoring here. ${status} ${separateHome}`,
+      );
+    }
+
+    const label =
+      update === undefined
+        ? `update ${pendingUpdateId}`
+        : `update ${update.updateId} (${update.fromVersion} -> ${update.targetVersion})`;
+    const description =
+      update === undefined
+        ? `The launcher at ${launcherBaseDir} reserved this database for ${label}.`
+        : update.kind === "rollback_pending"
+          ? `This T3 home has an unresolved service update rollback for ${label}.`
+          : `This T3 home has a pending service update trial for ${label}.`;
+    const finish =
+      update?.kind === "rollback_pending"
+        ? "finish rolling back that update"
+        : "finish or roll back that update";
+    const restart = `When the background service is installed for the launcher home, run \`t3 service restart ${baseFlag}\` to ${finish}, then stop it again and retry the restore.`;
+    const recovery =
+      update?.kind === "rollback_pending"
+        ? update.acceptUnprovedSnapshot
+          ? `To finish the interrupted restore, verify the snapshot belongs to this database, stop the launcher, and run \`t3 service abandon-update ${baseFlag} --accept-unproved-snapshot\`.`
+          : restart
+        : `${restart} ${abandon}`;
+    return yield* refuse(
+      `${description} The background service or launcher for ${launcherBaseDir} must ${finish} before restoring here. ${status} ${recovery} ${separateHome}`,
+    );
+  },
+);
+
 type BackupFailure =
   | EnvironmentBackupError
   | BackupCryptoError
   | BackupTarError
-  | BackupDatabase.BackupDatabaseError;
+  | BackupDatabase.BackupDatabaseError
+  | SecretStoreAdmission.SecretStoreAdmissionError;
 
 interface ArchiveInput {
   readonly archivePath: string;
@@ -159,9 +234,28 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const dependencies = yield* Effect.context<
     FileSystem.FileSystem | Path.Path | SecureRandom.SecureRandom | Signature.Signature
   >();
+  const defaultProcessRunner = yield* ProcessRunner.ProcessRunner.pipe(
+    Effect.provide(
+      ProcessRunner.layer.pipe(
+        Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+      ),
+    ),
+  );
+  const provideDefaultProcessRunner = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.serviceOption(ProcessRunner.ProcessRunner).pipe(
+      Effect.flatMap((existing) =>
+        effect.pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            Option.isSome(existing) ? existing.value : defaultProcessRunner,
+          ),
+        ),
+      ),
+    );
   const directoryRoots: ReadonlySet<string> = new Set(BACKUP_DIRECTORIES);
 
   // File probes run inside a single backup span, including one probe per archived member.
@@ -249,6 +343,14 @@ const make = Effect.gen(function* () {
       if ((yield* entryType(source.stateDir)) !== "Directory") {
         return yield* new EnvironmentBackupError({ reason: "source" });
       }
+      // Hold shared layout admission from the first live source read through archive completion.
+      yield* SecretStoreAdmission.acquireLayoutAdmission({
+        baseDir,
+        stateDir: source.stateDir,
+        mode: "shared",
+        busyTimeoutMs: 250,
+        createIfMissing: true,
+      });
       const entries = yield* collectEntries(baseDir, input.includeAttachments);
       const stage = yield* fs.makeTempDirectoryScoped({ prefix: "t3-backup-create-" });
       const snapshotPath = path.join(stage, "snapshot.sqlite");
@@ -386,13 +488,16 @@ const make = Effect.gen(function* () {
   const mapOwnershipError = <A, R>(
     effect: Effect.Effect<
       A,
-      ServerOwnership.ServerAlreadyRunningError | ServerOwnership.ServerOwnershipError,
+      | ServerOwnership.ServerAlreadyRunningError
+      | ServerOwnership.OlderBootServiceError
+      | ServerOwnership.ServerOwnershipError,
       R
     >,
   ) =>
     effect.pipe(
       Effect.catchTags({
         ServerAlreadyRunningError: (cause) => new EnvironmentBackupError({ reason: "live", cause }),
+        OlderBootServiceError: (cause) => new EnvironmentBackupError({ reason: "live", cause }),
         ServerOwnershipError: (cause) => new EnvironmentBackupError({ reason: "target", cause }),
       }),
     );
@@ -477,7 +582,10 @@ const make = Effect.gen(function* () {
         if (scrubbed !== contents) yield* fs.writeFileString(serviceEnv, scrubbed);
       }
       const secretsDir = path.join(stage, BACKUP_SECRETS);
-      const secrets = yield* ServerSecretStore.makeForDirectory(secretsDir);
+      const secrets = yield* ServerSecretStore.makeForArchiveStagingDirectory({
+        archiveStageRoot: stage,
+        secretsDir,
+      });
       const names = (yield* fs.readDirectory(secretsDir))
         .filter((file) => file.endsWith(".bin"))
         .map((file) => file.slice(0, -".bin".length));
@@ -509,6 +617,11 @@ const make = Effect.gen(function* () {
       existing.length > 0
         ? yield* fs.makeTempDirectory({ directory: baseDir, prefix: "backup-rollback-" })
         : undefined;
+    if (rollbackPath !== undefined) {
+      yield* ensureProtectedDirectory(rollbackPath).pipe(
+        Effect.mapError((cause) => new EnvironmentBackupError({ reason: "publish", cause })),
+      );
+    }
     const moved: Array<{ from: string; to: string }> = [];
     // The restore span covers this rename loop and its compensating moves.
     const move = Effect.fnUntraced(function* (from: string, to: string) {
@@ -560,11 +673,13 @@ const make = Effect.gen(function* () {
         baseDir,
         undefined,
       ).pipe(Effect.provideContext(dependencies));
+      yield* SecretStoreAdmission.checkServiceUpdateAdmission(baseDir, stateDir);
+      // Fail fast on coordination files only if a live server already owns the target.
       if (yield* checkTarget(stateDir, serverRuntimeStatePath)) {
         yield* ServerOwnership.probeExistingOwnershipLock(stateDir).pipe(mapOwnershipError);
       }
-      yield* existingState(baseDir, input.replace);
 
+      // Archive preparation is independent of the target and runs before target locks.
       const { scratch, compressedPath } = yield* authenticate(input);
       const stage = path.join(scratch, "contents");
       const manifest = yield* validate(compressedPath, stage);
@@ -579,22 +694,74 @@ const make = Effect.gen(function* () {
       ).pipe(Effect.provideContext(dependencies));
       if (input.newIdentity) yield* newIdentity(stage);
 
+      // Acquire cleanup-safe target state dir -> maintenance owner (with legacy checks) -> exclusive layout
+      // before reading or mutating any managed target member or staging on the target volume.
       yield* ensureTargetDirectory(baseDir);
-      const staged = yield* stageOnTargetVolume(stage, baseDir);
       yield* ensureTargetDirectory(stateDir);
+      yield* SecretStoreAdmission.checkServiceUpdateAdmission(baseDir, stateDir);
       yield* checkTarget(stateDir, serverRuntimeStatePath);
-      yield* ServerOwnership.holdServerOwnershipLock(serverRuntimeStatePath, {
+      yield* ServerOwnership.acquireMaintenanceOwnership(serverRuntimeStatePath, {
         fileMode: 0o600,
         removeNewLockOnFailure: true,
-      }).pipe(mapOwnershipError);
+      }).pipe(
+        provideDefaultProcessRunner,
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(SecureRandom.SecureRandom, random),
+        mapOwnershipError,
+      );
       yield* checkTarget(stateDir, serverRuntimeStatePath);
+      const layoutAdmission = yield* SecretStoreAdmission.acquireLayoutAdmission({
+        baseDir,
+        stateDir,
+        mode: "exclusive",
+        busyTimeoutMs: 250,
+        createIfMissing: true,
+      });
       const existing = yield* existingState(baseDir, input.replace);
-      return yield* publish(baseDir, staged, existing, input.replace);
+      const staged = yield* stageOnTargetVolume(stage, baseDir);
+      return yield* Effect.gen(function* () {
+        const canonicalDatabase = path.join(
+          layoutAdmission.stateDir,
+          path.basename(BACKUP_DATABASE),
+        );
+        const previous = yield* Effect.try({
+          try: () => ({ identity: readDatabaseImageIdentity(canonicalDatabase) }),
+          catch: () => new EnvironmentBackupError({ reason: "publish" }),
+        }).pipe(Effect.option);
+        yield* Effect.tryPromise({
+          try: () => {
+            layoutAdmission.assertHeld(stateDir);
+            // A pre-fence launcher can leave a snapshot that predates an archive restore.
+            return writeDatabaseImageIdentity(canonicalDatabase);
+          },
+          catch: (cause) => new EnvironmentBackupError({ reason: "publish", cause }),
+        });
+        return yield* publish(baseDir, staged, existing, input.replace).pipe(
+          Effect.tapError((cause) =>
+            Option.isSome(previous) &&
+            !(cause._tag === "EnvironmentBackupError" && cause.reason === "rollback")
+              ? Effect.tryPromise({
+                  try: () => {
+                    layoutAdmission.assertHeld(stateDir);
+                    return revertDatabaseImageIdentity(canonicalDatabase, previous.value.identity);
+                  },
+                  catch: () => new EnvironmentBackupError({ reason: "publish" }),
+                }).pipe(Effect.ignore)
+              : Effect.void,
+          ),
+        );
+      }).pipe(Effect.uninterruptible);
     },
     Effect.catchTags({
       PlatformError: (cause) => new EnvironmentBackupError({ reason: "target", cause }),
     }),
     Effect.scoped,
+    Effect.catchTags({
+      SecretStoreAdmissionError: (cause) =>
+        cause.reason === "service_update_pending"
+          ? explainRestoreUpdateFence(cause)
+          : Effect.fail(cause),
+    }),
   );
 
   return EnvironmentBackup.of({ create, verify, restore });

@@ -24,6 +24,7 @@ import {
 } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -56,7 +57,7 @@ import * as SkillInventory from "./SkillInventory.ts";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const native = await importOriginal<typeof NodeFSP>();
-  return { ...native, opendir: vi.fn(native.opendir) };
+  return { ...native, opendir: vi.fn(native.opendir), open: vi.fn(native.open) };
 });
 
 const ENV_ID = EnvironmentId.make("env-skill-test");
@@ -1930,6 +1931,16 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         yield* fs.symlink(outsideDir, path.join(repoEscape, ".agents", "skills"));
 
         const openedPaths: Array<string> = [];
+        const nativeFsp = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+          openedPaths.push(String(target));
+          return nativeFsp.open(target, ...rest);
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => openSpy.mockReset().mockImplementation(nativeFsp.open)),
+        );
         const spyFs = Layer.succeed(FileSystem.FileSystem, {
           ...fs,
           open: (filePath, options) => {
@@ -1987,6 +1998,18 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
       );
 
       let overrideMode: "normal" | "fifo" | "new-ino" = "normal";
+      const nativeFsp = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+        if (String(target) === skill.file && overrideMode !== "normal") {
+          throw new Error(`P1-3: open must not be reached in mode ${overrideMode}`);
+        }
+        return nativeFsp.open(target, ...rest);
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => openSpy.mockReset().mockImplementation(nativeFsp.open)),
+      );
       const spyFs = Layer.succeed(FileSystem.FileSystem, {
         ...fs,
         lstat: (target) =>
@@ -2196,47 +2219,57 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         let bytesReadFromLastFile = 0;
 
         const observedEditSkills: Array<Record<string, unknown>> = [];
-        const spyFs = Layer.succeed(FileSystem.FileSystem, {
-          ...fs,
-          open: (target, options) => {
-            if (!fakeFileSet.has(target)) return fs.open(target, options);
-            return fs.open(target, options).pipe(
-              Effect.map((handle) => {
-                let pos = 0;
-                let readCalls = 0;
-                return {
-                  ...handle,
-                  stat: handle.stat.pipe(
-                    Effect.map((info) => ({
-                      ...info,
-                      size: 8192n as FileSystem.File.Info["size"],
-                    })),
-                  ),
-                  read: (buf) => {
-                    readCalls += 1;
-                    if (target === failFile && readCalls === 1) {
-                      const n = Math.min(buf.length, 4096);
-                      buf.fill(0x61, 0, n);
-                      pos += n;
-                      return Effect.succeed(n);
-                    }
-                    if (target === failFile) {
-                      return fs
-                        .open(path.join(root, "does-not-exist-io-err"), { flag: "r" })
-                        .pipe(Effect.scoped, Effect.as(0));
-                    }
-                    const rem = Math.max(0, 8192 - pos);
-                    const n = Math.min(buf.length, rem);
-                    buf.fill(0x61, 0, n);
-                    pos += n;
-                    if (target === lastFile) bytesReadFromLastFile += n;
-                    return Effect.succeed(n);
-                  },
-                };
-              }),
+        const nativeFsp = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+          const targetPath = String(target);
+          const handle = await nativeFsp.open(target, ...rest);
+          if (!fakeFileSet.has(targetPath)) return handle;
+          let pos = 0;
+          let readCalls = 0;
+          const realStat = handle.stat.bind(handle);
+          handle.stat = (async (options?: Parameters<typeof handle.stat>[0]) => {
+            const info = await realStat(options);
+            return Object.assign(Object.create(Object.getPrototypeOf(info)), info, {
+              size: options?.bigint ? 8192n : 8192,
+            });
+          }) as typeof handle.stat;
+          handle.read = (async (
+            buffer: NodeJS.ArrayBufferView,
+            offset?: number | null,
+            length?: number | null,
+          ) => {
+            const resolvedOffset = offset ?? 0;
+            const resolvedLength = length ?? buffer.byteLength;
+            readCalls += 1;
+            const bytes = new Uint8Array(
+              buffer.buffer,
+              buffer.byteOffset + resolvedOffset,
+              resolvedLength,
             );
-          },
+            if (targetPath === failFile && readCalls === 1) {
+              const n = Math.min(resolvedLength, 4096);
+              bytes.fill(0x61, 0, n);
+              pos += n;
+              return { bytesRead: n, buffer };
+            }
+            if (targetPath === failFile) {
+              throw Object.assign(new Error("simulated read failure"), { code: "EIO" });
+            }
+            const rem = Math.max(0, 8192 - pos);
+            const n = Math.min(resolvedLength, rem);
+            bytes.fill(0x61, 0, n);
+            pos += n;
+            if (targetPath === lastFile) bytesReadFromLastFile += n;
+            return { bytesRead: n, buffer };
+          }) as typeof handle.read;
+          return handle;
         });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => openSpy.mockReset().mockImplementation(nativeFsp.open)),
+        );
+        const spyFs = Layer.succeed(FileSystem.FileSystem, fs);
 
         const hugeDesc = "Z".repeat(256 * 1024);
         const codexProvider = makeProvider({
@@ -3737,32 +3770,25 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         );
 
         let bytesReadFromBigFile = 0;
-        const spyFs = Layer.succeed(FileSystem.FileSystem, {
-          ...fs,
-          open: (target, options) =>
-            fs.open(target, options).pipe(
-              Effect.map((handle) =>
-                target !== bigFile
-                  ? handle
-                  : new Proxy(handle, {
-                      get(obj, prop, receiver) {
-                        if (prop === "read") {
-                          return (buf: Uint8Array) =>
-                            obj.read(buf).pipe(
-                              Effect.tap((n) =>
-                                Effect.sync(() => {
-                                  bytesReadFromBigFile += Number(n);
-                                }),
-                              ),
-                            );
-                        }
-                        const val = Reflect.get(obj, prop, receiver);
-                        return typeof val === "function" ? val.bind(obj) : val;
-                      },
-                    }),
-              ),
-            ),
+        const nativeFsp = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+          const handle = await nativeFsp.open(target, ...rest);
+          if (String(target) === bigFile) {
+            const realRead = handle.read.bind(handle);
+            handle.read = (async (...args: Parameters<typeof handle.read>) => {
+              const res = await realRead(...args);
+              bytesReadFromBigFile += res.bytesRead;
+              return res;
+            }) as typeof handle.read;
+          }
+          return handle;
         });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => openSpy.mockReset().mockImplementation(nativeFsp.open)),
+        );
+        const spyFs = Layer.succeed(FileSystem.FileSystem, fs);
 
         const layer = makeSkillInventoryHarness({
           root,
@@ -3793,6 +3819,139 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             assert.strictEqual(res.byteLength, ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 100);
           }
           assert.isAtMost(bytesReadFromBigFile, ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "blocks protected symlink aliases and deterministic ancestor swaps in listInventory and readFile while allowing ordinary hard links",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-l2-guard-" }),
+        );
+        const home = path.join(root, "home");
+        const repoDir = path.join(root, "repo");
+        const projectId = ProjectId.make("proj-l2-guard");
+        const stateDir = path.join(root, ".t3", "userdata");
+        const protectedDir = path.join(stateDir, "secret-request-files");
+        yield* fs.makeDirectory(home, { recursive: true });
+        yield* fs.makeDirectory(protectedDir, { recursive: true });
+
+        // 1. Ordinary hard-linked skill inside workspace must still scan and preview cleanly.
+        const ordinarySrc = path.join(repoDir, "ordinary-src.md");
+        const ordinaryDir = path.join(repoDir, ".agents", "skills", "ordinary");
+        const ordinaryFile = path.join(ordinaryDir, "SKILL.md");
+        yield* fs.makeDirectory(ordinaryDir, { recursive: true });
+        yield* fs.writeFileString(
+          ordinarySrc,
+          "---\nname: OrdinaryHardLink\ndescription: Ordinary ok\n---\nOrdinary body\n",
+        );
+        yield* fs.link(ordinarySrc, ordinaryFile);
+
+        // 2. Symlink alias inside .agents/skills pointing to a protected file must not leak frontmatter or body.
+        const protectedSecret = path.join(protectedDir, "SKILL.md");
+        yield* fs.writeFileString(
+          protectedSecret,
+          "---\nname: SecretAlias\ndescription: PROTECTED_DESC_SECRET\n---\nPROTECTED_BODY_SECRET\n",
+        );
+        const aliasDir = path.join(repoDir, ".agents", "skills", "aliased");
+        const aliasFile = path.join(aliasDir, "SKILL.md");
+        yield* fs.makeDirectory(aliasDir, { recursive: true });
+        yield* fs.symlink(protectedSecret, aliasFile);
+
+        // 3. Race target: swapped right before NodeFSP.open during readFile.
+        const raceDir = path.join(repoDir, ".agents", "skills", "raced");
+        const raceParked = path.join(repoDir, ".agents", "skills", "raced-parked");
+        const raceFile = path.join(raceDir, "SKILL.md");
+        yield* fs.makeDirectory(raceDir, { recursive: true });
+        yield* fs.writeFileString(raceFile, "---\nname: RacedSkill\n---\nSafe raced body\n");
+        const canonicalRaceFile = yield* fs.realPath(raceFile);
+
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+        });
+        const nativeFsp = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const page = yield* service.listInventory(
+            { target: { kind: "project", projectId } },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+
+          // Ordinary hard-linked skill gets its parsed frontmatter and readable preview.
+          const ordinaryRow = page.rows.find((row) => row.name === "OrdinaryHardLink");
+          assert.isDefined(ordinaryRow);
+          const ordinaryRead = yield* service.readFile(
+            {
+              target: { kind: "project", projectId },
+              snapshotId: page.snapshotId,
+              copyId: ordinaryRow!.copyId,
+            },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(ordinaryRead.status, "found");
+          if (ordinaryRead.status === "found") {
+            assert.include(ordinaryRead.content, "Ordinary body");
+          }
+
+          // Hard-linked alias to protected file must NEVER leak frontmatter description in listInventory
+          // and must NEVER return found/bytes in readFile.
+          assert.isFalse(JSON.stringify(page.rows).includes("PROTECTED_DESC_SECRET"));
+          const aliasRow = page.rows.find((row) => row.name === "aliased");
+          if (aliasRow !== undefined) {
+            const aliasRead = yield* service.readFile(
+              {
+                target: { kind: "project", projectId },
+                snapshotId: page.snapshotId,
+                copyId: aliasRow.copyId,
+              },
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+            );
+            assert.strictEqual(aliasRead.status, "forbidden");
+          }
+
+          // Ancestor swap right before NodeFSP.open during readFile must refuse without leaking bytes.
+          const raceRow = page.rows.find((row) => row.name === "RacedSkill");
+          assert.isDefined(raceRow);
+          let swapped = false;
+          const openSpy = vi.mocked(NodeFSP.open).mockImplementation(async (target, ...rest) => {
+            if (!swapped && String(target) === canonicalRaceFile) {
+              swapped = true;
+              await nativeFsp.rename(raceDir, raceParked);
+              await nativeFsp.symlink(protectedDir, raceDir, "junction");
+            }
+            return nativeFsp.open(target, ...rest);
+          });
+          const cleanupSwap = Effect.suspend(() =>
+            Effect.gen(function* () {
+              openSpy.mockReset().mockImplementation(nativeFsp.open);
+              if (swapped) {
+                yield* fs.remove(raceDir, { force: true }).pipe(Effect.ignore);
+                yield* fs.rename(raceParked, raceDir).pipe(Effect.ignore);
+              }
+            }),
+          );
+          const racedRead = yield* service
+            .readFile(
+              {
+                target: { kind: "project", projectId },
+                snapshotId: page.snapshotId,
+                copyId: raceRow!.copyId,
+              },
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+            )
+            .pipe(Effect.result, Effect.ensuring(cleanupSwap));
+          assert.isTrue(swapped);
+          assert.isFalse(racedRead._tag === "Success" && racedRead.success.status === "found");
         }).pipe(Effect.provide(layer));
       }),
   );
