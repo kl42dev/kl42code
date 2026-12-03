@@ -2,6 +2,8 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { readSmallServiceFile } from "../cloud/serviceFiles.ts";
+import { directoryMeaning, isPrivateFile } from "./secretStoreEntries.ts";
 import {
   LEGACY_SECRETS_DIRNAME,
   RESTORE_JOURNAL_FILENAME,
@@ -73,17 +75,17 @@ export function probeStateDirectoryStatus(stateDir: string): StateDirectoryProbe
 const conversionNames = [
   SECRET_STORE_LAYOUT_NEXT_FILENAME,
   SECRET_STORE_TRANSITION_DIR,
-  SECRET_STORE_LAYOUT_FILENAME,
   V2_SECRETS_DIRNAME,
   SECRET_STORE_PLAN_TRANSITION_DIR,
 ];
+const settledLegacyMarker = '{"version":1,"phase":"legacy"}\n';
 
 export function probeUntouchedSecretStore(
   stateDir: string,
   baseDir = NodePath.dirname(stateDir),
 ): "legacy" | "absent" | "restore_journal" | "unsafe_layout" | undefined {
   try {
-    const state = NodeFS.lstatSync(stateDir, { throwIfNoEntry: false });
+    const state = NodeFS.lstatSync(stateDir, { bigint: true, throwIfNoEntry: false });
     if (
       state !== undefined &&
       !state.isDirectory() &&
@@ -91,12 +93,62 @@ export function probeUntouchedSecretStore(
     )
       return "unsafe_layout";
     const entry = (name: string) =>
-      NodeFS.lstatSync(NodePath.join(stateDir, name), { throwIfNoEntry: false });
+      NodeFS.lstatSync(NodePath.join(stateDir, name), { bigint: true, throwIfNoEntry: false });
     if (state !== undefined) {
       if (entry(RESTORE_JOURNAL_FILENAME) !== undefined) return "restore_journal";
       if (conversionNames.some((name) => entry(name) !== undefined)) return undefined;
       const legacy = entry(LEGACY_SECRETS_DIRNAME);
       if (legacy !== undefined && !legacy.isDirectory()) return undefined;
+      const marker = entry(SECRET_STORE_LAYOUT_FILENAME);
+      if (marker !== undefined) {
+        if (!marker.isFile() || marker.size !== BigInt(settledLegacyMarker.length))
+          return undefined;
+        try {
+          if (!state.isDirectory() || stateDir !== NodePath.join(baseDir, "userdata"))
+            return undefined;
+          const base = NodeFS.lstatSync(baseDir, { bigint: true });
+          if (
+            !base.isDirectory() ||
+            base.uid !== state.uid ||
+            !NodeFS.readdirSync(baseDir).includes("userdata")
+          )
+            return undefined;
+          const names = NodeFS.readdirSync(stateDir);
+          if (
+            !isPrivateFile(
+              {
+                kind: "file",
+                exactName: names.includes(SECRET_STORE_LAYOUT_FILENAME),
+                stat: marker,
+              },
+              state.uid,
+            )
+          )
+            return undefined;
+          if (
+            legacy !== undefined &&
+            directoryMeaning(
+              {
+                kind: "directory",
+                exactName: names.includes(LEGACY_SECRETS_DIRNAME),
+                stat: legacy,
+              },
+              state.uid,
+              "trusted",
+            ).kind !== "directory"
+          )
+            return undefined;
+          if (
+            readSmallServiceFile(
+              NodePath.join(stateDir, SECRET_STORE_LAYOUT_FILENAME),
+              settledLegacyMarker.length,
+            ) !== settledLegacyMarker
+          )
+            return undefined;
+        } catch {
+          return undefined;
+        }
+      }
     }
     const nextKey = NodePath.join(baseDir, KEY_DIRECTORY, KEY_TEMP_NAME);
     try {

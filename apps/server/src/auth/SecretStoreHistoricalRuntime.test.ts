@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -12,6 +13,7 @@ import * as NetService from "@t3tools/shared/Net";
 import { expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Console from "effect/Console";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -22,6 +24,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { serviceCommand } from "../cli/service.ts";
+import { updateCommand } from "../cli/update.ts";
 import { renderBootServiceUnit } from "../cloud/bootService.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
@@ -29,7 +32,7 @@ import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
 } from "../serverRuntimeState.ts";
-import { writeServiceState } from "../serviceLauncher.ts";
+import { Launcher, writeServiceState } from "../serviceLauncher.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 
 import { acquireLayoutLock } from "./SecretStoreLock.ts";
@@ -190,6 +193,7 @@ function recordResults(rows: ReadonlyArray<object>) {
 const qualifyHistoricalRestart = Effect.fn("test.qualifyHistoricalRestart")(function* (
   runtime: Awaited<ReturnType<typeof buildHistoricalSecretStoreRuntime>>,
   pin: string,
+  home: "untouched" | "downgraded",
 ) {
   const fixture = yield* acquireIsolatedHomeFixture("t3-vault-historical-restart-", {
     createStateDir: true,
@@ -197,24 +201,35 @@ const qualifyHistoricalRestart = Effect.fn("test.qualifyHistoricalRestart")(func
   const version = "0.1.11";
   const versionDir = NodePath.join(fixture.baseDir, "runtime", "versions", version);
   const entry = NodePath.join(versionDir, "t3");
+  if (home === "downgraded") {
+    yield* Effect.promise(() => prepareHome(fixture, ["settled legacy", "directory", "downgrade"]));
+  }
   NodeFS.mkdirSync(versionDir, { recursive: true });
   NodeFS.writeFileSync(NodePath.join(versionDir, "package.json"), '{"type":"module"}');
   NodeFS.writeFileSync(NodePath.join(versionDir, ".install-complete"), `${version}\n`);
   const sourceDir = NodePath.relative(versionDir, NodePath.dirname(runtime.entry));
+  const source = NodeFS.readFileSync(runtime.entry, "utf8").replace(
+    /(from "|import\(")\.\//g,
+    `$1${sourceDir}/`,
+  );
   NodeFS.writeFileSync(
     entry,
-    NodeFS.readFileSync(runtime.entry, "utf8").replace(
-      /(from "|import\(")\.\//g,
-      `$1${sourceDir}/`,
-    ),
+    [
+      `#!${process.execPath}`,
+      `import ${JSON.stringify(NodeURL.pathToFileURL(HISTORICAL_SANDBOX).href)};`,
+      source,
+    ].join("\n"),
     { mode: 0o700 },
   );
-  yield* Effect.promise(() =>
-    writeServiceState(NodePath.join(fixture.baseDir, "runtime", "service-state.json"), {
-      protocol: SERVICE_LAUNCHER_PROTOCOL,
-      activeVersion: version,
-    }),
-  );
+  const selectionPath = NodePath.join(fixture.baseDir, "runtime", "service-state.json");
+  const select = (activeVersion: string) =>
+    Effect.promise(() =>
+      writeServiceState(selectionPath, {
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion,
+      }),
+    );
+  yield* select(version);
   const unitDir = NodePath.join(fixture.xdgConfigHome, "systemd", "user");
   const unitPath = NodePath.join(unitDir, "t3code.service");
   NodeFS.mkdirSync(unitDir, { recursive: true });
@@ -234,6 +249,8 @@ const qualifyHistoricalRestart = Effect.fn("test.qualifyHistoricalRestart")(func
       if (!ChildProcess.isStandardCommand(command))
         return yield* Effect.die("Unexpected pipeline.");
       const { command: executable, args } = command;
+      if (!args.every((argument): argument is string => typeof argument === "string"))
+        return yield* Effect.die("Unexpected redacted argument in historical fixture.");
       let code = 0;
       let stdout = "";
       if (executable === entry) {
@@ -263,26 +280,21 @@ const qualifyHistoricalRestart = Effect.fn("test.qualifyHistoricalRestart")(func
       });
     }),
   );
-  const result = yield* Command.runWith(serviceCommand, { version })([
-    "restart",
-    "--base-dir",
-    fixture.baseDir,
-  ]).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        fixture.hostLayer,
-        ConfigProvider.layer(
-          ConfigProvider.fromEnv({ env: historicalRuntimeEnvironment(fixture) }),
-        ),
-        Layer.succeed(HostProcess.Platform, "linux"),
-        Layer.succeed(HostProcess.UserId, 501),
-        Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      ),
-    ),
+  const layers = Layer.mergeAll(
+    fixture.hostLayer,
+    ConfigProvider.layer(ConfigProvider.fromEnv({ env: historicalRuntimeEnvironment(fixture) })),
+    Layer.succeed(HostProcess.Platform, "linux"),
+    Layer.succeed(HostProcess.UserId, 501),
+    Layer.succeed(HostProcess.IsExecutable, false),
+    Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+  );
+  const service = Command.runWith(serviceCommand, { version });
+  const result = yield* service(["restart", "--base-dir", fixture.baseDir]).pipe(
+    Effect.provide(layers),
     Effect.result,
   );
   recordResults([
-    { pin, command: "service restart", result: result._tag, preflights, managerCalls },
+    { pin, home, command: "service restart", result: result._tag, preflights, managerCalls },
   ]);
   expect(result._tag, result._tag === "Failure" ? result.failure.message : undefined).toBe(
     "Success",
@@ -291,6 +303,84 @@ const qualifyHistoricalRestart = Effect.fn("test.qualifyHistoricalRestart")(func
   expect(preflights.every((args) => !args.includes("--allow-owned-cleanup"))).toBe(true);
   expect(managerCalls).toContain("--user stop t3code.service");
   expect(managerCalls).toContain("--user restart t3code.service");
+  if (home === "downgraded") {
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { promise: result, resolve } = Promise.withResolvers<string>();
+        const runtimeDir = NodePath.join(fixture.baseDir, "runtime");
+        const watcher = (directory: string, file: string, outcome: string) =>
+          Effect.acquireRelease(
+            Effect.sync(() =>
+              NodeFS.watch(directory, (_, name) => {
+                if (name === file && NodeFS.existsSync(NodePath.join(directory, file)))
+                  resolve(outcome);
+              }),
+            ),
+            (watch) => Effect.sync(() => watch.close()),
+          );
+        yield* watcher(fixture.stateDir, "server-runtime.json", "served");
+        yield* watcher(runtimeDir, ".service-maintenance-parked", "parked");
+        const targetVersion = "0.1.12";
+        const target = NodePath.join(runtimeDir, "versions", targetVersion);
+        NodeFS.mkdirSync(target);
+        NodeFS.copyFileSync(entry, NodePath.join(target, "t3"));
+        NodeFS.writeFileSync(NodePath.join(target, ".install-complete"), `${targetVersion}\n`);
+        const { promise: reply, resolve: replyArrived } = Promise.withResolvers<string>();
+        const replyPath = NodePath.join(fixture.tmpDir, "update-reply");
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeFS.watch(fixture.tmpDir, (_, name) => {
+              if (name === "update-reply") {
+                const value = NodeFS.readFileSync(replyPath, "utf8");
+                if (value !== "") replyArrived(value);
+              }
+            }),
+          ),
+          (watch) => Effect.sync(() => watch.close()),
+        );
+        const launcher = new Launcher(fixture.baseDir, undefined, {
+          environment: {
+            ...historicalRuntimeEnvironment(fixture),
+            T3CODE_HISTORICAL_UPDATE_TARGET: targetVersion,
+          },
+          logs: {
+            redirect: true,
+            start: async () => {},
+            write: () => false,
+            close: async () => {},
+          },
+        });
+        const run = launcher.run();
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            await launcher.stop("SIGTERM");
+            await run;
+          }),
+        );
+        expect(yield* Effect.promise(() => Promise.race([result, run]))).toBe("served");
+        recordResults([{ pin, home, command: "launcher start", result: "served" }]);
+        expect(yield* Effect.promise(() => Promise.race([reply, run]))).toBe("update-accepted");
+        recordResults([{ pin, home, command: "self-update request", result: "accepted" }]);
+      }),
+    );
+    yield* Effect.promise(async () => {
+      await NodeFS.promises.unlink(NodePath.join(fixture.stateDir, ".service-update-pending"));
+    });
+    yield* select("0.1.12");
+    const location = ["--base-dir", fixture.baseDir, "--allow-downgrade"];
+    yield* service(["install", ...location]).pipe(Effect.provide(layers));
+    expect(JSON.parse(NodeFS.readFileSync(selectionPath, "utf8")).activeVersion).toBe(version);
+    recordResults([
+      { pin, home, command: "service install --allow-downgrade", result: "selected" },
+    ]);
+
+    yield* select("0.1.12");
+    yield* Command.runWith(updateCommand, { version })([version, "--yes", ...location]).pipe(
+      Effect.provide(layers),
+    );
+    expect(JSON.parse(NodeFS.readFileSync(selectionPath, "utf8")).activeVersion).toBe(version);
+    recordResults([{ pin, home, command: "t3 update --allow-downgrade", result: "selected" }]);
+  }
 });
 
 async function probeHistoricalRuntime(
@@ -543,72 +633,103 @@ if (!qualificationRequested)
     "Historical runtime qualification skipped. Set T3CODE_QUALIFY_HISTORICAL_RUNTIMES=1 to run it.\n",
   );
 
+class HistoricalRuntime extends Context.Service<
+  HistoricalRuntime,
+  Awaited<ReturnType<typeof buildHistoricalSecretStoreRuntime>>
+>()("t3/auth/SecretStoreHistoricalRuntime.test/HistoricalRuntime") {}
+
 for (const pin of [L3_SECRET_STORE_BASE, INSTALLED_SECRET_STORE_BASE]) {
-  it.live.skipIf(!qualificationRequested)(`qualifies historical runtime ${pin}`, () =>
+  const runtimeLayer = Layer.effect(
+    HistoricalRuntime,
     Effect.gen(function* () {
       const build = yield* acquireIsolatedHomeFixture("t3-historical-build-", {
         createStateDir: true,
       });
-      const runtime = yield* Effect.promise(() => buildHistoricalSecretStoreRuntime(build, pin));
-      yield* qualifyHistoricalRestart(runtime, pin);
-      const observations = [];
-      for (const phase of phaseGroups.flat()) {
-        const results = yield* Effect.forEach(
-          ["serve", "auth"] as const,
-          (command) =>
-            Effect.gen(function* () {
-              const fixture = yield* acquireIsolatedHomeFixture("t3-historical-home-", {
-                createStateDir: true,
-              });
-              yield* Effect.promise(() => prepareHome(fixture, phase));
-              const result = yield* Effect.promise(() =>
-                probeHistoricalRuntime(runtime.entry, fixture, command),
-              );
-              const row = { pin, phase: phase[0], legacyPath: phase[1], ...result };
-              return row;
-            }),
-          { concurrency: 2 },
-        );
-        observations.push(...results);
-      }
-      recordResults(observations);
-      for (const row of observations) {
-        const { phase, command, legacyPath } = row;
-        const serve = command === "serve";
-        const label = `${pin} ${phase} ${command}`;
-        if (
-          pin === L3_SECRET_STORE_BASE &&
-          !["U0 legacy", "U1 unpublished key", "Down 6 legacy settled"].includes(phase)
-        ) {
-          expect(row, label).toMatchObject({
-            exit: serve ? 79 : 1,
-            listenerAttempt: false,
-            ready: false,
-            createdLegacyStore: false,
-            diff: [],
-          });
-          continue;
-        }
-        const fenced = legacyPath === "fence";
-        expect(row, label).toMatchObject({
-          exit: fenced ? 1 : serve ? 91 : 0,
-          listenerAttempt: serve,
-          ready: serve && !fenced,
-          createdLegacyStore: legacyPath === "missing",
-        });
-        if (fenced) {
-          expect(row.signals, label).toContain("EEXIST");
-          expect(row.diff, label).toContain("+ caches");
-        } else {
-          expect(row.diff, label).toContain(
-            serve ? "+ userdata/server-runtime.json" : "+ userdata/secrets/server-signing-key.bin",
-          );
-        }
-      }
-      if (pin === L3_SECRET_STORE_BASE) yield* continuity(runtime);
-      yield* Console.log(`Qualified ${pin} on ${observations.length} phase/command fixtures.`);
-    }).pipe(
-      Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer, NetService.layer)),
-    ),
+      return yield* Effect.promise(() => buildHistoricalSecretStoreRuntime(build, pin));
+    }),
   );
+  it.layer(
+    Layer.mergeAll(runtimeLayer, NodeServices.layer, EffectNodeCrypto.layer, NetService.layer),
+    { excludeTestServices: true },
+  )(`historical runtime ${pin}`, (it) => {
+    it.effect.skipIf(!qualificationRequested)(
+      "restarts untouched homes and serves and updates downgraded homes",
+      () =>
+        Effect.gen(function* () {
+          const runtime = yield* HistoricalRuntime;
+          yield* qualifyHistoricalRestart(runtime, pin, "untouched");
+          yield* qualifyHistoricalRestart(runtime, pin, "downgraded");
+        }),
+    );
+    for (const [index, phases] of phaseGroups.entries()) {
+      it.effect.skipIf(!qualificationRequested)(`checks conversion fixtures ${index + 1}`, () =>
+        Effect.gen(function* () {
+          const runtime = yield* HistoricalRuntime;
+          const observations = [];
+          for (const phase of phases) {
+            const results = yield* Effect.forEach(
+              ["serve", "auth"] as const,
+              (command) =>
+                Effect.gen(function* () {
+                  const fixture = yield* acquireIsolatedHomeFixture("t3-historical-home-", {
+                    createStateDir: true,
+                  });
+                  yield* Effect.promise(() => prepareHome(fixture, phase));
+                  const result = yield* Effect.promise(() =>
+                    probeHistoricalRuntime(runtime.entry, fixture, command),
+                  );
+                  const row = { pin, phase: phase[0], legacyPath: phase[1], ...result };
+                  return row;
+                }),
+              { concurrency: 2 },
+            );
+            observations.push(...results);
+          }
+          recordResults(observations);
+          for (const row of observations) {
+            const { phase, command, legacyPath } = row;
+            const serve = command === "serve";
+            const label = `${pin} ${phase} ${command}`;
+            if (
+              pin === L3_SECRET_STORE_BASE &&
+              !["U0 legacy", "U1 unpublished key", "Down 6 legacy settled"].includes(phase)
+            ) {
+              expect(row, label).toMatchObject({
+                exit: serve ? 79 : 1,
+                listenerAttempt: false,
+                ready: false,
+                createdLegacyStore: false,
+                diff: [],
+              });
+              continue;
+            }
+            const fenced = legacyPath === "fence";
+            expect(row, label).toMatchObject({
+              exit: fenced ? 1 : serve ? 91 : 0,
+              listenerAttempt: serve,
+              ready: serve && !fenced,
+              createdLegacyStore: legacyPath === "missing",
+            });
+            if (fenced) {
+              expect(row.signals, label).toContain("EEXIST");
+              expect(row.diff, label).toContain("+ caches");
+            } else {
+              expect(row.diff, label).toContain(
+                serve
+                  ? "+ userdata/server-runtime.json"
+                  : "+ userdata/secrets/server-signing-key.bin",
+              );
+            }
+          }
+          yield* Console.log(`Qualified ${pin} on ${observations.length} phase/command fixtures.`);
+        }),
+      );
+    }
+    if (pin === L3_SECRET_STORE_BASE) {
+      it.effect.skipIf(!qualificationRequested)(
+        "restores the original historical reader's credentials",
+        () => Effect.flatMap(HistoricalRuntime, continuity),
+      );
+    }
+  });
 }

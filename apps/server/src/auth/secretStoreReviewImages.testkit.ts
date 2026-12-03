@@ -218,7 +218,7 @@ const expected = {
   N2: marker,
   N3: badLayout,
   N4: badLayout,
-  N5: markedLegacy,
+  N5: legacy,
   N6: keyUnavailable,
   N7: keyUnavailable,
   N8: refuse("unexpected_key_temp"),
@@ -235,7 +235,7 @@ const expected = {
   L1: legacy,
   L2: legacy,
   L3: legacy,
-  L4: markedLegacy,
+  L4: legacy,
   L5: legacy,
   L6: legacy,
   L7: legacy,
@@ -301,7 +301,7 @@ export const reviewImages = [
   image("L1: empty userdata", () => {}, { quick: true }),
   image("L2: private legacy directory with records", seed, { quick: true }),
   image("L3: 0755 legacy directory with records", (f) => seed(f, 0o755), { quick: true }),
-  image("L4: downgraded legacy with its retained key", downgraded),
+  image("L4: downgraded legacy with its retained key", downgraded, { quick: true }),
   image(
     "L5: legacy plus an unused key and no marker",
     async (f) => {
@@ -1302,7 +1302,7 @@ export const fourthReviewImages: ReadonlyArray<Image> = [
     (f) =>
       NodeFS.existsSync(NodePath.join(f.stateDir, "secrets"))
         ? refuse("unexpected_layout")
-        : ["admitted", currentRuntime, "admitted", "legacy", "legacy"],
+        : legacy,
   ),
   fourthImage(
     "Q2-G3: unrelated private-keys sibling",

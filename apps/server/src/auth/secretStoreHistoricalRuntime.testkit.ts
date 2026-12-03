@@ -21,7 +21,7 @@ export const secretStoreRepository = NodePath.resolve(
 export function historicalRuntimeEnvironment(
   fixture: IsolatedHomeFixture,
   options?: { readonly discovery?: boolean },
-): NodeJS.ProcessEnv {
+): Record<string, string> {
   return {
     HOME: fixture.homeDir,
     T3CODE_HOME: fixture.baseDir,

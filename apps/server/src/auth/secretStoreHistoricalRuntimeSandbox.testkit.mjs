@@ -219,7 +219,20 @@ NodeFS.default.rename = (from, to, callback) => {
   rename(from, to, (error) => {
     if (!error && to === state && process.argv[2] === "serve") {
       NodeFS.writeSync(2, "VAULT_HISTORICAL_RUNTIME_PUBLISHED\n");
-      process.exit(91);
+      if (!process.connected) process.exit(91);
+      const targetVersion = process.env.T3CODE_HISTORICAL_UPDATE_TARGET;
+      if (targetVersion !== undefined) {
+        process.once("message", (message) => {
+          NodeFS.writeFileSync(NodePath.join(process.env.TMPDIR, "update-reply"), message.type, {
+            mode: 0o600,
+          });
+        });
+        process.send({
+          type: "request-update",
+          targetVersion,
+          dbPath: NodePath.join(NodePath.dirname(state), "statev2.sqlite"),
+        });
+      }
     }
     callback(error);
   });

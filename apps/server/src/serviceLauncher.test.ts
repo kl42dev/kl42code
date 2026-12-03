@@ -3779,10 +3779,10 @@ process.send({ type: "secret-store-maintenance", reason: ${JSON.stringify(refusa
     ["downgrade prepare", "downgrade", "downgrade_prepare:after-rename", "accepted"],
     ["downgrade commit", "downgrade", "downgrade_commit:after-rename", "accepted"],
     ["legacy cleanup", "downgrade", "legacy_cleanup:after-rename", "accepted"],
-    ["marked legacy", "downgrade", undefined, "accepted"],
+    ["legacy with a noncanonical marker", "downgrade", undefined, "accepted"],
   ] as const)(
     "parks a pending update on %s before probing a runtime",
-    ([_label, direction, boundary, updateStage]) =>
+    ([label, direction, boundary, updateStage]) =>
       Effect.gen(function* () {
         const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-pending-store-", {
           createStateDir: true,
@@ -3822,6 +3822,12 @@ process.send({ type: "secret-store-maintenance", reason: ${JSON.stringify(refusa
             lease.release();
           }
         });
+        if (label === "legacy with a noncanonical marker") {
+          yield* fs.writeFileString(
+            path.join(stateDir, "secret-store-layout.json"),
+            '{"phase":"legacy","version":1}\n',
+          );
+        }
 
         const update = {
           id: "update-fixture",
