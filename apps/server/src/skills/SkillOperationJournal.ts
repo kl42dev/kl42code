@@ -475,6 +475,7 @@ const make = Effect.gen(function* () {
   const stateDir = path.resolve(config.stateDir);
   const durable = NodeSqlite.withDurableTransaction(sql);
   const reservations = yield* Semaphore.make(1);
+  const retiringProjects = new Set<ProjectId>();
   const snapshot: typeof sql.withTransaction = (effect) =>
     NodeSqlite.readOnly(sql.withTransaction(effect));
 
@@ -1303,6 +1304,60 @@ const make = Effect.gen(function* () {
       return yield* refuse("invalid-transition");
   });
 
+  const withProjectRetirementFence = Effect.fn("SkillOperationJournal.withProjectRetirementFence")(
+    function* <A, E, R>(projectId: ProjectId, effect: Effect.Effect<A, E, R>) {
+      yield* requireStandalone();
+      return yield* Effect.acquireUseRelease(
+        Effect.suspend(() => {
+          if (retiringProjects.has(projectId)) return refuse("target-conflict");
+          retiringProjects.add(projectId);
+          return Effect.void;
+        }),
+        () => effect,
+        () =>
+          Effect.sync(() => {
+            retiringProjects.delete(projectId);
+          }),
+      );
+    },
+  );
+
+  const checkProjectRetirement = Effect.fn("SkillOperationJournal.checkProjectRetirement")(
+    function* (projectId: ProjectId) {
+      // Borrow the writer for this read so an in-flight reservation's commit is visible.
+      const [active] = yield* sql<{ status: "pending" | "repair-required" }>`
+        SELECT status FROM skill_operations
+        WHERE project_id = ${projectId} AND ${activeStatus}
+        ORDER BY status LIMIT 1
+      `;
+      return active?.status ?? "clear";
+    },
+  );
+
+  const retireProjectOperations = Effect.fn("SkillOperationJournal.retireProjectOperations")(
+    function* (projectId: ProjectId) {
+      if (Option.isNone(yield* Effect.serviceOption(sql.transactionService))) {
+        return yield* refuse("invalid-transition");
+      }
+      const retirableStatus = sql`status IN ('applied', 'conflict', 'partial')`;
+      const rows = yield* sql<{ opId: SkillOperationId; status: SkillOperationStatus }>`
+        SELECT op_id AS opId, status FROM skill_operations
+        WHERE project_id = ${projectId} AND status IN ('pending', 'repair-required', 'applied', 'conflict', 'partial')
+      `;
+      if (rows.some(({ status }) => status === "pending" || status === "repair-required")) {
+        return yield* refuse("target-conflict");
+      }
+      if (rows.length === 0) return;
+      yield* sql`
+        UPDATE skill_operations SET status = 'retired', preimage_ref = NULL, reserved_bytes = 0
+        WHERE project_id = ${projectId} AND ${retirableStatus}
+      `;
+      yield* sql.afterCommit(
+        Effect.forEach(rows, ({ opId }) => removeUndo(opId), { discard: true }),
+      );
+    },
+  );
+
   // Separate indexed equality probes covered by checkReservation's span.
   const checkClaims = Effect.fnUntraced(function* (
     claims: ReadonlyArray<SkillOperationClaim>,
@@ -1527,6 +1582,9 @@ const make = Effect.gen(function* () {
         row: existing,
         rawSteps: yield* readStepsRaw(existing.opId),
       } as const;
+    }
+    if (admission?.projectId != null && retiringProjects.has(admission.projectId)) {
+      return yield* refuse("target-conflict");
     }
     const [active] = yield* sql`
       SELECT 1 FROM skill_operations WHERE target_identity = ${input.targetIdentity} AND ${activeStatus}
@@ -2739,6 +2797,9 @@ const make = Effect.gen(function* () {
     findById,
     retireRepair,
     finishRepair,
+    withProjectRetirementFence,
+    checkProjectRetirement,
+    retireProjectOperations,
     prepareStepReceipt: receiptField.prepare,
     prepareFinishDetails: detailsField.prepare,
     markStepDone,
