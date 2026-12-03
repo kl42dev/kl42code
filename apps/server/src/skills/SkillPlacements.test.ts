@@ -4573,3 +4573,647 @@ describe("SkillPlacements (C4 Copy update)", () => {
       ),
   );
 });
+
+describe("SkillPlacements (C4 Copy removal)", () => {
+  const listUndoRootEntries = (baseDir: string): ReadonlyArray<string> => {
+    const undoRoot = `${baseDir}/userdata/library/undo/v1`;
+    if (!NodeFS.existsSync(undoRoot)) {
+      return [];
+    }
+    return NodeFS.readdirSync(undoRoot);
+  };
+
+  it.live(
+    "removes owned Copies across environment, registered Git (2-step and 3-step), and T3 worktree, deletes placement rows atomically, and saves verifiable preimage archives",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          const wtPath = fx.path.join(fx.root, "wt-remove");
+          runGit(fx.repo, "worktree", "add", "-q", "-b", "wt-remove-branch", wtPath);
+          const wtGitDir = runGit(wtPath, "rev-parse", "--path-format=absolute", "--git-dir");
+          NodeFS.writeFileSync(fx.path.join(wtGitDir, T3_WORKTREE_MARKER), "t3\n");
+          yield* fx.fs.makeDirectory(fx.path.join(wtPath, ".agents", "skills"), {
+            recursive: true,
+          });
+          fx.rows.threads.set(THREAD_1, fx.makeThread(wtPath, PROJECT_1));
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const store = yield* SkillPlacementStore;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            const worker = yield* Worker.SkillMutationWorker;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-rm-kit",
+              componentId: "rm",
+              skillMd: "---\nname: rm\ndescription: Remove fixture\n---\nBody\n",
+              supportFiles: [
+                { path: "bin/run.sh", bytes: "#!/bin/sh\necho hi\n", executable: true },
+              ],
+            });
+
+            const installOne = Effect.fn(function* (
+              destination: Target.SkillMutationDestination,
+              leaf: string,
+              suffix: string,
+            ) {
+              const p = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination,
+                leaf,
+                ref,
+              });
+              assert.strictEqual(p.status, "ready");
+              if (p.status !== "ready") throw new Error("install preview failed");
+              const res = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p.reviewId,
+                requestId: SkillOperationRequestId.make(`rm-inst-${suffix}`),
+              });
+              assert.strictEqual(res.operation.status, "applied");
+              const found = yield* store.findPlacementByLastOperationId(res.operation.opId);
+              assert.isTrue(Option.isSome(found));
+              return Option.getOrThrow(found);
+            });
+
+            const envRow = yield* installOne({ kind: "environment" }, "RmEnv", "env");
+            const regRow1 = yield* installOne(
+              { kind: "registered", projectId: PROJECT_1 },
+              "RmReg1",
+              "reg1",
+            );
+            const regRow2 = yield* installOne(
+              { kind: "registered", projectId: PROJECT_1 },
+              "RmReg2",
+              "reg2",
+            );
+            const wtRow = yield* installOne(
+              { kind: "checkout", projectId: PROJECT_1, threadId: THREAD_1 },
+              "RmWt",
+              "wt",
+            );
+
+            // 1. Registered Git 2-step removal (exclude already present).
+            const regP1 = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId: regRow1.placement.placementId,
+            });
+            assert.strictEqual(regP1.status, "ready");
+            if (regP1.status !== "ready") return;
+            assert.strictEqual(regP1.classification, "unchanged");
+            assert.deepStrictEqual(regP1.steps, ["quarantine-copy", "discard-quarantine"]);
+
+            const regRes1 = yield* placements.applyCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: regP1.reviewId,
+              requestId: SkillOperationRequestId.make("rm-reg1"),
+            });
+            assert.strictEqual(regRes1.receipt, "reserved");
+            assert.strictEqual(regRes1.operation.kind, "remove-copy");
+            assert.strictEqual(regRes1.operation.status, "applied");
+            assert.strictEqual(regRes1.operation.preimageRef, regRes1.operation.opId);
+            assert.isAbove(regRes1.operation.reservedBytes, 0);
+            assert.deepStrictEqual(
+              regRes1.operation.steps.map((s) => ({
+                state: s.state,
+                receiptKind: s.receipt?.kind ?? null,
+                hasArchive: s.undo?.format === "tree-archive-v1",
+              })),
+              [
+                { state: "done", receiptKind: "tree", hasArchive: true },
+                { state: "done", receiptKind: "absent", hasArchive: false },
+              ],
+            );
+            assert.isFalse(NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "RmReg1")));
+            assert.isTrue(
+              Option.isNone(yield* store.findPlacementById(regRow1.placement.placementId)),
+            );
+            const located1 = yield* journal.locateUndo(
+              regRes1.operation.opId,
+              "filesystem",
+              "undo",
+            );
+            assert.strictEqual(located1.locators.length, 2);
+            assert.isNotNull(located1.locators[0]);
+            assert.isNull(located1.locators[1]);
+            const verified1 = yield* worker.verifyArchive(located1.locators[0]!);
+            assert.strictEqual(verified1.ok, true);
+            if (verified1.ok) {
+              assert.strictEqual(verified1.fileCount, 2);
+            }
+
+            // 2. Registered Git 3-step removal after exclude cleared.
+            const commonGitDir = runGit(
+              fx.repo,
+              "rev-parse",
+              "--path-format=absolute",
+              "--git-common-dir",
+            );
+            NodeFS.writeFileSync(fx.path.join(commonGitDir, "info", "exclude"), "# cleared\n");
+            const regP2 = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId: regRow2.placement.placementId,
+            });
+            assert.strictEqual(regP2.status, "ready");
+            if (regP2.status !== "ready") return;
+            assert.deepStrictEqual(regP2.steps, [
+              "ensure-git-exclude",
+              "quarantine-copy",
+              "discard-quarantine",
+            ]);
+            const regRes2 = yield* placements.applyCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: regP2.reviewId,
+              requestId: SkillOperationRequestId.make("rm-reg2"),
+            });
+            assert.strictEqual(regRes2.operation.status, "applied");
+            assert.isFalse(NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "RmReg2")));
+            assert.isTrue(
+              Option.isNone(yield* store.findPlacementById(regRow2.placement.placementId)),
+            );
+            assert.deepStrictEqual(
+              NodeFS.readdirSync(fx.repo).filter((name) => name.startsWith(".t3-skill-")),
+              [],
+            );
+
+            // 3. Environment and T3 worktree removals.
+            for (const [label, row, leafDir] of [
+              ["env", envRow, fx.path.join(fx.home, ".agents", "skills", "RmEnv")],
+              ["wt", wtRow, fx.path.join(wtPath, ".agents", "skills", "RmWt")],
+            ] as const) {
+              const p = yield* placements.previewCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                placementId: row.placement.placementId,
+              });
+              assert.strictEqual(p.status, "ready", label);
+              if (p.status !== "ready") return;
+              const applied = yield* placements.applyCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p.reviewId,
+                requestId: SkillOperationRequestId.make(`rm-${label}`),
+              });
+              assert.strictEqual(applied.operation.status, "applied", label);
+              assert.isFalse(NodeFS.existsSync(leafDir), label);
+              assert.isTrue(
+                Option.isNone(yield* store.findPlacementById(row.placement.placementId)),
+                label,
+              );
+            }
+          }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "enforces local-edit exact-preimage review, rejects edit after Preview, preserves identical-provenance replacement, and enforces protected ancestor and pre-reserve capture refusals on Copy removal",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          let quotaPlacementId!: SkillPlacementId;
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const store = yield* SkillPlacementStore;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            const worker = yield* Worker.SkillMutationWorker;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-rm-guards",
+              componentId: "rmg",
+              skillMd: "---\nname: rmg\ndescription: Remove guards\n---\nInitial\n",
+            });
+
+            const installLeaf = Effect.fn(function* (leaf: string, suffix: string) {
+              const p = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf,
+                ref,
+              });
+              assert.strictEqual(p.status, "ready");
+              if (p.status !== "ready") throw new Error("install preview failed");
+              const res = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p.reviewId,
+                requestId: SkillOperationRequestId.make(`rmg-inst-${suffix}`),
+              });
+              return Option.getOrThrow(
+                yield* store.findPlacementByLastOperationId(res.operation.opId),
+              ).placement.placementId;
+            });
+
+            const editId = yield* installLeaf("RmEdit", "edit");
+            const replaceId = yield* installLeaf("RmReplace", "replace");
+            const capId = yield* installLeaf("RmCap", "cap");
+            quotaPlacementId = capId;
+
+            const editDir = fx.path.join(fx.repo, ".agents", "skills", "RmEdit");
+            NodeFS.writeFileSync(fx.path.join(editDir, "note.txt"), "local edit 1\n");
+
+            // Refused by default on local edits.
+            const refusedEdit = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId: editId,
+            });
+            assert.strictEqual(refusedEdit.status, "refused");
+            if (refusedEdit.status === "refused") {
+              assert.strictEqual(refusedEdit.reason, "changed-copy");
+              assert.strictEqual(refusedEdit.classification, "edited");
+            }
+
+            // Explicit overwriteEdited previews exact edited tree; edit after Preview refuses before reserve.
+            const editP1 = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId: editId,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(editP1.status, "ready");
+            if (editP1.status !== "ready") return;
+            NodeFS.writeFileSync(fx.path.join(editDir, "note.txt"), "local edit 2\n");
+            const editAfterReq = SkillOperationRequestId.make("rm-edit-after-preview");
+            const editErr = yield* Effect.flip(
+              placements.applyCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: editP1.reviewId,
+                requestId: editAfterReq,
+              }),
+            );
+            assert.strictEqual(editErr.reason, "changed");
+            assert.isUndefined(yield* journal.findByRequest(SESSION.sessionId, editAfterReq));
+
+            // Fresh review succeeds and archives edited bytes.
+            const editP2 = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId: editId,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(editP2.status, "ready");
+            if (editP2.status !== "ready") return;
+            const editRes = yield* placements.applyCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: editP2.reviewId,
+              requestId: SkillOperationRequestId.make("rm-edit-ok"),
+            });
+            assert.strictEqual(editRes.operation.status, "applied");
+            const locatedEdit = yield* journal.locateUndo(
+              editRes.operation.opId,
+              "filesystem",
+              "undo",
+            );
+            const verifiedEdit = yield* worker.verifyArchive(locatedEdit.locators[0]!);
+            assert.strictEqual(verifiedEdit.ok, true);
+            if (verifiedEdit.ok) {
+              assert.strictEqual(verifiedEdit.fileCount, 2);
+            }
+
+            // Replacement with identical provenance is refused & preserved even with overwriteEdited: true!
+            const replaceDir = fx.path.join(fx.repo, ".agents", "skills", "RmReplace");
+            const cloneDir = fx.path.join(fx.root, "rm-identical-clone");
+            NodeFS.cpSync(replaceDir, cloneDir, { recursive: true });
+            const repIno = NodeFS.lstatSync(cloneDir).ino;
+            NodeFS.rmSync(replaceDir, { recursive: true, force: true });
+            NodeFS.renameSync(cloneDir, replaceDir);
+            assert.strictEqual(
+              verifyCopyProvenance(readTreeFilesForProvenance(replaceDir)).kind,
+              "verified",
+            );
+            const repPreview = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId: replaceId,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(repPreview.status, "refused");
+            if (repPreview.status === "refused") {
+              assert.strictEqual(repPreview.reason, "target-conflict");
+              assert.strictEqual(repPreview.classification, "replaced");
+            }
+            assert.strictEqual(NodeFS.lstatSync(replaceDir).ino, repIno);
+
+            // Over-cap at Preview (>16 MiB) and folded sibling collision (not-reproducible) before reserve.
+            const capDir = fx.path.join(fx.repo, ".agents", "skills", "RmCap");
+            const sixMib = Buffer.alloc(6 * 1024 * 1024, 0x51);
+            NodeFS.writeFileSync(fx.path.join(capDir, "a.bin"), sixMib);
+            NodeFS.writeFileSync(fx.path.join(capDir, "b.bin"), sixMib);
+            NodeFS.writeFileSync(fx.path.join(capDir, "c.bin"), sixMib);
+            const overCapP = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId: capId,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(overCapP.status, "refused");
+            if (overCapP.status === "refused") {
+              assert.strictEqual(overCapP.reason, "preimage-too-large");
+            }
+            NodeFS.rmSync(fx.path.join(capDir, "a.bin"));
+            NodeFS.rmSync(fx.path.join(capDir, "b.bin"));
+            NodeFS.rmSync(fx.path.join(capDir, "c.bin"));
+
+            NodeFS.writeFileSync(fx.path.join(capDir, "1.txt"), "one\n");
+            NodeFS.writeFileSync(fx.path.join(capDir, "\u2460.txt"), "circled one\n");
+            const collideP = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId: capId,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(collideP.status, "ready");
+            if (collideP.status === "ready") {
+              const req = SkillOperationRequestId.make("rm-not-reproducible");
+              const err = yield* Effect.flip(
+                placements.applyCopyRemove({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: collideP.reviewId,
+                  requestId: req,
+                }),
+              );
+              assert.strictEqual(err.reason, "not-reproducible");
+              assert.isUndefined(yield* journal.findByRequest(SESSION.sessionId, req));
+              assert.deepStrictEqual(
+                listUndoRootEntries(fx.baseDir).filter((name) => name.startsWith(".staging-")),
+                [],
+              );
+            }
+            NodeFS.rmSync(fx.path.join(capDir, "1.txt"));
+            NodeFS.rmSync(fx.path.join(capDir, "\u2460.txt"));
+          }).pipe(Effect.provide(fx.defaultLayer));
+
+          // Quota exhausted refuses before reserve.
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            const sql = yield* SqlClient.SqlClient;
+            yield* executor.classifyOnStart();
+
+            const now = yield* Clock.currentTimeMillis;
+            for (let index = 0; index < 16; index += 1) {
+              const opId = `${index.toString(16).padStart(2, "0")}${"c".repeat(30)}`;
+              const reservedBytes = index < 15 ? 16 * 1024 * 1024 : 8 * 1024 * 1024;
+              yield* sql`
+                INSERT INTO skill_operations (
+                  op_id, issuer_session_id, request_id, target_identity, operation_kind,
+                  schema_version, status, precondition_digest, plan_json, preimage_ref,
+                  reserved_bytes, created_at, finished_at, project_id
+                ) VALUES (
+                  ${opId}, ${SESSION.sessionId}, ${`rm-quota-seed-${index}`},
+                  ${`skill:v1:rm-quota-seed-${index}`}, 'remove-copy', 1, 'repair-required',
+                  ${"d".repeat(64)}, '{}', ${opId}, ${reservedBytes}, ${now}, ${now}, ${null}
+                )
+              `;
+            }
+
+            const p = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId: quotaPlacementId,
+            });
+            assert.strictEqual(p.status, "ready");
+            if (p.status !== "ready") return;
+            const req = SkillOperationRequestId.make("rm-quota-exhausted");
+            const err = yield* Effect.flip(
+              placements.applyCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p.reviewId,
+                requestId: req,
+              }),
+            );
+            assert.strictEqual(err.reason, "undo-capacity");
+            assert.isUndefined(yield* journal.findByRequest(SESSION.sessionId, req));
+          }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+        }),
+      ),
+  );
+
+  it.live(
+    "settles Copy removal crash cuts across exclude, quarantine, mid-discard and final commit across fresh restarts without calling restore (R-79)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const cuts = [
+            "after-exclude-marker-healthy",
+            "after-exclude-marker-corrupt-archive",
+            "after-quarantine-before-marker",
+            "mid-discard-partial-quarantine",
+            "final-commit-rollback-after-discard",
+          ] as const;
+
+          for (const cut of cuts) {
+            const fx = yield* createFixture();
+            let placementId!: SkillPlacementId;
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const store = yield* SkillPlacementStore;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const ref = yield* fx.importPackage(library, {
+                packageId: `ws-rm-cut-${cut}`,
+                componentId: "rmcut",
+                skillMd: "---\nname: rmcut\ndescription: Remove cut\n---\nBody\n",
+                supportFiles: [
+                  { path: "a.txt", bytes: "alpha\n" },
+                  { path: "b.txt", bytes: "beta\n" },
+                ],
+              });
+              const p = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "RmCutSkill",
+                ref,
+              });
+              assert.strictEqual(p.status, "ready", cut);
+              if (p.status !== "ready") return;
+              yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p.reviewId,
+                requestId: SkillOperationRequestId.make(`rmcut-inst-${cut}`),
+              });
+              placementId = (yield* store.listPlacementsByProject(PROJECT_1))[0]!.placement
+                .placementId;
+              const commonGitDir = runGit(
+                fx.repo,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+              );
+              NodeFS.writeFileSync(fx.path.join(commonGitDir, "info", "exclude"), "# cleared\n");
+            }).pipe(Effect.provide(fx.defaultLayer));
+
+            let restoreCalls = 0;
+            let removeOpId: string | null = null;
+            const cutReqId = SkillOperationRequestId.make(`rmcut-op-${cut}`);
+            const sqlErr = new SqlError.SqlError({
+              reason: new SqlError.UnknownError({
+                cause: new Error(`injected-${cut}`),
+                message: `injected-${cut}`,
+              }),
+            });
+
+            const faultLayer = fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                restore: (...args) => {
+                  restoreCalls += 1;
+                  return real.restore(...args);
+                },
+                quarantine: (...args) => {
+                  if (
+                    cut === "after-exclude-marker-healthy" ||
+                    cut === "after-exclude-marker-corrupt-archive"
+                  ) {
+                    return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }));
+                  }
+                  return real.quarantine(...args);
+                },
+                dispatch: (job) => {
+                  if (cut === "mid-discard-partial-quarantine" && job.op === "discard") {
+                    const slotDir = fx.path.join(
+                      fx.repo,
+                      `.t3-skill-quarantine-${job.operationId}`,
+                    );
+                    const aPath = fx.path.join(slotDir, "a.txt");
+                    if (NodeFS.existsSync(aPath)) {
+                      NodeFS.rmSync(aPath);
+                    }
+                    return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }));
+                  }
+                  return real.dispatch(job);
+                },
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                reserve: (...args) =>
+                  Effect.tap(real.reserve(...args), (res) =>
+                    Effect.sync(() => {
+                      removeOpId = res.operation.opId;
+                    }),
+                  ),
+                markStepDone: (opId, ordinal, receipt) => {
+                  if (cut === "after-quarantine-before-marker" && ordinal === 1) {
+                    return Effect.fail(sqlErr);
+                  }
+                  return real.markStepDone(opId, ordinal, receipt);
+                },
+                finish: (opId, status, details) => {
+                  if (opId === removeOpId && status !== "applied") {
+                    return Effect.fail(sqlErr);
+                  }
+                  return real.finish(opId, status, details);
+                },
+              }),
+              wrapStore: (real) => ({
+                ...real,
+                deleteCopyPlacementCas: (...args) => {
+                  if (cut === "final-commit-rollback-after-discard") {
+                    return Effect.fail(sqlErr);
+                  }
+                  return real.deleteCopyPlacementCas(...args);
+                },
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const preview = yield* placements.previewCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                placementId,
+              });
+              assert.strictEqual(preview.status, "ready", cut);
+              if (preview.status !== "ready") return;
+              yield* Effect.result(
+                placements.applyCopyRemove({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: preview.reviewId,
+                  requestId: cutReqId,
+                }),
+              );
+            }).pipe(Effect.provide(faultLayer));
+
+            assert.strictEqual(restoreCalls, 0, cut);
+            assert.isNotNull(removeOpId, cut);
+
+            if (cut === "after-exclude-marker-corrupt-archive") {
+              const archivePath = fx.path.join(
+                fx.baseDir,
+                "userdata",
+                "library",
+                "undo",
+                "v1",
+                removeOpId!,
+                "1.bin",
+              );
+              const bytes = NodeFS.readFileSync(archivePath);
+              bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 0xff;
+              NodeFS.writeFileSync(archivePath, bytes);
+            }
+
+            yield* Effect.gen(function* () {
+              const executor = yield* Executor.SkillOperationExecutor;
+              const journal = yield* Journal.SkillOperationJournal;
+              const store = yield* SkillPlacementStore;
+              const worker = yield* Worker.SkillMutationWorker;
+              yield* executor.classifyOnStart();
+
+              const persisted = yield* journal.findByRequest(SESSION.sessionId, cutReqId);
+              assert.isNotNull(persisted, cut);
+              const expectedStatus =
+                cut === "after-exclude-marker-healthy" ? "partial" : "repair-required";
+              assert.strictEqual(persisted!.status, expectedStatus, cut);
+
+              // Placement row must STILL exist on every non-applied cut!
+              assert.isTrue(Option.isSome(yield* store.findPlacementById(placementId)), cut);
+
+              if (
+                cut === "after-quarantine-before-marker" ||
+                cut === "mid-discard-partial-quarantine"
+              ) {
+                const slotDir = fx.path.join(fx.repo, `.t3-skill-quarantine-${removeOpId}`);
+                assert.isTrue(NodeFS.existsSync(slotDir), cut);
+                const located = yield* journal.locateUndo(persisted!.opId, "filesystem", "repair");
+                assert.isNotNull(located.locators[1], cut);
+                const verified = yield* worker.verifyArchive(located.locators[1]!);
+                assert.strictEqual(verified.ok, true, cut);
+              }
+            }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+          }
+        }),
+      ),
+  );
+});

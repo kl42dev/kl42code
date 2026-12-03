@@ -23,6 +23,7 @@ import {
   type CopyInstallGitPlan,
   type CopyInstallStepKind,
   type CopyObservedTree,
+  type CopyRemoveStepKind,
   type CopyStepImagePair,
   type CopyUpdateStepKind,
 } from "./skillCopyRecovery.ts";
@@ -58,6 +59,18 @@ export interface BuildCopyUpdateStepsInput {
   readonly stepImages: ReadonlyArray<CopyStepImagePair>;
   readonly copyPlan: CopyPlan;
   readonly onPublished: (image: SkillTreeImage) => void;
+}
+
+export interface BuildCopyRemoveStepsInput {
+  readonly environmentId: EnvironmentId;
+  readonly witness: SkillCheckoutWitness;
+  readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
+  readonly leaf: string;
+  readonly git: CopyInstallGitPlan;
+  readonly beforeTree: CopyObservedTree;
+  readonly stagedArchive: Journal.SkillOperationStagedArchive;
+  readonly steps: ReadonlyArray<CopyRemoveStepKind>;
+  readonly stepImages: ReadonlyArray<CopyStepImagePair>;
 }
 
 type ExpectedExcludeLeaf =
@@ -481,6 +494,60 @@ export function buildCopyUpdateSteps(
           copyPlan: input.copyPlan,
           image,
           onPublished: input.onPublished,
+        }),
+      );
+      continue;
+    }
+    built.push(
+      makeDiscardQuarantineStep(deps, {
+        witness: input.witness,
+        targetIdentity: input.targetIdentity,
+        leaf: input.leaf,
+        beforeTree: input.beforeTree,
+        image,
+      }),
+    );
+  }
+  return Effect.succeed(built);
+}
+
+export function buildCopyRemoveSteps(
+  deps: CopyStepDependencies,
+  input: BuildCopyRemoveStepsInput,
+): Effect.Effect<ReadonlyArray<Executor.SkillOperationStep>, SkillOperationExecutorError> {
+  const built: Array<Executor.SkillOperationStep> = [];
+  for (let index = 0; index < input.steps.length; index += 1) {
+    const stepKind = input.steps[index]!;
+    const image = input.stepImages[index]!;
+    if (stepKind === "ensure-git-exclude") {
+      if (input.git.kind !== "owned") {
+        return Effect.fail(toExecutorError("invalid-plan"));
+      }
+      built.push(
+        makeEnsureGitExcludeStep(deps, {
+          environmentId: input.environmentId,
+          witness: input.witness,
+          targetIdentity: input.targetIdentity,
+          leaf: input.leaf,
+          ownedGit: input.git,
+          expectedLeaf: { kind: "owned", identity: input.beforeTree.identity },
+          slotKinds: ["quarantine"],
+          image,
+        }),
+      );
+      continue;
+    }
+    if (stepKind === "quarantine-copy") {
+      built.push(
+        makeQuarantineCopyStep(deps, {
+          environmentId: input.environmentId,
+          witness: input.witness,
+          targetIdentity: input.targetIdentity,
+          leaf: input.leaf,
+          git: input.git,
+          beforeTree: input.beforeTree,
+          stagedArchive: input.stagedArchive,
+          image,
         }),
       );
       continue;

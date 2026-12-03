@@ -39,6 +39,7 @@ import {
   makeCopyOperationObserver,
   makeCopyStartupObserver,
   type CopyInstallPersistedPlan,
+  type CopyRemovePersistedPlan,
   type CopyUpdatePersistedPlan,
 } from "./skillCopyRecovery.ts";
 import { SkillPlacementId } from "./SkillPlacementStore.ts";
@@ -668,6 +669,222 @@ describe("skillCopyRecovery", () => {
           isStartup: true,
         });
         assert.deepStrictEqual(yield* observeOperationOutcome(worker, op4, startupObserver), {
+          kind: "inconclusive",
+        });
+      }),
+  );
+
+  it.effect(
+    "classifies remove-copy across unchanged, safe exclude-only partial, live quarantine, crash quarantine, mid-discard, unmarked absence after discard, and final applied candidate",
+    () =>
+      Effect.gen(function* () {
+        const beforeTreeDigest = `sha256:${"a".repeat(64)}` as LibraryContentDigest;
+        const beforeDescDigest = `sha256:${"b".repeat(64)}` as LibraryContentDigest;
+        const beforeRawFingerprint = `sha256:${"c".repeat(64)}` as LibraryContentDigest;
+        const placementId = SkillPlacementId.make("2".repeat(32));
+
+        const removePlan: CopyRemovePersistedPlan = {
+          copyVersion: 1,
+          mode: "remove-copy",
+          placementId,
+          witness: makePlan(true).witness,
+          leaf: "Demo-Skill",
+          beforePlacement: {
+            placementId,
+            packageId: PKG_ID,
+            revisionId: REV_ID,
+            componentId: COMP_ID,
+            installedFingerprint: beforeRawFingerprint,
+            rowVersion: 1,
+            realizationCheckoutKey: "registered",
+            ownedRootId: "physical:v1:neutral:dev:1:ino:10",
+          },
+          beforeTree: {
+            identity: { dev: "1", ino: "77" },
+            digest: beforeTreeDigest,
+            descriptorDigest: beforeDescDigest,
+            rawFingerprint: beforeRawFingerprint,
+            classification: "unchanged",
+          },
+          git: makePlan(true).git,
+          steps: ["ensure-git-exclude", "quarantine-copy", "discard-quarantine"],
+        };
+        assert.isTrue(Option.isSome(decodeCopyPersistedPlan(removePlan)));
+
+        const stepImages = copyPersistedStepImages(removePlan);
+        const beforeSummary: SkillTreeSummary = {
+          kind: "tree-summary",
+          identity: { dev: 1n, ino: 77n },
+          digest: beforeTreeDigest,
+          descriptorDigest: beforeDescDigest,
+          rawFingerprint: beforeRawFingerprint,
+          entryCount: 2,
+          fileCount: 1,
+          directoryCount: 1,
+          totalBytes: 64,
+        };
+
+        let currentProved = makeProved({
+          leaf: "Demo-Skill",
+          entry: { kind: "present", type: "Directory", identity: { dev: 1n, ino: 77n } },
+        });
+        let currentExclude: Effect.Success<
+          ReturnType<Excludes.GitSkillExcludes["Service"]["inspect"]>
+        > = {
+          status: "ok",
+          blockPresent: false,
+          blockDigest: null,
+          hasReservedSlotRules: false,
+          managedLeaves: [],
+        };
+        let currentLeftovers: ReadonlyArray<{
+          readonly kind: "stage" | "quarantine" | "swap";
+          readonly operationId: SkillOperationId;
+        }> = [];
+        let leafObserve: SkillTreeSummary | { readonly kind: "absent" } = beforeSummary;
+        let quarantineObserve: SkillTreeSummary | { readonly kind: "absent" } = { kind: "absent" };
+
+        const targets = {
+          proveDestinationRecovery: () => Effect.succeed(currentProved),
+        } as unknown as Target.SkillMutationTarget["Service"];
+        const excludes = {
+          inspect: () => Effect.succeed(currentExclude),
+        } as unknown as Excludes.GitSkillExcludes["Service"];
+        const worker = {
+          dispatch: (job: { readonly op: string }) =>
+            job.op === "listLeftovers"
+              ? Effect.succeed(currentLeftovers)
+              : Effect.die(`unexpected job ${job.op}`),
+          observe: (_target: unknown, slot?: { readonly kind: "stage" | "quarantine" | "swap" }) =>
+            Effect.succeed(slot?.kind === "quarantine" ? quarantineObserve : leafObserve),
+        } as unknown as Worker.SkillMutationWorker["Service"];
+
+        const observer = makeCopyOperationObserver({ targets, excludes, worker });
+        const makeRemoveOp = (
+          states: ReadonlyArray<{
+            readonly state: "pending" | "done";
+            readonly receipt: Journal.SkillStepReceipt | null;
+          }>,
+        ): SkillJournalOperation => ({
+          opId: OP_ID,
+          issuerSessionId: AuthSessionId.make("sess-1"),
+          requestId: SkillOperationRequestId.make("req-rm"),
+          targetIdentity: TARGET_ID,
+          kind: "remove-copy",
+          preconditionDigest: "e".repeat(64),
+          schemaVersion: 1,
+          status: "pending",
+          planJson: JSON.stringify({
+            executorVersion: 1,
+            reviewIdDigest: `sha256:${"f".repeat(64)}`,
+            direction: "forward",
+            operationClass: "filesystem",
+            action: "remove-copy",
+            plan: removePlan,
+          }),
+          preimageRef: OP_ID,
+          reservedBytes: 256,
+          createdAt: 1,
+          finishedAt: null,
+          projectId: PROJECT_ID,
+          undoOfOpId: null,
+          repairsOpId: null,
+          undoneByOpId: null,
+          finishDetails: null,
+          steps: stepImages.map((image, ordinal) => ({
+            ordinal,
+            preimage: image.preimage,
+            postimage: image.postimage,
+            undo:
+              ordinal === 1
+                ? { sha256: "9".repeat(64), size: 256, format: "tree-archive-v1" as const }
+                : null,
+            state: states[ordinal]!.state,
+            receipt: states[ordinal]!.receipt,
+          })),
+        });
+
+        const excludeReceipt: Journal.SkillStepReceipt = {
+          version: 1,
+          kind: "git-exclude",
+          blockPresent: true,
+          ruleDigest: BLOCK_DIGEST,
+        };
+        const beforeReceipt: Journal.SkillStepReceipt = {
+          version: 1,
+          kind: "tree",
+          identity: { dev: "1", ino: "77" },
+          contentModeDigest: beforeTreeDigest,
+          descriptorDigest: beforeDescDigest,
+        };
+        const absentReceipt: Journal.SkillStepReceipt = { version: 1, kind: "absent" };
+
+        // 1. Unchanged -> proved with all preimages.
+        const op0 = makeRemoveOp([
+          { state: "pending", receipt: null },
+          { state: "pending", receipt: null },
+          { state: "pending", receipt: null },
+        ]);
+        const obs0 = yield* observeOperationOutcome(worker, op0, observer);
+        assert.strictEqual(obs0.kind, "proved");
+
+        // 2. Safe exclude-only partial -> proved & safe partial.
+        currentExclude = {
+          status: "ok",
+          blockPresent: true,
+          blockDigest: BLOCK_DIGEST,
+          hasReservedSlotRules: true,
+          managedLeaves: [],
+        };
+        const op1 = makeRemoveOp([
+          { state: "done", receipt: excludeReceipt },
+          { state: "pending", receipt: null },
+          { state: "pending", receipt: null },
+        ]);
+        const obs1 = yield* observeOperationOutcome(worker, op1, observer);
+        assert.strictEqual(obs1.kind, "proved");
+        assert.isTrue(observer.isSafePartialPrefix?.(op1, 1, removePlan));
+
+        // 3. Quarantine done + slot intact: allowed live, rejected on settle/startup.
+        currentProved = makeProved({ leaf: "Demo-Skill", entry: { kind: "absent" } });
+        leafObserve = { kind: "absent" };
+        quarantineObserve = beforeSummary;
+        currentLeftovers = [{ kind: "quarantine", operationId: OP_ID }];
+        const op2 = makeRemoveOp([
+          { state: "done", receipt: excludeReceipt },
+          { state: "done", receipt: beforeReceipt },
+          { state: "pending", receipt: null },
+        ]);
+        const obs2Live = yield* observeOperationOutcome(worker, op2, observer, undefined, {
+          allowExpectedLiveSlots: true,
+        });
+        assert.strictEqual(obs2Live.kind, "proved");
+        assert.isFalse(observer.isSafePartialPrefix?.(op2, 2, removePlan));
+        assert.deepStrictEqual(yield* observeOperationOutcome(worker, op2, observer), {
+          kind: "inconclusive",
+        });
+
+        // 4. Unmarked absence after discard (quarantine gone while discard still pending) -> inconclusive!
+        currentLeftovers = [];
+        quarantineObserve = { kind: "absent" };
+        assert.deepStrictEqual(yield* observeOperationOutcome(worker, op2, observer), {
+          kind: "inconclusive",
+        });
+
+        // 5. All steps done: proved live, rejected on startup!
+        const op3 = makeRemoveOp([
+          { state: "done", receipt: excludeReceipt },
+          { state: "done", receipt: beforeReceipt },
+          { state: "done", receipt: absentReceipt },
+        ]);
+        assert.strictEqual((yield* observeOperationOutcome(worker, op3, observer)).kind, "proved");
+        const startupObserver = makeCopyOperationObserver({
+          targets,
+          excludes,
+          worker,
+          isStartup: true,
+        });
+        assert.deepStrictEqual(yield* observeOperationOutcome(worker, op3, startupObserver), {
           kind: "inconclusive",
         });
       }),

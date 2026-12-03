@@ -17,13 +17,18 @@ import * as Reviews from "./SkillOperationReviews.ts";
 import { SkillPlacementStore } from "./SkillPlacementStore.ts";
 import {
   applyCopyInstall,
+  applyCopyRemove,
   applyCopyUpdate,
   previewCopyInstall,
+  previewCopyRemove,
   previewCopyUpdate,
   type CopyDependencies,
   type CopyInstallApplyInput,
   type CopyInstallPreviewInput,
   type CopyInstallPreviewResult,
+  type CopyRemoveApplyInput,
+  type CopyRemovePreviewInput,
+  type CopyRemovePreviewResult,
   type CopyUpdateApplyInput,
   type CopyUpdatePreviewInput,
   type CopyUpdatePreviewResult,
@@ -33,6 +38,9 @@ export type {
   CopyInstallApplyInput,
   CopyInstallPreviewInput,
   CopyInstallPreviewResult,
+  CopyRemoveApplyInput,
+  CopyRemovePreviewInput,
+  CopyRemovePreviewResult,
   CopyUpdateApplyInput,
   CopyUpdatePreviewInput,
   CopyUpdatePreviewResult,
@@ -50,6 +58,12 @@ export interface SkillPlacementsShape {
   ) => Effect.Effect<CopyUpdatePreviewResult, never>;
   readonly applyCopyUpdate: (
     input: CopyUpdateApplyInput,
+  ) => Effect.Effect<Executor.SkillOperationExecuteResult, SkillOperationExecutorError>;
+  readonly previewCopyRemove: (
+    input: CopyRemovePreviewInput,
+  ) => Effect.Effect<CopyRemovePreviewResult, never>;
+  readonly applyCopyRemove: (
+    input: CopyRemoveApplyInput,
   ) => Effect.Effect<Executor.SkillOperationExecuteResult, SkillOperationExecutorError>;
 }
 
@@ -81,6 +95,12 @@ const make = Effect.gen(function* () {
     ),
     applyCopyUpdate: Effect.fn("SkillPlacements.applyCopyUpdate")((input) =>
       applyCopyUpdate(deps, input),
+    ),
+    previewCopyRemove: Effect.fn("SkillPlacements.previewCopyRemove")((input) =>
+      previewCopyRemove(deps, input),
+    ),
+    applyCopyRemove: Effect.fn("SkillPlacements.applyCopyRemove")((input) =>
+      applyCopyRemove(deps, input),
     ),
   } satisfies SkillPlacementsShape;
 });
