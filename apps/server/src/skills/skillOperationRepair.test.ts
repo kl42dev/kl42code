@@ -2626,4 +2626,180 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
         );
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.live(
+    "refuses changed at Apply when savedArchive or offeredDispositions drift between Preview and Apply (R-88)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture();
+        let blockDiscard = false;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const journal = yield* Journal.SkillOperationJournal;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-r88-drift",
+            componentId: "r88-skill",
+            skillMd: "---\nname: r88-skill\ndescription: r88\n---\n# r88\n",
+            supportFiles: [{ path: "payload.txt", bytes: "last-copy-bytes\n" }],
+          });
+          const installed = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "r88-ack-drift",
+            ref,
+            requestId: "req-r88-inst",
+          });
+
+          // Remove Copy fails at discard -> repair-required with intact quarantine + saved archive.
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: installed.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r88-rem"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(remRes.operation.status, "repair-required");
+          const parentOpId = remRes.operation.opId;
+
+          // Move quarantine out of checkout so leaf is absent and slots are absent; archive is the last copy.
+          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${parentOpId}`), {
+            recursive: true,
+            force: true,
+          });
+          const archiveDir = fx.path.join(fx.undoRoot, parentOpId);
+          const archiveFile = fx.path.join(archiveDir, "0.bin");
+          const validArchiveBytes = NodeFS.readFileSync(archiveFile);
+
+          // Temporarily corrupt one byte so real worker verifyArchive returns unverifiable at Preview.
+          const corrupted = Buffer.from(validArchiveBytes);
+          corrupted[corrupted.byteLength - 1] = corrupted[corrupted.byteLength - 1]! ^ 0xff;
+          NodeFS.writeFileSync(archiveFile, corrupted, { mode: 0o600 });
+
+          const savedRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(savedRefused.status, "refused");
+          if (savedRefused.status === "refused") {
+            assert.strictEqual(savedRefused.reason, "undo-unavailable");
+          }
+
+          const ackPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(ackPrev.status, "ready");
+          if (ackPrev.status !== "ready") return;
+          assert.deepStrictEqual(ackPrev.offeredDispositions, ["acknowledge"]);
+
+          // Archive is intact and verifiable again before Apply -> row 13 (restore-saved + acknowledge).
+          NodeFS.writeFileSync(archiveFile, validArchiveBytes, { mode: 0o600 });
+
+          const applyRes = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: ackPrev.reviewId,
+              requestId: SkillOperationRequestId.make("req-r88-ack-apply"),
+            }),
+          );
+          assert.isTrue(Result.isFailure(applyRes));
+          if (Result.isFailure(applyRes)) {
+            assert.strictEqual(applyRes.failure.reason, "changed");
+          }
+          // Parent MUST remain repair-required and the valid archive MUST still be on disk!
+          assert.strictEqual(
+            (yield* journal.findById(parentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.isTrue(NodeFS.existsSync(archiveFile));
+          assert.deepStrictEqual(NodeFS.readFileSync(archiveFile), validArchiveBytes);
+
+          // Also verify restore seal binds savedArchive state: preview restore with archive verified,
+          // remove archive before Apply -> restore seal MUST refuse changed (even though restore does not read archive).
+          const inst2 = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "r88-restore-drift",
+            ref,
+            requestId: "req-r88-inst2",
+          });
+          blockDiscard = true;
+          const rem2Prev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: inst2.placementId,
+          });
+          assert.strictEqual(rem2Prev.status, "ready");
+          if (rem2Prev.status !== "ready") return;
+          const rem2Res = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: rem2Prev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r88-rem2"),
+          });
+          blockDiscard = false;
+          const parent2OpId = rem2Res.operation.opId;
+
+          const restorePrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parent2OpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(restorePrev.status, "ready");
+          if (restorePrev.status !== "ready") return;
+
+          // Delete saved archive between Preview and Apply -> decision input savedArchive drifted verified -> missing.
+          NodeFS.rmSync(fx.path.join(fx.undoRoot, parent2OpId), { recursive: true, force: true });
+          const restoreDrift = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: restorePrev.reviewId,
+              requestId: SkillOperationRequestId.make("req-r88-restore-apply"),
+            }),
+          );
+          assert.isTrue(Result.isFailure(restoreDrift));
+          if (Result.isFailure(restoreDrift)) {
+            assert.strictEqual(restoreDrift.failure.reason, "changed");
+          }
+          assert.strictEqual(
+            (yield* journal.findById(parent2OpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

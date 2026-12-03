@@ -78,9 +78,12 @@ import {
 import {
   COPY_REPAIR_REFUSAL_GUIDANCE,
   decideCopyRepair,
+  sameCopyRepairDecisionSnapshot,
   type CopyRepairActiveChildState,
   type CopyRepairCheckoutState,
   type CopyRepairDecision,
+  type CopyRepairDecisionInput,
+  type CopyRepairDecisionSnapshot,
   type CopyRepairDisclosures,
   type CopyRepairDispositionKind,
   type CopyRepairDispositionPlan,
@@ -227,6 +230,152 @@ const CopyRepairPersistedPlanSchema = Schema.Union([
 ]);
 type CopyRepairPersistedPlan = typeof CopyRepairPersistedPlanSchema.Type;
 
+const CopyRepairDispositionKindSchema = Schema.Literals([
+  "restore",
+  "restore-saved",
+  "acknowledge",
+]);
+
+const CopyRepairEffectKindSchema = Schema.Literals([
+  "ensure-git-exclude",
+  "restore-quarantine",
+  "publish-saved-archive",
+  "record-repair-ack",
+]);
+
+const CopyRepairPlacementEffectSchema = Schema.Literals([
+  "reconcile-before-placement",
+  "reconcile-published-placement",
+  "insert-restore-placement",
+  "delete-before-placement",
+  "none",
+]);
+
+const CopyRepairObservedLeafSchema = Schema.Literals([
+  "absent",
+  "reviewed-before-tree",
+  "edited-owned-before-tree",
+  "published-marked-tree",
+  "other-tree",
+  "non-directory",
+  "wrong-case",
+]);
+
+const CopyRepairCheckoutUnavailableReasonSchema = Schema.Literals([
+  "target-unavailable",
+  "wrong-checkout",
+  "checkout-fallback",
+  "protected",
+  "unreadable",
+  "symlink",
+  "wrong-type",
+  "parent-missing",
+  "changed",
+  "alternate-parent",
+  "unowned-repository",
+  "read-only-task",
+  "scratch",
+  "registered-git-file",
+  "subdirectory-worktree",
+]);
+
+const CopyRepairDecisionInputSchema = Schema.Struct({
+  originalMode: Schema.Literals([
+    "install-copy",
+    "update-copy",
+    "remove-copy",
+    "undo-install-copy",
+    "undo-update-copy",
+    "undo-remove-copy",
+  ]),
+  originalStatus: SkillOps.SkillOperationStatus,
+  originalRepairsOpId: Schema.NullOr(Schema.String),
+  steps: Schema.Array(
+    Schema.Struct({
+      ordinal: Schema.Int,
+      kind: Schema.Literals([
+        "ensure-git-exclude",
+        "quarantine-copy",
+        "publish-copy",
+        "publish-archive",
+        "discard-quarantine",
+      ]),
+      state: Schema.Literals(["pending", "done"]),
+      receiptKind: Schema.NullOr(Schema.Literals(["git-exclude", "tree", "absent", "other"])),
+    }),
+  ),
+  activeRepairChild: Schema.Union([
+    Schema.Struct({ kind: Schema.Literal("none") }),
+    Schema.Struct({ kind: Schema.Literal("pending"), opId: Schema.String }),
+    Schema.Struct({ kind: Schema.Literal("repair-required"), opId: Schema.String }),
+  ]),
+  needsOwnedGitExclude: Schema.Boolean,
+  placement: Schema.Literals(["matches-before", "absent", "drifted", "vacant", "occupied-row"]),
+  checkout: Schema.Union([
+    Schema.Struct({
+      kind: Schema.Literal("present"),
+      leaf: CopyRepairObservedLeafSchema,
+      slots: Schema.Struct({
+        quarantine: Schema.Literals(["absent", "intact", "partial", "foreign"]),
+        stage: Schema.Literals(["absent", "present"]),
+        swap: Schema.Literals(["absent", "present"]),
+        priorRepairSlotsPresent: Schema.Boolean,
+      }),
+    }),
+    Schema.Struct({ kind: Schema.Literal("verified-gone") }),
+    Schema.Struct({
+      kind: Schema.Literal("unavailable"),
+      reason: CopyRepairCheckoutUnavailableReasonSchema,
+    }),
+  ]),
+  savedArchive: Schema.Literals(["not-applicable", "verified", "missing", "unverifiable"]),
+});
+
+const CopyRepairDecisionSnapshotSchema = Schema.Struct({
+  input: CopyRepairDecisionInputSchema,
+  verifiedArchive: Schema.NullOr(
+    Schema.Struct({
+      ownerOpId: Schema.String,
+      stepOrdinal: Schema.Int,
+      sha256: Schema.String,
+      byteLength: Schema.Int,
+      expectedDescriptorDigest: Schema.String,
+    }),
+  ),
+  offeredDispositions: Schema.Array(CopyRepairDispositionKindSchema),
+  selected: Schema.Struct({
+    disposition: CopyRepairDispositionKindSchema,
+    finishDisposition: Schema.Literals(["restored", "resolved", "checkout-gone"]),
+    effects: Schema.Array(CopyRepairEffectKindSchema),
+    placementEffect: CopyRepairPlacementEffectSchema,
+    priorRepairId: Schema.NullOr(Schema.String),
+    requiresSavedArchive: Schema.Boolean,
+    preservesPartialQuarantineSlot: Schema.Boolean,
+    manualClearNotice: Schema.optionalKey(
+      Schema.Struct({
+        reason: Schema.Literal("repair-manual-clear"),
+        guidance: Schema.String,
+      }),
+    ),
+    disclosures: Schema.Struct({
+      checkoutGone: Schema.Boolean,
+      releasesOwnership: Schema.Boolean,
+      dropsSavedUndo: Schema.Boolean,
+      unpinsSourceUndo: Schema.Boolean,
+      preservesNewerOwnedEdits: Schema.Boolean,
+      unadoptedLeafPreserved: Schema.Boolean,
+      reconciledLeafState: Schema.Literals([
+        "absent",
+        "before-tree",
+        "edited-before-tree",
+        "published-tree",
+        "unadopted-occupant",
+        "checkout-gone",
+      ]),
+    }),
+  }),
+});
+
 const CopyRepairRestoreReviewMetadataSchema = Schema.Struct({
   repairReviewVersion: Schema.Literal(1),
   mode: Schema.Literal("repair-restore"),
@@ -241,6 +390,7 @@ const CopyRepairRestoreReviewMetadataSchema = Schema.Struct({
     Schema.isMinLength(1),
     Schema.isMaxLength(2),
   ),
+  decisionSnapshot: CopyRepairDecisionSnapshotSchema,
   preconditionDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
 });
 
@@ -271,6 +421,7 @@ const CopyRepairRestoreSavedReviewMetadataSchema = Schema.Struct({
     Schema.isMinLength(1),
     Schema.isMaxLength(2),
   ),
+  decisionSnapshot: CopyRepairDecisionSnapshotSchema,
   preconditionDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
 });
 
@@ -299,6 +450,7 @@ const CopyRepairAcknowledgeReviewMetadataSchema = Schema.Struct({
     Schema.isMinLength(1),
     Schema.isMaxLength(1),
   ),
+  decisionSnapshot: CopyRepairDecisionSnapshotSchema,
   preconditionDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
 });
 
@@ -1209,6 +1361,7 @@ interface InspectedCopyRepairState {
   readonly gitPlan: CopyInstallGitPlan | null;
   readonly needsOwnedGitExclude: boolean;
   readonly gitPlanError: "git-exclude-unavailable" | "git-exclude-ineffective" | null;
+  readonly decisionInput: CopyRepairDecisionInput;
   readonly decision: CopyRepairDecision;
 }
 
@@ -1648,7 +1801,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
     }),
   );
 
-  const decision = decideCopyRepair({
+  const decisionInput: CopyRepairDecisionInput = {
     originalMode: originalPlan.mode,
     originalStatus: originalOp.status,
     originalRepairsOpId: originalOp.repairsOpId,
@@ -1658,7 +1811,8 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
     placement: placementState,
     checkout: checkoutState,
     savedArchive: savedArchiveState,
-  });
+  };
+  const decision = decideCopyRepair(decisionInput);
 
   return {
     ok: true,
@@ -1675,10 +1829,57 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
       gitPlan,
       needsOwnedGitExclude,
       gitPlanError,
+      decisionInput,
       decision,
     },
   };
 });
+
+function buildCopyRepairDecisionSnapshot(
+  inspected: InspectedCopyRepairState,
+  selected: CopyRepairDispositionPlan,
+  offeredDispositions: ReadonlyArray<CopyRepairDispositionKind>,
+): CopyRepairDecisionSnapshot {
+  return {
+    input: inspected.decisionInput,
+    verifiedArchive:
+      inspected.verifiedArchive === null
+        ? null
+        : {
+            ownerOpId: inspected.verifiedArchive.ownerOpId,
+            stepOrdinal: inspected.verifiedArchive.stepOrdinal,
+            sha256: inspected.verifiedArchive.locator.sha256,
+            byteLength: inspected.verifiedArchive.locator.byteLength,
+            expectedDescriptorDigest: inspected.verifiedArchive.expectedDescriptorDigest,
+          },
+    offeredDispositions: [...offeredDispositions],
+    selected,
+  };
+}
+
+// R-88: single comparison of the whole reviewed decision against the fresh Apply decision,
+// used by all three seals (restore, restore-saved, acknowledge).
+function verifyReviewedRepairDecision(
+  reviewed: CopyRepairDecisionSnapshot,
+  inspected: InspectedCopyRepairState,
+  disposition: CopyRepairDispositionKind,
+):
+  | {
+      readonly ok: true;
+      readonly plan: CopyRepairDispositionPlan;
+      readonly offered: ReadonlyArray<CopyRepairDispositionKind>;
+    }
+  | { readonly ok: false } {
+  const selected = selectDispositionFromDecision(inspected.decision, disposition);
+  if (!selected.ok) {
+    return { ok: false };
+  }
+  const current = buildCopyRepairDecisionSnapshot(inspected, selected.plan, selected.offered);
+  if (!sameCopyRepairDecisionSnapshot(reviewed, current)) {
+    return { ok: false };
+  }
+  return selected;
+}
 
 function selectDispositionFromDecision(
   decision: CopyRepairDecision,
@@ -1782,6 +1983,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
 
     const steps = chosen.effects as ReadonlyArray<CopyRepairRestoreStepKind>;
     const targetIdentity = repairTargetIdentityForFilesystem(input.opId);
+    const decisionSnapshot = buildCopyRepairDecisionSnapshot(inspected, chosen, selected.offered);
     const preconditionDigest = copyRepairPreconditionDigest({
       mode: "repair-restore",
       originalOpId: input.opId,
@@ -1792,6 +1994,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
       beforeTree,
       git: inspected.gitPlan,
       steps,
+      decisionSnapshot,
     });
 
     const metadata: CopyRepairReviewMetadata = {
@@ -1805,6 +2008,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
       beforeTree,
       git: inspected.gitPlan,
       steps,
+      decisionSnapshot,
       preconditionDigest,
     };
 
@@ -1983,6 +2187,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
     const steps = chosen.effects as ReadonlyArray<CopyRepairRestoreSavedStepKind>;
     const targetIdentity = repairTargetIdentityForFilesystem(input.opId);
     const verifiedArchive = inspected.verifiedArchive;
+    const decisionSnapshot = buildCopyRepairDecisionSnapshot(inspected, chosen, selected.offered);
     const preconditionDigest = copyRepairPreconditionDigest({
       mode: "repair-restore-saved",
       originalOpId: input.opId,
@@ -2001,6 +2206,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
       preservesPartialQuarantineSlot: chosen.preservesPartialQuarantineSlot,
       git: inspected.gitPlan,
       steps,
+      decisionSnapshot,
     });
 
     const metadata: CopyRepairReviewMetadata = {
@@ -2022,6 +2228,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
       preservesPartialQuarantineSlot: chosen.preservesPartialQuarantineSlot,
       git: inspected.gitPlan,
       steps,
+      decisionSnapshot,
       preconditionDigest,
     };
 
@@ -2222,6 +2429,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
   const placementId = beforePlacement?.placementId ?? null;
   const steps: ReadonlyArray<CopyRepairAcknowledgeStepKind> = ["record-repair-ack"];
   const targetIdentity = repairTargetIdentityForAcknowledge(input.opId, priorRepairId);
+  const decisionSnapshot = buildCopyRepairDecisionSnapshot(inspected, chosen, selected.offered);
   const preconditionDigest = copyRepairPreconditionDigest({
     mode: "repair-acknowledge",
     originalOpId: input.opId,
@@ -2238,6 +2446,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
     beforeTree,
     publishedTarget,
     steps,
+    decisionSnapshot,
   });
 
   const metadata: CopyRepairReviewMetadata = {
@@ -2257,6 +2466,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
     beforeTree,
     publishedTarget,
     steps,
+    decisionSnapshot,
     preconditionDigest,
   };
 
@@ -2348,7 +2558,11 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
       const { inspected } = inspectedResult;
 
       if (meta.mode === "repair-acknowledge") {
-        const selected = selectDispositionFromDecision(inspected.decision, "acknowledge");
+        const selected = verifyReviewedRepairDecision(
+          meta.decisionSnapshot,
+          inspected,
+          "acknowledge",
+        );
         if (
           !selected.ok ||
           selected.plan.finishDisposition !== meta.finishDisposition ||
@@ -2702,7 +2916,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
       }
 
       if (meta.mode === "repair-restore") {
-        const selected = selectDispositionFromDecision(inspected.decision, "restore");
+        const selected = verifyReviewedRepairDecision(meta.decisionSnapshot, inspected, "restore");
         if (
           !selected.ok ||
           inspected.destinationProof === null ||
@@ -2922,7 +3136,11 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
       }
 
       // meta.mode === "repair-restore-saved"
-      const selected = selectDispositionFromDecision(inspected.decision, "restore-saved");
+      const selected = verifyReviewedRepairDecision(
+        meta.decisionSnapshot,
+        inspected,
+        "restore-saved",
+      );
       if (
         !selected.ok ||
         inspected.destinationProof === null ||

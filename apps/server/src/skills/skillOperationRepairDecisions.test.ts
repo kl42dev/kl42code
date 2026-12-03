@@ -3,8 +3,10 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   COPY_REPAIR_REFUSAL_GUIDANCE,
   decideCopyRepair,
+  sameCopyRepairDecisionSnapshot,
   type CopyRepairDecision,
   type CopyRepairDecisionInput,
+  type CopyRepairDecisionSnapshot,
   type CopyRepairDispositionKind,
   type CopyRepairObservedLeaf,
   type CopyRepairObservedSlots,
@@ -679,5 +681,110 @@ describe("decideCopyRepair", () => {
     // Sanity check: guidance catalog is non-empty.
     assert.isAbove(COPY_REPAIR_REFUSAL_GUIDANCE["repair-manual-clear"].length, 0);
     assert.isAbove(COPY_REPAIR_REFUSAL_GUIDANCE["checkout-gone"].length, 0);
+  });
+
+  it("compares whole decision snapshots across all inputs, archive identity, and offered dispositions (R-88)", () => {
+    const makeSnapshot = (
+      input: CopyRepairDecisionInput,
+      disposition: CopyRepairDispositionKind,
+      verifiedArchive: CopyRepairDecisionSnapshot["verifiedArchive"],
+    ): CopyRepairDecisionSnapshot => {
+      const decision = decideCopyRepair(input);
+      assert.strictEqual(decision.kind, "offer");
+      if (decision.kind !== "offer") throw new Error("expected offer");
+      const selected = decision.offered.find((item) => item.disposition === disposition);
+      assert.isDefined(selected);
+      return {
+        input,
+        verifiedArchive,
+        offeredDispositions: offeredKinds(decision),
+        selected: selected!,
+      };
+    };
+
+    const verifiedMeta = {
+      ownerOpId: "a".repeat(32),
+      stepOrdinal: 0,
+      sha256: `sha256:${"1".repeat(64)}`,
+      byteLength: 512,
+      expectedDescriptorDigest: `sha256:${"2".repeat(64)}`,
+    };
+
+    const baseInput = baseUpdateInput({
+      originalMode: "remove-copy",
+      steps: removeSteps(1),
+      checkout: { kind: "present", leaf: "absent", slots: ABSENT_SLOTS },
+      savedArchive: "verified",
+    });
+    const baseAck = makeSnapshot(baseInput, "acknowledge", verifiedMeta);
+
+    // Exact match returns true.
+    assert.isTrue(
+      sameCopyRepairDecisionSnapshot(baseAck, makeSnapshot(baseInput, "acknowledge", verifiedMeta)),
+    );
+
+    // QA finding 1 row: reviewed while archive unverifiable (offered ["acknowledge"]) vs
+    // Apply when archive verifies (offered ["restore-saved", "acknowledge"]) -> MUST differ!
+    const unverifiableAck = makeSnapshot(
+      { ...baseInput, savedArchive: "unverifiable" },
+      "acknowledge",
+      null,
+    );
+    assert.deepStrictEqual(unverifiableAck.offeredDispositions, ["acknowledge"]);
+    assert.deepStrictEqual(baseAck.offeredDispositions, ["restore-saved", "acknowledge"]);
+    assert.isFalse(sameCopyRepairDecisionSnapshot(unverifiableAck, baseAck));
+
+    // Verified archive sha256 or byteLength drift -> MUST differ!
+    assert.isFalse(
+      sameCopyRepairDecisionSnapshot(baseAck, {
+        ...baseAck,
+        verifiedArchive: { ...verifiedMeta, sha256: `sha256:${"9".repeat(64)}` },
+      }),
+    );
+    assert.isFalse(
+      sameCopyRepairDecisionSnapshot(baseAck, {
+        ...baseAck,
+        verifiedArchive: { ...verifiedMeta, byteLength: 513 },
+      }),
+    );
+
+    // Intact restore reviewed with archive verified vs Apply with archive missing -> MUST differ!
+    const restoreVerified = makeSnapshot(
+      baseUpdateInput({
+        originalMode: "remove-copy",
+        steps: removeSteps(1),
+        checkout: {
+          kind: "present",
+          leaf: "absent",
+          slots: { ...ABSENT_SLOTS, quarantine: "intact" },
+        },
+        savedArchive: "verified",
+      }),
+      "restore",
+      verifiedMeta,
+    );
+    const restoreMissing = makeSnapshot(
+      baseUpdateInput({
+        originalMode: "remove-copy",
+        steps: removeSteps(1),
+        checkout: {
+          kind: "present",
+          leaf: "absent",
+          slots: { ...ABSENT_SLOTS, quarantine: "intact" },
+        },
+        savedArchive: "missing",
+      }),
+      "restore",
+      null,
+    );
+    assert.isFalse(sameCopyRepairDecisionSnapshot(restoreVerified, restoreMissing));
+
+    // Git exclude flag drift -> MUST differ!
+    const excludeNeeded = makeSnapshot(
+      { ...baseInput, needsOwnedGitExclude: true },
+      "acknowledge",
+      verifiedMeta,
+    );
+    assert.isFalse(sameCopyRepairDecisionSnapshot(baseAck, excludeNeeded));
   });
 });

@@ -186,6 +186,21 @@ export type CopyRepairDecision =
       readonly unavailable: CopyRepairUnavailableMap;
     } & CopyRepairRefusal);
 
+export interface CopyRepairVerifiedArchiveIdentity {
+  readonly ownerOpId: string;
+  readonly stepOrdinal: number;
+  readonly sha256: string;
+  readonly byteLength: number;
+  readonly expectedDescriptorDigest: string;
+}
+
+export interface CopyRepairDecisionSnapshot {
+  readonly input: CopyRepairDecisionInput;
+  readonly verifiedArchive: CopyRepairVerifiedArchiveIdentity | null;
+  readonly offeredDispositions: ReadonlyArray<CopyRepairDispositionKind>;
+  readonly selected: CopyRepairDispositionPlan;
+}
+
 export const COPY_REPAIR_REFUSAL_GUIDANCE: Readonly<Record<CopyRepairRefusalReason, string>> = {
   "invalid-transition":
     "This operation is not eligible for Copy repair in its current recorded state.",
@@ -747,4 +762,140 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
       "restore-saved": makeRefusal("target-occupied", "leaf-occupied"),
     },
   };
+}
+
+function sameCheckoutState(left: CopyRepairCheckoutState, right: CopyRepairCheckoutState): boolean {
+  if (left.kind !== right.kind) {
+    return false;
+  }
+  if (left.kind === "verified-gone") {
+    return true;
+  }
+  if (left.kind === "unavailable" && right.kind === "unavailable") {
+    return left.reason === right.reason;
+  }
+  if (left.kind === "present" && right.kind === "present") {
+    return (
+      left.leaf === right.leaf &&
+      left.slots.quarantine === right.slots.quarantine &&
+      left.slots.stage === right.slots.stage &&
+      left.slots.swap === right.slots.swap &&
+      left.slots.priorRepairSlotsPresent === right.slots.priorRepairSlotsPresent
+    );
+  }
+  return false;
+}
+
+function sameActiveRepairChild(
+  left: CopyRepairActiveChildState,
+  right: CopyRepairActiveChildState,
+): boolean {
+  if (left.kind !== right.kind) {
+    return false;
+  }
+  if (left.kind === "none") {
+    return true;
+  }
+  return right.kind !== "none" && left.opId === right.opId;
+}
+
+function sameSourceSteps(
+  left: ReadonlyArray<CopyRepairSourceStepSnapshot>,
+  right: ReadonlyArray<CopyRepairSourceStepSnapshot>,
+): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index]!;
+    const b = right[index]!;
+    if (
+      a.ordinal !== b.ordinal ||
+      a.kind !== b.kind ||
+      a.state !== b.state ||
+      a.receiptKind !== b.receiptKind
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameVerifiedArchiveIdentity(
+  left: CopyRepairVerifiedArchiveIdentity | null,
+  right: CopyRepairVerifiedArchiveIdentity | null,
+): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+  return (
+    left.ownerOpId === right.ownerOpId &&
+    left.stepOrdinal === right.stepOrdinal &&
+    left.sha256 === right.sha256 &&
+    left.byteLength === right.byteLength &&
+    left.expectedDescriptorDigest === right.expectedDescriptorDigest
+  );
+}
+
+function sameStringList(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameDisclosures(left: CopyRepairDisclosures, right: CopyRepairDisclosures): boolean {
+  return (
+    left.checkoutGone === right.checkoutGone &&
+    left.releasesOwnership === right.releasesOwnership &&
+    left.dropsSavedUndo === right.dropsSavedUndo &&
+    left.unpinsSourceUndo === right.unpinsSourceUndo &&
+    left.preservesNewerOwnedEdits === right.preservesNewerOwnedEdits &&
+    left.unadoptedLeafPreserved === right.unadoptedLeafPreserved &&
+    left.reconciledLeafState === right.reconciledLeafState
+  );
+}
+
+function sameDispositionPlan(
+  left: CopyRepairDispositionPlan,
+  right: CopyRepairDispositionPlan,
+): boolean {
+  return (
+    left.disposition === right.disposition &&
+    left.finishDisposition === right.finishDisposition &&
+    sameStringList(left.effects, right.effects) &&
+    left.placementEffect === right.placementEffect &&
+    left.priorRepairId === right.priorRepairId &&
+    left.requiresSavedArchive === right.requiresSavedArchive &&
+    left.preservesPartialQuarantineSlot === right.preservesPartialQuarantineSlot &&
+    (left.manualClearNotice?.reason ?? null) === (right.manualClearNotice?.reason ?? null) &&
+    (left.manualClearNotice?.guidance ?? null) === (right.manualClearNotice?.guidance ?? null) &&
+    sameDisclosures(left.disclosures, right.disclosures)
+  );
+}
+
+/** R-88: single comparison of the whole reviewed repair decision against the fresh Apply decision. */
+export function sameCopyRepairDecisionSnapshot(
+  reviewed: CopyRepairDecisionSnapshot,
+  current: CopyRepairDecisionSnapshot,
+): boolean {
+  return (
+    reviewed.input.originalMode === current.input.originalMode &&
+    reviewed.input.originalStatus === current.input.originalStatus &&
+    reviewed.input.originalRepairsOpId === current.input.originalRepairsOpId &&
+    sameSourceSteps(reviewed.input.steps, current.input.steps) &&
+    sameActiveRepairChild(reviewed.input.activeRepairChild, current.input.activeRepairChild) &&
+    reviewed.input.needsOwnedGitExclude === current.input.needsOwnedGitExclude &&
+    reviewed.input.placement === current.input.placement &&
+    sameCheckoutState(reviewed.input.checkout, current.input.checkout) &&
+    reviewed.input.savedArchive === current.input.savedArchive &&
+    sameVerifiedArchiveIdentity(reviewed.verifiedArchive, current.verifiedArchive) &&
+    sameStringList(reviewed.offeredDispositions, current.offeredDispositions) &&
+    sameDispositionPlan(reviewed.selected, current.selected)
+  );
 }
