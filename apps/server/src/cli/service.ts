@@ -14,15 +14,40 @@ import packageJson from "../../package.json" with { type: "json" };
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { upsertServiceEnv } from "../cloud/serviceEnv.ts";
-import { SERVICE_PENDING_LAYOUT_MESSAGE } from "../cloud/serviceLayoutAdmission.ts";
+import {
+  SERVICE_PENDING_LAYOUT_MESSAGE,
+  serviceLayoutMessage,
+} from "../cloud/serviceLayoutAdmission.ts";
 import * as ServiceProtection from "../cloud/serviceProtection.ts";
 import { compareExactServiceVersions, SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
-import { describeServiceUpdateFenceRemoval } from "../cloud/serviceUpdateFence.ts";
+import {
+  describeServiceUpdateFenceRemoval,
+  ServiceUpdateFenceReadError,
+} from "../cloud/serviceUpdateFence.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { Launcher } from "../serviceLauncher.ts";
 import { projectLocationFlags, resolveCliAuthConfig, resolveCliLocationConfig } from "./config.ts";
-import { resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
+import { hostShellWord, resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
+
+export const reportServiceAdmission = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+  operation.pipe(
+    Effect.catchIf(SecretStoreAdmission.isSecretStoreAdmissionError, (error) =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        return yield* new BootService.BootServiceAdmissionError({
+          reason:
+            error.cause instanceof ServiceUpdateFenceReadError
+              ? error.cause.message
+              : serviceLayoutMessage(
+                  error.reason,
+                  undefined,
+                  hostShellWord(platform, error.launcherBaseDir ?? error.baseDir),
+                ),
+        });
+      }),
+    ),
+  );
 
 export const layer = (config: ServerConfig.ServerConfig["Service"]) =>
   BootService.layer({
@@ -337,7 +362,7 @@ const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(
   const config =
     options?.locationOnly === true
       ? yield* resolveCliLocationConfig(flags, logLevel)
-      : yield* resolveCliAuthConfig(flags, logLevel);
+      : yield* reportServiceAdmission(resolveCliAuthConfig(flags, logLevel));
   return yield* run.pipe(Effect.provide(Layer.merge(layer(config), ServerConfig.layer(config))));
 });
 
@@ -357,7 +382,9 @@ const serviceInstallCommand = Command.make("install", serviceReconcileFlags).pip
     runServiceCommand(
       flags,
       Effect.gen(function* () {
-        const result = yield* reconcileService({ allowDowngrade: flags.allowDowngrade });
+        const result = yield* reportServiceAdmission(
+          reconcileService({ allowDowngrade: flags.allowDowngrade }),
+        );
         if (!result.changed) {
           yield* Console.log(
             `T3 Code service is already installed with t3@${packageJson.version} (${yield* resolveEntryPath}).`,
@@ -384,7 +411,9 @@ const serviceUpdateCommand = Command.make("update", serviceReconcileFlags).pipe(
         yield* Console.log(
           "`t3 service update` is deprecated: run `t3 update` to move to a newer release, or `t3 service install` to repair the service. Repairing now.",
         );
-        const result = yield* reconcileService({ allowDowngrade: flags.allowDowngrade });
+        const result = yield* reportServiceAdmission(
+          reconcileService({ allowDowngrade: flags.allowDowngrade }),
+        );
         if (!result.changed) {
           yield* Console.log(
             `T3 Code service is already using t3@${packageJson.version} (${yield* resolveEntryPath}).`,

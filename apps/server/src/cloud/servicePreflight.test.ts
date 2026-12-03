@@ -240,15 +240,20 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
           launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
         };
         const before = yield* fs.readDirectory(stateDir);
-        const reason = {
-          "restore journal": "restore_journal",
-          "invalid marker": "invalid_journal",
-          "linked base": "unsafe_home",
-          "linked state": "restore_journal",
+        const command = {
+          "restore journal": "t3 backup recover",
+          "invalid marker": "t3 secrets-store status",
+          "linked base": "t3 secrets-store status",
+          "linked state": "t3 backup recover",
         }[blocker];
         const direct = runServicePreflight({ ...input, platform });
         expect.soft(direct.status).toBe("blocked");
-        if (direct.status === "blocked") expect.soft(direct.reason).toContain(`(${reason})`);
+        if (direct.status === "blocked") {
+          expect.soft(direct.reason).toContain(command);
+          expect
+            .soft(direct.reason)
+            .not.toMatch(/\((restore_journal|invalid_journal|unsafe_home)\)/);
+        }
         expect.soft(yield* fs.readDirectory(stateDir)).toEqual(before);
 
         const staged = yield* runStagedServicePreflight({
@@ -258,7 +263,10 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
           runner: { run: () => Effect.die("staged runtime started on a blocked home") },
         }).pipe(Effect.flip);
         expect.soft(staged._tag).toBe("PinnedRuntimePreflightBlockedError");
-        expect.soft(staged.message).toContain(`(${reason})`);
+        expect.soft(staged.message).toContain(command);
+        expect
+          .soft(staged.message)
+          .not.toMatch(/\((restore_journal|invalid_journal|unsafe_home)\)/);
         expect.soft(yield* fs.readDirectory(stateDir)).toEqual(before);
         const lease = acquireServiceLayout(stateDir, [stateDir], "shared", (directory) =>
           servicePreflightLayoutBlocker(directory, false),
@@ -324,7 +332,8 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
         reason = staged.message;
       }
       if (kind === "unreadable") {
-        expect(reason).toContain("update-fence-unreadable");
+        expect(reason).toContain("Could not read the service update fence");
+        expect(reason).not.toContain("update-fence-unreadable");
         expect(reason).toContain(fence);
       } else {
         expect(reason).toContain(

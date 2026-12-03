@@ -354,7 +354,7 @@ it.effect.each(["active", "pending"] as const)(
           try: () => Launcher.abandonStoppedUpdate(baseDir),
           catch: (cause) => String(cause),
         }).pipe(Effect.flip);
-        assert.include(result, "update-fence-unreadable");
+        assert.include(result, "Could not read the service update fence");
         assert.include(result, fence);
       });
 
@@ -2280,7 +2280,7 @@ if (context.update?.status === "pending") {
       }),
   );
 
-  const requestRejectedUpdate = (backupSpaceProbe: Partial<BackupSpaceProbe>) =>
+  const requestRejectedUpdate = (backupSpaceProbe: Partial<BackupSpaceProbe>, unproved = false) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -2291,9 +2291,15 @@ if (context.update?.status === "pending") {
       const trialMarker = path.join(root, "trial-started");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
       yield* fs.writeFileString(databasePath, "database");
+      if (unproved) {
+        yield* fs.writeFileString(
+          path.join(path.dirname(databasePath), "secret-store-layout.json"),
+          "unproved fixture",
+        );
+      }
       const encoded = JSON.stringify({ databasePath, replyPath, trialMarker });
       const childSource = `
-import { writeFileSync } from "node:fs";
+const { writeFileSync } = require("node:fs");
 const paths = ${encoded};
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 if (context.update?.status === "pending") {
@@ -2318,6 +2324,8 @@ if (context.update?.status === "pending") {
           path,
           path.join(root, "runtime", "versions", version),
           childSource,
+          "",
+          unproved ? [1, 2] : undefined,
         );
       }
       yield* Effect.promise(() =>
@@ -2332,6 +2340,7 @@ if (context.update?.status === "pending") {
         yield* Effect.promise(() => readServiceState(statePath)),
         { backupSpaceProbe },
       );
+      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop()));
       yield* Effect.promise(() =>
         launcher.run().then(
           () => Promise.reject(new Error("launcher unexpectedly completed")),
@@ -2371,6 +2380,16 @@ if (context.update?.status === "pending") {
       assert.isFalse(trialStarted);
       assert.equal(state.activeVersion, "1.0.0");
       assert.isUndefined(state.update);
+    }),
+  );
+
+  it.effect("explains a self-update refusal when the live secret store cannot be verified", () =>
+    Effect.gen(function* () {
+      const { reason, state, trialStarted } = yield* requestRejectedUpdate({}, true);
+      expect(reason).toContain("t3 secrets-store status");
+      expect(reason).not.toContain("secret-store-maintenance");
+      expect(state.update).toBeUndefined();
+      expect(trialStarted).toBe(false);
     }),
   );
 
@@ -3763,7 +3782,9 @@ process.send({ type: "secret-store-maintenance", reason: ${JSON.stringify(refusa
         }),
       );
       const response = yield* Effect.promise(() => Promise.race([parked.promise, running]));
-      expect.soft(response).toContain(reason);
+      expect
+        .soft(response)
+        .toContain(blocker === "linked base" ? "t3 secrets-store status" : reason);
       expect.soft(yield* fs.readDirectory(directory, { recursive: true })).toEqual(before);
       expect(spawnedChildren.length - childCount).toBe(blocker === "invalid marker" ? 1 : 0);
     }),

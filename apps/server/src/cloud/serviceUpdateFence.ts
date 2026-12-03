@@ -26,7 +26,7 @@ export class ServiceUpdateFenceReadError extends Error {
 
   constructor(path: string, cause: unknown) {
     super(
-      `Could not read the service update fence at ${path} (update-fence-unreadable). Check its permissions and contents.`,
+      `Could not read the service update fence at ${path}. Check its permissions and contents.`,
       { cause },
     );
     this.path = path;

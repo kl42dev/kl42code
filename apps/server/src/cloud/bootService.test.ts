@@ -693,6 +693,11 @@ process.exit(child.status ?? 1);
           : yield* newer.install({ start: operation !== "deferred install" }).pipe(Effect.exit);
 
       expect(result._tag).toBe("Failure");
+      const refusal = Option.getOrUndefined(
+        Exit.findErrorOption<unknown, BootService.BootServiceError>(result),
+      )?.message;
+      expect(refusal).toContain("t3 secrets-store status");
+      expect(refusal).not.toContain("secret-store-maintenance");
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
       expect(
@@ -1799,7 +1804,8 @@ process.disconnect();
             ? yield* service.install().pipe(Effect.flip)
             : yield* service.restart.pipe(Effect.flip);
         expect(refused._tag).toBe("BootServiceAdmissionError");
-        expect(refused.message).toContain("update-fence-unreadable");
+        expect(refused.message).toContain("Could not read the service update fence");
+        expect(refused.message).not.toContain("update-fence-unreadable");
         expect(refused.message).toContain(fence);
       }),
   );

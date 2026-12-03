@@ -142,8 +142,8 @@ export function serviceLayoutMessage(
   path?: string,
   baseDirArgument?: string,
 ): string {
-  if (reason === "update-fence-unreadable" && path !== undefined) {
-    return `Could not read the service update fence at ${path} (${reason}). Check its permissions and contents.`;
+  if (reason === "update-fence-unreadable") {
+    return `Could not read the service update fence${path === undefined ? "" : ` at ${path}`}. Check its permissions and contents.`;
   }
   if (reason === "service_update_pending") {
     const status =
@@ -152,7 +152,22 @@ export function serviceLayoutMessage(
         : `\`t3 service status --base-dir ${baseDirArgument}\``;
     return `A service update owns this database. Run ${status} to see its state and recovery steps.`;
   }
-  return `This T3 home cannot start or change its background service while secret-store admission is blocked (${reason}). Stop T3 Code for this home, resolve the maintenance condition, then restart the service.`;
+  const home = baseDirArgument ?? "<home>";
+  switch (reason) {
+    case "restore_journal":
+      return `A backup restore is unfinished. Stop T3 Code for this home and run \`t3 backup recover --base-dir ${home}\`.`;
+    case "layout_recovery":
+    case "legacy_cleanup":
+    case "v2_cleanup":
+      return `A conversion of the secret store is unfinished. Stop T3 Code for this home and run \`t3 secrets-store recover --base-dir ${home}\`.`;
+    case "selection-locked":
+      return "Another operation is changing the service selection. Wait for it to finish, then retry.";
+    case "database-target-unproved":
+    case "database-admission-changed":
+      return "Could not verify the physical database for this service. Check the database path and permissions, then retry.";
+    default:
+      return `The secret-store layout cannot be verified for this service operation. Run \`t3 secrets-store status --base-dir ${home}\` to see its state and recovery steps.`;
+  }
 }
 
 /** A file-only SQLite alias can point at a second physical state directory. */

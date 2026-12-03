@@ -1209,9 +1209,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               serviceLayoutMessage(
                 admission.reason,
                 "path" in admission ? admission.path : undefined,
-                "launcherBaseDir" in admission
-                  ? hostShellWord(platform, admission.launcherBaseDir)
-                  : undefined,
+                hostShellWord(
+                  platform,
+                  "launcherBaseDir" in admission ? admission.launcherBaseDir : input.baseDir,
+                ),
               ),
             ),
       (admission) =>

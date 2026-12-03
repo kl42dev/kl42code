@@ -50,11 +50,12 @@ import { ServiceUpdateFenceReadError } from "./serviceUpdateFence.ts";
 const layoutRefusal = (
   admission: Extract<ReturnType<typeof acquireLiveServiceLayout>, { ok: false }>,
   platform: NodeJS.Platform,
+  baseDir: string,
 ) =>
   serviceLayoutMessage(
     admission.reason,
     "path" in admission ? admission.path : undefined,
-    "launcherBaseDir" in admission ? hostShellWord(platform, admission.launcherBaseDir) : undefined,
+    hostShellWord(platform, "launcherBaseDir" in admission ? admission.launcherBaseDir : baseDir),
   );
 
 export function servicePreflightLayoutBlocker(
@@ -96,9 +97,11 @@ export function runServicePreflight(input: {
   }
 
   const stateDir = input.stateDir ?? NodePath.dirname(input.databasePath);
+  const baseDir = NodePath.dirname(stateDir);
+  const home = hostShellWord(platform, baseDir);
   const blocked = (reason: string) => ({ status: "blocked", version, reason }) as const;
-  const pathBlocker = serviceHomePathBlocker(NodePath.dirname(stateDir), stateDir);
-  if (pathBlocker !== undefined) return blocked(serviceLayoutMessage(pathBlocker));
+  const pathBlocker = serviceHomePathBlocker(baseDir, stateDir);
+  if (pathBlocker !== undefined) return blocked(serviceLayoutMessage(pathBlocker, undefined, home));
   try {
     const physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
     const stateFence = findBlockingServiceUpdateFence(stateDir, input.updateId);
@@ -130,7 +133,7 @@ export function runServicePreflight(input: {
     );
   if (input.updateId !== undefined) {
     const blocker = checkLayout(stateDir);
-    if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker));
+    if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, undefined, home));
   }
 
   const admission =
@@ -138,7 +141,7 @@ export function runServicePreflight(input: {
       ? acquireLiveServiceLayout(stateDir, input.databasePath, undefined, checkLayout)
       : undefined;
   if (admission?.ok === false) {
-    return blocked(layoutRefusal(admission, platform));
+    return blocked(layoutRefusal(admission, platform, baseDir));
   }
   let recorded: ReturnType<typeof recordedMigrations>;
   try {
@@ -218,7 +221,10 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
           if (admission.ok) admission.release();
         }),
     );
-    if (!admission.ok) return yield* blocked(layoutRefusal(admission, platform));
+    if (!admission.ok)
+      return yield* blocked(
+        layoutRefusal(admission, platform, input.baseDir ?? NodePath.dirname(input.stateDir)),
+      );
     const stateDir = yield* Effect.try({
       try: () => physicalServiceDatabaseDirectory(input.stateDir, input.databasePath),
       catch: () => blocked(serviceLayoutMessage("database-target-unproved")),

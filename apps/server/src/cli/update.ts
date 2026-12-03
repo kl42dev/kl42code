@@ -284,7 +284,9 @@ export const updateCommand = Command.make("update", {
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       const logLevel = yield* GlobalFlag.LogLevel;
-      const config = yield* resolveCliAuthConfig(flags, logLevel);
+      const config = yield* CliService.reportServiceAdmission(
+        resolveCliAuthConfig(flags, logLevel),
+      );
       return yield* runUpdate({
         baseDir: config.baseDir,
         logsDir: config.logsDir,
