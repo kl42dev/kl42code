@@ -1129,24 +1129,14 @@ const make = Effect.gen(function* () {
     if (verifyTreeArchive === undefined) {
       return yield* refuse("undo-unavailable");
     }
-    const directory = yield* proveOperationUndoDirectory(operation.opId);
-    for (const step of operation.steps) {
-      if (step.undo === null) {
+    const locators = yield* locateOperationUndo(operation);
+    for (const locator of locators) {
+      if (locator === null) {
         continue;
       }
-      if (step.undo.format === TREE_ARCHIVE_UNDO_FORMAT) {
-        const locator: SkillOperationUndoLocator = {
-          directory,
-          fileName: `${step.ordinal}.bin`,
-          sha256: fromStoredArchiveDigest(step.undo.sha256),
-          byteLength: step.undo.size,
-        };
-        const exit = yield* Effect.exit(Effect.suspend(() => verifyTreeArchive(locator)));
-        if (!Exit.isSuccess(exit) || !exit.value) {
-          return yield* refuse("undo-unavailable");
-        }
-      } else {
-        yield* verifyInlineStep(operation.opId, step.ordinal, step.undo);
+      const exit = yield* Effect.exit(Effect.suspend(() => verifyTreeArchive(locator)));
+      if (!Exit.isSuccess(exit) || !exit.value) {
+        return yield* refuse("undo-unavailable");
       }
     }
   });
@@ -1501,15 +1491,7 @@ const make = Effect.gen(function* () {
           return yield* Effect.die(nativeStageResult.failure.defect);
         }
 
-        const writeInlineAndSync = Effect.gen(function* () {
-          for (const [ordinal, step] of resolvedSteps.entries()) {
-            if (step === null || step.kind !== "inline") continue;
-            yield* fs.open(fileFor(opId, ordinal), { flag: "wx", mode: 0o600 }).pipe(
-              Effect.flatMap((file) => file.writeAll(step.bytes).pipe(Effect.andThen(file.sync))),
-              Effect.scoped,
-            );
-          }
-
+        const syncAdoptedDirs = Effect.gen(function* () {
           const syncDirsResult = yield* Effect.try({
             try: () => {
               native.sync(opDirFd);
@@ -1530,7 +1512,7 @@ const make = Effect.gen(function* () {
           yield* syncUndoAncestors();
         });
 
-        yield* restore(writeInlineAndSync).pipe(
+        yield* restore(syncAdoptedDirs).pipe(
           Effect.onInterrupt(() => {
             closeOpDir();
             return settleMovedSlotsAborted(opId, participatingSlots, movedSlots, opDirCreated);
@@ -1584,6 +1566,8 @@ const make = Effect.gen(function* () {
     const resolvedSteps: Array<ResolvedStepUndo> = [];
     const participatingSlots: Array<CaptureSlotState> = [];
     const seenSlotIds = new Set<string>();
+    let hasInlineUndo = false;
+    let hasStagedUndo = false;
     let reservedBytes = 0;
     let adoptingSlotBudgetBytes = 0;
 
@@ -1593,6 +1577,10 @@ const make = Effect.gen(function* () {
         continue;
       }
       if (step.undo instanceof Uint8Array) {
+        if (hasStagedUndo) {
+          return yield* refuse("invalid-plan");
+        }
+        hasInlineUndo = true;
         const copy = new Uint8Array(step.undo);
         reservedBytes += copy.byteLength;
         resolvedSteps.push({ kind: "inline", bytes: copy });
@@ -1601,6 +1589,10 @@ const make = Effect.gen(function* () {
       if (!isStagedArchiveInput(step.undo)) {
         return yield* refuse("invalid-plan");
       }
+      if (hasInlineUndo) {
+        return yield* refuse("invalid-plan");
+      }
+      hasStagedUndo = true;
       const rawSlot = step.undo.slot as unknown;
       if (typeof rawSlot !== "object" || rawSlot === null || !(captureSlotTag in rawSlot)) {
         return yield* refuse("invalid-plan");

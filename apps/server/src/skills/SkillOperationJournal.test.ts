@@ -4046,3 +4046,61 @@ it.live(
       );
     }).pipe(Effect.provide(setup)),
 );
+
+it.effect.each(["inline-then-archive", "archive-then-inline"] as const)(
+  "reserve refuses a mixed inline and tree-archive undo plan (%s) before staging anything",
+  (order) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosixNativeHost)) return;
+      const { root, use: open } = yield* fixture();
+      const archive = makeSampleArchiveBytes(`mixed-${order}\n`);
+      const inlineBytes = new TextEncoder().encode("inline-undo-bytes");
+
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const slotScope = yield* Scope.make();
+          const slot = yield* journal.allocateCaptureSlot().pipe(Scope.provide(slotScope));
+          const { fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+          yield* slot.recordCaptured(fileIdentity);
+
+          const archiveStep = {
+            preimage: "before:archive",
+            postimage: "after:archive",
+            undo: {
+              kind: "staged-archive" as const,
+              slot,
+              sha256: archive.sha256,
+              byteLength: archive.byteLength,
+              fileIdentity,
+            },
+          };
+          const inlineStep = {
+            preimage: "before:inline",
+            postimage: "after:inline",
+            undo: inlineBytes,
+          };
+          const steps =
+            order === "inline-then-archive" ? [inlineStep, archiveStep] : [archiveStep, inlineStep];
+
+          const refused = yield* Effect.flip(
+            journal.reserve({
+              ...input(`mixed-${order}`, `/mixed/${order}`),
+              steps,
+            }),
+          );
+          assert.strictEqual(refused.reason, "invalid-plan");
+
+          // Nothing staged and no row inserted: only the unadopted slot file remains until scope closes.
+          assert.deepStrictEqual(NodeFS.readdirSync(root), [slot.locator.fileName]);
+          const [count] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM skill_operations`;
+          assert.strictEqual(count?.n, 0);
+
+          // Closing the slot scope cleanly aborts the unadopted slot.
+          yield* Scope.close(slotScope, Exit.void);
+          assert.deepStrictEqual(NodeFS.readdirSync(root), []);
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
