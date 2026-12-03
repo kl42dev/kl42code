@@ -394,7 +394,7 @@ export const assertQuarantineDatabase = Effect.fn("wsConnect.database.assertQuar
   },
 );
 
-const assertServingRole = Effect.fn("wsConnect.database.assertServingRole")(function* () {
+export const assertServingRole = Effect.fn("wsConnect.database.assertServingRole")(function* () {
   const { $client: sql } = yield* RelayDb.RelayDb;
   const [role] = yield* sql<{ restricted: boolean; has_grants: boolean }>`
     WITH reachable_roles AS (

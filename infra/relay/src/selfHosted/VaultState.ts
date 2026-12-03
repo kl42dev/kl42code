@@ -264,31 +264,28 @@ export function loadConfiguredKeyring(
 }
 
 export const verifyExceptionKey = Effect.fn("wsConnect.vaultState.verifyExceptionKey")(function* (
+  state: LockedState,
   liveFile: string | undefined,
   signerFile: string | undefined,
 ) {
-  return yield* withLockedState("share", (state) =>
-    Effect.gen(function* () {
-      if (!isExceptionMode(state)) return undefined;
-      const loaded = loadConfiguredKeyring(liveFile, signerFile);
-      if (loaded.status !== "loaded") {
-        return yield* new VaultStateError({
-          message:
-            loaded.status === "refused"
-              ? loaded.message
-              : "Set WS_CONNECT_VAULT_KEY_FILE to the absolute path of the Vault keyring.",
-        });
-      }
-      const ring = yield* readVerifiedKeyWitness(state, loaded.ring);
-      if (!ring) {
-        return yield* new VaultStateError({
-          message:
-            "The Vault keyring does not match the database. Verify the matching escrow before serving.",
-        });
-      }
-      return { ring, expectedIncarnation: state.restoreIncarnation };
-    }),
-  );
+  if (!isExceptionMode(state)) return undefined;
+  const loaded = loadConfiguredKeyring(liveFile, signerFile);
+  if (loaded.status !== "loaded") {
+    return yield* new VaultStateError({
+      message:
+        loaded.status === "refused"
+          ? loaded.message
+          : "Set WS_CONNECT_VAULT_KEY_FILE to the absolute path of the Vault keyring.",
+    });
+  }
+  const ring = yield* readVerifiedKeyWitness(state, loaded.ring);
+  if (!ring) {
+    return yield* new VaultStateError({
+      message:
+        "The Vault keyring does not match the database. Verify the matching escrow before serving.",
+    });
+  }
+  return { ring, expectedIncarnation: state.restoreIncarnation };
 });
 
 export type VaultModeCommand = "enable" | "disable";

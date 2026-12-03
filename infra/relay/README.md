@@ -82,30 +82,17 @@ with a host, database and username. Run commands from `infra/relay`.
 
 ### Upgrading an existing installation
 
-An existing installation needs the complete migration ledger, separate database roles,
-and its first Vault key before the new relay can accept traffic. Stage the new relay
-build alongside the running version.
+An existing installation needs the complete migration ledger before the new relay
+can accept traffic. With the Vault unprovisioned, it can resume ordinary Connect
+traffic before switching to a restricted serving login or provisioning a Vault key.
+Stage the new relay build alongside the running version.
 
 #### Before stopping traffic
 
 1. Back up the current relay and [verify the archive](../../docs/operations/backup-restore.md#verify-offline)
    using the existing working configuration. [Backup commands](../../docs/operations/backup-restore.md#schedule-backups)
-2. Create the non-superuser maintenance login if needed and a separate serving login.
-   The SQL examples use `ws_connect`, `ws_connect_maintenance`, and `ws_connect_runtime`.
-   Use your existing PostgreSQL authentication setup for both logins.
-3. As the relay OS user, create separate owned mode-`0700` directories for the live
-   keyring and staged files. Set `WS_CONNECT_VAULT_KEY_FILE` to the new absolute live
-   path. Keep the staged files outside the live keyring and Team Host signer directories.
-   From the new build's `infra/relay`, prepare the pair.
-
-   ```sh
-   vp run self-hosted:vault-provision -- prepare --out-ring "$staged_ring" --out-canary "$staged_canary"
-   ```
-
-   Encrypt the pair with `./scripts/ws-connect-vault-key-backup.sh backup` and wait for
-   the independent custodian to run `./scripts/ws-connect-vault-key-backup.sh verify`.
-   Use the [first-key procedure](../../docs/operations/backup-restore.md#provision-the-first-vault-key)
-   for the exact escrow arguments and verification witness.
+2. Create the non-superuser maintenance login if needed. The SQL examples use
+   `ws_connect` and `ws_connect_maintenance`.
 
 #### Maintenance window
 
@@ -135,30 +122,24 @@ build alongside the running version.
    maintenance role.
 
 3. Set `WS_CONNECT_DATABASE_URL` to the maintenance login and run
-   `vp run self-hosted:migrate` from the new build's `infra/relay`. Apply the
-   [serving grants](#database-roles-and-startup) afterward.
-4. Save the serving login's `WS_CONNECT_DATABASE_URL` and the live
-   `WS_CONNECT_VAULT_KEY_FILE` in the service configuration. Update any separate
-   scheduled backup configuration to use the serving database login. With the
-   same serving environment, activate the independently verified staged pair.
-
-   ```sh
-   vp run self-hosted:vault-provision -- activate --ring-file "$staged_ring" \
-     --canary-file "$staged_canary" --operator "$operator_label"
-   vp run self-hosted:vault-verify
-   ```
-
-5. Retire the clear staged files after verification and retain the verified encrypted
-   archive. Start the relay with `vp run self-hosted:serve` or its configured
-   service launcher, check `GET /health`, and reopen ingress. If needed, use
+   `vp run self-hosted:migrate` from the new build's `infra/relay`. If the service
+   login does not own the database and relay objects, apply the
+   [serving grants](#database-roles-and-startup) to that login after migration.
+4. Start the relay with its service login and with `WS_CONNECT_VAULT_KEY_FILE`
+   unset. Use `vp run self-hosted:serve` or the configured service launcher, check
+   `GET /health`, and reopen ingress. If needed, use
    `vp run self-hosted:reset-admin-password -- "$admin_username" --password-stdin`
-   with the serving login and a private password input.
+   with the service login and a private password input.
    [Administrator recovery](../../docs/operations/backup-restore.md#recover-a-forgotten-administrator-password)
-6. Run `./scripts/ws-connect-backup.sh backup` under the updated scheduled backup
-   configuration and verify the resulting archive with
-   `./scripts/ws-connect-backup.sh verify`.
+5. Run `./scripts/ws-connect-backup.sh backup` with the scheduled backup
+   configuration and verify the resulting archive with `./scripts/ws-connect-backup.sh verify`.
    [Backup arguments](../../docs/operations/backup-restore.md#schedule-backups) ·
    [Verification arguments](../../docs/operations/backup-restore.md#verify-offline)
+
+When you are ready to turn on Vault, set up the [restricted serving login](#database-roles-and-startup)
+and complete [first-key provisioning with independent escrow verification](../../docs/operations/backup-restore.md#provision-the-first-vault-key).
+Provisioning leaves Vault disabled. Follow the [offline enable procedure](#enable-or-withdraw-vault)
+when you are ready to publish the Vault API.
 
 ### Recover a quarantined database
 
@@ -179,9 +160,10 @@ Run the migration using the non-superuser maintenance role that owns the databas
 vp run self-hosted:migrate
 ```
 
-Use a separate login for serving. It must lack ownership, membership in the maintenance role,
-and `CREATE` privileges. For a dedicated database named `ws_connect` and a serving role named
-`ws_connect_runtime`, apply these grants as the database and object owner after migration.
+Before provisioning Vault, create a separate login for serving. It must lack ownership,
+membership in the maintenance role, and `CREATE` privileges. For a dedicated database named
+`ws_connect` and a serving role named `ws_connect_runtime`, apply these grants as the database
+and object owner after migration.
 
 ```sql
 REVOKE ALL ON DATABASE ws_connect FROM PUBLIC;
@@ -198,26 +180,31 @@ Check grants inherited from group roles as well. The serving login needs read-on
 the migration sequence. It must lack `USAGE` and `UPDATE` on
 `drizzle.__drizzle_migrations_id_seq` and `UPDATE` on
 `public.ws_vault_audit_events_event_id_seq`. It must also lack table `MAINTAIN` and membership in PostgreSQL's `pg_maintain`, `pg_execute_server_program`,
-`pg_read_server_files`, or `pg_write_server_files` roles. Use `WS_CONNECT_DATABASE_URL` for the serving
-login when bootstrapping or resetting an administrator, provisioning Vault, verifying the key,
-or serving. The administrator commands require a fully migrated database.
+`pg_read_server_files`, or `pg_write_server_files` roles. Set `WS_CONNECT_DATABASE_URL` to the
+restricted serving login for Vault activation and verification and for serving a provisioned relay.
+The administrator commands require a fully migrated database.
 When a PostgreSQL URL supplies `sslrootcert`, `sslcert`, or `sslkey`, the relay CLI
 requires TLS for `sslmode=prefer`, `sslmode=allow`, or omitted `sslmode`. These
 settings have no plaintext fallback. Use `sslrootcert=system` to select the
 Node trust store, including with `sslmode=verify-ca`.
 
-Set `WS_CONNECT_VAULT_KEY_FILE` to the absolute path where the relay OS user will keep the
-Vault keyring. Follow the [first-key escrow procedure](../../docs/operations/backup-restore.md#provision-the-first-vault-key)
-before starting the relay.
+`serve` requires the exact migration ledger in every mode. An unprovisioned relay
+serves ordinary traffic with Vault routes absent. Leave `WS_CONNECT_VAULT_KEY_FILE`
+unset or point it to an unused absolute path in a private, owned `0700` directory.
+If the key file exists while the database is unprovisioned, keep ingress held and
+resume activation with the exact staged pair. A relay started unprovisioned needs
+a restart to use a provisioned Vault.
+
+After [first-key provisioning](../../docs/operations/backup-restore.md#provision-the-first-vault-key),
+configure the matching keyring in `WS_CONNECT_VAULT_KEY_FILE` and verify it before starting.
 
 ```sh
 vp run self-hosted:vault-verify
 vp run self-hosted:serve
 ```
 
-Serving requires the exact migration ledger and a matching, verified Vault keyring.
-Use `ready/disabled` for ordinary WS Connect or `ready/exception` for an explicitly
-enabled Vault with the approved TLS proxy.
+Use `ready/disabled` for a provisioned Vault with ordinary WS Connect access.
+`ready/exception` serves the explicitly enabled Vault through the approved TLS proxy.
 The default listener is `127.0.0.1:8788`. Set `WS_CONNECT_HOST` or `WS_CONNECT_PORT` to change it.
 Use an HTTPS origin for client connections outside loopback. Health is available at `GET /health`.
 

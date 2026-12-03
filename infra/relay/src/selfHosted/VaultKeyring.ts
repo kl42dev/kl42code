@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import * as Database from "./Database.ts";
 import * as VaultAudit from "./VaultAudit.ts";
 import * as VaultState from "./VaultState.ts";
 import {
@@ -238,12 +239,43 @@ export const activate = Effect.fn("wsConnect.vaultKeyring.activate")(function* (
 export const verify = Effect.fn("wsConnect.vaultKeyring.verify")(function* (
   liveFile: string | undefined,
   signerFile: string | undefined,
+  command: "serve" | "vault-verify" = "vault-verify",
 ) {
+  if (command === "serve") yield* Database.assertMigrationLedger();
   return yield* VaultState.withLockedState("share", (state) =>
     Effect.gen(function* () {
       if (state.lifecycle === "unprovisioned") {
-        return yield* new VaultKeyringError({ message: "WS Connect Vault is unprovisioned." });
+        if (command === "vault-verify") {
+          return yield* new VaultKeyringError({ message: "WS Connect Vault is unprovisioned." });
+        }
+        if (
+          state.authorityMode !== "disabled" ||
+          state.kekGeneration !== 0n ||
+          state.activeKekId !== null ||
+          (yield* VaultState.readCanaries(1)).length !== 0
+        ) {
+          return yield* new VaultKeyringError({
+            message: "The unprovisioned WS Connect Vault state is inconsistent.",
+          });
+        }
+        if (liveFile !== undefined) {
+          yield* Effect.try({
+            try: () => {
+              if (captureVaultFileTarget(liveFile).file) {
+                throw new VaultKeyFileError(
+                  "Resume the interrupted Vault activation with the exact staged pair before serving.",
+                );
+              }
+              requireDistinctPath(liveFile, signerFile);
+            },
+            catch: fileError,
+          });
+        }
+        return { status: undefined, witness: undefined };
       }
+      if (command === "serve") yield* Database.assertServingRole();
+      const witness = yield* VaultState.verifyExceptionKey(state, liveFile, signerFile);
+      if (witness !== undefined) return { status: keyStatus(witness.ring), witness };
       if (state.lifecycle === "recovery") {
         return yield* new VaultKeyringError({ message: "WS Connect Vault is in recovery." });
       }
@@ -267,7 +299,7 @@ export const verify = Effect.fn("wsConnect.vaultKeyring.verify")(function* (
         catch: fileError,
       });
       if (!requireMatch(state, canaries, ring)) return yield* mismatch;
-      return keyStatus(ring);
+      return { status: keyStatus(ring), witness: undefined };
     }),
   );
 });

@@ -31,7 +31,6 @@ import * as LocalAuth from "./LocalAuth.ts";
 import * as VaultApi from "./VaultApi.ts";
 import * as VaultKeyring from "./VaultKeyring.ts";
 import * as VaultRecovery from "./VaultRecovery.ts";
-import * as VaultState from "./VaultState.ts";
 import { adminPasswordRecoveryMessage } from "./adminPasswordRecoveryMessage.ts";
 
 const usage = [
@@ -177,15 +176,12 @@ function vaultCommandError(error: { readonly _tag: string; readonly message?: st
   });
 }
 
-const verifyVaultKey = Effect.gen(function* () {
+const verifyVaultKey = Effect.fn("wsConnect.cli.verifyVaultKey")(function* (
+  action: "serve" | "vault-verify",
+) {
   const { liveFile, signerFile } = yield* vaultPaths;
-  const witness = yield* VaultState.verifyExceptionKey(liveFile, signerFile);
-  const status =
-    witness === undefined
-      ? yield* VaultKeyring.verify(liveFile, signerFile)
-      : { generation: witness.ring.generation.toString(), activeKeyId: witness.ring.activeKeyId };
-  return { witness, status };
-}).pipe(Effect.mapError(vaultCommandError));
+  return yield* VaultKeyring.verify(liveFile, signerFile, action);
+}, Effect.mapError(vaultCommandError));
 
 const readPassword = Effect.fn("wsConnect.cli.readAdminPassword")(function* () {
   const stdio = yield* Stdio.Stdio;
@@ -339,11 +335,10 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
     },
     { host, port },
   );
-  return yield* checkServingDatabase.pipe(
-    Effect.andThen(
+  return yield* verifyVaultKey("serve").pipe(
+    Effect.flatMap(({ witness }) =>
       Effect.scoped(
         Effect.gen(function* () {
-          const { witness } = yield* verifyVaultKey;
           const vault =
             witness === undefined
               ? undefined
@@ -587,7 +582,7 @@ const command = Effect.gen(function* () {
   if (action === "vault-verify" && commandArgs.length === 0) {
     const url = yield* databaseUrl;
     const { status } = yield* checkServingDatabase.pipe(
-      Effect.andThen(verifyVaultKey),
+      Effect.andThen(verifyVaultKey("vault-verify")),
       Effect.provide(Database.layer(url)),
     );
     return yield* Effect.logInfo("WS Connect Vault key verified", status);
