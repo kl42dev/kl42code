@@ -86,6 +86,10 @@ import {
   type CopyRepairSavedArchiveState,
   type CopyRepairSourceStepSnapshot,
 } from "./skillOperationRepairDecisions.ts";
+import {
+  SKILL_TREE_ARCHIVE_HEADER_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_BYTES,
+} from "./skillTreeArchive.ts";
 import type { SkillTreeSummary } from "./skillTreeObservation.ts";
 
 const SAFE_REASON_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u;
@@ -95,6 +99,12 @@ const CopyRepairRestoreStepKindSchema = Schema.Literals([
   "restore-quarantine",
 ]);
 export type CopyRepairRestoreStepKind = typeof CopyRepairRestoreStepKindSchema.Type;
+
+const CopyRepairRestoreSavedStepKindSchema = Schema.Literals([
+  "ensure-git-exclude",
+  "publish-saved-archive",
+]);
+export type CopyRepairRestoreSavedStepKind = typeof CopyRepairRestoreSavedStepKindSchema.Type;
 
 const CopyRepairRestorePersistedPlanSchema = Schema.Struct({
   repairVersion: Schema.Literal(1),
@@ -113,7 +123,40 @@ const CopyRepairRestorePersistedPlanSchema = Schema.Struct({
 });
 type CopyRepairRestorePersistedPlan = typeof CopyRepairRestorePersistedPlanSchema.Type;
 
-const CopyRepairPersistedPlanSchema = Schema.Union([CopyRepairRestorePersistedPlanSchema]);
+const CopyRepairRestoreSavedPersistedPlanSchema = Schema.Struct({
+  repairVersion: Schema.Literal(1),
+  mode: Schema.Literal("repair-restore-saved"),
+  originalOpId: SkillOps.SkillOperationId,
+  originalTargetIdentity: SkillOps.SkillOperationTargetIdentity,
+  archiveOwnerOpId: SkillOps.SkillOperationId,
+  archiveStepOrdinal: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 255 })),
+  archiveSha256: LibraryContentDigest,
+  archiveByteLength: Schema.Int.check(
+    Schema.isBetween({
+      minimum: SKILL_TREE_ARCHIVE_HEADER_BYTES,
+      maximum: SKILL_TREE_ARCHIVE_MAX_BYTES,
+    }),
+  ),
+  expectedDescriptorDigest: LibraryContentDigest,
+  witness: SkillCheckoutWitnessSchema,
+  leaf: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
+  placementEffect: Schema.Literals(["reconcile-before-placement", "insert-restore-placement"]),
+  beforePlacement: Schema.NullOr(CopyBeforePlacementSchema),
+  restorePlacement: Schema.NullOr(CopyBeforePlacementSchema),
+  beforeTree: Schema.NullOr(CopyObservedTreeSchema),
+  preservesPartialQuarantineSlot: Schema.Boolean,
+  git: CopyInstallGitPlanSchema,
+  steps: Schema.Array(CopyRepairRestoreSavedStepKindSchema).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(2),
+  ),
+});
+type CopyRepairRestoreSavedPersistedPlan = typeof CopyRepairRestoreSavedPersistedPlanSchema.Type;
+
+const CopyRepairPersistedPlanSchema = Schema.Union([
+  CopyRepairRestorePersistedPlanSchema,
+  CopyRepairRestoreSavedPersistedPlanSchema,
+]);
 type CopyRepairPersistedPlan = typeof CopyRepairPersistedPlanSchema.Type;
 
 const CopyRepairRestoreReviewMetadataSchema = Schema.Struct({
@@ -132,13 +175,48 @@ const CopyRepairRestoreReviewMetadataSchema = Schema.Struct({
   ),
   preconditionDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
 });
-type CopyRepairReviewMetadata = typeof CopyRepairRestoreReviewMetadataSchema.Type;
+
+const CopyRepairRestoreSavedReviewMetadataSchema = Schema.Struct({
+  repairReviewVersion: Schema.Literal(1),
+  mode: Schema.Literal("repair-restore-saved"),
+  originalOpId: SkillOps.SkillOperationId,
+  originalTargetIdentity: SkillOps.SkillOperationTargetIdentity,
+  archiveOwnerOpId: SkillOps.SkillOperationId,
+  archiveStepOrdinal: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 255 })),
+  archiveSha256: LibraryContentDigest,
+  archiveByteLength: Schema.Int.check(
+    Schema.isBetween({
+      minimum: SKILL_TREE_ARCHIVE_HEADER_BYTES,
+      maximum: SKILL_TREE_ARCHIVE_MAX_BYTES,
+    }),
+  ),
+  expectedDescriptorDigest: LibraryContentDigest,
+  witness: SkillCheckoutWitnessSchema,
+  leaf: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
+  placementEffect: Schema.Literals(["reconcile-before-placement", "insert-restore-placement"]),
+  beforePlacement: Schema.NullOr(CopyBeforePlacementSchema),
+  restorePlacement: Schema.NullOr(CopyBeforePlacementSchema),
+  beforeTree: Schema.NullOr(CopyObservedTreeSchema),
+  preservesPartialQuarantineSlot: Schema.Boolean,
+  git: CopyInstallGitPlanSchema,
+  steps: Schema.Array(CopyRepairRestoreSavedStepKindSchema).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(2),
+  ),
+  preconditionDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+});
+
+const CopyRepairReviewMetadataSchema = Schema.Union([
+  CopyRepairRestoreReviewMetadataSchema,
+  CopyRepairRestoreSavedReviewMetadataSchema,
+]);
+type CopyRepairReviewMetadata = typeof CopyRepairReviewMetadataSchema.Type;
 
 const decodeCopyRepairPersistedPlanUnknown = Schema.decodeUnknownOption(
   CopyRepairPersistedPlanSchema,
 );
 const decodeCopyRepairReviewMetadataUnknown = Schema.decodeUnknownOption(
-  CopyRepairRestoreReviewMetadataSchema,
+  CopyRepairReviewMetadataSchema,
 );
 
 function decodeCopyRepairPersistedPlan(value: unknown): Option.Option<CopyRepairPersistedPlan> {
@@ -306,6 +384,32 @@ function copyRepairStepImages(plan: CopyRepairPersistedPlan): ReadonlyArray<Copy
         }),
       };
     }
+    if (plan.mode === "repair-restore") {
+      return {
+        preimage: copyRepairStepImage(plan.mode, "preimage", {
+          step,
+          originalOpId: plan.originalOpId,
+          boundary: plan.witness.boundaryIdentity,
+          parents: plan.witness.parentIdentities,
+          leaf: plan.leaf,
+          leafState: "absent",
+          quarantineState: "intact",
+          beforeIdentity: plan.beforeTree.identity,
+          beforeDigest: plan.beforeTree.digest,
+        }),
+        postimage: copyRepairStepImage(plan.mode, "postimage", {
+          step,
+          originalOpId: plan.originalOpId,
+          boundary: plan.witness.boundaryIdentity,
+          parents: plan.witness.parentIdentities,
+          leaf: plan.leaf,
+          leafState: "present",
+          quarantineState: "absent",
+          beforeIdentity: plan.beforeTree.identity,
+          beforeDigest: plan.beforeTree.digest,
+        }),
+      };
+    }
     return {
       preimage: copyRepairStepImage(plan.mode, "preimage", {
         step,
@@ -314,9 +418,8 @@ function copyRepairStepImages(plan: CopyRepairPersistedPlan): ReadonlyArray<Copy
         parents: plan.witness.parentIdentities,
         leaf: plan.leaf,
         leafState: "absent",
-        quarantineState: "intact",
-        beforeIdentity: plan.beforeTree.identity,
-        beforeDigest: plan.beforeTree.digest,
+        archiveSha256: plan.archiveSha256,
+        expectedDescriptorDigest: plan.expectedDescriptorDigest,
       }),
       postimage: copyRepairStepImage(plan.mode, "postimage", {
         step,
@@ -325,9 +428,8 @@ function copyRepairStepImages(plan: CopyRepairPersistedPlan): ReadonlyArray<Copy
         parents: plan.witness.parentIdentities,
         leaf: plan.leaf,
         leafState: "present",
-        quarantineState: "absent",
-        beforeIdentity: plan.beforeTree.identity,
-        beforeDigest: plan.beforeTree.digest,
+        archiveSha256: plan.archiveSha256,
+        expectedDescriptorDigest: plan.expectedDescriptorDigest,
       }),
     };
   });
@@ -339,7 +441,10 @@ function isValidRepairStepSequence(plan: CopyRepairPersistedPlan): boolean {
     return false;
   }
   const tail = startsWithExclude ? plan.steps.slice(1) : plan.steps;
-  return tail.length === 1 && tail[0] === "restore-quarantine";
+  if (plan.mode === "repair-restore") {
+    return tail.length === 1 && tail[0] === "restore-quarantine";
+  }
+  return tail.length === 1 && tail[0] === "publish-saved-archive";
 }
 
 function hasContiguousDonePrefix(
@@ -498,15 +603,55 @@ function makeCopyRepairOperationObserver(deps: {
       startOrdinal = 1;
     }
 
-    const restoreStep = operation.steps[startOrdinal]!;
-    const restoreImage = expectedImages[startOrdinal]!;
-    const slotResult = yield* Effect.result(
-      deps.worker.observe(target, { kind: "quarantine", operationId: plan.originalOpId }),
-    );
-    if (Result.isFailure(slotResult)) {
-      return null;
+    if (plan.mode === "repair-restore") {
+      const restoreStep = operation.steps[startOrdinal]!;
+      const restoreImage = expectedImages[startOrdinal]!;
+      const slotResult = yield* Effect.result(
+        deps.worker.observe(target, { kind: "quarantine", operationId: plan.originalOpId }),
+      );
+      if (Result.isFailure(slotResult)) {
+        return null;
+      }
+      if (restoreStep.state === "pending") {
+        if (target.entry.kind !== "absent") {
+          return null;
+        }
+        const leafResult = yield* Effect.result(deps.worker.observe(target));
+        if (Result.isFailure(leafResult) || leafResult.success.kind !== "absent") {
+          return null;
+        }
+        if (!matchesTreeSummary(slotResult.success, plan.beforeTree)) {
+          return null;
+        }
+        observed.push(restoreImage.preimage);
+        return observed;
+      }
+
+      if (
+        !matchesExpectedTreeReceipt(restoreStep.receipt, plan.beforeTree) ||
+        slotResult.success.kind !== "absent" ||
+        target.leaf !== plan.leaf ||
+        target.entry.kind !== "present" ||
+        target.entry.type !== "Directory" ||
+        !matchesSerializedSkillIdentity(target.entry.identity, plan.beforeTree.identity)
+      ) {
+        return null;
+      }
+      const leafResult = yield* Effect.result(deps.worker.observe(target));
+      if (
+        Result.isFailure(leafResult) ||
+        !matchesTreeSummary(leafResult.success, plan.beforeTree)
+      ) {
+        return null;
+      }
+      observed.push(restoreImage.postimage);
+      return observed;
     }
-    if (restoreStep.state === "pending") {
+
+    // plan.mode === "repair-restore-saved": publish verified saved archive into absent leaf.
+    const publishStep = operation.steps[startOrdinal]!;
+    const publishImage = expectedImages[startOrdinal]!;
+    if (publishStep.state === "pending") {
       if (target.entry.kind !== "absent") {
         return null;
       }
@@ -514,28 +659,33 @@ function makeCopyRepairOperationObserver(deps: {
       if (Result.isFailure(leafResult) || leafResult.success.kind !== "absent") {
         return null;
       }
-      if (!matchesTreeSummary(slotResult.success, plan.beforeTree)) {
-        return null;
-      }
-      observed.push(restoreImage.preimage);
+      observed.push(publishImage.preimage);
       return observed;
     }
-
+    const receipt = publishStep.receipt;
     if (
-      !matchesExpectedTreeReceipt(restoreStep.receipt, plan.beforeTree) ||
-      slotResult.success.kind !== "absent" ||
+      receipt === null ||
+      receipt.kind !== "tree" ||
+      receipt.descriptorDigest !== plan.expectedDescriptorDigest ||
       target.leaf !== plan.leaf ||
       target.entry.kind !== "present" ||
       target.entry.type !== "Directory" ||
-      !matchesSerializedSkillIdentity(target.entry.identity, plan.beforeTree.identity)
+      !matchesSerializedSkillIdentity(target.entry.identity, receipt.identity)
     ) {
       return null;
     }
     const leafResult = yield* Effect.result(deps.worker.observe(target));
-    if (Result.isFailure(leafResult) || !matchesTreeSummary(leafResult.success, plan.beforeTree)) {
+    if (
+      Result.isFailure(leafResult) ||
+      !matchesTreeSummary(leafResult.success, {
+        identity: receipt.identity,
+        digest: receipt.contentModeDigest,
+        descriptorDigest: plan.expectedDescriptorDigest,
+      })
+    ) {
       return null;
     }
-    observed.push(restoreImage.postimage);
+    observed.push(publishImage.postimage);
     return observed;
   });
 
@@ -882,6 +1032,9 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
         rootKind: ".agents/skills",
         ownedRootId,
         leafKey: skillLeafKey(originalPlan.leaf),
+        ...(originalPlan.mode === "undo-remove-copy"
+          ? { placementId: originalPlan.restorePlacement.placementId }
+          : {}),
       }),
     );
     if (Result.isFailure(vacancyResult)) {
@@ -1251,116 +1404,337 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
   }
   const chosen = selected.plan;
 
-  if (chosen.disposition !== "restore") {
+  if (chosen.disposition === "restore") {
+    const beforePlacement = getBeforePlacementFromPlan(inspected.originalPlan);
+    const beforeTree = getBeforeTreeFromPlan(inspected.originalPlan);
+    if (
+      beforePlacement === null ||
+      beforeTree === null ||
+      inspected.destinationProof === null ||
+      inspected.destinationProof.kind !== "present"
+    ) {
+      return {
+        status: "refused",
+        reason: "invalid-transition",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+        offeredDispositions: selected.offered,
+      };
+    }
+    if (inspected.gitPlan === null) {
+      return {
+        status: "refused",
+        reason: inspected.gitPlanError ?? "git-exclude-unavailable",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["target-unavailable"],
+        offeredDispositions: selected.offered,
+      };
+    }
+
+    const steps = chosen.effects as ReadonlyArray<CopyRepairRestoreStepKind>;
+    const targetIdentity = repairTargetIdentityForFilesystem(input.opId);
+    const preconditionDigest = copyRepairPreconditionDigest({
+      mode: "repair-restore",
+      originalOpId: input.opId,
+      originalTargetIdentity: inspected.originalOp.targetIdentity,
+      witness: inspected.originalPlan.witness,
+      leaf: inspected.originalPlan.leaf,
+      beforePlacement,
+      beforeTree,
+      git: inspected.gitPlan,
+      steps,
+    });
+
+    const metadata: CopyRepairReviewMetadata = {
+      repairReviewVersion: 1,
+      mode: "repair-restore",
+      originalOpId: input.opId,
+      originalTargetIdentity: inspected.originalOp.targetIdentity,
+      witness: inspected.originalPlan.witness,
+      leaf: inspected.originalPlan.leaf,
+      beforePlacement,
+      beforeTree,
+      git: inspected.gitPlan,
+      steps,
+      preconditionDigest,
+    };
+
+    const issuedResult = yield* Effect.result(
+      deps.reviews.issue({
+        environmentId: input.environmentId,
+        sessionId: input.session.sessionId,
+        authority: input.session.authority,
+        scopes: input.session.scopes,
+        operationClass: "filesystem",
+        action: "repair-copy",
+        evidence: {
+          targetIdentity,
+          version: preconditionDigest,
+          metadata,
+        },
+      }),
+    );
+    if (Result.isFailure(issuedResult)) {
+      return {
+        status: "refused",
+        reason: issuedResult.failure.reason,
+        guidance: "Could not issue a review token for Copy repair.",
+        offeredDispositions: selected.offered,
+      };
+    }
+
+    const gitEffect =
+      inspected.gitPlan.kind === "none"
+        ? ({ kind: "none", reason: inspected.gitPlan.reason } as const)
+        : ({
+            kind:
+              steps[0] === "ensure-git-exclude" ? "write-exclude-block" : "exclude-block-present",
+            expectedBlockDigest: inspected.gitPlan.expectedBlockDigest,
+          } as const);
+
     return {
-      status: "refused",
-      reason: "invalid-transition",
-      guidance: "This Copy repair disposition is not yet wired.",
+      status: "ready",
+      reviewId: issuedResult.success.reviewId,
+      expiresAt: issuedResult.success.expiresAt,
+      originalOpId: input.opId,
+      priorRepairId: null,
+      disposition: "restore",
+      finishDisposition: chosen.finishDisposition,
+      targetIdentity,
+      projectId: inspected.originalPlan.witness.projectId,
+      checkoutKey: inspected.originalPlan.witness.checkoutKey,
+      leaf: inspected.originalPlan.leaf,
+      steps,
+      gitEffect,
+      disclosures: chosen.disclosures,
       offeredDispositions: selected.offered,
+      preconditionDigest,
     };
   }
 
-  const beforePlacement = getBeforePlacementFromPlan(inspected.originalPlan);
-  const beforeTree = getBeforeTreeFromPlan(inspected.originalPlan);
-  if (
-    beforePlacement === null ||
-    beforeTree === null ||
-    inspected.destinationProof === null ||
-    inspected.destinationProof.kind !== "present"
-  ) {
+  if (chosen.disposition === "restore-saved") {
+    if (
+      inspected.verifiedArchive === null ||
+      inspected.destinationProof === null ||
+      inspected.destinationProof.kind !== "present"
+    ) {
+      return {
+        status: "refused",
+        reason: "undo-unavailable",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["undo-unavailable"],
+        offeredDispositions: selected.offered,
+      };
+    }
+    if (inspected.gitPlan === null) {
+      return {
+        status: "refused",
+        reason: inspected.gitPlanError ?? "git-exclude-unavailable",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["target-unavailable"],
+        offeredDispositions: selected.offered,
+      };
+    }
+    if (
+      chosen.placementEffect !== "reconcile-before-placement" &&
+      chosen.placementEffect !== "insert-restore-placement"
+    ) {
+      return {
+        status: "refused",
+        reason: "invalid-transition",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+        offeredDispositions: selected.offered,
+      };
+    }
+
+    const witness = inspected.originalPlan.witness;
+    const leaf = inspected.originalPlan.leaf;
+    const beforePlacement = getBeforePlacementFromPlan(inspected.originalPlan);
+    const beforeTree = getBeforeTreeFromPlan(inspected.originalPlan);
+    const restorePlacement =
+      inspected.originalPlan.mode === "undo-remove-copy"
+        ? inspected.originalPlan.restorePlacement
+        : null;
+
+    if (chosen.placementEffect === "reconcile-before-placement") {
+      if (beforePlacement === null || beforeTree === null) {
+        return {
+          status: "refused",
+          reason: "invalid-transition",
+          guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+          offeredDispositions: selected.offered,
+        };
+      }
+      const draftCheck = yield* Effect.result(
+        deps.placementStore.validateCopyPlacementUpdateDraft({
+          placementId: beforePlacement.placementId,
+          expectedRowVersion: beforePlacement.rowVersion,
+          realizationCheckoutKey: beforePlacement.realizationCheckoutKey,
+          expectedOwnedRootId: beforePlacement.ownedRootId,
+          expectedEntryIdentity: parseSkillIdentity(beforeTree.identity),
+          packageId: beforePlacement.packageId,
+          revisionId: beforePlacement.revisionId,
+          componentId: beforePlacement.componentId,
+        }),
+      );
+      if (Result.isFailure(draftCheck)) {
+        return {
+          status: "refused",
+          reason: "invalid-transition",
+          guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+          offeredDispositions: selected.offered,
+        };
+      }
+    } else {
+      if (restorePlacement === null) {
+        return {
+          status: "refused",
+          reason: "invalid-transition",
+          guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+          offeredDispositions: selected.offered,
+        };
+      }
+      const ownedRootId = skillPhysicalRootKey({
+        boundaryIdentity: inspected.destinationProof.target.boundary.identity,
+        rootFamily: "neutral",
+      });
+      if (ownedRootId !== restorePlacement.ownedRootId) {
+        return {
+          status: "refused",
+          reason: "wrong-checkout",
+          guidance: COPY_REPAIR_REFUSAL_GUIDANCE["wrong-checkout"],
+          offeredDispositions: selected.offered,
+        };
+      }
+      const draftCheck = yield* Effect.result(
+        deps.placementStore.validateCopyPlacementDraft({
+          placementId: restorePlacement.placementId,
+          initialRowVersion: restorePlacement.rowVersion + 1,
+          scopeKind: witness.scope === "environment" ? "environment" : "project",
+          projectId: witness.projectId,
+          placementCheckoutKey: witness.scope === "environment" ? null : witness.checkoutKey,
+          realizationCheckoutKey: restorePlacement.realizationCheckoutKey,
+          rootKind: ".agents/skills",
+          leaf,
+          packageId: restorePlacement.packageId,
+          revisionId: restorePlacement.revisionId,
+          componentId: restorePlacement.componentId,
+          ownedRootId,
+          checkoutLocator: witness,
+        }),
+      );
+      if (Result.isFailure(draftCheck)) {
+        return {
+          status: "refused",
+          reason: "invalid-transition",
+          guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+          offeredDispositions: selected.offered,
+        };
+      }
+    }
+
+    const steps = chosen.effects as ReadonlyArray<CopyRepairRestoreSavedStepKind>;
+    const targetIdentity = repairTargetIdentityForFilesystem(input.opId);
+    const verifiedArchive = inspected.verifiedArchive;
+    const preconditionDigest = copyRepairPreconditionDigest({
+      mode: "repair-restore-saved",
+      originalOpId: input.opId,
+      originalTargetIdentity: inspected.originalOp.targetIdentity,
+      archiveOwnerOpId: verifiedArchive.ownerOpId,
+      archiveStepOrdinal: verifiedArchive.stepOrdinal,
+      archiveSha256: verifiedArchive.locator.sha256,
+      archiveByteLength: verifiedArchive.locator.byteLength,
+      expectedDescriptorDigest: verifiedArchive.expectedDescriptorDigest,
+      witness,
+      leaf,
+      placementEffect: chosen.placementEffect,
+      beforePlacement,
+      restorePlacement,
+      beforeTree,
+      preservesPartialQuarantineSlot: chosen.preservesPartialQuarantineSlot,
+      git: inspected.gitPlan,
+      steps,
+    });
+
+    const metadata: CopyRepairReviewMetadata = {
+      repairReviewVersion: 1,
+      mode: "repair-restore-saved",
+      originalOpId: input.opId,
+      originalTargetIdentity: inspected.originalOp.targetIdentity,
+      archiveOwnerOpId: verifiedArchive.ownerOpId,
+      archiveStepOrdinal: verifiedArchive.stepOrdinal,
+      archiveSha256: verifiedArchive.locator.sha256,
+      archiveByteLength: verifiedArchive.locator.byteLength,
+      expectedDescriptorDigest: verifiedArchive.expectedDescriptorDigest,
+      witness,
+      leaf,
+      placementEffect: chosen.placementEffect,
+      beforePlacement,
+      restorePlacement,
+      beforeTree,
+      preservesPartialQuarantineSlot: chosen.preservesPartialQuarantineSlot,
+      git: inspected.gitPlan,
+      steps,
+      preconditionDigest,
+    };
+
+    const issuedResult = yield* Effect.result(
+      deps.reviews.issue({
+        environmentId: input.environmentId,
+        sessionId: input.session.sessionId,
+        authority: input.session.authority,
+        scopes: input.session.scopes,
+        operationClass: "filesystem",
+        action: "repair-copy",
+        evidence: {
+          targetIdentity,
+          version: preconditionDigest,
+          metadata,
+        },
+      }),
+    );
+    if (Result.isFailure(issuedResult)) {
+      return {
+        status: "refused",
+        reason: issuedResult.failure.reason,
+        guidance: "Could not issue a review token for Copy repair.",
+        offeredDispositions: selected.offered,
+      };
+    }
+
+    const gitEffect =
+      inspected.gitPlan.kind === "none"
+        ? ({ kind: "none", reason: inspected.gitPlan.reason } as const)
+        : ({
+            kind:
+              steps[0] === "ensure-git-exclude" ? "write-exclude-block" : "exclude-block-present",
+            expectedBlockDigest: inspected.gitPlan.expectedBlockDigest,
+          } as const);
+
     return {
-      status: "refused",
-      reason: "invalid-transition",
-      guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+      status: "ready",
+      reviewId: issuedResult.success.reviewId,
+      expiresAt: issuedResult.success.expiresAt,
+      originalOpId: input.opId,
+      priorRepairId: null,
+      disposition: "restore-saved",
+      finishDisposition: chosen.finishDisposition,
+      targetIdentity,
+      projectId: witness.projectId,
+      checkoutKey: witness.checkoutKey,
+      leaf,
+      steps,
+      gitEffect,
+      ...(chosen.manualClearNotice === undefined
+        ? {}
+        : { manualClearNotice: chosen.manualClearNotice }),
+      disclosures: chosen.disclosures,
       offeredDispositions: selected.offered,
+      preconditionDigest,
     };
   }
-  if (inspected.gitPlan === null) {
-    return {
-      status: "refused",
-      reason: inspected.gitPlanError ?? "git-exclude-unavailable",
-      guidance: COPY_REPAIR_REFUSAL_GUIDANCE["target-unavailable"],
-      offeredDispositions: selected.offered,
-    };
-  }
-
-  const steps = chosen.effects as ReadonlyArray<CopyRepairRestoreStepKind>;
-  const targetIdentity = repairTargetIdentityForFilesystem(input.opId);
-  const preconditionDigest = copyRepairPreconditionDigest({
-    mode: "repair-restore",
-    originalOpId: input.opId,
-    originalTargetIdentity: inspected.originalOp.targetIdentity,
-    witness: inspected.originalPlan.witness,
-    leaf: inspected.originalPlan.leaf,
-    beforePlacement,
-    beforeTree,
-    git: inspected.gitPlan,
-    steps,
-  });
-
-  const metadata: CopyRepairReviewMetadata = {
-    repairReviewVersion: 1,
-    mode: "repair-restore",
-    originalOpId: input.opId,
-    originalTargetIdentity: inspected.originalOp.targetIdentity,
-    witness: inspected.originalPlan.witness,
-    leaf: inspected.originalPlan.leaf,
-    beforePlacement,
-    beforeTree,
-    git: inspected.gitPlan,
-    steps,
-    preconditionDigest,
-  };
-
-  const issuedResult = yield* Effect.result(
-    deps.reviews.issue({
-      environmentId: input.environmentId,
-      sessionId: input.session.sessionId,
-      authority: input.session.authority,
-      scopes: input.session.scopes,
-      operationClass: "filesystem",
-      action: "repair-copy",
-      evidence: {
-        targetIdentity,
-        version: preconditionDigest,
-        metadata,
-      },
-    }),
-  );
-  if (Result.isFailure(issuedResult)) {
-    return {
-      status: "refused",
-      reason: issuedResult.failure.reason,
-      guidance: "Could not issue a review token for Copy repair.",
-      offeredDispositions: selected.offered,
-    };
-  }
-
-  const gitEffect =
-    inspected.gitPlan.kind === "none"
-      ? ({ kind: "none", reason: inspected.gitPlan.reason } as const)
-      : ({
-          kind: steps[0] === "ensure-git-exclude" ? "write-exclude-block" : "exclude-block-present",
-          expectedBlockDigest: inspected.gitPlan.expectedBlockDigest,
-        } as const);
 
   return {
-    status: "ready",
-    reviewId: issuedResult.success.reviewId,
-    expiresAt: issuedResult.success.expiresAt,
-    originalOpId: input.opId,
-    priorRepairId: null,
-    disposition: "restore",
-    finishDisposition: chosen.finishDisposition,
-    targetIdentity,
-    projectId: inspected.originalPlan.witness.projectId,
-    checkoutKey: inspected.originalPlan.witness.checkoutKey,
-    leaf: inspected.originalPlan.leaf,
-    steps,
-    gitEffect,
-    disclosures: chosen.disclosures,
+    status: "refused",
+    reason: "invalid-transition",
+    guidance: "This Copy repair disposition is not yet wired.",
     offeredDispositions: selected.offered,
-    preconditionDigest,
   };
 });
 
@@ -1403,14 +1777,244 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
         return yield* toRepairExecutorError("changed", undefined, inspectedResult.failure.guidance);
       }
       const { inspected } = inspectedResult;
-      const selected = selectDispositionFromDecision(inspected.decision, "restore");
+
+      if (meta.mode === "repair-restore") {
+        const selected = selectDispositionFromDecision(inspected.decision, "restore");
+        if (
+          !selected.ok ||
+          inspected.destinationProof === null ||
+          inspected.destinationProof.kind !== "present" ||
+          !sameSkillCheckoutWitness(inspected.originalPlan.witness, meta.witness) ||
+          inspected.originalPlan.leaf !== meta.leaf ||
+          inspected.originalOp.targetIdentity !== meta.originalTargetIdentity
+        ) {
+          return yield* toRepairExecutorError(
+            "changed",
+            undefined,
+            COPY_REPAIR_REFUSAL_GUIDANCE.changed,
+          );
+        }
+
+        const proved = inspected.destinationProof.target;
+        yield* verifyGitStateForSeal(deps, {
+          proved,
+          environmentId: input.environmentId,
+          git: meta.git,
+        });
+
+        const currentSteps = selected.plan.effects as ReadonlyArray<CopyRepairRestoreStepKind>;
+        if (
+          currentSteps.length !== meta.steps.length ||
+          currentSteps.some((step, idx) => step !== meta.steps[idx])
+        ) {
+          return yield* toRepairExecutorError(
+            "changed",
+            undefined,
+            COPY_REPAIR_REFUSAL_GUIDANCE.changed,
+          );
+        }
+
+        const validatedUpdateDraft = yield* deps.placementStore
+          .validateCopyPlacementUpdateDraft({
+            placementId: meta.beforePlacement.placementId,
+            expectedRowVersion: meta.beforePlacement.rowVersion,
+            realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
+            expectedOwnedRootId: meta.beforePlacement.ownedRootId,
+            expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
+            packageId: meta.beforePlacement.packageId,
+            revisionId: meta.beforePlacement.revisionId,
+            componentId: meta.beforePlacement.componentId,
+          })
+          .pipe(Effect.mapError((error) => toRepairExecutorError("invalid-plan", error)));
+
+        const persistedPlan: CopyRepairRestorePersistedPlan = {
+          repairVersion: 1,
+          mode: "repair-restore",
+          originalOpId: meta.originalOpId,
+          originalTargetIdentity: meta.originalTargetIdentity,
+          witness: meta.witness,
+          leaf: meta.leaf,
+          beforePlacement: meta.beforePlacement,
+          beforeTree: meta.beforeTree,
+          git: meta.git,
+          steps: meta.steps,
+        };
+        const stepImages = copyRepairStepImages(persistedPlan);
+        let restoredSummary: SkillTreeSummary | null = null;
+        const steps: Array<Executor.SkillOperationStep> = [];
+
+        for (let index = 0; index < meta.steps.length; index += 1) {
+          const stepKind = meta.steps[index]!;
+          const image = stepImages[index]!;
+          if (stepKind === "ensure-git-exclude") {
+            if (meta.git.kind !== "owned") {
+              return yield* toRepairExecutorError("invalid-plan");
+            }
+            steps.push(
+              makeEnsureGitExcludeStep(deps, {
+                environmentId: input.environmentId,
+                witness: meta.witness,
+                targetIdentity: meta.originalTargetIdentity,
+                leaf: meta.leaf,
+                ownedGit: meta.git,
+                expectedLeaf: { kind: "absent" },
+                slotKinds: ["quarantine"],
+                verifyPathsForOp: () => [copySlotPathForOp("quarantine", meta.originalOpId)],
+                image,
+              }),
+            );
+            continue;
+          }
+
+          steps.push({
+            preimage: image.preimage,
+            postimage: image.postimage,
+            undo: null,
+            run: Effect.fn("skillOperationRepair.restoreQuarantine")(function* () {
+              const freshProofResult = yield* Effect.result(
+                deps.targets.proveDestinationRecovery(
+                  meta.witness,
+                  meta.originalTargetIdentity,
+                  meta.leaf,
+                ),
+              );
+              if (Result.isFailure(freshProofResult)) {
+                return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
+              }
+              const freshProof = freshProofResult.success;
+              if (
+                !hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path) ||
+                freshProof.entry.kind !== "absent"
+              ) {
+                return { kind: "conflict" as const, reason: "target-occupied" };
+              }
+              const quarantineObs = yield* Effect.result(
+                deps.worker.observe(freshProof, {
+                  kind: "quarantine",
+                  operationId: meta.originalOpId,
+                }),
+              );
+              if (
+                Result.isFailure(quarantineObs) ||
+                !matchesTreeSummary(quarantineObs.success, meta.beforeTree)
+              ) {
+                return { kind: "conflict" as const, reason: "changed" };
+              }
+
+              // R-86: fresh owned-Git exclude gate as the parent's very last act before worker dispatch.
+              const excludeFailure = yield* verifyOwnedGitExcludeSlot(deps, {
+                environmentId: input.environmentId,
+                git: meta.git,
+                freshProof,
+                slotKind: "quarantine",
+                opId: meta.originalOpId,
+              });
+              if (excludeFailure !== null) {
+                return excludeFailure;
+              }
+
+              const restored = yield* deps.worker.restore(
+                freshProof,
+                { kind: "absent" },
+                meta.originalOpId,
+                {
+                  identity: parseSkillIdentity(meta.beforeTree.identity),
+                  digest: meta.beforeTree.digest,
+                },
+              );
+              if (!matchesTreeSummary(restored, meta.beforeTree)) {
+                return { kind: "repair-required" as const, reason: "restore-mismatch" };
+              }
+              restoredSummary = restored;
+              return {
+                kind: "done" as const,
+                receipt: {
+                  version: 1 as const,
+                  kind: "tree" as const,
+                  identity: serializeSkillIdentity(restored.identity),
+                  contentModeDigest: restored.digest,
+                  descriptorDigest: restored.descriptorDigest,
+                },
+              };
+            }),
+          });
+        }
+
+        const claims = buildSkillRootClaims({
+          scope: meta.witness.scope,
+          projectId: meta.witness.projectId,
+          checkoutKey: meta.witness.checkoutKey,
+          boundaryIdentity: parseSkillIdentity(meta.witness.boundaryIdentity),
+          rootFamilies: ["neutral"],
+          leafKey: skillLeafKey(meta.leaf),
+        });
+
+        const checkLive = composeProjectLiveCheck(
+          deps.sql,
+          meta.witness.projectId,
+          meta.witness.workspaceRoot,
+          input.checkLive,
+        );
+
+        return {
+          kind: inspected.originalOp.kind,
+          targetIdentity: expectedTargetIdentity,
+          preconditionDigest: meta.preconditionDigest,
+          operationClasses: ["filesystem"],
+          projectId: meta.witness.projectId,
+          claims,
+          related: {
+            opId: meta.originalOpId,
+            purpose: "repair",
+            mode: "filesystem",
+          },
+          repairFinishDisposition: "restored",
+          plan: persistedPlan,
+          steps,
+          ...(checkLive === undefined ? {} : { checkLive }),
+          observer: makeCopyRepairOperationObserver(deps),
+          commitApplied: (opId) => {
+            if (restoredSummary === null) {
+              return Effect.fail(
+                new SkillOperationSettlementError({ reason: "invalid-settlement" }),
+              );
+            }
+            const summary = restoredSummary;
+            return deps.placementStore
+              .updateCopyPlacementCas(validatedUpdateDraft, {
+                installedFingerprint: meta.beforePlacement.installedFingerprint,
+                treeFingerprint: summary.digest,
+                entryIdentity: summary.identity,
+                lastOperationId: opId,
+              })
+              .pipe(
+                Effect.asVoid,
+                Effect.catchTags({
+                  SkillPlacementStoreError: (error) =>
+                    Effect.fail(mapPlacementSettlementFailure(error)),
+                }),
+              );
+          },
+        } satisfies Executor.SkillOperationSealedPlan;
+      }
+
+      // meta.mode === "repair-restore-saved"
+      const selected = selectDispositionFromDecision(inspected.decision, "restore-saved");
       if (
         !selected.ok ||
         inspected.destinationProof === null ||
         inspected.destinationProof.kind !== "present" ||
+        inspected.verifiedArchive === null ||
+        inspected.verifiedArchive.ownerOpId !== meta.archiveOwnerOpId ||
+        inspected.verifiedArchive.stepOrdinal !== meta.archiveStepOrdinal ||
+        inspected.verifiedArchive.locator.sha256 !== meta.archiveSha256 ||
+        inspected.verifiedArchive.locator.byteLength !== meta.archiveByteLength ||
+        inspected.verifiedArchive.expectedDescriptorDigest !== meta.expectedDescriptorDigest ||
         !sameSkillCheckoutWitness(inspected.originalPlan.witness, meta.witness) ||
         inspected.originalPlan.leaf !== meta.leaf ||
-        inspected.originalOp.targetIdentity !== meta.originalTargetIdentity
+        inspected.originalOp.targetIdentity !== meta.originalTargetIdentity ||
+        selected.plan.placementEffect !== meta.placementEffect ||
+        selected.plan.preservesPartialQuarantineSlot !== meta.preservesPartialQuarantineSlot
       ) {
         return yield* toRepairExecutorError(
           "changed",
@@ -1426,7 +2030,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
         git: meta.git,
       });
 
-      const currentSteps = selected.plan.effects as ReadonlyArray<CopyRepairRestoreStepKind>;
+      const currentSteps = selected.plan.effects as ReadonlyArray<CopyRepairRestoreSavedStepKind>;
       if (
         currentSteps.length !== meta.steps.length ||
         currentSteps.some((step, idx) => step !== meta.steps[idx])
@@ -1438,33 +2042,100 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
         );
       }
 
-      const validatedUpdateDraft = yield* deps.placementStore
-        .validateCopyPlacementUpdateDraft({
-          placementId: meta.beforePlacement.placementId,
-          expectedRowVersion: meta.beforePlacement.rowVersion,
-          realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
-          expectedOwnedRootId: meta.beforePlacement.ownedRootId,
-          expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
-          packageId: meta.beforePlacement.packageId,
-          revisionId: meta.beforePlacement.revisionId,
-          componentId: meta.beforePlacement.componentId,
-        })
-        .pipe(Effect.mapError((error) => toRepairExecutorError("invalid-plan", error)));
+      const scopeKind = meta.witness.scope === "environment" ? "environment" : "project";
+      const ownedRootId = skillPhysicalRootKey({
+        boundaryIdentity: proved.boundary.identity,
+        rootFamily: "neutral",
+      });
+      const leafKey = skillLeafKey(meta.leaf);
 
-      const persistedPlan: CopyRepairRestorePersistedPlan = {
+      let validatedUpdateDraft: Effect.Success<
+        ReturnType<SkillPlacementStore["Service"]["validateCopyPlacementUpdateDraft"]>
+      > | null = null;
+      let validatedInsertDraft: Effect.Success<
+        ReturnType<SkillPlacementStore["Service"]["validateCopyPlacementDraft"]>
+      > | null = null;
+
+      if (meta.placementEffect === "reconcile-before-placement") {
+        if (meta.beforePlacement === null || meta.beforeTree === null) {
+          return yield* toRepairExecutorError("invalid-plan");
+        }
+        validatedUpdateDraft = yield* deps.placementStore
+          .validateCopyPlacementUpdateDraft({
+            placementId: meta.beforePlacement.placementId,
+            expectedRowVersion: meta.beforePlacement.rowVersion,
+            realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
+            expectedOwnedRootId: meta.beforePlacement.ownedRootId,
+            expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
+            packageId: meta.beforePlacement.packageId,
+            revisionId: meta.beforePlacement.revisionId,
+            componentId: meta.beforePlacement.componentId,
+          })
+          .pipe(Effect.mapError((error) => toRepairExecutorError("invalid-plan", error)));
+      } else {
+        if (meta.restorePlacement === null || ownedRootId !== meta.restorePlacement.ownedRootId) {
+          return yield* toRepairExecutorError(
+            "changed",
+            undefined,
+            COPY_REPAIR_REFUSAL_GUIDANCE.changed,
+          );
+        }
+        const vacancy = yield* deps.placementStore
+          .checkFreshCopySlotVacant({
+            scopeKind,
+            projectId: meta.witness.projectId,
+            checkoutKey: meta.witness.checkoutKey,
+            rootKind: ".agents/skills",
+            ownedRootId,
+            leafKey,
+            placementId: meta.restorePlacement.placementId,
+          })
+          .pipe(Effect.mapError((error) => toRepairExecutorError("storage-error", error)));
+        if (vacancy.kind !== "vacant") {
+          return yield* toRepairExecutorError("target-conflict");
+        }
+        validatedInsertDraft = yield* deps.placementStore
+          .validateCopyPlacementDraft({
+            placementId: meta.restorePlacement.placementId,
+            initialRowVersion: meta.restorePlacement.rowVersion + 1,
+            scopeKind,
+            projectId: meta.witness.projectId,
+            placementCheckoutKey:
+              meta.witness.scope === "environment" ? null : meta.witness.checkoutKey,
+            realizationCheckoutKey: meta.restorePlacement.realizationCheckoutKey,
+            rootKind: ".agents/skills",
+            leaf: meta.leaf,
+            packageId: meta.restorePlacement.packageId,
+            revisionId: meta.restorePlacement.revisionId,
+            componentId: meta.restorePlacement.componentId,
+            ownedRootId,
+            checkoutLocator: meta.witness,
+          })
+          .pipe(Effect.mapError((error) => toRepairExecutorError("invalid-plan", error)));
+      }
+
+      const persistedPlan: CopyRepairRestoreSavedPersistedPlan = {
         repairVersion: 1,
-        mode: "repair-restore",
+        mode: "repair-restore-saved",
         originalOpId: meta.originalOpId,
         originalTargetIdentity: meta.originalTargetIdentity,
+        archiveOwnerOpId: meta.archiveOwnerOpId,
+        archiveStepOrdinal: meta.archiveStepOrdinal,
+        archiveSha256: meta.archiveSha256,
+        archiveByteLength: meta.archiveByteLength,
+        expectedDescriptorDigest: meta.expectedDescriptorDigest,
         witness: meta.witness,
         leaf: meta.leaf,
+        placementEffect: meta.placementEffect,
         beforePlacement: meta.beforePlacement,
+        restorePlacement: meta.restorePlacement,
         beforeTree: meta.beforeTree,
+        preservesPartialQuarantineSlot: meta.preservesPartialQuarantineSlot,
         git: meta.git,
         steps: meta.steps,
       };
       const stepImages = copyRepairStepImages(persistedPlan);
-      let restoredSummary: SkillTreeSummary | null = null;
+      let publishedSummary: SkillTreeSummary | null = null;
       const steps: Array<Executor.SkillOperationStep> = [];
 
       for (let index = 0; index < meta.steps.length; index += 1) {
@@ -1482,8 +2153,8 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
               leaf: meta.leaf,
               ownedGit: meta.git,
               expectedLeaf: { kind: "absent" },
-              slotKinds: ["quarantine"],
-              verifyPathsForOp: () => [copySlotPathForOp("quarantine", meta.originalOpId)],
+              slotKinds: ["stage"],
+              verifyPathsForOp: (opId) => [copySlotPathForOp("stage", opId)],
               image,
             }),
           );
@@ -1494,7 +2165,24 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
           preimage: image.preimage,
           postimage: image.postimage,
           undo: null,
-          run: Effect.fn("skillOperationRepair.restoreQuarantine")(function* () {
+          run: Effect.fn("skillOperationRepair.publishSavedArchive")(function* (opId) {
+            const locatedResult = yield* Effect.result(
+              deps.journal.locateUndo(meta.archiveOwnerOpId, "filesystem", "repair", {
+                forRepairOfOpId: opId,
+              }),
+            );
+            if (Result.isFailure(locatedResult)) {
+              return { kind: "conflict" as const, reason: "undo-unavailable" };
+            }
+            const locator = locatedResult.success.locators[meta.archiveStepOrdinal] ?? null;
+            if (
+              locator === null ||
+              locator.sha256 !== meta.archiveSha256 ||
+              locator.byteLength !== meta.archiveByteLength
+            ) {
+              return { kind: "conflict" as const, reason: "undo-unavailable" };
+            }
+
             const freshProofResult = yield* Effect.result(
               deps.targets.proveDestinationRecovery(
                 meta.witness,
@@ -1512,52 +2200,37 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
             ) {
               return { kind: "conflict" as const, reason: "target-occupied" };
             }
-            const quarantineObs = yield* Effect.result(
-              deps.worker.observe(freshProof, {
-                kind: "quarantine",
-                operationId: meta.originalOpId,
-              }),
-            );
-            if (
-              Result.isFailure(quarantineObs) ||
-              !matchesTreeSummary(quarantineObs.success, meta.beforeTree)
-            ) {
-              return { kind: "conflict" as const, reason: "changed" };
-            }
 
             // R-86: fresh owned-Git exclude gate as the parent's very last act before worker dispatch.
             const excludeFailure = yield* verifyOwnedGitExcludeSlot(deps, {
               environmentId: input.environmentId,
               git: meta.git,
               freshProof,
-              slotKind: "quarantine",
-              opId: meta.originalOpId,
+              slotKind: "stage",
+              opId,
             });
             if (excludeFailure !== null) {
               return excludeFailure;
             }
 
-            const restored = yield* deps.worker.restore(
+            const published = yield* deps.worker.publishArchive(
               freshProof,
               { kind: "absent" },
-              meta.originalOpId,
-              {
-                identity: parseSkillIdentity(meta.beforeTree.identity),
-                digest: meta.beforeTree.digest,
-              },
+              opId,
+              locator,
             );
-            if (!matchesTreeSummary(restored, meta.beforeTree)) {
-              return { kind: "repair-required" as const, reason: "restore-mismatch" };
+            if (published.descriptorDigest !== meta.expectedDescriptorDigest) {
+              return { kind: "repair-required" as const, reason: "archive-descriptor-mismatch" };
             }
-            restoredSummary = restored;
+            publishedSummary = published;
             return {
               kind: "done" as const,
               receipt: {
                 version: 1 as const,
                 kind: "tree" as const,
-                identity: serializeSkillIdentity(restored.identity),
-                contentModeDigest: restored.digest,
-                descriptorDigest: restored.descriptorDigest,
+                identity: serializeSkillIdentity(published.identity),
+                contentModeDigest: published.digest,
+                descriptorDigest: published.descriptorDigest,
               },
             };
           }),
@@ -1570,7 +2243,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
         checkoutKey: meta.witness.checkoutKey,
         boundaryIdentity: parseSkillIdentity(meta.witness.boundaryIdentity),
         rootFamilies: ["neutral"],
-        leafKey: skillLeafKey(meta.leaf),
+        leafKey,
       });
 
       const checkLive = composeProjectLiveCheck(
@@ -1598,14 +2271,38 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
         ...(checkLive === undefined ? {} : { checkLive }),
         observer: makeCopyRepairOperationObserver(deps),
         commitApplied: (opId) => {
-          if (restoredSummary === null) {
+          if (publishedSummary === null) {
             return Effect.fail(new SkillOperationSettlementError({ reason: "invalid-settlement" }));
           }
-          const summary = restoredSummary;
+          const summary = publishedSummary;
+          if (meta.placementEffect === "reconcile-before-placement") {
+            if (validatedUpdateDraft === null || meta.beforePlacement === null) {
+              return Effect.fail(
+                new SkillOperationSettlementError({ reason: "invalid-settlement" }),
+              );
+            }
+            return deps.placementStore
+              .updateCopyPlacementCas(validatedUpdateDraft, {
+                installedFingerprint: meta.beforePlacement.installedFingerprint,
+                treeFingerprint: summary.digest,
+                entryIdentity: summary.identity,
+                lastOperationId: opId,
+              })
+              .pipe(
+                Effect.asVoid,
+                Effect.catchTags({
+                  SkillPlacementStoreError: (error) =>
+                    Effect.fail(mapPlacementSettlementFailure(error)),
+                }),
+              );
+          }
+          if (validatedInsertDraft === null || meta.restorePlacement === null) {
+            return Effect.fail(new SkillOperationSettlementError({ reason: "invalid-settlement" }));
+          }
           return deps.placementStore
-            .updateCopyPlacementCas(validatedUpdateDraft, {
-              installedFingerprint: meta.beforePlacement.installedFingerprint,
-              treeFingerprint: summary.rawFingerprint,
+            .insertCopyPlacement(validatedInsertDraft, {
+              installedFingerprint: meta.restorePlacement.installedFingerprint,
+              treeFingerprint: summary.digest,
               entryIdentity: summary.identity,
               lastOperationId: opId,
             })
