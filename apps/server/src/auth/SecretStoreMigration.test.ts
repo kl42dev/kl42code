@@ -9,6 +9,7 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
 
 import { fixtureCli } from "../cli/secretsStore.testkit.ts";
 import { readServiceLayout } from "../cloud/serviceLayoutAdmission.ts";
@@ -17,7 +18,7 @@ import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import * as SkillTreeNative from "../skills/skillTreeNative.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
-import { acquireLayoutLocks } from "./SecretStoreLock.ts";
+import { acquireLayoutLocks, reserveStoreWriter } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
 import { StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
 import { reviewImages } from "./secretStoreReviewImages.testkit.ts";
@@ -435,88 +436,96 @@ it.effect.each(reviewImages)("third-review layout agreement for $label", (image)
 );
 
 it.effect.each([
-  ["the scratch is published before open", "admitted"],
-  ["opening the scratch is denied", "unreadable_image"],
-] as const)("read-only admission when %s", ([scenario, expected]) =>
+  "grows during a prefix read",
+  "replaces a committed record",
+  "adds and removes a listed record",
+])("live admission and status skip records while a writer %s", (scenario) =>
   Effect.gen(function* () {
-    const fixture = yield* acquireIsolatedHomeFixture("t3-scratch-open-race-", {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-sealed-record-race-", {
       createStateDir: true,
     });
     seed(fixture);
     expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
     const sealed = NodePath.join(fixture.stateDir, "secrets-v2");
-    const destination = NodePath.join(sealed, record);
-    const scratch = NodePath.join(sealed, ".record.11111111-2222-4333-8444-555555555555.tmp");
-    NodeFS.copyFileSync(destination, scratch, NodeFS.constants.COPYFILE_EXCL);
-    const open = StoreDirectory.prototype.file;
-    let sawScratch = false;
-    using _seam = vi.spyOn(StoreDirectory.prototype, "file").mockImplementation(function (
-      this: StoreDirectory,
+    const committed = NodePath.join(sealed, record);
+    const scratchName = ".record.11111111-2222-4333-8444-555555555555.tmp";
+    const scratch = NodePath.join(sealed, scratchName);
+    const replacement = NodePath.join(fixture.fixtureRoot, "replacement");
+    if (scenario === "grows during a prefix read")
+      NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+    if (scenario === "replaces a committed record") NodeFS.copyFileSync(committed, replacement);
+    const layout = acquireLayoutLocks(fixture.stateDir, [], { mode: "shared", busyTimeoutMs: 0 });
+    const reservation = reserveStoreWriter(fixture.stateDir, () => Semaphore.makeUnsafe(1));
+    const writer = reservation.acquire();
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        writer.release();
+        reservation.release();
+        layout.release();
+      }),
+    );
+    const readBounded = StoreFile.prototype.readBounded;
+    const source = StoreFile.prototype.source;
+    const names = StoreDirectory.prototype.names;
+    using prefix = vi.spyOn(StoreFile.prototype, "readBounded").mockImplementation(function (
+      this: StoreFile,
       ...args
     ) {
-      if (args[0] === NodePath.basename(scratch)) {
-        sawScratch = true;
-        if (scenario === "opening the scratch is denied") {
-          throw Object.assign(new Error("Fixture open refused."), { code: "EACCES" });
-        }
-        NodeFS.renameSync(scratch, destination);
-      }
-      return open.apply(this, args);
+      if (this.name === scratchName) NodeFS.appendFileSync(scratch, "T");
+      return readBounded.apply(this, args);
     });
+    using records = vi.spyOn(StoreFile.prototype, "source").mockImplementation(function (
+      this: StoreFile,
+    ) {
+      if (this.name === record && scenario === "replaces a committed record") {
+        NodeFS.renameSync(replacement, committed);
+      }
+      return source.call(this);
+    });
+    let listings = 0;
+    using _listing = vi.spyOn(StoreDirectory.prototype, "names").mockImplementation(function (
+      this: StoreDirectory,
+    ) {
+      if (!("name" in this.location) || this.location.name !== "secrets-v2")
+        return names.call(this);
+      listings++;
+      if (scenario !== "adds and removes a listed record") return names.call(this);
+      const ephemeral = NodePath.join(sealed, "ephemeral.bin");
+      NodeFS.copyFileSync(committed, ephemeral);
+      const listed = names.call(this);
+      NodeFS.unlinkSync(ephemeral);
+      return listed;
+    });
+
     const admission = yield* SecretStoreAdmission.checkStableLayoutReadOnly(
       fixture.baseDir,
       fixture.stateDir,
     ).pipe(Effect.result);
-    expect(sawScratch).toBe(true);
-    expect(admission._tag === "Success" ? "admitted" : admission.failure.reason).toBe(expected);
-  }).pipe(Effect.provide(NodeServices.layer)),
-);
-
-it.effect.each([
-  ["create attaches", "attach", false],
-  ["set reads", "read", false],
-  ["set reads a replaced scratch", "read", true],
-] as const)("status when a writer publishes as %s", ([_label, boundary, replace]) =>
-  Effect.gen(function* () {
-    const fixture = yield* acquireIsolatedHomeFixture("t3-scratch-attach-race-", {
-      createStateDir: true,
-    });
-    seed(fixture);
-    expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
-    const directory = NodePath.join(fixture.stateDir, "secrets-v2");
-    const destination = NodePath.join(directory, record);
-    const name = ".record.11111111-2222-4333-8444-555555555555.tmp";
-    const scratch = NodePath.join(directory, name);
-    if (boundary === "attach") NodeFS.renameSync(destination, scratch);
-    else NodeFS.copyFileSync(destination, scratch, NodeFS.constants.COPYFILE_EXCL);
-    let published = false;
-    const publish = (file: StoreFile, at: "attach" | "read") => {
-      if (file.name !== name || at !== boundary || published) return;
-      published = true;
-      NodeFS.renameSync(scratch, destination);
-      if (replace) NodeFS.writeFileSync(scratch, "replacement", { mode: 0o600 });
-    };
-    const attach = StoreFile.prototype.assertAttached;
-    const read = StoreFile.prototype.readBounded;
-    using _attach = vi.spyOn(StoreFile.prototype, "assertAttached").mockImplementation(function (
-      this: StoreFile,
-    ) {
-      publish(this, "attach");
-      return attach.call(this);
-    });
-    using _read = vi.spyOn(StoreFile.prototype, "readBounded").mockImplementation(function (
-      this: StoreFile,
-      ...args
-    ) {
-      publish(this, "read");
-      return read.apply(this, args);
-    });
+    expect.soft(admission._tag).toBe("Success");
+    expect.soft(readServiceLayout(fixture.stateDir)).toBe("unproved");
     const status = yield* Effect.promise(() => statusSecretStore(fixture));
-    expect(published).toBe(true);
-    expect(status.action).toEqual(replace ? { refuse: "identity_mismatch" } : "v2");
-    expect(status).not.toHaveProperty("recordTemp");
-    expect(NodeFS.existsSync(scratch)).toBe(replace);
-  }),
+    expect.soft(status).toMatchObject({
+      phase: "v2",
+      action: "v2",
+      keyId: expect.any(String),
+      recordsUnchecked: true,
+    });
+    if (scenario === "grows during a prefix read") {
+      const messages: string[] = [];
+      yield* fixtureCli(fixture)
+        .run("status")
+        .pipe(
+          Effect.provideService(Console.Console, {
+            ...globalThis.console,
+            log: (message) => messages.push(String(message)),
+          }),
+        );
+      expect(messages.join("\n")).toContain("Records were not checked.");
+    }
+    expect.soft(prefix.mock.contexts.some((file) => file.name === scratchName)).toBe(false);
+    expect.soft(records.mock.contexts.some((file) => file.name === record)).toBe(false);
+    expect(listings).toBe(0);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("read-only admission falls back on a sealed home without a lock", () =>

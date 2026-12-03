@@ -34,7 +34,6 @@ export interface SecretStoreLayoutClassification {
   readonly status: SecretStoreLayoutStatus;
   readonly keyId?: string;
   readonly reason?: RecoveryRefusal;
-  readonly recordTemp?: "owned";
 }
 
 export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutClassification {

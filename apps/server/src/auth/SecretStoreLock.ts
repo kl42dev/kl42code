@@ -572,8 +572,9 @@ export function acquireLayoutLock(
 export function reserveStoreWriter<Coordination extends object>(
   stateDir: string,
   makeCoordination: () => Coordination,
+  createIfMissing = true,
 ) {
-  const observed = observeLockInode(stateDir, SECRET_STORE_WRITE_LOCK_FILENAME, true);
+  const observed = observeLockInode(stateDir, SECRET_STORE_WRITE_LOCK_FILENAME, createIfMissing);
   const { canonicalStateDir, canonicalLockPath, beforeIdentity, key } = observed;
   let entry = inodeRegistry.get(key);
   if (entry !== undefined && entry.writer === undefined) {

@@ -3,10 +3,11 @@ import * as NodeCrypto from "node:crypto";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Semaphore from "effect/Semaphore";
 
-import { sweepAdmittedRecordTemps } from "./ServerSecretStore.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
-import { SecretStoreLockError } from "./SecretStoreLock.ts";
+import { acquireLayoutLock, reserveStoreWriter, SecretStoreLockError } from "./SecretStoreLock.ts";
+import { withStoreWriter } from "./SecretStoreWriter.ts";
 import {
   createLocalKey,
   discardLocalKeyTemp,
@@ -43,6 +44,7 @@ import {
   type SecretStoreJournal,
 } from "./secretStoreJournal.ts";
 import { localKeyRefusal } from "./secretStoreRecovery.ts";
+import { sweepSealedRecordTemps } from "./secretStoreRecords.ts";
 import {
   EMPTY_RETIREMENT,
   FENCE_STAGE,
@@ -73,9 +75,41 @@ import {
 
 export { diskReason, SecretStoreTransitionError };
 
+function tryStatusRecordLease(stateDir: string, lifetime: DisposableStack) {
+  try {
+    using scope = new DisposableStack();
+    const layout = acquireLayoutLock(stateDir, { mode: "shared", busyTimeoutMs: 0 });
+    scope.defer(layout.release);
+    const reservation = reserveStoreWriter(stateDir, () => Semaphore.makeUnsafe(1), false);
+    scope.defer(reservation.release);
+    if (!Effect.runSync(reservation.coordination.takeIfAvailable(1))) return undefined;
+    scope.defer(() => Effect.runSync(reservation.coordination.release(1)));
+    const writer = reservation.acquire();
+    scope.defer(writer.release);
+    lifetime.use(scope.move());
+    return writer;
+  } catch (cause) {
+    if (!(cause instanceof SecretStoreLockError)) throw cause;
+    if (cause.reason !== "lock_missing") return undefined;
+  }
+  // An offline store may predate its first writer lock. Status must not create one.
+  try {
+    const layout = acquireLayoutLock(stateDir, { mode: "exclusive", busyTimeoutMs: 0 });
+    lifetime.defer(layout.release);
+    return layout;
+  } catch (cause) {
+    if (!(cause instanceof SecretStoreLockError)) throw cause;
+    return undefined;
+  }
+}
+
 export async function statusSecretStore(paths: MigrationPaths) {
   const quick = probeUntouchedSecretStore(paths.stateDir);
-  if (quick !== "legacy" && quick !== "absent") return observeSecretStoreStatus(paths);
+  if (quick !== "legacy" && quick !== "absent") {
+    using scope = new DisposableStack();
+    const lease = tryStatusRecordLease(paths.stateDir, scope);
+    return await observeSecretStoreStatus(paths, lease);
+  }
   try {
     using home = openSecretStoreBase(
       paths.baseDir,
@@ -587,12 +621,19 @@ export async function runSecretStoreTransition(
       throw new SecretStoreTransitionError("layout_recovery");
     }
     if (action === "legacy" || action === "v2") {
-      if (direction === undefined || entered) return { phase, action, keyId, recordTemp };
-      if (direction === "upgrade" ? action !== "legacy" : action !== "v2") {
+      if (
+        direction !== undefined &&
+        !entered &&
+        (direction === "upgrade" ? action !== "legacy" : action !== "v2")
+      ) {
         throw new SecretStoreTransitionError(
           direction === "upgrade" ? "already_sealed" : "already_legacy",
         );
       }
+      if (action === "v2" && recordTemp === "owned") {
+        sweepSealedRecordTemps(observed.sealed!, keyId!);
+      }
+      if (direction === undefined || entered) return { phase, action, keyId };
       await beginTransition(home, observed, direction, input.previousBuild, fault);
       entered = true;
     } else {
@@ -637,26 +678,7 @@ export const runAdmittedSecretStoreTransition = Effect.fn(
     readonly lease: SecretStoreAdmission.SecretStoreLayoutLeaseWitness;
   },
 ) {
-  const sweep = (keyId: string) =>
-    sweepAdmittedRecordTemps(input.lease, keyId).pipe(
-      Effect.mapError(
-        (cause) =>
-          new SecretStoreTransitionError(
-            diskReason(cause instanceof SecretStoreLockError ? cause : cause.cause),
-          ),
-      ),
-    );
-  if (input.command === "downgrade") {
-    const layout = classifySecretStoreLayout(input.stateDir);
-    if (layout.status === "v2" && layout.recordTemp === "owned" && layout.keyId !== undefined)
-      yield* sweep(layout.keyId);
-  }
-  const { recordTemp, ...settled } = yield* withMaintenanceTask((signal) =>
-    runSecretStoreTransition({ ...input, signal }),
-  );
-  if (settled.action === "v2" && recordTemp === "owned" && settled.keyId !== undefined)
-    yield* sweep(settled.keyId);
-  return settled;
+  return yield* withMaintenanceTask((signal) => runSecretStoreTransition({ ...input, signal }));
 });
 
 export const finishOwnedSecretStoreCleanup = Effect.fn("SecretStoreMigration.finishOwnedCleanup")(
@@ -695,40 +717,31 @@ export const verifyAdmittedSecretStoreAtStartup = Effect.fn(
 )(function* (paths: MigrationPaths, lease: SecretStoreAdmission.SecretStoreLayoutLeaseWitness) {
   const layout = classifySecretStoreLayout(paths.stateDir);
   if (layout.status !== "v2" || layout.keyId === undefined) return;
-  yield* sweepAdmittedRecordTemps(lease, layout.keyId).pipe(
+  const platform = yield* HostProcess.Platform;
+  yield* withStoreWriter(lease, (writer) =>
+    withMaintenanceTask(async (signal) => {
+      writer.assertHeld(paths.stateDir);
+      using home = withHome({ ...paths, platform, signal });
+      using scope = new DisposableStack();
+      const observed = await observe(home, scope);
+      if (observed.action !== "v2") {
+        const reason =
+          typeof observed.action === "object" ? observed.action.refuse : "layout_recovery";
+        throw new SecretStoreTransitionError(reason);
+      }
+      if (observed.recordTemp === "owned") sweepSealedRecordTemps(observed.sealed!, layout.keyId!);
+    }),
+  ).pipe(
     Effect.mapError(
       (cause) =>
         new SecretStoreAdmission.SecretStoreAdmissionError({
           baseDir: paths.baseDir,
           stateDir: paths.stateDir,
           reason:
-            cause instanceof SecretStoreLockError
-              ? cause.reason
-              : startupReason(diskReason(cause.cause)),
+            cause instanceof SecretStoreLockError ? cause.reason : startupReason(cause.reason),
         }),
     ),
   );
-  const platform = yield* HostProcess.Platform;
-  const status = yield* withMaintenanceTask(async (signal) => {
-    lease.assertHeld(paths.stateDir);
-    return statusSecretStore({ ...paths, platform, signal });
-  }).pipe(
-    Effect.mapError(
-      () =>
-        new SecretStoreAdmission.SecretStoreAdmissionError({
-          baseDir: paths.baseDir,
-          stateDir: paths.stateDir,
-          reason: "unsafe_lock",
-        }),
-    ),
-  );
-  if (status.action === "v2") return;
-  const reason = typeof status.action === "object" ? status.action.refuse : "layout_recovery";
-  return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
-    baseDir: paths.baseDir,
-    stateDir: paths.stateDir,
-    reason: startupReason(reason),
-  });
 });
 
 function startupReason(reason: MigrationReason): SecretStoreAdmission.SecretStoreAdmissionReason {

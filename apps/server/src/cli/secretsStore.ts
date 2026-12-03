@@ -49,13 +49,14 @@ export const renderSecretStoreStatus = Effect.fn("cli.secretsStore.renderStatus"
     readonly action: string | { readonly refuse: string };
     readonly keyId?: string | undefined;
     readonly recordTemp?: "owned";
+    readonly recordsUnchecked?: boolean;
     readonly upgradeRefusal?: string | undefined;
   },
   baseDir: string,
 ) {
   const platform = yield* HostProcess.Platform;
   const argument = hostShellWord(platform, baseDir);
-  const { keyId, phase, action, recordTemp, upgradeRefusal } = result;
+  const { keyId, phase, action, recordTemp, recordsUnchecked, upgradeRefusal } = result;
   const layout = phase.startsWith("upgrade_")
     ? "legacy (V1) to sealed (V2)"
     : phase.startsWith("downgrade_")
@@ -70,7 +71,9 @@ export const renderSecretStoreStatus = Effect.fn("cli.secretsStore.renderStatus"
       ? action === "v2" && recordTemp === "owned"
         ? `An unfinished secret-record write is waiting for cleanup. Start the server or run \`t3 secrets-store recover --base-dir ${argument}\`.`
         : action === "legacy" || action === "v2"
-          ? "No recovery is needed."
+          ? recordsUnchecked
+            ? "Records were not checked."
+            : "No recovery is needed."
           : `Run \`t3 secrets-store recover --base-dir ${argument}\` with the server stopped (${action}).`
       : action.refuse === "restore_journal"
         ? `Run \`t3 backup recover --base-dir ${argument}\` with a compatible build.`
@@ -228,7 +231,7 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     if (current.action === "legacy") return current;
   }
   if (operation === "upgrade") {
-    const current = yield* Effect.promise(() => observeSecretStoreStatus(pathsOnHost));
+    const current = yield* Effect.promise(() => observeSecretStoreStatus(pathsOnHost, lease));
     if (current.upgradeRefusal !== undefined)
       return yield* fail(current.upgradeRefusal, statusCommand);
     if (current.action === "legacy") {

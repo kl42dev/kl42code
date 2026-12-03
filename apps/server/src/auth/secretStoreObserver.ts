@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - A descriptor observation runs synchronously at the launcher boundary.
+// @effect-diagnostics nodeBuiltinImport:off - The observer binds directly to native filesystem descriptors.
 import * as NodeCrypto from "node:crypto";
 
 import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
@@ -51,6 +51,7 @@ import {
   V2_PREVIOUS,
 } from "./secretStoreEntries.ts";
 import { openSealedRecordTemp, openSealedStoreRecord } from "./secretStoreRecords.ts";
+import type { LayoutLockLease } from "./SecretStoreLock.ts";
 import type { SecretStoreLayoutClassification } from "./secretStoreLayout.ts";
 import {
   decideSecretStoreRecovery,
@@ -483,7 +484,7 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
     journal !== undefined && "retirement" in journal ? journal.retirement : undefined;
   const retirementKind = retirementState(journal);
   const records =
-    keyId !== undefined && sealed.directory !== undefined
+    depth !== "layout" && keyId !== undefined && sealed.directory !== undefined
       ? observeSealedRecords(sealed.directory, keyId, phase === "v2")
       : undefined;
 
@@ -696,7 +697,7 @@ export function observeSecretStoreLayout(paths: MigrationPaths): SecretStoreLayo
       paths.signal,
     );
     using scope = new DisposableStack();
-    const { action, phase, keyId, recordTemp } = observe(home, scope, "layout");
+    const { action, phase, keyId } = observe(home, scope, "layout");
     if (typeof action === "object") {
       return action.refuse === "restore_journal"
         ? { status: "restore_journal" }
@@ -707,7 +708,6 @@ export function observeSecretStoreLayout(paths: MigrationPaths): SecretStoreLayo
       return {
         status: "v2",
         ...(keyId === undefined ? {} : { keyId }),
-        ...(recordTemp === undefined ? {} : { recordTemp }),
       };
     if (phase === "v2" || phase === "v2_cleanup") return { status: "v2_cleanup" };
     if (phase === "absent" || phase === "legacy" || phase === "legacy_cleanup")
@@ -731,7 +731,10 @@ export function observeSecretStoreLayout(paths: MigrationPaths): SecretStoreLayo
   }
 }
 
-export async function observeSecretStoreStatus(paths: MigrationPaths) {
+export async function observeSecretStoreStatus(
+  paths: MigrationPaths,
+  lease: Pick<LayoutLockLease, "assertHeld"> | undefined,
+) {
   try {
     using home = openSecretStoreForObservation(
       paths.baseDir,
@@ -742,7 +745,13 @@ export async function observeSecretStoreStatus(paths: MigrationPaths) {
       paths.signal,
     );
     using scope = new DisposableStack();
-    const { phase, action, key, keyId, journal, recordTemp } = await observe(home, scope);
+    lease?.assertHeld(paths.stateDir);
+    const observed =
+      lease === undefined ? observe(home, scope, "layout") : await observe(home, scope);
+    const { phase, action, key, keyId, journal, recordTemp } = observed;
+    const recordsUnchecked =
+      lease === undefined &&
+      [observed.sealed, observed.v2Next, observed.v2Previous].some((image) => image !== undefined);
     const previousBuild =
       journal !== undefined && "previousBuild" in journal ? journal.previousBuild : undefined;
     return {
@@ -752,6 +761,7 @@ export async function observeSecretStoreStatus(paths: MigrationPaths) {
       previousBuild,
       upgradeRefusal: action === "legacy" ? localKeyRefusal(key?.entry, false) : undefined,
       ...(recordTemp === undefined ? {} : { recordTemp }),
+      ...(recordsUnchecked ? { recordsUnchecked: true } : {}),
     };
   } catch (cause) {
     const reason = diskReason(cause);

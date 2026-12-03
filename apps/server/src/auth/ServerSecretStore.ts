@@ -35,7 +35,7 @@ import {
   isSecretStoreFormatError,
 } from "./SecretStoreFormat.ts";
 import { withStoreWriter } from "./SecretStoreWriter.ts";
-import { openSealedRecordTemp, openSealedStoreRecord } from "./secretStoreRecords.ts";
+import { openSealedStoreRecord, sweepSealedRecordTemps } from "./secretStoreRecords.ts";
 import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
 import { SecretStoreLockError } from "./SecretStoreLock.ts";
 
@@ -594,49 +594,6 @@ function openCanonicalRecord(directory: StoreDirectory, basename: string) {
   return openSealedStoreRecord(directory, canonical, stat);
 }
 
-function sweepSealedRecordTemps(directory: StoreDirectory, keyId: string) {
-  using scope = new DisposableStack();
-  const temps = directory
-    .names()
-    .filter((name) => !isRecordBasename(name))
-    .flatMap((name) => {
-      const file = scope.use(openSealedRecordTemp(directory, name, keyId));
-      return file === undefined ? [] : [file];
-    });
-  for (const file of temps) {
-    file.assertUnchanged();
-    directory.native.unlink(directory.fd, file.name, "file");
-  }
-  if (temps.length > 0) directory.sync("record-temp-parent", NO_FAULT);
-}
-
-export const sweepAdmittedRecordTemps = Effect.fn("ServerSecretStore.sweepAdmittedRecordTemps")(
-  function* (layout: SecretStoreAdmission.SecretStoreLayoutLeaseWitness, keyId: string) {
-    const platform = yield* HostProcess.Platform;
-    return yield* withStoreWriter(layout, (writer) =>
-      Effect.try({
-        try: () => {
-          writer.assertHeld(layout.stateDir);
-          using home = openSecretStoreHome(layout.baseDir, layout.stateDir, platform);
-          using local = observeLocalKey(home, keyId);
-          if (
-            local.key === undefined ||
-            local.entry.identity !== "verified" ||
-            local.temp !== undefined
-          ) {
-            throw new SecretStoreDiskError({ reason: "identity_mismatch" });
-          }
-          using directory = home.state.directory(V2_SECRETS_DIRNAME);
-          if (directory === undefined)
-            throw new SecretStoreDiskError({ reason: "identity_mismatch" });
-          sweepSealedRecordTemps(directory, keyId);
-        },
-        catch: (cause) => new SecretStoreSecureError({ resource: "sealed record scratch", cause }),
-      }),
-    );
-  },
-);
-
 const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
   config: ServerConfig.ServerConfig["Service"],
   layout: SecretStoreAdmission.SecretStoreLayoutLeaseWitness,
@@ -703,9 +660,13 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
       catch: readError,
     }).pipe(Effect.uninterruptible);
 
-  const get = Effect.fn("ServerSecretStore.get")(function* (name: string) {
-    const basename = yield* requireName(name);
-    return yield* read(
+  const withRecordReadLease = <A>(use: Effect.Effect<A, SecretStoreReadError>) =>
+    withStoreWriter(layout, () => use).pipe(
+      Effect.catchTags({ SecretStoreLockError: (cause) => Effect.fail(readError(cause)) }),
+    );
+
+  const getUnderLease = (basename: string) =>
+    read(
       basename,
       async (file) => {
         const expectedSize = file.stat.size - 57n;
@@ -729,14 +690,20 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
       },
       Option.none<Uint8Array>(),
     );
+
+  const get = Effect.fn("ServerSecretStore.get")(function* (name: string) {
+    const basename = yield* requireName(name);
+    return yield* withRecordReadLease(getUnderLease(basename));
   });
 
   const has = Effect.fn("ServerSecretStore.has")(function* (name: string) {
     const basename = yield* requireName(name);
-    return yield* read(
-      basename,
-      async (file) => (await authenticateRecord(key, file.name, file.source())).clearSize > 0,
-      false,
+    return yield* withRecordReadLease(
+      read(
+        basename,
+        async (file) => (await authenticateRecord(key, file.name, file.source())).clearSize > 0,
+        false,
+      ),
     );
   });
 
@@ -834,7 +801,7 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
               cause: safeRecordFailure(cause),
             }),
         });
-        const before = yield* get(name);
+        const before = yield* getUnderLease(basename);
         if (Option.isSome(before) && before.value.byteLength !== 0) return before.value;
         const random = yield* crypto.randomBytes(bytes).pipe(
           Effect.mapError(
@@ -887,27 +854,29 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     ].join(":");
 
   const listRecords = Effect.fn("ServerSecretStore.listSealedRecords")(function* () {
-    return yield* Effect.try({
-      try: () => {
-        check();
-        return directory
-          .names()
-          .filter(isRecordBasename)
-          .flatMap((basename) => {
-            const stat = directory.statAt(basename);
-            if (stat === null) return [];
-            using file = openSealedStoreRecord(directory, basename, stat);
-            return [
-              {
-                name: basename.slice(0, -4),
-                modifiedAtMs: Number(file.stat.mtimeNs / 1_000_000n),
-                [observedRecord]: witnessOf(file),
-              },
-            ];
-          });
-      },
-      catch: readError,
-    });
+    return yield* withRecordReadLease(
+      Effect.try({
+        try: () => {
+          check();
+          return directory
+            .names()
+            .filter(isRecordBasename)
+            .flatMap((basename) => {
+              const stat = directory.statAt(basename);
+              if (stat === null) return [];
+              using file = openSealedStoreRecord(directory, basename, stat);
+              return [
+                {
+                  name: basename.slice(0, -4),
+                  modifiedAtMs: Number(file.stat.mtimeNs / 1_000_000n),
+                  [observedRecord]: witnessOf(file),
+                },
+              ];
+            });
+        },
+        catch: readError,
+      }),
+    );
   });
 
   const remove = Effect.fn("ServerSecretStore.removeSealedRecord")(function* (

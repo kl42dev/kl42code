@@ -34,3 +34,19 @@ export function openSealedRecordTemp(directory: StoreDirectory, name: string, ke
     throw cause;
   }
 }
+
+export function sweepSealedRecordTemps(directory: StoreDirectory, keyId: string) {
+  using scope = new DisposableStack();
+  const temps = directory
+    .names()
+    .filter((name) => !isRecordBasename(name))
+    .flatMap((name) => {
+      const file = scope.use(openSealedRecordTemp(directory, name, keyId));
+      return file === undefined ? [] : [file];
+    });
+  for (const file of temps) {
+    file.assertUnchanged();
+    directory.native.unlink(directory.fd, file.name, "file");
+  }
+  if (temps.length > 0) directory.sync("record-temp-parent", () => {});
+}
