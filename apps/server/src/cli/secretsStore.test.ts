@@ -13,9 +13,155 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
 import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
-import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
+import {
+  acquireIsolatedHomeFixture,
+  type IsolatedHomeFixture,
+} from "../auth/secretStoreIsolation.testkit.ts";
+import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { runSecretsStore } from "./secretsStore.ts";
+
+function fixtureCli(fixture: IsolatedHomeFixture) {
+  const commands: Array<ReadonlyArray<string>> = [];
+  const runner = ProcessRunner.ProcessRunner.of({
+    run: ({ command, args }) => {
+      commands.push([command, ...args]);
+      const mac = command === "launchctl" && args[0] === "print";
+      const linux = command === "systemctl" && args[0] === "--user" && args[1] === "is-active";
+      if (!mac && !linux)
+        return Effect.die(new Error("An unexpected manager command was requested."));
+      return Effect.succeed({
+        stdout: linux ? "inactive" : "",
+        stderr: mac ? "Could not find service" : "",
+        code: ChildProcessSpawner.ExitCode(mac ? 113 : 3),
+        timedOut: false,
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        stdoutInvalidUtf8: false,
+        stderrInvalidUtf8: false,
+      });
+    },
+  });
+  const run = (
+    command: Parameters<typeof runSecretsStore>[0],
+    flags: Partial<Parameters<typeof runSecretsStore>[1]> = {},
+  ) =>
+    runSecretsStore(command, { baseDir: Option.some(fixture.baseDir), ...flags }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          fixture.hostLayer,
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: {
+                HOME: fixture.homeDir,
+                T3CODE_HOME: fixture.baseDir,
+                XDG_CONFIG_HOME: fixture.xdgConfigHome,
+                XDG_RUNTIME_DIR: fixture.xdgRuntimeDir,
+                TMPDIR: fixture.tmpDir,
+              },
+            }),
+          ),
+          Layer.succeed(ProcessRunner.ProcessRunner, runner),
+          Layer.succeed(HostProcess.UserId, 501),
+        ),
+      ),
+    );
+  return { run, commands };
+}
+
+const interruptTransition = (
+  fixture: IsolatedHomeFixture,
+  command: "upgrade" | "downgrade",
+  boundary: string,
+  previousBuild?: string,
+) =>
+  Effect.promise(async () => {
+    const lease = acquireLayoutLock(fixture.stateDir, {
+      mode: "exclusive",
+      busyTimeoutMs: 0,
+      createIfMissing: true,
+    });
+    const cut = new Error("fixture interrupted transition");
+    try {
+      await runSecretStoreTransition({
+        ...fixture,
+        command,
+        lease,
+        ...(previousBuild === undefined ? {} : { previousBuild }),
+        fault: (step) => {
+          if (step === boundary) throw cut;
+        },
+      });
+      throw new Error("Expected a conversion cut.");
+    } catch (cause) {
+      if (cause !== cut) throw cause;
+    } finally {
+      lease.release();
+    }
+  });
+
+it.effect("a missing pinned rollback refuses an upgrade without creating userdata", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-no-rollback-build-", {
+      createBaseDir: true,
+    });
+    const { run } = fixtureCli(fixture);
+    const fs = yield* FileSystem.FileSystem;
+    const error = yield* Effect.flip(run("upgrade", { previousBuild: Option.some("0.1.999") }));
+    expect(error.message).toContain("The exact installed runtime is missing or incomplete");
+    expect(yield* fs.readDirectory(fixture.baseDir)).toEqual([]);
+    const path = yield* Path.Path;
+    const keys = path.join(fixture.baseDir, "private-keys");
+    yield* fs.makeDirectory(keys, { mode: 0o700 });
+    const temp = path.join(keys, ".server-secret-store-key.v1.next");
+    yield* fs.writeFileString(temp, "T3S", { mode: 0o600 });
+    yield* run("recover");
+    expect(yield* fs.exists(temp)).toBe(false);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("a second maintenance command reports a busy owner before reading the journal", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-busy-conversion-", {
+      createStateDir: true,
+    });
+    const { run } = fixtureCli(fixture);
+    const path = yield* Path.Path;
+    yield* interruptTransition(fixture, "upgrade", "upgrade_commit:after-rename");
+    yield* holdServerOwnershipLock(path.join(fixture.stateDir, "server-runtime.json"));
+    const error = yield* Effect.flip(run("upgrade"));
+    expect(error.message).toContain("(busy)");
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("upgrade names an unsafe home, unsupported filesystem and unproved legacy temp", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-conversion-refusals-", {
+      createStateDir: true,
+    });
+    const { run } = fixtureCli(fixture);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const alias = path.join(fixture.fixtureRoot, "alias");
+    yield* fs.symlink(fixture.baseDir, alias);
+    expect((yield* Effect.flip(run("upgrade", { baseDir: Option.some(alias) }))).message).toContain(
+      "(unsafe_home)",
+    );
+    const unsupported = yield* Effect.flip(
+      run("upgrade").pipe(Effect.provideService(HostProcess.Architecture, "arm")),
+    );
+    expect(unsupported.message).toContain("(unsupported_filesystem)");
+    const legacy = path.join(fixture.stateDir, "secrets");
+    const outside = path.join(fixture.fixtureRoot, "separate-fixture-file");
+    yield* fs.makeDirectory(legacy, { mode: 0o700 });
+    yield* fs.writeFileString(outside, "fixture", { mode: 0o600 });
+    const unproved = path.join(legacy, "opaque.bin.0e12fc08-6df3-4ccc-a4c1-10cd40322a2f.tmp");
+    yield* fs.link(outside, unproved);
+    const cleanup = yield* Effect.flip(run("upgrade"));
+    expect(cleanup.message).toContain("(unexpected_artifact)");
+    expect(yield* fs.exists(unproved)).toBe(true);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
 
 it.effect.each(["status", "upgrade", "recover", "downgrade"] as const)(
   "rejects a missing or blank explicit --base-dir before resolving %s",
@@ -48,47 +194,7 @@ it.effect("converts and downgrades through the CLI with only read-only fake mana
     const fixture = yield* acquireIsolatedHomeFixture("t3-store-cli-", { createStateDir: true });
     const path = yield* Path.Path;
     const fs = yield* FileSystem.FileSystem;
-    const commands: Array<ReadonlyArray<string>> = [];
-    const runner = ProcessRunner.ProcessRunner.of({
-      run: ({ command, args }) => {
-        commands.push([command, ...args]);
-        const mac = command === "launchctl" && args[0] === "print";
-        const linux = command === "systemctl" && args[0] === "--user" && args[1] === "is-active";
-        if (!mac && !linux)
-          return Effect.die(new Error("An unexpected manager command was requested."));
-        return Effect.succeed({
-          stdout: linux ? "inactive" : "",
-          stderr: mac ? "Could not find service" : "",
-          code: ChildProcessSpawner.ExitCode(mac ? 113 : 3),
-          timedOut: false,
-          stdoutTruncated: false,
-          stderrTruncated: false,
-          stdoutInvalidUtf8: false,
-          stderrInvalidUtf8: false,
-        });
-      },
-    });
-    const run = (command: "status" | "upgrade" | "recover" | "downgrade") =>
-      runSecretsStore(command, { baseDir: Option.some(fixture.baseDir) }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            fixture.hostLayer,
-            ConfigProvider.layer(
-              ConfigProvider.fromEnv({
-                env: {
-                  HOME: fixture.homeDir,
-                  T3CODE_HOME: fixture.baseDir,
-                  XDG_CONFIG_HOME: fixture.xdgConfigHome,
-                  XDG_RUNTIME_DIR: fixture.xdgRuntimeDir,
-                  TMPDIR: fixture.tmpDir,
-                },
-              }),
-            ),
-            Layer.succeed(ProcessRunner.ProcessRunner, runner),
-            Layer.succeed(HostProcess.UserId, 501),
-          ),
-        ),
-      );
+    const { run, commands } = fixtureCli(fixture);
     yield* run("status");
     expect(yield* fs.readDirectory(fixture.stateDir)).toEqual([]);
     expect(commands).toEqual([]);
@@ -118,26 +224,7 @@ it.effect("converts and downgrades through the CLI with only read-only fake mana
     expect(commands.length).toBeGreaterThan(0);
 
     yield* run("upgrade");
-    const cut = new Error("fixture interrupted after downgrade commit");
-    yield* Effect.promise(async () => {
-      const lease = acquireLayoutLock(fixture.stateDir, { mode: "exclusive", busyTimeoutMs: 0 });
-      try {
-        await runSecretStoreTransition({
-          ...fixture,
-          command: "downgrade",
-          previousBuild: "0.1.50",
-          lease,
-          fault: (boundary) => {
-            if (boundary === "downgrade_commit:after-rename") throw cut;
-          },
-        });
-        throw new Error("Expected a downgrade cut.");
-      } catch (cause) {
-        if (cause !== cut) throw cause;
-      } finally {
-        lease.release();
-      }
-    });
+    yield* interruptTransition(fixture, "downgrade", "downgrade_commit:after-rename", "0.1.50");
     yield* run("recover");
     expect(classifySecretStoreLayout(fixture.stateDir).status).toBe("legacy");
     expect(Array.from(yield* fs.readFile(path.join(legacy, "opaque.bin")))).toEqual([0, 0xff]);

@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import {
+  isSkillTreeNativeError,
   openSkillTreeNative,
   type SkillTreeNative,
   type SkillTreeStat,
@@ -405,6 +406,11 @@ export function openSecretStoreBase(
     }
     const lifetime = scope.move();
     return { base, [Symbol.dispose]: () => lifetime.dispose() };
+  } catch (cause) {
+    if (isSkillTreeNativeError(cause) && ["unsupported", "cross-device"].includes(cause.reason)) {
+      throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
+    }
+    throw cause;
   } finally {
     scope.dispose();
   }

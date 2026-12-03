@@ -44,6 +44,7 @@ import {
 import { SECRET_REQUEST_FILES_DIRNAME } from "../auth/serverInternalPaths.ts";
 import {
   openSecretStoreHome,
+  SecretStoreDiskError,
   type StoreBoundary,
   type StoreDirectory,
 } from "../auth/secretStoreFiles.ts";
@@ -750,12 +751,12 @@ export const cleanLegacySecretsDirectory = Effect.fn("SecretRequests.cleanLegacy
             const current = directory.statAt(name);
             if (current === null) return false;
             if (current.dev !== candidate.identity.dev || current.ino !== candidate.identity.ino) {
-              throw new Error("The legacy artifact changed during preflight.");
+              throw new SecretStoreDiskError({ reason: "identity_mismatch" });
             }
             const legacyBasename =
               current.nlink === 2 ? LEGACY_UUID_TEMP_PATTERN.exec(name)?.[1] : undefined;
             if (legacyBasename !== undefined && !directory.names().includes(legacyBasename)) {
-              throw new Error("The legacy temporary file has an unexplained hard link.");
+              throw new SecretStoreDiskError({ reason: "unexpected_artifact" });
             }
             using liveLink =
               legacyBasename === undefined
@@ -792,7 +793,7 @@ export const cleanLegacySecretsDirectory = Effect.fn("SecretRequests.cleanLegacy
               lock.stat.dev !== candidate.identity.dev ||
               lock.stat.ino !== candidate.identity.ino
             ) {
-              throw new Error("The legacy lease changed during preflight.");
+              throw new SecretStoreDiskError({ reason: "identity_mismatch" });
             }
             lock.assertAttached();
             source.native.unlink(source.fd, name, "directory");

@@ -108,7 +108,7 @@ export class SecretStoreTransitionError extends Error {
   }
 }
 
-function diskReason(cause: unknown): MigrationReason {
+export function diskReason(cause: unknown): MigrationReason {
   if (isSecretStoreFormatError(cause)) return "record_corrupt";
   if (cause instanceof SecretStoreTransitionError) return cause.reason;
   if (isSecretStoreDiskError(cause)) {
@@ -1336,6 +1336,7 @@ export const runAdmittedSecretStoreTransition = Effect.fn(
 ) {
   const classification = classifySecretStoreLayout(input.stateDir);
   if (
+    input.command !== "upgrade" &&
     classification.status === "v2" &&
     classification.recordTemp === "owned" &&
     classification.keyId !== undefined

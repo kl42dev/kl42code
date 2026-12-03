@@ -10,11 +10,16 @@ import { FetchHttpClient } from "effect/http";
 import packageJson from "../../package.json" with { type: "json" };
 import * as Admission from "../auth/SecretStoreAdmission.ts";
 import {
+  diskReason,
   runAdmittedSecretStoreTransition,
   statusSecretStore,
 } from "../auth/SecretStoreMigration.ts";
-import { openSecretStoreHome } from "../auth/secretStoreFiles.ts";
-import { probeStateDirectoryStatus } from "../auth/secretStoreLayout.ts";
+import {
+  isSecretStoreDiskError,
+  openSecretStoreBase,
+  openSecretStoreHome,
+  SecretStoreDiskError,
+} from "../auth/secretStoreFiles.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { proveSecretStoreRollback } from "../cloud/secretStoreRollback.ts";
 import { isExactServiceVersion } from "../cloud/serviceProtocol.ts";
@@ -87,36 +92,34 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     userError(
       `Secret-store ${operation} refused (${reason}). Keep the server stopped. Run \`${next}\`.`,
     );
-  const observed = yield* Effect.promise(() =>
-    statusSecretStore({ ...paths, platform, architecture }),
-  );
-  if (typeof observed.action !== "string") {
-    return yield* fail(
-      observed.action.refuse,
-      observed.action.refuse === "restore_journal"
-        ? `t3 backup recover --base-dir ${argument}`
-        : statusCommand,
+  const pathsOnHost = { ...paths, platform, architecture };
+  const explainHomeError = (cause: unknown) =>
+    fail(
+      isSecretStoreDiskError(cause) && cause.reason === "unsafe_image"
+        ? "unsafe_home"
+        : diskReason(cause),
+      statusCommand,
     );
-  }
-  if (
-    operation === "recover" &&
-    observed.phase === "absent" &&
-    observed.action === "legacy" &&
-    probeStateDirectoryStatus(paths.stateDir) === "absent"
-  ) {
-    return observed;
-  }
-  if (operation === "downgrade" && observed.action === "legacy") {
+  const stateExists = yield* Effect.try({
+    try: () => {
+      using home = openSecretStoreBase(paths.baseDir, paths.stateDir, platform, architecture);
+      if (home === undefined && operation !== "recover") {
+        throw new SecretStoreDiskError({ reason: "unsafe_home" });
+      }
+      using state = home?.base.directory("userdata", "trusted");
+      if (state !== undefined && !state.native.isLocalStoreVolume(state.fd)) {
+        throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
+      }
+      return state !== undefined;
+    },
+    catch: explainHomeError,
+  });
+  if (!stateExists && operation === "downgrade")
     return yield* fail("already_legacy", statusCommand);
-  }
-  if (operation === "upgrade" && observed.action === "v2") {
-    return yield* fail("already_sealed", statusCommand);
-  }
-  if (operation !== "recover" && observed.action !== "legacy" && observed.action !== "v2") {
-    return yield* fail("layout_recovery", recoverCommand);
-  }
-  if (platform !== "darwin" && platform !== "linux") {
-    return yield* fail("unsupported_filesystem", statusCommand);
+  if (!stateExists && operation === "recover") {
+    const absent = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
+    if (typeof absent.action === "object") return yield* fail(absent.action.refuse, statusCommand);
+    if (absent.phase === "absent" && absent.action === "legacy") return absent;
   }
 
   const runner = yield* ProcessRunner.ProcessRunner;
@@ -129,22 +132,53 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     ),
   );
   const initial = yield* proveStopped;
-  yield* Effect.try({
-    try: () => {
-      using home = openSecretStoreHome(
-        paths.baseDir,
-        paths.stateDir,
-        platform,
-        architecture,
-        operation === "upgrade",
-      );
-      home.state.assertAttached();
-    },
-    catch: () => fail("unsafe_home_or_filesystem", statusCommand),
-  });
+  if (operation !== "recover" && initial.kind === "managed" && initial.secretStoreGuard !== 2) {
+    return yield* userError(
+      `The installed launcher cannot start a sealed secret store. Install a compatible launcher while the home is legacy. Run \`t3 service status --base-dir ${argument}\`.`,
+    );
+  }
+  const previousBuild =
+    operation === "recover"
+      ? undefined
+      : yield* proveSecretStoreRollback({
+          ...paths,
+          ...overrides,
+          platform,
+          runner,
+          stopped: initial,
+          operation,
+        }).pipe(
+          Effect.mapError((cause) =>
+            userError(`${cause.message} Run \`${statusCommand}\` to check the current store.`),
+          ),
+        );
+  if (!stateExists) {
+    yield* Effect.try({
+      try: () => {
+        using home = openSecretStoreHome(
+          paths.baseDir,
+          paths.stateDir,
+          platform,
+          architecture,
+          true,
+        );
+        home.state.assertAttached();
+      },
+      catch: explainHomeError,
+    });
+  }
   yield* ServerOwnership.acquireMaintenanceOwnership(paths.serverRuntimeStatePath, {
     fileMode: 0o600,
-  });
+  }).pipe(
+    Effect.mapError((cause) =>
+      cause._tag === "ServerAlreadyRunningError"
+        ? new ServerOwnership.ServerAlreadyRunningError({
+            stateDir: cause.stateDir,
+            maintenance: true,
+          })
+        : cause,
+    ),
+  );
   const lease = yield* Admission.acquireLayoutAdmission({
     ...paths,
     mode: "exclusive",
@@ -177,54 +211,32 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
   ) {
     return yield* fail("service_selection_changed", retryCommand);
   }
-  const current = yield* Effect.promise(() =>
-    statusSecretStore({ ...paths, platform, architecture }),
-  );
-  if (typeof current.action !== "string") {
-    return yield* fail(current.action.refuse, statusCommand);
-  }
-  if (current.phase !== observed.phase || current.action !== observed.action) {
-    return yield* fail("layout_changed", statusCommand);
-  }
-  if (operation !== "recover" && stopped.kind === "managed" && stopped.secretStoreGuard !== 2) {
-    return yield* userError(
-      `The installed launcher cannot start a sealed secret store. Install a compatible launcher while the home is legacy. Run \`t3 service status --base-dir ${argument}\`.`,
-    );
-  }
-  const previousBuild =
-    operation === "recover"
-      ? undefined
-      : yield* proveSecretStoreRollback({
-          ...paths,
-          ...overrides,
-          platform,
-          runner,
-          stopped,
-          operation,
-        }).pipe(
-          Effect.mapError((cause) =>
-            userError(`${cause.message} Run \`${statusCommand}\` to check the current store.`),
-          ),
-        );
   if (operation === "upgrade") {
-    const { cleanLegacySecretsDirectory } = yield* Effect.promise(
-      () => import("../secrets/SecretRequests.ts"),
-    );
-    const cleaned = yield* cleanLegacySecretsDirectory({
-      stateDir: paths.stateDir,
-      secretsDir: paths.secretsDir,
-      owner: "secrets-store-upgrade",
-      layoutLease: lease,
-    }).pipe(Effect.mapError(() => fail("legacy_preflight_failed", statusCommand)));
-    if (cleaned.status === "blocked") {
-      const categories = [...new Set(cleaned.blockers.map((blocker) => blocker.reason))].join(", ");
-      return yield* fail(categories, statusCommand);
+    const current = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
+    if (current.action === "legacy") {
+      const { cleanLegacySecretsDirectory } = yield* Effect.promise(
+        () => import("../secrets/SecretRequests.ts"),
+      );
+      const cleaned = yield* cleanLegacySecretsDirectory({
+        stateDir: paths.stateDir,
+        secretsDir: paths.secretsDir,
+        owner: "secrets-store-upgrade",
+        layoutLease: lease,
+      }).pipe(
+        Effect.mapError((cause) =>
+          fail(cause.cause === undefined ? cause.reason : diskReason(cause.cause), statusCommand),
+        ),
+      );
+      if (cleaned.status === "blocked") {
+        const categories = [...new Set(cleaned.blockers.map((blocker) => blocker.reason))].join(
+          ", ",
+        );
+        return yield* fail(categories, statusCommand);
+      }
     }
   }
   return yield* runAdmittedSecretStoreTransition({
-    ...paths,
-    platform,
-    architecture,
+    ...pathsOnHost,
     lease,
     command: operation,
     ...(previousBuild === undefined ? {} : { previousBuild }),

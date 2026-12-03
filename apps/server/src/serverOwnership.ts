@@ -47,12 +47,14 @@ import {
 
 export class ServerAlreadyRunningError extends Schema.TaggedError<ServerAlreadyRunningError>()(
   "ServerAlreadyRunningError",
-  { stateDir: Schema.String },
+  { stateDir: Schema.String, maintenance: Schema.optional(Schema.Boolean) },
 ) {
   // Distinct exit codes let supervisors stop restarting an already-owned server.
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_STATE_DIR_OWNED;
 
   override get message(): string {
+    if (this.maintenance)
+      return `Secret-store maintenance refused (busy). The T3 home at ${this.stateDir} has an owner. Wait for maintenance to finish or stop the server, then retry.`;
     return `A T3 Code server already owns ${this.stateDir}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.`;
   }
 }
