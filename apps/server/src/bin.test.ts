@@ -551,14 +551,21 @@ ${NodeFS.readFileSync(id, "utf8")}`;
       const targetVersion = "0.1.12";
       const candidateBinary = yield* pack(path.join(root, "candidate"), targetVersion);
 
-      for (const shape of ["plain", "linked", "sealed", "sealed-rollback"] as const) {
+      for (const shape of [
+        "plain",
+        "linked",
+        "sealed",
+        "sealed-rollback",
+        "sealed-local-update",
+      ] as const) {
         yield* Effect.gen(function* () {
           const fixture = yield* acquireIsolatedHomeFixture(`t3-packed-legacy-${shape}-`, {
             createBaseDir: true,
           });
           const { baseDir, stateDir, fixtureRoot } = fixture;
-          const sealed = shape === "sealed" || shape === "sealed-rollback";
+          const sealed = shape !== "plain" && shape !== "linked";
           const rollback = shape === "sealed-rollback";
+          const localUpdate = shape === "sealed-local-update";
           const physicalStateDir = shape === "linked" ? path.join(fixtureRoot, "state") : stateDir;
           yield* fs.makeDirectory(physicalStateDir);
           if (shape === "linked") yield* fs.symlink(physicalStateDir, stateDir);
@@ -657,6 +664,26 @@ ${NodeFS.readFileSync(id, "utf8")}`;
               path.join(candidate.versionDir, "node_modules"),
             );
             yield* fs.writeFileString(candidate.sentinelPath, targetVersion);
+            if (localUpdate) {
+              const original = sealedStoreBytes(baseDir);
+              const updated = yield* runner.run({
+                command: runtime.entryPath,
+                args: ["update", targetVersion, "--base-dir", baseDir, "--yes"],
+                env: { ...env, T3_FIXTURE_MANAGER_LOG: managerLog },
+                extendEnv: false,
+                cwd: fixtureRoot,
+              });
+              expect(updated.code, updated.stderr).toBe(0);
+              const selection = yield* fs.readFileString(
+                path.join(baseDir, "runtime", "service-state.json"),
+              );
+              expect(JSON.parse(selection).activeVersion).toBe(targetVersion);
+              const current = sealedStoreBytes(baseDir);
+              expect(current.size).toBe(original.size);
+              expect([...original].every(([file, bytes]) => current.get(file)?.equals(bytes))).toBe(
+                true,
+              );
+            }
           }
           const preflight = yield* runStagedServicePreflight({
             runner: { run: (input) => runner.run({ ...input, env, extendEnv: false }) },
@@ -720,7 +747,7 @@ ${NodeFS.readFileSync(id, "utf8")}`;
             expect(response.status).toBe(200);
             expect(yield* response.json).toMatchObject({ authenticated: false });
             expect(yield* fs.exists(secretStoreLockPath(physicalStateDir))).toBe(true);
-            if (sealed) {
+            if (sealed && !localUpdate) {
               const issued = yield* runner.run({
                 command: runtime.entryPath,
                 args: [

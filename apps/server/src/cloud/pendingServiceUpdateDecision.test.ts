@@ -2,6 +2,7 @@ import { expect, it } from "vite-plus/test";
 
 import {
   decidePendingServiceUpdate,
+  SERVICE_CONVERSION_PHASES,
   type ActiveServiceStartFacts,
   type PendingUpdateFacts,
 } from "./pendingServiceUpdateDecision.ts";
@@ -17,6 +18,48 @@ const ready = {
   candidate: "ready",
   fallback: "ready",
 } satisfies PendingUpdateFacts;
+
+it.each(SERVICE_CONVERSION_PHASES)(
+  "parks an update during %s even with two capable runtimes",
+  (layout) => {
+    expect(
+      decidePendingServiceUpdate({
+        phase: "layout",
+        stopped: false,
+        layout,
+        candidate: "ready",
+        fallback: "ready",
+      }),
+    ).toEqual({ action: "park", reason: "layout_recovery" });
+  },
+);
+
+it.each([
+  { layout: "unproved", candidate: "ready", fallback: "ready", reason: "secret-store-maintenance" },
+  {
+    layout: "stable-sealed",
+    candidate: "ready",
+    fallback: "blocked",
+    reason: "sealed-fallback-unproved",
+  },
+  {
+    layout: "stable-sealed",
+    candidate: "blocked",
+    fallback: "ready",
+    reason: "sealed-candidate-unproved",
+  },
+] as const)(
+  "parks $layout with candidate $candidate and fallback $fallback",
+  ({ reason, ...facts }) => {
+    expect(
+      decidePendingServiceUpdate({
+        phase: "layout",
+        stopped: false,
+        ...facts,
+      }),
+    ).toEqual({ action: "park", reason });
+  },
+);
 
 it.each([
   ["Stop", { stopped: true, selectionMatches: false }, { action: "stop" }],

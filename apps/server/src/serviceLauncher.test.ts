@@ -15,8 +15,10 @@ import {
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { FetchHttpClient } from "effect/http";
 import { vi } from "vite-plus/test";
@@ -2096,6 +2098,26 @@ if (ctx.update?.status === "pending") {
         );
       }
       const parked = Promise.withResolvers<string>();
+      if (cut === "bound snapshot before trial") {
+        const service = yield* makeBootService({
+          baseDir,
+          logsDir: path.join(stateDir, "logs"),
+          cliVersion: pending.fromVersion,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.UserId, 501),
+          Effect.provideService(ProcessRunner.ProcessRunner, {
+            run: () => Effect.die("A pending status probe does not run the manager."),
+          }),
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HOME: fixture.homeDir } })),
+              FetchHttpClient.layer,
+            ),
+          ),
+        );
+        expect((yield* service.status).maintenanceReason).toBeUndefined();
+      }
       yield* Effect.acquireRelease(
         Effect.sync(() =>
           vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
@@ -2561,32 +2583,63 @@ if (context.update?.status === "pending") {
       }),
   );
 
-  const requestRejectedUpdate = (backupSpaceProbe: Partial<BackupSpaceProbe>, unproved = false) =>
+  const requestRejectedUpdate = (
+    backupSpaceProbe: Partial<BackupSpaceProbe>,
+    layout: "legacy" | "unproved" | "sealed" = "legacy",
+  ) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-space-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const databasePath = path.join(root, "userdata", "state.sqlite");
+      const stateDir = path.join(root, "userdata");
+      const databasePath = path.join(
+        stateDir,
+        layout === "sealed" ? "statev2.sqlite" : "state.sqlite",
+      );
       const replyPath = path.join(root, "rejection.txt");
       const trialMarker = path.join(root, "trial-started");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
       yield* fs.writeFileString(databasePath, "database");
-      if (unproved) {
+      if (layout === "unproved") {
         yield* fs.writeFileString(
           path.join(path.dirname(databasePath), "secret-store-layout.json"),
           "unproved fixture",
         );
       }
-      const encoded = JSON.stringify({ databasePath, replyPath, trialMarker });
+      let legacyFallback: string | undefined;
+      if (layout === "sealed") {
+        yield* Effect.promise(async () => {
+          const lease = acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          try {
+            await runSecretStoreTransition({ baseDir: root, stateDir, command: "upgrade", lease });
+          } finally {
+            lease.release();
+          }
+        });
+        legacyFallback = yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "older"),
+          "process.exit(79);",
+          "",
+          [1],
+        );
+      }
+      const encoded = JSON.stringify({ databasePath, replyPath, trialMarker, legacyFallback });
       const childSource = `
-const { writeFileSync } = require("node:fs");
+const { writeFileSync, renameSync } = require("node:fs");
 const paths = ${encoded};
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 if (context.update?.status === "pending") {
   writeFileSync(paths.trialMarker, "started");
   process.exit(1);
 } else if (context.update === undefined) {
+  if (paths.legacyFallback) renameSync(paths.legacyFallback, process.argv[1]);
   process.on("message", (message) => {
     if (message.type === "update-rejected") {
       writeFileSync(paths.replyPath, message.reason);
@@ -2605,8 +2658,18 @@ if (context.update?.status === "pending") {
           path,
           path.join(root, "runtime", "versions", version),
           childSource,
-          "",
-          unproved ? [1, 2] : undefined,
+          layout === "sealed"
+            ? `if (process.argv.includes("--live-database-path")) {
+  console.log(JSON.stringify({
+    status: "ready",
+    version: ${JSON.stringify(version)},
+    launcherProtocol: ${SERVICE_LAUNCHER_PROTOCOL},
+    store: { layout: "stable-sealed", keyId: "11111111-1111-4111-8111-111111111111" },
+  }));
+  process.exit(0);
+}`
+            : "",
+          layout === "legacy" ? undefined : [1, 2],
         );
       }
       yield* Effect.promise(() =>
@@ -2621,7 +2684,7 @@ if (context.update?.status === "pending") {
         yield* Effect.promise(() => readServiceState(statePath)),
         { backupSpaceProbe },
       );
-      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop()));
+      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
       yield* Effect.promise(() =>
         launcher.run().then(
           () => Promise.reject(new Error("launcher unexpectedly completed")),
@@ -2633,6 +2696,8 @@ if (context.update?.status === "pending") {
         reason: yield* fs.readFileString(replyPath),
         trialStarted: yield* fs.exists(trialMarker),
         state: yield* Effect.promise(() => readServiceState(statePath)),
+        fenced: yield* fs.exists(serviceUpdateFencePath(stateDir)),
+        snapshot: yield* fs.exists(path.join(root, "runtime", "db-backup")),
       };
     });
 
@@ -2666,11 +2731,23 @@ if (context.update?.status === "pending") {
 
   it.effect("explains a self-update refusal when the live secret store cannot be verified", () =>
     Effect.gen(function* () {
-      const { reason, state, trialStarted } = yield* requestRejectedUpdate({}, true);
+      const { reason, state, trialStarted } = yield* requestRejectedUpdate({}, "unproved");
       expect(reason).toContain("t3 secrets-store status");
       expect(reason).not.toContain("secret-store-maintenance");
       expect(state.update).toBeUndefined();
       expect(trialStarted).toBe(false);
+    }),
+  );
+
+  it.effect("refuses a V1-only sealed fallback before writing the fence or snapshot", () =>
+    Effect.gen(function* () {
+      const refused = yield* requestRejectedUpdate({}, "sealed");
+      expect(refused.reason).toContain(
+        "The previous runtime could not prove it reads this sealed secret store",
+      );
+      expect(refused.reason).not.toContain("sealed-fallback-unproved");
+      expect(refused.state.update).toBeUndefined();
+      expect(refused).toMatchObject({ trialStarted: false, fenced: false, snapshot: false });
     }),
   );
 
@@ -4083,7 +4160,7 @@ process.send({ type: "secret-store-maintenance", reason: ${JSON.stringify(refusa
     ["legacy cleanup", "downgrade", "legacy_cleanup:after-rename", "accepted"],
     ["legacy with a noncanonical marker", "downgrade", undefined, "accepted"],
   ] as const)(
-    "parks a pending update on %s before probing a runtime",
+    "parks a pending update on %s before starting a runtime",
     ([label, direction, boundary, updateStage]) =>
       Effect.gen(function* () {
         const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-pending-store-", {
@@ -4158,7 +4235,23 @@ process.exit(79);`;
             path,
             path.join(runtimeDir, "versions", version),
             writeDatabase,
-            "",
+            boundary === undefined
+              ? ""
+              : `if (process.argv.includes("--live-database-path")) {
+  const arg = (flag) => process.argv[process.argv.indexOf(flag) + 1];
+  import(${JSON.stringify(new URL("./cloud/servicePreflight.ts", import.meta.url).href)}).then(({ runServicePreflight }) => {
+    console.log(JSON.stringify(runServicePreflight({
+      databasePath: arg("--database-path"),
+      stateDir: arg("--state-dir"),
+      liveDatabasePath: arg("--live-database-path"),
+      launcherProtocol: Number(arg("--launcher-protocol")),
+      platform: process.platform,
+      version: ${JSON.stringify(version)},
+      updateId: process.connected ? process.env.T3CODE_SERVICE_PREFLIGHT_UPDATE_ID : undefined,
+    })));
+  });
+  return;
+}`,
             [1, 2],
           );
         }
@@ -4200,8 +4293,10 @@ process.exit(79);`;
           }),
         );
         const line = yield* Effect.promise(() => Promise.race([parked.promise, running]));
-        expect.soft(line).toContain("secret-store-maintenance");
-        expect.soft(probe).not.toHaveBeenCalled();
+        expect
+          .soft(line)
+          .toContain(boundary === undefined ? "secret-store-maintenance" : "layout_recovery");
+        expect.soft(probe).toHaveBeenCalled();
         expect.soft(spawnedChildren.length - childCount).toBe(0);
         expect.soft(before.equals(yield* fs.readFile(databasePath))).toBe(true);
         expect.soft(yield* fs.exists(backupDir)).toBe(false);

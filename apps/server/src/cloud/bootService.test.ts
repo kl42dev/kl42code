@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Exit from "effect/Exit";
 import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
+import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import * as Path from "effect/Path";
 import * as TestConsole from "effect/testing/TestConsole";
 import { CliError } from "effect/cli";
@@ -294,12 +295,18 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       if (["secrets-store", "__service-preflight"].includes(input.args[0] ?? "")) {
         if (input.args[0] === "__service-preflight") yield* control.duringPreflight ?? Effect.void;
         const version = /versions[\\/]([^\\/]+)[\\/]/.exec(input.command)?.[1];
+        const stateDir = input.args[input.args.indexOf("--state-dir") + 1];
+        const store =
+          input.args.includes("--live-database-path") && stateDir !== undefined
+            ? { layout: "stable-sealed", keyId: classifySecretStoreLayout(stateDir).keyId }
+            : undefined;
         return {
           stdout:
             input.args[0] === "__service-preflight"
               ? JSON.stringify({
                   status: "ready",
                   version,
+                  ...(store === undefined ? {} : { store }),
                   launcherProtocol: Number(
                     input.args[input.args.indexOf("--launcher-protocol") + 1],
                   ),
@@ -739,7 +746,7 @@ process.exit(child.status ?? 1);
       }
     }),
   );
-  it.effect.each(["V2", "V1", "key replaced during proof"] as const)(
+  it.effect.each(["V2", "V1", "unproved staged reply", "key replaced during proof"] as const)(
     "checks sealed service installation with %s",
     (scenario) =>
       Effect.gen(function* () {
@@ -784,6 +791,7 @@ process.exit(child.status ?? 1);
         yield* fs.remove(secretStoreLockPath(stateDir));
         const before = (yield* fs.readDirectory(baseDir, { recursive: true })).toSorted();
         control.runtimeReadVersions = scenario === "V1" ? [1] : [1, 2];
+        control.invalidPreflightUtf8 = scenario === "unproved staged reply";
         commands.length = 0;
         const result = yield* service.install({ start: false }).pipe(Effect.result);
         if (scenario === "V2") {
@@ -795,6 +803,12 @@ process.exit(child.status ?? 1);
           expect(result._tag).toBe("Failure");
           if (result._tag === "Failure")
             expect(result.failure.message).toContain("sealed secret store");
+          expect((yield* fs.readDirectory(baseDir, { recursive: true })).toSorted()).toEqual(
+            before,
+          );
+          expect(commands.some((line) => /--user (stop|restart|enable)\b/.test(line))).toBe(false);
+        } else if (scenario === "unproved staged reply") {
+          expect(result._tag).toBe("Failure");
           expect((yield* fs.readDirectory(baseDir, { recursive: true })).toSorted()).toEqual(
             before,
           );

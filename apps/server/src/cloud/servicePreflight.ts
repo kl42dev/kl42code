@@ -160,37 +160,33 @@ export function runServicePreflight(input: {
       directory,
       input.allowOwnedCleanup === true && input.updateId === undefined,
     );
-  if (input.updateId !== undefined) {
-    if (store !== undefined) {
-      const observed = classifySecretStoreLayout(stateDir);
-      const physical =
-        physicalLiveDir === stateDir ? observed : classifySecretStoreLayout(physicalLiveDir);
-      const transition = observed.transitionPhase ?? physical.transitionPhase;
-      if (transition !== undefined) {
-        store = { layout: transition };
-      } else if (
-        observed.status === "v2" &&
-        observed.keyId !== undefined &&
-        (physical.status === "legacy" || physical.keyId === observed.keyId)
-      ) {
-        store = { layout: "stable-sealed", keyId: observed.keyId };
-      }
-      const gate = decidePendingServiceUpdate({
-        phase: "layout",
-        stopped: false,
-        layout: store.layout,
-      });
-      if (gate.action === "park")
-        return blocked(serviceLayoutMessage(gate.reason, undefined, home));
+  if (store !== undefined) {
+    const observed = classifySecretStoreLayout(stateDir);
+    const physical =
+      physicalLiveDir === stateDir ? observed : classifySecretStoreLayout(physicalLiveDir);
+    const transition = observed.transitionPhase ?? physical.transitionPhase;
+    if (transition !== undefined) {
+      store = { layout: transition };
+    } else if (
+      observed.status === "v2" &&
+      observed.keyId !== undefined &&
+      (physical.status === "legacy" || physical.keyId === observed.keyId)
+    ) {
+      store = { layout: "stable-sealed", keyId: observed.keyId };
     }
+    const gate = decidePendingServiceUpdate({
+      phase: "layout",
+      stopped: false,
+      layout: store.layout,
+    });
+    if (gate.action === "park") return blocked(serviceLayoutMessage(gate.reason, undefined, home));
+  } else if (input.updateId !== undefined) {
     const blocker = checkLayout(stateDir);
     if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, undefined, home));
-  } else if (store !== undefined) {
-    return blocked(serviceLayoutMessage("layout_unproved", undefined, home));
   }
 
   const admission =
-    input.updateId === undefined
+    input.updateId === undefined && store === undefined
       ? acquireLiveServiceLayout(stateDir, input.databasePath, undefined, checkLayout)
       : undefined;
   if (admission?.ok === false) {
@@ -252,12 +248,13 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     const platform = yield* HostProcess.Platform;
     const blocked = (reason: string) =>
       new PinnedRuntimePreflightBlockedError({ version: input.targetVersion, reason });
+    let sealedKeyId = input.sealedKeyId;
     const checkLayout = (directory: string) =>
       servicePreflightLayoutBlocker(
         directory,
         input.allowOwnedCleanup === true,
         directory === input.stateDir ? input.baseDir : undefined,
-        input.sealedKeyId,
+        sealedKeyId,
       );
     const acquire = (use: "launcher" | typeof checkLayout) =>
       Effect.acquireRelease(
@@ -281,12 +278,21 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
       try: () => physicalServiceDatabaseDirectory(input.stateDir, input.databasePath),
       catch: () => blocked(serviceLayoutMessage("database-target-unproved")),
     });
+    const proveSealed = initial.version === 2 && input.allowOwnedCleanup !== true;
     if (initial.version === 2) {
       const blocker = checkLayout(input.stateDir) ?? checkLayout(physical);
       if (blocker !== undefined) {
         return yield* blocked(
           serviceLayoutMessage(blocker, undefined, hostShellWord(platform, baseDir)),
         );
+      }
+      if (proveSealed) {
+        sealedKeyId ??= classifySecretStoreLayout(input.stateDir, baseDir).keyId;
+        if (sealedKeyId === undefined) {
+          return yield* blocked(
+            serviceLayoutMessage("layout-changed", undefined, hostShellWord(platform, baseDir)),
+          );
+        }
       }
     }
 
@@ -326,7 +332,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
       }
       guardVersion = witness.version;
     }
-    const admission = initial.version === 2 ? yield* acquire(checkLayout) : initial;
+    const admission = initial.version === 2 && !proveSealed ? yield* acquire(checkLayout) : initial;
     if (!admission.ok) return yield* blocked(layoutRefusal(admission, platform, baseDir));
     if (admission.version !== initial.version) {
       return yield* blocked(
@@ -344,6 +350,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         launcherProtocol,
         supportsStateDir: capabilities.status === "ready",
         allowOwnedCleanup: input.allowOwnedCleanup === true && guardVersion === 2,
+        ...(proveSealed ? { liveDatabasePath: input.databasePath } : {}),
       }),
       SERVICE_PREFLIGHT_TIMEOUT_MS,
     );
@@ -355,7 +362,12 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         stderrLength: result.stderr.length,
       });
     }
-    const preflight = readServicePreflightResult(result, launcherProtocol, input.targetVersion);
+    const preflight = readServicePreflightResult(
+      result,
+      launcherProtocol,
+      input.targetVersion,
+      proveSealed,
+    );
     if (
       preflight === undefined ||
       !(yield* Effect.promise(() => serviceExecutableMatches(input.runtime.entryPath, executable)))
@@ -375,6 +387,17 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
             }),
     });
     if (preflight.status === "blocked") return yield* blocked(preflight.reason);
+    if (
+      proveSealed &&
+      (preflight.store?.layout !== "stable-sealed" ||
+        preflight.store.keyId !== sealedKeyId ||
+        checkLayout(input.stateDir) !== undefined ||
+        checkLayout(physical) !== undefined)
+    ) {
+      return yield* blocked(
+        serviceLayoutMessage("layout-changed", undefined, hostShellWord(platform, baseDir)),
+      );
+    }
   },
   Effect.scoped,
 );
