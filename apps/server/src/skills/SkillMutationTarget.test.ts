@@ -1078,6 +1078,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         "GitSkillExcludes.ts",
         "SkillPlacementStore.ts",
         "skillCheckoutWitness.ts",
+        "skillCopyDecisions.ts",
         "skillCopyProvenance.ts",
         "skillCopyRecovery.ts",
       ] as const) {
