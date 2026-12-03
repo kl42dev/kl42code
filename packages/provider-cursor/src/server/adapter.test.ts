@@ -30,7 +30,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as ChildProcess from "effect/process/ChildProcess";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as FileSystem from "effect/FileSystem";
@@ -3821,25 +3820,14 @@ describe("CursorAdapterV2", () => {
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const scratch = yield* fileSystem.realPath(
           yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-v2-mcp-" }),
         );
         const workspace = path.join(scratch, "workspace");
         const home = path.join(scratch, "home");
-        const resolveGitTopLevel = (targetCwd: string) =>
-          spawnAndCollect(
-            "git",
-            ChildProcess.make("git", ["rev-parse", "--show-toplevel"], { cwd: targetCwd }),
-          ).pipe(
-            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.map((result) =>
-              result.code === 0 ? result.stdout.trim() || undefined : undefined,
-            ),
-            Effect.orElseSucceed(() => undefined),
-          );
         const loadServers = () =>
-          cursorWorkspaceMcpServers(cwd, { MCP_TYPE: "stdio" }, { resolveGitTopLevel }).pipe(
+          cursorWorkspaceMcpServers(cwd, { MCP_TYPE: "stdio" }).pipe(
+            Effect.provide(TestProviderHost.layer({ cwd })),
             Effect.provideService(HostProcess.HomeDirectory, home),
             Effect.provideService(HostProcess.Environment, {}),
           );
@@ -3947,7 +3935,7 @@ describe("CursorAdapterV2", () => {
                 };
               }),
           }),
-          Effect.provide(TestProviderHost.layer({ cwd, resolveGitTopLevel })),
+          Effect.provide(TestProviderHost.layer({ cwd })),
         );
         const runtime = yield* adapter.openSession({
           threadId,

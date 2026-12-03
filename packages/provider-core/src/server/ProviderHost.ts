@@ -5,13 +5,32 @@ import type {
   ServerSettingsError,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import type * as Duration from "effect/Duration";
 import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
+import type * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import type { ProviderCompatibilityLookup } from "./compatibility.ts";
 import type { ProviderCredentialError } from "./errors.ts";
+
+export interface ProviderHostGitSpawnInput {
+  readonly operation: string;
+  readonly checkout: string | undefined;
+  readonly args: ReadonlyArray<string>;
+  readonly cwd?: string | undefined;
+  readonly forceKillAfter?: Duration.Input | undefined;
+}
+
+export type ProviderHostSpawnGit = (
+  input: ProviderHostGitSpawnInput,
+) => Effect.Effect<
+  ChildProcessSpawner.ChildProcessHandle,
+  PlatformError.PlatformError,
+  Scope.Scope
+>;
 
 export interface ProviderHostPaths {
   readonly cwd: string;
@@ -50,8 +69,8 @@ export class ProviderHost extends Context.Service<
     /** Absolute attachment path, or null if the ID does not resolve inside attachmentsDir. */
     readonly resolveAttachmentPath: (attachment: ChatAttachment) => string | null;
     readonly resolveExtractedTextPath?: (path: string) => Effect.Effect<string | undefined>;
-    /** Resolves the Git repository top-level directory for `cwd`, or undefined outside Git. */
-    readonly resolveGitTopLevel?: (cwd: string) => Effect.Effect<string | undefined>;
+    /** Spawns a scoped automatic Git process backed by the server's single Git process owner. */
+    readonly spawnGit?: ProviderHostSpawnGit;
     /**
      * Counts a running agent for local server discovery, so listeners carrying its
      * T3CODE_THREAD_ID show under its thread. Call the returned function when it stops.

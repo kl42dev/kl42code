@@ -12,7 +12,6 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
-import * as ProcessRunner from "../processRunner.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitProcess from "../vcs/GitProcess.ts";
@@ -90,27 +89,12 @@ export const layer = Layer.effect(
       ...Option.match(gitProcess, {
         onNone: () => ({}),
         onSome: (service) => ({
-          resolveGitTopLevel: Effect.fn("ProviderHost.resolveGitTopLevel")(function* (cwd) {
-            return yield* ProcessRunner.runProcessWithSpawn(
-              {
-                args: ["rev-parse", "--show-toplevel"],
-                cwd,
-              },
-              (options) =>
-                service.prepare({
-                  ...options,
-                  operation: "ProviderHost.resolveGitTopLevel",
-                  executionClass: "automatic",
-                  checkout: cwd,
-                  resolveExecutable: false,
-                }),
-            ).pipe(
-              Effect.map((result) =>
-                result.code === 0 ? result.stdout.trim() || undefined : undefined,
-              ),
-              Effect.orElseSucceed(() => undefined),
-            );
-          }),
+          spawnGit: (input: ProviderHost.ProviderHostGitSpawnInput) =>
+            service.spawn({
+              ...input,
+              executionClass: "automatic",
+              resolveExecutable: false,
+            }),
         }),
       }),
       credentials: Effect.fn("ProviderHost.credentials")(function (namespace, bindingId) {

@@ -12,13 +12,15 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 export interface TestProviderHostOptions {
   readonly cwd?: string;
   readonly settings?: ServerSettings;
   readonly runBackgroundWork?: boolean;
   readonly compatibility?: ProviderCompatibilityLookup;
-  readonly resolveGitTopLevel?: (cwd: string) => Effect.Effect<string | undefined>;
+  readonly spawnGit?: ProviderHost.ProviderHostSpawnGit | undefined;
 }
 
 export class TestProviderHostSettings extends Context.Service<
@@ -48,6 +50,23 @@ export const layer = (
       }
       const settings = yield* Ref.make(options.settings ?? DEFAULT_SERVER_SETTINGS);
       const credentials = new Map<string, Uint8Array>();
+      const spawnerOption = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+      const defaultSpawnGit: ProviderHost.ProviderHostSpawnGit | undefined = Option.match(
+        spawnerOption,
+        {
+          onNone: () => undefined,
+          onSome: (spawner) => (input) =>
+            spawner.spawn(
+              ChildProcess.make("git", input.args, {
+                ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+                ...(input.forceKillAfter === undefined
+                  ? {}
+                  : { forceKillAfter: input.forceKillAfter }),
+              }),
+            ),
+        },
+      );
+      const spawnGit = "spawnGit" in options ? options.spawnGit : defaultSpawnGit;
       const host = ProviderHost.ProviderHost.of({
         compatibility: options.compatibility ?? noCompatibilityPolicy,
         paths: {
@@ -67,9 +86,7 @@ export const layer = (
           return Effect.succeed(options.runBackgroundWork ?? true);
         }),
         resolveAttachmentPath: (attachment) => path.join(attachmentsDir, attachment.id),
-        ...(options.resolveGitTopLevel === undefined
-          ? {}
-          : { resolveGitTopLevel: options.resolveGitTopLevel }),
+        ...(spawnGit === undefined ? {} : { spawnGit }),
         credentials: Effect.fn("ProviderHost.credentials")(function (namespace, bindingId) {
           return Effect.sync(() => {
             const key = `${namespace}:${bindingId}`;

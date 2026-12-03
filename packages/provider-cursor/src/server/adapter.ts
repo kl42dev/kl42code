@@ -3009,9 +3009,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             : cursorWorkspaceMcpServers(
                 cwd,
                 adapterOptions.environment,
-                host.resolveGitTopLevel === undefined
-                  ? undefined
-                  : { resolveGitTopLevel: host.resolveGitTopLevel },
+                host.spawnGit === undefined ? undefined : { spawnGit: host.spawnGit },
               ).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
                 Effect.provideService(Path.Path, path),

@@ -1,6 +1,10 @@
 // The SDK leaves editor variables literal; agent-level stdio clients take precedence.
 import type { McpServerConfig } from "@cursor/sdk";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import {
+  collectSpawnedCommand,
+  PROBE_FORCE_KILL_AFTER,
+} from "@t3tools/provider-core/server/snapshotProbe";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -83,7 +87,7 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
   cwd: string,
   environment: NodeJS.ProcessEnv,
   options?: {
-    readonly resolveGitTopLevel?: (cwd: string) => Effect.Effect<string | undefined>;
+    readonly spawnGit?: ProviderHost.ProviderHostSpawnGit;
   },
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -102,15 +106,26 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
     );
 
   const hostEnvironment = yield* HostProcess.Environment;
-  const resolveGitTopLevel =
-    options?.resolveGitTopLevel ??
+  const spawnGit =
+    options?.spawnGit ??
     Option.getOrUndefined(
       Option.flatMap(yield* Effect.serviceOption(ProviderHost.ProviderHost), (host) =>
-        Option.fromUndefinedOr(host.resolveGitTopLevel),
+        Option.fromUndefinedOr(host.spawnGit),
       ),
     );
-  const resolvedRoot = resolveGitTopLevel ? yield* resolveGitTopLevel(cwd) : undefined;
-  const projectRoot = resolvedRoot ?? cwd;
+  const root = spawnGit
+    ? yield* collectSpawnedCommand(
+        "git",
+        spawnGit({
+          operation: "cursorWorkspaceMcpServers.resolveGitTopLevel",
+          checkout: cwd,
+          args: ["rev-parse", "--show-toplevel"],
+          cwd,
+          forceKillAfter: PROBE_FORCE_KILL_AFTER,
+        }),
+      ).pipe(Effect.option)
+    : Option.none();
+  const projectRoot = Option.isSome(root) && root.value.code === 0 ? root.value.stdout.trim() : cwd;
   const userHome = yield* HostProcess.HomeDirectory;
   const cursorDataDirectory = hostEnvironment.CURSOR_DATA_DIR || path.join(userHome, ".cursor");
   const loadDisabled = fileSystem
