@@ -3622,7 +3622,8 @@ it.effect(
       NodeFS.mkdirSync(path.join(root, dirSlot), { mode: 0o700 });
       NodeFS.writeFileSync(path.join(root, dirSlot, "inside.txt"), "keep-dir", { mode: 0o600 });
 
-      // 3. Restart and run classifyOnStart with tracked native calls (verifies undoRoot is synced and no fd leaks).
+      // 3. Restart and run classifyOnStart while one live capture slot is allocated:
+      // verifies orphans are swept, undoRoot is synced, no fds leak, and the live slot is preserved and adoptable.
       let sweepRootSyncs = 0;
       const openFds = new Set<number>();
       const trackedLoad: typeof openSkillTreeNative = (p, a) => {
@@ -3648,22 +3649,52 @@ it.effect(
         };
       };
 
-      yield* open(
+      const liveAdoptedOpId = yield* open(
         SkillOperationJournal.use((journal) =>
-          journal.classifyOnStart(() => Effect.die("no pending rows expected")),
+          Effect.scoped(
+            Effect.gen(function* () {
+              const liveSlot = yield* journal.allocateCaptureSlot();
+              const liveArchive = makeSampleArchiveBytes("live-slot-during-sweep\n");
+              const liveStaged = writeStagedSlotFile(liveSlot.locator, liveArchive.bytes);
+              yield* liveSlot.recordCaptured(liveStaged.fileIdentity);
+
+              yield* journal.classifyOnStart(() => Effect.die("no pending rows expected"));
+              assert.strictEqual(sweepRootSyncs, 1);
+
+              // Live slot file must survive the sweep and remain adoptable.
+              assert.isTrue(NodeFS.existsSync(liveStaged.filePath));
+              const adoptedLive = yield* journal.reserve({
+                ...input("sweep-live-slot", "/sweep/live-slot"),
+                steps: [
+                  {
+                    preimage: "before:0",
+                    postimage: "after:0",
+                    undo: {
+                      kind: "staged-archive",
+                      slot: liveSlot,
+                      sha256: liveArchive.sha256,
+                      byteLength: liveArchive.byteLength,
+                      fileIdentity: liveStaged.fileIdentity,
+                    },
+                  },
+                ],
+              });
+              return adoptedLive.operation.opId;
+            }),
+          ),
         ).pipe(Effect.provideService(Journal.LoadSkillTreeNative, trackedLoad)),
       );
 
       assert.strictEqual(openFds.size, 0);
-      assert.strictEqual(sweepRootSyncs, 1);
 
       // Swept: unadopted regular slot files + unreferenced op directory.
       assert.isFalse(NodeFS.existsSync(path.join(root, orphanSlot1)));
       assert.isFalse(NodeFS.existsSync(path.join(root, orphanSlot2)));
       assert.isFalse(NodeFS.existsSync(path.join(root, unreferencedOpDir)));
 
-      // Preserved: adopted op directory & file, foreign files, symlink + target, directory matching slot grammar.
+      // Preserved: adopted op directories & files, foreign files, symlink + target, directory matching slot grammar.
       assert.isTrue(NodeFS.existsSync(path.join(root, adoptedOpId, "0.bin")));
+      assert.isTrue(NodeFS.existsSync(path.join(root, liveAdoptedOpId, "0.bin")));
       for (const name of foreignFiles) {
         assert.strictEqual(NodeFS.readFileSync(path.join(root, name), "utf8"), `keep:${name}`);
       }

@@ -439,7 +439,6 @@ const make = Effect.gen(function* () {
     readonly locator: SkillOperationCaptureSlotLocator;
     status: "allocated" | "adopting" | "adopted" | "aborted";
     knownIdentity: SkillOperationDirectoryIdentity | null;
-    fileMayRemain: boolean;
     held: HeldUndoRoot | null;
   };
   const activeCaptureSlots = new Map<string, CaptureSlotState>();
@@ -601,7 +600,6 @@ const make = Effect.gen(function* () {
           return yield* refuse("invalid-transition");
         }
         slotState.knownIdentity = Object.freeze({ dev: identity.dev, ino: identity.ino });
-        slotState.fileMayRemain = false;
       }),
       abort: (options?: { readonly fileMayRemain?: boolean }) =>
         abortCaptureSlotState(slotState, options),
@@ -688,7 +686,6 @@ const make = Effect.gen(function* () {
               locator,
               status: "allocated",
               knownIdentity: null,
-              fileMayRemain: true,
               held,
             };
             activeCaptureSlots.set(slotId, slotState);
