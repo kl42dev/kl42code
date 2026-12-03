@@ -1304,13 +1304,61 @@ const make = Effect.gen(function* () {
     );
     const primarySlot = stagedSteps[0]!.slotState;
 
-    const releaseHandlesOnCrash = () => {
+    let defectCleaned = false;
+    const cleanupAdoptionOnDefect = Effect.fnUntraced(function* (mayHaveOpDir: boolean) {
+      if (defectCleaned) {
+        return;
+      }
+      defectCleaned = true;
+      const movedSet = new Set(movedSlots);
+      const primaryHeld = movedSlots[0]?.held ?? primarySlot.held ?? null;
+      if (mayHaveOpDir) {
+        yield* removeUndo(opId);
+      }
+      for (const step of stagedSteps) {
+        const slotState = step.slotState;
+        if (!movedSet.has(slotState) && slotState.held !== null) {
+          const expectedIdentity = slotState.knownIdentity ?? step.fileIdentity;
+          yield* Effect.sync(() => {
+            try {
+              const held = slotState.held;
+              if (held === null) {
+                return;
+              }
+              const native = held.library.native;
+              const rootStat = native.stat(held.rootFd);
+              if (rootStat.kind === "directory" && sameIdentity(rootStat, slotState.rootIdentity)) {
+                const current = native.statAt(held.rootFd, slotState.fileName);
+                if (
+                  current !== null &&
+                  current.kind === "file" &&
+                  sameIdentity(current, expectedIdentity)
+                ) {
+                  native.unlink(held.rootFd, slotState.fileName, "file");
+                  native.sync(held.rootFd);
+                }
+              }
+            } catch {
+              // Best-effort identity-checked unlink during defect cleanup; preserve primary defect.
+            }
+          });
+        }
+      }
+      if (mayHaveOpDir && primaryHeld !== null) {
+        yield* Effect.sync(() => {
+          try {
+            primaryHeld.library.native.sync(primaryHeld.rootFd);
+          } catch {
+            // Best-effort root sync after defect cleanup; preserve primary defect.
+          }
+        });
+      }
       for (const slotState of participatingSlots) {
         closeHeldUndoRoot(slotState);
         releaseCaptureSlotBudget(slotState);
         slotState.status = "aborted";
       }
-    };
+    });
 
     type NativeStageCatch =
       | { readonly kind: "refused"; readonly error: SkillOperationJournalRefused }
@@ -1389,8 +1437,7 @@ const make = Effect.gen(function* () {
               }
               return Effect.fail(caught.error);
             }
-            releaseHandlesOnCrash();
-            return Effect.die(caught.defect);
+            return cleanupAdoptionOnDefect(false).pipe(Effect.andThen(Effect.die(caught.defect)));
           }),
         );
         if (!verified) {
@@ -1424,8 +1471,8 @@ const make = Effect.gen(function* () {
 
         const nativeStageResult = yield* Effect.try({
           try: () => {
-            native.mkdir(primaryHeld.rootFd, opId);
             opDirCreated = true;
+            native.mkdir(primaryHeld.rootFd, opId);
             opDirFd = native.openDirectory(primaryHeld.rootFd, opId);
             const opDirStat = native.stat(opDirFd);
             if (opDirStat.kind !== "directory" || opDirStat.dev !== primarySlot.rootIdentity.dev) {
@@ -1453,7 +1500,7 @@ const make = Effect.gen(function* () {
             yield* settleMovedSlotsAborted(opId, participatingSlots, movedSlots, opDirCreated);
             return yield* nativeStageResult.failure.error;
           }
-          releaseHandlesOnCrash();
+          yield* cleanupAdoptionOnDefect(opDirCreated);
           return yield* Effect.die(nativeStageResult.failure.defect);
         }
 
@@ -1480,7 +1527,6 @@ const make = Effect.gen(function* () {
             if (syncDirsResult.failure.kind === "refused") {
               return yield* syncDirsResult.failure.error;
             }
-            releaseHandlesOnCrash();
             return yield* Effect.die(syncDirsResult.failure.defect);
           }
 
@@ -1515,7 +1561,7 @@ const make = Effect.gen(function* () {
           Effect.onExit((exit) => {
             if (exit._tag === "Failure" && exit.cause.reasons.some((r) => r._tag === "Die")) {
               closeOpDir();
-              releaseHandlesOnCrash();
+              return cleanupAdoptionOnDefect(opDirCreated);
             }
             return Effect.void;
           }),

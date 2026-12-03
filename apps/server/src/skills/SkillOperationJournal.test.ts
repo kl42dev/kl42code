@@ -2947,8 +2947,11 @@ it.effect.each([
 it.effect.each([
   "interrupt-proof",
   "interrupt-sync-state",
+  "proof-defect",
+  "proof-defect-swapped",
   "mkdir",
   "rename",
+  "rename-second",
   "sync-op",
   "sync-root",
   "sync-undo",
@@ -2963,6 +2966,7 @@ it.effect.each([
     if (!(yield* isPosixNativeHost)) return;
     const { dbPath, fs, path, root, stateDir, use: open } = yield* fixture();
     const archive = makeSampleArchiveBytes(`cut-${cut}\n`);
+    const archive2 = makeSampleArchiveBytes(`cut-${cut}-second\n`);
     const request = input(`adopt-cut-${cut}`, `/adopt/cut/${cut}`);
     const directories = {
       "sync-undo": path.dirname(root),
@@ -2971,12 +2975,14 @@ it.effect.each([
     } as const;
 
     let stagedIno: bigint | null = null;
+    let swappedSlotFileName = "";
     let opDirFd = -1;
     let rootFd = -1;
     let injectedSql = false;
+    let renameCalls = 0;
     const openRootFds = new Set<number>();
     let reserveFiber: Fiber.Fiber<unknown, unknown> | null = null;
-    let interruptArmed = false;
+    let proofArmed = false;
     const evictedOpId = SkillOperationId.make("e".repeat(32));
     const existingRaceOpId = SkillOperationId.make("9".repeat(32));
     const afterCommitEntered = yield* Deferred.make<void>();
@@ -3035,14 +3041,14 @@ it.effect.each([
           },
           statAt: (dirFd, name) => {
             const result = lib.native.statAt(dirFd, name);
-            if (
-              cut === "interrupt-proof" &&
-              interruptArmed &&
-              Journal.isCaptureSlotFileName(name) &&
-              reserveFiber !== null
-            ) {
-              interruptArmed = false;
-              reserveFiber.interruptUnsafe();
+            if (proofArmed && Journal.isCaptureSlotFileName(name)) {
+              if (cut === "interrupt-proof" && reserveFiber !== null) {
+                proofArmed = false;
+                reserveFiber.interruptUnsafe();
+              } else if (cut === "proof-defect" || cut === "proof-defect-swapped") {
+                proofArmed = false;
+                throw new Error("injected crash");
+              }
             }
             return result;
           },
@@ -3056,6 +3062,10 @@ it.effect.each([
             return fd;
           },
           rename: (from, src, to, dst, mode) => {
+            renameCalls += 1;
+            if (cut === "rename-second" && renameCalls === 2) {
+              throw new Error("injected crash");
+            }
             lib.native.rename(from, src, to, dst, mode);
             if (cut === "rename") throw new Error("injected crash");
             if (cut === "concurrent-existing") {
@@ -3111,9 +3121,28 @@ it.effect.each([
           Effect.gen(function* () {
             const slotScope = yield* Scope.make();
             const slot = yield* journal.allocateCaptureSlot().pipe(Scope.provide(slotScope));
-            const { fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+            const { filePath, fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
             stagedIno = fileIdentity.ino;
             yield* slot.recordCaptured(fileIdentity);
+
+            if (cut === "proof-defect-swapped") {
+              // Replace the staging file with a foreign regular file (different inode) before proof defects.
+              swappedSlotFileName = slot.locator.fileName;
+              const replacement = path.join(stateDir, "swapped-foreign-file.bin");
+              NodeFS.writeFileSync(replacement, "foreign-replacement", { mode: 0o600 });
+              NodeFS.renameSync(replacement, filePath);
+            }
+
+            let slot2: Journal.SkillOperationCaptureSlot | null = null;
+            let fileIdentity2: Journal.SkillOperationDirectoryIdentity | null = null;
+            if (cut === "rename-second") {
+              slot2 = yield* journal
+                .allocateCaptureSlot({ maxBytes: 8 * MiB })
+                .pipe(Scope.provide(slotScope));
+              const staged2 = writeStagedSlotFile(slot2.locator, archive2.bytes);
+              fileIdentity2 = staged2.fileIdentity;
+              yield* slot2.recordCaptured(fileIdentity2);
+            }
 
             let checkLiveCount = 0;
             const liveCheck =
@@ -3137,23 +3166,40 @@ it.effect.each([
               return Effect.succeed(statement);
             };
 
+            const steps = [
+              {
+                preimage: "before:0",
+                postimage: "after:0",
+                undo: {
+                  kind: "staged-archive" as const,
+                  slot,
+                  sha256: archive.sha256,
+                  byteLength: archive.byteLength,
+                  fileIdentity,
+                },
+              },
+              ...(slot2 !== null && fileIdentity2 !== null
+                ? [
+                    {
+                      preimage: "before:1",
+                      postimage: "after:1",
+                      undo: {
+                        kind: "staged-archive" as const,
+                        slot: slot2,
+                        sha256: archive2.sha256,
+                        byteLength: archive2.byteLength,
+                        fileIdentity: fileIdentity2,
+                      },
+                    },
+                  ]
+                : []),
+            ];
+
             const reserveEffect = journal
               .reserve(
                 {
                   ...request,
-                  steps: [
-                    {
-                      preimage: "before:0",
-                      postimage: "after:0",
-                      undo: {
-                        kind: "staged-archive",
-                        slot,
-                        sha256: archive.sha256,
-                        byteLength: archive.byteLength,
-                        fileIdentity,
-                      },
-                    },
-                  ],
+                  steps,
                 },
                 cut === "rollback-checkLive"
                   ? { projectId: null, claims: [], checkLive: liveCheck }
@@ -3162,7 +3208,7 @@ it.effect.each([
               .pipe(Effect.provideService(Statement.CurrentTransformer, sqlTransformer));
 
             if (cut === "interrupt-proof" || cut === "interrupt-sync-state") {
-              interruptArmed = cut === "interrupt-proof";
+              proofArmed = cut === "interrupt-proof";
               const fiber = yield* Effect.forkChild(reserveEffect);
               reserveFiber = fiber as Fiber.Fiber<unknown, unknown>;
               const fiberExit = yield* Fiber.await(fiber);
@@ -3207,15 +3253,50 @@ it.effect.each([
               return fiberExit.value;
             }
 
-            const res = yield* reserveEffect.pipe(
-              Effect.ensuring(Scope.close(slotScope, Exit.void)),
-            );
-            if (cut === "concurrent-existing") {
-              assert.strictEqual(res.kind, "existing");
-              assert.strictEqual(res.operation.opId, existingRaceOpId);
-              assert.deepStrictEqual(NodeFS.readdirSync(root), []);
+            if (cut === "proof-defect" || cut === "proof-defect-swapped") {
+              proofArmed = true;
             }
-            return res;
+            const exit = yield* Effect.exit(reserveEffect);
+            yield* Scope.close(slotScope, Exit.void);
+            if (cut === "concurrent-existing") {
+              assert.isTrue(Exit.isSuccess(exit), String(exit));
+              if (Exit.isSuccess(exit)) {
+                assert.strictEqual(exit.value.kind, "existing");
+                assert.strictEqual(exit.value.operation.opId, existingRaceOpId);
+                assert.deepStrictEqual(NodeFS.readdirSync(root), []);
+                return exit.value;
+              }
+            }
+            // For every pre-COMMIT defect or rollback cut, cleanup runs immediately before exit propagates.
+            yield* slot.abort();
+            if (slot2 !== null) {
+              yield* slot2.abort();
+            }
+            assert.strictEqual(openRootFds.size, 0, `no leaked root fds for ${cut}`);
+            if (cut === "proof-defect-swapped") {
+              assert.deepStrictEqual(NodeFS.readdirSync(root), [swappedSlotFileName]);
+              assert.strictEqual(
+                NodeFS.readFileSync(path.join(root, swappedSlotFileName), "utf8"),
+                "foreign-replacement",
+              );
+            } else {
+              assert.deepStrictEqual(
+                NodeFS.readdirSync(root),
+                [],
+                `disk cleaned immediately on ${cut}`,
+              );
+            }
+            // All 16 permits and full budget must be immediately available after cleanup.
+            const permitScopes: Array<Scope.Closeable> = [];
+            for (let index = 0; index < 16; index += 1) {
+              const permitScope = yield* Scope.make();
+              permitScopes.push(permitScope);
+              yield* journal.allocateCaptureSlot().pipe(Scope.provide(permitScope));
+            }
+            for (const permitScope of permitScopes) {
+              yield* Scope.close(permitScope, Exit.void);
+            }
+            return yield* exit;
           }),
         );
       }).pipe(Effect.provideService(Journal.LoadSkillTreeNative, faultLoad)),
@@ -3263,21 +3344,13 @@ it.effect.each([
 
           // Every cut before COMMIT leaves zero SQLite row for this request.
           assert.isUndefined(found);
-          if (
-            cut === "rollback-checkLive" ||
-            cut === "rollback-sql" ||
-            cut === "interrupt-proof" ||
-            cut === "interrupt-sync-state"
-          ) {
-            // Live pre-COMMIT rollback / interruption cleans up immediately.
+          if (cut === "proof-defect-swapped") {
+            // Swapped foreign file survived identity-checked defect cleanup and is swept at startup.
+            yield* journal.classifyOnStart(() => Effect.die("no pending rows expected"));
             assert.deepStrictEqual(NodeFS.readdirSync(root), []);
           } else {
-            // Simulated hard crash during staging/sync: classifyOnStart reclaims uncommitted op dir.
-            yield* journal.classifyOnStart(() => Effect.die("no pending rows expected"));
-            const remainingOpDirs = NodeFS.readdirSync(root).filter((name) =>
-              /^[a-f0-9]{32}$/u.test(name),
-            );
-            assert.deepStrictEqual(remainingOpDirs, []);
+            // Every other pre-COMMIT cut already left undoRoot empty before restart.
+            assert.deepStrictEqual(NodeFS.readdirSync(root), []);
           }
         }),
       ),
