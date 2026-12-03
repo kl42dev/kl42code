@@ -363,6 +363,9 @@ export class GitVcsDriver extends Context.Service<
   GitVcsDriver,
   {
     readonly execute: (input: ExecuteGitInput) => Effect.Effect<ExecuteGitResult, GitCommandError>;
+    readonly executeExplicit: (
+      input: ExecuteGitInput,
+    ) => Effect.Effect<ExecuteGitResult, GitCommandError>;
     readonly status: (input: VcsStatusInput) => Effect.Effect<VcsStatusResult, GitCommandError>;
     readonly statusDetails: (cwd: string) => Effect.Effect<GitStatusDetails, GitCommandError>;
     readonly statusDetailsLocal: (
@@ -387,6 +390,11 @@ export class GitVcsDriver extends Context.Service<
       options?: GitCommitOptions,
     ) => Effect.Effect<{ commitSha: string }, GitCommandError | GitNothingToCommitError>;
     readonly pushCurrentBranch: (
+      cwd: string,
+      fallbackBranch: string | null,
+      options?: { readonly remoteName?: string | null },
+    ) => Effect.Effect<GitPushResult, GitCommandError>;
+    readonly pushCurrentBranchExplicit: (
       cwd: string,
       fallbackBranch: string | null,
       options?: { readonly remoteName?: string | null },
@@ -429,10 +437,17 @@ export class GitVcsDriver extends Context.Service<
       input: VcsListRefsInput,
     ) => Effect.Effect<VcsListRefsResult, GitCommandError>;
     readonly pullCurrentBranch: (cwd: string) => Effect.Effect<VcsPullResult, GitCommandError>;
+    readonly pullCurrentBranchExplicit: (
+      cwd: string,
+    ) => Effect.Effect<VcsPullResult, GitCommandError>;
     readonly resolveNewWorktreeProjectDirectory: (
       cwd: string,
     ) => Effect.Effect<string | undefined, GitCommandError>;
     readonly createWorktree: (
+      input: VcsCreateWorktreeInput,
+      options?: CreateWorktreeOptions,
+    ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
+    readonly createWorktreeExplicit: (
       input: VcsCreateWorktreeInput,
       options?: CreateWorktreeOptions,
     ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
@@ -475,10 +490,16 @@ export class GitVcsDriver extends Context.Service<
     readonly fetchWorktreeBaseCommit: (
       input: GitFetchWorktreeBaseCommitInput & { readonly remote?: GitWorktreeBaseRemote },
     ) => Effect.Effect<GitResolveRemoteTrackingCommitResult | null, GitCommandError>;
+    readonly fetchWorktreeBaseCommitExplicit: (
+      input: GitFetchWorktreeBaseCommitInput & { readonly remote?: GitWorktreeBaseRemote },
+    ) => Effect.Effect<GitResolveRemoteTrackingCommitResult | null, GitCommandError>;
     readonly fetchRemoteBranch: (
       input: GitFetchRemoteBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly fetchRemoteTrackingBranch: (
+      input: GitFetchRemoteTrackingBranchInput,
+    ) => Effect.Effect<void, GitCommandError>;
+    readonly fetchRemoteTrackingBranchExplicit: (
       input: GitFetchRemoteTrackingBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly setBranchUpstream: (
@@ -489,7 +510,13 @@ export class GitVcsDriver extends Context.Service<
     readonly writeConfigValue: (
       input: GitWriteConfigValueInput,
     ) => Effect.Effect<void, GitCommandError>;
+    readonly writeConfigValueExplicit: (
+      input: GitWriteConfigValueInput,
+    ) => Effect.Effect<void, GitCommandError>;
     readonly removeWorktree: (
+      input: VcsRemoveWorktreeInput,
+    ) => Effect.Effect<void, GitCommandError>;
+    readonly removeWorktreeExplicit: (
       input: VcsRemoveWorktreeInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly pruneWorktrees: (input: {

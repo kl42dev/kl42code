@@ -242,6 +242,7 @@ interface ExecuteGitOptions {
   keepLineCallbacksAfterTruncation?: boolean | undefined;
   progress?: GitVcsDriver.ExecuteGitProgress | undefined;
   writesSharedConfig?: boolean | undefined;
+  executionClass?: GitProcess.GitExecutionClass | undefined;
 }
 
 function parseBranchAb(value: string): { ahead: number; behind: number } {
@@ -1254,8 +1255,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     );
 
-  const execute: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
-    executeRaw(input).pipe(
+  const executeWithClass = (
+    input: GitVcsDriver.ExecuteGitInput,
+    executionClass: GitProcess.GitExecutionClass,
+  ): Effect.Effect<GitVcsDriver.ExecuteGitResult, GitCommandError> =>
+    executeRaw(input, executionClass).pipe(
       withMetrics({
         counter: gitCommandsTotal,
         timer: gitCommandDuration,
@@ -1285,6 +1289,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         input.writesSharedConfig ? withSharedConfigLock(input.cwd, execution) : execution,
     );
 
+  const execute: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
+    executeWithClass(input, "automatic");
+
+  const executeExplicit: GitVcsDriver.GitVcsDriver["Service"]["executeExplicit"] = (input) =>
+    executeWithClass(input, "explicit");
+
   const checkoutCache = yield* makeWorktreeCheckoutCache({
     cacheDir: worktreeCheckoutCacheDir,
     execute,
@@ -1296,24 +1306,27 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     args: readonly string[],
     options: ExecuteGitOptions = {},
   ): Effect.Effect<GitVcsDriver.ExecuteGitResult, GitCommandError> =>
-    execute({
-      operation,
-      cwd,
-      args,
-      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
-      ...(options.env !== undefined ? { env: options.env } : {}),
-      allowNonZeroExit: true,
-      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      ...(options.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
-      ...(options.appendTruncationMarker !== undefined
-        ? { appendTruncationMarker: options.appendTruncationMarker }
-        : {}),
-      ...(options.keepLineCallbacksAfterTruncation
-        ? { keepLineCallbacksAfterTruncation: true }
-        : {}),
-      ...(options.progress ? { progress: options.progress } : {}),
-      ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
-    }).pipe(
+    executeWithClass(
+      {
+        operation,
+        cwd,
+        args,
+        ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
+        allowNonZeroExit: true,
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
+        ...(options.appendTruncationMarker !== undefined
+          ? { appendTruncationMarker: options.appendTruncationMarker }
+          : {}),
+        ...(options.keepLineCallbacksAfterTruncation
+          ? { keepLineCallbacksAfterTruncation: true }
+          : {}),
+        ...(options.progress ? { progress: options.progress } : {}),
+        ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
+      },
+      options.executionClass ?? "automatic",
+    ).pipe(
       Effect.flatMap((result) => {
         if (options.allowNonZeroExit || result.exitCode === 0) {
           return Effect.succeed(result);
@@ -2286,7 +2299,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       "GitVcsDriver.ensureRemote.add",
       input.cwd,
       ["remote", "add", "--", remoteName, input.url],
-      { writesSharedConfig: true },
+      { writesSharedConfig: true, executionClass: "explicit" },
     ).pipe(
       retryWhileConfigLocked,
       Effect.as(remoteName),
@@ -3321,7 +3334,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           .split("\0")
           .some((file) => file.length > 0 && !selectedFiles.has(file));
         if (!preserveUnselectedConflicts) {
-          yield* runGit("GitVcsDriver.commit.reset", cwd, ["reset", "--quiet"]);
+          yield* runGit("GitVcsDriver.commit.reset", cwd, ["reset", "--quiet"], {
+            executionClass: "explicit",
+          });
         }
       }
       // Status paths are repository-relative, while cwd can be a subdirectory.
@@ -3338,7 +3353,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ? [...config, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]
           : [...config, "add", "-A", "--", ...addPathspecs],
         {
-          ...(env ? { env } : {}),
+          ...(env ? { env } : { executionClass: "explicit" }),
           ...(fromStdin ? { stdin: addPathspecs.map((pathspec) => `${pathspec}\0`).join("") } : {}),
         },
       );
@@ -3441,7 +3456,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         protectedExcludes.addExcludes.length === 0
           ? [...config, "add", "-A"]
           : [...config, "add", "-A", "--", ":(top)", ...protectedExcludes.addExcludes],
-        env ? { env } : {},
+        env ? { env } : { executionClass: "explicit" },
       );
     }
     return preserveUnselectedConflicts && effectiveFilePaths
@@ -3696,6 +3711,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ...onlyPathspecStdin,
       ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(progress ? { progress } : {}),
+      executionClass: "explicit",
     }).pipe(Effect.asVoid);
     if (partialCommitPaths) {
       // --only runs hooks on a temporary index, so a hook's `git add` never reaches the real one.
@@ -3703,7 +3719,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.commit.syncSelectedIndex",
         cwd,
         ["reset", "--quiet", "HEAD", ...onlyPathspecArgs],
-        onlyPathspecStdin,
+        { ...onlyPathspecStdin, executionClass: "explicit" },
       );
     }
     const commitSha = yield* runGitStdout("GitVcsDriver.commit.revParseHead", cwd, [
@@ -3716,19 +3732,34 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   // `push -u` exits 0 without the upstream when another writer holds the config lock.
   const recordPushedUpstream = Effect.fn("recordPushedUpstream")(
-    function* (cwd: string, branch: string, remoteName: string, publishBranch: string) {
+    function* (
+      cwd: string,
+      branch: string,
+      remoteName: string,
+      publishBranch: string,
+      executionClass: GitProcess.GitExecutionClass,
+    ) {
       // Without a prior upstream, Git ignores a merge ref with no remote, so losing the second
       // write leaves none rather than a wrong one.
-      yield* writeConfigValue({
-        cwd,
-        key: `branch.${branch}.merge`,
-        value: `refs/heads/${publishBranch}`,
-      });
-      yield* writeConfigValue({ cwd, key: `branch.${branch}.remote`, value: remoteName });
+      yield* writeConfigValueCore(
+        {
+          cwd,
+          key: `branch.${branch}.merge`,
+          value: `refs/heads/${publishBranch}`,
+        },
+        executionClass,
+      );
+      yield* writeConfigValueCore(
+        { cwd, key: `branch.${branch}.remote`, value: remoteName },
+        executionClass,
+      );
       // Matches what `push -u` sets for a remote upstream.
       const autoSetupRebase = yield* readConfigValue(cwd, "branch.autoSetupRebase");
       if (autoSetupRebase === "always" || autoSetupRebase === "remote") {
-        yield* writeConfigValue({ cwd, key: `branch.${branch}.rebase`, value: "true" });
+        yield* writeConfigValueCore(
+          { cwd, key: `branch.${branch}.rebase`, value: "true" },
+          executionClass,
+        );
       }
       return true;
     },
@@ -3846,9 +3877,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       : null;
   });
 
-  const pushCurrentBranch: GitVcsDriver.GitVcsDriver["Service"]["pushCurrentBranch"] = Effect.fn(
-    "pushCurrentBranch",
-  )(function* (cwd, fallbackBranch, options) {
+  const pushCurrentBranchCore = Effect.fn("pushCurrentBranch")(function* (
+    cwd: string,
+    fallbackBranch: string | null,
+    options: { readonly remoteName?: string | null } | undefined,
+    executionClass: GitProcess.GitExecutionClass,
+  ) {
     // Refresh first so the branch, upstream and divergence reads below stay close together.
     yield* refreshStatusUpstream(cwd);
     const details = yield* readStatusDetailsRemote(cwd, false, false);
@@ -3871,13 +3905,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.pushCurrentBranch.pushWithRequestedRemote",
         cwd,
         ["push", "--", requestedRemoteName, `HEAD:refs/heads/${publishBranch}`],
-        { timeoutMs: null },
+        { timeoutMs: null, executionClass },
       );
       return {
         status: "pushed" as const,
         branch,
         upstreamBranch: `${requestedRemoteName}/${publishBranch}`,
-        setUpstream: yield* recordPushedUpstream(cwd, branch, requestedRemoteName, publishBranch),
+        setUpstream: yield* recordPushedUpstream(
+          cwd,
+          branch,
+          requestedRemoteName,
+          publishBranch,
+          executionClass,
+        ),
       };
     }
 
@@ -3899,11 +3939,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         // The local ref can be stale when the branch was deleted or rewound elsewhere.
         const pushRemoteHasHead =
           (yield* pushesOnlyToFetchUrl(cwd, pushRemote)) &&
-          (yield* fetchRemoteTrackingBranch({
-            cwd,
-            remoteName: pushRemote,
-            remoteBranch: branchName,
-          }).pipe(
+          (yield* fetchRemoteTrackingBranchCore(
+            {
+              cwd,
+              remoteName: pushRemote,
+              remoteBranch: branchName,
+            },
+            executionClass,
+          ).pipe(
             Effect.andThen(remoteRefContainsHead(cwd, pushRemoteRef)),
             Effect.orElseSucceed(() => false),
           ));
@@ -3962,20 +4005,26 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const { remoteName, branchName: publishBranch, upstream } = destination;
       // Publishing retargets the upstream, so preserve its comparison base first.
       if (upstream && (yield* readBranchBase(cwd, branch)) === null) {
-        yield* writeConfigValue({
-          cwd,
-          key: branchBaseConfigKey(branch),
-          value: upstream.branchName,
-        });
-        if (!(yield* readConfigValue(cwd, `branch.${branch}.t3-merge-base-ref`))) {
-          yield* writeConfigValue({
+        yield* writeConfigValueCore(
+          {
             cwd,
-            key: `branch.${branch}.t3-merge-base-ref`,
-            value:
-              upstream.remoteName === "."
-                ? `refs/heads/${upstream.branchName}`
-                : `refs/remotes/${upstream.upstreamRef}`,
-          });
+            key: branchBaseConfigKey(branch),
+            value: upstream.branchName,
+          },
+          executionClass,
+        );
+        if (!(yield* readConfigValue(cwd, `branch.${branch}.t3-merge-base-ref`))) {
+          yield* writeConfigValueCore(
+            {
+              cwd,
+              key: `branch.${branch}.t3-merge-base-ref`,
+              value:
+                upstream.remoteName === "."
+                  ? `refs/heads/${upstream.branchName}`
+                  : `refs/remotes/${upstream.upstreamRef}`,
+            },
+            executionClass,
+          );
         }
       }
       yield* executeGitWithStableDiagnostics(
@@ -3984,13 +4033,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           : "GitVcsDriver.pushCurrentBranch.pushWithUpstream",
         cwd,
         ["push", "--", remoteName, `HEAD:refs/heads/${publishBranch}`],
-        { timeoutMs: null },
+        { timeoutMs: null, executionClass },
       );
       return {
         status: "pushed" as const,
         branch,
         upstreamBranch: `${remoteName}/${publishBranch}`,
-        setUpstream: yield* recordPushedUpstream(cwd, branch, remoteName, publishBranch),
+        setUpstream: yield* recordPushedUpstream(
+          cwd,
+          branch,
+          remoteName,
+          publishBranch,
+          executionClass,
+        ),
       };
     }
 
@@ -3999,7 +4054,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.pushCurrentBranch.pushUpstream",
         cwd,
         ["push", "--", destination.remoteName, `HEAD:refs/heads/${destination.branchName}`],
-        { timeoutMs: null },
+        { timeoutMs: null, executionClass },
       );
       return {
         status: "pushed" as const,
@@ -4016,6 +4071,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
     yield* executeGitWithStableDiagnostics("GitVcsDriver.pushCurrentBranch.push", cwd, ["push"], {
       timeoutMs: null,
+      executionClass,
     });
     return {
       status: "pushed" as const,
@@ -4025,9 +4081,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     };
   });
 
-  const pullCurrentBranch: GitVcsDriver.GitVcsDriver["Service"]["pullCurrentBranch"] = Effect.fn(
-    "pullCurrentBranch",
-  )(function* (cwd) {
+  const pushCurrentBranch: GitVcsDriver.GitVcsDriver["Service"]["pushCurrentBranch"] = (
+    cwd,
+    fallbackBranch,
+    options,
+  ) => pushCurrentBranchCore(cwd, fallbackBranch, options, "automatic");
+
+  const pushCurrentBranchExplicit: GitVcsDriver.GitVcsDriver["Service"]["pushCurrentBranchExplicit"] =
+    (cwd, fallbackBranch, options) =>
+      pushCurrentBranchCore(cwd, fallbackBranch, options, "explicit");
+
+  const pullCurrentBranchCore = Effect.fn("pullCurrentBranch")(function* (
+    cwd: string,
+    executionClass: GitProcess.GitExecutionClass,
+  ) {
     const [refName, currentUpstreamRef] = yield* Effect.all(
       [
         readCurrentBranch("GitVcsDriver.pullCurrentBranch.branch", cwd),
@@ -4117,6 +4184,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       timeoutMs: null,
       appendTruncationMarker: true,
       allowNonZeroExit: true,
+      executionClass,
     };
     let args = ["pull", "--ff-only"];
     let result = yield* executeGitWithStableDiagnostics(
@@ -4191,6 +4259,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       upstreamRef,
     };
   }, Effect.scoped);
+
+  const pullCurrentBranch: GitVcsDriver.GitVcsDriver["Service"]["pullCurrentBranch"] = (cwd) =>
+    pullCurrentBranchCore(cwd, "automatic");
+
+  const pullCurrentBranchExplicit: GitVcsDriver.GitVcsDriver["Service"]["pullCurrentBranchExplicit"] =
+    (cwd) => pullCurrentBranchCore(cwd, "explicit");
 
   const readRangeContext: GitVcsDriver.GitVcsDriver["Service"]["readRangeContext"] = Effect.fn(
     "readRangeContext",
@@ -5374,16 +5448,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     );
 
-  const writeConfigValue: GitVcsDriver.GitVcsDriver["Service"]["writeConfigValue"] = Effect.fn(
-    "writeConfigValue",
-  )(function* (input) {
+  const writeConfigValueCore = Effect.fn("writeConfigValue")(function* (
+    input: GitVcsDriver.GitWriteConfigValueInput,
+    executionClass: GitProcess.GitExecutionClass,
+  ) {
     yield* executeGitWithStableDiagnostics(
       "GitVcsDriver.writeConfigValue",
       input.cwd,
       ["config", input.key, input.value],
-      { writesSharedConfig: true },
+      { writesSharedConfig: true, executionClass },
     ).pipe(retryWhileConfigLocked);
   });
+
+  const writeConfigValue: GitVcsDriver.GitVcsDriver["Service"]["writeConfigValue"] = (input) =>
+    writeConfigValueCore(input, "automatic");
+
+  const writeConfigValueExplicit: GitVcsDriver.GitVcsDriver["Service"]["writeConfigValueExplicit"] =
+    (input) => writeConfigValueCore(input, "explicit");
 
   // `git branch` writes a remote start point's upstream itself and fails outright if the
   // config is locked, so tracking is recorded afterwards by a write that retries.
@@ -5391,6 +5472,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     operation: string,
     input: GitVcsDriver.GitCreateBranchInput,
     fallbackErrorDetail: string,
+    executionClass: GitProcess.GitExecutionClass = "automatic",
   ) {
     // `git branch` does not read a lone - as the previous checkout.
     const startPoint = input.startPoint === "-" ? "@{-1}" : input.startPoint;
@@ -5398,7 +5480,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       operation,
       input.cwd,
       ["branch", "--no-track", "--", input.branch, startPoint],
-      { fallbackErrorDetail },
+      { fallbackErrorDetail, executionClass },
     );
     const startRef = yield* executeGit(
       `${operation}.resolveStartPoint`,
@@ -5411,7 +5493,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       `${operation}.track`,
       input.cwd,
       ["branch", `--set-upstream-to=${startRef}`, "--", input.branch],
-      { writesSharedConfig: true },
+      { writesSharedConfig: true, executionClass },
     ).pipe(
       retryWhileConfigLocked,
       Effect.catch((cause) =>
@@ -5424,7 +5506,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     "createBranch",
   )(function* (input) {
     yield* refuseOptionLikeRefName("GitVcsDriver.createBranch", input.cwd, input.startPoint);
-    yield* createBranchAt("GitVcsDriver.createBranch", input, "git branch create failed");
+    yield* createBranchAt(
+      "GitVcsDriver.createBranch",
+      input,
+      "git branch create failed",
+      "explicit",
+    );
   });
 
   const readBranchBase: GitVcsDriver.GitVcsDriver["Service"]["readBranchBase"] = Effect.fn(
@@ -5928,6 +6015,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // T3's own git calls never rewrite a worktree's index, so refresh it once.
   const refreshNewWorktreeIndex = Effect.fn("refreshNewWorktreeIndex")(function* (
     worktreePath: string,
+    executionClass: GitProcess.GitExecutionClass,
   ) {
     const indexPath = path.resolve(
       worktreePath,
@@ -5947,7 +6035,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       "GitVcsDriver.createWorktree.refreshIndex",
       worktreePath,
       ["update-index", "-q", "--refresh", "--force-write-index"],
-      { timeoutMs: WORKTREE_INDEX_REFRESH_TIMEOUT_MS },
+      { timeoutMs: WORKTREE_INDEX_REFRESH_TIMEOUT_MS, executionClass },
     );
     const checkoutSecond = yield* indexSecond;
     yield* refresh;
@@ -6017,9 +6105,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     readConfigValue,
   });
 
-  const createWorktree: GitVcsDriver.GitVcsDriver["Service"]["createWorktree"] = Effect.fn(
-    "createWorktree",
-  )(function* (input, options) {
+  const createWorktreeCore = Effect.fn("createWorktree")(function* (
+    input: Parameters<GitVcsDriver.GitVcsDriver["Service"]["createWorktree"]>[0],
+    options: GitVcsDriver.CreateWorktreeOptions | undefined,
+    executionClass: GitProcess.GitExecutionClass,
+  ) {
     yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.refName);
     yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.newRefName);
     const targetBranch = input.newRefName ?? input.refName;
@@ -6093,6 +6183,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.createWorktree.createBranch",
         { cwd: input.cwd, branch: newRefName, startPoint: input.refName },
         "git branch failed",
+        executionClass,
       );
     }
     const checkoutRef = newRefName ?? input.refName;
@@ -6149,6 +6240,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         // Hooks and filter drivers may print without bound; only progress lines are read.
         appendTruncationMarker: true,
         keepLineCallbacksAfterTruncation: true,
+        executionClass,
         ...(sparsePatterns === null ? checkoutProgressOptions : {}),
       },
     );
@@ -6161,7 +6253,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "GitVcsDriver.createWorktree.sparseCheckout",
               worktreePath,
               ["sparse-checkout", "set", "--no-cone", "--stdin"],
-              { stdin: sparsePatterns, writesSharedConfig: true },
+              { stdin: sparsePatterns, writesSharedConfig: true, executionClass },
             );
             yield* executeGitWithStableDiagnostics(
               "GitVcsDriver.createWorktree.checkout",
@@ -6172,6 +6264,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 timeoutMs: null,
                 appendTruncationMarker: true,
                 keepLineCallbacksAfterTruncation: true,
+                executionClass,
                 ...checkoutProgressOptions,
               },
             );
@@ -6197,6 +6290,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               refName: checkoutRef,
               checkoutWorkers,
               lockReason,
+              executeHook: executionClass === "explicit" ? executeExplicit : execute,
             })
             .pipe(Effect.flatMap((cloned) => (cloned ? Effect.void : stockCheckout)))
         : stockCheckout
@@ -6326,6 +6420,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         sourceCwd: input.cwd,
         recursive: submoduleMode.value === "recursive",
         onSubmoduleLine,
+        runMutation: (operation, cwd, args, runOptions) =>
+          runGit(operation, cwd, args, { ...runOptions, executionClass }),
       }).pipe(
         Effect.matchEffect({
           onFailure: (cause) =>
@@ -6349,7 +6445,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
     // Before the worktree is returned: a refresh holds index.lock, so running it in the
     // background would race the setup script's and the agent's own git commands.
-    yield* refreshNewWorktreeIndex(worktreePath).pipe(
+    yield* refreshNewWorktreeIndex(worktreePath, executionClass).pipe(
       Effect.catch((cause) =>
         Effect.logWarning(
           "worktree index refresh failed; Git keeps re-reading its files until the index is rewritten",
@@ -6360,18 +6456,24 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
     if (newRefName && base) {
       yield* Effect.gen(function* () {
-        yield* writeConfigValue({
-          cwd: input.cwd,
-          key: branchBaseConfigKey(newRefName),
-          value: base.branchName,
-        });
+        yield* writeConfigValueCore(
+          {
+            cwd: input.cwd,
+            key: branchBaseConfigKey(newRefName),
+            value: base.branchName,
+          },
+          executionClass,
+        );
         if (base.baseRef.startsWith("refs/remotes/")) {
           // The base key names a branch on the host; this one keeps the remote it came from.
-          yield* writeConfigValue({
-            cwd: input.cwd,
-            key: `branch.${newRefName}.t3-merge-base-ref`,
-            value: base.baseRef,
-          });
+          yield* writeConfigValueCore(
+            {
+              cwd: input.cwd,
+              key: `branch.${newRefName}.t3-merge-base-ref`,
+              value: base.baseRef,
+            },
+            executionClass,
+          );
         }
       }).pipe(
         Effect.catchTags({
@@ -6388,6 +6490,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       },
     };
   });
+
+  const createWorktree: GitVcsDriver.GitVcsDriver["Service"]["createWorktree"] = (input, options) =>
+    createWorktreeCore(input, options, "automatic");
+
+  const createWorktreeExplicit: GitVcsDriver.GitVcsDriver["Service"]["createWorktreeExplicit"] = (
+    input,
+    options,
+  ) => createWorktreeCore(input, options, "explicit");
 
   const fetchRefIntoBranch: GitVcsDriver.GitVcsDriver["Service"]["fetchRefIntoBranch"] = Effect.fn(
     "GitVcsDriver.fetchRefIntoBranch",
@@ -6406,6 +6516,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ],
       {
         fallbackErrorDetail: "git fetch ref into branch failed",
+        executionClass: "explicit",
       },
     );
   });
@@ -6434,6 +6545,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ["fetch", "--quiet", "--no-tags", "--", remoteName, input.ref],
       {
         fallbackErrorDetail: "git fetch ref failed",
+        executionClass: "explicit",
       },
     );
 
@@ -6473,7 +6585,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "GitVcsDriver.refreshCheckedOutBranch.keepPrevious",
           input.cwd,
           ["update-ref", "refs/t3code/pre-refresh", headCommit],
-          { fallbackErrorDetail: "git failed to record the previous checkout commit" },
+          {
+            fallbackErrorDetail: "git failed to record the previous checkout commit",
+            executionClass: "explicit",
+          },
         );
       }
 
@@ -6488,18 +6603,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           // Killing a slow checkout partway through strands a half-updated working tree.
           timeoutMs: null,
           fallbackErrorDetail: "git failed to move the checkout onto the pull request head",
+          executionClass: "explicit",
         },
       );
 
       return { headCommit: input.targetCommit, moved: true, onTarget: true };
     });
 
-  const fetchRemote = Effect.fn("fetchRemote")(function* (input: GitVcsDriver.GitFetchRemoteInput) {
+  const fetchRemote = Effect.fn("fetchRemote")(function* (
+    input: GitVcsDriver.GitFetchRemoteInput,
+    executionClass: GitProcess.GitExecutionClass = "automatic",
+  ) {
     const args = ["fetch", "--quiet", "--", input.remoteName];
     const options = {
       env: STATUS_UPSTREAM_REFRESH_ENV,
       fallbackErrorDetail: `git fetch ${input.remoteName} failed`,
       timeoutMs: FETCH_REMOTE_TIMEOUT_MS,
+      executionClass,
     };
     // Another fetch in the same repository, such as the background status
     // poll, can win the race for a remote-tracking ref. The loser fails, but
@@ -6635,36 +6755,52 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : null;
     });
 
-  const fetchWorktreeBaseCommit: GitVcsDriver.GitVcsDriver["Service"]["fetchWorktreeBaseCommit"] =
-    Effect.fn("fetchWorktreeBaseCommit")(function* (input) {
-      const target = input.remote ?? (yield* resolveWorktreeBaseRemote(input));
-      if (target === null) return null;
-      const { remoteName, branchName } = target;
-      const remoteRefName = `${remoteName}/${branchName}`;
-      // A missing remote branch can leave a stale tracking ref; never resolve it.
-      if (!(yield* fetchRemote({ cwd: input.cwd, remoteName, refName: remoteRefName }))) {
-        return null;
-      }
-      const resolved = yield* executeGit(
-        "GitVcsDriver.fetchWorktreeBaseCommit",
-        input.cwd,
-        ["rev-parse", "--verify", "--quiet", `refs/remotes/${remoteRefName}^{commit}`],
-        { allowNonZeroExit: true },
-      );
-      return resolved.exitCode === 0 ? { commitSha: resolved.stdout.trim(), remoteRefName } : null;
-    });
+  const fetchWorktreeBaseCommitCore = Effect.fn("fetchWorktreeBaseCommit")(function* (
+    input: Parameters<GitVcsDriver.GitVcsDriver["Service"]["fetchWorktreeBaseCommit"]>[0],
+    executionClass: GitProcess.GitExecutionClass,
+  ) {
+    const target = input.remote ?? (yield* resolveWorktreeBaseRemote(input));
+    if (target === null) return null;
+    const { remoteName, branchName } = target;
+    const remoteRefName = `${remoteName}/${branchName}`;
+    // A missing remote branch can leave a stale tracking ref; never resolve it.
+    if (
+      !(yield* fetchRemote({ cwd: input.cwd, remoteName, refName: remoteRefName }, executionClass))
+    ) {
+      return null;
+    }
+    const resolved = yield* executeGit(
+      "GitVcsDriver.fetchWorktreeBaseCommit",
+      input.cwd,
+      ["rev-parse", "--verify", "--quiet", `refs/remotes/${remoteRefName}^{commit}`],
+      { allowNonZeroExit: true },
+    );
+    return resolved.exitCode === 0 ? { commitSha: resolved.stdout.trim(), remoteRefName } : null;
+  });
+
+  const fetchWorktreeBaseCommit: GitVcsDriver.GitVcsDriver["Service"]["fetchWorktreeBaseCommit"] = (
+    input,
+  ) => fetchWorktreeBaseCommitCore(input, "automatic");
+
+  const fetchWorktreeBaseCommitExplicit: GitVcsDriver.GitVcsDriver["Service"]["fetchWorktreeBaseCommitExplicit"] =
+    (input) => fetchWorktreeBaseCommitCore(input, "explicit");
 
   const fetchRemoteBranch: GitVcsDriver.GitVcsDriver["Service"]["fetchRemoteBranch"] = Effect.fn(
     "fetchRemoteBranch",
   )(function* (input) {
-    yield* runGit("GitVcsDriver.fetchRemoteBranch.fetch", input.cwd, [
-      "fetch",
-      "--quiet",
-      "--no-tags",
-      "--",
-      input.remoteName,
-      `+refs/heads/${input.remoteBranch}:refs/remotes/${input.remoteName}/${input.remoteBranch}`,
-    ]);
+    yield* runGit(
+      "GitVcsDriver.fetchRemoteBranch.fetch",
+      input.cwd,
+      [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--",
+        input.remoteName,
+        `+refs/heads/${input.remoteBranch}:refs/remotes/${input.remoteName}/${input.remoteBranch}`,
+      ],
+      { executionClass: "explicit" },
+    );
 
     const localBranchAlreadyExists = yield* branchExists(input.cwd, input.localBranch);
     const targetRef = `${input.remoteName}/${input.remoteBranch}`;
@@ -6673,50 +6809,59 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.fetchRemoteBranch.materialize",
         { cwd: input.cwd, branch: input.localBranch, startPoint: targetRef },
         "git branch create failed",
+        "explicit",
       );
     }
     yield* runGit(
       "GitVcsDriver.fetchRemoteBranch.materialize",
       input.cwd,
       ["branch", "--force", "--", input.localBranch, targetRef],
-      { writesSharedConfig: true },
+      { writesSharedConfig: true, executionClass: "explicit" },
     );
   });
 
-  const fetchRemoteTrackingBranch: GitVcsDriver.GitVcsDriver["Service"]["fetchRemoteTrackingBranch"] =
-    Effect.fn("fetchRemoteTrackingBranch")(function* (input) {
-      // Storage cleanup runs this every sweep: like the status fetch, a killed fetch strands a
-      // `tmp_pack_*` and a failing `gc --auto` repeats each time, so allow time and skip gc.
-      const args = [
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-auto-gc",
-        "--",
-        input.remoteName,
-        `+refs/heads/${input.remoteBranch}:refs/remotes/${input.remoteName}/${input.remoteBranch}`,
-      ];
-      const result = yield* executeGitWithStableDiagnostics(
-        "GitVcsDriver.fetchRemoteTrackingBranch",
-        input.cwd,
+  const fetchRemoteTrackingBranchCore = Effect.fn("fetchRemoteTrackingBranch")(function* (
+    input: Parameters<GitVcsDriver.GitVcsDriver["Service"]["fetchRemoteTrackingBranch"]>[0],
+    executionClass: GitProcess.GitExecutionClass,
+  ) {
+    // Storage cleanup runs this every sweep: like the status fetch, a killed fetch strands a
+    // `tmp_pack_*` and a failing `gc --auto` repeats each time, so allow time and skip gc.
+    const args = [
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--no-auto-gc",
+      "--",
+      input.remoteName,
+      `+refs/heads/${input.remoteBranch}:refs/remotes/${input.remoteName}/${input.remoteBranch}`,
+    ];
+    const result = yield* executeGitWithStableDiagnostics(
+      "GitVcsDriver.fetchRemoteTrackingBranch",
+      input.cwd,
+      args,
+      { timeoutMs: FETCH_REMOTE_TIMEOUT_MS, allowNonZeroExit: true, executionClass },
+    );
+    if (result.exitCode === 0) return;
+    const reason = classifyGitFailure(result.stderr);
+    return yield* new GitCommandError({
+      ...gitCommandContext({
+        operation: "GitVcsDriver.fetchRemoteTrackingBranch",
+        cwd: input.cwd,
         args,
-        { timeoutMs: FETCH_REMOTE_TIMEOUT_MS, allowNonZeroExit: true },
-      );
-      if (result.exitCode === 0) return;
-      const reason = classifyGitFailure(result.stderr);
-      return yield* new GitCommandError({
-        ...gitCommandContext({
-          operation: "GitVcsDriver.fetchRemoteTrackingBranch",
-          cwd: input.cwd,
-          args,
-        }),
-        ...(reason === null ? {} : { reason }),
-        detail: fetchFailureDetail(result.stderr) ?? gitFailureDetail(reason),
-        ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
-        stdoutLength: result.stdout.length,
-        stderrLength: result.stderr.length,
-      });
+      }),
+      ...(reason === null ? {} : { reason }),
+      detail: fetchFailureDetail(result.stderr) ?? gitFailureDetail(reason),
+      ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
+      stdoutLength: result.stdout.length,
+      stderrLength: result.stderr.length,
     });
+  });
+
+  const fetchRemoteTrackingBranch: GitVcsDriver.GitVcsDriver["Service"]["fetchRemoteTrackingBranch"] =
+    (input) => fetchRemoteTrackingBranchCore(input, "automatic");
+
+  const fetchRemoteTrackingBranchExplicit: GitVcsDriver.GitVcsDriver["Service"]["fetchRemoteTrackingBranchExplicit"] =
+    (input) => fetchRemoteTrackingBranchCore(input, "explicit");
 
   const setBranchUpstream: GitVcsDriver.GitVcsDriver["Service"]["setBranchUpstream"] = Effect.fn(
     "setBranchUpstream",
@@ -6733,7 +6878,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.setBranchUpstream",
         input.cwd,
         args,
-        { allowNonZeroExit: true },
+        { allowNonZeroExit: true, executionClass: "explicit" },
       );
       if (result.exitCode === 0) return;
       // Git requires a configured fetch mapping even when the tracking ref already exists. The
@@ -6752,13 +6897,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             `remote.${input.remoteName}.fetch`,
             `+refs/heads/${input.remoteBranch}*:refs/remotes/${input.remoteName}/${input.remoteBranch}*`,
           ],
+          { executionClass: "explicit" },
         ).pipe(retryWhileConfigLocked);
       }
-      yield* executeGitWithStableDiagnostics(
-        "GitVcsDriver.setBranchUpstream",
-        input.cwd,
-        args,
-      ).pipe(retryWhileConfigLocked);
+      yield* executeGitWithStableDiagnostics("GitVcsDriver.setBranchUpstream", input.cwd, args, {
+        executionClass: "explicit",
+      }).pipe(retryWhileConfigLocked);
     },
     // Keep mapping detection and both writes under the same lock across sibling worktrees.
     (effect, input) => withSharedConfigLock(input.cwd, effect),
@@ -6785,9 +6929,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return empty && (yield* removeEmptyDirectory(target));
   });
 
-  const removeWorktree: GitVcsDriver.GitVcsDriver["Service"]["removeWorktree"] = Effect.fn(
-    "removeWorktree",
-  )(function* (input) {
+  const removeWorktreeCore = Effect.fn("removeWorktree")(function* (
+    input: Parameters<GitVcsDriver.GitVcsDriver["Service"]["removeWorktree"]>[0],
+    executionClass: GitProcess.GitExecutionClass,
+  ) {
     // Git also matches a worktree by its short name, which can name a different
     // folder than this path. Resolving it once keeps Git, the Windows deletion
     // in removeLinkedWorktree, and the leftover cleanup below on one directory.
@@ -6802,6 +6947,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         executeGitWithStableDiagnostics("GitVcsDriver.removeWorktree", input.cwd, args, {
           timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
           allowNonZeroExit: true,
+          executionClass,
         }).pipe(Effect.map((result) => ({ ...result, args }))),
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -6851,6 +6997,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       stderrLength: result.stderr.length,
     });
   });
+
+  const removeWorktree: GitVcsDriver.GitVcsDriver["Service"]["removeWorktree"] = (input) =>
+    removeWorktreeCore(input, "automatic");
+
+  const removeWorktreeExplicit: GitVcsDriver.GitVcsDriver["Service"]["removeWorktreeExplicit"] = (
+    input,
+  ) => removeWorktreeCore(input, "explicit");
 
   const pruneWorktrees: GitVcsDriver.GitVcsDriver["Service"]["pruneWorktrees"] = Effect.fn(
     "pruneWorktrees",
@@ -7009,14 +7162,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "GitVcsDriver.switchRef.createTrackingBranch",
           input.cwd,
           ["branch", "--no-track", "--", newTrackingBranch, startRef],
-          { fallbackErrorDetail: "git branch create failed" },
+          { fallbackErrorDetail: "git branch create failed", executionClass: "explicit" },
         );
         // An untracked branch of this name would make every later switch to the remote detach.
         yield* executeGitWithStableDiagnostics(
           "GitVcsDriver.switchRef.trackRemote",
           input.cwd,
           ["branch", `--set-upstream-to=${startRef}`, "--", newTrackingBranch],
-          { writesSharedConfig: true },
+          { writesSharedConfig: true, executionClass: "explicit" },
         ).pipe(
           retryWhileConfigLocked,
           Effect.tapError(() =>
@@ -7024,7 +7177,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "GitVcsDriver.switchRef.removeUntrackedBranch",
               input.cwd,
               ["update-ref", "-d", `refs/heads/${newTrackingBranch}`, startRef],
-              { allowNonZeroExit: true },
+              { allowNonZeroExit: true, executionClass: "explicit" },
             ),
           ),
         );
@@ -7041,6 +7194,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           allowNonZeroExit: true,
           // Creating a branch writes its upstream; Git also guesses a remote branch for a missing name.
           writesSharedConfig: checkoutArgs[1] === "--track" || (!localInputExists && !remoteExists),
+          executionClass: "explicit",
         },
       );
       if (checkoutResult.exitCode !== 0) {
@@ -7075,6 +7229,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         fallbackErrorDetail: "git branch create failed",
         // `branch.autoSetupMerge=always` records HEAD's branch as the upstream.
         writesSharedConfig: true,
+        executionClass: "explicit",
       });
       if (input.switchRef) {
         yield* switchRef({ cwd: input.cwd, refName: input.refName });
@@ -7088,6 +7243,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     executeGit("GitVcsDriver.initRepo", input.cwd, ["init"], {
       timeoutMs: 10_000,
       fallbackErrorDetail: "git init failed",
+      executionClass: "explicit",
     }).pipe(Effect.asVoid);
 
   const listLocalBranchNames: GitVcsDriver.GitVcsDriver["Service"]["listLocalBranchNames"] = (
@@ -7174,6 +7330,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // Forwarders retain the underlying Git operation spans.
   return GitVcsDriver.GitVcsDriver.of({
     execute,
+    executeExplicit,
     status,
     statusDetails,
     statusDetailsLocal,
@@ -7187,8 +7344,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     pushCurrentBranch: Effect.fnUntraced(function* (cwd, fallbackBranch, options) {
       return yield* withListRefsInvalidation(cwd, pushCurrentBranch(cwd, fallbackBranch, options));
     }),
+    pushCurrentBranchExplicit: Effect.fnUntraced(function* (cwd, fallbackBranch, options) {
+      return yield* withListRefsInvalidation(
+        cwd,
+        pushCurrentBranchExplicit(cwd, fallbackBranch, options),
+      );
+    }),
     pullCurrentBranch: Effect.fnUntraced(function* (cwd) {
       return yield* withListRefsInvalidation(cwd, pullCurrentBranch(cwd));
+    }),
+    pullCurrentBranchExplicit: Effect.fnUntraced(function* (cwd) {
+      return yield* withListRefsInvalidation(cwd, pullCurrentBranchExplicit(cwd));
     }),
     readRangeContext,
     getReviewBranchCommits,
@@ -7201,6 +7367,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     resolveNewWorktreeProjectDirectory,
     createWorktree: Effect.fnUntraced(function* (input, options) {
       return yield* createWorktree(input, options).pipe(
+        Effect.ensuring(invalidateWorktreeCreationCaches(input.cwd)),
+      );
+    }),
+    createWorktreeExplicit: Effect.fnUntraced(function* (input, options) {
+      return yield* createWorktreeExplicit(input, options).pipe(
         Effect.ensuring(invalidateWorktreeCreationCaches(input.cwd)),
       );
     }),
@@ -7237,11 +7408,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     fetchWorktreeBaseCommit: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, fetchWorktreeBaseCommit(input));
     }),
+    fetchWorktreeBaseCommitExplicit: Effect.fnUntraced(function* (input) {
+      return yield* withListRefsInvalidation(input.cwd, fetchWorktreeBaseCommitExplicit(input));
+    }),
     fetchRemoteBranch: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, fetchRemoteBranch(input));
     }),
     fetchRemoteTrackingBranch: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, fetchRemoteTrackingBranch(input));
+    }),
+    fetchRemoteTrackingBranchExplicit: Effect.fnUntraced(function* (input) {
+      return yield* withListRefsInvalidation(input.cwd, fetchRemoteTrackingBranchExplicit(input));
     }),
     setBranchUpstream: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, setBranchUpstream(input));
@@ -7250,8 +7427,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return yield* withListRefsInvalidation(input.cwd, createBranch(input));
     }),
     writeConfigValue,
+    writeConfigValueExplicit,
     removeWorktree: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, removeWorktree(input));
+    }),
+    removeWorktreeExplicit: Effect.fnUntraced(function* (input) {
+      return yield* withListRefsInvalidation(input.cwd, removeWorktreeExplicit(input));
     }),
     pruneWorktrees: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, pruneWorktrees(input));

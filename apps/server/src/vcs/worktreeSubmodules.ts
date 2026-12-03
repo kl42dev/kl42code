@@ -6,7 +6,7 @@ import * as Path from "effect/Path";
 import { GitCommandError } from "@t3tools/contracts";
 
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
-import { gitConfigEnv } from "./VcsProcess.ts";
+import { gitConfigEnv } from "./GitProcess.ts";
 
 interface WorktreeSubmoduleGitOptions {
   readonly allowNonZeroExit?: boolean;
@@ -59,8 +59,10 @@ export const makeUpdateWorktreeSubmodules = Effect.fn("makeUpdateWorktreeSubmodu
     readonly sourceCwd: string;
     readonly recursive: boolean;
     readonly onSubmoduleLine?: ((line: string) => Effect.Effect<void>) | undefined;
+    readonly runMutation?: RunGit<void> | undefined;
   }) {
     const { worktreePath, onSubmoduleLine } = input;
+    const runMutation = input.runMutation ?? git.run;
     const skipped: string[] = [];
     const updateSubmodules = Effect.fn("GitVcsDriver.createWorktree.updateSubmodules")(function* (
       cwd: string,
@@ -189,7 +191,7 @@ export const makeUpdateWorktreeSubmodules = Effect.fn("makeUpdateWorktreeSubmodu
           ? yield* git.readGitCommonDir(input.sourceCwd).pipe(Effect.orElseSucceed(() => null))
           : referenceGitDir;
       // Registering URLs writes shared config; cloning and checkout do not.
-      yield* git.run(
+      yield* runMutation(
         "GitVcsDriver.createWorktree.initSubmodules",
         cwd,
         ["submodule", "init", "--", ...paths.map((module) => module.path)],
@@ -245,7 +247,7 @@ export const makeUpdateWorktreeSubmodules = Effect.fn("makeUpdateWorktreeSubmodu
             }
           }
           const update = (env: NodeJS.ProcessEnv) =>
-            git.run(
+            runMutation(
               "GitVcsDriver.createWorktree.updateSubmodules",
               cwd,
               [

@@ -75,6 +75,9 @@ export class GitWorkflowService extends Context.Service<
     /** The checkout's own HEAD file, inside a linked worktree's admin directory when there is one. */
     readonly headPath: (cwd: string) => Effect.Effect<string | null, never>;
     readonly pullCurrentBranch: (cwd: string) => Effect.Effect<VcsPullResult, GitCommandError>;
+    readonly pullCurrentBranchExplicit: (
+      cwd: string,
+    ) => Effect.Effect<VcsPullResult, GitCommandError>;
     readonly runStackedAction: (
       input: GitRunStackedActionInput,
       options?: GitManager.GitRunStackedActionOptions,
@@ -89,6 +92,10 @@ export class GitWorkflowService extends Context.Service<
       input: VcsListRefsInput,
     ) => Effect.Effect<VcsListRefsResult, GitCommandError>;
     readonly createWorktree: (
+      input: VcsCreateWorktreeInput,
+      options?: GitVcsDriver.CreateWorktreeOptions,
+    ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
+    readonly createWorktreeExplicit: (
       input: VcsCreateWorktreeInput,
       options?: GitVcsDriver.CreateWorktreeOptions,
     ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
@@ -125,11 +132,22 @@ export class GitWorkflowService extends Context.Service<
       { readonly commitSha: string; readonly remoteRefName: string } | null,
       GitCommandError
     >;
+    readonly fetchWorktreeBaseCommitExplicit: (input: {
+      readonly cwd: string;
+      readonly refName: string;
+      readonly remote?: GitVcsDriver.GitWorktreeBaseRemote;
+    }) => Effect.Effect<
+      { readonly commitSha: string; readonly remoteRefName: string } | null,
+      GitCommandError
+    >;
     readonly resolveDefaultBranchName: (
       cwd: string,
       remoteName: string,
     ) => Effect.Effect<string | null, GitCommandError>;
     readonly removeWorktree: (
+      input: VcsRemoveWorktreeInput,
+    ) => Effect.Effect<void, GitCommandError>;
+    readonly removeWorktreeExplicit: (
       input: VcsRemoveWorktreeInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly pruneWorktrees: (input: {
@@ -423,6 +441,13 @@ export const make = Effect.gen(function* () {
         Effect.andThen(git.pullCurrentBranch(cwd)),
       );
     }),
+    pullCurrentBranchExplicit: Effect.fn("GitWorkflowService.pullCurrentBranchExplicit")(
+      function (cwd) {
+        return ensureGitCommand("GitWorkflowService.pullCurrentBranch", cwd).pipe(
+          Effect.andThen(git.pullCurrentBranchExplicit(cwd)),
+        );
+      },
+    ),
     runStackedAction: Effect.fn("GitWorkflowService.runStackedAction")(function (input, options) {
       return ensureGit("GitWorkflowService.runStackedAction", input.cwd).pipe(
         Effect.flatMap((handle) =>
@@ -463,6 +488,13 @@ export const make = Effect.gen(function* () {
         Effect.andThen(gitManager.createWorktree(input, options)),
       );
     }),
+    createWorktreeExplicit: Effect.fn("GitWorkflowService.createWorktreeExplicit")(
+      function (input, options) {
+        return ensureGitCommand("GitWorkflowService.createWorktree", input.cwd).pipe(
+          Effect.andThen(gitManager.createWorktreeExplicit(input, options)),
+        );
+      },
+    ),
     listLocalBranchNames: Effect.fn("GitWorkflowService.listLocalBranchNames")(function (cwd) {
       return ensureGitCommand("GitWorkflowService.listLocalBranchNames", cwd).pipe(
         Effect.andThen(git.listLocalBranchNames(cwd)),
@@ -511,6 +543,13 @@ export const make = Effect.gen(function* () {
         );
       },
     ),
+    fetchWorktreeBaseCommitExplicit: Effect.fn(
+      "GitWorkflowService.fetchWorktreeBaseCommitExplicit",
+    )(function (input) {
+      return ensureGitCommand("GitWorkflowService.fetchWorktreeBaseCommit", input.cwd).pipe(
+        Effect.andThen(git.fetchWorktreeBaseCommitExplicit(input)),
+      );
+    }),
     resolveDefaultBranchName: Effect.fn("GitWorkflowService.resolveDefaultBranchName")(
       function (cwd, remoteName) {
         return ensureGitCommand("GitWorkflowService.resolveDefaultBranchName", cwd).pipe(
@@ -539,6 +578,29 @@ export const make = Effect.gen(function* () {
       }
       return yield* git.removeWorktree(input);
     }),
+    removeWorktreeExplicit: Effect.fn("GitWorkflowService.removeWorktreeExplicit")(
+      function* (input) {
+        yield* ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd);
+        if (!(yield* isT3CreatedWorktree(input.path, input.cwd))) {
+          return yield* new GitCommandError({
+            operation: "GitWorkflowService.removeWorktree",
+            command: "git worktree remove",
+            cwd: input.cwd,
+            detail: "T3 Code did not create this worktree, so it does not remove it.",
+          });
+        }
+        const nested = yield* nestedWorktrees(input.path, yield* git.listWorktreePaths(input.cwd));
+        if (nested.length > 0) {
+          return yield* new GitCommandError({
+            operation: "GitWorkflowService.removeWorktree",
+            command: "git worktree remove",
+            cwd: input.cwd,
+            detail: `Another worktree is inside this one (${nested[0]}). Remove or move it first.`,
+          });
+        }
+        return yield* git.removeWorktreeExplicit(input);
+      },
+    ),
     pruneWorktrees: Effect.fn("GitWorkflowService.pruneWorktrees")(function (input) {
       return ensureGitCommand("GitWorkflowService.pruneWorktrees", input.cwd).pipe(
         Effect.andThen(git.pruneWorktrees(input)),

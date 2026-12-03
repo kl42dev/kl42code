@@ -235,6 +235,12 @@ export class ThreadLaunchService extends Context.Service<
       ThreadLaunchResult,
       ThreadLaunchError | ThreadManagement.ThreadManagementProviderInstanceDisabledError
     >;
+    readonly launchExplicit: (
+      input: ThreadLaunchInput,
+    ) => Effect.Effect<
+      ThreadLaunchResult,
+      ThreadLaunchError | ThreadManagement.ThreadManagementProviderInstanceDisabledError
+    >;
     /** Check a new worktree's base ref and branch name before creation for early errors; launch otherwise accepts and reports these failures inside the thread. */
     readonly checkWorktreeBase: (
       input: Pick<ThreadLaunchInput, "projectId" | "workspaceStrategy"> & {
@@ -252,6 +258,13 @@ export class ThreadLaunchService extends Context.Service<
     /** True only when the project's folder is known not to be a Git repository. */
     readonly isNonGitProject: (projectId: ProjectId) => Effect.Effect<boolean>;
     readonly retryPreparation: (
+      input: ThreadLaunchPreparationInput,
+    ) => Effect.Effect<
+      Orchestrator.OrchestratorV2DispatchResult,
+      | Orchestrator.OrchestratorV2Error
+      | ThreadManagement.ThreadManagementProviderInstanceDisabledError
+    >;
+    readonly retryPreparationExplicit: (
       input: ThreadLaunchPreparationInput,
     ) => Effect.Effect<
       Orchestrator.OrchestratorV2DispatchResult,
@@ -544,6 +557,7 @@ const make = Effect.gen(function* () {
     input: PreparationInput,
     threadId: ThreadId,
     runId: RunId | null,
+    explicit: boolean,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError(mapError(input, "resolve-project", threadId)),
@@ -690,13 +704,16 @@ const make = Effect.gen(function* () {
         yield* setupTracker.stageStatus(threadId, "fetch", shouldFetch ? "running" : "skipped");
         let fetchedBase = false;
         if (remote !== null) {
-          const remoteBase = yield* git
-            .fetchWorktreeBaseCommit({
-              cwd: project.workspaceRoot,
-              refName: input.workspaceStrategy.baseRef,
-              remote,
-            })
-            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+          const fetchBaseInput = {
+            cwd: project.workspaceRoot,
+            refName: input.workspaceStrategy.baseRef,
+            remote,
+          };
+          const remoteBase = yield* (
+            explicit
+              ? git.fetchWorktreeBaseCommitExplicit(fetchBaseInput)
+              : git.fetchWorktreeBaseCommit(fetchBaseInput)
+          ).pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
           if (remoteBase !== null) {
             startRef = remoteBase.commitSha;
             baseRefName = `refs/remotes/${remoteBase.remoteRefName}`;
@@ -800,59 +817,89 @@ const make = Effect.gen(function* () {
         };
         const worktree =
           taskPlan === null
-            ? (yield* git
-                .createWorktree(
-                  {
-                    cwd: project.workspaceRoot,
-                    refName: startRef,
-                    newRefName: branch!,
-                    baseRefName,
-                    path: null,
-                  },
-                  { progress },
-                )
-                .pipe(
-                  Effect.catchIf(
-                    (error) => error.reason === "ref_not_found",
-                    (cause) =>
-                      Effect.fail(
-                        new ThreadLaunchBaseRefError({
-                          projectId: project.id,
-                          projectTitle: project.title,
-                          workspaceRoot: project.workspaceRoot,
-                          baseRef: requestedBaseRef,
-                          cause,
+            ? (yield* (
+                explicit
+                  ? git.createWorktreeExplicit(
+                      {
+                        cwd: project.workspaceRoot,
+                        refName: startRef,
+                        newRefName: branch!,
+                        baseRefName,
+                        path: null,
+                      },
+                      { progress },
+                    )
+                  : git.createWorktree(
+                      {
+                        cwd: project.workspaceRoot,
+                        refName: startRef,
+                        newRefName: branch!,
+                        baseRefName,
+                        path: null,
+                      },
+                      { progress },
+                    )
+              ).pipe(
+                Effect.catchIf(
+                  (error) => error.reason === "ref_not_found",
+                  (cause) =>
+                    Effect.fail(
+                      new ThreadLaunchBaseRefError({
+                        projectId: project.id,
+                        projectTitle: project.title,
+                        workspaceRoot: project.workspaceRoot,
+                        baseRef: requestedBaseRef,
+                        cause,
+                      }),
+                    ),
+                ),
+                Effect.mapError(mapError(input, "provision-worktree", threadId)),
+              )).worktree
+            : yield* (
+                explicit
+                  ? taskFolders.createExplicit({
+                      plan: taskPlan,
+                      branch: branch!,
+                      projectStart: { refName: startRef, baseRefName },
+                      baseBranch: input.workspaceStrategy.baseRef,
+                      startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
+                      projectProgress: progress,
+                      onClaimed: (taskFolder, claimedBranch) =>
+                        Effect.sync(() => {
+                          createdTaskFolder = taskFolder.root;
+                          createdWorktreePath = taskFolder.projectPath;
+                          createdBranch = claimedBranch;
                         }),
-                      ),
-                  ),
-                  Effect.mapError(mapError(input, "provision-worktree", threadId)),
-                )).worktree
-            : yield* taskFolders
-                .create({
-                  plan: taskPlan,
-                  branch: branch!,
-                  projectStart: { refName: startRef, baseRefName },
-                  baseBranch: input.workspaceStrategy.baseRef,
-                  startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
-                  projectProgress: progress,
-                  onClaimed: (taskFolder, claimedBranch) =>
-                    Effect.sync(() => {
-                      createdTaskFolder = taskFolder.root;
-                      createdWorktreePath = taskFolder.projectPath;
-                      createdBranch = claimedBranch;
-                    }),
-                  onRepository: ({ name, done, total }) =>
-                    setupTracker.stage(threadId, "checkout", {
-                      detail: `${name} (${done} of ${total})`,
-                    }),
-                })
-                .pipe(
-                  Effect.map((created) => ({
-                    path: created.taskFolder.projectPath,
-                    refName: created.branch,
-                  })),
-                  Effect.mapError(mapError(input, "provision-worktree", threadId)),
-                );
+                      onRepository: ({ name, done, total }) =>
+                        setupTracker.stage(threadId, "checkout", {
+                          detail: `${name} (${done} of ${total})`,
+                        }),
+                    })
+                  : taskFolders.create({
+                      plan: taskPlan,
+                      branch: branch!,
+                      projectStart: { refName: startRef, baseRefName },
+                      baseBranch: input.workspaceStrategy.baseRef,
+                      startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
+                      projectProgress: progress,
+                      onClaimed: (taskFolder, claimedBranch) =>
+                        Effect.sync(() => {
+                          createdTaskFolder = taskFolder.root;
+                          createdWorktreePath = taskFolder.projectPath;
+                          createdBranch = claimedBranch;
+                        }),
+                      onRepository: ({ name, done, total }) =>
+                        setupTracker.stage(threadId, "checkout", {
+                          detail: `${name} (${done} of ${total})`,
+                        }),
+                    })
+              ).pipe(
+                Effect.map((created) => ({
+                  path: created.taskFolder.projectPath,
+                  refName: created.branch,
+                })),
+                Effect.mapError(mapError(input, "provision-worktree", threadId)),
+              );
         worktreePath = worktree.path;
         branch = worktree.refName;
         createdWorktreePath = worktreePath;
@@ -1287,9 +1334,10 @@ const make = Effect.gen(function* () {
     input: PreparationInput,
     threadId: ThreadId,
     runId: RunId | null,
+    explicit: boolean,
   ) {
     const preparation = Effect.gen(function* () {
-      const prepare = prepareInBackground(input, threadId, runId);
+      const prepare = prepareInBackground(input, threadId, runId, explicit);
       if (
         runId === null ||
         (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)
@@ -1329,8 +1377,8 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
-    function* (request) {
+  const launchCore = Effect.fn("ThreadLaunchService.launch")(
+    function* (request: ThreadLaunchInput, explicit: boolean) {
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
@@ -1588,6 +1636,7 @@ const make = Effect.gen(function* () {
               { ...input, workspaceStrategy: preparationStrategy },
               threadId,
               runId,
+              explicit,
             );
           }).pipe(Effect.onError(() => releasePreparation(input.commandId)));
         }
@@ -1613,9 +1662,15 @@ const make = Effect.gen(function* () {
     Effect.uninterruptible,
   );
 
-  const prepareRun: ThreadLaunchService["Service"]["prepareRun"] = Effect.fn(
-    "ThreadLaunchService.prepareRun",
-  )(function* (input) {
+  const launch: ThreadLaunchService["Service"]["launch"] = (request) => launchCore(request, false);
+
+  const launchExplicit: ThreadLaunchService["Service"]["launchExplicit"] = (request) =>
+    launchCore(request, true);
+
+  const prepareRunCore = Effect.fn("ThreadLaunchService.prepareRun")(function* (
+    input: ThreadLaunchPreparationInput,
+    explicit: boolean,
+  ) {
     const scheduled = yield* Effect.gen(function* () {
       const { thread, runs } = yield* threads.getThreadRecords(input.threadId, ["runs"], {
         runIds: [input.runId],
@@ -1624,7 +1679,7 @@ const make = Effect.gen(function* () {
       const workspacePreparation = run?.workspacePreparation;
       if (run?.status !== "preparing" || workspacePreparation === undefined) return;
       if (!(yield* reservePreparation(input.commandId))) return;
-      yield* scheduleRunPreparation(input, thread, run, workspacePreparation).pipe(
+      yield* scheduleRunPreparation(input, thread, run, workspacePreparation, explicit).pipe(
         Effect.onError(() => releasePreparation(input.commandId)),
       );
     }).pipe(Effect.exit);
@@ -1639,24 +1694,36 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const retryPreparation: ThreadLaunchService["Service"]["retryPreparation"] = Effect.fn(
-    "ThreadLaunchService.retryPreparation",
-  )(function* (input) {
+  const prepareRun: ThreadLaunchService["Service"]["prepareRun"] = (input) =>
+    prepareRunCore(input, false);
+
+  const retryPreparationCore = Effect.fn("ThreadLaunchService.retryPreparation")(function* (
+    input: ThreadLaunchPreparationInput,
+    explicit: boolean,
+  ) {
     const dispatched = yield* threads.dispatch({
       type: "prepared-run.retry",
       commandId: input.commandId,
       threadId: input.threadId,
       runId: input.runId,
     });
-    yield* prepareRun(input);
+    yield* prepareRunCore(input, explicit);
     return dispatched;
   });
+
+  const retryPreparation: ThreadLaunchService["Service"]["retryPreparation"] = (input) =>
+    retryPreparationCore(input, false);
+
+  const retryPreparationExplicit: ThreadLaunchService["Service"]["retryPreparationExplicit"] = (
+    input,
+  ) => retryPreparationCore(input, true);
 
   const scheduleRunPreparation = Effect.fn("ThreadLaunchService.scheduleRunPreparation")(function* (
     input: ThreadLaunchPreparationInput,
     thread: OrchestrationV2ThreadProjection["thread"],
     run: OrchestrationV2ThreadProjection["runs"][number],
     workspacePreparation: ThreadLaunchWorkspaceStrategy,
+    explicit: boolean,
   ) {
     const { messages } = yield* threads.getThreadRecords(input.threadId, ["messages"], {
       messageIds: [run.userMessageId],
@@ -1694,14 +1761,17 @@ const make = Effect.gen(function* () {
       },
       input.threadId,
       run.id,
+      explicit,
     );
   });
 
   return ThreadLaunchService.of({
     launch,
+    launchExplicit,
     checkWorktreeBase,
     isNonGitProject,
     retryPreparation,
+    retryPreparationExplicit,
     prepareRun,
   });
 });

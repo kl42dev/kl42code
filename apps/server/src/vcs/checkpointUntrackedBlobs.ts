@@ -6,7 +6,7 @@ import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 
 import type * as VcsDriver from "./VcsDriver.ts";
-import * as VcsProcess from "./VcsProcess.ts";
+import * as GitProcess from "./GitProcess.ts";
 
 /** An untracked file's blob from the last capture, with everything that decided its content. */
 interface UntrackedBlob {
@@ -59,7 +59,7 @@ const MAX_WORKSPACES = 64;
 const STAT_BATCH = 512;
 const LIST_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
-const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
+const operation = GitProcess.CHECKPOINT_CAPTURE_OPERATION;
 
 const lstatAll = (root: string, paths: ReadonlyArray<string>) =>
   Effect.promise(async () => {

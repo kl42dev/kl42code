@@ -59,7 +59,7 @@ import { autoPullProjects } from "../serverRuntimeStartup.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import * as VcsProcess from "./VcsProcess.ts";
-import { gitConfigEnv } from "./VcsProcess.ts";
+import { gitConfigEnv } from "./GitProcess.ts";
 
 vi.mock("node:fs/promises", { spy: true });
 

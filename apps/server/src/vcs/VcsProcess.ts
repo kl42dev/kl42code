@@ -28,16 +28,10 @@ import {
   CHECKPOINT_CAPTURE_OPERATION,
   explicitBareRepositoryEnv,
   GIT_INDEX_LOCKED_DETAIL,
-  gitConfigEnv,
   unsetInheritedRepositoryEnv,
 } from "./GitProcess.ts";
 
-export {
-  CHECKPOINT_CAPTURE_OPERATION,
-  GIT_INDEX_LOCKED_DETAIL,
-  gitConfigEnv,
-  unsetInheritedRepositoryEnv,
-};
+export { CHECKPOINT_CAPTURE_OPERATION, GIT_INDEX_LOCKED_DETAIL };
 
 export interface VcsProcessInput {
   readonly operation: string;
