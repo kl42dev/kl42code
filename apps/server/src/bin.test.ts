@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
@@ -501,6 +502,31 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
         yield* Effect.promise(() =>
           build({
             ...packOptions,
+            plugins: [
+              ...packOptions.plugins,
+              {
+                name: "packed-test-trial-interruption",
+                load(id) {
+                  if (
+                    version === packageJson.version ||
+                    id !== path.join(import.meta.dirname, "bin.ts")
+                  )
+                    return;
+                  return `
+import { DatabaseSync } from "node:sqlite";
+const fixtureDatabase = process.env.T3_PACKED_TRIAL_DB;
+const fixtureUpdate = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT ?? "{}").update;
+if (process.argv[2] === "serve" && fixtureDatabase !== undefined &&
+    fixtureUpdate?.status === "pending" && fixtureUpdate.dbPath === fixtureDatabase) {
+  const db = new DatabaseSync(fixtureDatabase);
+  db.exec("CREATE TABLE packed_trial_canary (id INTEGER);");
+  db.close();
+  process.exit(29);
+}
+${NodeFS.readFileSync(id, "utf8")}`;
+                },
+              },
+            ],
             entry: [path.join(import.meta.dirname, "bin.ts")],
             outDir: path.join(root, "bootstrap"),
             deps: {
@@ -525,12 +551,14 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
       const targetVersion = "0.1.12";
       const candidateBinary = yield* pack(path.join(root, "candidate"), targetVersion);
 
-      for (const shape of ["plain", "linked", "sealed"] as const) {
+      for (const shape of ["plain", "linked", "sealed", "sealed-rollback"] as const) {
         yield* Effect.gen(function* () {
           const fixture = yield* acquireIsolatedHomeFixture(`t3-packed-legacy-${shape}-`, {
             createBaseDir: true,
           });
           const { baseDir, stateDir, fixtureRoot } = fixture;
+          const sealed = shape === "sealed" || shape === "sealed-rollback";
+          const rollback = shape === "sealed-rollback";
           const physicalStateDir = shape === "linked" ? path.join(fixtureRoot, "state") : stateDir;
           yield* fs.makeDirectory(physicalStateDir);
           if (shape === "linked") yield* fs.symlink(physicalStateDir, stateDir);
@@ -582,8 +610,9 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
             T3CODE_PORT: String(port),
             T3CODE_TAILSCALE_SERVE: "false",
             T3CODE_TELEMETRY_ENABLED: "false",
+            ...(rollback ? { T3_PACKED_TRIAL_DB: path.join(stateDir, "statev2.sqlite") } : {}),
           };
-          if (shape === "sealed") {
+          if (sealed) {
             const legacy = path.join(stateDir, "secrets");
             yield* fs.makeDirectory(legacy, { mode: 0o700 });
             yield* fs.writeFileString(path.join(legacy, "test.bin"), "packed fixture", {
@@ -691,7 +720,7 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
             expect(response.status).toBe(200);
             expect(yield* response.json).toMatchObject({ authenticated: false });
             expect(yield* fs.exists(secretStoreLockPath(physicalStateDir))).toBe(true);
-            if (shape === "sealed") {
+            if (sealed) {
               const issued = yield* runner.run({
                 command: runtime.entryPath,
                 args: [
@@ -733,11 +762,24 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
               );
               yield* requestPackedSelfUpdate(origin, issued.stdout.trim(), targetVersion);
               expect(yield* Effect.promise(() => Promise.race([outcome, failed]))).toBe(
-                "committed",
+                rollback ? "rolled-back" : "committed",
               );
-              expect(JSON.parse(yield* fs.readFileString(selectionPath)).activeVersion).toBe(
-                targetVersion,
-              );
+              const selection = JSON.parse(yield* fs.readFileString(selectionPath));
+              expect(selection.activeVersion).toBe(rollback ? version : targetVersion);
+              if (rollback) {
+                expect(selection.update.reason).toBe("candidate-exited:29");
+                using database = new NodeSqlite.DatabaseSync(
+                  path.join(stateDir, "statev2.sqlite"),
+                  {
+                    readOnly: true,
+                  },
+                );
+                expect(
+                  database
+                    .prepare("SELECT name FROM sqlite_schema WHERE name = 'packed_trial_canary'")
+                    .get(),
+                ).toBeUndefined();
+              }
               const current = sealedStoreBytes(baseDir);
               expect(current.size).toBe(original.size);
               expect([...original].every(([file, bytes]) => current.get(file)?.equals(bytes))).toBe(

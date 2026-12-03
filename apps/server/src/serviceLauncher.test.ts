@@ -1978,32 +1978,67 @@ if (context.update?.status === "pending") {
       }),
   );
 
-  it.effect("rolls back invalid trials with the startup environment", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-rollback-" });
-      const statePath = path.join(root, "runtime", "service-state.json");
-      const databasePath = path.join(root, "userdata", "state.sqlite");
-      const observationsPath = path.join(root, "environment-observations.jsonl");
-      const envPath = path.join(root, SERVICE_ENV_FILE);
-      yield* fs.writeFileString(envPath, "T3CODE_TEST_SERVICE_TOKEN=initial\n");
-      vi.stubEnv("T3CODE_HOME", root);
-      vi.stubEnv("T3CODE_TEST_SERVICE_TOKEN", "inherited");
-      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
-      yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
-      yield* fs.writeFileString(databasePath, "before trial");
-      const encodedDatabasePath = JSON.stringify(databasePath);
-      const childSource = `
-import { appendFileSync, writeFileSync } from "node:fs";
+  it.effect.each(["legacy", "sealed"] as const)(
+    "rolls back invalid trials on a %s home with the startup environment",
+    (layout) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-rollback-" });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const stateDir = path.join(root, "userdata");
+        const databasePath = path.join(
+          stateDir,
+          layout === "sealed" ? "statev2.sqlite" : "state.sqlite",
+        );
+        const observationsPath = path.join(root, "environment-observations.jsonl");
+        const trialMarker = path.join(root, "failed-trial");
+        const restoredProbe = path.join(root, "post-restore-proof");
+        const envPath = path.join(root, SERVICE_ENV_FILE);
+        yield* fs.writeFileString(envPath, "T3CODE_TEST_SERVICE_TOKEN=initial\n");
+        vi.stubEnv("T3CODE_HOME", root);
+        vi.stubEnv("T3CODE_TEST_SERVICE_TOKEN", "inherited");
+        yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        yield* fs.writeFileString(databasePath, "before trial");
+        if (layout === "sealed") {
+          yield* Effect.promise(async () => {
+            const lease = acquireLayoutLock(stateDir, {
+              mode: "exclusive",
+              busyTimeoutMs: 0,
+              createIfMissing: true,
+            });
+            try {
+              await runSecretStoreTransition({
+                baseDir: root,
+                stateDir,
+                command: "upgrade",
+                lease,
+              });
+            } finally {
+              lease.release();
+            }
+          });
+        }
+        const encodedDatabasePath = JSON.stringify(databasePath);
+        const childSource = `
+const { appendFileSync, writeFileSync, existsSync } = require("node:fs");
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 appendFileSync(${JSON.stringify(observationsPath)}, JSON.stringify({
   token: process.env.T3CODE_TEST_SERVICE_TOKEN,
   update: context.update?.status ?? "active",
+  ...(${layout === "sealed"} && context.update?.status === "rolled-back"
+    ? { restoredBeforeStart: existsSync(${JSON.stringify(restoredProbe)}) }
+    : {}),
 }) + "\\n");
 if (context.update?.status === "pending") {
+  writeFileSync(${encodedDatabasePath}, "trial writes");
+  writeFileSync(${JSON.stringify(trialMarker)}, "");
   process.send({ type: "prepared", updateId: "wrong-update" });
 } else if (context.update === undefined) {
+  process.on("message", (message) => {
+    if (message.type === "update-rejected") process.exit(41);
+  });
   writeFileSync(${JSON.stringify(envPath)}, "T3CODE_TEST_SERVICE_TOKEN=changed\\n");
   process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${encodedDatabasePath} });
   setInterval(() => {}, 1_000);
@@ -2011,61 +2046,84 @@ if (context.update?.status === "pending") {
   process.exit(0);
 }
 `;
-      for (const version of ["1.0.0", "1.1.0"]) {
-        yield* writeFakeRuntime(
-          fs,
-          path,
-          path.join(root, "runtime", "versions", version),
-          childSource,
+        for (const version of ["1.0.0", "1.1.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            childSource,
+            layout === "sealed"
+              ? `if (process.argv.includes("--live-database-path")) {
+  const { existsSync, readFileSync, writeFileSync } = require("node:fs");
+  const db = process.argv[process.argv.indexOf("--database-path") + 1];
+  if (${version === "1.0.0"} && db === ${JSON.stringify(NodeFS.realpathSync(databasePath))} &&
+    existsSync(${JSON.stringify(trialMarker)}) && readFileSync(db, "utf8") === "before trial")
+    writeFileSync(${JSON.stringify(restoredProbe)}, "");
+  console.log(JSON.stringify({
+    status: "ready",
+    version: ${JSON.stringify(version)},
+    launcherProtocol: ${SERVICE_LAUNCHER_PROTOCOL},
+    store: { layout: "stable-sealed", keyId: "11111111-1111-4111-8111-111111111111" },
+  }));
+  process.exit(0);
+}`
+              : "",
+            layout === "sealed" ? [1, 2] : undefined,
+          );
+        }
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+          }),
         );
-      }
-      yield* Effect.promise(() =>
-        writeServiceState(statePath, {
-          protocol: SERVICE_LAUNCHER_PROTOCOL,
-          activeVersion: "1.0.0",
-        }),
-      );
-      const unit = yield* fakeServiceUnit(fs, path, root, "0.9.0");
+        const unit = yield* fakeServiceUnit(fs, path, root, "0.9.0");
 
-      const launcher = new Launcher(
-        root,
-        yield* Effect.promise(() => readServiceState(statePath)),
-        {
-          serviceUnit: unit,
-          environment: yield* Effect.promise(() => readServiceEnvironment(root)),
-        },
-      );
-      yield* Effect.promise(() =>
-        launcher.run().then(
-          () => Promise.reject(new Error("launcher unexpectedly completed")),
-          () => Promise.resolve(),
-        ),
-      );
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+          {
+            serviceUnit: unit,
+            environment: yield* Effect.promise(() => readServiceEnvironment(root)),
+          },
+        );
+        yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+        yield* Effect.promise(() =>
+          launcher.run().then(
+            () => Promise.reject(new Error("launcher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
 
-      const state = yield* Effect.promise(() => readServiceState(statePath));
-      assert.equal(state.activeVersion, "1.0.0");
-      assert.equal(state.update?.status, "rolled-back");
-      assert.equal(
-        yield* fs.readFileString(unit.path),
-        renderBootServiceUnit(unitPlan(root, "1.0.0")),
-      );
-      assert.equal(unit.reloads, 1);
-      assert.equal(
-        state.update?.status === "rolled-back" ? state.update.reason : undefined,
-        "invalid-prepared",
-      );
-      const observations = (yield* fs.readFileString(observationsPath))
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line));
-      assert.deepEqual(observations, [
-        { token: "initial", update: "active" },
-        { token: "initial", update: "pending" },
-        { token: "initial", update: "rolled-back" },
-      ]);
-      assert.equal((yield* HostProcess.Environment).T3CODE_TEST_SERVICE_TOKEN, "inherited");
-      assert.equal(yield* fs.readFileString(envPath), "T3CODE_TEST_SERVICE_TOKEN=changed\n");
-    }),
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(state.activeVersion, "1.0.0");
+        assert.equal(state.update?.status, "rolled-back");
+        assert.equal(
+          yield* fs.readFileString(unit.path),
+          renderBootServiceUnit(unitPlan(root, "1.0.0")),
+        );
+        assert.equal(unit.reloads, 1);
+        assert.equal(
+          state.update?.status === "rolled-back" ? state.update.reason : undefined,
+          "invalid-prepared",
+        );
+        const observations = (yield* fs.readFileString(observationsPath))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        assert.deepEqual(observations, [
+          { token: "initial", update: "active" },
+          { token: "initial", update: "pending" },
+          {
+            token: "initial",
+            update: "rolled-back",
+            ...(layout === "sealed" ? { restoredBeforeStart: true } : {}),
+          },
+        ]);
+        assert.equal((yield* HostProcess.Environment).T3CODE_TEST_SERVICE_TOKEN, "inherited");
+        assert.equal(yield* fs.readFileString(envPath), "T3CODE_TEST_SERVICE_TOKEN=changed\n");
+        assert.equal(yield* fs.readFileString(databasePath), "before trial");
+      }),
   );
 
   it.effect.each(["file", "symlink", "dangling symlink"] as const)(

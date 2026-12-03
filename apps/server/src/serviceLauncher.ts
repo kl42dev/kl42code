@@ -2298,12 +2298,40 @@ export class Launcher {
           throw new PendingUpdateBlocked("rollback-copy-failed");
         }
         proof.assertAdmitted(imageIdentity, true);
+        const sealed = proof.facts.layout === "stable-sealed";
+        const priorStore = proof.fallback.store;
+        const fallback = sealed
+          ? await this.#probeRuntime(
+              pending.fromVersion,
+              proof.target.location.databasePath,
+              NodePath.join(this.#baseDir, "userdata"),
+              pending.id,
+              2,
+              pending.dbPath,
+            )
+          : proof.fallback;
+        const unchanged =
+          !sealed ||
+          (priorStore?.layout === "stable-sealed" &&
+            fallback.store?.layout === "stable-sealed" &&
+            fallback.store.keyId === priorStore.keyId);
         const facts: PendingUpdateFacts = {
           ...proof.facts,
           phase: "post-restore",
           stopped: this.#stopRequested,
           database: "regular",
-          fallback: await this.#recheckRuntime(proof.fallback),
+          ...(!unchanged
+            ? {
+                layout:
+                  fallback.store?.layout === "stable-sealed"
+                    ? "unproved"
+                    : (fallback.store?.layout ?? "unproved"),
+              }
+            : {}),
+          fallback:
+            sealed && (await this.#recheckRuntime(proof.fallback)) !== "ready"
+              ? "blocked"
+              : await this.#recheckRuntime(fallback),
         };
         return this.#executePendingDecision(
           pending,
@@ -2312,7 +2340,7 @@ export class Launcher {
             failure: options.failure ?? { status: "failed", reason: decision.reason },
           },
           decidePendingServiceUpdate(facts),
-          proof,
+          { ...proof, fallback },
           imageIdentity,
         );
       }
