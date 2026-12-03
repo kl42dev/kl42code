@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Inspect POSIX directory identity and modes in real-FS tests.
+import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -8,6 +10,7 @@ import {
   SkillOperationTargetIdentity,
 } from "@t3tools/contracts/skillOperations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -17,6 +20,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
@@ -25,6 +29,7 @@ import * as Tracer from "effect/Tracer";
 import * as ServerConfig from "../config.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as Journal from "./SkillOperationJournal.ts";
+import { openSkillTreeNative } from "./skillTreeNative.ts";
 
 const MiB = 1024 * 1024;
 const setup = Layer.provideMerge(
@@ -2382,5 +2387,203 @@ it.effect(
         if (locked) lockDb.exec("ROLLBACK;");
         lockDb.close();
       }
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "allocates identity-bound capture slots from a held undo-root descriptor and bounds them against the undo budget (R-82)",
+  () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (
+        (platform !== "darwin" && platform !== "linux") ||
+        (architecture !== "arm64" && architecture !== "x64")
+      ) {
+        return;
+      }
+      const { root, stateDir, use: open } = yield* fixture();
+      const openFds = new Set<number>();
+      let statFdCalls = 0;
+      const trackedLoad: typeof openSkillTreeNative = (p, a) => {
+        const lib = openSkillTreeNative(p, a);
+        return {
+          [Symbol.dispose]: () => lib[Symbol.dispose](),
+          native: {
+            ...lib.native,
+            openRoot: (absPath) => {
+              const fd = lib.native.openRoot(absPath);
+              openFds.add(fd);
+              return fd;
+            },
+            stat: (fd) => {
+              if (openFds.has(fd)) statFdCalls += 1;
+              return lib.native.stat(fd);
+            },
+            close: (fd) => {
+              openFds.delete(fd);
+              lib.native.close(fd);
+            },
+          },
+        };
+      };
+
+      yield* open(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const journal = yield* SkillOperationJournal;
+
+          // 1. Allocates undoRoot (0o700), reads identity from held descriptor, matches fixed grammar, closes fd on scope exit.
+          const firstScope = yield* Scope.make();
+          const slot = yield* journal.allocateCaptureSlot().pipe(Scope.provide(firstScope));
+          assert.strictEqual(slot.locator.directory.path, root);
+          assert.isTrue(Journal.isCaptureSlotFileName(slot.locator.fileName));
+          assert.match(slot.locator.fileName, /^\.staging-[a-f0-9]{32}\.bin$/u);
+          assert.strictEqual(slot.maxBytes, 16 * MiB);
+          assert.isAbove(statFdCalls, 0);
+          assert.strictEqual(openFds.size, 1);
+
+          const rootStat = NodeFS.lstatSync(root, { bigint: true });
+          assert.strictEqual(Number(rootStat.mode & 0o777n), 0o700);
+          assert.deepStrictEqual(slot.locator.directory.identity, {
+            dev: rootStat.dev,
+            ino: rootStat.ino,
+          });
+          assert.isTrue(Object.isFrozen(slot));
+          assert.isTrue(Object.isFrozen(slot.locator));
+
+          yield* Scope.close(firstScope, Exit.void);
+          assert.strictEqual(openFds.size, 0);
+
+          // 2. Validates bounds and transaction nesting.
+          assert.propertyVal(
+            yield* Effect.scoped(journal.allocateCaptureSlot({ maxBytes: 16 * MiB + 1 })).pipe(
+              Effect.flip,
+            ),
+            "reason",
+            "undo-capacity",
+          );
+          for (const bad of [0, -1, 1.5, Number.NaN]) {
+            assert.propertyVal(
+              yield* Effect.scoped(journal.allocateCaptureSlot({ maxBytes: bad })).pipe(
+                Effect.flip,
+              ),
+              "reason",
+              "invalid-plan",
+            );
+          }
+          assert.propertyVal(
+            yield* sql
+              .withTransaction(Effect.scoped(journal.allocateCaptureSlot()))
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // 3. Budget exhaustion: 16 * 16 MiB fills the 256 MiB quota; 17th slot and concurrent inline reserve refuse undo-capacity.
+          const scopes: Scope.Closeable[] = [];
+          try {
+            for (let i = 0; i < 16; i += 1) {
+              const s = yield* Scope.make();
+              scopes.push(s);
+              yield* journal.allocateCaptureSlot().pipe(Scope.provide(s));
+            }
+            assert.strictEqual(openFds.size, 16);
+            assert.propertyVal(
+              yield* Effect.scoped(journal.allocateCaptureSlot({ maxBytes: 1 })).pipe(Effect.flip),
+              "reason",
+              "undo-capacity",
+            );
+            assert.propertyVal(
+              yield* journal
+                .reserve({
+                  ...input("inline-blocked-by-slots", "/slot/blocked"),
+                  steps: [{ preimage: "b", postimage: "a", undo: new Uint8Array([1]) }],
+                })
+                .pipe(Effect.flip),
+              "reason",
+              "undo-capacity",
+            );
+
+            // Releasing one slot frees 16 MiB immediately.
+            yield* Scope.close(scopes.pop()!, Exit.void);
+            assert.strictEqual(openFds.size, 15);
+            const reopened = yield* Effect.scoped(journal.allocateCaptureSlot());
+            assert.isTrue(Journal.isCaptureSlotFileName(reopened.locator.fileName));
+          } finally {
+            for (const s of scopes) yield* Scope.close(s, Exit.void);
+          }
+          assert.strictEqual(openFds.size, 0);
+
+          // 4. Bounded permit cap (16 tiny slots) and pinned SQLite usage + in-flight slot combined quota.
+          const smallScopes: Scope.Closeable[] = [];
+          try {
+            for (let i = 0; i < 16; i += 1) {
+              const s = yield* Scope.make();
+              smallScopes.push(s);
+              yield* journal.allocateCaptureSlot({ maxBytes: 1024 }).pipe(Scope.provide(s));
+            }
+            assert.propertyVal(
+              yield* Effect.scoped(journal.allocateCaptureSlot({ maxBytes: 1024 })).pipe(
+                Effect.flip,
+              ),
+              "reason",
+              "undo-capacity",
+            );
+          } finally {
+            for (const s of smallScopes) yield* Scope.close(s, Exit.void);
+          }
+          assert.strictEqual(openFds.size, 0);
+
+          // Seed 248 MiB of pinned (pending) committed undo bytes across 16 valid rows (15 * 16 MiB + 8 MiB) ->
+          // 16 MiB slot refuses, 8 MiB slot succeeds, 2nd 1-byte slot refuses.
+          for (let i = 0; i < 16; i += 1) {
+            const bytes = i < 15 ? 16 * MiB : 8 * MiB;
+            const seededOpId = i.toString(16).padStart(32, "0");
+            yield* sql`
+              INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+                operation_kind, schema_version, status, precondition_digest, plan_json, preimage_ref,
+                reserved_bytes, created_at)
+              VALUES (${seededOpId}, 'fixture', ${`pinned-${i}`}, ${`/pinned/${i}`},
+                'update', 1, 'pending', ${"a".repeat(64)}, '{}', ${seededOpId},
+                ${bytes}, 1)
+            `;
+          }
+          assert.propertyVal(
+            yield* Effect.scoped(journal.allocateCaptureSlot()).pipe(Effect.flip),
+            "reason",
+            "undo-capacity",
+          );
+          const halfScope = yield* Scope.make();
+          try {
+            const halfSlot = yield* journal
+              .allocateCaptureSlot({ maxBytes: 8 * MiB })
+              .pipe(Scope.provide(halfScope));
+            assert.strictEqual(halfSlot.maxBytes, 8 * MiB);
+            assert.propertyVal(
+              yield* Effect.scoped(journal.allocateCaptureSlot({ maxBytes: 1 })).pipe(Effect.flip),
+              "reason",
+              "undo-capacity",
+            );
+          } finally {
+            yield* Scope.close(halfScope, Exit.void);
+          }
+          assert.strictEqual(openFds.size, 0);
+
+          // 5. Symlinked undoRoot is refused (O_NOFOLLOW on openRoot).
+          const outside = `${stateDir}/outside-undo`;
+          NodeFS.mkdirSync(outside, { mode: 0o700 });
+          NodeFS.rmSync(root, { recursive: true, force: true });
+          NodeFS.symlinkSync(outside, root);
+          assert.propertyVal(
+            yield* Effect.scoped(journal.allocateCaptureSlot({ maxBytes: 8 * MiB })).pipe(
+              Effect.flip,
+            ),
+            "reason",
+            "undo-unavailable",
+          );
+          assert.strictEqual(openFds.size, 0);
+        }).pipe(Effect.provideService(Journal.LoadSkillTreeNative, trackedLoad)),
+      );
     }).pipe(Effect.provide(setup)),
 );

@@ -13,6 +13,7 @@ import {
   type SkillOperationStatus,
   type SkillOperationStepState,
 } from "@t3tools/contracts/skillOperations";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqlite from "@t3tools/shared/nodeSqliteClient";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
@@ -24,15 +25,19 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as ServerConfig from "../config.ts";
+import { openSkillTreeNative, SkillTreeNativeError } from "./skillTreeNative.ts";
+import { sameIdentity } from "./skillTreeObservation.ts";
 
 const schemaVersion = 1;
 const undoBytesPerOperation = 16 * 1024 * 1024;
 const undoBytesTotal = 256 * 1024 * 1024;
+const maxInFlightCaptureSlots = 16;
 const finishedLimit = 100;
 const historyAgeMs = 30 * 24 * 60 * 60 * 1000;
 const planBytesLimit = 256 * 1024;
@@ -44,6 +49,17 @@ const receiptBytesLimit = 4096;
 const finishDetailsBytesLimit = 8192;
 const finishTargetLimit = 64;
 const strictSchema = { onExcessProperty: "error" } as const;
+
+const CAPTURE_SLOT_FILENAME_PATTERN = /^\.staging-[a-f0-9]{32}\.bin$/u;
+
+export function isCaptureSlotFileName(name: string): boolean {
+  return CAPTURE_SLOT_FILENAME_PATTERN.test(name);
+}
+
+export const LoadSkillTreeNative = Context.Reference<typeof openSkillTreeNative>(
+  "t3/skills/SkillOperationJournal/LoadSkillTreeNative",
+  { defaultValue: () => openSkillTreeNative },
+);
 
 const { Struct, Literal, Literals, NullOr, optionalKey } = Schema;
 const pattern = (re: RegExp) => Schema.String.check(Schema.isPattern(re));
@@ -101,10 +117,33 @@ export type SkillFinishDetails = typeof SkillFinishDetailsSchema.Type;
 
 const preparedReceiptTag: unique symbol = Symbol("PreparedStepReceipt");
 const preparedFinishDetailsTag: unique symbol = Symbol("PreparedFinishDetails");
+const captureSlotTag: unique symbol = Symbol("SkillOperationCaptureSlot");
 /** @public Consumed by S2-C when the executor lands. */
 export type PreparedStepReceipt = { readonly [preparedReceiptTag]: string };
 /** @public Consumed by S2-C when the executor lands. */
 export type PreparedFinishDetails = { readonly [preparedFinishDetailsTag]: string };
+
+export type SkillOperationDirectoryIdentity = {
+  readonly dev: bigint;
+  readonly ino: bigint;
+};
+
+export type SkillOperationCaptureSlotLocator = {
+  readonly directory: {
+    readonly path: string;
+    readonly identity: SkillOperationDirectoryIdentity;
+  };
+  readonly fileName: string;
+};
+
+export interface SkillOperationCaptureSlot {
+  readonly [captureSlotTag]: string;
+  readonly locator: SkillOperationCaptureSlotLocator;
+  readonly maxBytes: number;
+  readonly recordCaptured: (
+    identity: SkillOperationDirectoryIdentity,
+  ) => Effect.Effect<void, SkillOperationJournalRefused>;
+}
 
 const StoredPreimage = Schema.fromJsonString(
   Struct({
@@ -329,6 +368,214 @@ const make = Effect.gen(function* () {
   const directoryFor = (opId: SkillOperationId) => path.join(undoRoot, opId);
   const fileFor = (opId: SkillOperationId, ordinal: number) =>
     path.join(directoryFor(opId), `${ordinal}.bin`);
+
+  type HeldUndoRoot = {
+    readonly library: ReturnType<typeof openSkillTreeNative>;
+    readonly rootFd: number;
+  };
+  type CaptureSlotState = {
+    readonly id: string;
+    readonly fileName: string;
+    readonly rootIdentity: SkillOperationDirectoryIdentity;
+    readonly maxBytes: number;
+    readonly locator: SkillOperationCaptureSlotLocator;
+    status: "allocated" | "adopting" | "adopted" | "aborted";
+    knownIdentity: SkillOperationDirectoryIdentity | null;
+    fileMayRemain: boolean;
+    held: HeldUndoRoot | null;
+  };
+  const activeCaptureSlots = new Map<string, CaptureSlotState>();
+  let inFlightCaptureBytes = 0;
+
+  const releaseCaptureSlotBudget = (slotState: CaptureSlotState): void => {
+    if (activeCaptureSlots.delete(slotState.id)) {
+      inFlightCaptureBytes -= slotState.maxBytes;
+    }
+  };
+
+  const closeHeldUndoRoot = (slotState: CaptureSlotState): void => {
+    const held = slotState.held;
+    if (held === null) {
+      return;
+    }
+    slotState.held = null;
+    try {
+      held.library.native.close(held.rootFd);
+    } catch {
+      // Preserve primary outcome if closing the held directory descriptor fails.
+    }
+    try {
+      held.library[Symbol.dispose]();
+    } catch {
+      // Ignore native library release errors during cleanup.
+    }
+  };
+
+  const openHeldUndoRoot = Effect.fnUntraced(function* () {
+    const platform = yield* HostProcess.Platform;
+    const architecture = yield* HostProcess.Architecture;
+    const loadNative = yield* LoadSkillTreeNative;
+    return yield* Effect.try({
+      try: () => {
+        const library = loadNative(platform, architecture);
+        try {
+          const rootFd = library.native.openRoot(undoRoot);
+          try {
+            const rootStat = library.native.stat(rootFd);
+            if (rootStat.kind !== "directory") {
+              throw new SkillTreeNativeError({ call: "fstat", reason: "changed" });
+            }
+            const rootIdentity = Object.freeze({ dev: rootStat.dev, ino: rootStat.ino });
+            return { held: { library, rootFd } satisfies HeldUndoRoot, rootIdentity };
+          } catch (caught) {
+            try {
+              library.native.close(rootFd);
+            } catch {
+              // Ignore secondary close error.
+            }
+            throw caught;
+          }
+        } catch (caught) {
+          try {
+            library[Symbol.dispose]();
+          } catch {
+            // Ignore secondary dispose error.
+          }
+          throw caught;
+        }
+      },
+      catch: (cause) => refuse("undo-unavailable", cause),
+    });
+  });
+
+  const makeCaptureSlotHandle = (slotState: CaptureSlotState): SkillOperationCaptureSlot =>
+    Object.freeze({
+      [captureSlotTag]: slotState.id,
+      locator: slotState.locator,
+      maxBytes: slotState.maxBytes,
+      recordCaptured: Effect.fn("SkillOperationJournal.recordCaptured")(function* (
+        identity: SkillOperationDirectoryIdentity,
+      ) {
+        if (slotState.status !== "allocated") {
+          return yield* refuse("invalid-transition");
+        }
+        if (
+          typeof identity.dev !== "bigint" ||
+          typeof identity.ino !== "bigint" ||
+          identity.dev !== slotState.rootIdentity.dev
+        ) {
+          return yield* refuse("undo-unavailable");
+        }
+        if (slotState.knownIdentity !== null) {
+          if (sameIdentity(slotState.knownIdentity, identity)) {
+            return;
+          }
+          return yield* refuse("invalid-transition");
+        }
+        slotState.knownIdentity = Object.freeze({ dev: identity.dev, ino: identity.ino });
+        slotState.fileMayRemain = false;
+      }),
+    });
+
+  const allocateCaptureSlot = Effect.fn("SkillOperationJournal.allocateCaptureSlot")(
+    function* (options?: {
+      readonly maxBytes?: number;
+    }): Effect.fn.Return<SkillOperationCaptureSlot, Failure, Scope.Scope> {
+      const acquireSlot = Effect.gen(function* () {
+        yield* requireStandalone();
+        const maxBytes = options?.maxBytes ?? undoBytesPerOperation;
+        if (!Number.isInteger(maxBytes) || maxBytes < 1) {
+          return yield* refuse("invalid-plan");
+        }
+        if (maxBytes > undoBytesPerOperation) {
+          return yield* refuse("undo-capacity");
+        }
+        return yield* reservations.withPermit(
+          Effect.gen(function* () {
+            if (
+              activeCaptureSlots.size >= maxInFlightCaptureSlots ||
+              inFlightCaptureBytes + maxBytes > undoBytesTotal
+            ) {
+              return yield* refuse("undo-capacity");
+            }
+            const now = yield* Clock.currentTimeMillis;
+            yield* snapshot(evictionPlan(now, inFlightCaptureBytes + maxBytes));
+            yield* fs
+              .makeDirectory(undoRoot, { recursive: true, mode: 0o700 })
+              .pipe(Effect.mapError(undoError));
+            const { held, rootIdentity } = yield* openHeldUndoRoot();
+            const slotId = NodeCrypto.randomBytes(16).toString("hex");
+            const fileName = `.staging-${slotId}.bin`;
+            const occupied = yield* Effect.try({
+              try: () => held.library.native.statAt(held.rootFd, fileName) !== null,
+              catch: (cause) => refuse("undo-unavailable", cause),
+            }).pipe(
+              Effect.onError(() =>
+                Effect.sync(() => {
+                  try {
+                    held.library.native.close(held.rootFd);
+                  } catch {
+                    // Ignore secondary close error.
+                  }
+                  try {
+                    held.library[Symbol.dispose]();
+                  } catch {
+                    // Ignore secondary dispose error.
+                  }
+                }),
+              ),
+            );
+            if (occupied) {
+              try {
+                held.library.native.close(held.rootFd);
+              } catch {
+                // Ignore secondary close error.
+              }
+              try {
+                held.library[Symbol.dispose]();
+              } catch {
+                // Ignore secondary dispose error.
+              }
+              return yield* refuse("undo-unavailable");
+            }
+            const locator: SkillOperationCaptureSlotLocator = Object.freeze({
+              directory: Object.freeze({
+                path: undoRoot,
+                identity: rootIdentity,
+              }),
+              fileName,
+            });
+            const slotState: CaptureSlotState = {
+              id: slotId,
+              fileName,
+              rootIdentity,
+              maxBytes,
+              locator,
+              status: "allocated",
+              knownIdentity: null,
+              fileMayRemain: true,
+              held,
+            };
+            activeCaptureSlots.set(slotId, slotState);
+            inFlightCaptureBytes += maxBytes;
+            return slotState;
+          }),
+        );
+      });
+
+      const slotState = yield* Effect.acquireRelease(acquireSlot, (state) =>
+        Effect.sync(() => {
+          if (state.status !== "allocated") {
+            return;
+          }
+          closeHeldUndoRoot(state);
+          releaseCaptureSlotBudget(state);
+          state.status = "aborted";
+        }),
+      );
+      return makeCaptureSlotHandle(slotState);
+    },
+  );
   const activeStatus = sql`status IN ('pending', 'repair-required')`;
   const evictableStatus = sql`status IN ('applied', 'conflict', 'partial', 'retired')`;
   const historyColumns = sql`
@@ -647,7 +894,9 @@ const make = Effect.gen(function* () {
     );
     if (reservedBytes > undoBytesPerOperation) return yield* refuse("undo-capacity");
     const now = yield* Clock.currentTimeMillis;
-    const precheck = yield* snapshot(checkReservation(input, admission, now, reservedBytes));
+    const precheck = yield* snapshot(
+      checkReservation(input, admission, now, reservedBytes + inFlightCaptureBytes),
+    );
     if (precheck.kind === "existing-raw") return yield* decodeExisting(precheck);
 
     const opId = SkillOperationId.make(NodeCrypto.randomBytes(16).toString("hex"));
@@ -712,7 +961,12 @@ const make = Effect.gen(function* () {
     let committed = false;
     const commit = durable(
       Effect.gen(function* () {
-        const checked = yield* checkReservation(input, admission, now, reservedBytes);
+        const checked = yield* checkReservation(
+          input,
+          admission,
+          now,
+          reservedBytes + inFlightCaptureBytes,
+        );
         if (checked.kind === "existing-raw") return checked;
         yield* sql.afterCommit(
           Effect.sync(() => {
@@ -1048,6 +1302,7 @@ const make = Effect.gen(function* () {
   });
 
   return {
+    allocateCaptureSlot,
     reserve,
     findByRequest,
     findById,
