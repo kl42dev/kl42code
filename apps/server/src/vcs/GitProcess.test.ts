@@ -456,6 +456,7 @@ describe("GitProcess", () => {
 
         const reused = yield* GitProcess.resolveOrMake.pipe(
           Effect.provideService(GitProcess.GitProcess, constructed),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         );
         expect(reused).toBe(constructed);
       }),

@@ -28,9 +28,9 @@ import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
-import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
@@ -39,9 +39,9 @@ import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
 import { isScratchFolderRoot } from "./scratchFolderRoot.ts";
 
-const layerGitWorkflow = (vcsProcess?: Layer.Layer<VcsProcess.VcsProcess>) =>
+const layerGitWorkflow = (gitProcess?: Layer.Layer<GitProcess.GitProcess>) =>
   GitWorkflow.layer.pipe(
-    Layer.provide(VcsDriverRegistry.layer.pipe(Layer.provide(vcsProcess ?? VcsProcess.layer))),
+    Layer.provide(VcsDriverRegistry.layer.pipe(Layer.provide(gitProcess ?? GitProcess.layer))),
     Layer.provide(Layer.mock(GitManager.GitManager)({})),
   );
 
@@ -59,10 +59,10 @@ const layerEnrichment = ProjectEnrichmentService.layer.pipe(
   ),
 );
 
-const layerRealGit = GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer));
+const layerRealGit = GitVcsDriver.layer.pipe(Layer.provide(GitProcess.layer));
 
 interface HarnessOptions {
-  readonly vcsProcess?: Layer.Layer<VcsProcess.VcsProcess>;
+  readonly gitProcess?: Layer.Layer<GitProcess.GitProcess>;
   readonly git?: typeof layerRealGit;
   readonly projects?: (
     real: ProjectService.ProjectService["Service"],
@@ -82,7 +82,7 @@ const layer = (baseDir: string, options?: HarnessOptions) =>
     Layer.provideMerge(RuntimeLayer.layerProjectService),
     Layer.provideMerge(layerEnrichment),
     Layer.provideMerge(WorkspacePaths.layer),
-    Layer.provideMerge(layerGitWorkflow(options?.vcsProcess)),
+    Layer.provideMerge(layerGitWorkflow(options?.gitProcess)),
     Layer.provideMerge(options?.git ?? layerRealGit),
     Layer.provideMerge(SqlitePersistence.layerMemory),
     Layer.provideMerge(ServerSettings.layerTest()),
@@ -163,18 +163,18 @@ it.effect("offers a Scratch folder when Git is not installed", () =>
         assert.equal(yield* requireRoot, path.resolve(baseDir, "scratch"));
       }),
     {
-      vcsProcess: Layer.succeed(VcsProcess.VcsProcess, {
+      gitProcess: Layer.mock(GitProcess.GitProcess)({
         run: (input) =>
           Effect.fail(
             new VcsProcessSpawnError({
               operation: input.operation,
-              command: input.command,
+              command: "git",
               cwd: input.cwd,
               cause: PlatformError.systemError({
                 _tag: "NotFound",
                 module: "ChildProcess",
                 method: "spawn",
-                syscall: `spawn ${input.command}`,
+                syscall: "spawn git",
               }),
             }),
           ),
@@ -193,11 +193,12 @@ it.effect("offers the Scratch folder once a Git check that timed out is asked ag
         assert.equal(yield* requireRoot, path.resolve(baseDir, "scratch"));
       }),
     {
-      vcsProcess: Layer.effect(
-        VcsProcess.VcsProcess,
-        Effect.map(VcsProcess.make, (real) => {
+      gitProcess: Layer.effect(
+        GitProcess.GitProcess,
+        Effect.map(GitProcess.make(), (real) => {
           let timedOut = false;
-          return VcsProcess.VcsProcess.of({
+          return GitProcess.GitProcess.of({
+            ...real,
             run: (input) =>
               Effect.suspend(() => {
                 if (timedOut) return real.run(input);
@@ -205,7 +206,7 @@ it.effect("offers the Scratch folder once a Git check that timed out is asked ag
                 return Effect.fail(
                   new VcsProcessTimeoutError({
                     operation: input.operation,
-                    command: input.command,
+                    command: "git",
                     cwd: input.cwd,
                     timeoutMs: 5_000,
                   }),
@@ -213,10 +214,7 @@ it.effect("offers the Scratch folder once a Git check that timed out is asked ag
               }),
           });
         }),
-      ).pipe(
-        Layer.provide(ProcessRunner.layer),
-        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      ),
+      ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     },
   ),
 );
