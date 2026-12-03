@@ -146,6 +146,13 @@ const table: Record<RecoveryPhase, ReadonlyArray<Row>> = {
   ],
 };
 
+export function localKeyRefusal(entry: ObservedEntry | undefined, required: boolean) {
+  if (entry === undefined || entry.kind === "absent") return required ? "key_missing" : undefined;
+  if (entry.kind !== "file" || entry.digest !== "verified") return "key_unavailable";
+  if (entry.identity !== "verified") return "key_mismatch";
+  return undefined;
+}
+
 export function decideSecretStoreRecovery(
   phase: RecoveryPhase,
   disk: RecoveryDisk,
@@ -174,14 +181,9 @@ export function decideSecretStoreRecovery(
   if (disk.keyTemp !== undefined && (!legacyPhase || disk.keyTemp === "foreign")) {
     return { refuse: "unexpected_key_temp" };
   }
-  if (disk.key !== undefined || (!legacyPhase && disk.depth !== "layout")) {
-    const keyKind = disk.key?.kind ?? "absent";
-    if (keyKind === "absent" && !legacyPhase) return { refuse: "key_missing" };
-    if (keyKind !== "absent") {
-      if (keyKind !== "file" || disk.key?.digest !== "verified")
-        return { refuse: "key_unavailable" };
-      if (disk.key.identity !== "verified") return { refuse: "key_mismatch" };
-    }
+  if (!legacyPhase && (disk.key !== undefined || disk.depth !== "layout")) {
+    const reason = localKeyRefusal(disk.key, true);
+    if (reason !== undefined) return { refuse: reason };
   }
 
   if (

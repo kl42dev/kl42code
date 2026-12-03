@@ -80,8 +80,8 @@ const layoutImages = [
     "unexpected_key_temp",
     "unexpected_key_temp",
   ],
-  ["E: wide key directory on legacy", "admitted", "admitted", "key_unavailable", "key_unavailable"],
-  ["E2: corrupt key on legacy", "admitted", "admitted", "key_unavailable", "key_unavailable"],
+  ["E: wide key directory on legacy", "admitted", "admitted", "legacy", "legacy"],
+  ["E2: corrupt key on legacy", "admitted", "admitted", "legacy", "legacy"],
   [
     "F: group-writable legacy store",
     "unexpected_layout",

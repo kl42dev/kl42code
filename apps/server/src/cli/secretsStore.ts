@@ -20,6 +20,7 @@ import {
   openSecretStoreHome,
   SecretStoreDiskError,
 } from "../auth/secretStoreFiles.ts";
+import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { proveSecretStoreRollback } from "../cloud/secretStoreRollback.ts";
 import { isExactServiceVersion } from "../cloud/serviceProtocol.ts";
@@ -47,12 +48,13 @@ export const renderSecretStoreStatus = Effect.fn("cli.secretsStore.renderStatus"
     readonly action: string | { readonly refuse: string };
     readonly keyId?: string | undefined;
     readonly recordTemp?: "owned";
+    readonly upgradeRefusal?: string | undefined;
   },
   baseDir: string,
 ) {
   const platform = yield* HostProcess.Platform;
   const argument = hostShellWord(platform, baseDir);
-  const { keyId, phase, action, recordTemp } = result;
+  const { keyId, phase, action, recordTemp, upgradeRefusal } = result;
   const layout = phase.startsWith("upgrade_")
     ? "legacy (V1) to sealed (V2)"
     : phase.startsWith("downgrade_")
@@ -73,7 +75,7 @@ export const renderSecretStoreStatus = Effect.fn("cli.secretsStore.renderStatus"
         ? `Run \`t3 backup recover --base-dir ${argument}\` with a compatible build.`
         : `Keep the server stopped. Use a matching disk and key backup to resolve ${action.refuse}, then run \`t3 secrets-store recover --base-dir ${argument}\`.`;
   yield* Console.log(
-    `Secret store: ${layout}. Phase: ${phase}.${keyId === undefined ? "" : ` Key ID: ${keyId}.`}\n${next}`,
+    `Secret store: ${layout}. Phase: ${phase}.${keyId === undefined ? "" : ` Key ID: ${keyId}.`}\n${next}${upgradeRefusal === undefined ? "" : `\nUpgrade is blocked (${upgradeRefusal}).`}`,
   );
 });
 
@@ -120,6 +122,11 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     const absent = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
     if (typeof absent.action === "object") return yield* fail(absent.action.refuse, statusCommand);
     if (absent.phase === "absent" && absent.action === "legacy") return absent;
+  }
+  if (operation === "upgrade" && classifySecretStoreLayout(paths.stateDir).status === "legacy") {
+    const status = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
+    if (status.upgradeRefusal !== undefined)
+      return yield* fail(status.upgradeRefusal, statusCommand);
   }
 
   const runner = yield* ProcessRunner.ProcessRunner;
@@ -213,6 +220,8 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
   }
   if (operation === "upgrade") {
     const current = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
+    if (current.upgradeRefusal !== undefined)
+      return yield* fail(current.upgradeRefusal, statusCommand);
     if (current.action === "legacy") {
       const { cleanLegacySecretsDirectory } = yield* Effect.promise(
         () => import("../secrets/SecretRequests.ts"),

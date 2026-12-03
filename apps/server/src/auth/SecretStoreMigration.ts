@@ -59,6 +59,7 @@ import {
 } from "./secretStoreLayout.ts";
 import {
   decideSecretStoreRecovery,
+  localKeyRefusal,
   type ObservedEntry,
   type RecoveryAction,
   type RecoveryDisk,
@@ -726,11 +727,16 @@ export async function statusSecretStore(paths: MigrationPaths) {
               key: local.entry,
               ...(local.temp === undefined ? {} : { keyTemp: local.temp }),
             };
-      return { phase: "absent", action: decideSecretStoreRecovery("absent", disk) };
+      const action = decideSecretStoreRecovery("absent", disk);
+      return {
+        phase: "absent",
+        action,
+        upgradeRefusal: action === "legacy" ? localKeyRefusal(disk.key, false) : undefined,
+      };
     }
     using home = withHome(paths);
     using scope = new DisposableStack();
-    const { phase, action, keyId, journal, recordTemp } = await observe(home, scope);
+    const { phase, action, key, keyId, journal, recordTemp } = await observe(home, scope);
     const previousBuild =
       journal !== undefined && "previousBuild" in journal ? journal.previousBuild : undefined;
     return {
@@ -738,10 +744,15 @@ export async function statusSecretStore(paths: MigrationPaths) {
       action,
       keyId,
       previousBuild,
+      upgradeRefusal: action === "legacy" ? localKeyRefusal(key?.entry, false) : undefined,
       ...(recordTemp === undefined ? {} : { recordTemp }),
     };
   } catch (cause) {
-    return { phase: "unavailable", action: { refuse: diskReason(cause) } } as const;
+    return {
+      phase: "unavailable",
+      action: { refuse: diskReason(cause) },
+      upgradeRefusal: undefined,
+    } as const;
   }
 }
 
@@ -875,6 +886,10 @@ async function beginTransition(
   const { state } = home;
   using scope = new DisposableStack();
   const upgrading = direction === "upgrade";
+  if (upgrading) {
+    const reason = localKeyRefusal(observed.key?.entry, false);
+    if (reason !== undefined) throw new SecretStoreTransitionError(reason);
+  }
   const key = observed.key?.key ?? scope.use(createLocalKey(home, fault));
   const source = upgrading
     ? (observed.legacy ?? scope.use(state.directory(LEGACY_SECRETS_DIRNAME, "trusted", true))!)

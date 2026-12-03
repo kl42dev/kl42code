@@ -55,6 +55,42 @@ const interruptTransition = (
     }
   });
 
+it.effect.each(["wide key directory", "corrupt live key"] as const)(
+  "legacy status names the upgrade refusal for %s without writing",
+  (kind) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-legacy-key-refusal-", {
+        createStateDir: true,
+      });
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const keys = path.join(fixture.baseDir, "private-keys");
+      yield* fs.makeDirectory(keys, { mode: kind === "wide key directory" ? 0o755 : 0o700 });
+      if (kind === "corrupt live key") {
+        yield* fs.writeFileString(path.join(keys, "server-secret-store-key.v1"), "invalid", {
+          mode: 0o600,
+        });
+      }
+      const before = (yield* fs.readDirectory(fixture.baseDir, { recursive: true })).toSorted();
+      const output: string[] = [];
+      const { run } = fixtureCli(fixture);
+      yield* run("status").pipe(
+        Effect.provideService(Console.Console, {
+          ...console,
+          log: (line) => output.push(String(line)),
+        }),
+      );
+      expect.soft(output.join("\n")).toContain("Secret store: legacy (V1).");
+      expect.soft(output.join("\n")).toContain("No recovery is needed.");
+      expect.soft(output.join("\n")).toContain("Upgrade is blocked (key_unavailable).");
+      const error = yield* Effect.flip(run("upgrade"));
+      expect(error.message).toContain("(key_unavailable)");
+      expect((yield* fs.readDirectory(fixture.baseDir, { recursive: true })).toSorted()).toEqual(
+        before,
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
 it.effect("a missing pinned rollback refuses an upgrade without creating userdata", () =>
   Effect.gen(function* () {
     const fixture = yield* acquireIsolatedHomeFixture("t3-no-rollback-build-", {
