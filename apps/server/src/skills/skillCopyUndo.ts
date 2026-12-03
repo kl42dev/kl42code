@@ -44,6 +44,7 @@ import {
 } from "./skillCopy.ts";
 import {
   COPY_REFUSAL_GUIDANCE,
+  copyObservationLimitRefusal,
   decideCopyUndoPlan,
   isCopySummaryOverArchiveCap,
   type CopyUndoMode,
@@ -87,7 +88,11 @@ import {
   SKILL_TREE_ARCHIVE_HEADER_BYTES,
   SKILL_TREE_ARCHIVE_MAX_BYTES,
 } from "./skillTreeArchive.ts";
-import { sameIdentity, type SkillTreeSummary } from "./skillTreeObservation.ts";
+import {
+  isSkillTreeObservationError,
+  sameIdentity,
+  type SkillTreeSummary,
+} from "./skillTreeObservation.ts";
 
 const CopyUndoInstallReviewMetadataSchema = Schema.Struct({
   copyReviewVersion: Schema.Literal(1),
@@ -172,6 +177,7 @@ export type CopyUndoRefusalReason =
   | "unsupported-platform"
   | "already-undone"
   | "undo-unavailable"
+  | "preimage-too-large"
   | "target-occupied"
   | "target-conflict"
   | "physical-conflict"
@@ -598,13 +604,15 @@ const proveAppliedAfterImageForPresentUndo = Effect.fn(
 
   const observedResult = yield* Effect.result(deps.worker.observe(proved));
   if (Result.isFailure(observedResult)) {
-    return {
-      ok: false,
-      reason:
-        observedResult.failure.reason === "unsupported"
-          ? "unsupported-platform"
-          : "placement-unavailable",
-    };
+    const failure = observedResult.failure;
+    if (failure.reason === "unsupported") {
+      return { ok: false, reason: "unsupported-platform" };
+    }
+    if (isSkillTreeObservationError(failure.cause) && failure.cause.reason === "limit") {
+      const limitRefusal = copyObservationLimitRefusal(failure.cause.limitKind);
+      return { ok: false, reason: limitRefusal.reason, guidance: limitRefusal.guidance };
+    }
+    return { ok: false, reason: "placement-unavailable" };
   }
   const observed = observedResult.success;
   const requireRawMatchesInstalled =

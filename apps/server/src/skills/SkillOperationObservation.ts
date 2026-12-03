@@ -22,6 +22,7 @@ export class SkillOperationExecutorError extends Schema.TaggedError<
     "busy",
     "placement-unavailable",
     "preimage-too-large",
+    "limit",
     "not-reproducible",
     "review-invalid",
     "review-expired",

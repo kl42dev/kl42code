@@ -5,6 +5,7 @@ import {
   SKILL_TREE_ARCHIVE_MAX_BYTES,
   SKILL_TREE_ARCHIVE_RECORD_HEADER_BYTES,
 } from "./skillTreeArchive.ts";
+import type { SkillTreeObservationLimitKind } from "./skillTreeObservation.ts";
 
 export type CopyTreeClassification = "unchanged" | "edited" | "replaced" | "absent" | "not-ours";
 
@@ -501,4 +502,56 @@ export function isCopySummaryOverArchiveCap(
   maxBytes: number = SKILL_TREE_ARCHIVE_MAX_BYTES,
 ): boolean {
   return minimumCopyArchiveBytes(summary) > maxBytes;
+}
+
+export function copyObservationLimitRefusal(limitKind?: SkillTreeObservationLimitKind): {
+  readonly reason: "preimage-too-large" | "limit";
+  readonly guidance: string;
+} {
+  if (limitKind === "file-bytes") {
+    return {
+      reason: "preimage-too-large",
+      guidance:
+        "A file in this skill directory exceeds the 8 MiB per-file limit and cannot be safely captured before replacement or removal. Move large files out or update the directory manually.",
+    };
+  }
+  if (limitKind === "total-bytes") {
+    return {
+      reason: "preimage-too-large",
+      guidance:
+        "The current skill directory exceeds the 32 MiB tree byte limit (and 16 MiB Undo archive limit) and cannot be safely captured before replacement or removal. Move large files out or update the directory manually.",
+    };
+  }
+  if (limitKind === "file-count") {
+    return {
+      reason: "limit",
+      guidance:
+        "The current skill directory exceeds the 512-file limit and cannot be safely captured before replacement or removal. Reduce the number of files or update the directory manually.",
+    };
+  }
+  if (limitKind === "entry-count") {
+    return {
+      reason: "limit",
+      guidance:
+        "The current skill directory exceeds the tree entry count limit and cannot be safely captured before replacement or removal. Reduce the number of entries or update the directory manually.",
+    };
+  }
+  if (limitKind === "depth") {
+    return {
+      reason: "limit",
+      guidance:
+        "The current skill directory exceeds the 16-level directory depth limit and cannot be safely captured before replacement or removal. Flatten nested folders or update the directory manually.",
+    };
+  }
+  if (limitKind === "path-length") {
+    return {
+      reason: "limit",
+      guidance:
+        "A member path in this skill directory exceeds the 255-byte archive path limit and cannot be safely captured before replacement or removal. Shorten long paths or update the directory manually.",
+    };
+  }
+  return {
+    reason: "preimage-too-large",
+    guidance: COPY_REFUSAL_GUIDANCE["preimage-too-large"],
+  };
 }

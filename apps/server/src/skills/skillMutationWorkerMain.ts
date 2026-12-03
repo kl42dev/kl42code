@@ -43,6 +43,7 @@ import {
   holdDescriptor,
   sameIdentity,
   SkillTreeObservationError,
+  SkillTreeObservationLimitKindSchema,
   summarizeSkillTreeImage,
   type SkillTreeSummary,
 } from "./skillTreeObservation.ts";
@@ -270,7 +271,12 @@ const EnvelopeS = Struct({ type: Lit("job"), id: Pos, job: Schema.Unknown });
 const SerializedErrorS = Struct({
   reason: Lits(WORKER_CHILD_ERROR_REASONS),
   native: opt(Struct({ call: Str, reason: SkillTreeNativeError.fields.reason, code: opt(Str) })),
-  observation: opt(Struct({ reason: SkillTreeObservationError.fields.reason })),
+  observation: opt(
+    Struct({
+      reason: SkillTreeObservationError.fields.reason,
+      limitKind: opt(SkillTreeObservationLimitKindSchema),
+    }),
+  ),
   fileMayRemain: opt(Lit(true)),
 }).check(Schema.makeFilter((e) => !(e.native !== undefined && e.observation !== undefined)));
 const StatA = { path: Str, dev: Big, ino: Big, mode: Int };
@@ -821,7 +827,14 @@ const serErr = (
     };
   }
   return isObsError(cause)
-    ? { reason, observation: { reason: cause.reason }, ...remainder }
+    ? {
+        reason,
+        observation:
+          cause.limitKind === undefined
+            ? { reason: cause.reason }
+            : { reason: cause.reason, limitKind: cause.limitKind },
+        ...remainder,
+      }
     : { reason, ...remainder };
 };
 const send = (message: SkillMutationWorkerMessage, onSent?: () => void) => {

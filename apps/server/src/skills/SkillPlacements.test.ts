@@ -4095,8 +4095,11 @@ describe("SkillPlacements (C4 Copy update)", () => {
             );
             assert.strictEqual(err.reason, "placement-unavailable");
             assert.isUndefined(yield* journal.findByRequest(SESSION.sessionId, req));
+            const undoDir = fx.path.join(fx.baseDir, "userdata", "library", "undo", "v1");
             assert.deepStrictEqual(
-              listUndoRootEntries(fx.baseDir).filter((name) => name.startsWith(".staging-")),
+              NodeFS.existsSync(undoDir)
+                ? NodeFS.readdirSync(undoDir).filter((name) => name.startsWith(".staging-"))
+                : [],
               [],
             );
           }).pipe(Effect.provide(workerErrLayer));
@@ -4147,8 +4150,11 @@ describe("SkillPlacements (C4 Copy update)", () => {
             );
             assert.strictEqual(err.reason, "undo-capacity");
             assert.isUndefined(yield* journal.findByRequest(SESSION.sessionId, req));
+            const undoDir = fx.path.join(fx.baseDir, "userdata", "library", "undo", "v1");
             assert.deepStrictEqual(
-              listUndoRootEntries(fx.baseDir).filter((name) => name.startsWith(".staging-")),
+              NodeFS.existsSync(undoDir)
+                ? NodeFS.readdirSync(undoDir).filter((name) => name.startsWith(".staging-"))
+                : [],
               [],
             );
           }).pipe(Effect.provide(quotaLayer));
@@ -7120,6 +7126,203 @@ await runSkillMutationWorker({
               }
             }).pipe(Effect.provide(faultLayer));
           }
+        }),
+      ),
+  );
+
+  it.live(
+    "refuses a Copy with a single file over the 8 MiB per-file bound with typed preimage-too-large and bound-naming guidance in Preview and seal instead of placement-unavailable (P3-1)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          let placementId!: SkillPlacementId;
+          let installOpId!: SkillOperationId;
+          let refV2!: Awaited<ReturnType<typeof fx.importPackage>> extends Effect.Effect<
+            infer R,
+            any,
+            any
+          >
+            ? R
+            : never;
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const store = yield* SkillPlacementStore;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const refV1 = yield* fx.importPackage(library, {
+              packageId: "ws-p31-oversize",
+              componentId: "p31",
+              skillMd: "---\nname: p31\ndescription: P3-1 v1\n---\nV1\n",
+            });
+            refV2 = yield* fx.importPackage(library, {
+              packageId: "ws-p31-oversize",
+              componentId: "p31",
+              skillMd: "---\nname: p31\ndescription: P3-1 v2\n---\nV2\n",
+            });
+            const pInst = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "P31Skill",
+              ref: refV1,
+            });
+            assert.strictEqual(pInst.status, "ready");
+            if (pInst.status !== "ready") return;
+            const installed = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: pInst.reviewId,
+              requestId: SkillOperationRequestId.make("p31-inst"),
+            });
+            installOpId = installed.operation.opId;
+            placementId = (yield* store.listPlacementsByProject(PROJECT_1))[0]!.placement
+              .placementId;
+          }).pipe(Effect.provide(fx.defaultLayer));
+
+          const leafDir = fx.path.join(fx.repo, ".agents", "skills", "P31Skill");
+          const hugeFile = fx.path.join(leafDir, "huge.bin");
+
+          // 1. Single >16 MiB file (17 MiB, matching QA's fixture): Preview for Remove, Update, and Undo
+          // must refuse with preimage-too-large and guidance naming the 8 MiB per-file limit.
+          NodeFS.writeFileSync(hugeFile, Buffer.alloc(17 * 1024 * 1024, 0x42));
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const pRemove = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(pRemove.status, "refused");
+            if (pRemove.status === "refused") {
+              assert.strictEqual(pRemove.reason, "preimage-too-large");
+              assert.isTrue((pRemove.guidance ?? "").includes("8 MiB"));
+            }
+
+            const pUpdate = yield* placements.previewCopyUpdate({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              ref: refV2,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(pUpdate.status, "refused");
+            if (pUpdate.status === "refused") {
+              assert.strictEqual(pUpdate.reason, "preimage-too-large");
+              assert.isTrue((pUpdate.guidance ?? "").includes("8 MiB"));
+            }
+
+            const pUndo = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: installOpId,
+            });
+            assert.strictEqual(pUndo.status, "refused");
+            if (pUndo.status === "refused") {
+              assert.strictEqual(pUndo.reason, "preimage-too-large");
+              assert.isTrue((pUndo.guidance ?? "").includes("8 MiB"));
+            }
+          }).pipe(Effect.provide(fx.defaultLayer));
+          NodeFS.rmSync(hugeFile);
+
+          // 2. Single 9 MiB file added after Preview and before seal (proveOwnedCopyForSeal -> worker.observe).
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const journal = yield* Journal.SkillOperationJournal;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const pRemove = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+            });
+            assert.strictEqual(pRemove.status, "ready");
+            if (pRemove.status !== "ready") return;
+
+            NodeFS.writeFileSync(hugeFile, Buffer.alloc(9 * 1024 * 1024, 0x43));
+            const req = SkillOperationRequestId.make("p31-seal-observe");
+            const err = yield* Effect.flip(
+              placements.applyCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: pRemove.reviewId,
+                requestId: req,
+              }),
+            );
+            assert.strictEqual(err.reason, "preimage-too-large");
+            assert.isTrue((err.guidance ?? "").includes("8 MiB"));
+            assert.isUndefined(yield* journal.findByRequest(SESSION.sessionId, req));
+            const undoDir = fx.path.join(fx.baseDir, "userdata", "library", "undo", "v1");
+            assert.deepStrictEqual(
+              NodeFS.existsSync(undoDir)
+                ? NodeFS.readdirSync(undoDir).filter((name) => name.startsWith(".staging-"))
+                : [],
+              [],
+            );
+          }).pipe(Effect.provide(fx.defaultLayer));
+          NodeFS.rmSync(hugeFile);
+
+          // 3. Single 9 MiB file added right before captureTree inside seal (captureOwnedCopyPreimageInSeal).
+          let injectedBeforeCapture = false;
+          const captureInjectLayer = fx.buildRuntimeLayer({
+            wrapWorker: (real) => ({
+              ...real,
+              captureTree: (...args) =>
+                Effect.suspend(() => {
+                  if (!injectedBeforeCapture) {
+                    injectedBeforeCapture = true;
+                    NodeFS.writeFileSync(hugeFile, Buffer.alloc(9 * 1024 * 1024, 0x44));
+                  }
+                  return real.captureTree(...args);
+                }),
+            }),
+          });
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const journal = yield* Journal.SkillOperationJournal;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const pUpdate = yield* placements.previewCopyUpdate({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              ref: refV2,
+            });
+            assert.strictEqual(pUpdate.status, "ready");
+            if (pUpdate.status !== "ready") return;
+
+            const req = SkillOperationRequestId.make("p31-seal-capture");
+            const err = yield* Effect.flip(
+              placements.applyCopyUpdate({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: pUpdate.reviewId,
+                requestId: req,
+              }),
+            );
+            assert.isTrue(injectedBeforeCapture);
+            assert.strictEqual(err.reason, "preimage-too-large");
+            assert.isTrue((err.guidance ?? "").includes("8 MiB"));
+            assert.isUndefined(yield* journal.findByRequest(SESSION.sessionId, req));
+            const undoDir = fx.path.join(fx.baseDir, "userdata", "library", "undo", "v1");
+            assert.deepStrictEqual(
+              NodeFS.existsSync(undoDir)
+                ? NodeFS.readdirSync(undoDir).filter((name) => name.startsWith(".staging-"))
+                : [],
+              [],
+            );
+          }).pipe(Effect.provide(captureInjectLayer));
+          NodeFS.rmSync(hugeFile);
         }),
       ),
   );

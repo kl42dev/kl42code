@@ -52,6 +52,7 @@ import {
 import {
   COPY_REFUSAL_GUIDANCE,
   classifyCopyTree,
+  copyObservationLimitRefusal,
   decideCopyMutationAccess,
   isCopySummaryOverArchiveCap,
   type CopyMutationAction,
@@ -106,6 +107,7 @@ import {
 } from "./skillOperationClaims.ts";
 import { WORKTREE_PARENT_MISSING_GUIDANCE } from "./skillSetupForward.ts";
 import {
+  isSkillTreeObservationError,
   sameIdentity,
   type SkillTreeImage,
   type SkillTreeSummary,
@@ -879,13 +881,15 @@ const proveAndClassifyOwnedCopyForPreview = Effect.fn(
 
   const observedResult = yield* Effect.result(deps.worker.observe(proved));
   if (Result.isFailure(observedResult)) {
-    return {
-      ok: false,
-      reason:
-        observedResult.failure.reason === "unsupported"
-          ? "unsupported-platform"
-          : "placement-unavailable",
-    };
+    const failure = observedResult.failure;
+    if (failure.reason === "unsupported") {
+      return { ok: false, reason: "unsupported-platform" };
+    }
+    if (isSkillTreeObservationError(failure.cause) && failure.cause.reason === "limit") {
+      const limitRefusal = copyObservationLimitRefusal(failure.cause.limitKind);
+      return { ok: false, reason: limitRefusal.reason, guidance: limitRefusal.guidance };
+    }
+    return { ok: false, reason: "placement-unavailable" };
   }
   const observed = observedResult.success;
   if (observed.kind === "absent") {
@@ -1029,15 +1033,17 @@ const proveOwnedCopyForSeal = Effect.fn("skillCopy.proveOwnedCopyForSeal")(funct
     git: input.git,
   });
 
-  const observed = yield* deps.worker
-    .observe(proved)
-    .pipe(
-      Effect.mapError((error) =>
-        error.reason === "conflict"
-          ? toExecutorError("changed", error, COPY_REFUSAL_GUIDANCE.changed)
-          : toExecutorError("placement-unavailable", error),
-      ),
-    );
+  const observed = yield* deps.worker.observe(proved).pipe(
+    Effect.mapError((error) => {
+      if (isSkillTreeObservationError(error.cause) && error.cause.reason === "limit") {
+        const limitRefusal = copyObservationLimitRefusal(error.cause.limitKind);
+        return toExecutorError(limitRefusal.reason, error, limitRefusal.guidance);
+      }
+      return error.reason === "conflict"
+        ? toExecutorError("changed", error, COPY_REFUSAL_GUIDANCE.changed)
+        : toExecutorError("placement-unavailable", error);
+    }),
+  );
   if (
     observed.kind !== "tree-summary" ||
     !matchesSerializedSkillIdentity(observed.identity, input.beforeTree.identity) ||
@@ -1082,6 +1088,10 @@ const captureOwnedCopyPreimageInSeal = Effect.fn("skillCopy.captureOwnedCopyPrei
     if (Result.isFailure(capturedResult)) {
       yield* Effect.ignore(slot.abort());
       const workerError = capturedResult.failure;
+      if (isSkillTreeObservationError(workerError.cause) && workerError.cause.reason === "limit") {
+        const limitRefusal = copyObservationLimitRefusal(workerError.cause.limitKind);
+        return yield* toExecutorError(limitRefusal.reason, workerError, limitRefusal.guidance);
+      }
       if (workerError.reason === "conflict") {
         return yield* toExecutorError("changed", workerError, COPY_REFUSAL_GUIDANCE.changed);
       }
