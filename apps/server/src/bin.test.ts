@@ -6,6 +6,11 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
+import {
+  ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+  WS_METHODS,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as Effect from "effect/Effect";
@@ -43,6 +48,73 @@ const collect = <E>(stream: Stream.Stream<Uint8Array, E>) =>
     Stream.runCollect,
     Effect.map((chunks) => chunks.join("")),
   );
+
+function sealedStoreBytes(baseDir: string) {
+  const stateDir = NodePath.join(baseDir, "userdata");
+  const records = NodePath.join(stateDir, "secrets-v2");
+  return new Map(
+    [
+      NodePath.join(baseDir, "private-keys", "server-secret-store-key.v1"),
+      NodePath.join(stateDir, "secret-store-layout.json"),
+      ...NodeFS.readdirSync(records).map((name) => NodePath.join(records, name)),
+    ].map((file) => [file, NodeFS.readFileSync(file)] as const),
+  );
+}
+
+const requestPackedSelfUpdate = Effect.fn("test.requestPackedSelfUpdate")(function* (
+  origin: string,
+  token: string,
+  targetVersion: string,
+) {
+  const response = yield* HttpClient.post(`${origin}/api/auth/websocket-ticket/rpc`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  expect(response.status).toBe(200);
+  const ticket = (yield* response.json) as { readonly ticket: string };
+  const url = new URL("/ws", origin);
+  url.protocol = "ws:";
+  url.searchParams.set(ORCHESTRATION_PROTOCOL_QUERY_PARAM, ORCHESTRATION_PROTOCOL_VERSION_TEXT);
+  url.searchParams.set("wsTicket", ticket.ticket);
+  const socket = yield* Effect.acquireRelease(
+    Effect.sync(() => new WebSocket(url)),
+    (socket) => Effect.sync(() => socket.close()),
+  );
+  const reply = yield* Effect.promise(
+    () =>
+      new Promise<unknown>((resolve, reject) => {
+        socket.addEventListener("error", () => reject(new Error("Fixture update socket failed.")), {
+          once: true,
+        });
+        socket.addEventListener(
+          "close",
+          () => reject(new Error("Fixture update socket closed before its reply.")),
+          { once: true },
+        );
+        socket.addEventListener("message", (event) => {
+          const frame = JSON.parse(String(event.data));
+          if (frame._tag === "Exit") resolve(frame.exit);
+        });
+        socket.addEventListener(
+          "open",
+          () =>
+            socket.send(
+              JSON.stringify({
+                _tag: "Request",
+                id: "sealed-update",
+                tag: WS_METHODS.serverUpdateServer,
+                payload: { targetVersion },
+                headers: [],
+              }),
+            ),
+          { once: true },
+        );
+      }),
+  );
+  expect(reply).toMatchObject({
+    _tag: "Success",
+    value: { targetVersion, method: "boot-service" },
+  });
+}, Effect.scoped);
 
 const requireSeaBuild = Effect.fn("test.requireSeaBuild")(function* (
   context: TestContext,
@@ -382,8 +454,6 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
       const root = buildFixture.fixtureRoot;
       yield* requireSeaBuild(context, root, buildFixture.childEnv());
 
-      const assetDir = path.join(root, "asset");
-      const exeDir = path.join(root, "exe");
       const packOptions = {
         config: false as const,
         cwd: path.join(import.meta.dirname, ".."),
@@ -403,39 +473,57 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
           __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: '""',
         },
       };
-      yield* Effect.promise(() =>
-        build({
-          ...packOptions,
-          entry: [path.join(import.meta.dirname, "binMain.ts")],
-          outDir: assetDir,
-          deps: {
-            alwaysBundle: shouldBundleCliDependency,
-            neverBundle: isExternalCliDependency,
-            onlyBundle: false,
-          },
-        }),
-      );
-      yield* Effect.promise(() =>
-        build({
-          ...packOptions,
-          entry: [path.join(import.meta.dirname, "bin.ts")],
-          outDir: path.join(root, "bootstrap"),
-          deps: {
-            alwaysBundle: shouldBundleCliDependency,
-            neverBundle: (id) => id === "./binMain.ts" || isExternalCliDependency(id),
-            onlyBundle: false,
-          },
-          exe: {
-            fileName: "t3",
-            outDir: exeDir,
-            seaConfig: {
-              useCodeCache: false,
-              execArgv: ["--require-module"],
-              assets: { "binMain.mjs": path.join(assetDir, "binMain.mjs") },
+      const pack = Effect.fn("test.packRuntime")(function* (root: string, version: string) {
+        const assetDir = path.join(root, "asset");
+        const exeDir = path.join(root, "exe");
+        yield* Effect.promise(() =>
+          build({
+            ...packOptions,
+            plugins: [
+              ...packOptions.plugins,
+              {
+                name: "packed-test-runtime-version",
+                load(id) {
+                  if (id !== path.join(import.meta.dirname, "../package.json")) return;
+                  return { code: JSON.stringify({ ...packageJson, version }), moduleType: "json" };
+                },
+              },
+            ],
+            entry: [path.join(import.meta.dirname, "binMain.ts")],
+            outDir: assetDir,
+            deps: {
+              alwaysBundle: shouldBundleCliDependency,
+              neverBundle: isExternalCliDependency,
+              onlyBundle: false,
             },
-          },
-        }),
-      );
+          }),
+        );
+        yield* Effect.promise(() =>
+          build({
+            ...packOptions,
+            entry: [path.join(import.meta.dirname, "bin.ts")],
+            outDir: path.join(root, "bootstrap"),
+            deps: {
+              alwaysBundle: shouldBundleCliDependency,
+              neverBundle: (id) => id === "./binMain.ts" || isExternalCliDependency(id),
+              onlyBundle: false,
+            },
+            exe: {
+              fileName: "t3",
+              outDir: exeDir,
+              seaConfig: {
+                useCodeCache: false,
+                execArgv: ["--require-module"],
+                assets: { "binMain.mjs": path.join(assetDir, "binMain.mjs") },
+              },
+            },
+          }),
+        );
+        return path.join(exeDir, "t3");
+      });
+      const activeBinary = yield* pack(root, packageJson.version);
+      const targetVersion = "0.1.12";
+      const candidateBinary = yield* pack(path.join(root, "candidate"), targetVersion);
 
       for (const shape of ["plain", "linked", "sealed"] as const) {
         yield* Effect.gen(function* () {
@@ -450,7 +538,7 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
           const version = packageJson.version;
           const runtime = pinnedRuntimePaths(path, baseDir, version, "darwin");
           yield* fs.makeDirectory(runtime.versionDir, { recursive: true });
-          yield* fs.copyFile(path.join(exeDir, "t3"), runtime.entryPath);
+          yield* fs.copyFile(activeBinary, runtime.entryPath);
           yield* fs.chmod(runtime.entryPath, 0o755);
           yield* fs.writeFileString(runtime.sentinelPath, version);
           yield* fs.symlink(
@@ -531,6 +619,15 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
             expect(yield* fs.readFileString(path.join(baseDir, "service.env"))).toContain(
               "T3CODE_LAN=false",
             );
+            const candidate = pinnedRuntimePaths(path, baseDir, targetVersion, "darwin");
+            yield* fs.makeDirectory(candidate.versionDir, { recursive: true });
+            yield* fs.copyFile(candidateBinary, candidate.entryPath);
+            yield* fs.chmod(candidate.entryPath, 0o755);
+            yield* fs.symlink(
+              path.join(import.meta.dirname, "../node_modules"),
+              path.join(candidate.versionDir, "node_modules"),
+            );
+            yield* fs.writeFileString(candidate.sentinelPath, targetVersion);
           }
           const preflight = yield* runStagedServicePreflight({
             runner: { run: (input) => runner.run({ ...input, env, extendEnv: false }) },
@@ -544,9 +641,10 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
           expect.soft(preflight, `${shape} staged preflight`).toMatchObject({ _tag: "Success" });
           yield* fs.remove(secretStoreLockPath(physicalStateDir), { force: true });
 
-          const { ready } = yield* Effect.acquireRelease(
+          const { ready, failed } = yield* Effect.acquireRelease(
             Effect.sync(() => {
               const { promise: ready, resolve } = Promise.withResolvers<string>();
+              const { promise: failed, resolve: fail } = Promise.withResolvers<string>();
               const watcher = NodeFS.watch(physicalStateDir, (_event, file) => {
                 if (file === "server-runtime.json") resolve("serving");
               });
@@ -559,16 +657,20 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
               child.stderr.on("data", (chunk) => {
                 diagnostic = (diagnostic + String(chunk)).slice(-4096);
                 const parked = /parked for maintenance \(([\w-]+)\)/.exec(diagnostic);
-                if (parked !== null) resolve(parked[1]!);
+                if (parked !== null) {
+                  resolve(parked[1]!);
+                  fail(parked[1]!);
+                }
               });
               child.on("error", (error) => resolve(error.name));
               const closed = new Promise<void>((done) => {
                 child.once("close", (code) => {
                   resolve(`launcher exited ${code}`);
+                  fail(`launcher exited ${code}`);
                   done();
                 });
               });
-              return { child, closed, watcher, ready };
+              return { child, closed, watcher, ready, failed };
             }),
             ({ child, closed, watcher }) =>
               Effect.promise(async () => {
@@ -589,6 +691,59 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
             expect(response.status).toBe(200);
             expect(yield* response.json).toMatchObject({ authenticated: false });
             expect(yield* fs.exists(secretStoreLockPath(physicalStateDir))).toBe(true);
+            if (shape === "sealed") {
+              const issued = yield* runner.run({
+                command: runtime.entryPath,
+                args: [
+                  "auth",
+                  "session",
+                  "issue",
+                  "--base-dir",
+                  baseDir,
+                  "--scope",
+                  "environment:maintain",
+                  "--token-only",
+                ],
+                env,
+                extendEnv: false,
+                cwd: fixtureRoot,
+              });
+              expect(issued.code).toBe(0);
+              const original = sealedStoreBytes(baseDir);
+              const selectionPath = path.join(baseDir, "runtime", "service-state.json");
+              const currentPid = JSON.parse(state).pid;
+              const { promise: outcome, resolve } = Promise.withResolvers<string>();
+              yield* Effect.acquireRelease(
+                Effect.sync(() =>
+                  NodeFS.watch(stateDir, (_event, file) => {
+                    if (file !== "server-runtime.json") return;
+                    const selection = JSON.parse(NodeFS.readFileSync(selectionPath, "utf8"));
+                    const publishedPath = path.join(stateDir, file);
+                    if (
+                      (selection.update?.status === "committed" ||
+                        selection.update?.status === "rolled-back") &&
+                      NodeFS.existsSync(publishedPath) &&
+                      JSON.parse(NodeFS.readFileSync(publishedPath, "utf8")).pid !== currentPid
+                    ) {
+                      resolve(selection.update.status);
+                    }
+                  }),
+                ),
+                (watch) => Effect.sync(() => watch.close()),
+              );
+              yield* requestPackedSelfUpdate(origin, issued.stdout.trim(), targetVersion);
+              expect(yield* Effect.promise(() => Promise.race([outcome, failed]))).toBe(
+                "committed",
+              );
+              expect(JSON.parse(yield* fs.readFileString(selectionPath)).activeVersion).toBe(
+                targetVersion,
+              );
+              const current = sealedStoreBytes(baseDir);
+              expect(current.size).toBe(original.size);
+              expect([...original].every(([file, bytes]) => current.get(file)?.equals(bytes))).toBe(
+                true,
+              );
+            }
           }
         }).pipe(Effect.scoped);
       }

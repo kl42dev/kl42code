@@ -1,5 +1,33 @@
 type RuntimeProof = "ready" | "missing" | "blocked";
 
+export const SERVICE_CONVERSION_PHASES = [
+  "upgrade_prepare",
+  "upgrade_commit",
+  "v2_cleanup",
+  "downgrade_prepare",
+  "downgrade_commit",
+  "legacy_cleanup",
+] as const;
+export type ServiceConversionPhase = (typeof SERVICE_CONVERSION_PHASES)[number];
+export type ServiceUpdateLayout = "legacy" | "stable-sealed" | "unproved" | ServiceConversionPhase;
+export type ServiceLayoutProof =
+  | { readonly layout: "stable-sealed"; readonly keyId: string }
+  | { readonly layout: "unproved" | ServiceConversionPhase };
+
+interface UpdateLayoutFacts {
+  readonly phase: "layout";
+  readonly stopped: boolean;
+  readonly layout?: ServiceUpdateLayout;
+  readonly serving?: boolean;
+  readonly candidate?: RuntimeProof;
+  readonly fallback?: RuntimeProof;
+}
+
+function layoutBlocker(layout: ServiceUpdateLayout | undefined) {
+  if (layout === undefined || layout === "legacy" || layout === "stable-sealed") return undefined;
+  return layout === "unproved" ? "secret-store-maintenance" : "layout_recovery";
+}
+
 export interface PendingUpdateFacts {
   readonly phase:
     | "accept"
@@ -11,6 +39,7 @@ export interface PendingUpdateFacts {
     | "post-capture"
     | "post-restore";
   readonly stopped: boolean;
+  readonly layout?: ServiceUpdateLayout;
   readonly selectionMatches: boolean;
   readonly admission: { readonly ok: true } | { readonly ok: false; readonly reason: string };
   readonly database: "regular" | "missing" | "unsafe";
@@ -60,14 +89,38 @@ type ActiveServiceStartDecision =
   | { readonly action: "probe"; readonly storeVersion: 1 | 2 }
   | { readonly action: "start"; readonly repoint: boolean };
 
+type UpdateLayoutDecision =
+  | { readonly action: "admit" | "stop" | "observe" }
+  | Extract<PendingUpdateDecision, { readonly action: "park" }>;
+
+export function decidePendingServiceUpdate(facts: UpdateLayoutFacts): UpdateLayoutDecision;
 export function decidePendingServiceUpdate(
   facts: ActiveServiceStartFacts,
 ): ActiveServiceStartDecision;
 export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUpdateDecision;
 export function decidePendingServiceUpdate(
-  facts: PendingUpdateFacts | ActiveServiceStartFacts,
-): PendingUpdateDecision | ActiveServiceStartDecision {
+  facts: PendingUpdateFacts | ActiveServiceStartFacts | UpdateLayoutFacts,
+): PendingUpdateDecision | ActiveServiceStartDecision | UpdateLayoutDecision {
   if (facts.stopped) return { action: "stop" };
+  if (facts.phase === "layout") {
+    if (facts.serving === false) return { action: "park", reason: "service-serving-unproved" };
+    if (facts.layout === undefined) return { action: "observe" };
+    const blocker = layoutBlocker(facts.layout);
+    if (blocker !== undefined) return { action: "park", reason: blocker };
+    if (
+      facts.layout === "stable-sealed" &&
+      facts.fallback !== undefined &&
+      facts.fallback !== "ready"
+    )
+      return { action: "park", reason: "sealed-fallback-unproved" };
+    if (
+      facts.layout === "stable-sealed" &&
+      facts.candidate !== undefined &&
+      facts.candidate !== "ready"
+    )
+      return { action: "park", reason: "sealed-candidate-unproved" };
+    return { action: "admit" };
+  }
   if (facts.phase === "start") {
     if (!facts.serving) return { action: "park", reason: "service-serving-unproved" };
     if (facts.selection === "unreadable") return { action: "park", reason: "selection-unreadable" };
@@ -93,6 +146,8 @@ export function decidePendingServiceUpdate(
   }
   if (!facts.selectionMatches) return { action: "park", reason: "selection-changed" };
   if (!facts.admission.ok) return { action: "park", reason: facts.admission.reason };
+  const blocker = layoutBlocker(facts.layout);
+  if (blocker !== undefined) return { action: "park", reason: blocker };
   if (facts.operationFailure !== undefined)
     return {
       action: "park",
@@ -160,6 +215,11 @@ export function decidePendingServiceUpdate(
     return snapshotUnproved;
   }
   if (facts.phase === "commit") {
+    if (
+      facts.layout === "stable-sealed" &&
+      (facts.candidate !== "ready" || facts.fallback !== "ready")
+    )
+      return { action: "park", reason: "secret-store-maintenance" };
     return facts.snapshot === "matches" && !facts.interrupted
       ? { action: "commit" }
       : { action: "park", reason: "snapshot-unproved" };

@@ -14,12 +14,19 @@ const preflightJson = (input: Parameters<typeof runServicePreflight>[0]) =>
 export const servicePreflightCommand = Command.make("__service-preflight", {
   databasePath: Flag.String("database-path"),
   stateDir: Flag.String("state-dir").pipe(Flag.optional),
+  liveDatabasePath: Flag.String("live-database-path").pipe(Flag.optional),
   launcherProtocol: Flag.Int("launcher-protocol"),
   allowOwnedCleanup: Flag.Boolean("allow-owned-cleanup").pipe(Flag.withDefault(false)),
 }).pipe(
   Command.unlisted,
   Command.withHandler(
-    Effect.fn(function* ({ databasePath, launcherProtocol, stateDir, allowOwnedCleanup }) {
+    Effect.fn(function* ({
+      databasePath,
+      launcherProtocol,
+      stateDir,
+      allowOwnedCleanup,
+      liveDatabasePath,
+    }) {
       const environment = yield* HostProcess.Environment;
       const platform = yield* HostProcess.Platform;
       const launcher = yield* ServiceLauncherHostProcess;
@@ -32,6 +39,9 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
             allowOwnedCleanup,
             updateId: launcher.connected ? environment[SERVICE_PREFLIGHT_UPDATE_ID_ENV] : undefined,
             ...(Option.isNone(stateDir) ? {} : { stateDir: stateDir.value }),
+            ...(Option.isNone(liveDatabasePath)
+              ? {}
+              : { liveDatabasePath: liveDatabasePath.value }),
           }),
         ),
       );

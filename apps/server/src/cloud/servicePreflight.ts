@@ -47,6 +47,10 @@ import {
   type SupportedLauncherProtocol,
 } from "./serviceProtocol.ts";
 import { ServiceUpdateFenceReadError } from "./serviceUpdateFence.ts";
+import {
+  type ServiceLayoutProof,
+  decidePendingServiceUpdate,
+} from "./pendingServiceUpdateDecision.ts";
 
 const layoutRefusal = (
   admission: Extract<ReturnType<typeof acquireLiveServiceLayout>, { ok: false }>,
@@ -82,6 +86,7 @@ export function servicePreflightLayoutBlocker(
 export function runServicePreflight(input: {
   readonly databasePath: string;
   readonly stateDir?: string;
+  readonly liveDatabasePath?: string;
   readonly platform: NodeJS.Platform;
   readonly launcherProtocol: number;
   readonly version?: string;
@@ -108,17 +113,32 @@ export function runServicePreflight(input: {
   const stateDir = input.stateDir ?? NodePath.dirname(input.databasePath);
   const baseDir = NodePath.dirname(stateDir);
   const home = hostShellWord(platform, baseDir);
-  const blocked = (reason: string) => ({ status: "blocked", version, reason }) as const;
+  let store: ServiceLayoutProof | undefined =
+    input.liveDatabasePath === undefined ? undefined : { layout: "unproved" };
+  const blocked = (reason: string) =>
+    ({
+      status: "blocked",
+      version,
+      reason,
+      ...(store === undefined ? {} : { store }),
+    }) as const;
   const pathBlocker = serviceHomePathBlocker(baseDir, stateDir);
   if (pathBlocker !== undefined) return blocked(serviceLayoutMessage(pathBlocker, undefined, home));
+  let physicalLiveDir = stateDir;
   try {
     const physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
+    if (input.liveDatabasePath !== undefined)
+      physicalLiveDir = physicalServiceDatabaseDirectory(stateDir, input.liveDatabasePath);
     const stateFence = findBlockingServiceUpdateFence(stateDir, input.updateId);
     const physicalFence =
       physicalDir === stateDir
         ? undefined
         : findBlockingServiceUpdateFence(physicalDir, input.updateId);
-    const fence = stateFence ?? physicalFence;
+    const liveFence =
+      physicalLiveDir === stateDir || physicalLiveDir === physicalDir
+        ? undefined
+        : findBlockingServiceUpdateFence(physicalLiveDir, input.updateId);
+    const fence = stateFence ?? physicalFence ?? liveFence;
     if (fence !== undefined) {
       return blocked(
         serviceLayoutMessage(
@@ -141,8 +161,32 @@ export function runServicePreflight(input: {
       input.allowOwnedCleanup === true && input.updateId === undefined,
     );
   if (input.updateId !== undefined) {
+    if (store !== undefined) {
+      const observed = classifySecretStoreLayout(stateDir);
+      const physical =
+        physicalLiveDir === stateDir ? observed : classifySecretStoreLayout(physicalLiveDir);
+      const transition = observed.transitionPhase ?? physical.transitionPhase;
+      if (transition !== undefined) {
+        store = { layout: transition };
+      } else if (
+        observed.status === "v2" &&
+        observed.keyId !== undefined &&
+        (physical.status === "legacy" || physical.keyId === observed.keyId)
+      ) {
+        store = { layout: "stable-sealed", keyId: observed.keyId };
+      }
+      const gate = decidePendingServiceUpdate({
+        phase: "layout",
+        stopped: false,
+        layout: store.layout,
+      });
+      if (gate.action === "park")
+        return blocked(serviceLayoutMessage(gate.reason, undefined, home));
+    }
     const blocker = checkLayout(stateDir);
     if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, undefined, home));
+  } else if (store !== undefined) {
+    return blocked(serviceLayoutMessage("layout_unproved", undefined, home));
   }
 
   const admission =
@@ -166,21 +210,15 @@ export function runServicePreflight(input: {
     admission?.release();
   }
   if (recorded === null) {
-    return {
-      status: "blocked",
-      version,
-      reason: `Could not read this database to confirm t3@${version} supports it.`,
-    };
+    return blocked(`Could not read this database to confirm t3@${version} supports it.`);
   }
   const newer = recorded
     .filter(({ id }) => id > BUILD_MIGRATION_HEAD)
     .map(({ id, name }) => `${id}_${name}`);
   if (newer.length > 0) {
-    return {
-      status: "blocked",
-      version,
-      reason: `This database has migrations that t3@${version} does not know: ${newer.join(", ")}. A newer build wrote them, and running t3@${version} on this database is not safe. Stay on the newer release, or wait for a release that includes these migrations.`,
-    };
+    return blocked(
+      `This database has migrations that t3@${version} does not know: ${newer.join(", ")}. A newer build wrote them, and running t3@${version} on this database is not safe. Stay on the newer release, or wait for a release that includes these migrations.`,
+    );
   }
 
   // Startup reconciles V2 preview ids before it checks the history, so check what it will see.
@@ -188,14 +226,12 @@ export function runServicePreflight(input: {
   const incompatible =
     reconciled === null ? ["an unexpected V2 preview history"] : skippedV2Migrations(reconciled);
   if (incompatible.length > 0) {
-    return {
-      status: "blocked",
-      version,
-      reason: `This database has incompatible migration history: ${incompatible.join(", ")}. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
-    };
+    return blocked(
+      `This database has incompatible migration history: ${incompatible.join(", ")}. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
+    );
   }
 
-  return { status: "ready", version, launcherProtocol };
+  return { status: "ready", version, launcherProtocol, ...(store === undefined ? {} : { store }) };
 }
 
 /** Asks the direct staged runtime about the live layout and the selected SQLite image. */

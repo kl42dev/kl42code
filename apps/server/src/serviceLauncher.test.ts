@@ -1781,21 +1781,37 @@ process.exit(0);
     render = renderBootServiceUnit,
     missingUnit = false,
     legacyInstall = false,
+    sealed = false,
   ) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service 100% & <test>-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const databasePath = path.join(root, "userdata", "state.sqlite");
+      const stateDir = path.join(root, "userdata");
+      const databasePath = path.join(stateDir, sealed ? "statev2.sqlite" : "state.sqlite");
       const activatedPath = path.join(root, "activated");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
       yield* fs.writeFileString(databasePath, "before trial");
+      if (sealed) {
+        yield* Effect.promise(async () => {
+          const lease = acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          try {
+            await runSecretStoreTransition({ baseDir: root, stateDir, command: "upgrade", lease });
+          } finally {
+            lease.release();
+          }
+        });
+      }
       const unit = yield* fakeServiceUnit(fs, path, root, "1.0.0", render);
       if (missingUnit) yield* fs.remove(unit.path);
       const childSource = `
-import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const assert = require("node:assert/strict");
+const { existsSync, readFileSync, writeFileSync } = require("node:fs");
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 assert.equal(context.protocol, ${SERVICE_LAUNCHER_PROTOCOL});
 if (context.update?.status === "pending") {
@@ -1819,6 +1835,9 @@ if (context.update?.status === "pending") {
   });
   process.send({ type: "prepared", updateId: context.update.id });
 } else if (context.update === undefined) {
+  process.on("message", (message) => {
+    if (message.type === "update-rejected") process.exit(41);
+  });
   process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${JSON.stringify(databasePath)} });
   setInterval(() => {}, 1_000);
 } else {
@@ -1831,6 +1850,18 @@ if (context.update?.status === "pending") {
           path,
           path.join(root, "runtime", "versions", version),
           childSource,
+          sealed
+            ? `if (process.argv.includes("--live-database-path")) {
+  console.log(JSON.stringify({
+    status: "ready",
+    version: ${JSON.stringify(version)},
+    launcherProtocol: ${SERVICE_LAUNCHER_PROTOCOL},
+    store: { layout: "stable-sealed", keyId: "11111111-1111-4111-8111-111111111111" },
+  }));
+  process.exit(0);
+}`
+            : "",
+          sealed ? [1, 2] : undefined,
         );
       }
       // The old CLI installs the new runtime but writes state with its own protocol.
@@ -1850,6 +1881,7 @@ if (context.update?.status === "pending") {
         yield* Effect.promise(() => readServiceState(statePath)),
         { serviceUnit: unit },
       );
+      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
       const failure = yield* Effect.promise(() =>
         launcher.run().then(
           () => "launcher unexpectedly completed",
@@ -1910,6 +1942,16 @@ if (context.update?.status === "pending") {
         assert.equal(unit.loadedContents, expected);
         assert.equal(unit.reloads, 1);
       }),
+  );
+
+  it.effect("commits and repoints an update with a proved sealed store", () =>
+    Effect.gen(function* () {
+      const { fs, root, unit } = yield* commitUpdate(renderBootServiceUnit, false, false, true);
+      expect(yield* fs.readFileString(unit.path)).toBe(
+        renderBootServiceUnit(unitPlan(root, "1.1.0")),
+      );
+      expect(unit.reloads).toBe(1);
+    }),
   );
 
   it.effect(

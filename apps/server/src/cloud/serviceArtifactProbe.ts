@@ -7,6 +7,10 @@ import * as NodePath from "node:path";
 
 import { parseUnambiguousJson } from "@t3tools/contracts/unambiguousJson";
 
+import {
+  SERVICE_CONVERSION_PHASES,
+  type ServiceLayoutProof,
+} from "./pendingServiceUpdateDecision.ts";
 import type { SupportedLauncherProtocol } from "./serviceProtocol.ts";
 
 export const LAUNCHER_GUARD_ARGS = ["__service-launcher", "--secret-store-capabilities"] as const;
@@ -72,7 +76,7 @@ export function runtimeCanReadSecretStore(
     : capabilities.status === "missing" && version === 1;
 }
 
-export type ServicePreflightResult =
+type DatabasePreflightResult =
   | {
       readonly status: "ready";
       readonly version: string;
@@ -80,19 +84,47 @@ export type ServicePreflightResult =
     }
   | { readonly status: "blocked"; readonly version: string; readonly reason: string };
 
+export type ServicePreflightResult = DatabasePreflightResult & {
+  readonly store?: ServiceLayoutProof;
+};
+
+function readServiceLayoutProof(value: unknown): ServiceLayoutProof | undefined {
+  if (typeof value !== "object" || value === null || !("layout" in value)) return undefined;
+  if (value.layout === "stable-sealed") {
+    return Object.keys(value).length === 2 &&
+      "keyId" in value &&
+      typeof value.keyId === "string" &&
+      /^[0-9a-f-]{36}$/.test(value.keyId)
+      ? { layout: value.layout, keyId: value.keyId }
+      : undefined;
+  }
+  if (Object.keys(value).length !== 1) return undefined;
+  const layout = SERVICE_CONVERSION_PHASES.find((phase) => phase === value.layout);
+  return layout === undefined
+    ? value.layout === "unproved"
+      ? { layout: "unproved" }
+      : undefined
+    : { layout };
+}
+
 export function readServicePreflightResult(
   result: ProbeOutput,
   launcherProtocol: SupportedLauncherProtocol,
   version: string,
+  requireLayoutProof = false,
 ): ServicePreflightResult | undefined {
   if (result.code !== 0) return undefined;
   const record = readProbeObject(result);
-  if (record?.version !== version || Object.keys(record).length !== 3) return undefined;
+  if (record?.version !== version || Object.keys(record).length !== (requireLayoutProof ? 4 : 3))
+    return undefined;
+  const store = requireLayoutProof ? readServiceLayoutProof(record.store) : undefined;
+  if (requireLayoutProof && store === undefined) return undefined;
+  const witness = store === undefined ? {} : { store };
   if (record.status === "ready" && record.launcherProtocol === launcherProtocol) {
-    return { status: "ready", version, launcherProtocol };
+    return { status: "ready", version, launcherProtocol, ...witness };
   }
   if (record.status === "blocked" && typeof record.reason === "string") {
-    return { status: "blocked", version, reason: record.reason };
+    return { status: "blocked", version, reason: record.reason, ...witness };
   }
   return undefined;
 }
@@ -103,6 +135,7 @@ export function servicePreflightArgs(input: {
   readonly launcherProtocol: SupportedLauncherProtocol;
   readonly supportsStateDir: boolean;
   readonly allowOwnedCleanup?: boolean;
+  readonly liveDatabasePath?: string;
 }): ReadonlyArray<string> {
   return [
     "__service-preflight",
@@ -112,6 +145,9 @@ export function servicePreflightArgs(input: {
     String(input.launcherProtocol),
     ...(input.supportsStateDir ? ["--state-dir", input.stateDir] : []),
     ...(input.allowOwnedCleanup ? ["--allow-owned-cleanup"] : []),
+    ...(input.liveDatabasePath === undefined
+      ? []
+      : ["--live-database-path", input.liveDatabasePath]),
   ];
 }
 

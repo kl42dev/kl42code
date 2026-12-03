@@ -14,6 +14,7 @@ import {
   type ActiveServiceStartFacts,
   type PendingUpdateDecision,
   type PendingUpdateFacts,
+  type ServiceLayoutProof,
 } from "./cloud/pendingServiceUpdateDecision.ts";
 import {
   abortServiceSubprocess,
@@ -1085,6 +1086,7 @@ async function admitServiceDatabase(
   target: ServiceDatabaseTarget,
   mode: "shared" | "exclusive",
   purpose: "update" | "terminal-fence" = "update",
+  provedSealed = false,
 ): Promise<ServiceDatabaseAdmission> {
   const statePath = NodePath.join(baseDir, "userdata");
   const databaseDir = NodePath.dirname(target.location.databasePath);
@@ -1107,6 +1109,7 @@ async function admitServiceDatabase(
     if (blockage !== undefined) return refuse(blockage);
     if (
       purpose === "update" &&
+      !provedSealed &&
       directories.some((directory) => readServiceLayout(directory) !== "legacy")
     ) {
       return refuse("secret-store-maintenance");
@@ -1124,7 +1127,7 @@ async function admitServiceDatabase(
       }
     }
     const lease =
-      purpose === "terminal-fence"
+      purpose === "terminal-fence" || provedSealed
         ? acquireServiceLayout(statePath, directories, mode, () => undefined)
         : acquireServiceLayout(statePath, directories, mode);
     if (!lease.ok) return refuse(lease.reason);
@@ -1161,9 +1164,10 @@ function sameServiceSelection(selected: ServiceState, expected: ServiceState): b
     : true;
 }
 
-type RuntimeProof =
+type RuntimeProof = (
   | { readonly status: "missing" | "blocked" }
-  | { readonly status: "ready"; readonly stillInstalled: () => Promise<boolean> };
+  | { readonly status: "ready"; readonly stillInstalled: () => Promise<boolean> }
+) & { readonly store?: ServiceLayoutProof };
 type CheckedPendingUpdate = {
   readonly facts: PendingUpdateFacts;
   readonly target: ServiceDatabaseTarget;
@@ -1242,6 +1246,11 @@ export class Launcher {
   readonly #serviceUnit: ServiceUnit | undefined;
   readonly #environment: Readonly<NodeJS.ProcessEnv>;
   #childEnvironment: NodeJS.ProcessEnv | undefined;
+  readonly #sealedExecutables = new Map<
+    string,
+    Awaited<ReturnType<typeof inspectPinnedServiceExecutable>>
+  >();
+  #sealedUpdate: { readonly id: string; readonly keyId: string } | undefined;
   readonly #stateDirOwnerPollMs: number;
   #stateDirFreeProbes = 0;
   readonly #logs: ReturnType<typeof serviceLogs> | undefined;
@@ -1497,6 +1506,8 @@ export class Launcher {
     stateDir: string,
     updateId?: string,
     storeVersion = 1,
+    liveDatabasePath?: string,
+    signal = this.#stopSignal.signal,
   ): Promise<RuntimeProof> {
     const paths = runtimePaths(this.#baseDir, version);
     const { entryPath } = paths;
@@ -1506,39 +1517,45 @@ export class Launcher {
       entryPath,
       env: { ...this.#environment, [SERVICE_PREFLIGHT_UPDATE_ID_ENV]: updateId },
     };
-    const signal = this.#stopSignal.signal;
     try {
       const sentinel = readSmallServiceFile(paths.sentinelPath, 1024);
       if (sentinel === undefined) return { status: "missing" };
       if (sentinel.trim() !== version) return { status: "blocked" };
       const identity = await inspectPinnedServiceExecutable(paths);
-      const capabilities = readRuntimeCapabilities(
-        await runServiceArtifactProbe(
-          artifact,
-          RUNTIME_CAPABILITIES_ARGS,
-          SERVICE_CAPABILITIES_TIMEOUT_MS,
-          signal,
-        ),
-      );
-      if (!runtimeCanReadSecretStore(capabilities, storeVersion)) {
-        return { status: "blocked" };
-      }
-      if (capabilities.status === "ready") {
-        const guard = await runServiceArtifactProbe(
-          artifact,
-          LAUNCHER_GUARD_ARGS,
-          SERVICE_CAPABILITIES_TIMEOUT_MS,
-          signal,
+      const sealed = storeVersion === 2 ? this.#sealedExecutables.get(version) : undefined;
+      let supportsStateDir = true;
+      if (sealed?.identity !== identity.identity || sealed.path !== identity.path) {
+        const capabilities = readRuntimeCapabilities(
+          await runServiceArtifactProbe(
+            artifact,
+            RUNTIME_CAPABILITIES_ARGS,
+            SERVICE_CAPABILITIES_TIMEOUT_MS,
+            signal,
+          ),
         );
-        const witness = readLauncherGuard(guard);
-        if (witness?.path !== identity.path || (storeVersion === 2 && witness.version !== 2)) {
+        if (!runtimeCanReadSecretStore(capabilities, storeVersion)) {
           return { status: "blocked" };
+        }
+        supportsStateDir = capabilities.status === "ready";
+        if (supportsStateDir) {
+          const guard = await runServiceArtifactProbe(
+            artifact,
+            LAUNCHER_GUARD_ARGS,
+            SERVICE_CAPABILITIES_TIMEOUT_MS,
+            signal,
+          );
+          const witness = readLauncherGuard(guard);
+          if (witness?.path !== identity.path || (storeVersion === 2 && witness.version !== 2)) {
+            return { status: "blocked" };
+          }
+          if (storeVersion === 2 && (await serviceExecutableMatches(entryPath, identity)))
+            this.#sealedExecutables.set(version, identity);
         }
       }
       const stillInstalled = async () =>
         readSmallServiceFile(paths.sentinelPath, 1024)?.trim() === version &&
         (await serviceExecutableMatches(entryPath, identity));
-      if (storeVersion === 2) {
+      if (storeVersion === 2 && liveDatabasePath === undefined) {
         return (await stillInstalled())
           ? { status: "ready", stillInstalled }
           : { status: "blocked" };
@@ -1549,20 +1566,24 @@ export class Launcher {
           databasePath,
           stateDir,
           launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
-          supportsStateDir: capabilities.status === "ready",
+          supportsStateDir,
+          ...(liveDatabasePath === undefined ? {} : { liveDatabasePath }),
         }),
         SERVICE_PREFLIGHT_TIMEOUT_MS,
         signal,
         updateId !== undefined,
       );
-      if (
-        readServicePreflightResult(result, SERVICE_LAUNCHER_PROTOCOL, version)?.status !==
-          "ready" ||
-        !(await stillInstalled())
-      ) {
-        return { status: "blocked" };
-      }
-      return { status: "ready", stillInstalled };
+      const preflight = readServicePreflightResult(
+        result,
+        SERVICE_LAUNCHER_PROTOCOL,
+        version,
+        liveDatabasePath !== undefined,
+      );
+      if (preflight === undefined || !(await stillInstalled())) return { status: "blocked" };
+      const witness = preflight.store === undefined ? {} : { store: preflight.store };
+      return preflight.status === "ready"
+        ? { status: "ready", stillInstalled, ...witness }
+        : { status: "blocked", ...witness };
     } catch (cause) {
       return { status: (cause as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "blocked" };
     }
@@ -1579,6 +1600,47 @@ export class Launcher {
     ) {
       NodeFS.rmSync(marker, { force: true });
     }
+  }
+
+  async #probeSealedUpdate(
+    pending: PendingServiceUpdate,
+    target: ServiceDatabaseTarget,
+    phase: PendingExecutionOptions["phase"],
+    signal: AbortSignal,
+  ) {
+    const snapshot = inspectServiceSnapshot(this.#baseDir, pending, target);
+    const stateDir = NodePath.join(this.#baseDir, "userdata");
+    const liveDatabase = target.location.databasePath;
+    const fallbackDatabase =
+      snapshot.status === "matches" ? databaseBackupFile(snapshot.directory) : liveDatabase;
+    const probe = (version: string, database: string) =>
+      this.#probeRuntime(version, database, stateDir, pending.id, 2, pending.dbPath, signal);
+    const [candidate, fallback] = await Promise.all([
+      probe(pending.targetVersion, liveDatabase),
+      probe(pending.fromVersion, fallbackDatabase),
+    ]);
+    const layouts = [candidate.store, fallback.store];
+    const transition = layouts.find(
+      (store) =>
+        store !== undefined && store.layout !== "unproved" && store.layout !== "stable-sealed",
+    );
+    const keys = new Set(
+      layouts.flatMap((store) => (store?.layout === "stable-sealed" ? [store.keyId] : [])),
+    );
+    const keyId = keys.size === 1 && transition === undefined ? [...keys][0] : undefined;
+    const layout = transition?.layout ?? (keyId === undefined ? "unproved" : "stable-sealed");
+    const candidateStatus =
+      (phase === "rollback" || phase === "operator-abandon" || snapshot.interrupted) &&
+      candidate.store?.layout === "stable-sealed"
+        ? "ready"
+        : candidate.status;
+    return {
+      candidate,
+      fallback,
+      keyId,
+      layout,
+      candidateStatus,
+    } as const;
   }
 
   async #withPendingDecision<A>(
@@ -1632,14 +1694,12 @@ export class Launcher {
       }
       const stateDir = NodePath.join(this.#baseDir, "userdata");
       const gate = decidePendingServiceUpdate({
-        phase: "start",
+        phase: "layout",
         stopped: stopped(),
         serving: phase === "operator-abandon" || this.#servingLock !== undefined,
-        selection: "matches",
-        layout: readServiceLayout(stateDir),
-        update: "pending",
       });
-      if (gate.action === "park" || gate.action === "stop") return await perform(gate);
+      if (gate.action === "park") return await perform(gate);
+      if (gate.action === "stop") return await perform({ action: "stop" });
       let target: ServiceDatabaseTarget;
       try {
         target = inspectServiceDatabase(this.#baseDir, pending.dbPath);
@@ -1651,6 +1711,32 @@ export class Launcher {
           ? "exclusive"
           : "shared";
       const directory = NodePath.dirname(target.location.databasePath);
+      const rememberedKey =
+        this.#sealedUpdate?.id === pending.id ? this.#sealedUpdate.keyId : undefined;
+      const sealed =
+        rememberedKey !== undefined ||
+        readServiceLayout(stateDir) === "unproved" ||
+        readServiceLayout(directory) === "unproved";
+      const before =
+        sealed && rememberedKey === undefined
+          ? await this.#probeSealedUpdate(pending, target, phase, signal)
+          : undefined;
+      const layoutGate = (observation: NonNullable<typeof before>, expectedKey?: string) =>
+        decidePendingServiceUpdate({
+          phase: "layout",
+          stopped: stopped(),
+          layout:
+            expectedKey !== undefined && observation.keyId !== expectedKey
+              ? "unproved"
+              : observation.layout,
+          candidate: observation.candidateStatus,
+          fallback: observation.fallback.status,
+        });
+      if (before !== undefined) {
+        const gate = layoutGate(before);
+        if (gate.action === "park") return await perform(gate);
+        if (gate.action === "stop") return await perform({ action: "stop" });
+      }
       const fence = {
         updateId: pending.id,
         launcherBaseDir: NodeFS.realpathSync(this.#baseDir),
@@ -1663,7 +1749,7 @@ export class Launcher {
           }
         }
       };
-      if (mode === "exclusive" && readServiceUpdateFence(directory) === undefined) {
+      if (!sealed && mode === "exclusive" && readServiceUpdateFence(directory) === undefined) {
         const repair = await admitServiceDatabase(this.#baseDir, target, "shared");
         if (!repair.ok) {
           return await perform(
@@ -1680,10 +1766,27 @@ export class Launcher {
           repair.release();
         }
       }
-      const admission = await admitServiceDatabase(this.#baseDir, target, mode);
-      const admitted = { ...facts, selectionMatches, admission, database: target.database };
+      const admission = await admitServiceDatabase(this.#baseDir, target, mode, "update", sealed);
+      const admitted = {
+        ...facts,
+        selectionMatches,
+        admission,
+        database: target.database,
+        ...(sealed ? { layout: "stable-sealed" as const } : {}),
+      };
       if (!admission.ok) return await perform(decidePendingServiceUpdate(admitted));
       try {
+        const proved = sealed
+          ? await this.#probeSealedUpdate(pending, target, phase, signal)
+          : undefined;
+        if (proved !== undefined) {
+          const gate = layoutGate(proved, before?.keyId ?? rememberedKey);
+          if (gate.action === "park") return await perform(gate);
+          if (gate.action === "stop") return await perform({ action: "stop" });
+          admission.assertHeld();
+          if (proved.keyId !== undefined)
+            this.#sealedUpdate = { id: pending.id, keyId: proved.keyId };
+        }
         const publishFence = (beforePublish?: () => void) =>
           publishServiceUpdateFence(directory, fence, () => {
             beforePublish?.();
@@ -1726,7 +1829,9 @@ export class Launcher {
         let fallback: RuntimeProof = { status: "blocked" };
         let candidate: RuntimeProof = { status: "blocked" };
         let unprovedFallback: RuntimeProof | undefined;
-        if (phase === "accept") {
+        if (proved !== undefined) {
+          ({ candidate, fallback } = proved);
+        } else if (phase === "accept") {
           fallback = {
             status: "ready",
             stillInstalled: () => runtimeExists(this.#baseDir, pending.fromVersion),
@@ -2405,7 +2510,7 @@ export class Launcher {
             return false;
           },
         );
-        if (started && repoint && decision.repoint) await this.#repointServiceUnit(version);
+        if (started && repoint) await this.#repointServiceUnit(version);
       }
     }
   }
@@ -2704,21 +2809,26 @@ export class Launcher {
       const stateDir = NodePath.join(this.#baseDir, "userdata");
       const dbPath = NodePath.join(stateDir, "statev2.sqlite");
       const inspectDatabase = () =>
-        readServiceLayout(stateDir) === "legacy" && NodeFS.existsSync(stateDir)
-          ? inspectServiceDatabase(this.#baseDir, dbPath)
-          : undefined;
+        NodeFS.existsSync(stateDir) ? inspectServiceDatabase(this.#baseDir, dbPath) : undefined;
       const database = inspectDatabase();
+      const touched = readServiceLayout(stateDir) === "unproved";
+      const probe = () =>
+        this.#probeRuntime(
+          version,
+          dbPath,
+          touched ? stateDir : physicalServiceDatabaseDirectory(stateDir, dbPath),
+          touched ? NodeCrypto.randomUUID() : undefined,
+          touched ? 2 : 1,
+          touched ? dbPath : undefined,
+        );
       let proof: RuntimeProof | undefined;
-      if (repointed !== contents) {
-        const preflightLease = acquireLiveServiceLayout(stateDir, dbPath);
+      if (repointed !== contents || touched) {
+        const preflightLease = acquireLiveServiceLayout(stateDir, dbPath, undefined, "launcher");
         if (!preflightLease.ok) return;
         try {
-          proof = await this.#probeRuntime(
-            version,
-            dbPath,
-            physicalServiceDatabaseDirectory(stateDir, dbPath),
-          );
-          if (proof.status !== "ready") return;
+          proof = await probe();
+          if (proof.status !== "ready" || (touched && proof.store?.layout !== "stable-sealed"))
+            return;
           preflightLease.assertHeld();
         } finally {
           preflightLease.release();
@@ -2729,7 +2839,12 @@ export class Launcher {
         if (!sameServiceSelection(await readServiceState(this.#statePath), this.#state)) return;
         const releaseUnit = await acquireServiceSelectionLock(unit.path, signal);
         try {
-          const lease = acquireLiveServiceLayout(stateDir, dbPath);
+          const lease = acquireLiveServiceLayout(
+            stateDir,
+            dbPath,
+            undefined,
+            touched ? () => undefined : "legacy",
+          );
           if (!lease.ok) return;
           try {
             if (decodeServiceUnit(await NodeFSP.readFile(unit.path)) !== contents) return;
@@ -2740,7 +2855,18 @@ export class Launcher {
                 : current === undefined || !sameServiceDatabase(database, current)
             )
               return;
-            if (proof !== undefined) {
+            if (touched) {
+              const verified = await probe();
+              if (
+                verified.status !== "ready" ||
+                verified.store?.layout !== "stable-sealed" ||
+                proof?.store?.layout !== "stable-sealed" ||
+                verified.store.keyId !== proof.store.keyId
+              )
+                return;
+              proof = verified;
+            }
+            if (proof !== undefined && repointed !== contents) {
               if ((await this.#recheckRuntime(proof)) !== "ready") return;
               await writeServiceUnit(unit.path, repointed, () => {
                 signal.throwIfAborted();

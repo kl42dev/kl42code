@@ -162,6 +162,10 @@ export function serviceLayoutMessage(
       return `A conversion of the secret store is unfinished. Stop T3 Code for this home and run \`t3 secrets-store recover --base-dir ${home}\`.`;
     case "selection-locked":
       return "Another operation is changing the service selection. Wait for it to finish, then retry.";
+    case "sealed-fallback-unproved":
+      return "The previous runtime could not prove it reads this sealed secret store and can roll back the update. Choose a previous runtime that supports the sealed format before updating.";
+    case "sealed-candidate-unproved":
+      return "The target runtime could not prove it reads this sealed secret store and the selected database. Choose a runtime that supports the sealed format.";
     case "database-target-unproved":
     case "database-admission-changed":
       return "Could not verify the physical database for this service. Check the database path and permissions, then retry.";
