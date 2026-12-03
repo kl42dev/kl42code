@@ -17,7 +17,7 @@ import {
 import {
   abortServiceSubprocess,
   inspectPinnedServiceExecutable,
-  launcherGuardPath,
+  readLauncherGuard,
   LAUNCHER_GUARD_ARGS,
   readRuntimeCapabilities,
   readServicePreflightResult,
@@ -1391,6 +1391,8 @@ export class Launcher {
     databasePath: string,
     stateDir: string,
     updateId?: string,
+    storeVersion = 1,
+    allowOwnedCleanup = false,
   ): Promise<RuntimeProof> {
     const paths = runtimePaths(this.#baseDir, version);
     const { entryPath } = paths;
@@ -1416,7 +1418,8 @@ export class Launcher {
       );
       if (
         capabilities.status === "invalid" ||
-        (capabilities.status === "ready" && !capabilities.versions.includes(1))
+        (capabilities.status === "missing" && storeVersion === 2) ||
+        (capabilities.status === "ready" && !capabilities.versions.includes(storeVersion))
       ) {
         return { status: "blocked" };
       }
@@ -1427,7 +1430,10 @@ export class Launcher {
           SERVICE_CAPABILITIES_TIMEOUT_MS,
           signal,
         );
-        if (launcherGuardPath(guard) !== identity.path) return { status: "blocked" };
+        const witness = readLauncherGuard(guard);
+        if (witness?.path !== identity.path || (allowOwnedCleanup && witness.version !== 2)) {
+          return { status: "blocked" };
+        }
       }
       const result = await runServiceArtifactProbe(
         artifact,
@@ -1436,6 +1442,7 @@ export class Launcher {
           stateDir,
           launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
           supportsStateDir: capabilities.status === "ready",
+          allowOwnedCleanup,
         }),
         SERVICE_PREFLIGHT_TIMEOUT_MS,
         signal,
@@ -2198,7 +2205,14 @@ export class Launcher {
           if (cause instanceof ServiceUpdateFenceReadError) throw cause;
           return decide({ selection: "matches", blockage: "service_update_pending" });
         }
-        const lease = acquireLiveServiceLayout(stateDir, databasePath);
+        const canClean =
+          selected.activeVersion === version && selected.update?.status !== "pending";
+        const lease = acquireLiveServiceLayout(
+          stateDir,
+          databasePath,
+          undefined,
+          canClean ? "owned-start" : "stable",
+        );
         if (!lease.ok)
           return decide({
             selection: "matches",
@@ -2215,9 +2229,18 @@ export class Launcher {
             version,
             databasePath,
             physicalServiceDatabaseDirectory(stateDir, databasePath),
+            undefined,
+            lease.version,
+            lease.cleanup,
           );
           if (proved.status !== "ready")
-            return decide({ selection: "matches", blockage: `active-preflight-${proved.status}` });
+            return decide({
+              selection: "matches",
+              blockage:
+                lease.version === 2
+                  ? `active-v2-preflight-${proved.status}`
+                  : `active-preflight-${proved.status}`,
+            });
           if (stopped()) return decide({ selection: "matches" });
           release = await acquireServiceSelectionLock(
             this.#statePath,
@@ -2704,7 +2727,11 @@ export class Launcher {
         ? " Verify the snapshot, stop the launcher, and retry abandon-update with --accept-unproved-snapshot."
         : reason === "snapshot-unproved"
           ? " Check the update snapshot and previous runtime before restarting."
-          : "";
+          : reason.startsWith("active-v2-preflight-") ||
+              reason === "legacy_cleanup" ||
+              reason === "v2_cleanup"
+            ? " Use a compatible current runtime. Run t3 secrets-store status with this home's explicit --base-dir to check recovery before attempting a downgrade."
+            : "";
     this.#log(
       `[service-launcher] The launcher for ${this.#baseDir} is parked for maintenance (${reason}).${detail}${recovery} Parking without changing the database until the service is stopped or restarted.\n`,
     );

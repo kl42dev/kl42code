@@ -166,6 +166,7 @@ const runServerCommand = Effect.fn("server.runServerCommand")(function* (
   const selectAutomaticPort = yield* provideDefaultProcessRunner(AutomaticPort.make);
   const config = yield* resolveServerConfig(flags, logLevel, {
     ...options,
+    deferSecretStoreCleanup: true,
     selectAutomaticPort,
   }).pipe(
     Effect.catchTags({

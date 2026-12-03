@@ -41,6 +41,7 @@ import {
 } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
 import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SecretRequests from "./SecretRequests.ts";
@@ -95,6 +96,7 @@ const withService = <A, E>(
     readonly fields?: ReadonlyArray<{ readonly name: string; readonly label: string }>;
     readonly directory?: string;
     readonly serverConfig?: ServerConfig.ServerConfig["Service"];
+    readonly diskStore?: ServerSecretStore.ServerSecretStore["Service"];
     readonly runStatus?: string;
     readonly initialSecretStatus?: string;
     readonly removeFails?: boolean;
@@ -120,49 +122,57 @@ const withService = <A, E>(
       options.resolver ?? fakeVault().layer,
       Layer.succeed(
         ServerSecretStore.ServerSecretStore,
-        ServerSecretStore.ServerSecretStore.of({
-          ...(options.directory === undefined ? {} : { directory: options.directory }),
-          get: (name) => Effect.yieldNow.pipe(Effect.as(Option.fromNullishOr(stored.get(name)))),
-          set: (name, value) => Effect.sync(() => void stored.set(name, value)),
-          create: (name, value) =>
-            stored.has(name)
-              ? Effect.fail(
-                  new ServerSecretStore.SecretStorePersistError({
-                    resource: name,
-                    cause: new PlatformError.PlatformError(
-                      new PlatformError.SystemError({
-                        _tag: "AlreadyExists",
-                        module: "FileSystem",
-                        method: "open",
-                      }),
-                    ),
-                  } as never),
-                )
-              : Effect.sync(() => void stored.set(name, value)).pipe(
-                  Effect.andThen(options.afterCreate ?? Effect.void),
+        options.diskStore ??
+          ServerSecretStore.ServerSecretStore.of({
+            ...(options.directory === undefined ? {} : { directory: options.directory }),
+            get: (name) =>
+              Effect.yieldNow.pipe(
+                Effect.map(() =>
+                  Option.map(Option.fromNullishOr(stored.get(name)), (value) =>
+                    Uint8Array.from(value),
+                  ),
                 ),
-          getOrCreateRandom: (name, bytes) =>
-            Effect.sync(() => {
-              const existing = stored.get(name);
-              if (existing) return existing;
-              const value = new Uint8Array(bytes).fill(7);
-              stored.set(name, value);
-              return value;
-            }),
-          remove: (name) =>
-            (options.beforeRemove ? options.beforeRemove(name) : Effect.void).pipe(
-              Effect.andThen(
-                options.removeFails
-                  ? Effect.fail(
-                      new ServerSecretStore.SecretStorePersistError({
-                        resource: name,
-                        cause: new Error("read-only"),
-                      }),
-                    )
-                  : Effect.sync(() => void stored.delete(name)),
               ),
-            ),
-        }),
+            set: (name, value) => Effect.sync(() => void stored.set(name, value)),
+            create: (name, value) =>
+              stored.has(name)
+                ? Effect.fail(
+                    new ServerSecretStore.SecretStorePersistError({
+                      resource: name,
+                      cause: new PlatformError.PlatformError(
+                        new PlatformError.SystemError({
+                          _tag: "AlreadyExists",
+                          module: "FileSystem",
+                          method: "open",
+                        }),
+                      ),
+                    } as never),
+                  )
+                : Effect.sync(() => void stored.set(name, value)).pipe(
+                    Effect.andThen(options.afterCreate ?? Effect.void),
+                  ),
+            getOrCreateRandom: (name, bytes) =>
+              Effect.sync(() => {
+                const existing = stored.get(name);
+                if (existing) return existing;
+                const value = new Uint8Array(bytes).fill(7);
+                stored.set(name, value);
+                return value;
+              }),
+            remove: (name) =>
+              (options.beforeRemove ? options.beforeRemove(name) : Effect.void).pipe(
+                Effect.andThen(
+                  options.removeFails
+                    ? Effect.fail(
+                        new ServerSecretStore.SecretStorePersistError({
+                          resource: name,
+                          cause: new Error("read-only"),
+                        }),
+                      )
+                    : Effect.sync(() => void stored.delete(name)),
+                ),
+              ),
+          }),
       ),
       Layer.mock(ThreadManagementService.ThreadManagementService)({
         // Reads yield like a real store, so two answers can both see a pending card.
@@ -1939,4 +1949,79 @@ it.effect(
         assert.notInclude(line, relocatedDir);
       }
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "keeps a converted saved ref and preserves its tampered record when the expiry sweep cannot authenticate it",
+  () =>
+    Effect.gen(function* () {
+      const { fixture, serverConfig } = yield* acquireSecretFixture("t3-ref-conversion-");
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      yield* TestClock.setTime(BASE_TEST_TIME_MS);
+      const ref = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const diskStore = yield* ServerSecretStore.make;
+          return yield* withService(
+            ({ service }) =>
+              Effect.gen(function* () {
+                yield* service.answer({
+                  threadId,
+                  turnItemId,
+                  answer: { type: "save", secret: "fixture-value" },
+                });
+                return Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+              }),
+            { serverConfig, diskStore },
+          );
+        }).pipe(Effect.provideService(ServerConfig.ServerConfig, serverConfig)),
+      );
+      yield* Effect.promise(async () => {
+        const lease = acquireLayoutLock(fixture.stateDir, { mode: "exclusive", busyTimeoutMs: 0 });
+        try {
+          await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+        } finally {
+          lease.release();
+        }
+      });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const diskStore = yield* ServerSecretStore.make;
+          yield* withService(
+            ({ service }) =>
+              Effect.gen(function* () {
+                assert.equal(
+                  Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId })),
+                  ref,
+                );
+              }),
+            { serverConfig, diskStore },
+          );
+        }).pipe(Effect.provideService(ServerConfig.ServerConfig, serverConfig)),
+      );
+
+      const saved = path.join(
+        fixture.stateDir,
+        "secrets-v2",
+        `secret-request-${ref.slice("secret-ref:".length)}.bin`,
+      );
+      const changed = yield* fs.readFile(saved);
+      changed[changed.length - 1]! ^= 1;
+      yield* fs.writeFile(saved, changed, { mode: 0o600 });
+      yield* TestClock.setTime(BASE_TEST_TIME_MS + 2 * 24 * 60 * 60 * 1000);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const diskStore = yield* ServerSecretStore.make;
+          yield* withService(
+            ({ service }) =>
+              Effect.gen(function* () {
+                const error = yield* Effect.flip(service.savedRef({ threadId, turnItemId }));
+                assert.equal(error.reason, "read_failed");
+                assert.isTrue(yield* fs.exists(saved));
+              }),
+            { serverConfig, diskStore },
+          );
+        }).pipe(Effect.provideService(ServerConfig.ServerConfig, serverConfig)),
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

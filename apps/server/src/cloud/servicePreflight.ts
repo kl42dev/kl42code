@@ -18,7 +18,7 @@ import {
 import {
   inspectPinnedServiceExecutable,
   inspectServiceExecutable,
-  launcherGuardPath,
+  readLauncherGuard,
   LAUNCHER_GUARD_ARGS,
   type ServiceArtifactCommand,
   readRuntimeCapabilities,
@@ -62,6 +62,7 @@ export function runServicePreflight(input: {
   readonly launcherProtocol: number;
   readonly version?: string;
   readonly updateId?: string | undefined;
+  readonly allowOwnedCleanup?: boolean;
 }): ServicePreflightResult {
   const version = input.version ?? packageJson.version;
   const { launcherProtocol, platform } = input;
@@ -107,13 +108,23 @@ export function runServicePreflight(input: {
     );
   }
   const layout = readServiceLayout(stateDir);
-  if (layout !== "legacy") {
+  const cleanup = layout === "legacy_cleanup" || layout === "v2_cleanup";
+  if (
+    layout !== "legacy" &&
+    layout !== "v2" &&
+    !(cleanup && input.allowOwnedCleanup && input.updateId === undefined)
+  ) {
     return { status: "blocked", version, reason: serviceLayoutMessage(layout) };
   }
 
   const admission =
     input.updateId === undefined
-      ? acquireLiveServiceLayout(stateDir, input.databasePath)
+      ? acquireLiveServiceLayout(
+          stateDir,
+          input.databasePath,
+          undefined,
+          input.allowOwnedCleanup ? "owned-start" : "stable",
+        )
       : undefined;
   if (admission?.ok === false) {
     return blocked(layoutRefusal(admission, platform));
@@ -174,13 +185,21 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     readonly stateDir: string;
     readonly launcherProtocol: SupportedLauncherProtocol;
     readonly legacyLauncherProtocol?: SupportedLauncherProtocol;
+    readonly allowOwnedCleanup?: boolean;
   }) {
     const step = "running the staged service preflight";
     const platform = yield* HostProcess.Platform;
     const blocked = (reason: string) =>
       new PinnedRuntimePreflightBlockedError({ version: input.targetVersion, reason });
     const admission = yield* Effect.acquireRelease(
-      Effect.sync(() => acquireLiveServiceLayout(input.stateDir, input.databasePath)),
+      Effect.sync(() =>
+        acquireLiveServiceLayout(
+          input.stateDir,
+          input.databasePath,
+          undefined,
+          input.allowOwnedCleanup ? "owned-start" : "stable",
+        ),
+      ),
       (admission) =>
         Effect.sync(() => {
           if (admission.ok) admission.release();
@@ -212,7 +231,8 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     );
     if (
       capabilities.status === "invalid" ||
-      (capabilities.status === "ready" && !capabilities.versions.includes(1))
+      (capabilities.status === "missing" && admission.version === 2) ||
+      (capabilities.status === "ready" && !capabilities.versions.includes(admission.version))
     ) {
       return yield* blocked(
         "The target runtime could not confirm it supports this T3 home's secret-store layout.",
@@ -220,7 +240,8 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     }
     if (capabilities.status === "ready") {
       const guard = yield* run(LAUNCHER_GUARD_ARGS, SERVICE_CAPABILITIES_TIMEOUT_MS);
-      if (launcherGuardPath(guard) !== executable.path) {
+      const witness = readLauncherGuard(guard);
+      if (witness?.path !== executable.path || (admission.cleanup && witness.version !== 2)) {
         return yield* blocked(
           "The target runtime did not answer the capability probe from its own executable.",
         );
@@ -236,6 +257,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         stateDir,
         launcherProtocol,
         supportsStateDir: capabilities.status === "ready",
+        allowOwnedCleanup: admission.cleanup,
       }),
       SERVICE_PREFLIGHT_TIMEOUT_MS,
     );
@@ -293,11 +315,12 @@ export const probeServiceLauncherCapabilities = Effect.fn("cloud.service_preflig
         timeout: SERVICE_CAPABILITIES_TIMEOUT_MS,
       })
       .pipe(Effect.mapError(failed));
+    const guard = readLauncherGuard(result);
     if (
-      launcherGuardPath(result) !== executable.path ||
+      guard?.path !== executable.path ||
       !(yield* Effect.promise(() => serviceExecutableMatches(artifact.entryPath, executable)))
     )
       return yield* failed();
-    return executable;
+    return { ...executable, secretStoreGuard: guard.version };
   },
 );

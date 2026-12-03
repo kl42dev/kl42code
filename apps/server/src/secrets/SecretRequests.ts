@@ -27,7 +27,6 @@ import * as Mac from "effect/crypto/Mac";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Hex from "effect/encoding/Hex";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -43,6 +42,11 @@ import {
   verifyProtectedDirectoryNameAsync,
 } from "../auth/protectedDirectory.ts";
 import { SECRET_REQUEST_FILES_DIRNAME } from "../auth/serverInternalPaths.ts";
+import {
+  openSecretStoreHome,
+  type StoreBoundary,
+  type StoreDirectory,
+} from "../auth/secretStoreFiles.ts";
 import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import * as ServerConfig from "../config.ts";
 import * as Metrics from "../observability/Metrics.ts";
@@ -449,7 +453,7 @@ interface LegacySecretsScan {
   readonly blockers: ReadonlyArray<LegacySecretsPreflightBlocker>;
   readonly expiredLegacyFiles: ReadonlyArray<LegacyFileCandidate>;
   readonly staleTemps: ReadonlyArray<LegacyFileCandidate>;
-  readonly staleLocks: ReadonlyArray<string>;
+  readonly staleLocks: ReadonlyArray<LegacyFileCandidate>;
   readonly filesDirPath: string | undefined;
   readonly removableFilesDir: boolean;
 }
@@ -480,7 +484,7 @@ const scanLegacySecretsDirectoryAsync = async (
   const blockers: Array<LegacySecretsPreflightBlocker> = [];
   const expiredLegacyFiles: Array<LegacyFileCandidate> = [];
   const staleTemps: Array<LegacyFileCandidate> = [];
-  const staleLocks: Array<string> = [];
+  const staleLocks: Array<LegacyFileCandidate> = [];
   let filesDirPath: string | undefined;
   let removableFilesDir = false;
 
@@ -643,7 +647,7 @@ const scanLegacySecretsDirectoryAsync = async (
         blockers.push({ reason: "non_empty_lease_dir", path: entryPath });
         continue;
       }
-      staleLocks.push(entryPath);
+      staleLocks.push({ path: entryPath, identity: { dev: stat.dev, ino: stat.ino } });
       continue;
     }
 
@@ -685,7 +689,7 @@ export const classifyLegacySecretsDirectory = Effect.fn(
     blockers: scan.blockers,
     expiredLegacyFiles: scan.expiredLegacyFiles.map((entry) => entry.path),
     staleTemps: scan.staleTemps.map((entry) => entry.path),
-    staleLocks: scan.staleLocks,
+    staleLocks: scan.staleLocks.map((entry) => entry.path),
     removableFilesDir: scan.removableFilesDir,
   } satisfies LegacySecretsClassification;
 });
@@ -699,8 +703,9 @@ export const cleanLegacySecretsDirectory = Effect.fn("SecretRequests.cleanLegacy
     readonly stateDir: string;
     readonly secretsDir: string;
     readonly owner: string;
-    readonly layoutLease: LayoutLockLease;
+    readonly layoutLease: Pick<LayoutLockLease, "mode" | "assertHeld">;
     readonly nowMs?: number;
+    readonly fault?: StoreBoundary;
   }) {
     if (input.owner.trim().length === 0 || input.layoutLease.mode !== "exclusive") {
       return yield* new SecretRequestError({ reason: "store_failed" });
@@ -730,48 +735,64 @@ export const cleanLegacySecretsDirectory = Effect.fn("SecretRequests.cleanLegacy
         const removedStaleTemps: Array<string> = [];
         const removedStaleLocks: Array<string> = [];
         let removedFilesDir = false;
-        const cleanupBlockers: Array<LegacySecretsPreflightBlocker> = [];
 
-        for (const candidate of initial.expiredLegacyFiles) {
-          try {
-            if (await unlinkIfMatchesIdentityAsync(candidate.path, candidate.identity)) {
-              retiredExpiredFiles.push(candidate.path);
+        using home = openSecretStoreHome(
+          NodePath.dirname(input.stateDir),
+          input.stateDir,
+          platform,
+        );
+        using source = home.state.directory("secrets", "trusted");
+        const fault = input.fault ?? (() => {});
+        if (source !== undefined) {
+          using files = source.directory("files");
+          const removeFile = (directory: StoreDirectory, candidate: LegacyFileCandidate) => {
+            const name = NodePath.basename(candidate.path);
+            const current = directory.statAt(name);
+            if (current === null) return false;
+            if (current.dev !== candidate.identity.dev || current.ino !== candidate.identity.ino) {
+              throw new Error("The legacy artifact changed during preflight.");
             }
-          } catch {
-            cleanupBlockers.push({ reason: "unreadable", path: candidate.path });
-          }
-        }
-        if (initial.removableFilesDir && initial.filesDirPath !== undefined) {
-          try {
-            const remaining = await NodeFSP.readdir(initial.filesDirPath);
-            if (remaining.length === 0) {
-              await NodeFSP.rmdir(initial.filesDirPath);
+            using opened = directory.file(name, current, "trusted");
+            fault("legacy-artifact:before-unlink");
+            opened.assertUnchanged();
+            directory.native.unlink(directory.fd, name, "file");
+            fault("legacy-artifact:after-unlink");
+            directory.sync("legacy-artifact-parent", fault);
+            return true;
+          };
+          if (files !== undefined) {
+            for (const candidate of initial.expiredLegacyFiles) {
+              if (removeFile(files, candidate)) retiredExpiredFiles.push(candidate.path);
+            }
+            if (initial.removableFilesDir && files.names().length === 0) {
+              files.assertAttached();
+              source.native.unlink(source.fd, "files", "directory");
+              source.sync("legacy-delivery-parent", fault);
               removedFilesDir = true;
             }
-          } catch {
-            cleanupBlockers.push({ reason: "unreadable", path: initial.filesDirPath });
           }
-        }
-        for (const candidate of initial.staleTemps) {
-          try {
-            if (await unlinkIfMatchesIdentityAsync(candidate.path, candidate.identity)) {
-              removedStaleTemps.push(candidate.path);
+          for (const candidate of initial.staleTemps) {
+            if (removeFile(source, candidate)) removedStaleTemps.push(candidate.path);
+          }
+          for (const candidate of initial.staleLocks) {
+            const name = NodePath.basename(candidate.path);
+            using lock = source.directory(name, "trusted");
+            if (lock === undefined) continue;
+            if (
+              lock.stat.dev !== candidate.identity.dev ||
+              lock.stat.ino !== candidate.identity.ino
+            ) {
+              throw new Error("The legacy lease changed during preflight.");
             }
-          } catch {
-            cleanupBlockers.push({ reason: "unreadable", path: candidate.path });
-          }
-        }
-        for (const lockDir of initial.staleLocks) {
-          try {
-            await NodeFSP.rmdir(lockDir);
-            removedStaleLocks.push(lockDir);
-          } catch {
-            cleanupBlockers.push({ reason: "unreadable", path: lockDir });
+            lock.assertAttached();
+            source.native.unlink(source.fd, name, "directory");
+            source.sync("legacy-lease-parent", fault);
+            removedStaleLocks.push(candidate.path);
           }
         }
 
         const rechecked = await scanLegacySecretsDirectoryAsync(input.secretsDir, nowMs, platform);
-        const allBlockers = [...cleanupBlockers, ...rechecked.blockers];
+        const allBlockers = rechecked.blockers;
         return {
           status: allBlockers.length === 0 ? "ready" : "blocked",
           blockers: allBlockers,
@@ -793,7 +814,7 @@ export class SecretRequests extends Context.Service<
     readonly savedRef: (input: {
       readonly threadId: ThreadId;
       readonly turnItemId: string;
-    }) => Effect.Effect<Option.Option<SecretRef>>;
+    }) => Effect.Effect<Option.Option<SecretRef>, SecretRequestError>;
     readonly consume: (input: {
       readonly ref: SecretRef;
       readonly projectId: ProjectId;
@@ -819,7 +840,6 @@ export class SecretRequests extends Context.Service<
 
 const make = Effect.gen(function* () {
   const store = yield* ServerSecretStore.ServerSecretStore;
-  const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const resolver = yield* SecretResolver.SecretResolver;
@@ -1037,8 +1057,13 @@ const make = Effect.gen(function* () {
   const savedRef: SecretRequests["Service"]["savedRef"] = Effect.fn("SecretRequests.savedRef")(
     function* (input) {
       const ref = yield* refFor(input.threadId, input.turnItemId);
-      const stored = yield* store.get(storeName(ref)).pipe(Effect.orElseSucceed(Option.none));
-      return Option.map(stored, () => ref);
+      const stored = yield* store
+        .get(storeName(ref))
+        .pipe(Effect.mapError((cause) => new SecretRequestError({ reason: "read_failed", cause })));
+      return Option.map(stored, (bytes) => {
+        bytes.fill(0);
+        return ref;
+      });
     },
   );
 
@@ -1074,9 +1099,13 @@ const make = Effect.gen(function* () {
     const stored = yield* store
       .get(storeName(input.ref))
       .pipe(Effect.mapError((cause) => new SecretRequestError({ reason: "read_failed", cause })));
-    const decoded = Option.flatMap(stored, (bytes) =>
-      decodeStored(new TextDecoder().decode(bytes)),
-    );
+    const decoded = Option.flatMap(stored, (bytes) => {
+      try {
+        return decodeStored(new TextDecoder().decode(bytes));
+      } finally {
+        bytes.fill(0);
+      }
+    });
     if (Option.isNone(decoded) || decoded.value.projectId !== input.projectId) {
       return yield* new SecretRequestError({ reason: "ref_unavailable" });
     }
@@ -1343,23 +1372,32 @@ const make = Effect.gen(function* () {
   });
 
   const sweepExpired = Effect.gen(function* () {
-    if (store.directory === undefined) return;
-    if ((yield* Effect.promise(() => probeDirectoryNotSymlink(store.directory!))) !== "directory") {
-      return;
-    }
+    const { listRecords, removeObserved } = store;
+    if (listRecords === undefined || removeObserved === undefined) return;
     const now = yield* Clock.currentTimeMillis;
-    const names = (yield* fileSystem.readDirectory(store.directory)).flatMap((file) => {
-      const match = STORE_NAME_PATTERN.exec(file);
-      return match?.[1] === undefined ? [] : [match[1]];
-    });
-    let removed = 0;
-    for (const name of names) {
-      const stored = yield* store.get(name).pipe(Effect.orElseSucceed(Option.none));
-      const decoded = Option.flatMap(stored, (bytes) =>
-        decodeStored(new TextDecoder().decode(bytes)),
-      );
-      if (Option.isSome(decoded) && now - decoded.value.savedAt <= SECRET_REF_TTL_MS) continue;
-      if (yield* removeLogged(name)) removed += 1;
+    const records = (yield* listRecords()).filter((record) =>
+      STORE_NAME_PATTERN.test(`${record.name}.bin`),
+    );
+    const [results, failures] = yield* Effect.partition(records, (record) =>
+      Effect.gen(function* () {
+        const stored = yield* store.get(record.name);
+        if (Option.isNone(stored)) return false;
+        const bytes = stored.value;
+        try {
+          const decoded = decodeStored(new TextDecoder().decode(bytes));
+          if (Option.isNone(decoded) || now - decoded.value.savedAt <= SECRET_REF_TTL_MS)
+            return false;
+          return yield* removeObserved(record);
+        } finally {
+          bytes.fill(0);
+        }
+      }),
+    );
+    const removed = results.filter(Boolean).length;
+    if (failures.length > 0) {
+      yield* Effect.logWarning("Could not verify some expired secret refs", {
+        failed: failures.length,
+      });
     }
     yield* Effect.annotateCurrentSpan({ "secret_request.expired_removed": removed });
   }).pipe(

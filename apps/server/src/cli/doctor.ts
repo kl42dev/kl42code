@@ -1,4 +1,5 @@
 import { DATABASE_COMPACTION_RECOMMENDED_BYTES } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -9,12 +10,13 @@ import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
+import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import * as BootService from "../cloud/bootService.ts";
 import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
-import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import { projectLocationFlags, resolveCliLocationConfig } from "./config.ts";
 import * as CliService from "./service.ts";
 
 const formatBytes = (bytes: number) =>
@@ -162,6 +164,18 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
     });
   }
 
+  if (classifySecretStoreLayout(stateDir).status !== "legacy") {
+    const { statusSecretStore } = yield* Effect.promise(
+      () => import("../auth/SecretStoreMigration.ts"),
+    );
+    const { renderSecretStoreStatus } = yield* Effect.promise(() => import("./secretsStore.ts"));
+    const platform = yield* HostProcess.Platform;
+    const architecture = yield* HostProcess.Architecture;
+    yield* renderSecretStoreStatus(
+      yield* Effect.promise(() => statusSecretStore({ baseDir, stateDir, platform, architecture })),
+      baseDir,
+    );
+  }
   const canCreateLock = explicitBase && !options.dryRun;
   // Short shared inspection scope closes completely before prompting or stopping the service.
   const inspected = yield* Effect.scoped(
@@ -330,11 +344,9 @@ export const doctorCommand = Command.make("doctor", {
       }
       const logLevel = yield* GlobalFlag.LogLevel;
       const hasExplicitBaseDir = Option.isSome(explicitBaseDir);
-      const canCreateLock = hasExplicitBaseDir && !flags.dryRun;
-      const config = yield* resolveCliAuthConfig(
+      const config = yield* resolveCliLocationConfig(
         { ...flags, baseDir: explicitBaseDir },
         logLevel,
-        canCreateLock ? undefined : { createLockIfMissing: false, skipSettingsOnMissingLock: true },
       );
       yield* runDoctor(config, {
         fix: flags.fix,

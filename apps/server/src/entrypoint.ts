@@ -24,3 +24,13 @@ export const isEntrypoint = (input: {
     return false;
   }
 };
+
+/** The subcommand, past global flags that may come first (two take a value). */
+export const topLevelCommand = (args: ReadonlyArray<string>) => {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (arg === "--log-level" || arg === "--completions") index++;
+    else if (!arg.startsWith("-")) return arg;
+  }
+  return undefined;
+};

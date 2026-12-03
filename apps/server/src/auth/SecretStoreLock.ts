@@ -10,6 +10,10 @@ export const SECRET_STORE_LOCK_FILENAME = "secret-store.lock";
 export const SECRET_STORE_LOCK_TEMP_PATTERN =
   /^\.secret-store\.lock\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
 
+export const SECRET_STORE_WRITE_LOCK_FILENAME = "secret-store-write.lock";
+export const SECRET_STORE_WRITE_LOCK_TEMP_PATTERN =
+  /^\.secret-store-write\.lock\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+
 const SQLITE_HEADER_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
 const SQLITE_LOCK_USER_VERSION = 1;
 const LOCK_FILE_MODE = 0o600;
@@ -73,7 +77,11 @@ interface RegistryEntry {
   readonly key: string;
   readonly identity: LockInodeIdentity;
   readonly mode: LayoutLockMode;
-  readonly db: NodeSqlite.DatabaseSync;
+  db?: NodeSqlite.DatabaseSync;
+  readonly writer?: {
+    readonly coordination: object;
+    reservations: number;
+  };
   readonly activeLeases: Set<symbol>;
   readonly boundPaths: Set<string>;
 }
@@ -94,7 +102,7 @@ export function getLayoutLockRegistryStatsForTest(): LayoutLockRegistryStats {
   return {
     openCount: registryOpenCount,
     closeCount: registryCloseCount,
-    activeInodes: inodeRegistry.size,
+    activeInodes: [...inodeRegistry.values()].filter((entry) => entry.db !== undefined).length,
     activeLeases,
   };
 }
@@ -251,7 +259,7 @@ const publishNewLockFile = (
 ): NodeFS.BigIntStats => {
   const tempPath = NodePath.join(
     canonicalStateDir,
-    `.secret-store.lock.${NodeCrypto.randomUUID()}.tmp`,
+    `.${NodePath.basename(canonicalLockPath)}.${NodeCrypto.randomUUID()}.tmp`,
   );
   let createdTemp = false;
   try {
@@ -391,6 +399,14 @@ const closeDbQuietly = (db: NodeSqlite.DatabaseSync): void => {
   }
 };
 
+function releaseRegistryEntry(entry: RegistryEntry) {
+  if (entry.db !== undefined || (entry.writer?.reservations ?? 0) > 0) return;
+  inodeRegistry.delete(entry.key);
+  for (const boundPath of entry.boundPaths) {
+    if (pathBindings.get(boundPath) === entry.key) pathBindings.delete(boundPath);
+  }
+}
+
 const makeLeaseHandle = (
   entry: RegistryEntry,
   canonicalStateDir: string,
@@ -450,13 +466,10 @@ const makeLeaseHandle = (
   release(): void {
     if (!entry.activeLeases.delete(leaseToken)) return;
     if (entry.activeLeases.size > 0) return;
-    inodeRegistry.delete(entry.key);
-    for (const boundPath of entry.boundPaths) {
-      if (pathBindings.get(boundPath) === entry.key) {
-        pathBindings.delete(boundPath);
-      }
-    }
-    closeDbQuietly(entry.db);
+    const db = entry.db;
+    delete entry.db;
+    releaseRegistryEntry(entry);
+    if (db !== undefined) closeDbQuietly(db);
   },
 });
 
@@ -497,13 +510,9 @@ export function acquireLayoutLocks(
   }
 }
 
-export function acquireLayoutLock(
-  stateDir: string,
-  options: AcquireLayoutLockOptions,
-): LayoutLockLease {
-  const createIfMissing = options.createIfMissing ?? false;
+function observeLockInode(stateDir: string, name: string, createIfMissing: boolean) {
   const canonicalStateDir = resolveExistingStateDir(stateDir, createIfMissing);
-  const canonicalLockPath = secretStoreLockPath(canonicalStateDir);
+  const canonicalLockPath = NodePath.join(canonicalStateDir, name);
 
   const existingBoundKey = pathBindings.get(canonicalLockPath);
   const existingBoundEntry =
@@ -546,8 +555,93 @@ export function acquireLayoutLock(
   const beforeIdentity = validateLockStat(lockStat, canonicalStateDir, canonicalLockPath);
   const key = inodeKeyOf(beforeIdentity);
 
+  return { canonicalStateDir, canonicalLockPath, beforeIdentity, key };
+}
+
+export function acquireLayoutLock(
+  stateDir: string,
+  options: AcquireLayoutLockOptions,
+): LayoutLockLease {
+  return acquireInodeLock(
+    observeLockInode(stateDir, SECRET_STORE_LOCK_FILENAME, options.createIfMissing ?? false),
+    options,
+  );
+}
+
+// The Effect adapter supplies one permit per reserved inode, independent of SQLite handle lifetime.
+export function reserveStoreWriter<Coordination extends object>(
+  stateDir: string,
+  makeCoordination: () => Coordination,
+) {
+  const observed = observeLockInode(stateDir, SECRET_STORE_WRITE_LOCK_FILENAME, true);
+  const { canonicalStateDir, canonicalLockPath, beforeIdentity, key } = observed;
+  let entry = inodeRegistry.get(key);
+  if (entry !== undefined && entry.writer === undefined) {
+    failLock(
+      "unsafe_lock",
+      stateDir,
+      canonicalLockPath,
+      "The writer lock aliases another coordination inode.",
+    );
+  }
+  if (entry === undefined) {
+    entry = {
+      key,
+      identity: beforeIdentity,
+      mode: "exclusive",
+      activeLeases: new Set(),
+      boundPaths: new Set(),
+      writer: { coordination: makeCoordination(), reservations: 0 },
+    };
+    inodeRegistry.set(key, entry);
+  }
+  const registered = entry;
+  const writer = entry.writer!;
+  writer.reservations += 1;
+  registered.boundPaths.add(canonicalLockPath);
+  pathBindings.set(canonicalLockPath, key);
+  let held = true;
+  return {
+    coordination: writer.coordination as Coordination,
+    acquire: () => {
+      if (!held)
+        failLock(
+          "unsafe_lock",
+          stateDir,
+          canonicalLockPath,
+          "The writer reservation was released.",
+        );
+      const current = observeLockInode(canonicalStateDir, SECRET_STORE_WRITE_LOCK_FILENAME, false);
+      if (current.key !== key) {
+        failLock("unsafe_lock", stateDir, canonicalLockPath, "The writer lock changed inode.");
+      }
+      return acquireInodeLock(current, { mode: "exclusive", busyTimeoutMs: 0 }, registered);
+    },
+    release: () => {
+      if (!held) return;
+      held = false;
+      writer.reservations -= 1;
+      releaseRegistryEntry(registered);
+    },
+  };
+}
+
+function acquireInodeLock(
+  observed: ReturnType<typeof observeLockInode>,
+  options: AcquireLayoutLockOptions,
+  writer?: RegistryEntry,
+): LayoutLockLease {
+  const { canonicalStateDir, canonicalLockPath, beforeIdentity, key } = observed;
   const activeEntry = inodeRegistry.get(key);
-  if (activeEntry !== undefined) {
+  if (activeEntry?.writer !== undefined && activeEntry !== writer) {
+    failLock(
+      "unsafe_lock",
+      canonicalStateDir,
+      canonicalLockPath,
+      "The layout lock aliases a writer inode.",
+    );
+  }
+  if (activeEntry !== undefined && activeEntry.db !== undefined) {
     if (activeEntry.mode === "exclusive" || options.mode === "exclusive") {
       failLock(
         "busy",
@@ -652,14 +746,16 @@ export function acquireLayoutLock(
     }
 
     const leaseToken = Symbol("layout-lock-lease");
-    const entry: RegistryEntry = {
+    const entry: RegistryEntry = writer ?? {
       key,
       identity: beforeIdentity,
       mode: options.mode,
-      db,
-      activeLeases: new Set([leaseToken]),
-      boundPaths: new Set([canonicalLockPath]),
+      activeLeases: new Set(),
+      boundPaths: new Set(),
     };
+    entry.db = db;
+    entry.activeLeases.add(leaseToken);
+    entry.boundPaths.add(canonicalLockPath);
     inodeRegistry.set(key, entry);
     pathBindings.set(canonicalLockPath, key);
     return makeLeaseHandle(entry, canonicalStateDir, canonicalLockPath, leaseToken);

@@ -119,6 +119,7 @@ export function discardLocalKeyTemp(
   }
   next.assertUnchanged();
   const { parent } = next;
+  if (observed.key !== undefined) parent.sync("key-temp-observed", fault);
   fault("key-temp:before-unlink");
   parent.native.unlink(parent.fd, NEXT_NAME, "file");
   fault("key-temp:after-unlink");

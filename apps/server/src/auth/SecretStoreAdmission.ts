@@ -20,6 +20,8 @@ import {
   type LayoutLockMode,
 } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout, probeStateDirectoryStatus } from "./secretStoreLayout.ts";
+import { observeLocalKey } from "./LocalKeyStore.ts";
+import { openSecretStoreHome } from "./secretStoreFiles.ts";
 
 export { probeStateDirectoryStatus };
 
@@ -31,6 +33,25 @@ export const SecretStoreAdmissionReason = Schema.Literals([
   "restore_journal",
   "layout_recovery",
   "unsupported_layout",
+  "key_missing",
+  "key_mismatch",
+  "key_unavailable",
+  "identity_mismatch",
+  "record_corrupt",
+  "manifest_mismatch",
+  "unexpected_artifact",
+  "unexpected_key_temp",
+  "unexpected_marker_temp",
+  "unexpected_layout",
+  "missing_image",
+  "proof_missing",
+  "conflicting_paths",
+  "unreadable_image",
+  "invalid_journal",
+  "unsafe_home",
+  "unsupported_filesystem",
+  "disk_io",
+  "disk_full",
   "unsafe_layout",
   "service_update_pending",
 ]);
@@ -66,6 +87,8 @@ function formatSecretStoreAdmissionMessage(
       return `The secret-store coordination lock for ${baseDir} has unsafe permissions, ownership, or changed identity. Keep the server stopped and inspect ${stateDir}.`;
     case "lock_io":
       return `Could not access the secret-store coordination lock for ${baseDir}. Check permissions and disk health, then retry.`;
+    default:
+      return `Secret-store admission for ${baseDir} failed (${reason}). Keep the server stopped. Run \`t3 secrets-store status --base-dir ${hostShellWord(HostProcess.Platform.defaultValue(), baseDir)}\` to see the recovery action.`;
   }
 }
 
@@ -156,20 +179,38 @@ const mapLockError = (
         cause: error,
       });
 
-const checkLegacyClassification = (baseDir: string, canonicalStateDir: string) =>
-  Effect.suspend(() => {
+const checkLayoutClassification = Effect.fn("SecretStoreAdmission.checkLayoutClassification")(
+  function* (
+    baseDir: string,
+    canonicalStateDir: string,
+    purpose: "stable" | "legacy" | "maintenance",
+  ) {
     const classification = classifySecretStoreLayout(canonicalStateDir);
-    if (classification.status === "legacy") {
-      return Effect.void;
-    }
-    return Effect.fail(
-      new SecretStoreAdmissionError({
-        reason: classification.status,
-        baseDir,
-        stateDir: canonicalStateDir,
-      }),
-    );
-  });
+    const refusal = (reason: SecretStoreAdmissionReason) =>
+      new SecretStoreAdmissionError({ reason, baseDir, stateDir: canonicalStateDir });
+    const { status } = classification;
+    if (purpose === "maintenance" && status !== "restore_journal") return;
+    if (status === "legacy") return;
+    if (status === "legacy_cleanup" || status === "v2_cleanup")
+      return yield* refusal("layout_recovery");
+    if (status !== "v2") return yield* refusal(status);
+    if (purpose === "legacy") return yield* refusal("unsupported_layout");
+
+    const reason = yield* Effect.try({
+      try: () => {
+        using home = openSecretStoreHome(baseDir, canonicalStateDir);
+        using local = observeLocalKey(home, classification.keyId);
+        if (local.temp !== undefined) return "unexpected_key_temp";
+        if (local.entry.kind === "absent") return "key_missing";
+        if (local.entry.kind !== "file") return "key_unavailable";
+        if (local.entry.identity !== "verified") return "key_mismatch";
+        return undefined;
+      },
+      catch: () => refusal("unsafe_home"),
+    });
+    if (reason !== undefined) return yield* refusal(reason);
+  },
+);
 
 export const checkServiceUpdateAdmission = Effect.fn(
   "SecretStoreAdmission.checkServiceUpdateAdmission",
@@ -208,7 +249,7 @@ export const checkLegacyLayoutReadOnly = (baseDir: string, stateDir: string) =>
     Effect.flatMap((directories) =>
       Effect.forEach(
         directories.length === 0 ? [stateDir] : directories,
-        (directory) => checkLegacyClassification(baseDir, directory),
+        (directory) => checkLayoutClassification(baseDir, directory, "legacy"),
         { discard: true },
       ),
     ),
@@ -222,6 +263,7 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
     readonly busyTimeoutMs: 0 | 250;
     readonly createIfMissing?: boolean;
     readonly trialUpdateId?: string | undefined;
+    readonly purpose?: "stable" | "legacy" | "maintenance";
   }) {
     const directories = yield* checkServiceUpdateAdmission(
       input.baseDir,
@@ -253,7 +295,19 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
         stateDir: input.stateDir,
       });
     }
-    for (const directory of checked) yield* checkLegacyClassification(input.baseDir, directory);
+    if (
+      input.purpose === "maintenance" &&
+      (input.mode !== "exclusive" || checked.some((directory) => directory !== lease.stateDir))
+    ) {
+      return yield* new SecretStoreAdmissionError({
+        reason: "unsafe_home",
+        baseDir: input.baseDir,
+        stateDir: input.stateDir,
+      });
+    }
+    for (const directory of checked) {
+      yield* checkLayoutClassification(input.baseDir, directory, input.purpose ?? "stable");
+    }
 
     return {
       baseDir: input.baseDir,
@@ -274,7 +328,7 @@ export const assertInheritedLayoutAdmission = Effect.fn(
     try: () => witness.assertHeld(input.stateDir),
     catch: (cause) => mapLockError(cause, input.baseDir, input.stateDir),
   });
-  yield* checkLegacyClassification(input.baseDir, witness.stateDir);
+  yield* checkLayoutClassification(input.baseDir, witness.stateDir, "stable");
 });
 
 /**

@@ -93,6 +93,7 @@ export function servicePreflightArgs(input: {
   readonly stateDir: string;
   readonly launcherProtocol: SupportedLauncherProtocol;
   readonly supportsStateDir: boolean;
+  readonly allowOwnedCleanup?: boolean;
 }): ReadonlyArray<string> {
   return [
     "__service-preflight",
@@ -101,6 +102,7 @@ export function servicePreflightArgs(input: {
     "--launcher-protocol",
     String(input.launcherProtocol),
     ...(input.supportsStateDir ? ["--state-dir", input.stateDir] : []),
+    ...(input.allowOwnedCleanup ? ["--allow-owned-cleanup"] : []),
   ];
 }
 
@@ -235,14 +237,14 @@ export async function runServiceArtifactProbe(
   });
 }
 
-export function launcherGuardPath(result: ProbeOutput): string | undefined {
+export function readLauncherGuard(result: ProbeOutput) {
   if (result.code !== 0) return undefined;
   const record = readProbeObject(result);
   return record !== undefined &&
     Object.keys(record).length === 2 &&
-    record.secretStoreGuard === 1 &&
+    (record.secretStoreGuard === 1 || record.secretStoreGuard === 2) &&
     typeof record.executablePath === "string"
-    ? record.executablePath
+    ? { path: record.executablePath, version: record.secretStoreGuard }
     : undefined;
 }
 

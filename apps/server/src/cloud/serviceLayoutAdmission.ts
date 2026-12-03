@@ -43,27 +43,66 @@ export function readServiceLayout(stateDir: string) {
     : "unsafe_layout";
 }
 
+type ServiceLayoutUse = "legacy" | "stable" | "owned-start";
+
 export function acquireServiceLayout(
   stateDir: string,
   directories: ReadonlyArray<string>,
   mode: "shared" | "exclusive",
+  use: ServiceLayoutUse = "legacy",
 ) {
-  const classify = (dirs: ReadonlyArray<string>) =>
-    dirs.map(readServiceLayout).find((status) => status !== "legacy");
+  const classify = (dirs: ReadonlyArray<string>) => {
+    let version = 1;
+    let cleanup = false;
+    for (const directory of dirs) {
+      const status = readServiceLayout(directory);
+      if (status === "legacy") continue;
+      if (status === "v2" && use !== "legacy") {
+        version = 2;
+        continue;
+      }
+      if (
+        (status === "legacy_cleanup" || status === "v2_cleanup") &&
+        use === "owned-start" &&
+        readServiceLayout(stateDir) === status &&
+        dirs.length === 1
+      ) {
+        version = 2;
+        cleanup = true;
+        continue;
+      }
+      return { ok: false, reason: status } as const;
+    }
+    return { ok: true, version, cleanup } as const;
+  };
   const initial = classify(directories);
-  if (initial !== undefined) return { ok: false, reason: initial } as const;
+  if (!initial.ok) return initial;
   try {
     const lease = acquireLayoutLocks(stateDir, directories, {
       mode,
       busyTimeoutMs: 0,
       createIfMissing: true,
     });
-    const status = classify(lease.directories);
-    if (status !== undefined) {
+    const checked = classify(lease.directories);
+    if (!checked.ok) {
       lease.release();
-      return { ok: false, reason: status } as const;
+      return checked;
     }
-    return { ok: true, assertHeld: lease.assertHeld, release: lease.release } as const;
+    return {
+      ...checked,
+      assertHeld: () => {
+        lease.assertHeld();
+        const current = classify(lease.directories);
+        if (
+          !current.ok ||
+          current.version !== checked.version ||
+          current.cleanup !== checked.cleanup
+        ) {
+          throw new Error("The secret-store layout changed during service admission.");
+        }
+      },
+      release: lease.release,
+    } as const;
   } catch (cause) {
     return {
       ok: false,
@@ -95,6 +134,7 @@ export function acquireLiveServiceLayout(
   stateDir: string,
   databasePath: string,
   launcherBaseDir?: string,
+  use: ServiceLayoutUse = "legacy",
 ) {
   const assertFenceAbsent = () => {
     if (findBlockingServiceUpdateFence(stateDir, undefined, launcherBaseDir) !== undefined) {
@@ -124,6 +164,8 @@ export function acquireLiveServiceLayout(
     if (resolved.status === "absent" && databaseDirectory === undefined) {
       return {
         ok: true,
+        version: 1,
+        cleanup: false,
         assertHeld: () => {
           if (resolveStateDirectory(stateDir).status !== "absent") {
             throw new Error("The T3 state directory appeared during preflight.");
@@ -142,6 +184,7 @@ export function acquireLiveServiceLayout(
       stateDir,
       canonical === physical ? [canonical] : [canonical, physical],
       "shared",
+      use,
     );
     if (!layout.ok) return layout;
     return {

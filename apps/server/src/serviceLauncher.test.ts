@@ -21,6 +21,7 @@ import * as Path from "effect/Path";
 import { vi } from "vite-plus/test";
 
 import { acquireLayoutLock } from "./auth/SecretStoreLock.ts";
+import { runSecretStoreTransition } from "./auth/SecretStoreMigration.ts";
 import { acquireIsolatedHomeFixture } from "./auth/secretStoreIsolation.testkit.ts";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 
@@ -204,6 +205,7 @@ const writeFakeRuntime = (
   versionDir: string,
   childSource: string,
   preflightSource = "",
+  readVersions?: ReadonlyArray<number>,
 ) =>
   Effect.gen(function* () {
     const entryPath = path.join(versionDir, "t3");
@@ -212,9 +214,18 @@ const writeFakeRuntime = (
       entryPath,
       `#!${process.execPath}
 const serviceProbeCommand = process.argv[2];
-if (serviceProbeCommand === "secrets-store") process.exit(1);
+const readVersions = ${JSON.stringify(readVersions ?? null)};
+if (serviceProbeCommand === "secrets-store") {
+  if (readVersions === null) process.exit(1);
+  console.log(JSON.stringify({ secretStoreReadVersions: readVersions }));
+  process.exit(0);
+}
+if (serviceProbeCommand === "__service-launcher") {
+  console.log(JSON.stringify({ secretStoreGuard: readVersions?.includes(2) ? 2 : 1, executablePath: __filename }));
+  process.exit(0);
+}
 if (serviceProbeCommand === "__service-preflight") {
-  if (process.argv.includes("--state-dir")) process.exit(2);
+  if (readVersions === null && process.argv.includes("--state-dir")) process.exit(2);
   ${preflightSource}
   console.log(JSON.stringify({
     status: "ready",
@@ -3478,6 +3489,111 @@ setInterval(() => {}, 1_000);
 
         yield* Effect.promise(() => launcher.stop("SIGTERM"));
         yield* Effect.promise(() => running);
+      }),
+  );
+});
+
+it.layer(NodeServices.layer)("managed secret-store cleanup admission", (it) => {
+  it.effect.each([
+    { direction: "upgrade", versions: [1, 2], starts: true },
+    { direction: "downgrade", versions: [1, 2], starts: true },
+    { direction: "upgrade", versions: [1], starts: false },
+    { direction: "downgrade", versions: [1], starts: false },
+  ] as const)(
+    "only starts a capable current executable after $direction",
+    ({ direction, versions, starts }) =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-store-cleanup-", {
+          createStateDir: true,
+        });
+        const { baseDir, stateDir } = fixture;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const marker = path.join(baseDir, "started");
+        const cut = new Error("fixture cut after stable marker publication");
+        yield* Effect.promise(async () => {
+          const lease = acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          try {
+            if (direction === "downgrade") {
+              await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+            }
+            await runSecretStoreTransition({
+              ...fixture,
+              command: direction,
+              lease,
+              fault: (boundary) => {
+                if (
+                  boundary ===
+                  (direction === "upgrade"
+                    ? "v2_cleanup:after-rename"
+                    : "legacy_cleanup:after-rename")
+                )
+                  throw cut;
+              },
+            });
+            throw new Error("Fixture missed the stable marker boundary.");
+          } catch (error) {
+            if (error !== cut) throw error;
+          } finally {
+            lease.release();
+          }
+        });
+        const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.0.0" } as const;
+        const lockModule = new URL("./auth/SecretStoreLock.ts", import.meta.url).href;
+        const migrationModule = new URL("./auth/SecretStoreMigration.ts", import.meta.url).href;
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(baseDir, "runtime", "versions", state.activeVersion),
+          `(async () => {
+          const { acquireLayoutLock } = await import(${JSON.stringify(lockModule)});
+          const { runSecretStoreTransition } = await import(${JSON.stringify(migrationModule)});
+          const lease = acquireLayoutLock(${JSON.stringify(stateDir)}, { mode: "exclusive", busyTimeoutMs: 0 });
+          try {
+            await runSecretStoreTransition({
+              baseDir: ${JSON.stringify(baseDir)}, stateDir: ${JSON.stringify(stateDir)}, lease, command: "startup-cleanup",
+            });
+            require("node:fs").writeFileSync(${JSON.stringify(marker)}, "cleanup done");
+          } finally {
+            lease.release();
+          }
+          process.exit(79);
+        })().catch(() => process.exit(79));`,
+          "if (!process.argv.includes('--allow-owned-cleanup')) process.exit(2);",
+          versions,
+        );
+        yield* Effect.promise(() =>
+          writeServiceState(path.join(baseDir, "runtime", "service-state.json"), state),
+        );
+        const parked = Promise.withResolvers<string>();
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+              const line = String(chunk);
+              if (line.includes("Parking without changing the database")) parked.resolve(line);
+              return true;
+            }),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        const launcher = new Launcher(baseDir, state, { environment: fixture.childEnv() });
+        const running = launcher.run();
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            await launcher.stop("SIGTERM");
+            await running.catch(() => undefined);
+          }),
+        );
+        const reason = yield* Effect.promise(() =>
+          Promise.race([parked.promise, running.then(() => "launcher exited")]),
+        );
+        assert.include(reason, starts ? "child-exit-79" : "active-v2-preflight-blocked");
+        assert.equal(yield* fs.exists(marker), starts);
+        assert.equal(yield* fs.exists(path.join(stateDir, ".secret-store-transition")), !starts);
       }),
   );
 });

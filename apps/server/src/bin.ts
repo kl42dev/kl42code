@@ -5,7 +5,7 @@ import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
 
 import { SERVICE_PROBE_MAX_BYTES } from "./cloud/serviceArtifactProbe.ts";
-import { isEntrypoint } from "./entrypoint.ts";
+import { isEntrypoint, topLevelCommand } from "./entrypoint.ts";
 
 async function redirectLauncherCli(): Promise<boolean> {
   if (!NodeSea.isSea()) return false;
@@ -77,7 +77,7 @@ async function runEntry(args: ReadonlyArray<string>): Promise<void> {
     const executablePath = NodeSea.isSea()
       ? NodeFS.realpathSync(process.execPath)
       : NodeFS.realpathSync(process.argv[1]!);
-    const reply = `${JSON.stringify({ secretStoreGuard: 1, executablePath })}\n`;
+    const reply = `${JSON.stringify({ secretStoreGuard: 2, executablePath })}\n`;
     if (Buffer.byteLength(reply) > SERVICE_PROBE_MAX_BYTES) {
       process.exitCode = 1;
       return;
@@ -94,16 +94,16 @@ async function runEntry(args: ReadonlyArray<string>): Promise<void> {
       return;
     }
   }
-  if (await redirectLauncherCli()) return;
   if (
     args.length === 3 &&
     args[0] === "secrets-store" &&
     args[1] === "capabilities" &&
     args[2] === "--json"
   ) {
-    process.stdout.write('{"secretStoreReadVersions":[1]}\n');
+    process.stdout.write('{"secretStoreReadVersions":[1,2]}\n');
     return;
   }
+  if (topLevelCommand(args) !== "secrets-store" && (await redirectLauncherCli())) return;
   const cli = await loadCliMain();
   await cli.runCliCommand();
 }

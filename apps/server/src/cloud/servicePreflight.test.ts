@@ -73,11 +73,11 @@ it.live("answers both static queries from the real entry without opening the con
       run(["__service-launcher", "--secret-store-capabilities"]),
     );
     expect(JSON.parse(launcher.stdout)).toEqual({
-      secretStoreGuard: 1,
+      secretStoreGuard: 2,
       executablePath: canonicalEntry,
     });
     const runtime = yield* Effect.promise(() => run(["secrets-store", "capabilities", "--json"]));
-    expect(JSON.parse(runtime.stdout)).toEqual({ secretStoreReadVersions: [1] });
+    expect(JSON.parse(runtime.stdout)).toEqual({ secretStoreReadVersions: [1, 2] });
     expect(yield* fs.exists(fixture.baseDir)).toBe(false);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

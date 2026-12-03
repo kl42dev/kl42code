@@ -283,7 +283,7 @@ export function openSkillTreeNative(
         if (darwin) {
           const local = (raw.readUInt32LE(64) & 0x1000) !== 0;
           const type = raw.subarray(72, 88).toString("ascii").split("\0")[0];
-          return local && (type === "apfs" || type === "hfs");
+          return local && type === "apfs";
         }
         return [
           0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0xf2f52010, 0x01021994, 0x794c7630,

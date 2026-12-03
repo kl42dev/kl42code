@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off - Fault fixtures inspect disposable filesystem images directly.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -11,6 +15,12 @@ import * as PlatformError from "effect/PlatformError";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
+import { acquireLayoutLocks } from "./SecretStoreLock.ts";
+import { runSecretStoreTransition } from "./SecretStoreMigration.ts";
+import {
+  acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
+} from "./secretStoreIsolation.testkit.ts";
 
 const layerServerConfig = () =>
   ServerConfig.layerTest(process.cwd(), { prefix: "t3-secret-store-test-" });
@@ -252,7 +262,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStor
       const error = yield* Effect.flip(secretStore.getOrCreateRandom("session-signing-key", 32));
 
       assert.instanceOf(error, ServerSecretStore.SecretStoreReadError);
-      assert.include(error.message, "Failed to read secret session-signing-key.");
+      assert.equal(error.message, "Failed to read a secret record.");
       assert.instanceOf(error.cause, PlatformError.PlatformError);
       assert.equal((error.cause as PlatformError.PlatformError).reason._tag, "PermissionDenied");
     }).pipe(Effect.provide(layerPermissionDeniedSecretStore())),
@@ -267,9 +277,121 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStor
       );
 
       assert.instanceOf(error, ServerSecretStore.SecretStorePersistError);
-      assert.include(error.message, "Failed to persist secret session-signing-key.");
+      assert.equal(error.message, "Failed to persist a secret record.");
       assert.instanceOf(error.cause, PlatformError.PlatformError);
       assert.equal((error.cause as PlatformError.PlatformError).reason._tag, "PermissionDenied");
     }).pipe(Effect.provide(layerRenameFailureSecretStore())),
+  );
+});
+
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("sealed ServerSecretStore", (it) => {
+  const withSealedStore = Effect.fn("test.withSealedStore")(function* <A, E, R>(
+    use: (base: { readonly stateDir: string }) => Effect.Effect<A, E, R>,
+  ) {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-vault-store-", { createStateDir: true });
+    yield* Effect.promise(async () => {
+      const locks = acquireLayoutLocks(fixture.stateDir, [], {
+        mode: "exclusive",
+        busyTimeoutMs: 0,
+        createIfMissing: true,
+      });
+      try {
+        await runSecretStoreTransition({ ...fixture, command: "upgrade", lease: locks });
+      } finally {
+        locks.release();
+      }
+    });
+    const config = yield* makeIsolatedServerConfig(fixture);
+    return yield* use(fixture).pipe(Effect.provideService(ServerConfig.ServerConfig, config));
+  });
+
+  it.effect("atomically repairs an authenticated empty key with concurrent store clients", () =>
+    withSealedStore(() =>
+      Effect.gen(function* () {
+        const first = yield* ServerSecretStore.make;
+        const second = yield* ServerSecretStore.make;
+        yield* first.set("signer", Buffer.alloc(0));
+        assert.isFalse(yield* first.has!("signer"));
+        const results = yield* Effect.all(
+          [first.getOrCreateRandom("signer", 32), second.getOrCreateRandom("signer", 32)],
+          { concurrency: "unbounded" },
+        );
+        assert.equal(results[0].length, 32);
+        assert.deepEqual(results[0], results[1]);
+        assert.isTrue(yield* second.has!("signer"));
+      }),
+    ),
+  );
+
+  it.effect("preserves the filesystem spelling for aliases and distinct exact names", () =>
+    withSealedStore(({ stateDir }) =>
+      Effect.gen(function* () {
+        const store = yield* ServerSecretStore.make;
+        yield* store.set("Exact", Buffer.from([1]));
+        const alias = NodeFS.existsSync(NodePath.join(stateDir, "secrets-v2", "exact.bin"));
+        yield* store.set("exact", Buffer.from([2]));
+        assert.deepEqual(
+          NodeFS.readdirSync(NodePath.join(stateDir, "secrets-v2")).sort(),
+          alias ? ["Exact.bin"] : ["Exact.bin", "exact.bin"],
+        );
+        assert.deepEqual(Array.from(Option.getOrThrow(yield* store.get("Exact"))), [alias ? 2 : 1]);
+        assert.deepEqual(Array.from(Option.getOrThrow(yield* store.get("exact"))), [2]);
+        yield* store.set("Café", Buffer.from([3]));
+        const decomposed = "Cafe\u0301";
+        const folds = NodeFS.existsSync(NodePath.join(stateDir, "secrets-v2", `${decomposed}.bin`));
+        yield* store.set(decomposed, Buffer.from([4]));
+        assert.deepEqual(Array.from(Option.getOrThrow(yield* store.get("Café"))), [folds ? 4 : 3]);
+      }),
+    ),
+  );
+
+  it.effect("never treats a forged empty frame or a bad tag as missing", () =>
+    withSealedStore(({ stateDir }) =>
+      Effect.gen(function* () {
+        const store = yield* ServerSecretStore.make;
+        yield* store.set("canary", Buffer.from([1, 2, 3]));
+        const path = NodePath.join(stateDir, "secrets-v2", "canary.bin");
+        const fd = NodeFS.openSync(path, "r+");
+        try {
+          NodeFS.writeSync(fd, Buffer.alloc(8), 0, 8, 33);
+        } finally {
+          NodeFS.closeSync(fd);
+        }
+        const probes = [
+          store.has!("canary").pipe(Effect.asVoid),
+          store.get("canary").pipe(Effect.asVoid),
+          store.getOrCreateRandom("canary", 32).pipe(Effect.asVoid),
+        ];
+        for (const probe of probes) {
+          const error = yield* Effect.flip(probe);
+          assert.equal(error._tag, "SecretStoreReadError");
+          assert.notInclude(error.message, "canary");
+        }
+        assert.isTrue(Option.isNone(yield* store.get("absent")));
+      }),
+    ),
+  );
+
+  it.effect("an exclusive create preserves the exact winner across store clients", () =>
+    withSealedStore(() =>
+      Effect.gen(function* () {
+        const first = yield* ServerSecretStore.make;
+        const second = yield* ServerSecretStore.make;
+        const exits = yield* Effect.all(
+          [
+            Effect.result(first.create("record", Buffer.from([1]))),
+            Effect.result(second.create("record", Buffer.from([2]))),
+          ],
+          { concurrency: "unbounded" },
+        );
+        assert.equal(exits.filter((exit) => exit._tag === "Success").length, 1);
+        const loser = exits.find((exit) => exit._tag === "Failure");
+        assert.isTrue(
+          loser !== undefined && ServerSecretStore.isSecretAlreadyExistsError(loser.failure),
+        );
+        const value = Option.getOrThrow(yield* first.get("record"));
+        assert.deepEqual(Array.from(value), [exits[0]._tag === "Success" ? 1 : 2]);
+      }),
+    ),
   );
 });

@@ -348,6 +348,7 @@ const make = Effect.gen(function* () {
         baseDir,
         stateDir: source.stateDir,
         mode: "shared",
+        purpose: "legacy",
         busyTimeoutMs: 250,
         createIfMissing: true,
       });
@@ -714,6 +715,7 @@ const make = Effect.gen(function* () {
         baseDir,
         stateDir,
         mode: "exclusive",
+        purpose: "legacy",
         busyTimeoutMs: 250,
         createIfMissing: true,
       });

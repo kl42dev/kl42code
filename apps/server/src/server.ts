@@ -179,6 +179,10 @@ import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as AuthHttp from "./auth/http.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
+import {
+  finishOwnedSecretStoreCleanup,
+  verifyAdmittedSecretStoreAtStartup,
+} from "./auth/SecretStoreMigration.ts";
 import * as SecretStoreAdmission from "./auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
@@ -1103,35 +1107,44 @@ const layerDefaultProcessRunner = Layer.unwrap(
 
 const layerMakeServer = Layer.unwrap(
   Effect.gen(function* () {
-    const config = yield* ServerConfig.ServerConfig;
+    const initialConfig = yield* ServerConfig.ServerConfig;
     const fs = yield* FileSystem.FileSystem;
-    const trialUpdateId = yield* ServiceLauncherClient.resolveTrialUpdateId(config.baseDir);
+    const trialUpdateId = yield* ServiceLauncherClient.resolveTrialUpdateId(initialConfig.baseDir);
     yield* SecretStoreAdmission.checkServiceUpdateAdmission(
-      config.baseDir,
-      config.stateDir,
+      initialConfig.baseDir,
+      initialConfig.stateDir,
       trialUpdateId,
     ).pipe(Effect.mapError(SecretStoreAdmission.toServerMaintenanceError));
-    yield* ServerConfig.ensureMinimalStateDirectory(config.stateDir).pipe(
+    yield* ServerConfig.ensureMinimalStateDirectory(initialConfig.stateDir).pipe(
       Effect.mapError(
         (cause) =>
           new SecretStoreAdmission.ServerSecretStoreMaintenanceError({
             reason: "unsafe_layout",
-            baseDir: config.baseDir,
-            stateDir: config.stateDir,
+            baseDir: initialConfig.baseDir,
+            stateDir: initialConfig.stateDir,
             cause,
           }),
       ),
     );
     // Before anything opens the database or layout lock: one server per T3 home.
-    const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
+    const ownership = yield* ServerOwnership.acquireServerOwnership(
+      initialConfig.serverRuntimeStatePath,
+    );
+    yield* finishOwnedSecretStoreCleanup(initialConfig).pipe(
+      Effect.mapError(SecretStoreAdmission.toServerMaintenanceError),
+    );
     const layoutLease = yield* SecretStoreAdmission.acquireLayoutAdmission({
-      baseDir: config.baseDir,
-      stateDir: config.stateDir,
+      baseDir: initialConfig.baseDir,
+      stateDir: initialConfig.stateDir,
       mode: "shared",
       busyTimeoutMs: 0,
       createIfMissing: true,
       trialUpdateId,
     }).pipe(Effect.mapError(SecretStoreAdmission.toServerMaintenanceError));
+    yield* verifyAdmittedSecretStoreAtStartup(initialConfig, layoutLease).pipe(
+      Effect.mapError(SecretStoreAdmission.toServerMaintenanceError),
+    );
+    const config = yield* ServerConfig.resolveDeferredObservability(initialConfig);
     yield* ServerConfig.ensureServerDirectories(config);
     yield* fs.makeDirectory(config.cwd, { recursive: true });
     const reclaimReadiness = yield* Effect.serviceOption(
@@ -1607,6 +1620,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(layerPlatformServices),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
       Layer.provide(Layer.succeed(SecretStoreAdmission.SecretStoreLayoutLease, layoutLease)),
+      Layer.provide(Layer.succeed(ServerConfig.ServerConfig, config)),
     );
   }),
 ).pipe(Layer.provide(layerDefaultProcessRunner));

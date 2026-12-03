@@ -62,24 +62,27 @@ const owned = (stat: NodeFS.BigIntStats) => {
 };
 
 type AttachedEntry = { readonly parent: StoreDirectory; readonly name: string };
+type RootEntry = { readonly absolutePath: string; readonly signal?: AbortSignal | undefined };
 type PrivateMode = "private" | "trusted";
 
 export class StoreDirectory implements Disposable {
   readonly stat: NodeFS.BigIntStats;
   readonly native: SkillTreeNative;
   readonly fd: number;
-  readonly location: AttachedEntry | { readonly absolutePath: string };
+  readonly location: AttachedEntry | RootEntry;
+  readonly signal: AbortSignal | undefined;
 
   constructor(
     native: SkillTreeNative,
     fd: number,
-    location: AttachedEntry | { readonly absolutePath: string },
+    location: AttachedEntry | RootEntry,
     expected: Pick<SkillTreeStat, "dev" | "ino">,
     mode: PrivateMode,
   ) {
     this.native = native;
     this.fd = fd;
     this.location = location;
+    this.signal = "parent" in location ? location.parent.signal : location.signal;
     try {
       this.stat = NodeFS.fstatSync(fd, { bigint: true });
       if (
@@ -104,6 +107,7 @@ export class StoreDirectory implements Disposable {
   }
 
   assertAttached() {
+    this.signal?.throwIfAborted();
     let entry;
     if ("parent" in this.location) {
       const { parent, name } = this.location;
@@ -285,6 +289,7 @@ export class StoreFile implements Disposable {
       size: this.stat.size,
       read: (buffer, position) =>
         new Promise((resolve, reject) => {
+          this.parent.signal?.throwIfAborted();
           NodeFS.read(this.fd, buffer, 0, buffer.length, position, (error, bytes) =>
             error ? reject(error) : resolve(bytes),
           );
@@ -296,6 +301,7 @@ export class StoreFile implements Disposable {
     let offset = 0;
     while (offset < buffer.length) {
       const written = await new Promise<number>((resolve, reject) => {
+        this.parent.signal?.throwIfAborted();
         NodeFS.write(this.fd, buffer, offset, buffer.length - offset, null, (error, bytes) =>
           error ? reject(error) : resolve(bytes),
         );
@@ -360,7 +366,9 @@ export function openSecretStoreHome(
   platform = HostProcess.Platform.defaultValue(),
   architecture = HostProcess.Architecture.defaultValue(),
   createStateIfMissing = false,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   if (
     !NodePath.isAbsolute(baseDir) ||
     NodePath.normalize(baseDir) !== baseDir ||
@@ -377,7 +385,7 @@ export function openSecretStoreHome(
       new StoreDirectory(
         native,
         native.openRoot(baseDir),
-        { absolutePath: baseDir },
+        { absolutePath: baseDir, signal },
         stat,
         "trusted",
       ),

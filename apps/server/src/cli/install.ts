@@ -11,6 +11,7 @@ import { Command, Prompt } from "effect/cli";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { topLevelCommand } from "../entrypoint.ts";
 import packageJson from "../../package.json" with { type: "json" };
 import {
   generatedWindowsShimTarget,
@@ -233,16 +234,6 @@ const SKIPPED_ARGUMENTS = new Set([
   "-y",
 ]);
 
-/** The subcommand, past global flags that may come first (two take a value). */
-const topLevelCommand = (args: ReadonlyArray<string>) => {
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
-    if (arg === "--log-level" || arg === "--completions") index++;
-    else if (!arg.startsWith("-")) return arg;
-  }
-  return undefined;
-};
-
 /** Agents can run commands in a terminal that nobody answers; no answer counts as no. */
 const PROMPT_TIMEOUT = Duration.seconds(30);
 
@@ -308,7 +299,13 @@ export const offerCliInstall = Effect.fn("cli.install.offer")(function* <E, R, E
   // `--json=true` and `-y=true` are the same flags.
   if (input.args.some((arg) => SKIPPED_ARGUMENTS.has(arg.split("=")[0]!))) return true;
   const command = topLevelCommand(input.args);
-  if (command === "install" || command === "uninstall" || command === "backup") return true;
+  if (
+    command === "install" ||
+    command === "uninstall" ||
+    command === "backup" ||
+    command === "secrets-store"
+  )
+    return true;
   if (detectCliRunner(yield* resolveEntryPath) === null) return true;
   const runtime = yield* standaloneRuntime;
   if (Option.isNone(runtime)) return true;

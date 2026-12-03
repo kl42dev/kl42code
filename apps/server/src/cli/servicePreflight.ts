@@ -15,10 +15,11 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
   databasePath: Flag.String("database-path"),
   stateDir: Flag.String("state-dir").pipe(Flag.optional),
   launcherProtocol: Flag.Int("launcher-protocol"),
+  allowOwnedCleanup: Flag.Boolean("allow-owned-cleanup"),
 }).pipe(
   Command.unlisted,
   Command.withHandler(
-    Effect.fn(function* ({ databasePath, launcherProtocol, stateDir }) {
+    Effect.fn(function* ({ databasePath, launcherProtocol, stateDir, allowOwnedCleanup }) {
       const environment = yield* HostProcess.Environment;
       const platform = yield* HostProcess.Platform;
       const launcher = yield* ServiceLauncherHostProcess;
@@ -28,6 +29,7 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
             databasePath,
             platform,
             launcherProtocol,
+            allowOwnedCleanup,
             updateId: launcher.connected ? environment[SERVICE_PREFLIGHT_UPDATE_ID_ENV] : undefined,
             ...(Option.isNone(stateDir) ? {} : { stateDir: stateDir.value }),
           }),

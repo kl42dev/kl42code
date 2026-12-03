@@ -1163,9 +1163,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const withLayout = <A, E, R>(
     work: (assertHeld: () => void) => Effect.Effect<A, E, R>,
     launcherBaseDir?: string,
+    allowOwnedStart = false,
   ) =>
     Effect.acquireUseRelease(
-      Effect.sync(() => acquireLiveServiceLayout(stateDir, databasePath, launcherBaseDir)),
+      Effect.sync(() =>
+        acquireLiveServiceLayout(
+          stateDir,
+          databasePath,
+          launcherBaseDir,
+          allowOwnedStart ? "owned-start" : "legacy",
+        ),
+      ),
       (admission): Effect.Effect<A, E | BootServiceAdmissionError, R> =>
         admission.ok
           ? work(() => {
@@ -1197,6 +1205,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const targetPreflight = Effect.fn("cloud.boot_service.target_preflight")(function* (
     runtime: ReturnType<typeof pinnedRuntimePaths>,
     version: string,
+    allowOwnedCleanup = false,
   ) {
     const inspectDatabase = Effect.gen(function* () {
       if (!(yield* fs.exists(stateDir))) return undefined;
@@ -1219,6 +1228,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       runner,
       runtime,
       targetVersion: version,
+      allowOwnedCleanup,
       databasePath,
       stateDir,
       launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
@@ -1811,7 +1821,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         ) {
           return yield* admissionFailure("The selected service runtime is missing or incomplete.");
         }
-        return yield* targetPreflight(runtime, selected.activeVersion);
+        return yield* targetPreflight(runtime, selected.activeVersion, true);
       });
       yield* withSelectionLock(
         statePath,
@@ -1843,6 +1853,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               });
             }),
           launcherBaseDir,
+          true,
         ),
       );
     });
@@ -1851,12 +1862,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       yield* handOffRestart(manager.handoff);
       return "queued" as const;
     }
-    yield* withLayout(() => Effect.void, launcherBaseDir);
+    yield* withLayout(() => Effect.void, launcherBaseDir, true);
     yield* stopForRestart(manager.stop);
     yield* preflightRestart.pipe(Effect.mapError((cause) => postStopFailure(cause.message)));
     yield* runSteps(manager.activate).pipe(
       Effect.catch((cause) =>
-        withLayout(() => Effect.void, launcherBaseDir).pipe(
+        withLayout(() => Effect.void, launcherBaseDir, true).pipe(
           Effect.andThen(runSteps(manager.restart)),
           Effect.result,
           Effect.flatMap((result) =>
@@ -2043,6 +2054,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     return {
       kind: "managed",
       launcherPath: launcher.path,
+      secretStoreGuard: launcher.secretStoreGuard,
       activeVersion: selection.activeVersion,
       activeRuntime: pinned(selection.activeVersion),
       rollbackVersion,

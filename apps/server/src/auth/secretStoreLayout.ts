@@ -4,14 +4,19 @@ import * as NodePath from "node:path";
 
 import { parseUnambiguousJson } from "@t3tools/contracts/unambiguousJson";
 
-const RESTORE_JOURNAL_FILENAME = "environment-restore-journal.json";
-const SECRET_STORE_LAYOUT_FILENAME = "secret-store-layout.json";
-const SECRET_STORE_LAYOUT_NEXT_FILENAME = "secret-store-layout.json.next";
-export const SECRET_STORE_TRANSITION_DIR = ".secret-migrate";
-const LEGACY_SECRETS_DIRNAME = "secrets";
-const V2_SECRETS_DIRNAME = "secrets-v2";
+import type { SecretStoreFileIdentity } from "./secretStoreFiles.ts";
+import type { RecoveryPhase } from "./secretStoreRecovery.ts";
 
-const MAX_LAYOUT_MARKER_BYTES = 4096;
+export const RESTORE_JOURNAL_FILENAME = "environment-restore-journal.json";
+export const SECRET_STORE_LAYOUT_FILENAME = "secret-store-layout.json";
+export const SECRET_STORE_LAYOUT_NEXT_FILENAME = "secret-store-layout.json.next";
+export const SECRET_STORE_TRANSITION_DIR = ".secret-migrate";
+export const SECRET_STORE_PLAN_TRANSITION_DIR = ".secret-store-transition";
+export const SECRET_STORE_FENCE = "t3-secret-store-v2\n";
+export const LEGACY_SECRETS_DIRNAME = "secrets";
+export const V2_SECRETS_DIRNAME = "secrets-v2";
+
+export const MAX_LAYOUT_MARKER_BYTES = 4096;
 const MARKER_TEXT_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const TRANSITIONAL_PHASES: ReadonlySet<string> = new Set([
@@ -23,6 +28,9 @@ const TRANSITIONAL_PHASES: ReadonlySet<string> = new Set([
 
 export type SecretStoreLayoutStatus =
   | "legacy"
+  | "v2"
+  | "legacy_cleanup"
+  | "v2_cleanup"
   | "restore_journal"
   | "layout_recovery"
   | "unsupported_layout"
@@ -30,6 +38,7 @@ export type SecretStoreLayoutStatus =
 
 export interface SecretStoreLayoutClassification {
   readonly status: SecretStoreLayoutStatus;
+  readonly keyId?: string;
 }
 
 export type StateDirectoryProbeStatus = "absent" | "directory" | "not_directory" | "error";
@@ -138,6 +147,7 @@ const parseLayoutMarkerObject = (rawBytes: Buffer): Record<string, unknown> | nu
 const readVerifiedMarkerBytes = (
   markerPath: string,
   expectedStat: NodeFS.BigIntStats,
+  maximum = MAX_LAYOUT_MARKER_BYTES,
 ): Buffer | null => {
   const openFlags =
     NodeFS.constants.O_RDONLY |
@@ -155,18 +165,18 @@ const readVerifiedMarkerBytes = (
       !fdStat.isFile() ||
       fdStat.dev !== expectedStat.dev ||
       fdStat.ino !== expectedStat.ino ||
-      fdStat.size > BigInt(MAX_LAYOUT_MARKER_BYTES)
+      fdStat.size > BigInt(maximum)
     ) {
       return null;
     }
-    const buffer = Buffer.alloc(MAX_LAYOUT_MARKER_BYTES + 1);
+    const buffer = Buffer.alloc(maximum + 1);
     let offset = 0;
     while (offset < buffer.length) {
       const read = NodeFS.readSync(fd, buffer, offset, buffer.length - offset, null);
       if (read === 0) break;
       offset += read;
     }
-    if (offset > MAX_LAYOUT_MARKER_BYTES) return null;
+    if (offset > maximum) return null;
     return buffer.subarray(0, offset);
   } catch {
     return null;
@@ -180,89 +190,258 @@ const readVerifiedMarkerBytes = (
 };
 
 const hasOwn = (object: Record<string, unknown>, key: string): boolean =>
-  Object.prototype.hasOwnProperty.call(object, key);
+  Object.hasOwn(object, key);
+
+type PreparePhase = "upgrade_prepare" | "downgrade_prepare";
+type CommitPhase = "upgrade_commit" | "downgrade_commit";
+
+export interface RetirementProof {
+  readonly directory: SecretStoreFileIdentity;
+  readonly digest: string;
+  readonly nextDigest?: string;
+}
+
+export type StableSecretStoreJournal =
+  | { readonly version: 1; readonly phase: "legacy" }
+  | { readonly version: 1; readonly phase: "v2"; readonly keyId: string };
+
+type TransitionFields = {
+  readonly version: 1;
+  readonly operationId: string;
+  readonly keyId: string;
+  readonly previousBuild?: string;
+};
+
+type ImageProof = {
+  readonly keyFile: SecretStoreFileIdentity;
+  readonly sourceDir: SecretStoreFileIdentity;
+  readonly candidateDir: SecretStoreFileIdentity;
+  readonly operationDir: SecretStoreFileIdentity;
+};
+
+export type PrepareSecretStoreJournal = TransitionFields & {
+  readonly phase: PreparePhase;
+  readonly operationDir?: SecretStoreFileIdentity;
+  readonly candidateDir?: SecretStoreFileIdentity;
+  readonly retirement?: RetirementProof;
+};
+
+export type CommitSecretStoreJournal = TransitionFields &
+  ImageProof & {
+    readonly phase: CommitPhase;
+    readonly manifestDigest: string;
+    readonly fenceFile?: SecretStoreFileIdentity;
+  };
+
+export type CleanupSecretStoreJournal = ImageProof & {
+  readonly version: 1;
+  readonly phase: "legacy" | "v2";
+  readonly keyId: string;
+  readonly cleanupOperationId: string;
+  readonly cleanupManifestDigest: string;
+  readonly fenceFile: SecretStoreFileIdentity;
+  readonly retirement?: RetirementProof;
+};
+
+export type SecretStoreJournal =
+  | StableSecretStoreJournal
+  | PrepareSecretStoreJournal
+  | CommitSecretStoreJournal
+  | CleanupSecretStoreJournal;
+
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const DIGEST = /^sha256:[a-f0-9]{64}$/;
+const DECIMAL = /^(0|[1-9][0-9]{0,19})$/;
+const BUILD = /^[0-9][a-zA-Z0-9.+-]{0,127}$/;
+const matches = (value: unknown, pattern: RegExp) =>
+  typeof value === "string" && pattern.test(value);
+const object = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const fields = (
+  value: Record<string, unknown>,
+  required: ReadonlyArray<string>,
+  optional: ReadonlyArray<string> = [],
+) =>
+  required.every((key) => hasOwn(value, key)) &&
+  Object.keys(value).every((key) => required.includes(key) || optional.includes(key));
+const identity = (value: unknown) =>
+  object(value) &&
+  fields(value, ["device", "inode"]) &&
+  matches(value.device, DECIMAL) &&
+  matches(value.inode, DECIMAL);
+const retirement = (value: unknown) =>
+  object(value) &&
+  fields(value, ["directory", "digest"], ["nextDigest"]) &&
+  identity(value.directory) &&
+  matches(value.digest, DIGEST) &&
+  (!hasOwn(value, "nextDigest") || matches(value.nextDigest, DIGEST));
+const imageProofFields = ["keyFile", "sourceDir", "candidateDir", "operationDir"];
+const hasValidImageProof = (value: Record<string, unknown>) =>
+  imageProofFields.every((name) => identity(value[name]));
+
+export function decodeSecretStoreJournal(bytes: Buffer): SecretStoreJournal | null {
+  const value = parseLayoutMarkerObject(bytes);
+  if (value === null || value.version !== 1) return null;
+  const header = ["version", "phase"];
+  if (value.phase === "legacy" && fields(value, header)) return { version: 1, phase: "legacy" };
+  if (bytes.at(-1) !== 10 || !matches(value.keyId, UUID)) return null;
+  if (value.phase === "v2" && fields(value, [...header, "keyId"])) {
+    return value as unknown as StableSecretStoreJournal;
+  }
+  if (value.phase === "legacy" || value.phase === "v2") {
+    if (
+      !fields(
+        value,
+        [
+          ...header,
+          "keyId",
+          "cleanupOperationId",
+          "cleanupManifestDigest",
+          "fenceFile",
+          ...imageProofFields,
+        ],
+        ["retirement"],
+      ) ||
+      !matches(value.cleanupOperationId, UUID) ||
+      !matches(value.cleanupManifestDigest, DIGEST) ||
+      !hasValidImageProof(value) ||
+      !identity(value.fenceFile) ||
+      (hasOwn(value, "retirement") && !retirement(value.retirement))
+    )
+      return null;
+    return value as unknown as CleanupSecretStoreJournal;
+  }
+  const transition = [...header, "keyId", "operationId"];
+  if (
+    !matches(value.operationId, UUID) ||
+    (hasOwn(value, "previousBuild") && !matches(value.previousBuild, BUILD))
+  ) {
+    return null;
+  }
+  if (value.phase === "upgrade_prepare" || value.phase === "downgrade_prepare") {
+    if (
+      !fields(value, transition, ["previousBuild", "operationDir", "candidateDir", "retirement"]) ||
+      (hasOwn(value, "operationDir") && !identity(value.operationDir)) ||
+      (hasOwn(value, "candidateDir") &&
+        (!identity(value.candidateDir) || !identity(value.operationDir))) ||
+      (hasOwn(value, "retirement") &&
+        (!retirement(value.retirement) || !identity(value.candidateDir)))
+    )
+      return null;
+    return value as unknown as PrepareSecretStoreJournal;
+  }
+  if (value.phase === "upgrade_commit" || value.phase === "downgrade_commit") {
+    const fence = value.phase === "downgrade_commit" ? ["fenceFile"] : [];
+    if (
+      !fields(
+        value,
+        [...transition, ...imageProofFields, "manifestDigest", ...fence],
+        ["previousBuild"],
+      ) ||
+      !hasValidImageProof(value) ||
+      !matches(value.manifestDigest, DIGEST) ||
+      (fence.length > 0 && !identity(value.fenceFile))
+    )
+      return null;
+    return value as unknown as CommitSecretStoreJournal;
+  }
+  return null;
+}
+
+export function recoveryPhase(journal: SecretStoreJournal | undefined): RecoveryPhase {
+  if (journal === undefined) return "absent";
+  if ("cleanupOperationId" in journal)
+    return journal.phase === "v2" ? "v2_cleanup" : "legacy_cleanup";
+  return journal.phase;
+}
+
+function hasExactSpelling(path: string) {
+  try {
+    return NodeFS.realpathSync.native(path) === path;
+  } catch {
+    return false;
+  }
+}
 
 export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutClassification {
   const resolvedDir = resolveStateDirectory(stateDir);
-  if (resolvedDir.status !== "directory") {
-    return { status: "unsafe_layout" };
-  }
+  if (resolvedDir.status !== "directory") return { status: "unsafe_layout" };
   const canonicalStateDir = resolvedDir.canonicalStateDir;
 
-  // Restore journal always takes precedence without parsing its contents.
   const restoreJournal = probePath(NodePath.join(canonicalStateDir, RESTORE_JOURNAL_FILENAME));
   if (restoreJournal.kind === "error") return { status: "unsafe_layout" };
   if (restoreJournal.kind !== "absent") return { status: "restore_journal" };
 
-  // Transitional layout sibling files/directories yield layout_recovery.
   const layoutNext = probePath(NodePath.join(canonicalStateDir, SECRET_STORE_LAYOUT_NEXT_FILENAME));
   const migrateDir = probePath(NodePath.join(canonicalStateDir, SECRET_STORE_TRANSITION_DIR));
-  if (layoutNext.kind === "error" || migrateDir.kind === "error") {
+  const transitionDir = probePath(
+    NodePath.join(canonicalStateDir, SECRET_STORE_PLAN_TRANSITION_DIR),
+  );
+  if ([layoutNext, migrateDir, transitionDir].some((entry) => entry.kind === "error")) {
     return { status: "unsafe_layout" };
   }
-  if (layoutNext.kind !== "absent" || migrateDir.kind !== "absent") {
-    return { status: "layout_recovery" };
-  }
+  if (migrateDir.kind !== "absent") return { status: "layout_recovery" };
 
   const markerPath = NodePath.join(canonicalStateDir, SECRET_STORE_LAYOUT_FILENAME);
-  const markerProbe = probePath(markerPath);
-  if (markerProbe.kind === "error") return { status: "unsafe_layout" };
-
-  const secretsProbe = probePath(NodePath.join(canonicalStateDir, LEGACY_SECRETS_DIRNAME));
-  const secretsV2Probe = probePath(NodePath.join(canonicalStateDir, V2_SECRETS_DIRNAME));
-  if (secretsProbe.kind === "error" || secretsV2Probe.kind === "error") {
+  const marker = probePath(markerPath);
+  const legacy = probePath(NodePath.join(canonicalStateDir, LEGACY_SECRETS_DIRNAME));
+  const sealed = probePath(NodePath.join(canonicalStateDir, V2_SECRETS_DIRNAME));
+  if ([marker, legacy, sealed].some((entry) => entry.kind === "error")) {
     return { status: "unsafe_layout" };
   }
-
-  if (markerProbe.kind === "absent") {
-    const legacyShape =
-      (secretsProbe.kind === "absent" || secretsProbe.kind === "directory") &&
-      secretsV2Probe.kind === "absent";
-    return { status: legacyShape ? "legacy" : "unsafe_layout" };
-  }
-
-  if (markerProbe.kind !== "file") {
-    return { status: "unsafe_layout" };
-  }
-
-  const rawBytes = readVerifiedMarkerBytes(markerPath, markerProbe.stat);
-  if (rawBytes === null) return { status: "unsafe_layout" };
-
-  const parsed = parseLayoutMarkerObject(rawBytes);
-  if (parsed === null) return { status: "unsafe_layout" };
-
-  if (parsed.version !== 1 || typeof parsed.phase !== "string") {
-    return { status: "unsafe_layout" };
-  }
-
-  // Precedence for v1 markers: transitional phases or any legacy/v2 marker with `cleanupOperationId`
-  // yield `layout_recovery` (without decoding L4 fields); settled legacy requires exact `{version,phase}`
-  // plus legacy paths; settled v2 requires coherent v2 paths (`unsupported_layout`); else `unsafe_layout`.
-  const phase = parsed.phase;
-  if (TRANSITIONAL_PHASES.has(phase)) {
-    return { status: "layout_recovery" };
-  }
-
-  if (phase === "legacy" || phase === "v2") {
-    if (hasOwn(parsed, "cleanupOperationId")) {
-      return { status: "layout_recovery" };
-    }
-  }
-
-  if (phase === "legacy") {
-    if (Object.keys(parsed).length !== 2) {
+  const uid = process.geteuid?.();
+  const ownedMarker =
+    marker.kind === "file" &&
+    marker.stat.nlink === 1n &&
+    (uid === undefined || marker.stat.uid === BigInt(uid)) &&
+    (marker.stat.mode & 0o022n) === 0n;
+  const raw = ownedMarker ? readVerifiedMarkerBytes(markerPath, marker.stat) : null;
+  const journal = raw === null ? null : decodeSecretStoreJournal(raw);
+  if (journal !== null && "cleanupOperationId" in journal) {
+    if (!ownedMarker || (marker.stat.mode & 0o7777n) !== 0o600n || !hasExactSpelling(markerPath)) {
       return { status: "unsafe_layout" };
     }
-    const legacyShape =
-      (secretsProbe.kind === "absent" || secretsProbe.kind === "directory") &&
-      secretsV2Probe.kind === "absent";
+    return { status: journal.phase === "v2" ? "v2_cleanup" : "legacy_cleanup" };
+  }
+  if (layoutNext.kind !== "absent" || transitionDir.kind !== "absent")
+    return { status: "layout_recovery" };
+  const legacyShape =
+    (legacy.kind === "absent" || legacy.kind === "directory") && sealed.kind === "absent";
+  if (marker.kind === "absent" || journal?.phase === "legacy") {
     return { status: legacyShape ? "legacy" : "unsafe_layout" };
   }
 
-  if (phase === "v2") {
-    const coherentV2Shape = secretsProbe.kind === "file" && secretsV2Probe.kind === "directory";
-    return { status: coherentV2Shape ? "unsupported_layout" : "unsafe_layout" };
+  const parsed = raw === null ? null : parseLayoutMarkerObject(raw);
+  if (parsed?.version !== 1 || typeof parsed.phase !== "string") return { status: "unsafe_layout" };
+  if (TRANSITIONAL_PHASES.has(parsed.phase) || hasOwn(parsed, "cleanupOperationId")) {
+    return { status: "layout_recovery" };
   }
-
-  return { status: "unsafe_layout" };
+  if (parsed.phase !== "v2" || legacy.kind !== "file" || sealed.kind !== "directory") {
+    return { status: "unsafe_layout" };
+  }
+  if (journal?.phase !== "v2") return { status: "unsupported_layout" };
+  const expectedFence = Buffer.from(SECRET_STORE_FENCE);
+  const fence = readVerifiedMarkerBytes(
+    NodePath.join(canonicalStateDir, LEGACY_SECRETS_DIRNAME),
+    legacy.stat,
+    expectedFence.length,
+  );
+  return {
+    status:
+      uid !== undefined &&
+      ownedMarker &&
+      (marker.stat.mode & 0o7777n) === 0o600n &&
+      hasExactSpelling(markerPath) &&
+      hasExactSpelling(NodePath.join(canonicalStateDir, LEGACY_SECRETS_DIRNAME)) &&
+      hasExactSpelling(NodePath.join(canonicalStateDir, V2_SECRETS_DIRNAME)) &&
+      legacy.stat.uid === BigInt(uid) &&
+      (legacy.stat.mode & 0o7777n) === 0o600n &&
+      legacy.stat.nlink === 1n &&
+      sealed.stat.uid === BigInt(uid) &&
+      (sealed.stat.mode & 0o7777n) === 0o700n &&
+      fence?.equals(expectedFence)
+        ? "v2"
+        : "unsafe_layout",
+    keyId: journal.keyId,
+  };
 }
