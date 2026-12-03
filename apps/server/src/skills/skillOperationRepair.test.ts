@@ -32,6 +32,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 
 import * as ServerConfig from "../config.ts";
 import * as PackageLibrary from "../library/PackageLibrary.ts";
@@ -165,6 +166,9 @@ const createRepairFixture = Effect.fn("SkillOperationRepairTest.createFixture")(
       readonly wrapWorker?: (
         real: Worker.SkillMutationWorker["Service"],
       ) => Worker.SkillMutationWorker["Service"];
+      readonly wrapJournal?: (
+        real: Journal.SkillOperationJournal["Service"],
+      ) => Journal.SkillOperationJournal["Service"];
       readonly wrapStore?: (real: SkillPlacementStore["Service"]) => SkillPlacementStore["Service"];
       readonly wrapExcludes?: (
         real: Excludes.GitSkillExcludes["Service"],
@@ -231,8 +235,15 @@ const createRepairFixture = Effect.fn("SkillOperationRepairTest.createFixture")(
           ).pipe(Layer.provide(Excludes.layer))
         : Excludes.layer;
 
+      const journalLayer = layerOptions?.wrapJournal
+        ? Layer.effect(
+            Journal.SkillOperationJournal,
+            Effect.map(Journal.SkillOperationJournal, layerOptions.wrapJournal),
+          ).pipe(Layer.provide(Journal.layer))
+        : Journal.layer;
+
       const lowerCore = Layer.mergeAll(
-        Journal.layer,
+        journalLayer,
         Reviews.layer,
         workerLayer,
         Target.layer,
@@ -2796,6 +2807,301 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
                   blockDiscard && job.op === "discard"
                     ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
                     : real.dispatch(job),
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
+    "refuses Preview with busy or storage-error on worker and SQL inspection failures instead of collapsing to table states (R-89)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture();
+        let blockDiscard = false;
+        let failListLeftovers = false;
+        let failQuarantineObserve = false;
+        let failLeafObserve = false;
+        let failVerifyArchiveWorker = false;
+        let failLocateUndoSql = false;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-r89-inspect",
+            componentId: "r89-skill",
+            skillMd: "---\nname: r89-skill\ndescription: r89\n---\n# r89\n",
+            supportFiles: [{ path: "data.txt", bytes: "r89-payload\n" }],
+          });
+          const installed = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "r89-inspect-skill",
+            ref,
+            requestId: "req-r89-inst",
+          });
+
+          // Create a repair-required Remove with intact quarantine + verified archive.
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: installed.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r89-rem"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(remRes.operation.status, "repair-required");
+          const opId = remRes.operation.opId;
+
+          // 1. listLeftovers worker failure -> Preview refuses busy (never unavailable/unreadable).
+          failListLeftovers = true;
+          const leftoversRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "restore",
+          });
+          failListLeftovers = false;
+          assert.strictEqual(leftoversRefused.status, "refused");
+          if (leftoversRefused.status === "refused") {
+            assert.strictEqual(leftoversRefused.reason, "busy");
+            assert.deepStrictEqual(leftoversRefused.offeredDispositions, []);
+          }
+
+          // 2. Quarantine observe worker failure -> Preview refuses busy (never foreign / repair-manual-clear).
+          failQuarantineObserve = true;
+          const quarantineRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "restore",
+          });
+          failQuarantineObserve = false;
+          assert.strictEqual(quarantineRefused.status, "refused");
+          if (quarantineRefused.status === "refused") {
+            assert.strictEqual(quarantineRefused.reason, "busy");
+            assert.deepStrictEqual(quarantineRefused.offeredDispositions, []);
+          }
+
+          // 3a. Leaf observe worker failure (leaf absent) -> Preview refuses busy (never other-tree / acknowledge).
+          failLeafObserve = true;
+          const absentLeafRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          failLeafObserve = false;
+          assert.strictEqual(absentLeafRefused.status, "refused");
+          if (absentLeafRefused.status === "refused") {
+            assert.strictEqual(absentLeafRefused.reason, "busy");
+            assert.deepStrictEqual(absentLeafRefused.offeredDispositions, []);
+          }
+
+          // Remove quarantine so we can inspect absent-slot + present-leaf and archive seams cleanly.
+          const leafPath = fx.path.join(fx.repo, ".agents", "skills", "r89-inspect-skill");
+          const tempForeignPath = fx.path.join(fx.repo, ".agents", "skills", "r89-foreign-staging");
+          NodeFS.mkdirSync(tempForeignPath, { recursive: true });
+          NodeFS.writeFileSync(fx.path.join(tempForeignPath, "note.txt"), "foreign\n");
+          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${opId}`), {
+            recursive: true,
+            force: true,
+          });
+          NodeFS.renameSync(tempForeignPath, leafPath);
+
+          // 3b. Leaf observe worker failure (leaf present directory) -> Preview refuses busy (never other-tree / ready ack).
+          failLeafObserve = true;
+          const presentLeafRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          failLeafObserve = false;
+          assert.strictEqual(presentLeafRefused.status, "refused");
+          if (presentLeafRefused.status === "refused") {
+            assert.strictEqual(presentLeafRefused.reason, "busy");
+            assert.deepStrictEqual(presentLeafRefused.offeredDispositions, []);
+          }
+
+          // Remove foreign leaf so checkout is leaf=absent, slots=absent, archive=verified (row 13).
+          NodeFS.rmSync(leafPath, { recursive: true, force: true });
+
+          // 4. locateUndo SQL error -> Preview refuses storage-error (never missing / ready ack).
+          failLocateUndoSql = true;
+          const sqlRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          failLocateUndoSql = false;
+          assert.strictEqual(sqlRefused.status, "refused");
+          if (sqlRefused.status === "refused") {
+            assert.strictEqual(sqlRefused.reason, "storage-error");
+            assert.deepStrictEqual(sqlRefused.offeredDispositions, []);
+          }
+
+          // 5. verifyArchive worker/transport failure -> Preview refuses busy (never unverifiable / ready ack).
+          failVerifyArchiveWorker = true;
+          const verifyWorkerRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          failVerifyArchiveWorker = false;
+          assert.strictEqual(verifyWorkerRefused.status, "refused");
+          if (verifyWorkerRefused.status === "refused") {
+            assert.strictEqual(verifyWorkerRefused.reason, "busy");
+            assert.deepStrictEqual(verifyWorkerRefused.offeredDispositions, []);
+          }
+
+          // 6. Apply seal preserves busy and storage-error instead of flattening to changed.
+          const readyAck = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(readyAck.status, "ready");
+          if (readyAck.status !== "ready") return;
+          assert.deepStrictEqual(readyAck.offeredDispositions, ["restore-saved", "acknowledge"]);
+
+          failVerifyArchiveWorker = true;
+          const applyBusy = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: readyAck.reviewId,
+              requestId: SkillOperationRequestId.make("req-r89-apply-busy"),
+            }),
+          );
+          failVerifyArchiveWorker = false;
+          assert.isTrue(Result.isFailure(applyBusy));
+          if (Result.isFailure(applyBusy)) {
+            assert.strictEqual(applyBusy.failure.reason, "busy");
+          }
+
+          const readyAck2 = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(readyAck2.status, "ready");
+          if (readyAck2.status !== "ready") return;
+
+          failLocateUndoSql = true;
+          const applySql = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: readyAck2.reviewId,
+              requestId: SkillOperationRequestId.make("req-r89-apply-sql"),
+            }),
+          );
+          failLocateUndoSql = false;
+          assert.isTrue(Result.isFailure(applySql));
+          if (Result.isFailure(applySql)) {
+            assert.strictEqual(applySql.failure.reason, "storage-error");
+          }
+
+          // 7. Contrast: completed observations still enter their table states.
+          //    (a) Corrupt archive byte -> real worker completes with ok: false -> unverifiable (acknowledge offered).
+          const archiveFile = fx.path.join(fx.undoRoot, opId, "0.bin");
+          const validBytes = NodeFS.readFileSync(archiveFile);
+          const corruptBytes = Buffer.from(validBytes);
+          corruptBytes[corruptBytes.byteLength - 1] =
+            corruptBytes[corruptBytes.byteLength - 1]! ^ 0xff;
+          NodeFS.writeFileSync(archiveFile, corruptBytes, { mode: 0o600 });
+          const corruptAck = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(corruptAck.status, "ready");
+          if (corruptAck.status === "ready") {
+            assert.deepStrictEqual(corruptAck.offeredDispositions, ["acknowledge"]);
+          }
+
+          //    (b) Missing archive dir -> real locateUndo answers undo-unavailable -> missing (acknowledge offered).
+          NodeFS.rmSync(fx.path.join(fx.undoRoot, opId), { recursive: true, force: true });
+          const missingAck = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(missingAck.status, "ready");
+          if (missingAck.status === "ready") {
+            assert.deepStrictEqual(missingAck.offeredDispositions, ["acknowledge"]);
+          }
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) => {
+                  if (blockDiscard && job.op === "discard") {
+                    return Effect.fail(
+                      new Worker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                    );
+                  }
+                  if (failListLeftovers && job.op === "listLeftovers") {
+                    return Effect.fail(
+                      new Worker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                    );
+                  }
+                  return real.dispatch(job);
+                },
+                observe: (...args) => {
+                  const slot = args[1];
+                  if (failQuarantineObserve && slot?.kind === "quarantine") {
+                    return Effect.fail(
+                      new Worker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                    );
+                  }
+                  if (failLeafObserve && slot === undefined) {
+                    return Effect.fail(
+                      new Worker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                    );
+                  }
+                  return real.observe(...args);
+                },
+                verifyArchive: (locator) =>
+                  failVerifyArchiveWorker
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.verifyArchive(locator),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                locateUndo: (opId, expectedClass, purpose, options) =>
+                  failLocateUndoSql
+                    ? Effect.fail(
+                        new SqlError.SqlError({
+                          reason: new SqlError.UnknownError({
+                            cause: new Error("simulated locateUndo SQL error"),
+                          }),
+                        }),
+                      )
+                    : real.locateUndo(opId, expectedClass, purpose, options),
               }),
             }),
           ),

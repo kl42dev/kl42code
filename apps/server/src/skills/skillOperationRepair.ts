@@ -492,6 +492,7 @@ export interface CopyRepairDependencies {
 export type CopyRepairPreviewRefusalReason =
   | CopyRepairRefusalReason
   | Target.SkillMutationTargetError["reason"]
+  | "busy"
   | "unsupported-platform"
   | "git-exclude-unavailable"
   | "git-exclude-ineffective"
@@ -1371,6 +1372,23 @@ type InspectCopyRepairFailure = {
   readonly guidance: string;
 };
 
+// R-89: worker/transport failures refuse Preview instead of collapsing into table states.
+function mapWorkerInspectionFailure(
+  error: Worker.SkillMutationWorkerError,
+): InspectCopyRepairFailure {
+  if (error.reason === "unsupported") {
+    return {
+      reason: "unsupported-platform",
+      guidance: "Skill Copy repair is not supported on this platform.",
+    };
+  }
+  return {
+    reason: "busy",
+    guidance:
+      "The skill mutation worker could not complete inspection. Retry Preview once the worker is available.",
+  };
+}
+
 // R-87: single shared fresh inspection feeding both Preview and Apply through decideCopyRepair.
 const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepairState")(function* (
   deps: CopyRepairDependencies,
@@ -1407,10 +1425,20 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
     deps.journal.findById(originalOpId, { includePaths: true }),
   );
   if (Result.isFailure(foundResult)) {
+    if (isSqlError(foundResult.failure)) {
+      return {
+        ok: false,
+        failure: {
+          reason: "storage-error",
+          guidance:
+            "Could not read the operation record from storage. Retry Preview once storage is available.",
+        },
+      };
+    }
     return {
       ok: false,
       failure: {
-        reason: isSqlError(foundResult.failure) ? "storage-error" : "invalid-transition",
+        reason: "invalid-transition",
         guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
       },
     };
@@ -1591,137 +1619,160 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
       const leftoversResult = yield* Effect.result(
         deps.worker.dispatch({ op: "listLeftovers", proof: target }),
       );
-      if (Result.isFailure(leftoversResult) || !Array.isArray(leftoversResult.success)) {
-        checkoutState = { kind: "unavailable", reason: "unreadable" };
-      } else {
-        const leftovers = leftoversResult.success;
-        const priorRepairId =
-          activeRepairChild.kind === "repair-required" ? activeRepairChild.opId : null;
-        const hasStage = leftovers.some(
-          (slot) => slot.operationId === originalOpId && slot.kind === "stage",
-        );
-        const hasSwap = leftovers.some(
-          (slot) => slot.operationId === originalOpId && slot.kind === "swap",
-        );
-        const hasQuarantine = leftovers.some(
-          (slot) => slot.operationId === originalOpId && slot.kind === "quarantine",
-        );
-        const priorRepairSlotsPresent =
-          priorRepairId !== null && leftovers.some((slot) => slot.operationId === priorRepairId);
-
-        let quarantineState: CopyRepairObservedSlots["quarantine"] = "absent";
-        if (hasQuarantine) {
-          const observedQResult = yield* Effect.result(
-            deps.worker.observe(target, { kind: "quarantine", operationId: originalOpId }),
-          );
-          if (beforeTree === null || Result.isFailure(observedQResult)) {
-            quarantineState = "foreign";
-          } else {
-            const observedQ = observedQResult.success;
-            if (observedQ.kind === "absent") {
-              quarantineState = "absent";
-            } else if (observedQ.kind !== "tree-summary") {
-              quarantineState = "foreign";
-            } else if (matchesTreeSummary(observedQ, beforeTree)) {
-              quarantineState = "intact";
-            } else if (matchesSerializedSkillIdentity(observedQ.identity, beforeTree.identity)) {
-              quarantineState = "partial";
-            } else {
-              quarantineState = "foreign";
-            }
-          }
-        }
-
-        // Observe the leaf directly via worker.
-        let leafState: CopyRepairObservedLeaf;
-        if (target.entry.kind === "absent") {
-          const workerLeaf = yield* Effect.result(deps.worker.observe(target));
-          if (Result.isFailure(workerLeaf)) {
-            leafState = "other-tree";
-          } else if (workerLeaf.success.kind === "absent") {
-            leafState = "absent";
-          } else {
-            leafState = "other-tree";
-          }
-        } else if (target.leaf !== originalPlan.leaf) {
-          leafState = "wrong-case";
-        } else if (target.entry.type !== "Directory") {
-          leafState = "non-directory";
-        } else {
-          const workerLeaf = yield* Effect.result(deps.worker.observe(target));
-          if (Result.isFailure(workerLeaf) || workerLeaf.success.kind !== "tree-summary") {
-            leafState =
-              Result.isSuccess(workerLeaf) && workerLeaf.success.kind === "absent"
-                ? "absent"
-                : "other-tree";
-          } else {
-            const summary = workerLeaf.success;
-            observedLeafSummary = summary;
-            if (beforeTree !== null && matchesTreeSummary(summary, beforeTree)) {
-              leafState = "reviewed-before-tree";
-            } else if (
-              beforeTree !== null &&
-              matchesSerializedSkillIdentity(summary.identity, beforeTree.identity)
-            ) {
-              leafState = "edited-owned-before-tree";
-            } else {
-              const publishStepIndex = originalPlan.steps.findIndex(
-                (step) => step === "publish-copy" || step === "publish-archive",
-              );
-              const publishStep =
-                publishStepIndex >= 0 ? originalOp.steps[publishStepIndex] : undefined;
-              const expectedPublishedDesc =
-                originalPlan.mode === "update-copy"
-                  ? originalPlan.descriptorDigest
-                  : originalPlan.mode === "undo-update-copy"
-                    ? originalPlan.expectedArchiveDescriptorDigest
-                    : null;
-              if (
-                publishStep !== undefined &&
-                publishStep.state === "done" &&
-                publishStep.receipt?.kind === "tree" &&
-                expectedPublishedDesc !== null &&
-                publishStep.receipt.descriptorDigest === expectedPublishedDesc &&
-                matchesSerializedSkillIdentity(summary.identity, publishStep.receipt.identity) &&
-                summary.digest === publishStep.receipt.contentModeDigest &&
-                summary.descriptorDigest === expectedPublishedDesc
-              ) {
-                leafState = "published-marked-tree";
-              } else {
-                leafState = "other-tree";
-              }
-            }
-          }
-        }
-
-        // Plan owned Git exclude state if checkout is present.
-        const verifyPaths =
-          quarantineState === "intact"
-            ? [copySlotPathForOp("quarantine", originalOpId)]
-            : [copySlotPathForOp("stage", originalOpId)];
-        const plannedGit = yield* planOwnedGitExcludesForPreview(deps, {
-          proved: target,
-          environmentId,
-          verifyPaths,
-        });
-        if (plannedGit.ok) {
-          gitPlan = plannedGit.gitPlan;
-          needsOwnedGitExclude = plannedGit.needsExcludeWrite;
-        } else {
-          gitPlanError = plannedGit.reason;
-        }
-
-        checkoutState = {
-          kind: "present",
-          leaf: leafState,
-          slots: {
-            quarantine: quarantineState,
-            stage: hasStage ? "present" : "absent",
-            swap: hasSwap ? "present" : "absent",
-            priorRepairSlotsPresent,
+      if (Result.isFailure(leftoversResult)) {
+        return { ok: false, failure: mapWorkerInspectionFailure(leftoversResult.failure) };
+      }
+      if (!Array.isArray(leftoversResult.success)) {
+        return {
+          ok: false,
+          failure: {
+            reason: "busy",
+            guidance:
+              "The skill mutation worker returned an unexpected inspection response. Retry Preview once the worker is available.",
           },
         };
       }
+      const leftovers = leftoversResult.success;
+      const priorRepairId =
+        activeRepairChild.kind === "repair-required" ? activeRepairChild.opId : null;
+      const hasStage = leftovers.some(
+        (slot) => slot.operationId === originalOpId && slot.kind === "stage",
+      );
+      const hasSwap = leftovers.some(
+        (slot) => slot.operationId === originalOpId && slot.kind === "swap",
+      );
+      const hasQuarantine = leftovers.some(
+        (slot) => slot.operationId === originalOpId && slot.kind === "quarantine",
+      );
+      const priorRepairSlotsPresent =
+        priorRepairId !== null && leftovers.some((slot) => slot.operationId === priorRepairId);
+
+      let quarantineState: CopyRepairObservedSlots["quarantine"] = "absent";
+      if (hasQuarantine) {
+        const observedQResult = yield* Effect.result(
+          deps.worker.observe(target, { kind: "quarantine", operationId: originalOpId }),
+        );
+        if (Result.isFailure(observedQResult)) {
+          return { ok: false, failure: mapWorkerInspectionFailure(observedQResult.failure) };
+        }
+        const observedQ = observedQResult.success;
+        if (observedQ.kind === "absent") {
+          quarantineState = "absent";
+        } else if (beforeTree === null || observedQ.kind !== "tree-summary") {
+          quarantineState = "foreign";
+        } else if (matchesTreeSummary(observedQ, beforeTree)) {
+          quarantineState = "intact";
+        } else if (matchesSerializedSkillIdentity(observedQ.identity, beforeTree.identity)) {
+          quarantineState = "partial";
+        } else {
+          quarantineState = "foreign";
+        }
+      }
+
+      // Observe the leaf directly via worker.
+      let leafState: CopyRepairObservedLeaf;
+      if (target.entry.kind === "absent") {
+        const workerLeaf = yield* Effect.result(deps.worker.observe(target));
+        if (Result.isFailure(workerLeaf)) {
+          return { ok: false, failure: mapWorkerInspectionFailure(workerLeaf.failure) };
+        }
+        if (workerLeaf.success.kind === "absent") {
+          leafState = "absent";
+        } else if (
+          workerLeaf.success.kind === "file" ||
+          workerLeaf.success.kind === "link" ||
+          workerLeaf.success.kind === "special"
+        ) {
+          leafState = "non-directory";
+        } else {
+          leafState = "other-tree";
+        }
+      } else if (target.leaf !== originalPlan.leaf) {
+        leafState = "wrong-case";
+      } else if (target.entry.type !== "Directory") {
+        leafState = "non-directory";
+      } else {
+        const workerLeaf = yield* Effect.result(deps.worker.observe(target));
+        if (Result.isFailure(workerLeaf)) {
+          return { ok: false, failure: mapWorkerInspectionFailure(workerLeaf.failure) };
+        }
+        if (workerLeaf.success.kind === "absent") {
+          leafState = "absent";
+        } else if (
+          workerLeaf.success.kind === "file" ||
+          workerLeaf.success.kind === "link" ||
+          workerLeaf.success.kind === "special"
+        ) {
+          leafState = "non-directory";
+        } else if (workerLeaf.success.kind !== "tree-summary") {
+          leafState = "other-tree";
+        } else {
+          const summary = workerLeaf.success;
+          observedLeafSummary = summary;
+          if (beforeTree !== null && matchesTreeSummary(summary, beforeTree)) {
+            leafState = "reviewed-before-tree";
+          } else if (
+            beforeTree !== null &&
+            matchesSerializedSkillIdentity(summary.identity, beforeTree.identity)
+          ) {
+            leafState = "edited-owned-before-tree";
+          } else {
+            const publishStepIndex = originalPlan.steps.findIndex(
+              (step) => step === "publish-copy" || step === "publish-archive",
+            );
+            const publishStep =
+              publishStepIndex >= 0 ? originalOp.steps[publishStepIndex] : undefined;
+            const expectedPublishedDesc =
+              originalPlan.mode === "update-copy"
+                ? originalPlan.descriptorDigest
+                : originalPlan.mode === "undo-update-copy"
+                  ? originalPlan.expectedArchiveDescriptorDigest
+                  : null;
+            if (
+              publishStep !== undefined &&
+              publishStep.state === "done" &&
+              publishStep.receipt?.kind === "tree" &&
+              expectedPublishedDesc !== null &&
+              publishStep.receipt.descriptorDigest === expectedPublishedDesc &&
+              matchesSerializedSkillIdentity(summary.identity, publishStep.receipt.identity) &&
+              summary.digest === publishStep.receipt.contentModeDigest &&
+              summary.descriptorDigest === expectedPublishedDesc
+            ) {
+              leafState = "published-marked-tree";
+            } else {
+              leafState = "other-tree";
+            }
+          }
+        }
+      }
+
+      // Plan owned Git exclude state if checkout is present.
+      const verifyPaths =
+        quarantineState === "intact"
+          ? [copySlotPathForOp("quarantine", originalOpId)]
+          : [copySlotPathForOp("stage", originalOpId)];
+      const plannedGit = yield* planOwnedGitExcludesForPreview(deps, {
+        proved: target,
+        environmentId,
+        verifyPaths,
+      });
+      if (plannedGit.ok) {
+        gitPlan = plannedGit.gitPlan;
+        needsOwnedGitExclude = plannedGit.needsExcludeWrite;
+      } else {
+        gitPlanError = plannedGit.reason;
+      }
+
+      checkoutState = {
+        kind: "present",
+        leaf: leafState,
+        slots: {
+          quarantine: quarantineState,
+          stage: hasStage ? "present" : "absent",
+          swap: hasSwap ? "present" : "absent",
+          priorRepairSlotsPresent,
+        },
+      };
     }
   }
 
@@ -1760,6 +1811,19 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
       }),
     );
     if (Result.isFailure(locatedResult)) {
+      if (
+        isSqlError(locatedResult.failure) ||
+        locatedResult.failure.reason !== "undo-unavailable"
+      ) {
+        return {
+          ok: false,
+          failure: {
+            reason: "storage-error",
+            guidance:
+              "Could not read the saved preimage record from storage. Retry Preview once storage is available.",
+          },
+        };
+      }
       savedArchiveState = "missing";
     } else {
       const locator = locatedResult.success.locators[archiveSpec.stepOrdinal] ?? null;
@@ -1772,8 +1836,10 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
         savedArchiveState = "missing";
       } else {
         const verifiedResult = yield* Effect.result(deps.worker.verifyArchive(locator));
+        if (Result.isFailure(verifiedResult)) {
+          return { ok: false, failure: mapWorkerInspectionFailure(verifiedResult.failure) };
+        }
         if (
-          Result.isSuccess(verifiedResult) &&
           verifiedResult.success.ok &&
           verifiedResult.success.sha256 === locator.sha256 &&
           verifiedResult.success.byteLength === locator.byteLength
@@ -2553,7 +2619,21 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
         meta.originalOpId,
       );
       if (!inspectedResult.ok) {
-        return yield* toRepairExecutorError("changed", undefined, inspectedResult.failure.guidance);
+        const failureReason = inspectedResult.failure.reason;
+        const executorReason: SkillOperationExecutorError["reason"] =
+          failureReason === "busy" ||
+          failureReason === "storage-error" ||
+          failureReason === "team-host" ||
+          failureReason === "route-forbidden" ||
+          failureReason === "scope-required" ||
+          failureReason === "target-conflict"
+            ? failureReason
+            : "changed";
+        return yield* toRepairExecutorError(
+          executorReason,
+          undefined,
+          inspectedResult.failure.guidance,
+        );
       }
       const { inspected } = inspectedResult;
 
