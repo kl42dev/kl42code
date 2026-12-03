@@ -67,6 +67,7 @@ import {
   sameTimes,
   scanRecords,
   observeSecretStoreStatus,
+  homeFailureReason,
   SecretStoreTransitionError,
   type MigrationPaths,
   type MigrationReason,
@@ -149,8 +150,7 @@ function withHome(paths: MigrationPaths) {
       paths.signal,
     );
   } catch (cause) {
-    const reason = diskReason(cause);
-    throw new SecretStoreTransitionError(reason === "unexpected_artifact" ? "unsafe_home" : reason);
+    throw new SecretStoreTransitionError(homeFailureReason(cause));
   }
 }
 

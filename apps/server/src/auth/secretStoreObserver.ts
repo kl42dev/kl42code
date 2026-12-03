@@ -115,6 +115,33 @@ export function diskReason(cause: unknown): MigrationReason {
   return "disk_io";
 }
 
+export function homeFailureReason(cause: unknown): MigrationReason {
+  const reason = diskReason(cause);
+  if (
+    reason === "unexpected_artifact" ||
+    (typeof cause === "object" && cause !== null && "code" in cause && cause.code === "ENOTDIR")
+  ) {
+    return "unsafe_home";
+  }
+  return reason;
+}
+
+function openObservedHome(paths: MigrationPaths) {
+  try {
+    return openSecretStoreForObservation(
+      paths.baseDir,
+      paths.stateDir,
+      paths.platform,
+      paths.architecture,
+      false,
+      paths.signal,
+    );
+  } catch (cause) {
+    if (isSkillTreeNativeError(cause) && cause.call === "load") throw cause;
+    throw new SecretStoreTransitionError(homeFailureReason(cause));
+  }
+}
+
 export function readJournal(parent: StoreDirectory, name: string, scope: DisposableStack) {
   const stat = parent.statAt(name);
   if (stat === null) return undefined;
@@ -688,14 +715,7 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
 
 export function observeSecretStoreLayout(paths: MigrationPaths): SecretStoreLayoutClassification {
   try {
-    using home = openSecretStoreForObservation(
-      paths.baseDir,
-      paths.stateDir,
-      paths.platform,
-      paths.architecture,
-      false,
-      paths.signal,
-    );
+    using home = openObservedHome(paths);
     using scope = new DisposableStack();
     const { action, phase, keyId } = observe(home, scope, "layout");
     if (typeof action === "object") {
@@ -717,15 +737,7 @@ export function observeSecretStoreLayout(paths: MigrationPaths): SecretStoreLayo
     if (isSkillTreeNativeError(cause) && cause.call === "load")
       return { status: "unsupported_layout" };
     const reason = diskReason(cause);
-    if (
-      reason === "unsafe_home" ||
-      reason === "unsupported_filesystem" ||
-      reason === "already_sealed" ||
-      reason === "already_legacy" ||
-      reason === "layout_recovery" ||
-      reason === "disk_io" ||
-      reason === "disk_full"
-    )
+    if (reason === "already_sealed" || reason === "already_legacy" || reason === "layout_recovery")
       return { status: "unsafe_layout" };
     return { status: "unsafe_layout", reason };
   }
@@ -736,14 +748,7 @@ export async function observeSecretStoreStatus(
   lease: Pick<LayoutLockLease, "assertHeld"> | undefined,
 ) {
   try {
-    using home = openSecretStoreForObservation(
-      paths.baseDir,
-      paths.stateDir,
-      paths.platform,
-      paths.architecture,
-      false,
-      paths.signal,
-    );
+    using home = openObservedHome(paths);
     using scope = new DisposableStack();
     lease?.assertHeld(paths.stateDir);
     const observed =
@@ -764,10 +769,9 @@ export async function observeSecretStoreStatus(
       ...(recordsUnchecked ? { recordsUnchecked: true } : {}),
     };
   } catch (cause) {
-    const reason = diskReason(cause);
     return {
       phase: "unavailable",
-      action: { refuse: reason === "unexpected_artifact" ? "unsafe_home" : reason },
+      action: { refuse: diskReason(cause) },
       upgradeRefusal: undefined,
     } as const;
   }

@@ -244,7 +244,12 @@ export const checkServiceUpdateAdmission = Effect.fn(
   const targets = yield* Effect.try({
     try: () => resolveServiceDatabaseDirectories(stateDir),
     catch: (cause) =>
-      new SecretStoreAdmissionError({ reason: "unsafe_layout", baseDir, stateDir, cause }),
+      new SecretStoreAdmissionError({
+        reason: classifySecretStoreLayout(stateDir, baseDir).reason ?? "unsafe_layout",
+        baseDir,
+        stateDir,
+        cause,
+      }),
   });
   for (const directory of targets.directories) {
     const fence = yield* Effect.try({

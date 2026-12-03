@@ -15,13 +15,12 @@ import {
   statusSecretStore,
 } from "../auth/SecretStoreMigration.ts";
 import {
-  isSecretStoreDiskError,
   openSecretStoreForObservation,
   openSecretStoreHome,
   SecretStoreDiskError,
 } from "../auth/secretStoreFiles.ts";
 import { classifySecretStoreLayout, probeUntouchedSecretStore } from "../auth/secretStoreLayout.ts";
-import { observeSecretStoreStatus } from "../auth/secretStoreObserver.ts";
+import { homeFailureReason, observeSecretStoreStatus } from "../auth/secretStoreObserver.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { proveSecretStoreRollback } from "../cloud/secretStoreRollback.ts";
 import { isExactServiceVersion } from "../cloud/serviceProtocol.ts";
@@ -99,13 +98,7 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
       `Secret-store ${operation} refused (${reason}). Keep the server stopped. Run \`${next}\`.`,
     );
   const pathsOnHost = { ...paths, platform, architecture };
-  const explainHomeError = (cause: unknown) =>
-    fail(
-      isSecretStoreDiskError(cause) && cause.reason === "unsafe_image"
-        ? "unsafe_home"
-        : diskReason(cause),
-      statusCommand,
-    );
+  const explainHomeError = (cause: unknown) => fail(homeFailureReason(cause), statusCommand);
   const quick = probeUntouchedSecretStore(paths.stateDir, paths.baseDir);
   if (quick === "restore_journal")
     return yield* fail("restore_journal", `t3 backup recover --base-dir ${argument}`);

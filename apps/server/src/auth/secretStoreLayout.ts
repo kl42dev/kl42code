@@ -33,7 +33,12 @@ export type SecretStoreLayoutStatus =
 export interface SecretStoreLayoutClassification {
   readonly status: SecretStoreLayoutStatus;
   readonly keyId?: string;
-  readonly reason?: RecoveryRefusal;
+  readonly reason?:
+    | RecoveryRefusal
+    | "unsafe_home"
+    | "unsupported_filesystem"
+    | "disk_io"
+    | "disk_full";
 }
 
 export function classifySecretStoreLayout(
@@ -41,7 +46,7 @@ export function classifySecretStoreLayout(
   baseDir = NodePath.dirname(stateDir),
 ): SecretStoreLayoutClassification {
   const quick = probeUntouchedSecretStore(stateDir, baseDir);
-  return quick === undefined
-    ? observeSecretStoreLayout({ stateDir, baseDir })
-    : { status: quick === "absent" ? "legacy" : quick };
+  if (quick === "legacy" || quick === "absent") return { status: "legacy" };
+  if (quick === "restore_journal") return { status: quick };
+  return observeSecretStoreLayout({ stateDir, baseDir });
 }

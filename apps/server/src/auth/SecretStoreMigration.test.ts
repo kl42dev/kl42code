@@ -20,7 +20,7 @@ import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks, reserveStoreWriter } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
-import { StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
+import { SecretStoreDiskError, StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
 import { fourthReviewPaths, reviewImages } from "./secretStoreReviewImages.testkit.ts";
 import {
   finishOwnedSecretStoreCleanup,
@@ -432,6 +432,57 @@ it.effect.each(reviewImages)("third-review layout agreement for $label", (image)
     }
     const { answers } = yield* assessLayout(fixture, beforeStartup);
     expect(answers).toEqual(expected);
+  }).pipe(Effect.provide(layoutTestLayers)),
+);
+
+it.effect.each([
+  ["unsafe_home", "unsafe_home"],
+  ["unsupported_filesystem", "unsupported_filesystem"],
+  ["disk_io", "disk_io"],
+  ["disk_full", "disk_full"],
+  ["unexpected_artifact", "unsafe_home"],
+] as const)("reports a home-open failure %s as %s", ([failure, expected]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-layout-home-error-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    using _open = vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation(() => {
+      if (failure === "disk_io" || failure === "disk_full") {
+        throw Object.assign(new Error("Fixture volume error."), {
+          code: failure === "disk_full" ? "ENOSPC" : "EIO",
+        });
+      }
+      throw new SecretStoreDiskError({ reason: failure });
+    });
+    const admission = yield* Effect.flip(
+      SecretStoreAdmission.checkStableLayoutReadOnly(fixture.baseDir, fixture.stateDir),
+    );
+    expect.soft(admission.reason).toBe(expected);
+    const status = yield* Effect.promise(() => statusSecretStore(fixture));
+    expect.soft(status.action).toEqual({ refuse: expected });
+    const recover = yield* Effect.flip(fixtureCli(fixture).run("recover"));
+    expect(recover.message).toContain(`refused (${expected})`);
+  }).pipe(Effect.provide(layoutTestLayers)),
+);
+
+it.effect("reports a file at the configured home as unsafe_home", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-layout-file-home-");
+    const baseDir = NodePath.join(fixture.fixtureRoot, "file-home");
+    NodeFS.writeFileSync(baseDir, "fixture");
+    const configured = { ...fixture, baseDir, stateDir: NodePath.join(baseDir, "userdata") };
+    const admission = yield* Effect.flip(
+      SecretStoreAdmission.checkStartupLayoutReadOnly(baseDir, configured.stateDir),
+    );
+    expect.soft(admission.reason).toBe("unsafe_home");
+    expect
+      .soft((yield* Effect.promise(() => statusSecretStore(configured))).action)
+      .toEqual({ refuse: "unsafe_home" });
+    expect((yield* Effect.flip(fixtureCli(configured).run("recover"))).message).toContain(
+      "refused (unsafe_home)",
+    );
   }).pipe(Effect.provide(layoutTestLayers)),
 );
 
