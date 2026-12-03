@@ -7,6 +7,7 @@ import { wsVaultAccounts, type wsVaultState } from "../persistence/wsConnectVaul
 import type { LockedAccount } from "./AdminGuard.ts";
 import { lockActiveMembership } from "./LegacyTeam.ts";
 import type { VaultRing } from "./vaultKeyFiles.ts";
+import { isExceptionMode, matchesKeyWitness } from "./VaultState.ts";
 
 export const resetRestoredAccounts = Effect.fn("wsConnect.vaultAuthority.resetRestoredAccounts")(
   function* () {
@@ -40,16 +41,25 @@ export const lockRecoveryAccounts = Effect.fn("wsConnect.vaultAuthority.lockReco
 
 export const replaceAccountAuthority = Effect.fn(
   "wsConnect.vaultAuthority.replaceAccountAuthority",
-)(function* (userId: string, recoveredIncarnation: string | null = null) {
+)(function* (
+  userId: string,
+  {
+    recoveredIncarnation,
+    admittedIncarnation = null,
+  }: {
+    readonly recoveredIncarnation: string | null;
+    readonly admittedIncarnation?: string | null;
+  } = { recoveredIncarnation: null },
+) {
   const db = yield* RelayDb.RelayDb;
   yield* db
     .insert(wsVaultAccounts)
-    .values({ userId, recoveredIncarnation, admittedIncarnation: null, authEpoch: 2n })
+    .values({ userId, recoveredIncarnation, admittedIncarnation, authEpoch: 2n })
     .onConflictDoUpdate({
       target: wsVaultAccounts.userId,
       set: {
         recoveredIncarnation,
-        admittedIncarnation: null,
+        admittedIncarnation,
         authEpoch: sql`${wsVaultAccounts.authEpoch} + 1`,
       },
     });
@@ -141,6 +151,74 @@ export type VaultSpaceScope = VaultOwner & { readonly spaceId: string };
 
 type VaultState = typeof wsVaultState.$inferSelect;
 type VaultMode = VaultState["authorityMode"];
+type AuthorityState = Pick<VaultState, "lifecycle" | "authorityMode">;
+
+export function verifiedRecoveryAuthority(
+  state: AuthorityState & Pick<VaultState, "restoreIncarnation">,
+) {
+  return {
+    recoveredIncarnation: state.restoreIncarnation,
+    admittedIncarnation: isExceptionMode(state) ? state.restoreIncarnation : null,
+  };
+}
+
+function restrictsRemoteRecovery(state: AuthorityState): boolean {
+  return state.lifecycle === "recovery" || isExceptionMode(state);
+}
+
+export type InvitationStage =
+  | "issue"
+  | "redeem"
+  | "ticket_precheck"
+  | "completion_precheck"
+  | "completion_commit";
+
+export function decideRemoteInvitation(
+  state: AuthorityState,
+  purpose: "activate" | "reset",
+  stage: InvitationStage,
+) {
+  if (
+    !restrictsRemoteRecovery(state) ||
+    (purpose === "activate" && state.lifecycle !== "recovery")
+  ) {
+    return "allow";
+  }
+  if (stage === "issue") return "invitation_not_applicable";
+  return stage === "redeem" ? "invalid_invitation" : "invalid_activation_ticket";
+}
+
+type RosterCheck =
+  | { readonly kind: "precheck" | "recover"; readonly state: AuthorityState }
+  | {
+      readonly kind: "team_role";
+      readonly role: typeof wsConnectTeamMembers.$inferSelect.role | undefined;
+    };
+
+export function decideRosterWrite(actorRole: LockedAccount["role"], check: RosterCheck) {
+  if (check.kind === "team_role") {
+    if (check.role === "admin") return { kind: "allow" } as const;
+    return {
+      kind: "refuse",
+      code:
+        check.role === undefined && actorRole !== "admin"
+          ? "team_not_found"
+          : "team_admin_required",
+    } as const;
+  }
+  if (check.kind === "precheck") {
+    return {
+      kind:
+        actorRole === "admin" && !restrictsRemoteRecovery(check.state)
+          ? "installation"
+          : "require_team_admin",
+    } as const;
+  }
+  if (actorRole !== "admin") return { kind: "refuse", code: "admin_required" } as const;
+  return restrictsRemoteRecovery(check.state)
+    ? ({ kind: "refuse", code: "team_admin_required" } as const)
+    : ({ kind: "installation" } as const);
+}
 
 export interface VaultAuthoritySelection {
   readonly selectMode?: (stored: VaultMode) => VaultMode;
@@ -160,29 +238,38 @@ function vaultAvailability(
   mode: VaultMode,
   ringMatches: boolean,
 ): "not_found" | "vault_unavailable" | undefined {
-  if (state.lifecycle !== "ready" || mode !== "exception") return "not_found";
+  if (!isExceptionMode({ lifecycle: state.lifecycle, authorityMode: mode })) return "not_found";
   return ringMatches ? undefined : "vault_unavailable";
 }
 
-function matchesKeyWitness(state: VaultState, ring: VaultRing) {
+export interface VaultServingWitness {
+  readonly ring: VaultRing;
+  readonly expectedIncarnation?: string | undefined;
+}
+
+function matchesServingWitness(state: VaultState, witness: VaultServingWitness): boolean {
   return (
-    ring.generation === state.kekGeneration &&
-    ring.activeKeyId === state.activeKekId &&
-    ring.keys.has(ring.activeKeyId)
+    (witness.expectedIncarnation === undefined ||
+      witness.expectedIncarnation === state.restoreIncarnation) &&
+    matchesKeyWitness(state, witness.ring)
   );
 }
 
 export function vaultAvailabilityUnderLock(
   selection: VaultAuthoritySelection,
   state: VaultState,
-  ring: VaultRing,
+  witness: VaultServingWitness,
 ) {
-  return vaultAvailability(state, selectedMode(selection, state), matchesKeyWitness(state, ring));
+  return vaultAvailability(
+    state,
+    selectedMode(selection, state),
+    matchesServingWitness(state, witness),
+  );
 }
 
 export const resolveVaultAuthority = Effect.fn("wsConnect.vaultAuthority.resolve")(function* <E, R>(
   selection: VaultAuthoritySelection,
-  ring: VaultRing,
+  witness: VaultServingWitness,
   state: VaultState,
   actor: LockedAccount,
   action: VaultAction,
@@ -209,7 +296,7 @@ export const resolveVaultAuthority = Effect.fn("wsConnect.vaultAuthority.resolve
     action,
     admittedIncarnation,
     mode: selectedMode(selection, state),
-    ringMatches: matchesKeyWitness(state, ring),
+    ringMatches: matchesServingWitness(state, witness),
   };
   const preliminary = decideVaultAuthority({ ...facts, target: "unresolved" });
   if (preliminary.kind !== "resolve_scope") return preliminary;

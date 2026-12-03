@@ -307,6 +307,11 @@ Drop an abandoned quarantine database after inspecting it.
    disconnected. Review Team Host enrollments and grant access again only from
    current evidence.
 
+   To enable Vault after this restore, keep ingress held and follow the
+   [offline enable procedure](../../infra/relay/README.md#enable-or-withdraw-vault).
+   Verify each Vault account owner again after the enable cut. Password
+   recovery during reconciliation establishes ordinary access after exit.
+
 ### Recover a forgotten administrator password
 
 Run the command with `vp` from `infra/relay` with the serving login for the
@@ -320,13 +325,18 @@ printf '%s\n' "$owner_password" | vp run self-hosted:reset-admin-password -- \
 unset owner_password
 ```
 
-The account must be an enabled installation administrator. The command replaces
-its password and revokes its sessions and invitations in one transaction. If
-you run this command in a fenced restore, use the quarantine login. A plain
-reset clears the account's verification. It also clears the current
-reconciliation receipt during a fenced restore.
-Use `vault-recover-account` after independently verifying the owner when you
-need reconciliation evidence.
+The account must be an enabled installation administrator. The command
+replaces its password, revokes its sessions and invitations, and clears its
+Vault admission. In a fenced restore, use the quarantine login. The reset
+also clears the current reconciliation receipt in this mode.
+
+For a Vault owner, independently verify the person and use the offline
+`self-hosted:vault-recover-account` procedure with the maintenance owner, a
+fresh password on stdin and a named operator. This records recovery in any
+lifecycle and admits the owner only in `ready/exception`. Use the
+[offline mode procedure](../../infra/relay/README.md#enable-or-withdraw-vault)
+to withdraw Vault, retain the matching keyring for its ciphertext, or enable
+again with fresh owner verification.
 
 ## One T3 environment
 

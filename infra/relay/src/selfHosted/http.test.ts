@@ -58,6 +58,7 @@ import { withSelfHostedPrincipal } from "./httpAuth.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import { activateTestUser } from "./testAccounts.ts";
 import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
+import * as Teams from "./Teams.ts";
 import { generateVaultKey, sealVaultCanary } from "./vaultCrypto.ts";
 import * as VaultState from "./VaultState.ts";
 import { makeVaultApi, readVaultBody } from "./VaultApi.ts";
@@ -1267,6 +1268,104 @@ describe("self-hosted HTTP routes", () => {
         403,
         "registry_space_forbidden",
       );
+
+      const { $client } = yield* RelayDb.RelayDb;
+      const adminBearer = Redacted.make(admin.accessToken);
+      const teamService = yield* Teams.Teams.pipe(Effect.provide(Teams.layer));
+      const activeTeam = yield* teamService.createTeam(adminBearer, {
+        name: "Restricted roster",
+        initialAdminUserId: user.userId,
+      });
+      const activeRoster = `${WS_CONNECT_TEAM_PATHS.teams}/${activeTeam.id}`;
+      const activeMember = `${activeRoster}/members/${admin.account.userId}`;
+      const secondTeam = yield* teamService.createTeam(adminBearer, {
+        name: "Previously active roster",
+        initialAdminUserId: user.userId,
+      });
+      yield* teamService.setArchived(adminBearer, secondTeam.id, true);
+      const { code } = yield* auth.issueInvitation(adminBearer, {
+        purpose: "reset",
+        userId: user.userId,
+      });
+      const { ticket } = yield* auth.redeemInvitation(code);
+      const countTeamWrite = (operation: Effect.Effect<unknown, LocalAuth.Failure>) =>
+        Effect.gen(function* () {
+          const statements: Array<string> = [];
+          yield* operation.pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) =>
+              Effect.sync(() => {
+                statements.push(statement.compile()[0]);
+                return statement;
+              }),
+            ),
+          );
+          return statements.length;
+        });
+      const countRosterWrite = (role: "admin" | "member") =>
+        countTeamWrite(
+          teamService.putMember(member.accessToken, activeTeam.id, admin.account.userId, { role }),
+        );
+      yield* VaultState.withLockedState("update", () =>
+        VaultState.activateFirstKey(sealVaultCanary(vaultKeyId, generateVaultKey())),
+      );
+      expect(yield* countRosterWrite("member")).toBe(9);
+      expect(
+        yield* countTeamWrite(
+          teamService.rename(member.accessToken, activeTeam.id, "Renamed while dormant"),
+        ),
+      ).toBe(8);
+      expect(
+        yield* countTeamWrite(
+          teamService.removeMember(member.accessToken, activeTeam.id, admin.account.userId),
+        ),
+      ).toBe(10);
+
+      yield* $client`UPDATE ws_vault_state SET authority_mode = 'exception'`;
+      yield* check("PUT", activeMember, admin.accessToken, 403, "team_admin_required");
+      yield* check(
+        "PUT",
+        `${WS_CONNECT_TEAM_PATHS.teams}/${secondTeam.id}/members/${admin.account.userId}`,
+        admin.accessToken,
+        404,
+        "team_not_found",
+      );
+      yield* check(
+        "POST",
+        WS_CONNECT_AUTH_PATHS.completeActivation,
+        Redacted.value(ticket),
+        401,
+        "invalid_activation_ticket",
+      );
+      const teamAdminHeaders = {
+        authorization: `Bearer ${Redacted.value(member.accessToken)}`,
+      };
+      expect(
+        (yield* send(activeRoster, {
+          ...json({ name: "Renamed" }, teamAdminHeaders),
+          method: "PATCH",
+        })).status,
+      ).toBe(200);
+      expect(yield* countRosterWrite("admin")).toBe(9);
+      const remoteRecovery = yield* send(activeMember, {
+        ...json({ role: "admin", recovery: true }, adminHeaders),
+        method: "PUT",
+      });
+      expect
+        .soft([remoteRecovery.status, yield* Effect.promise(() => remoteRecovery.json())])
+        .toEqual([403, { code: "team_admin_required" }]);
+      const ordinary = yield* send(activeMember, {
+        ...json({ role: "member" }, adminHeaders),
+        method: "PUT",
+      });
+      expect(ordinary.status).toBe(200);
+      const legacyReset = yield* send(
+        WS_CONNECT_AUTH_PATHS.userPassword.replace(":userId", user.userId),
+        json({ newPassword: credentials.password }, adminHeaders),
+      );
+      expect([legacyReset.status, yield* Effect.promise(() => legacyReset.json())]).toEqual([
+        409,
+        { code: "invitation_required" },
+      ]);
     }).pipe(withDatabase),
   );
 
@@ -1375,6 +1474,7 @@ const vaultValue = "  fixture-only clear value\t  ";
 const diagnostic = "fixture-only diagnostic";
 const legacyCapabilities =
   '{"teamsV1":true,"teamAccountsV1":true,"teamMemberAddOnlyV1":true,"accountAdminV2":true,"accountDisplayNameV1":true,"auditV1":true}';
+const enabledCapabilities = legacyCapabilities.replace(/\}$/u, ',"vaultV1":true}');
 
 const vaultCreate = {
   space: { kind: "private" },
@@ -1541,6 +1641,94 @@ const bodyHeaders = { ...vaultHeader, "content-type": "application/json" };
 
 describe("WS Connect Vault loopback HTTP", () => {
   it.live(
+    "advertises only the live stored mode and matching key on approved capability requests",
+    () =>
+      Effect.gen(function* () {
+        const { auth, db, vault, authorization } = yield* makeVaultHttpFixture();
+        yield* db.$client`UPDATE ws_vault_state SET authority_mode = 'exception'`;
+        const [startup] = yield* db.$client<{ incarnation: string }>`
+          SELECT restore_incarnation AS incarnation FROM ws_vault_state
+        `;
+        if (!startup) return yield* Effect.die("Missing Vault state fixture");
+        const observed = yield* Ref.make<ReadonlyArray<string>>([]);
+        const port = yield* startLoopback({
+          trustedProxy,
+          vault: { ...vault, authority: {}, expectedIncarnation: startup.incarnation },
+        }).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) =>
+            statement.compile()[0].includes("DELETE FROM ws_vault_audit_events")
+              ? Effect.succeed(statement)
+              : Ref.update(observed, (statements) => [...statements, statement.compile()[0]]).pipe(
+                  Effect.as(statement),
+                ),
+          ),
+        );
+        yield* auth.awaitAuditCleanup;
+        yield* Ref.set(observed, []);
+        const health = yield* sendLoopback(port, "/health", { headers: vaultHeader });
+        expect(health.status).toBe(200);
+        expect((yield* Ref.getAndSet(observed, [])).map((query) => query.trim())).toEqual([
+          "SELECT 1",
+        ]);
+        const ordinary = yield* sendLoopback(port, WS_CONNECT_AUTH_PATHS.session, {
+          headers: { ...vaultHeader, authorization },
+        });
+        expect(ordinary.status).toBe(200);
+        expect(yield* Ref.getAndSet(observed, [])).toHaveLength(1);
+        for (const headers of [{}, { ...vaultHeader, origin: "https://other.example.test" }]) {
+          const reply = yield* sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, { headers });
+          expect(reply.body).toBe(legacyCapabilities);
+          expect(yield* Ref.getAndSet(observed, [])).toEqual([]);
+        }
+        const head = yield* sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, {
+          method: "HEAD",
+          headers: vaultHeader,
+        });
+        expect([head.status, head.body]).toEqual([404, ""]);
+        expect(yield* Ref.getAndSet(observed, [])).toEqual([]);
+
+        const discover = sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, { headers: vaultHeader });
+        const enabled = yield* discover;
+        expect(enabled.body).toBe(enabledCapabilities);
+        const queries = yield* Ref.getAndSet(observed, []);
+        expect(queries).toHaveLength(1);
+        expect(queries[0]).toMatch(/ws_vault_state.*for share/isu);
+        const readStatus = sendLoopback(port, vaultPaths.status, {
+          headers: { ...vaultHeader, authorization },
+        });
+        expect((yield* readStatus).status).toBe(200);
+        expect(yield* Ref.getAndSet(observed, [])).toHaveLength(5);
+        yield* db.$client`UPDATE ws_vault_state SET restore_incarnation = gen_random_uuid()`;
+        expect((yield* discover).body).toBe(legacyCapabilities);
+        expect(yield* Ref.getAndSet(observed, [])).toHaveLength(1);
+        const replaced = yield* readStatus;
+        expect([replaced.status, JSON.parse(replaced.body)]).toEqual([
+          503,
+          { code: "vault_unavailable" },
+        ]);
+        expect(yield* Ref.getAndSet(observed, [])).toHaveLength(1);
+        yield* db.$client`UPDATE ws_vault_state SET restore_incarnation = ${startup.incarnation}`;
+        yield* db.$client`UPDATE ws_vault_state SET kek_generation = 2`;
+        expect((yield* discover).body).toBe(legacyCapabilities);
+        const stale = yield* sendLoopback(port, vaultPaths.status, {
+          headers: { ...vaultHeader, authorization },
+        });
+        expect([stale.status, JSON.parse(stale.body)]).toEqual([
+          503,
+          { code: "vault_unavailable" },
+        ]);
+        yield* db.$client`UPDATE ws_vault_state SET authority_mode = 'disabled', kek_generation = 1`;
+        expect((yield* discover).body).toBe(legacyCapabilities);
+        const absent = yield* sendLoopback(port, vaultPaths.status, { headers: vaultHeader });
+        expect([absent.status, absent.body, absent.headers["cache-control"]]).toEqual([
+          404,
+          "",
+          "no-store",
+        ]);
+      }).pipe(Effect.scoped, withDatabase),
+  );
+
+  it.live(
     "keeps all dormant and recovery spellings absent and the capabilities bytes unchanged",
     () =>
       Effect.gen(function* () {
@@ -1591,7 +1779,7 @@ describe("WS Connect Vault loopback HTTP", () => {
           Deferred.doneUnsafe(reading, Effect.succeed(controller));
         },
       });
-      const handle = yield* makeVaultApi(vault, trustedProxy, yield* Semaphore.make(32));
+      const { handle } = yield* makeVaultApi(vault, trustedProxy, yield* Semaphore.make(32));
       const waiting = yield* handle(request).pipe(
         Effect.provideService(HttpServerRequest.HttpServerRequest, request),
         Effect.forkScoped,
@@ -1665,7 +1853,7 @@ describe("WS Connect Vault loopback HTTP", () => {
             controller.close();
           },
         });
-        const handle = yield* makeVaultApi(options, trustedProxy, permits);
+        const { handle } = yield* makeVaultApi(options, trustedProxy, permits);
         const reply = yield* handle(request).pipe(
           Effect.provideService(HttpServerRequest.HttpServerRequest, request),
         );
@@ -1830,7 +2018,12 @@ describe("WS Connect Vault loopback HTTP", () => {
             });
             expect(reply.status, target).toBe(method === "GET" ? status : 204);
             expect(reply.headers["access-control-allow-origin"], target).toBe("*");
-            if (method === "GET" && body !== undefined) expect(reply.body, target).toBe(body);
+            const capabilityRead = method === "GET" && body === legacyCapabilities;
+            if (method === "GET" && body !== undefined) {
+              expect(reply.body, target).toBe(
+                capabilityRead && enabled ? enabledCapabilities : body,
+              );
+            }
             expect(spans.length, target).toBeGreaterThan(0);
             if (method === "GET")
               expect(
@@ -1838,7 +2031,8 @@ describe("WS Connect Vault loopback HTTP", () => {
                 target,
               ).toBe(true);
             const { date: _date, ...responseHeaders } = reply.headers;
-            ordinary.push({ ...reply, headers: responseHeaders });
+            if (capabilityRead) expect(responseHeaders["cache-control"]).toBe("no-store");
+            else ordinary.push({ ...reply, headers: responseHeaders });
           }
         }
         if (enabled) expect(ordinary).toEqual(dormantOrdinary);
@@ -2070,9 +2264,9 @@ describe("WS Connect Vault loopback HTTP", () => {
       expect(nativeReply.status).toBe(200);
       expect(nativeReply.headers["access-control-allow-origin"]).toBeUndefined();
       expectVaultPolicy(nativeReply);
-      const legacy = yield* sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, { headers });
-      expect(legacy.body).toBe(legacyCapabilities);
-      expect(legacy.headers["access-control-allow-origin"]).toBe("*");
+      const discovery = yield* sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, { headers });
+      expect(discovery.body).toBe(enabledCapabilities);
+      expect(discovery.headers["access-control-allow-origin"]).toBe("*");
     }).pipe(Effect.scoped, withDatabase),
   );
 
@@ -2397,8 +2591,12 @@ describe("WS Connect Vault loopback HTTP", () => {
     "trusts a local TLS proxy that replaces forwarded headers and reconciles a lost create reply",
     () =>
       Effect.gen(function* () {
-        const { db, vault, authorization } = yield* makeVaultHttpFixture();
-        const backendPort = yield* startLoopback({ trustedProxy, vault });
+        const { db, auth, grant, vault, authorization } = yield* makeVaultHttpFixture();
+        yield* db.$client`UPDATE ws_vault_state SET authority_mode = 'exception'`;
+        const backendPort = yield* startLoopback({
+          trustedProxy,
+          vault: { ...vault, authority: {} },
+        });
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const directory = yield* fs.makeTempDirectoryScoped({
@@ -2493,12 +2691,12 @@ describe("WS Connect Vault loopback HTTP", () => {
               proxy.close(() => resume(Effect.void));
             }),
         );
-        const send = (url: string, method: string, body?: unknown) =>
+        const send = (url: string, method: string, body?: unknown, bearer = authorization) =>
           sendLoopback(proxyPort, url, {
             method,
             headers: {
               ...bodyHeaders,
-              authorization,
+              authorization: bearer,
               "x-forwarded-proto": "http, https",
               forwarded: "proto=http",
             },
@@ -2506,6 +2704,10 @@ describe("WS Connect Vault loopback HTTP", () => {
             ...(body === undefined ? {} : { body: JSON.stringify(body) }),
           });
         expect((yield* send(vaultPaths.status, "GET")).status).toBe(200);
+        expect(JSON.parse((yield* send(WS_CONNECT_CAPABILITIES_PATH, "GET")).body)).toHaveProperty(
+          "vaultV1",
+          true,
+        );
         const lost = yield* Effect.result(send(vaultPaths.createItem, "POST", vaultCreate));
         expect(lost._tag).toBe("Failure");
         expect(yield* db.$client`SELECT action FROM ws_vault_audit_events`).toEqual([
@@ -2522,6 +2724,49 @@ describe("WS Connect Vault loopback HTTP", () => {
         expect(JSON.parse(read.body)).toMatchObject({ itemId: vaultItemId, version: 1 });
         expect(read.body.includes(vaultValue.trim())).toBe(false);
         expectVaultPolicy(read);
+
+        const member = yield* activateTestUser(auth, grant.accessToken, {
+          username: "admitted-team-member",
+          password: Redacted.make("test user for Team closure"),
+        });
+        const { userId } = member.account;
+        const teamItemId = "00000000-0000-4000-8000-000000000022";
+        yield* db.$client`INSERT INTO ws_vault_accounts (user_id, admitted_incarnation)
+          SELECT ${userId}, restore_incarnation FROM ws_vault_state`;
+        const teams = yield* Teams.Teams.pipe(Effect.provide(Teams.layer));
+        const team = yield* teams.createTeam(grant.accessToken, { name: "Vault archive fixture" });
+        yield* teams.putMember(grant.accessToken, team.id, userId, { role: "member" });
+        expect(
+          (yield* send(vaultPaths.createItem, "POST", {
+            ...vaultCreate,
+            itemId: teamItemId,
+            space: { kind: "team", teamId: team.id },
+          })).status,
+        ).toBe(201);
+        const [teamSpace] = yield* db.$client<{
+          space_id: string;
+        }>`SELECT space_id FROM ws_vault_spaces WHERE team_id = ${team.id}`;
+        const revealPath = vaultPaths.revealField
+          .replace(":spaceId", teamSpace!.space_id)
+          .replace(":itemId", teamItemId);
+        const bearer = `Bearer ${Redacted.value(member.accessToken)}`;
+        const revealTeamField = send(
+          revealPath,
+          "POST",
+          { expectedVersion: 1, fieldId: "f_1" },
+          bearer,
+        );
+        expect((yield* revealTeamField).status).toBe(200);
+        yield* teams.setArchived(grant.accessToken, team.id, true);
+        expect((yield* revealTeamField).status).toBe(404);
+        yield* auth.closeUser(grant.accessToken, userId);
+        expect((yield* send(vaultPaths.status, "GET", undefined, bearer)).status).toBe(401);
+        expect(
+          yield* db.$client`SELECT admitted_incarnation FROM ws_vault_accounts WHERE user_id = ${userId}`,
+        ).toEqual([{ admitted_incarnation: null }]);
+        expect(
+          yield* db.$client`SELECT item_id FROM ws_vault_items WHERE item_id = ${teamItemId}`,
+        ).toEqual([{ item_id: teamItemId }]);
       }).pipe(Effect.scoped, withDatabase),
   );
 });
@@ -2597,7 +2842,7 @@ it.effect("uses no database statements for a refused transport or exhausted perm
   Effect.gen(function* () {
     const { vault } = yield* makeVaultHttpFixture();
     const permits = yield* Semaphore.make(32);
-    const handle = yield* makeVaultApi(vault, trustedProxy, permits);
+    const { handle } = yield* makeVaultApi(vault, trustedProxy, permits);
     for (const [peer, status] of [
       ["127.0.0.2", 503],
       ["127.0.0.1", 429],

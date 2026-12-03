@@ -17,6 +17,8 @@
     "self-hosted:vault-team-recover": "node src/selfHosted/main.ts vault-team-recover",
     "self-hosted:vault-reconcile": "node src/selfHosted/main.ts vault-reconcile",
     "self-hosted:vault-exit-recovery": "node src/selfHosted/main.ts vault-exit-recovery",
+    "self-hosted:vault-enable-exception": "node src/selfHosted/main.ts vault-enable-exception",
+    "self-hosted:vault-disable": "node src/selfHosted/main.ts vault-disable",
     "destroy": "alchemy destroy",
     "test": "vp test run --config ../../vite.config.ts --dir .",
     "typecheck": "effect-tsgo tsrs --noEmit"

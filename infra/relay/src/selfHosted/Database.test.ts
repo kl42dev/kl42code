@@ -1000,7 +1000,18 @@ if (nativePostgresPort !== undefined) {
         INSERT INTO ws_connect_team_members (team_id, user_id, role)
           VALUES ('${teamId}', '${adminId}', 'admin');
       `);
-      expectRefused(run(offlineAdmin), "requires a quarantine database in Vault recovery");
+      const expectRecoveryWithoutAdmission = () => {
+        expect(
+          sql(`SELECT admitted_incarnation IS NULL,
+            recovered_incarnation = (SELECT restore_incarnation FROM ws_vault_state)
+            FROM ws_vault_accounts WHERE user_id = '${adminId}'`),
+        ).toBe("t|t");
+        expect(
+          sql("SELECT count(*) FROM ws_vault_audit_events WHERE action = 'admit_account'"),
+        ).toBe("0");
+      };
+      success(offlineAdmin);
+      expectRecoveryWithoutAdmission();
       success(["restore-fence", "--quarantine-database", quarantine]);
 
       fixture.administer(`GRANT CONNECT ON DATABASE ${quarantine} TO ${fixture.group}`);
@@ -1013,14 +1024,14 @@ if (nativePostgresPort !== undefined) {
       fixture.administer(`REVOKE CONNECT ON DATABASE ${quarantine} FROM ${fixture.group}`);
       expect(
         sql(`SELECT count(*) FROM ws_vault_audit_events WHERE action = 'recover_account'`),
-      ).toBe("0");
+      ).toBe("1");
 
       success(offlineAdmin);
       success(offlineMember);
       success(["reset-admin-password", "fixture-admin", "--password-stdin"]);
       expect(
         sql(`SELECT count(*) FROM ws_vault_audit_events WHERE action = 'recover_account'`),
-      ).toBe("2");
+      ).toBe("3");
       expect(
         sql(
           `SELECT recovered_incarnation IS NULL FROM ws_vault_accounts WHERE user_id = '${adminId}'`,
@@ -1030,7 +1041,7 @@ if (nativePostgresPort !== undefined) {
         sql(
           `SELECT count(*) FROM ws_connect_audit_events WHERE action = 'account.recover' AND actor_id IS NULL`,
         ),
-      ).toBe("3");
+      ).toBe("4");
 
       success(offlineAdmin);
       success([
@@ -1077,7 +1088,27 @@ if (nativePostgresPort !== undefined) {
           `SELECT pg_catalog.has_database_privilege('${fixture.role}', pg_catalog.current_database(), 'CONNECT')`,
         ),
       ).toBe("f");
-      expectRefused(run(offlineAdmin), "requires a quarantine database in Vault recovery");
+      expectRefused(run(exit), "requires a quarantine database in Vault recovery");
+      success(offlineAdmin);
+      expectRecoveryWithoutAdmission();
+
+      sql(`
+        INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+        VALUES ('${adminId}', decode(repeat('00', 12), 'hex'), decode(repeat('00', 48), 'hex'));
+        UPDATE ws_vault_state SET lifecycle = 'ready', active_kek_id = '${adminId}',
+          kek_generation = 1;
+      `);
+      expect(sql("SELECT lifecycle, authority_mode FROM ws_vault_state")).toBe("ready|disabled");
+      success(offlineAdmin);
+      expectRecoveryWithoutAdmission();
+      expect(
+        sql("SELECT count(*) FROM ws_vault_audit_events WHERE action = 'recover_account'"),
+      ).toBe("6");
+      expect(
+        sql(
+          "SELECT count(*) FROM ws_connect_audit_events WHERE action = 'account.recover' AND actor_id IS NULL",
+        ),
+      ).toBe("7");
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
@@ -1351,7 +1382,7 @@ if (nativePostgresPort !== undefined) {
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
-  it.live("never requests an HTTP socket for unsupported Vault state", () =>
+  it.live("never requests an HTTP socket with unavailable Vault state or key", () =>
     Effect.gen(function* () {
       const { sql, run, group } = yield* nativeRelay();
       yield* migrateThrough(vaultMigration);
@@ -1367,7 +1398,7 @@ if (nativePostgresPort !== undefined) {
         UPDATE ws_vault_state SET lifecycle = 'ready', authority_mode = 'exception',
           active_kek_id = ${admin}, kek_generation = 1
       `;
-      expectRefused(run(["serve"]), "Vault authority mode is unsupported");
+      expectRefused(run(["serve"]), "A required Vault file is missing, empty or too large.");
       yield* sql`DELETE FROM ws_vault_state`;
       expectRefused(run(["serve"]), "Vault state is missing");
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),

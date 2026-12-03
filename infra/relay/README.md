@@ -215,7 +215,9 @@ vp run self-hosted:vault-verify
 vp run self-hosted:serve
 ```
 
-Serving requires the exact migration ledger and a verified Vault keyring in `ready/disabled`.
+Serving requires the exact migration ledger and a matching, verified Vault keyring.
+Use `ready/disabled` for ordinary WS Connect or `ready/exception` for an explicitly
+enabled Vault with the approved TLS proxy.
 The default listener is `127.0.0.1:8788`. Set `WS_CONNECT_HOST` or `WS_CONNECT_PORT` to change it.
 Use an HTTPS origin for client connections outside loopback. Health is available at `GET /health`.
 
@@ -238,8 +240,9 @@ Passwords require at least 12 Unicode characters and at most 256 UTF-8 bytes. Bo
 the first installation administrator and adds them as administrator of the initial team.
 Installation administrators issue 48-hour invitations under `/v1/ws-connect/admin/invitations`
 and hand each code to its recipient once. The recipient redeems it for ten minutes to set their
-password. Reset invitations for enabled members replace the password and revoke sessions on
-completion. Legacy administrator create and reset requests return `409 invitation_required`.
+password. In `ready/disabled`, reset invitations for enabled members replace the password
+and revoke sessions on completion. Legacy administrator create and reset requests return
+`409 invitation_required`.
 Installation administrators can rename and close accounts and assign installation roles under
 `/v1/ws-connect/admin/users`. Closing an account revokes its access, reserves its username and
 retains its Private Library.
@@ -290,17 +293,65 @@ upgrades forwarded to T3. Members exchange relay assertions directly on that hos
 
 ### Vault HTTP boundary
 
-Provisioning prepares the keyring and leaves Vault disabled. The installed
-relay responds to the Vault prefix with an empty, no-store 404. Capabilities
-keep the existing response shape.
+Provisioning and a keyed recovery exit leave Vault in `ready/disabled`. In
+this mode the Vault prefix returns an empty, no-store 404. Keep a keyless
+restore offline through first-key provisioning.
 
-The gated Vault API requires the configured proxy as the actual TCP peer and
-one `X-Forwarded-Proto: https` header. The proxy must strip incoming forwarded
-headers and add its own HTTPS assertion. Browser requests use exact approved
-origins. A native request may omit Origin under the same proxy check. The
-backup archives `WS_CONNECT_VAULT_ALLOWED_ORIGINS` as public configuration
-when supplied. Use comma-separated canonical HTTPS origins without path
-components.
+Keep the backend listener reachable only by the approved TLS proxy. Set
+`WS_CONNECT_TRUSTED_PROXY_IP` to the proxy's actual TCP peer address. Configure
+the proxy to strip client-supplied forwarding headers and send exactly one
+`X-Forwarded-Proto: https` header. Set `WS_CONNECT_VAULT_ALLOWED_ORIGINS` to
+comma-separated canonical HTTPS origins for approved browsers. Native requests
+may omit Origin under the same proxy check. Set
+`WS_CONNECT_VAULT_INSTALLED_APP_ORIGIN=t3code://app` only if you approved the
+installed app. Regular backups include the HTTPS origin list. Reapprove the
+installed app setting when restoring.
+
+### Enable or withdraw Vault
+
+1. Qualify the exact relay and Vault client versions, the HTTPS proxy and
+   approved origins. Verify Teams and Audit, the current encrypted database
+   backup and the separately held matching key escrow.
+2. Hold ingress, stop the relay and revoke the serving role's effective
+   PostgreSQL `CONNECT`. Use the explicit database URL for the dedicated
+   non-superuser maintenance owner. Revoke inherited and PUBLIC access and
+   close other database connections. Keep the matching keyring available for
+   either command. Enable also requires the approved proxy configuration.
+3. From `infra/relay`, enable the live-bearer exception with a named operator.
+
+   ```sh
+   vp run self-hosted:vault-enable-exception -- --operator "$operator_label"
+   ```
+
+   This revokes everyone’s relay sessions and removes pending reset codes and
+   tickets. With ingress still held, independently verify each Vault account
+   owner and set a fresh owner-held password through
+   `self-hosted:vault-recover-account` with confidential stdin and the operator
+   label. Owners sign in again after publication. A current admitted bearer
+   can reveal within its scope until it expires or is revoked.
+
+4. Restore the restricted serving login, verify the key with
+   `vp run self-hosted:vault-verify` and start the relay. Verify `vaultV1: true`
+   on `GET /v1/ws-connect/capabilities` through the approved HTTPS proxy before
+   reopening ingress.
+
+While Vault is enabled, use independently verified local account recovery for
+forgotten member passwords and `self-hosted:vault-team-recover` for verified
+Team roster recovery. Hold ingress and use the same offline database access as
+for enable. Team admins can still use the ordinary roster editor.
+
+To withdraw Vault, repeat the offline database procedure and run the following
+command with the same matching keyring. Withdrawal can run with the proxy
+and origin settings unset.
+
+```sh
+vp run self-hosted:vault-disable -- --operator "$operator_label"
+```
+
+Users sign in again to use ordinary WS Connect. The database retains encrypted
+items and audit. To enable again, repeat the enable procedure and independently
+verify every owner again. If the keyring is lost in `ready/exception`, both
+startup and withdrawal refuse, so use the [restore fence and recovery](../../docs/operations/backup-restore.md#reconcile-the-quarantined-relay).
 
 ### Backup and restore
 

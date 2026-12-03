@@ -9,7 +9,14 @@ import {
   wsVaultState,
 } from "../persistence/wsConnectVaultSchema.ts";
 import { authenticatesVaultCanary, type VaultCanary } from "./vaultCrypto.ts";
-import type { VaultRing } from "./vaultKeyFiles.ts";
+import {
+  decodeVaultRing,
+  maximumRingBytes,
+  readVaultFile,
+  vaultPathsOverlap,
+  VaultKeyFileError,
+  type VaultRing,
+} from "./vaultKeyFiles.ts";
 
 export class VaultStateError extends Schema.TaggedError<VaultStateError>()("VaultStateError", {
   message: Schema.String,
@@ -32,6 +39,10 @@ export const lockState = Effect.fn("wsConnect.vaultState.lockState")(function* (
 });
 
 export type LockedState = Effect.Success<ReturnType<typeof lockState>>;
+
+export function isExceptionMode(state: Pick<LockedState, "lifecycle" | "authorityMode">): boolean {
+  return state.lifecycle === "ready" && state.authorityMode === "exception";
+}
 
 export const withLockedState = Effect.fn("wsConnect.vaultState.withLockedState")(function* <
   A,
@@ -197,6 +208,131 @@ interface RecoveryReceipt {
   readonly revision: string;
 }
 
+type KeyState = Pick<RecoveryState, "kekGeneration" | "activeKekId">;
+
+export function matchesKeyWitness(state: KeyState, ring: VaultRing): boolean {
+  return (
+    ring.generation === state.kekGeneration &&
+    ring.activeKeyId === state.activeKekId &&
+    ring.keys.has(ring.activeKeyId)
+  );
+}
+
+function authenticatesCanaries(canaries: ReadonlyArray<VaultCanary>, ring: VaultRing) {
+  return (
+    canaries.length === ring.keys.size &&
+    new Set(canaries.map(({ keyId }) => keyId)).size === ring.keys.size &&
+    canaries.every((canary) => {
+      const key = ring.keys.get(canary.keyId);
+      return key !== undefined && authenticatesVaultCanary(canary, key);
+    })
+  );
+}
+
+export const readVerifiedKeyWitness = Effect.fn("wsConnect.vaultState.readVerifiedKeyWitness")(
+  function* (state: LockedState, ring: VaultRing | undefined) {
+    if (!ring || !matchesKeyWitness(state, ring)) return undefined;
+    const canaries = yield* readCanaries(ring.keys.size + 1);
+    return authenticatesCanaries(canaries, ring) ? ring : undefined;
+  },
+);
+
+export function loadConfiguredKeyring(
+  liveFile: string | undefined,
+  signerFile: string | undefined,
+) {
+  if (liveFile === undefined) return { status: "absent" } as const;
+  try {
+    if (signerFile && vaultPathsOverlap(liveFile, signerFile)) {
+      throw new VaultKeyFileError("Use separate paths for the Vault keyring and Team Host signer.");
+    }
+    const { bytes, target } = readVaultFile(liveFile, maximumRingBytes);
+    try {
+      return { status: "loaded", ring: decodeVaultRing(bytes), target } as const;
+    } finally {
+      bytes.fill(0);
+    }
+  } catch (error) {
+    return {
+      status: "refused",
+      message:
+        error instanceof VaultKeyFileError
+          ? error.message
+          : "The configured Vault keyring could not be opened safely.",
+    } as const;
+  }
+}
+
+export const verifyExceptionKey = Effect.fn("wsConnect.vaultState.verifyExceptionKey")(function* (
+  liveFile: string | undefined,
+  signerFile: string | undefined,
+) {
+  return yield* withLockedState("share", (state) =>
+    Effect.gen(function* () {
+      if (!isExceptionMode(state)) return undefined;
+      const loaded = loadConfiguredKeyring(liveFile, signerFile);
+      if (loaded.status !== "loaded") {
+        return yield* new VaultStateError({
+          message:
+            loaded.status === "refused"
+              ? loaded.message
+              : "Set WS_CONNECT_VAULT_KEY_FILE to the absolute path of the Vault keyring.",
+        });
+      }
+      const ring = yield* readVerifiedKeyWitness(state, loaded.ring);
+      if (!ring) {
+        return yield* new VaultStateError({
+          message:
+            "The Vault keyring does not match the database. Verify the matching escrow before serving.",
+        });
+      }
+      return { ring, expectedIncarnation: state.restoreIncarnation };
+    }),
+  );
+});
+
+export type VaultModeCommand = "enable" | "disable";
+
+export function decideVaultModeTransition({
+  command,
+  state,
+  ring,
+  currentReceipt,
+}: {
+  readonly command: VaultModeCommand;
+  readonly state: Omit<RecoveryState, "revision" | "restoreIncarnation">;
+  readonly ring: VaultRing | undefined;
+  readonly currentReceipt: Pick<RecoveryReceipt, "kekGeneration"> | undefined;
+}) {
+  if (state.lifecycle !== "ready") return { kind: "refuse", reason: "not_ready" } as const;
+  const enable = command === "enable";
+  if (state.authorityMode !== (enable ? "disabled" : "exception")) {
+    return { kind: "refuse", reason: "wrong_mode" } as const;
+  }
+  if (!ring || !matchesKeyWitness(state, ring)) {
+    return { kind: "refuse", reason: "ring_mismatch" } as const;
+  }
+  if (currentReceipt && currentReceipt.kekGeneration !== state.kekGeneration) {
+    return { kind: "refuse", reason: "invalid_receipt" } as const;
+  }
+  return {
+    kind: "change",
+    mode: enable ? "exception" : "disabled",
+    revokeCredentials: "sessions_and_resets",
+    audit: enable ? "authority_enable" : "authority_disable",
+  } as const;
+}
+
+export const commitModeTransition = Effect.fn("wsConnect.vaultState.commitModeTransition")(
+  function* (next: Extract<ReturnType<typeof decideVaultModeTransition>, { kind: "change" }>) {
+    const db = yield* RelayDb.RelayDb;
+    yield* db
+      .update(wsVaultState)
+      .set({ authorityMode: next.mode, updatedAt: sql`statement_timestamp()` })
+      .where(eq(wsVaultState.singleton, 1));
+  },
+);
+
 export function decideRecoveryExit(input: {
   readonly state: RecoveryState;
   readonly receipt: RecoveryReceipt | undefined;
@@ -233,22 +369,10 @@ export function decideRecoveryExit(input: {
       ? ({ ok: true, lifecycle: "unprovisioned" } as const)
       : ({ ok: false, reason: "not_empty" } as const);
   }
-  if (
-    !ring ||
-    ring.generation !== state.kekGeneration ||
-    ring.activeKeyId !== state.activeKekId ||
-    !ring.keys.has(ring.activeKeyId)
-  ) {
+  if (!ring || !matchesKeyWitness(state, ring)) {
     return { ok: false, reason: "ring_mismatch" } as const;
   }
-  if (
-    canaries.length !== ring.keys.size ||
-    new Set(canaries.map(({ keyId }) => keyId)).size !== ring.keys.size ||
-    !canaries.every((canary) => {
-      const key = ring.keys.get(canary.keyId);
-      return key !== undefined && authenticatesVaultCanary(canary, key);
-    })
-  ) {
+  if (!authenticatesCanaries(canaries, ring)) {
     return { ok: false, reason: "canary_mismatch" } as const;
   }
   return { ok: true, lifecycle: "ready" } as const;
