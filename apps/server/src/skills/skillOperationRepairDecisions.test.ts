@@ -787,13 +787,58 @@ describe("decideCopyRepair", () => {
     );
     assert.isFalse(sameCopyRepairDecisionSnapshot(restoreVerified, restoreMissing));
 
-    // Git exclude flag drift -> MUST differ!
-    const excludeNeeded = makeSnapshot(
+    // R-88 (A.29): Git exclude flag drift does NOT invalidate an acknowledge review,
+    // because acknowledge never touches .git/info/exclude; restore and restore-saved still compare it.
+    const excludeNeededAck = makeSnapshot(
       { ...baseInput, needsOwnedGitExclude: true },
       "acknowledge",
       verifiedMeta,
     );
-    assert.isFalse(sameCopyRepairDecisionSnapshot(baseAck, excludeNeeded));
+    assert.isTrue(sameCopyRepairDecisionSnapshot(baseAck, excludeNeededAck));
+
+    const restoreSavedNoExclude = makeSnapshot(
+      { ...baseInput, needsOwnedGitExclude: false },
+      "restore-saved",
+      verifiedMeta,
+    );
+    const restoreSavedNeedsExclude = makeSnapshot(
+      { ...baseInput, needsOwnedGitExclude: true },
+      "restore-saved",
+      verifiedMeta,
+    );
+    assert.isFalse(sameCopyRepairDecisionSnapshot(restoreSavedNoExclude, restoreSavedNeedsExclude));
+
+    const restoreNoExclude = makeSnapshot(
+      baseUpdateInput({
+        originalMode: "remove-copy",
+        steps: removeSteps(1),
+        checkout: {
+          kind: "present",
+          leaf: "absent",
+          slots: { ...ABSENT_SLOTS, quarantine: "intact" },
+        },
+        savedArchive: "verified",
+        needsOwnedGitExclude: false,
+      }),
+      "restore",
+      verifiedMeta,
+    );
+    const restoreNeedsExclude = makeSnapshot(
+      baseUpdateInput({
+        originalMode: "remove-copy",
+        steps: removeSteps(1),
+        checkout: {
+          kind: "present",
+          leaf: "absent",
+          slots: { ...ABSENT_SLOTS, quarantine: "intact" },
+        },
+        savedArchive: "verified",
+        needsOwnedGitExclude: true,
+      }),
+      "restore",
+      verifiedMeta,
+    );
+    assert.isFalse(sameCopyRepairDecisionSnapshot(restoreNoExclude, restoreNeedsExclude));
   });
 
   it("offers single metadata-only acknowledge with checkout-unregistered disclosure for present-unregistered checkouts (R-90)", () => {

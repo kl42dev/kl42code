@@ -2844,6 +2844,216 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
   );
 
   it.live(
+    "allows acknowledge Apply after .git/info/exclude drift while restore and restore-saved still refuse changed (R-88 / A.29)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture();
+        let blockDiscard = false;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const journal = yield* Journal.SkillOperationJournal;
+          const store = yield* SkillPlacementStore;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-r88-exclude-narrow",
+            componentId: "r88-exclude-skill",
+            skillMd: "---\nname: r88-exclude-skill\ndescription: r88 exclude\n---\n# r88\n",
+            supportFiles: [{ path: "payload.txt", bytes: "exclude-narrow-bytes\n" }],
+          });
+          const excludePath = fx.path.join(fx.repo, ".git", "info", "exclude");
+
+          // 1. Acknowledge MUST NOT be refused when only .git/info/exclude changes between Preview and Apply.
+          const instAck = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "r88-exclude-ack",
+            ref,
+            requestId: "req-r88-ex-inst-ack",
+          });
+          blockDiscard = true;
+          const remAckPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: instAck.placementId,
+          });
+          assert.strictEqual(remAckPrev.status, "ready");
+          if (remAckPrev.status !== "ready") return;
+          const remAckRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remAckPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r88-ex-rem-ack"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(remAckRes.operation.status, "repair-required");
+          const ackParentOpId = remAckRes.operation.opId;
+
+          // Clear quarantine so row 13 offers ["restore-saved", "acknowledge"].
+          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${ackParentOpId}`), {
+            recursive: true,
+            force: true,
+          });
+
+          const ackPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: ackParentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(ackPrev.status, "ready");
+          if (ackPrev.status !== "ready") return;
+          assert.deepStrictEqual(ackPrev.offeredDispositions, ["restore-saved", "acknowledge"]);
+
+          // Mutate only .git/info/exclude between Preview and Apply (flips needsOwnedGitExclude false -> true).
+          NodeFS.writeFileSync(excludePath, "# user-edited exclude\n", "utf8");
+
+          const ackApply = yield* placements.applyCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: ackPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r88-ex-apply-ack"),
+          });
+          assert.strictEqual(ackApply.operation.status, "applied");
+          assert.strictEqual(
+            (yield* journal.findById(ackParentOpId, { includePaths: false }))?.status,
+            "retired",
+          );
+          assert.isTrue(Option.isNone(yield* store.findPlacementById(instAck.placementId)));
+          // Acknowledge never touches .git/info/exclude.
+          assert.strictEqual(NodeFS.readFileSync(excludePath, "utf8"), "# user-edited exclude\n");
+
+          // 2. restore-saved MUST still refuse changed when .git/info/exclude changes between Preview and Apply.
+          const instSaved = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "r88-exclude-restore-saved",
+            ref,
+            requestId: "req-r88-ex-inst-saved",
+          });
+          blockDiscard = true;
+          const remSavedPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: instSaved.placementId,
+          });
+          assert.strictEqual(remSavedPrev.status, "ready");
+          if (remSavedPrev.status !== "ready") return;
+          const remSavedRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remSavedPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r88-ex-rem-saved"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(remSavedRes.operation.status, "repair-required");
+          const savedParentOpId = remSavedRes.operation.opId;
+
+          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${savedParentOpId}`), {
+            recursive: true,
+            force: true,
+          });
+
+          const savedPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: savedParentOpId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(savedPrev.status, "ready");
+          if (savedPrev.status !== "ready") return;
+
+          NodeFS.writeFileSync(excludePath, "# user-edited exclude before restore-saved\n", "utf8");
+          const savedApply = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: savedPrev.reviewId,
+              requestId: SkillOperationRequestId.make("req-r88-ex-apply-saved"),
+            }),
+          );
+          assert.isTrue(Result.isFailure(savedApply));
+          if (Result.isFailure(savedApply)) {
+            assert.strictEqual(savedApply.failure.reason, "changed");
+          }
+          assert.strictEqual(
+            (yield* journal.findById(savedParentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+
+          // 3. restore MUST still refuse changed when .git/info/exclude changes between Preview and Apply.
+          const instRestore = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "r88-exclude-restore",
+            ref,
+            requestId: "req-r88-ex-inst-restore",
+          });
+          blockDiscard = true;
+          const remRestorePrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: instRestore.placementId,
+          });
+          assert.strictEqual(remRestorePrev.status, "ready");
+          if (remRestorePrev.status !== "ready") return;
+          const remRestoreRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remRestorePrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r88-ex-rem-restore"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(remRestoreRes.operation.status, "repair-required");
+          const restoreParentOpId = remRestoreRes.operation.opId;
+
+          const restorePrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: restoreParentOpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(restorePrev.status, "ready");
+          if (restorePrev.status !== "ready") return;
+
+          NodeFS.writeFileSync(excludePath, "# user-edited exclude before restore\n", "utf8");
+          const restoreApply = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: restorePrev.reviewId,
+              requestId: SkillOperationRequestId.make("req-r88-ex-apply-restore"),
+            }),
+          );
+          assert.isTrue(Result.isFailure(restoreApply));
+          if (Result.isFailure(restoreApply)) {
+            assert.strictEqual(restoreApply.failure.reason, "changed");
+          }
+          assert.strictEqual(
+            (yield* journal.findById(restoreParentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
     "refuses Preview with busy or storage-error on worker and SQL inspection failures instead of collapsing to table states (R-89)",
     () =>
       Effect.gen(function* () {

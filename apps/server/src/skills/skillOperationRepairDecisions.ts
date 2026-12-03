@@ -1062,18 +1062,25 @@ function sameDispositionPlan(
   );
 }
 
-/** R-88: single comparison of the whole reviewed repair decision against the fresh Apply decision. */
+/**
+ * R-88 (A.29): single comparison of the reviewed repair decision against the fresh Apply decision.
+ * Acknowledge makes no Git change and does not depend on .git/info/exclude, so exclude-only drift
+ * does not invalidate an acknowledge review; filesystem repairs (restore, restore-saved) still compare it.
+ */
 export function sameCopyRepairDecisionSnapshot(
   reviewed: CopyRepairDecisionSnapshot,
   current: CopyRepairDecisionSnapshot,
 ): boolean {
+  const isAcknowledge =
+    reviewed.selected.disposition === "acknowledge" &&
+    current.selected.disposition === "acknowledge";
   return (
     reviewed.input.originalMode === current.input.originalMode &&
     reviewed.input.originalStatus === current.input.originalStatus &&
     reviewed.input.originalRepairsOpId === current.input.originalRepairsOpId &&
     sameSourceSteps(reviewed.input.steps, current.input.steps) &&
     sameActiveRepairChild(reviewed.input.activeRepairChild, current.input.activeRepairChild) &&
-    reviewed.input.needsOwnedGitExclude === current.input.needsOwnedGitExclude &&
+    (isAcknowledge || reviewed.input.needsOwnedGitExclude === current.input.needsOwnedGitExclude) &&
     reviewed.input.placement === current.input.placement &&
     sameCheckoutState(reviewed.input.checkout, current.input.checkout) &&
     reviewed.input.savedArchive === current.input.savedArchive &&
