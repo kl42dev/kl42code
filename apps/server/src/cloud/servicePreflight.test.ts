@@ -145,7 +145,15 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
           launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
         };
         const before = yield* fs.readDirectory(stateDir);
-        expect.soft(runServicePreflight({ ...input, platform }).status).toBe("blocked");
+        const reason = {
+          "restore journal": "restore_journal",
+          "invalid marker": "invalid_journal",
+          "linked base": "unsafe_home",
+          "linked state": "unsafe_layout",
+        }[blocker];
+        const direct = runServicePreflight({ ...input, platform });
+        expect.soft(direct.status).toBe("blocked");
+        if (direct.status === "blocked") expect.soft(direct.reason).toContain(`(${reason})`);
         expect.soft(yield* fs.readDirectory(stateDir)).toEqual(before);
 
         const staged = yield* runStagedServicePreflight({
@@ -155,6 +163,7 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
           runner: { run: () => Effect.die("staged runtime started on a blocked home") },
         }).pipe(Effect.flip);
         expect.soft(staged._tag).toBe("PinnedRuntimePreflightBlockedError");
+        expect.soft(staged.message).toContain(`(${reason})`);
         expect.soft(yield* fs.readDirectory(stateDir)).toEqual(before);
         const lease = acquireServiceLayout(stateDir, [stateDir], "shared", (directory) =>
           servicePreflightLayoutBlocker(directory, false),

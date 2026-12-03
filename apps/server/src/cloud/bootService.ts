@@ -1182,7 +1182,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           path.join(layoutStateDir, "statev2.sqlite"),
           launcherBaseDir,
           allowOwnedStart
-            ? (directory) => servicePreflightLayoutBlocker(directory, true)
+            ? (directory) =>
+                servicePreflightLayoutBlocker(
+                  directory,
+                  true,
+                  directory === layoutStateDir ? layoutBaseDir : undefined,
+                )
             : "legacy",
         );
       }),
@@ -1243,6 +1248,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       allowOwnedCleanup,
       databasePath,
       stateDir,
+      baseDir: input.baseDir,
       launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
       legacyLauncherProtocol: 3,
     }).pipe(
@@ -1794,7 +1800,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const preflightRestart = Effect.gen(function* () {
       const blocker =
         serviceHomePathBlocker(input.baseDir, stateDir) ??
-        servicePreflightLayoutBlocker(stateDir, true);
+        servicePreflightLayoutBlocker(stateDir, true, input.baseDir);
       if (blocker !== undefined) return yield* admissionFailure(serviceLayoutMessage(blocker));
       const selection = yield* fs
         .readFileString(statePath)

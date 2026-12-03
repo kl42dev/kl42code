@@ -184,14 +184,24 @@ const runServerCommand = Effect.fn("server.runServerCommand")(function* (
         const host = yield* ServiceLauncherHostProcess;
         if (!host.connected) return;
         yield* Effect.callback<void>((resume) => {
-          try {
-            host.send({ type: "secret-store-maintenance", reason: error.reason }, () =>
-              resume(Effect.void),
-            );
-          } catch {
+          const cleanup = () => host.off("disconnect", done);
+          const done = () => {
+            cleanup();
             resume(Effect.void);
+          };
+          host.on("disconnect", done);
+          try {
+            if (
+              !host.connected ||
+              !host.send({ type: "secret-store-maintenance", reason: error.reason }, done)
+            ) {
+              done();
+            }
+          } catch {
+            done();
           }
-        });
+          return Effect.sync(cleanup);
+        }).pipe(Effect.timeoutOrElse({ duration: "1 second", orElse: () => Effect.void }));
       }),
     ),
   );

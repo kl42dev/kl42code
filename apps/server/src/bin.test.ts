@@ -12,6 +12,7 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { build } from "vite-plus/pack";
+import type { TestContext } from "vite-plus/test";
 
 import {
   isExternalCliDependency,
@@ -33,6 +34,28 @@ const collect = <E>(stream: Stream.Stream<Uint8Array, E>) =>
     Stream.runCollect,
     Effect.map((chunks) => chunks.join("")),
   );
+
+const requireSeaBuild = Effect.fn("test.requireSeaBuild")(function* (
+  context: TestContext,
+  root: string,
+  env: NodeJS.ProcessEnv,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const probe = yield* spawner.spawn(
+    ChildProcess.make(process.execPath, ["--build-sea", NodePath.join(root, "missing.json")], {
+      cwd: root,
+      env,
+      extendEnv: false,
+    }),
+  );
+  const stderr = yield* collect(probe.stderr);
+  if (/Single executable application is disabled|bad option: --build-sea/.test(stderr)) {
+    const reason = `This Node cannot build SEAs: ${stderr.trim()}`;
+    process.stderr.write(`Skipping SEA regression: ${reason}\n`);
+    return context.skip(reason);
+  }
+  assert.include(stderr, "Cannot read single executable configuration", stderr);
+}, Effect.scoped);
 
 it.live.runIf(HostProcess.Platform.defaultValue() !== "win32")(
   "runs CLI commands from the active runtime after installation, upgrade, and rollback",
@@ -61,17 +84,11 @@ it.live.runIf(HostProcess.Platform.defaultValue() !== "win32")(
           );
           return { stdout, stderr, exitCode: Number(exitCode) };
         }).pipe(Effect.scoped);
-      // A missing config probes the build capability without generating another executable.
-      const probe = yield* run(process.execPath, [
-        "--build-sea",
-        NodePath.join(root, "missing.json"),
-      ]);
-      if (/Single executable application is disabled|bad option: --build-sea/.test(probe.stderr)) {
-        const reason = `This Node cannot build SEAs: ${probe.stderr.trim()}`;
-        process.stderr.write(`Skipping SEA regression: ${reason}\n`);
-        return context.skip(reason);
-      }
-      assert.include(probe.stderr, "Cannot read single executable configuration", probe.stderr);
+      yield* requireSeaBuild(
+        context,
+        root,
+        buildSanitizedChildEnv({ fixtureRoot: root, baseDir: NodePath.join(root, "other home") }),
+      );
       const launcherDir = NodePath.join(root, "runtime/launcher");
       const launcher = NodePath.join(launcherDir, "t3");
       const asset = NodePath.join(root, "binMain.mjs");
@@ -213,7 +230,7 @@ export function runCliCommand() {
 
 it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
   "starts a sealed home from the packed stable launcher without a native dependency",
-  () =>
+  (context) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -221,6 +238,7 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
         createStateDir: true,
       });
       const { baseDir, stateDir, fixtureRoot } = fixture;
+      yield* requireSeaBuild(context, fixtureRoot, fixture.childEnv());
       yield* Effect.promise(async () => {
         const lease = acquireLayoutLocks(stateDir, [], {
           mode: "exclusive",

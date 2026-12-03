@@ -57,12 +57,16 @@ const layoutRefusal = (
     "launcherBaseDir" in admission ? hostShellWord(platform, admission.launcherBaseDir) : undefined,
   );
 
-export function servicePreflightLayoutBlocker(stateDir: string, allowOwnedCleanup: boolean) {
-  const { status } = classifySecretStoreLayout(stateDir);
+export function servicePreflightLayoutBlocker(
+  stateDir: string,
+  allowOwnedCleanup: boolean,
+  baseDir?: string,
+) {
+  const { status, reason } = classifySecretStoreLayout(stateDir, baseDir);
   if (status === "legacy" || status === "v2") return undefined;
   if (allowOwnedCleanup && (status === "legacy_cleanup" || status === "v2_cleanup"))
     return undefined;
-  return status;
+  return reason ?? status;
 }
 
 export function runServicePreflight(input: {
@@ -190,6 +194,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     readonly targetVersion: string;
     readonly databasePath: string;
     readonly stateDir: string;
+    readonly baseDir?: string;
     readonly launcherProtocol: SupportedLauncherProtocol;
     readonly legacyLauncherProtocol?: SupportedLauncherProtocol;
     readonly allowOwnedCleanup?: boolean;
@@ -201,7 +206,11 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     const admission = yield* Effect.acquireRelease(
       Effect.sync(() =>
         acquireLiveServiceLayout(input.stateDir, input.databasePath, undefined, (directory) =>
-          servicePreflightLayoutBlocker(directory, input.allowOwnedCleanup === true),
+          servicePreflightLayoutBlocker(
+            directory,
+            input.allowOwnedCleanup === true,
+            directory === input.stateDir ? input.baseDir : undefined,
+          ),
         ),
       ),
       (admission) =>
