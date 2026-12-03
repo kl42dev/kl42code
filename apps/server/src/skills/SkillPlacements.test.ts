@@ -6664,4 +6664,230 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
         }),
       ),
   );
+
+  it.live(
+    "retains the source removal row, undo relationship, and archive across settlement and fresh restart when Undo Remove crashes during first stage write past retention cut-off (R-84)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          let sourceOpId!: SkillOperationId;
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const store = yield* SkillPlacementStore;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-r84-undo-remove",
+              componentId: "r84rm",
+              skillMd: "---\nname: r84rm\ndescription: R84 Remove\n---\nOriginal\n",
+            });
+            const pInst = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "R84RemoveSkill",
+              ref,
+            });
+            assert.strictEqual(pInst.status, "ready");
+            if (pInst.status !== "ready") return;
+            yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: pInst.reviewId,
+              requestId: SkillOperationRequestId.make("r84-inst"),
+            });
+            const placementId = (yield* store.listPlacementsByProject(PROJECT_1))[0]!.placement
+              .placementId;
+
+            const leafDir = fx.path.join(fx.repo, ".agents", "skills", "R84RemoveSkill");
+            NodeFS.writeFileSync(fx.path.join(leafDir, "local-work.txt"), "precious-local-edit\n");
+
+            const pRem = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(pRem.status, "ready");
+            if (pRem.status !== "ready") return;
+            const removed = yield* placements.applyCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: pRem.reviewId,
+              requestId: SkillOperationRequestId.make("r84-rem"),
+            });
+            assert.strictEqual(removed.operation.status, "applied");
+            sourceOpId = removed.operation.opId;
+          }).pipe(Effect.provide(fx.defaultLayer));
+
+          let sawWorkerExit = false;
+          let insertedRetentionFiller = false;
+          let activeSql!: SqlClient.SqlClient;
+          const workerEntry = NodeURL.pathToFileURL(
+            fx.path.resolve(import.meta.dirname, "./skillMutationWorkerMain.ts"),
+          ).href;
+          const nativeEntry = NodeURL.pathToFileURL(
+            fx.path.resolve(import.meta.dirname, "./skillTreeNative.ts"),
+          ).href;
+          const crashLayer = fx.buildRuntimeLayer({
+            workerConfig: {
+              launch: () => ({
+                command: process.execPath,
+                args: [
+                  "--input-type=module",
+                  "-e",
+                  `import { runSkillMutationWorker } from ${JSON.stringify(workerEntry)};
+import { openSkillTreeNative } from ${JSON.stringify(nativeEntry)};
+let staged = false;
+await runSkillMutationWorker({
+  loadNative: (...args) => {
+    const library = openSkillTreeNative(...args);
+    return {
+      ...library,
+      native: {
+        ...library.native,
+        mkdir: (dirFd, name, mode) => {
+          if (name.startsWith(".t3-skill-stage-")) {
+            staged = true;
+          }
+          return library.native.mkdir(dirFd, name, mode);
+        },
+        write: (fd, buf) => {
+          if (staged) {
+            process.exit(1);
+          }
+          return library.native.write(fd, buf);
+        },
+      },
+    };
+  },
+});`,
+                ],
+                cwd: "/",
+                env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+              }),
+              onEvent: (event) => {
+                if (event.type === "exit") {
+                  sawWorkerExit = true;
+                }
+              },
+            },
+            wrapWorker: (real) => ({
+              ...real,
+              publishArchive: (...args) =>
+                Effect.gen(function* () {
+                  // Push sourceOpId past the 100-row retention cut-off while Undo Remove is pending
+                  // (after reserve committed) so settlement into repair-required runs eviction with
+                  // sourceOpId older than 100 newer finished rows.
+                  if (!insertedRetentionFiller) {
+                    insertedRetentionFiller = true;
+                    const baseTime = (yield* Clock.currentTimeMillis) + 10_000;
+                    yield* activeSql`
+                      WITH RECURSIVE filler(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM filler WHERE i < 105)
+                      INSERT INTO skill_operations (
+                        op_id, issuer_session_id, request_id, target_identity, operation_kind,
+                        schema_version, status, precondition_digest, plan_json, reserved_bytes,
+                        created_at, finished_at
+                      )
+                      SELECT printf('c3%030x', i), 'fixture', 'r84-rm-fill:' || i, 'r84-rm-fill:' || i,
+                        'update', 1, 'conflict', ${"c".repeat(64)}, '{}', 0, ${baseTime} + i, ${baseTime} + 1000 + i
+                      FROM filler
+                    `.pipe(Effect.orDie);
+                  }
+                  return yield* real.publishArchive(...args);
+                }),
+            }),
+          });
+
+          const undoReqId = SkillOperationRequestId.make("r84-undo-remove-crash");
+          const archivePath = fx.path.join(
+            fx.baseDir,
+            "userdata",
+            "library",
+            "undo",
+            "v1",
+            sourceOpId,
+            "0.bin",
+          );
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const journal = yield* Journal.SkillOperationJournal;
+            const executor = yield* Executor.SkillOperationExecutor;
+            activeSql = yield* SqlClient.SqlClient;
+            yield* executor.classifyOnStart();
+
+            const preview = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: sourceOpId,
+            });
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") return;
+
+            const applied = yield* placements.applyCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: preview.reviewId,
+              requestId: undoReqId,
+            });
+            assert.isTrue(sawWorkerExit);
+            assert.strictEqual(applied.operation.status, "repair-required");
+
+            // Immediately after live settlement: source row, relationship, and archive must survive.
+            const sourceAfterSettle = yield* journal.findById(sourceOpId, { includePaths: false });
+            const childAfterSettle = yield* journal.findByRequest(SESSION.sessionId, undoReqId);
+            assert.deepStrictEqual(
+              {
+                status: childAfterSettle?.status,
+                source: sourceAfterSettle?.status ?? null,
+                relationship: childAfterSettle?.undoOfOpId ?? null,
+                archive: NodeFS.existsSync(archivePath),
+              },
+              {
+                status: "repair-required",
+                source: "applied",
+                relationship: sourceOpId,
+                archive: true,
+              },
+            );
+          }).pipe(Effect.provide(crashLayer));
+
+          // After fresh restart (classifyOnStart + eviction sweep): source row and archive still survive.
+          yield* Effect.gen(function* () {
+            const journal = yield* Journal.SkillOperationJournal;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const worker = yield* Worker.SkillMutationWorker;
+            yield* executor.classifyOnStart();
+
+            const sourceAfterRestart = yield* journal.findById(sourceOpId, { includePaths: false });
+            const childAfterRestart = yield* journal.findByRequest(SESSION.sessionId, undoReqId);
+            assert.deepStrictEqual(
+              {
+                status: childAfterRestart?.status,
+                source: sourceAfterRestart?.status ?? null,
+                relationship: childAfterRestart?.undoOfOpId ?? null,
+                archive: NodeFS.existsSync(archivePath),
+              },
+              {
+                status: "repair-required",
+                source: "applied",
+                relationship: sourceOpId,
+                archive: true,
+              },
+            );
+            // Verify saved bytes are intact and decodable off-loop.
+            const located = yield* journal.locateUndo(sourceOpId, "filesystem", "undo");
+            assert.isNotNull(located.locators[0]);
+            const verified = yield* worker.verifyArchive(located.locators[0]!);
+            assert.strictEqual(verified.ok, true);
+          }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+        }),
+      ),
+  );
 });

@@ -611,11 +611,21 @@ const make = Effect.gen(function* () {
   const allocateCaptureSlot = Effect.fn("SkillOperationJournal.allocateCaptureSlot")(
     function* (options?: {
       readonly maxBytes?: number;
+      readonly related?: {
+        readonly opId: SkillOperationId;
+        readonly purpose: "undo";
+      };
     }): Effect.fn.Return<SkillOperationCaptureSlot, Failure, Scope.Scope> {
       const acquireSlot = Effect.gen(function* () {
         yield* requireStandalone();
         const maxBytes = options?.maxBytes ?? undoBytesPerOperation;
         if (!Number.isInteger(maxBytes) || maxBytes < 1) {
+          return yield* refuse("invalid-plan");
+        }
+        if (
+          options?.related !== undefined &&
+          (!isOpId(options.related.opId) || options.related.purpose !== "undo")
+        ) {
           return yield* refuse("invalid-plan");
         }
         if (maxBytes > undoBytesPerOperation) {
@@ -630,7 +640,9 @@ const make = Effect.gen(function* () {
               return yield* refuse("undo-capacity");
             }
             const now = yield* Clock.currentTimeMillis;
-            yield* snapshot(evictionPlan(now, inFlightCaptureBytes + maxBytes));
+            const pinned =
+              options?.related?.purpose === "undo" ? [options.related.opId] : undefined;
+            yield* snapshot(evictionPlan(now, inFlightCaptureBytes + maxBytes, pinned));
             yield* fs
               .makeDirectory(undoRoot, { recursive: true, mode: 0o700 })
               .pipe(Effect.mapError(undoError));
@@ -793,8 +805,21 @@ const make = Effect.gen(function* () {
     `;
     let total = (usage?.bytes ?? 0) + (incoming ?? 0);
     const pinned = new Set<SkillOperationId>(protectedIds);
+    // R-84: pending operations pin their inverse source for recordUndo, and repair-required
+    // inverses pin any archive-bearing source until resolved; archive-free repair-required
+    // inverses keep B1's finished-history cap.
     for (const { opId } of yield* sql<{ opId: SkillOperationId }>`
-      SELECT undo_of_op_id AS opId FROM skill_operations WHERE undo_of_op_id IS NOT NULL AND status = 'pending'
+      SELECT child.undo_of_op_id AS opId
+      FROM skill_operations child
+      JOIN skill_operations source ON source.op_id = child.undo_of_op_id
+      WHERE child.undo_of_op_id IS NOT NULL
+        AND (
+          child.status = 'pending'
+          OR (
+            child.status = 'repair-required'
+            AND (source.preimage_ref IS NOT NULL OR source.reserved_bytes > 0)
+          )
+        )
     `)
       pinned.add(opId);
     const terminal = yield* sql<{ opId: SkillOperationId; bytes: number; finishedAt: number }>`

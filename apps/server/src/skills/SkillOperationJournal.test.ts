@@ -13,6 +13,7 @@ import type { LibraryContentDigest } from "@t3tools/contracts/library";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -4100,6 +4101,233 @@ it.effect.each(["inline-then-archive", "archive-then-inline"] as const)(
           // Closing the slot scope cleanly aborts the unadopted slot.
           yield* Scope.close(slotScope, Exit.void);
           assert.deepStrictEqual(NodeFS.readdirSync(root), []);
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "pins own and inverse source archives across pending and repair-required, accounts pinned bytes in reserve and allocateCaptureSlot, and unpins on retirement (R-84)",
+  () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosixNativeHost)) return;
+      const { path, root, use: open } = yield* fixture();
+      const archiveA = makeSampleArchiveBytes("r84-source-a\n");
+      const archiveB = makeSampleArchiveBytes("r84-source-b\n");
+      const archiveBChild = makeSampleArchiveBytes("r84-child-b\n");
+
+      const reserveWithArchive = (
+        journal: Journal.SkillOperationJournal["Service"],
+        requestId: string,
+        target: string,
+        archive: ReturnType<typeof makeSampleArchiveBytes>,
+        admission?: Parameters<Journal.SkillOperationJournal["Service"]["reserve"]>[1],
+      ) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const slot = yield* journal.allocateCaptureSlot({ maxBytes: archive.byteLength });
+            const { fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+            yield* slot.recordCaptured(fileIdentity);
+            return yield* journal.reserve(
+              {
+                ...input(requestId, target),
+                steps: [
+                  {
+                    preimage: "before:0",
+                    postimage: "after:0",
+                    undo: {
+                      kind: "staged-archive",
+                      slot,
+                      sha256: archive.sha256,
+                      byteLength: archive.byteLength,
+                      fileIdentity,
+                    },
+                  },
+                ],
+              },
+              admission,
+            );
+          }),
+        );
+
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.make("project-r84");
+          const claimA = claim("logical:r84-a", "physical:84:1", "leaf:a");
+          const claimB = claim("logical:r84-b", "physical:84:2", "leaf:b");
+          const claimC = claim("logical:r84-c", "physical:84:3", "leaf:c");
+
+          // Source A (like remove-copy, carries archive) and Source B (like update-copy, carries archive).
+          const sourceA = yield* reserveWithArchive(
+            journal,
+            "r84-src-a",
+            "/r84/a",
+            archiveA,
+            admissionOf([claimA], { projectId }),
+          );
+          yield* journal.markStepDone(sourceA.operation.opId, 0);
+          yield* journal.finish(sourceA.operation.opId, "applied");
+
+          const sourceB = yield* reserveWithArchive(
+            journal,
+            "r84-src-b",
+            "/r84/b",
+            archiveB,
+            admissionOf([claimB], { projectId }),
+          );
+          yield* journal.markStepDone(sourceB.operation.opId, 0);
+          yield* journal.finish(sourceB.operation.opId, "applied");
+
+          // Inverse A (like undo-remove-copy: no own archive, depends on source A's archive).
+          const inverseA = yield* journal.reserve(
+            {
+              ...input("r84-inv-a", "/r84/inv-a"),
+              steps: [{ preimage: "before:inv-a", postimage: "after:inv-a", undo: null }],
+            },
+            admissionOf([claimA], {
+              projectId,
+              related: { opId: sourceA.operation.opId, purpose: "undo" },
+            }),
+          );
+
+          // Inverse B (like undo-update-copy: carries own archive AND depends on source B's archive).
+          const inverseB = yield* reserveWithArchive(
+            journal,
+            "r84-inv-b",
+            "/r84/inv-b",
+            archiveBChild,
+            admissionOf([claimB], {
+              projectId,
+              related: { opId: sourceB.operation.opId, purpose: "undo" },
+            }),
+          );
+
+          // Push both sources past the 100-row finished cap AND past the 30-day retention window.
+          yield* TestClock.adjust("31 days");
+          const now = yield* Clock.currentTimeMillis;
+          yield* sql`
+            WITH RECURSIVE filler(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM filler WHERE i < 105)
+            INSERT INTO skill_operations (
+              op_id, issuer_session_id, request_id, target_identity, operation_kind,
+              schema_version, status, precondition_digest, plan_json, reserved_bytes,
+              created_at, finished_at
+            )
+            SELECT printf('a1%030x', i), 'fixture', 'r84-fill:' || i, 'r84-fill:' || i,
+              'update', 1, 'conflict', ${"a".repeat(64)}, '{}', 0, ${now - 1000}, ${now - 500}
+            FROM filler
+          `;
+
+          // Transition both inverses to repair-required and run startup eviction sweep.
+          yield* journal.finish(inverseA.operation.opId, "repair-required");
+          yield* journal.finish(inverseB.operation.opId, "repair-required");
+          yield* journal.classifyOnStart(() => Effect.succeed(null));
+
+          // Both sources, their undo_of_op_id links, and all three archive files must survive.
+          const persistedSourceA = yield* journal.findById(sourceA.operation.opId, {
+            includePaths: false,
+          });
+          const persistedSourceB = yield* journal.findById(sourceB.operation.opId, {
+            includePaths: false,
+          });
+          const persistedInvA = yield* journal.findById(inverseA.operation.opId, {
+            includePaths: false,
+          });
+          const persistedInvB = yield* journal.findById(inverseB.operation.opId, {
+            includePaths: false,
+          });
+          assert.strictEqual(persistedSourceA?.status, "applied");
+          assert.strictEqual(persistedSourceB?.status, "applied");
+          assert.strictEqual(persistedInvA?.undoOfOpId, sourceA.operation.opId);
+          assert.strictEqual(persistedInvB?.undoOfOpId, sourceB.operation.opId);
+          assert.isTrue(NodeFS.existsSync(path.join(root, sourceA.operation.opId, "0.bin")));
+          assert.isTrue(NodeFS.existsSync(path.join(root, sourceB.operation.opId, "0.bin")));
+          assert.isTrue(NodeFS.existsSync(path.join(root, inverseB.operation.opId, "0.bin")));
+
+          // Accounting check: assign large pinned byte sizes to sourceA (12 MiB), sourceB (12 MiB),
+          // and inverseB (8 MiB) -> 32 MiB pinned; seed 220 MiB of other repair-required rows ->
+          // 252 MiB total pinned (only 4 MiB headroom under 256 MiB cap).
+          const mib = 1024 * 1024;
+          yield* sql`UPDATE skill_operations SET reserved_bytes = ${12 * mib} WHERE op_id = ${sourceA.operation.opId}`;
+          yield* sql`UPDATE skill_operations SET reserved_bytes = ${12 * mib} WHERE op_id = ${sourceB.operation.opId}`;
+          yield* sql`UPDATE skill_operations SET reserved_bytes = ${8 * mib} WHERE op_id = ${inverseB.operation.opId}`;
+          yield* sql`
+            WITH RECURSIVE quota_seed(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM quota_seed WHERE i < 14)
+            INSERT INTO skill_operations (
+              op_id, issuer_session_id, request_id, target_identity, operation_kind,
+              schema_version, status, precondition_digest, plan_json, preimage_ref, reserved_bytes,
+              created_at, finished_at
+            )
+            SELECT printf('b2%030x', i), 'fixture', 'r84-quota:' || i, 'r84-quota:' || i,
+              'update', 1, 'repair-required', ${"b".repeat(64)}, '{}', printf('b2%030x', i),
+              CASE WHEN i < 14 THEN ${16 * mib} ELSE ${12 * mib} END, ${now}, ${now}
+            FROM quota_seed
+          `;
+
+          // Both allocateCaptureSlot and reserve must count pinned source + child bytes and refuse 5 MiB.
+          const slotRefused = yield* Effect.scoped(
+            Effect.flip(journal.allocateCaptureSlot({ maxBytes: 5 * mib })),
+          );
+          assert.strictEqual(slotRefused.reason, "undo-capacity");
+
+          const reserveRefused = yield* Effect.flip(
+            journal.reserve({
+              ...input("r84-over-quota", "/r84/over"),
+              steps: [{ preimage: "before", postimage: "after", undo: new Uint8Array(5 * mib) }],
+            }),
+          );
+          assert.strictEqual(reserveRefused.reason, "undo-capacity");
+
+          // Within the remaining 4 MiB headroom, allocateCaptureSlot succeeds.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const slot = yield* journal.allocateCaptureSlot({ maxBytes: 4 * mib });
+              assert.strictEqual(slot.maxBytes, 4 * mib);
+            }),
+          );
+
+          // allocateCaptureSlot with related undo source pins that source the same way reserve does.
+          const sourceC = yield* reserveWithArchive(
+            journal,
+            "r84-src-c",
+            "/r84/c",
+            archiveA,
+            admissionOf([claimC], { projectId }),
+          );
+          yield* journal.markStepDone(sourceC.operation.opId, 0);
+          yield* journal.finish(sourceC.operation.opId, "applied");
+          yield* sql`UPDATE skill_operations SET reserved_bytes = ${3 * mib} WHERE op_id = ${sourceC.operation.opId}`;
+          // Now pinned = 252 MiB, unpinned sourceC = 3 MiB. Requesting 2 MiB WITHOUT related can
+          // evict sourceC (252 + 2 = 254 <= 256), while WITH related(sourceC) it cannot (252 + 3 + 2 = 257 > 256).
+          const relatedSlotRefused = yield* Effect.scoped(
+            Effect.flip(
+              journal.allocateCaptureSlot({
+                maxBytes: 2 * mib,
+                related: { opId: sourceC.operation.opId, purpose: "undo" },
+              }),
+            ),
+          );
+          assert.strictEqual(relatedSlotRefused.reason, "undo-capacity");
+
+          // Retiring inverseA releases the pin on expired sourceA and deletes sourceA + its archive.
+          yield* journal.retireRepair(inverseA.operation.opId);
+          assert.isUndefined(
+            yield* journal.findById(sourceA.operation.opId, { includePaths: false }),
+          );
+          assert.isFalse(NodeFS.existsSync(path.join(root, sourceA.operation.opId)));
+          // sourceB and inverseB remain pinned until inverseB is retired.
+          assert.isDefined(
+            yield* journal.findById(sourceB.operation.opId, { includePaths: false }),
+          );
+          assert.isTrue(NodeFS.existsSync(path.join(root, sourceB.operation.opId, "0.bin")));
+
+          yield* journal.retireRepair(inverseB.operation.opId);
+          assert.isUndefined(
+            yield* journal.findById(sourceB.operation.opId, { includePaths: false }),
+          );
+          assert.isFalse(NodeFS.existsSync(path.join(root, sourceB.operation.opId)));
+          assert.isFalse(NodeFS.existsSync(path.join(root, inverseB.operation.opId)));
         }),
       );
     }).pipe(Effect.provide(setup)),
