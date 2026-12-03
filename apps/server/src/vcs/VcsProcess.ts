@@ -24,6 +24,21 @@ import type { SourceControlProcessInput } from "@t3tools/source-control-core/ser
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import {
+  CHECKPOINT_CAPTURE_OPERATION,
+  explicitBareRepositoryEnv,
+  GIT_INDEX_LOCKED_DETAIL,
+  gitConfigEnv,
+  unsetInheritedRepositoryEnv,
+} from "./GitProcess.ts";
+
+export {
+  CHECKPOINT_CAPTURE_OPERATION,
+  explicitBareRepositoryEnv,
+  GIT_INDEX_LOCKED_DETAIL,
+  gitConfigEnv,
+  unsetInheritedRepositoryEnv,
+};
 
 export interface VcsProcessInput {
   readonly operation: string;
@@ -74,12 +89,6 @@ export const Background = Context.Reference<boolean>("t3/vcs/VcsProcess/Backgrou
   defaultValue: () => false,
 });
 
-/** Shown to users when a Git command fails because another process holds the index lock. */
-export const GIT_INDEX_LOCKED_DETAIL =
-  "Git's index is locked. Wait for other Git operations to finish, then try again.";
-
-export const CHECKPOINT_CAPTURE_OPERATION = "GitVcsDriver.checkpoints.captureCheckpoint";
-
 // Caller operations are diagnostic strings; only known labels may become metric attributes.
 const gitMetricOperations = new Set([
   CHECKPOINT_CAPTURE_OPERATION,
@@ -99,69 +108,6 @@ const gitMetricOperations = new Set([
   "GitVcsDriver.listWorkspaceFiles",
   "GitVcsDriver.resolveGitCommonDir",
 ]);
-
-/**
- * Append after inherited entries without changing argv or the user's config.
- * Windows env keys ignore case: read the last spelling of the count so command overrides win,
- * then update every spelling because Node may keep any one.
- * Leave invalid counts untouched so Git reports them.
- */
-export const gitConfigEnv = (
-  env: NodeJS.ProcessEnv,
-  key: string,
-  value: string,
-  platform: NodeJS.Platform,
-): NodeJS.ProcessEnv => {
-  const countKeys = Object.keys(env).filter((name) =>
-    platform === "win32" ? name.toUpperCase() === "GIT_CONFIG_COUNT" : name === "GIT_CONFIG_COUNT",
-  );
-  const countKey = countKeys.at(-1) ?? "GIT_CONFIG_COUNT";
-  const inherited = env[countKey];
-  if (
-    inherited !== undefined &&
-    inherited !== "" &&
-    // Match Git's strtoul count syntax, including whitespace, signs and non-negative -0.
-    /^[ \t\r\n\v\f]*(?:\+?\d+|-0+)/.exec(inherited)?.[0] !== inherited
-  ) {
-    return {};
-  }
-  const count = inherited === undefined || inherited === "" ? 0 : Number.parseInt(inherited, 10);
-  return {
-    ...Object.fromEntries([...countKeys, countKey].map((name) => [name, String(count + 1)])),
-    [`GIT_CONFIG_KEY_${count}`]: key,
-    [`GIT_CONFIG_VALUE_${count}`]: value,
-  };
-};
-
-/**
- * A project can contain a fake bare repository whose config runs commands such as `core.fsmonitor`.
- * Require `--git-dir` or `GIT_DIR` to open bare repositories; Git before 2.38 ignores this setting.
- */
-export const explicitBareRepositoryEnv = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) =>
-  gitConfigEnv(env, "safe.bareRepository", "explicit", platform);
-
-const REPOSITORY_SELECTORS = new Set([
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_COMMON_DIR",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-]);
-
-/**
- * Unsets repository selectors the server inherited, such as a Git hook's `GIT_DIR`, so Git finds
- * the repository from cwd. Spread it before a command's own env, which may still set them.
- */
-export const unsetInheritedRepositoryEnv = (
-  inherited: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform,
-): NodeJS.ProcessEnv =>
-  Object.fromEntries(
-    Object.keys(inherited)
-      .filter((name) => REPOSITORY_SELECTORS.has(platform === "win32" ? name.toUpperCase() : name))
-      .map((name) => [name, undefined]),
-  );
 
 const classifyNonZeroExit = (
   stderr: string,
