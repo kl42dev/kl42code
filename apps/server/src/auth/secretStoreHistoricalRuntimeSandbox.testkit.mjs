@@ -1,5 +1,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeDgram from "node:dgram";
+import * as NodeDns from "node:dns";
+import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
@@ -9,6 +11,7 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
+import * as NodeWorkerThreads from "node:worker_threads";
 
 const denialLog = process.env.T3CODE_HISTORICAL_DENIAL_LOG;
 const port = Number(process.env.T3CODE_PORT);
@@ -85,6 +88,28 @@ processes.spawnSync = (command, args) => {
 NodeChildProcess.ChildProcess.prototype.spawn = function (options) {
   throw denyProcess("ChildProcess.spawn", options.file, options.args);
 };
+NodeWorkerThreads.default.Worker = function (_source, options) {
+  throw denyProcess("Worker", options?.eval === true ? "eval-worker" : "worker-file");
+};
+
+const blockedBindings = new Set([
+  "spawn_sync",
+  "process_wrap",
+  "pipe_wrap",
+  "tcp_wrap",
+  "udp_wrap",
+  "cares_wrap",
+]);
+const binding = process.binding;
+process.binding = function (name) {
+  if (blockedBindings.has(name)) throw denyProcess("process.binding", name);
+  return binding.call(process, name);
+};
+if (typeof process.execve === "function") {
+  process.execve = (file, args) => {
+    throw denyProcess("process.execve", file, args);
+  };
+}
 
 function networkTarget(input) {
   const socketPath = typeof input === "string" ? input : input?.path;
@@ -94,6 +119,7 @@ function networkTarget(input) {
     const url = new URL(input?.url ?? input);
     return `${url.protocol}//${url.host}${url.pathname}`;
   } catch {
+    if (typeof input === "string") return safeArgument(input);
     if (typeof input !== "object" || input === null) return "<non-URL endpoint>";
     const host = input.hostname ?? input.host;
     return `${safeArgument(host)}:${typeof input.port === "number" ? input.port : "<port>"}`;
@@ -114,12 +140,37 @@ for (const [module, name, methods] of [
   [NodeNet.default, "net", ["connect", "createConnection"]],
   [NodeTls.default, "tls", ["connect"]],
   [NodeDgram.default, "dgram", ["createSocket"]],
+  [NodeDgram.Socket.prototype, "dgram.Socket", ["bind", "connect", "send"]],
 ]) {
   for (const method of methods) {
     module[method] = (target) => {
       throw denyNetwork(`${name}.${method}`, target);
     };
   }
+}
+NodeDgram.default.Socket = function (type) {
+  throw denyNetwork("dgram.Socket", type);
+};
+
+for (const [dns, name] of [
+  [NodeDns.default, "dns"],
+  [NodeDnsPromises.default, "dns.promises"],
+]) {
+  for (const [api, prefix] of [
+    [dns, name],
+    [dns.Resolver.prototype, `${name}.Resolver`],
+  ]) {
+    for (const method of Object.keys(api)) {
+      if (method.startsWith("resolve") || ["lookup", "lookupService", "reverse"].includes(method)) {
+        api[method] = (target) => {
+          throw denyNetwork(`${prefix}.${method}`, target);
+        };
+      }
+    }
+  }
+  dns.Resolver = function () {
+    throw denyNetwork(`${name}.Resolver`);
+  };
 }
 NodeNet.Socket.prototype.connect = function (target) {
   throw denyNetwork("Socket.connect", target);
@@ -174,3 +225,14 @@ NodeFS.default.rename = (from, to, callback) => {
   });
 };
 NodeModule.syncBuiltinESMExports();
+
+const sqliteClient = "@t3tools/shared/nodeSqliteClient";
+const sqliteFixture = new URL("./secretStoreHistoricalRuntimeSqlite.testkit.mjs", import.meta.url)
+  .href;
+NodeModule.registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === sqliteClient && context.parentURL !== sqliteFixture)
+      return { url: sqliteFixture, shortCircuit: true };
+    return next(specifier, context);
+  },
+});

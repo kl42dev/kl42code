@@ -35,11 +35,16 @@ it.live("the historical preloader denies every child entry point and outbound so
     const fixture = yield* acquireIsolatedHomeFixture("t3-sandbox-policy-");
     const source = `
 import * as process from "node:child_process";
+import { Socket as DatagramSocket } from "node:dgram";
+import * as dns from "node:dns";
+import * as dnsPromises from "node:dns/promises";
 import * as http from "node:http";
 import * as https from "node:https";
 import * as net from "node:net";
 import { resolve } from "node:path";
+import nodeProcess from "node:process";
 import { promisify } from "node:util";
+import { Worker } from "node:worker_threads";
 const absent = resolve("fixture-absent-executable");
 const errorOf = async (call) => {
   try { await call(); } catch (error) { return error.code; }
@@ -64,6 +69,24 @@ const errors = [
 if (errors.slice(0, 7).some((code) => code !== "ENOENT") ||
     errors.slice(7).some((code) => code !== "ECONNREFUSED")) {
   throw new Error("Historical preloader did not reject a fixture operation.");
+}
+const worker = await errorOf(() => new Worker({}));
+const sockets = [
+  await errorOf(() => new DatagramSocket("fixture-invalid")),
+  await errorOf(() => dns.lookup(42, () => {})),
+  await errorOf(() => dnsPromises.resolve4(42)),
+  await errorOf(() => new dns.Resolver({ timeout: "invalid" })),
+  await errorOf(() => new dnsPromises.Resolver({ timeout: "invalid" })),
+];
+const bindings = ["spawn_sync", "process_wrap", "pipe_wrap", "tcp_wrap", "udp_wrap", "cares_wrap"];
+const internal = [];
+for (const name of bindings) internal.push(await errorOf(() => nodeProcess.binding(name)));
+if (typeof nodeProcess.execve === "function") {
+  internal.push(await errorOf(() => nodeProcess.execve(42, [], {})));
+}
+if (worker !== "ENOENT" || sockets.some((code) => code !== "ECONNREFUSED") ||
+    internal.some((code) => code !== "ENOENT")) {
+  throw new Error("Historical preloader did not reject a worker, socket, resolver or internal process API.");
 }
 `;
     const execute = NodeUtil.promisify(NodeChildProcess.execFile);
@@ -98,7 +121,23 @@ if (errors.slice(0, 7).some((code) => code !== "ENOENT") ||
       "Server.listen",
       "Server.listen",
       "fetch",
+      "Worker",
+      "dgram.Socket",
+      "dns.lookup",
+      "dns.promises.resolve4",
+      "dns.Resolver",
+      "dns.promises.Resolver",
+      "process.binding",
+      "process.binding",
+      "process.binding",
+      "process.binding",
+      "process.binding",
+      "process.binding",
+      ...(typeof process.execve === "function" ? ["process.execve"] : []),
     ]);
-    expect(calls.at(-2)?.target).toBe("ipc:fixture-absent-executable");
+    expect(calls[11]?.target).toBe("ipc:fixture-absent-executable");
+    expect(
+      calls.filter(({ method }) => method === "process.binding").map(({ target }) => target),
+    ).toEqual(["spawn_sync", "process_wrap", "pipe_wrap", "tcp_wrap", "udp_wrap", "cares_wrap"]);
   }),
 );
