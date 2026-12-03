@@ -1445,7 +1445,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
     deps.journal.findById(originalOpId, { includePaths: true }),
   );
   if (Result.isFailure(foundResult)) {
-    if (isSqlError(foundResult.failure)) {
+    if (isSqlError(foundResult.failure) || foundResult.failure.reason === "storage-error") {
       return {
         ok: false,
         failure: {
@@ -3447,7 +3447,14 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
               }),
             );
             if (Result.isFailure(locatedResult)) {
-              return { kind: "conflict" as const, reason: "undo-unavailable" };
+              return {
+                kind: "conflict" as const,
+                reason:
+                  isSqlError(locatedResult.failure) ||
+                  locatedResult.failure.reason === "storage-error"
+                    ? "storage-error"
+                    : "undo-unavailable",
+              };
             }
             const locator = locatedResult.success.locators[meta.archiveStepOrdinal] ?? null;
             if (

@@ -1174,8 +1174,15 @@ const make = Effect.gen(function* () {
         return "unregistered";
       }
       if (thread.worktreePath !== witness.boundaryPath) {
+        // R-89 (A.29): a failed bounded lookup of the thread's worktree path refuses unreadable
+        // rather than treating the lookup failure as an unregistered checkout.
         const resolvedWt = yield* bounded(thread.worktreePath);
-        if (resolvedWt.status !== "found" || resolvedWt.canonicalPath !== witness.boundaryPath) {
+        if (resolvedWt.status !== "found" && resolvedWt.status !== "not-found") {
+          return yield* refuse("unreadable");
+        }
+        const resolvedPath =
+          resolvedWt.status === "found" ? resolvedWt.canonicalPath : resolvedWt.canonicalLocation;
+        if (resolvedPath !== witness.boundaryPath) {
           return "unregistered";
         }
       }

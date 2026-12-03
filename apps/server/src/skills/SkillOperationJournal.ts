@@ -231,11 +231,17 @@ const ReservationIdentity = Struct({
 });
 const isReservationIdentity = Schema.is(ReservationIdentity);
 
+const SkillOperationJournalRefusalReason = Schema.Literals([
+  ...SkillOperationRefusalReason.literals,
+  "storage-error",
+]);
+type SkillOperationJournalRefusalReason = typeof SkillOperationJournalRefusalReason.Type;
+
 class SkillOperationJournalRefused extends Schema.TaggedError<
   SkillOperationJournalRefused,
   { readonly brand: unique symbol }
 >()("SkillOperationJournalRefused", {
-  reason: SkillOperationRefusalReason,
+  reason: SkillOperationJournalRefusalReason,
   cause: optionalKey(Schema.Defect()),
 }) {
   override get message() {
@@ -342,7 +348,7 @@ type Observe = (operation: Operation) => Effect.Effect<ReadonlyArray<string | nu
 
 type Refused<A> = Effect.Effect<A, SkillOperationJournalRefused>;
 const sha256 = (bytes: Uint8Array) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-const refuse = (reason: SkillOperationRefusalReason, cause?: unknown) =>
+const refuse = (reason: SkillOperationJournalRefusalReason, cause?: unknown) =>
   new SkillOperationJournalRefused(cause === undefined ? { reason } : { reason, cause });
 const undoError = (cause: unknown) => refuse("undo-unavailable", cause);
 const planError = (cause: Schema.SchemaError) => refuse("invalid-plan", cause);
@@ -1154,11 +1160,23 @@ const make = Effect.gen(function* () {
     return bytes;
   });
 
+  const isMissingUndoDirectoryError = (cause: unknown): boolean =>
+    isSkillTreeNativeError(cause) && cause.reason === "missing";
+
   const proveOperationUndoDirectory = Effect.fn(
     "SkillOperationJournal.proveOperationUndoDirectory",
   )(function* (opId: SkillOperationId) {
+    // R-89 (A.29): only ENOENT proves the undo directory is absent ("undo-unavailable");
+    // failure to open or stat the undo root or operation directory (EACCES, EMFILE, EIO,
+    // native load failure, non-directory/cross-device) is "storage-error".
     const opened = yield* openHeldUndoRoot().pipe(
-      Effect.mapError((cause) => refuse("undo-unavailable", cause)),
+      Effect.mapError((error) => {
+        const rawCause = error.cause;
+        return refuse(
+          isMissingUndoDirectoryError(rawCause) ? "undo-unavailable" : "storage-error",
+          rawCause,
+        );
+      }),
     );
     const { held, rootIdentity } = opened;
     return yield* Effect.try({
@@ -1178,7 +1196,8 @@ const make = Effect.gen(function* () {
           native.close(opDirFd);
         }
       },
-      catch: (cause) => refuse("undo-unavailable", cause),
+      catch: (cause) =>
+        refuse(isMissingUndoDirectoryError(cause) ? "undo-unavailable" : "storage-error", cause),
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {

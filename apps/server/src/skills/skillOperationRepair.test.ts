@@ -58,6 +58,7 @@ import {
 import { SkillPlacements } from "./SkillPlacements.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import { makeCombinedCopyStartupObserver } from "./skillOperationRepair.ts";
+import { openSkillTreeNative, SkillTreeNativeError } from "./skillTreeNative.ts";
 
 const ENV_ID = EnvironmentId.make("env-c4-repair-test");
 const PROJECT_1 = ProjectId.make("project-c4-repair-1");
@@ -179,6 +180,7 @@ const createRepairFixture = Effect.fn("SkillOperationRepairTest.createFixture")(
         readonly launch?: () => Worker.SkillMutationWorkerLaunchSpec;
         readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
       };
+      readonly loadNative?: typeof openSkillTreeNative;
     }) => {
       const sqlite = Layer.effectDiscard(
         Effect.gen(function* () {
@@ -287,6 +289,9 @@ const createRepairFixture = Effect.fn("SkillOperationRepairTest.createFixture")(
         Layer.succeed(HostProcess.HomeDirectory, home),
         VcsProcess.layer,
         NodeCrypto.layer,
+        ...(layerOptions?.loadNative
+          ? [Layer.succeed(Journal.LoadSkillTreeNative, layerOptions.loadNative)]
+          : []),
       ).pipe(Layer.provideMerge(NodeServices.layer));
 
       return placementsLayer.pipe(Layer.provideMerge(sqlite), Layer.provideMerge(platformLayer));
@@ -2854,6 +2859,8 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
         let failLeafObserve = false;
         let failVerifyArchiveWorker = false;
         let failLocateUndoSql = false;
+        let failUndoRootOpen: "EACCES" | "EMFILE" | null = null;
+        let failUndoOpDirOpen: "EACCES" | "EMFILE" | null = null;
 
         yield* Effect.gen(function* () {
           const startup = yield* Startup.SkillOperationStartup;
@@ -2979,6 +2986,36 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           if (sqlRefused.status === "refused") {
             assert.strictEqual(sqlRefused.reason, "storage-error");
             assert.deepStrictEqual(sqlRefused.offeredDispositions, []);
+          }
+
+          // 4b. Real locateUndo undo-root open failure (EACCES) -> Preview refuses storage-error (never missing).
+          failUndoRootOpen = "EACCES";
+          const undoRootRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          failUndoRootOpen = null;
+          assert.strictEqual(undoRootRefused.status, "refused");
+          if (undoRootRefused.status === "refused") {
+            assert.strictEqual(undoRootRefused.reason, "storage-error");
+            assert.deepStrictEqual(undoRootRefused.offeredDispositions, []);
+          }
+
+          // 4c. Real locateUndo operation-dir open failure (EMFILE) -> Preview refuses storage-error (never missing).
+          failUndoOpDirOpen = "EMFILE";
+          const undoOpDirRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          failUndoOpDirOpen = null;
+          assert.strictEqual(undoOpDirRefused.status, "refused");
+          if (undoOpDirRefused.status === "refused") {
+            assert.strictEqual(undoOpDirRefused.reason, "storage-error");
+            assert.deepStrictEqual(undoOpDirRefused.offeredDispositions, []);
           }
 
           // 5. verifyArchive worker/transport failure -> Preview refuses busy (never unverifiable / ready ack).
@@ -3127,6 +3164,35 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
                       )
                     : real.locateUndo(opId, expectedClass, purpose, options),
               }),
+              loadNative: (platform, arch) => {
+                const real = openSkillTreeNative(platform, arch);
+                return {
+                  ...real,
+                  native: {
+                    ...real.native,
+                    openRoot: (absPath) => {
+                      if (failUndoRootOpen !== null && absPath === fx.undoRoot) {
+                        throw new SkillTreeNativeError({
+                          call: "openat",
+                          code: failUndoRootOpen,
+                          reason: "io",
+                        });
+                      }
+                      return real.native.openRoot(absPath);
+                    },
+                    openDirectory: (fd, name) => {
+                      if (failUndoOpDirOpen !== null) {
+                        throw new SkillTreeNativeError({
+                          call: "openat",
+                          code: failUndoOpDirOpen,
+                          reason: "io",
+                        });
+                      }
+                      return real.native.openDirectory(fd, name);
+                    },
+                  },
+                };
+              },
             }),
           ),
         );

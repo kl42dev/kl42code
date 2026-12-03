@@ -2238,6 +2238,46 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             fx.rows.project = savedProject;
             fx.rows.thread = savedThread;
 
+            // R-89 (A.29): failed lookup of a thread's worktree path refuses unreadable, NEVER present-unregistered.
+            const loopA = fx.path.join(fx.root, "wt-loop-a");
+            const loopB = fx.path.join(fx.root, "wt-loop-b");
+            yield* fx.fs.symlink(loopB, loopA);
+            yield* fx.fs.symlink(loopA, loopB);
+            fx.rows.thread = { ...savedThread, worktreePath: loopA };
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "unreadable",
+            );
+            const blockingFile = fx.path.join(fx.root, "not-a-dir-file");
+            yield* fx.fs.writeFileString(blockingFile, "not a dir\n");
+            fx.rows.thread = {
+              ...savedThread,
+              worktreePath: fx.path.join(blockingFile, "nested-wt"),
+            };
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "unreadable",
+            );
+            const hostPlatform = yield* HostProcess.Platform;
+            if (
+              hostPlatform !== "win32" &&
+              typeof process.getuid === "function" &&
+              process.getuid() !== 0
+            ) {
+              const deniedDir = fx.path.join(fx.root, "denied-wt-parent");
+              yield* fx.fs.makeDirectory(deniedDir, { recursive: true });
+              yield* fx.fs.chmod(deniedDir, 0o000);
+              fx.rows.thread = {
+                ...savedThread,
+                worktreePath: fx.path.join(deniedDir, "nested-wt"),
+              };
+              yield* expectRefusal(
+                proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+                "unreadable",
+              ).pipe(Effect.ensuring(fx.fs.chmod(deniedDir, 0o755).pipe(Effect.ignore)));
+            }
+            fx.rows.thread = savedThread;
+
             // Negative: boundary replaced by a different directory inode stays changed even while thread/project is deleted.
             fx.rows.project = null;
             fx.rows.thread = null;
