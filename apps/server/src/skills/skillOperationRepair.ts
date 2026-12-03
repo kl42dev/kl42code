@@ -1,5 +1,10 @@
 import { EnvironmentId, type ProjectId } from "@t3tools/contracts";
-import { LibraryContentDigest } from "@t3tools/contracts/library";
+import {
+  LibraryComponentId,
+  LibraryContentDigest,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
 import * as SkillOps from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -23,13 +28,15 @@ import {
   type SkillOperationWorkerProof,
 } from "./SkillOperationObservation.ts";
 import type * as Reviews from "./SkillOperationReviews.ts";
-import type {
-  SkillPlacementStore,
-  SkillPlacementStoreError,
-  SkillPlacementWithRealizations,
+import {
+  SkillPlacementId,
+  type SkillPlacementStore,
+  type SkillPlacementStoreError,
+  type SkillPlacementWithRealizations,
 } from "./SkillPlacementStore.ts";
 import {
   SkillCheckoutWitnessSchema,
+  SkillSerializedIdentitySchema,
   matchesSerializedSkillIdentity,
   parseSkillIdentity,
   sameSkillCheckoutWitness,
@@ -106,6 +113,38 @@ const CopyRepairRestoreSavedStepKindSchema = Schema.Literals([
 ]);
 export type CopyRepairRestoreSavedStepKind = typeof CopyRepairRestoreSavedStepKindSchema.Type;
 
+const CopyRepairAcknowledgeStepKindSchema = Schema.Literals(["record-repair-ack"]);
+type CopyRepairAcknowledgeStepKind = typeof CopyRepairAcknowledgeStepKindSchema.Type;
+
+const CopyRepairObservedLeafSummarySchema = Schema.Struct({
+  identity: SkillSerializedIdentitySchema,
+  digest: LibraryContentDigest,
+  descriptorDigest: LibraryContentDigest,
+  rawFingerprint: LibraryContentDigest,
+});
+type CopyRepairObservedLeafSummary = typeof CopyRepairObservedLeafSummarySchema.Type;
+
+const CopyRepairAcknowledgePublishedTargetSchema = Schema.Struct({
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  componentId: LibraryComponentId,
+  installedFingerprint: LibraryContentDigest,
+});
+type CopyRepairAcknowledgePublishedTarget = typeof CopyRepairAcknowledgePublishedTargetSchema.Type;
+
+const CopyRepairAcknowledgeObservedLeafKindSchema = Schema.Literals([
+  "checkout-gone",
+  "absent",
+  "reviewed-before-tree",
+  "edited-owned-before-tree",
+  "published-marked-tree",
+  "other-tree",
+  "non-directory",
+  "wrong-case",
+]);
+type CopyRepairAcknowledgeObservedLeafKind =
+  typeof CopyRepairAcknowledgeObservedLeafKindSchema.Type;
+
 const CopyRepairRestorePersistedPlanSchema = Schema.Struct({
   repairVersion: Schema.Literal(1),
   mode: Schema.Literal("repair-restore"),
@@ -153,9 +192,38 @@ const CopyRepairRestoreSavedPersistedPlanSchema = Schema.Struct({
 });
 type CopyRepairRestoreSavedPersistedPlan = typeof CopyRepairRestoreSavedPersistedPlanSchema.Type;
 
+const CopyRepairAcknowledgePersistedPlanSchema = Schema.Struct({
+  repairVersion: Schema.Literal(1),
+  mode: Schema.Literal("repair-acknowledge"),
+  originalOpId: SkillOps.SkillOperationId,
+  priorRepairId: Schema.NullOr(SkillOps.SkillOperationId),
+  originalTargetIdentity: SkillOps.SkillOperationTargetIdentity,
+  finishDisposition: Schema.Literals(["resolved", "checkout-gone"]),
+  placementEffect: Schema.Literals([
+    "delete-before-placement",
+    "reconcile-before-placement",
+    "reconcile-published-placement",
+    "none",
+  ]),
+  placementId: Schema.NullOr(SkillPlacementId),
+  witness: SkillCheckoutWitnessSchema,
+  leaf: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
+  observedLeafKind: CopyRepairAcknowledgeObservedLeafKindSchema,
+  observedLeafSummary: Schema.NullOr(CopyRepairObservedLeafSummarySchema),
+  beforePlacement: Schema.NullOr(CopyBeforePlacementSchema),
+  beforeTree: Schema.NullOr(CopyObservedTreeSchema),
+  publishedTarget: Schema.NullOr(CopyRepairAcknowledgePublishedTargetSchema),
+  steps: Schema.Array(CopyRepairAcknowledgeStepKindSchema).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(1),
+  ),
+});
+type CopyRepairAcknowledgePersistedPlan = typeof CopyRepairAcknowledgePersistedPlanSchema.Type;
+
 const CopyRepairPersistedPlanSchema = Schema.Union([
   CopyRepairRestorePersistedPlanSchema,
   CopyRepairRestoreSavedPersistedPlanSchema,
+  CopyRepairAcknowledgePersistedPlanSchema,
 ]);
 type CopyRepairPersistedPlan = typeof CopyRepairPersistedPlanSchema.Type;
 
@@ -206,9 +274,38 @@ const CopyRepairRestoreSavedReviewMetadataSchema = Schema.Struct({
   preconditionDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
 });
 
+const CopyRepairAcknowledgeReviewMetadataSchema = Schema.Struct({
+  repairReviewVersion: Schema.Literal(1),
+  mode: Schema.Literal("repair-acknowledge"),
+  originalOpId: SkillOps.SkillOperationId,
+  priorRepairId: Schema.NullOr(SkillOps.SkillOperationId),
+  originalTargetIdentity: SkillOps.SkillOperationTargetIdentity,
+  finishDisposition: Schema.Literals(["resolved", "checkout-gone"]),
+  placementEffect: Schema.Literals([
+    "delete-before-placement",
+    "reconcile-before-placement",
+    "reconcile-published-placement",
+    "none",
+  ]),
+  placementId: Schema.NullOr(SkillPlacementId),
+  witness: SkillCheckoutWitnessSchema,
+  leaf: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
+  observedLeafKind: CopyRepairAcknowledgeObservedLeafKindSchema,
+  observedLeafSummary: Schema.NullOr(CopyRepairObservedLeafSummarySchema),
+  beforePlacement: Schema.NullOr(CopyBeforePlacementSchema),
+  beforeTree: Schema.NullOr(CopyObservedTreeSchema),
+  publishedTarget: Schema.NullOr(CopyRepairAcknowledgePublishedTargetSchema),
+  steps: Schema.Array(CopyRepairAcknowledgeStepKindSchema).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(1),
+  ),
+  preconditionDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+});
+
 const CopyRepairReviewMetadataSchema = Schema.Union([
   CopyRepairRestoreReviewMetadataSchema,
   CopyRepairRestoreSavedReviewMetadataSchema,
+  CopyRepairAcknowledgeReviewMetadataSchema,
 ]);
 type CopyRepairReviewMetadata = typeof CopyRepairReviewMetadataSchema.Type;
 
@@ -345,6 +442,76 @@ function repairTargetIdentityForFilesystem(
   return SkillOps.SkillOperationTargetIdentity.make(`skill:repair:v1:fs:${originalOpId}`);
 }
 
+function repairTargetIdentityForAcknowledge(
+  originalOpId: SkillOps.SkillOperationId,
+  priorRepairId: SkillOps.SkillOperationId | null,
+): SkillOps.SkillOperationTargetIdentity {
+  return SkillOps.SkillOperationTargetIdentity.make(
+    `skill:repair:v1:ack:${originalOpId}:${priorRepairId ?? "none"}`,
+  );
+}
+
+// Verified-gone acknowledge allows a deleted project row while still refusing a repointed active project.
+function composeCheckoutGoneLiveCheck(
+  sql: SqlClient.SqlClient,
+  projectId: ProjectId | null,
+  expectedWorkspaceRoot: string | null,
+  callerCheckLive?: Effect.Effect<boolean, SqlError.SqlError>,
+): Effect.Effect<boolean, SqlError.SqlError> | undefined {
+  if (projectId === null && callerCheckLive === undefined) {
+    return undefined;
+  }
+  return Effect.gen(function* () {
+    if (callerCheckLive !== undefined) {
+      const callerLive = yield* callerCheckLive;
+      if (!callerLive) {
+        return false;
+      }
+    }
+    if (projectId !== null) {
+      const [row] = yield* sql<{ readonly workspaceRoot: string }>`
+        SELECT workspace_root AS workspaceRoot
+        FROM projection_projects
+        WHERE project_id = ${projectId} AND deleted_at IS NULL
+      `;
+      if (row !== undefined && row.workspaceRoot !== expectedWorkspaceRoot) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+function serializeObservedLeafSummary(
+  summary: SkillTreeSummary | null,
+): CopyRepairObservedLeafSummary | null {
+  if (summary === null) {
+    return null;
+  }
+  return {
+    identity: serializeSkillIdentity(summary.identity),
+    digest: summary.digest,
+    descriptorDigest: summary.descriptorDigest,
+    rawFingerprint: summary.rawFingerprint,
+  };
+}
+
+function sameObservedLeafSummary(
+  left: CopyRepairObservedLeafSummary | null,
+  right: CopyRepairObservedLeafSummary | null,
+): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+  return (
+    left.identity.dev === right.identity.dev &&
+    left.identity.ino === right.identity.ino &&
+    left.digest === right.digest &&
+    left.descriptorDigest === right.descriptorDigest &&
+    left.rawFingerprint === right.rawFingerprint
+  );
+}
+
 function copyRepairPreconditionDigest(payload: unknown): string {
   return copySha256Hex(JSON.stringify(["t3-skill-copy-repair-precondition:v1", payload]));
 }
@@ -358,6 +525,26 @@ function copyRepairStepImage(
 }
 
 function copyRepairStepImages(plan: CopyRepairPersistedPlan): ReadonlyArray<CopyStepImagePair> {
+  if (plan.mode === "repair-acknowledge") {
+    const payload = {
+      step: "record-repair-ack",
+      originalOpId: plan.originalOpId,
+      priorRepairId: plan.priorRepairId,
+      finishDisposition: plan.finishDisposition,
+      placementEffect: plan.placementEffect,
+      placementId: plan.placementId,
+      boundary: plan.witness.boundaryIdentity,
+      leaf: plan.leaf,
+      observedLeafKind: plan.observedLeafKind,
+      observedLeafSummary: plan.observedLeafSummary,
+    };
+    return [
+      {
+        preimage: copyRepairStepImage(plan.mode, "preimage", payload),
+        postimage: copyRepairStepImage(plan.mode, "postimage", payload),
+      },
+    ];
+  }
   return plan.steps.map((step) => {
     if (step === "ensure-git-exclude") {
       if (plan.git.kind !== "owned" || plan.witness.git.kind !== "owned") {
@@ -436,6 +623,9 @@ function copyRepairStepImages(plan: CopyRepairPersistedPlan): ReadonlyArray<Copy
 }
 
 function isValidRepairStepSequence(plan: CopyRepairPersistedPlan): boolean {
+  if (plan.mode === "repair-acknowledge") {
+    return plan.steps.length === 1 && plan.steps[0] === "record-repair-ack";
+  }
   const startsWithExclude = plan.steps[0] === "ensure-git-exclude";
   if (startsWithExclude && (plan.git.kind !== "owned" || plan.witness.git.kind !== "owned")) {
     return false;
@@ -503,12 +693,94 @@ function matchesExpectedTreeReceipt(
   );
 }
 
+const verifyPresentAcknowledgeCheckoutState = Effect.fn(
+  "skillOperationRepair.verifyPresentAcknowledgeCheckoutState",
+)(function* (
+  deps: { readonly worker: Worker.SkillMutationWorker["Service"] },
+  target: Target.ProvedTarget,
+  plan: CopyRepairAcknowledgePersistedPlan,
+): Effect.fn.Return<
+  { readonly ok: true } | { readonly ok: false; readonly reason: string },
+  never
+> {
+  const leftoversResult = yield* Effect.result(
+    deps.worker.dispatch({ op: "listLeftovers", proof: target }),
+  );
+  if (Result.isFailure(leftoversResult) || !Array.isArray(leftoversResult.success)) {
+    return { ok: false, reason: "unreadable" };
+  }
+  const hasRemainingSlots = leftoversResult.success.some(
+    (slot) =>
+      slot.operationId === plan.originalOpId ||
+      (plan.priorRepairId !== null && slot.operationId === plan.priorRepairId),
+  );
+  if (hasRemainingSlots) {
+    return { ok: false, reason: "repair-manual-clear" };
+  }
+
+  if (plan.observedLeafKind === "absent") {
+    if (target.entry.kind !== "absent") {
+      return { ok: false, reason: "changed" };
+    }
+    const leafResult = yield* Effect.result(deps.worker.observe(target));
+    if (Result.isFailure(leafResult) || leafResult.success.kind !== "absent") {
+      return { ok: false, reason: "changed" };
+    }
+    return { ok: true };
+  }
+
+  if (plan.observedLeafKind === "wrong-case") {
+    return target.entry.kind === "present" && target.leaf !== plan.leaf
+      ? { ok: true }
+      : { ok: false, reason: "changed" };
+  }
+
+  if (plan.observedLeafKind === "non-directory") {
+    return target.entry.kind === "present" &&
+      target.leaf === plan.leaf &&
+      target.entry.type !== "Directory"
+      ? { ok: true }
+      : { ok: false, reason: "changed" };
+  }
+
+  if (
+    target.entry.kind !== "present" ||
+    target.leaf !== plan.leaf ||
+    target.entry.type !== "Directory"
+  ) {
+    return { ok: false, reason: "changed" };
+  }
+  if (plan.observedLeafSummary === null) {
+    return plan.observedLeafKind === "other-tree" ? { ok: true } : { ok: false, reason: "changed" };
+  }
+  const leafResult = yield* Effect.result(deps.worker.observe(target));
+  if (
+    Result.isFailure(leafResult) ||
+    !matchesTreeSummary(leafResult.success, plan.observedLeafSummary)
+  ) {
+    return { ok: false, reason: "changed" };
+  }
+  return { ok: true };
+});
+
 function makeCopyRepairOperationObserver(deps: {
   readonly targets: Target.SkillMutationTarget["Service"];
   readonly excludes: Excludes.GitSkillExcludes["Service"];
   readonly worker: Worker.SkillMutationWorker["Service"];
   readonly isStartup?: boolean;
 }): SkillOperationObserver {
+  const allowZeroTargets: NonNullable<SkillOperationObserver["allowZeroTargets"]> = (
+    _operation,
+    rawPlan,
+  ) => {
+    const decoded = decodeCopyRepairPersistedPlan(rawPlan);
+    return (
+      Option.isSome(decoded) &&
+      decoded.value.mode === "repair-acknowledge" &&
+      decoded.value.finishDisposition === "checkout-gone"
+    );
+  };
+
   const proveTargets: SkillOperationObserver["proveTargets"] = Effect.fn(
     "skillOperationRepair.observer.proveTargets",
   )(function* (operation, rawPlan) {
@@ -523,6 +795,19 @@ function makeCopyRepairOperationObserver(deps: {
       operation.steps.length !== plan.steps.length
     ) {
       return null;
+    }
+    if (plan.mode === "repair-acknowledge" && plan.finishDisposition === "checkout-gone") {
+      const goneResult = yield* Effect.result(
+        deps.targets.proveDestinationRecoveryOrGone(
+          plan.witness,
+          plan.originalTargetIdentity,
+          plan.leaf,
+        ),
+      );
+      if (Result.isFailure(goneResult) || goneResult.success.kind !== "verified-gone") {
+        return null;
+      }
+      return [];
     }
     const proved = yield* deps.targets.proveDestinationRecovery(
       plan.witness,
@@ -555,12 +840,59 @@ function makeCopyRepairOperationObserver(deps: {
     if (deps.isStartup === true && lastStep?.state === "done") {
       return null;
     }
+
+    const expectedImages = copyRepairStepImages(plan);
+
+    if (plan.mode === "repair-acknowledge") {
+      const ackStep = operation.steps[0]!;
+      const ackImage = expectedImages[0]!;
+      if (plan.finishDisposition === "checkout-gone") {
+        if (targets.length !== 0) {
+          return null;
+        }
+        if (ackStep.state === "pending") {
+          return [ackImage.preimage];
+        }
+        const receipt = ackStep.receipt;
+        if (
+          receipt === null ||
+          receipt.kind !== "repair-ack" ||
+          receipt.disposition !== "checkout-gone" ||
+          receipt.placementId !== plan.placementId
+        ) {
+          return null;
+        }
+        return [ackImage.postimage];
+      }
+
+      const target = targets[0];
+      if (targets.length !== 1 || target === undefined || !isProvedTarget(target)) {
+        return null;
+      }
+      const checked = yield* verifyPresentAcknowledgeCheckoutState(deps, target, plan);
+      if (!checked.ok) {
+        return null;
+      }
+      if (ackStep.state === "pending") {
+        return [ackImage.preimage];
+      }
+      const receipt = ackStep.receipt;
+      if (
+        receipt === null ||
+        receipt.kind !== "repair-ack" ||
+        receipt.disposition !== "resolved" ||
+        receipt.placementId !== plan.placementId
+      ) {
+        return null;
+      }
+      return [ackImage.postimage];
+    }
+
     const target = targets[0];
     if (targets.length !== 1 || target === undefined || !isProvedTarget(target)) {
       return null;
     }
 
-    const expectedImages = copyRepairStepImages(plan);
     const observed: Array<string | null> = [];
     let startOrdinal = 0;
 
@@ -707,12 +1039,22 @@ function makeCopyRepairOperationObserver(deps: {
   };
 
   const buildFinishDetails: NonNullable<SkillOperationObserver["buildFinishDetails"]> = (
-    _operation,
+    operation,
     status,
     _completedSteps,
     reason,
   ): Journal.SkillFinishDetails => {
-    const safeReason = status === "applied" ? "restored" : sanitizeFinishReason(reason);
+    let appliedReason: Journal.SkillRepairFinishDisposition = "restored";
+    if (status === "applied") {
+      const envelope = decodeOperationEnvelope(operation.planJson);
+      if (Option.isSome(envelope)) {
+        const decoded = decodeCopyRepairPersistedPlan(envelope.value.plan);
+        if (Option.isSome(decoded) && decoded.value.mode === "repair-acknowledge") {
+          appliedReason = decoded.value.finishDisposition;
+        }
+      }
+    }
+    const safeReason = status === "applied" ? appliedReason : sanitizeFinishReason(reason);
     return {
       version: 1,
       ...(safeReason === undefined ? {} : { reason: safeReason }),
@@ -727,6 +1069,7 @@ function makeCopyRepairOperationObserver(deps: {
   };
 
   return {
+    allowZeroTargets,
     proveTargets,
     observeSteps,
     isSafePartialPrefix,
@@ -1049,66 +1392,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
     placementState = vacancyResult.success.kind === "vacant" ? "vacant" : "occupied-row";
   }
 
-  // Locate and independently verify saved archive (if applicable).
-  let savedArchiveState: CopyRepairSavedArchiveState = "not-applicable";
-  let verifiedArchive: VerifiedSavedArchiveInfo | null = null;
-  if (originalPlan.mode !== "install-copy") {
-    const archiveSpec =
-      originalPlan.mode === "undo-remove-copy"
-        ? {
-            ownerOpId: originalPlan.undoOfOpId,
-            stepOrdinal: originalPlan.sourceArchiveStepOrdinal,
-            expectedSha256: originalPlan.sourceArchiveSha256,
-            expectedByteLength: originalPlan.sourceArchiveByteLength,
-            expectedDescriptorDigest: originalPlan.expectedArchiveDescriptorDigest,
-          }
-        : {
-            ownerOpId: originalOpId,
-            stepOrdinal: originalPlan.steps.indexOf("quarantine-copy"),
-            expectedSha256: null as LibraryContentDigest | null,
-            expectedByteLength: null as number | null,
-            expectedDescriptorDigest: originalPlan.beforeTree.descriptorDigest,
-          };
-
-    const locatedResult = yield* Effect.result(
-      deps.journal.locateUndo(archiveSpec.ownerOpId, "filesystem", "repair", {
-        forRepairOfOpId: originalOpId,
-      }),
-    );
-    if (Result.isFailure(locatedResult)) {
-      savedArchiveState = "missing";
-    } else {
-      const locator = locatedResult.success.locators[archiveSpec.stepOrdinal] ?? null;
-      if (
-        locator === null ||
-        (archiveSpec.expectedSha256 !== null && locator.sha256 !== archiveSpec.expectedSha256) ||
-        (archiveSpec.expectedByteLength !== null &&
-          locator.byteLength !== archiveSpec.expectedByteLength)
-      ) {
-        savedArchiveState = "missing";
-      } else {
-        const verifiedResult = yield* Effect.result(deps.worker.verifyArchive(locator));
-        if (
-          Result.isSuccess(verifiedResult) &&
-          verifiedResult.success.ok &&
-          verifiedResult.success.sha256 === locator.sha256 &&
-          verifiedResult.success.byteLength === locator.byteLength
-        ) {
-          savedArchiveState = "verified";
-          verifiedArchive = {
-            ownerOpId: archiveSpec.ownerOpId,
-            stepOrdinal: archiveSpec.stepOrdinal,
-            locator,
-            expectedDescriptorDigest: archiveSpec.expectedDescriptorDigest,
-          };
-        } else {
-          savedArchiveState = "unverifiable";
-        }
-      }
-    }
-  }
-
-  // Prove destination present or positively verified gone.
+  // Prove destination present or positively verified gone FIRST so verified-gone makes zero worker calls.
   const destResult = yield* Effect.result(
     deps.targets.proveRepairDestination(
       session,
@@ -1284,6 +1568,73 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
             priorRepairSlotsPresent,
           },
         };
+      }
+    }
+  }
+
+  // Locate and independently verify saved archive only when checkout is present; verified-gone makes zero worker calls.
+  let savedArchiveState: CopyRepairSavedArchiveState = "not-applicable";
+  let verifiedArchive: VerifiedSavedArchiveInfo | null = null;
+  if (checkoutState.kind === "verified-gone") {
+    if (
+      originalPlan.mode !== "install-copy" &&
+      originalPlan.mode !== "undo-remove-copy" &&
+      originalOp.reservedBytes > 0
+    ) {
+      savedArchiveState = "unverifiable";
+    }
+  } else if (checkoutState.kind === "present" && originalPlan.mode !== "install-copy") {
+    const archiveSpec =
+      originalPlan.mode === "undo-remove-copy"
+        ? {
+            ownerOpId: originalPlan.undoOfOpId,
+            stepOrdinal: originalPlan.sourceArchiveStepOrdinal,
+            expectedSha256: originalPlan.sourceArchiveSha256,
+            expectedByteLength: originalPlan.sourceArchiveByteLength,
+            expectedDescriptorDigest: originalPlan.expectedArchiveDescriptorDigest,
+          }
+        : {
+            ownerOpId: originalOpId,
+            stepOrdinal: originalPlan.steps.indexOf("quarantine-copy"),
+            expectedSha256: null as LibraryContentDigest | null,
+            expectedByteLength: null as number | null,
+            expectedDescriptorDigest: originalPlan.beforeTree.descriptorDigest,
+          };
+
+    const locatedResult = yield* Effect.result(
+      deps.journal.locateUndo(archiveSpec.ownerOpId, "filesystem", "repair", {
+        forRepairOfOpId: originalOpId,
+      }),
+    );
+    if (Result.isFailure(locatedResult)) {
+      savedArchiveState = "missing";
+    } else {
+      const locator = locatedResult.success.locators[archiveSpec.stepOrdinal] ?? null;
+      if (
+        locator === null ||
+        (archiveSpec.expectedSha256 !== null && locator.sha256 !== archiveSpec.expectedSha256) ||
+        (archiveSpec.expectedByteLength !== null &&
+          locator.byteLength !== archiveSpec.expectedByteLength)
+      ) {
+        savedArchiveState = "missing";
+      } else {
+        const verifiedResult = yield* Effect.result(deps.worker.verifyArchive(locator));
+        if (
+          Result.isSuccess(verifiedResult) &&
+          verifiedResult.success.ok &&
+          verifiedResult.success.sha256 === locator.sha256 &&
+          verifiedResult.success.byteLength === locator.byteLength
+        ) {
+          savedArchiveState = "verified";
+          verifiedArchive = {
+            ownerOpId: archiveSpec.ownerOpId,
+            stepOrdinal: archiveSpec.stepOrdinal,
+            locator,
+            expectedDescriptorDigest: archiveSpec.expectedDescriptorDigest,
+          };
+        } else {
+          savedArchiveState = "unverifiable";
+        }
       }
     }
   }
@@ -1730,11 +2081,226 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
     };
   }
 
+  // chosen.disposition === "acknowledge"
+  if (
+    (chosen.finishDisposition !== "resolved" && chosen.finishDisposition !== "checkout-gone") ||
+    chosen.placementEffect === "insert-restore-placement"
+  ) {
+    return {
+      status: "refused",
+      reason: "invalid-transition",
+      guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+      offeredDispositions: selected.offered,
+    };
+  }
+
+  const witness = inspected.originalPlan.witness;
+  const leaf = inspected.originalPlan.leaf;
+  const beforePlacement = getBeforePlacementFromPlan(inspected.originalPlan);
+  const beforeTree = getBeforeTreeFromPlan(inspected.originalPlan);
+  const priorRepairId = chosen.priorRepairId as SkillOps.SkillOperationId | null;
+  const observedLeafKind: CopyRepairAcknowledgeObservedLeafKind =
+    inspected.checkoutState.kind === "verified-gone"
+      ? "checkout-gone"
+      : inspected.checkoutState.kind === "present"
+        ? inspected.checkoutState.leaf
+        : "absent";
+  const observedLeafSummary =
+    inspected.checkoutState.kind === "present"
+      ? serializeObservedLeafSummary(inspected.observedLeafSummary)
+      : null;
+
+  let publishedTarget: CopyRepairAcknowledgePublishedTarget | null = null;
+  if (chosen.placementEffect === "delete-before-placement") {
+    if (beforePlacement === null || beforeTree === null) {
+      return {
+        status: "refused",
+        reason: "invalid-transition",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+        offeredDispositions: selected.offered,
+      };
+    }
+    const draftCheck = yield* Effect.result(
+      deps.placementStore.validateCopyPlacementDeleteDraft({
+        placementId: beforePlacement.placementId,
+        expectedRowVersion: beforePlacement.rowVersion,
+        realizationCheckoutKey: beforePlacement.realizationCheckoutKey,
+        expectedOwnedRootId: beforePlacement.ownedRootId,
+        expectedEntryIdentity: parseSkillIdentity(beforeTree.identity),
+      }),
+    );
+    if (Result.isFailure(draftCheck)) {
+      return {
+        status: "refused",
+        reason: "invalid-transition",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+        offeredDispositions: selected.offered,
+      };
+    }
+  } else if (chosen.placementEffect === "reconcile-before-placement") {
+    if (beforePlacement === null || beforeTree === null || observedLeafSummary === null) {
+      return {
+        status: "refused",
+        reason: "invalid-transition",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+        offeredDispositions: selected.offered,
+      };
+    }
+    const draftCheck = yield* Effect.result(
+      deps.placementStore.validateCopyPlacementUpdateDraft({
+        placementId: beforePlacement.placementId,
+        expectedRowVersion: beforePlacement.rowVersion,
+        realizationCheckoutKey: beforePlacement.realizationCheckoutKey,
+        expectedOwnedRootId: beforePlacement.ownedRootId,
+        expectedEntryIdentity: parseSkillIdentity(beforeTree.identity),
+        packageId: beforePlacement.packageId,
+        revisionId: beforePlacement.revisionId,
+        componentId: beforePlacement.componentId,
+      }),
+    );
+    if (Result.isFailure(draftCheck)) {
+      return {
+        status: "refused",
+        reason: "invalid-transition",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+        offeredDispositions: selected.offered,
+      };
+    }
+  } else if (chosen.placementEffect === "reconcile-published-placement") {
+    if (beforePlacement === null || beforeTree === null || observedLeafSummary === null) {
+      return {
+        status: "refused",
+        reason: "invalid-transition",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+        offeredDispositions: selected.offered,
+      };
+    }
+    if (inspected.originalPlan.mode === "update-copy") {
+      publishedTarget = {
+        packageId: inspected.originalPlan.packageId,
+        revisionId: inspected.originalPlan.revisionId,
+        componentId: inspected.originalPlan.componentId,
+        installedFingerprint: observedLeafSummary.rawFingerprint,
+      };
+    } else if (inspected.originalPlan.mode === "undo-update-copy") {
+      publishedTarget = {
+        packageId: inspected.originalPlan.restorePlacement.packageId,
+        revisionId: inspected.originalPlan.restorePlacement.revisionId,
+        componentId: inspected.originalPlan.restorePlacement.componentId,
+        installedFingerprint: inspected.originalPlan.restorePlacement.installedFingerprint,
+      };
+    } else {
+      return {
+        status: "refused",
+        reason: "invalid-transition",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+        offeredDispositions: selected.offered,
+      };
+    }
+    const draftCheck = yield* Effect.result(
+      deps.placementStore.validateCopyPlacementUpdateDraft({
+        placementId: beforePlacement.placementId,
+        expectedRowVersion: beforePlacement.rowVersion,
+        realizationCheckoutKey: beforePlacement.realizationCheckoutKey,
+        expectedOwnedRootId: beforePlacement.ownedRootId,
+        expectedEntryIdentity: parseSkillIdentity(beforeTree.identity),
+        packageId: publishedTarget.packageId,
+        revisionId: publishedTarget.revisionId,
+        componentId: publishedTarget.componentId,
+      }),
+    );
+    if (Result.isFailure(draftCheck)) {
+      return {
+        status: "refused",
+        reason: "invalid-transition",
+        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["invalid-transition"],
+        offeredDispositions: selected.offered,
+      };
+    }
+  }
+
+  const placementId = beforePlacement?.placementId ?? null;
+  const steps: ReadonlyArray<CopyRepairAcknowledgeStepKind> = ["record-repair-ack"];
+  const targetIdentity = repairTargetIdentityForAcknowledge(input.opId, priorRepairId);
+  const preconditionDigest = copyRepairPreconditionDigest({
+    mode: "repair-acknowledge",
+    originalOpId: input.opId,
+    priorRepairId,
+    originalTargetIdentity: inspected.originalOp.targetIdentity,
+    finishDisposition: chosen.finishDisposition,
+    placementEffect: chosen.placementEffect,
+    placementId,
+    witness,
+    leaf,
+    observedLeafKind,
+    observedLeafSummary,
+    beforePlacement,
+    beforeTree,
+    publishedTarget,
+    steps,
+  });
+
+  const metadata: CopyRepairReviewMetadata = {
+    repairReviewVersion: 1,
+    mode: "repair-acknowledge",
+    originalOpId: input.opId,
+    priorRepairId,
+    originalTargetIdentity: inspected.originalOp.targetIdentity,
+    finishDisposition: chosen.finishDisposition,
+    placementEffect: chosen.placementEffect,
+    placementId,
+    witness,
+    leaf,
+    observedLeafKind,
+    observedLeafSummary,
+    beforePlacement,
+    beforeTree,
+    publishedTarget,
+    steps,
+    preconditionDigest,
+  };
+
+  const issuedResult = yield* Effect.result(
+    deps.reviews.issue({
+      environmentId: input.environmentId,
+      sessionId: input.session.sessionId,
+      authority: input.session.authority,
+      scopes: input.session.scopes,
+      operationClass: "filesystem",
+      action: "repair-copy",
+      evidence: {
+        targetIdentity,
+        version: preconditionDigest,
+        metadata,
+      },
+    }),
+  );
+  if (Result.isFailure(issuedResult)) {
+    return {
+      status: "refused",
+      reason: issuedResult.failure.reason,
+      guidance: "Could not issue a review token for Copy repair.",
+      offeredDispositions: selected.offered,
+    };
+  }
+
   return {
-    status: "refused",
-    reason: "invalid-transition",
-    guidance: "This Copy repair disposition is not yet wired.",
+    status: "ready",
+    reviewId: issuedResult.success.reviewId,
+    expiresAt: issuedResult.success.expiresAt,
+    originalOpId: input.opId,
+    priorRepairId,
+    disposition: "acknowledge",
+    finishDisposition: chosen.finishDisposition,
+    targetIdentity,
+    projectId: witness.projectId,
+    checkoutKey: witness.checkoutKey,
+    leaf,
+    steps,
+    gitEffect: { kind: "none", reason: "not-applicable" },
+    disclosures: chosen.disclosures,
     offeredDispositions: selected.offered,
+    preconditionDigest,
   };
 });
 
@@ -1758,7 +2324,10 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
         return yield* toRepairExecutorError("review-invalid");
       }
       const meta = decodedMeta.value;
-      const expectedTargetIdentity = repairTargetIdentityForFilesystem(meta.originalOpId);
+      const expectedTargetIdentity =
+        meta.mode === "repair-acknowledge"
+          ? repairTargetIdentityForAcknowledge(meta.originalOpId, meta.priorRepairId)
+          : repairTargetIdentityForFilesystem(meta.originalOpId);
       if (
         claimedReview.evidence.targetIdentity !== expectedTargetIdentity ||
         claimedReview.evidence.version !== meta.preconditionDigest
@@ -1777,6 +2346,360 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
         return yield* toRepairExecutorError("changed", undefined, inspectedResult.failure.guidance);
       }
       const { inspected } = inspectedResult;
+
+      if (meta.mode === "repair-acknowledge") {
+        const selected = selectDispositionFromDecision(inspected.decision, "acknowledge");
+        if (
+          !selected.ok ||
+          selected.plan.finishDisposition !== meta.finishDisposition ||
+          (selected.plan.priorRepairId ?? null) !== meta.priorRepairId ||
+          selected.plan.placementEffect !== meta.placementEffect ||
+          !sameSkillCheckoutWitness(inspected.originalPlan.witness, meta.witness) ||
+          inspected.originalPlan.leaf !== meta.leaf ||
+          inspected.originalOp.targetIdentity !== meta.originalTargetIdentity
+        ) {
+          return yield* toRepairExecutorError(
+            "changed",
+            undefined,
+            COPY_REPAIR_REFUSAL_GUIDANCE.changed,
+          );
+        }
+
+        if (meta.finishDisposition === "checkout-gone") {
+          if (
+            inspected.checkoutState.kind !== "verified-gone" ||
+            inspected.destinationProof?.kind !== "verified-gone"
+          ) {
+            return yield* toRepairExecutorError(
+              "changed",
+              undefined,
+              COPY_REPAIR_REFUSAL_GUIDANCE.changed,
+            );
+          }
+        } else {
+          if (
+            inspected.checkoutState.kind !== "present" ||
+            inspected.destinationProof?.kind !== "present" ||
+            inspected.checkoutState.leaf !== meta.observedLeafKind ||
+            !sameObservedLeafSummary(
+              serializeObservedLeafSummary(inspected.observedLeafSummary),
+              meta.observedLeafSummary,
+            )
+          ) {
+            return yield* toRepairExecutorError(
+              "changed",
+              undefined,
+              COPY_REPAIR_REFUSAL_GUIDANCE.changed,
+            );
+          }
+        }
+
+        const scopeKind = meta.witness.scope === "environment" ? "environment" : "project";
+        const ownedRootId = skillPhysicalRootKey({
+          boundaryIdentity: parseSkillIdentity(meta.witness.boundaryIdentity),
+          rootFamily: "neutral",
+        });
+        const leafKey = skillLeafKey(meta.leaf);
+
+        let validatedDeleteDraft: Effect.Success<
+          ReturnType<SkillPlacementStore["Service"]["validateCopyPlacementDeleteDraft"]>
+        > | null = null;
+        let validatedUpdateDraft: Effect.Success<
+          ReturnType<SkillPlacementStore["Service"]["validateCopyPlacementUpdateDraft"]>
+        > | null = null;
+
+        if (meta.placementEffect === "delete-before-placement") {
+          if (meta.beforePlacement === null || meta.beforeTree === null) {
+            return yield* toRepairExecutorError("invalid-plan");
+          }
+          validatedDeleteDraft = yield* deps.placementStore
+            .validateCopyPlacementDeleteDraft({
+              placementId: meta.beforePlacement.placementId,
+              expectedRowVersion: meta.beforePlacement.rowVersion,
+              realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
+              expectedOwnedRootId: meta.beforePlacement.ownedRootId,
+              expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
+            })
+            .pipe(Effect.mapError((error) => toRepairExecutorError("invalid-plan", error)));
+        } else if (meta.placementEffect === "reconcile-before-placement") {
+          if (
+            meta.beforePlacement === null ||
+            meta.beforeTree === null ||
+            meta.observedLeafSummary === null
+          ) {
+            return yield* toRepairExecutorError("invalid-plan");
+          }
+          validatedUpdateDraft = yield* deps.placementStore
+            .validateCopyPlacementUpdateDraft({
+              placementId: meta.beforePlacement.placementId,
+              expectedRowVersion: meta.beforePlacement.rowVersion,
+              realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
+              expectedOwnedRootId: meta.beforePlacement.ownedRootId,
+              expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
+              packageId: meta.beforePlacement.packageId,
+              revisionId: meta.beforePlacement.revisionId,
+              componentId: meta.beforePlacement.componentId,
+            })
+            .pipe(Effect.mapError((error) => toRepairExecutorError("invalid-plan", error)));
+        } else if (meta.placementEffect === "reconcile-published-placement") {
+          if (
+            meta.beforePlacement === null ||
+            meta.beforeTree === null ||
+            meta.publishedTarget === null ||
+            meta.observedLeafSummary === null
+          ) {
+            return yield* toRepairExecutorError("invalid-plan");
+          }
+          validatedUpdateDraft = yield* deps.placementStore
+            .validateCopyPlacementUpdateDraft({
+              placementId: meta.beforePlacement.placementId,
+              expectedRowVersion: meta.beforePlacement.rowVersion,
+              realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
+              expectedOwnedRootId: meta.beforePlacement.ownedRootId,
+              expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
+              packageId: meta.publishedTarget.packageId,
+              revisionId: meta.publishedTarget.revisionId,
+              componentId: meta.publishedTarget.componentId,
+            })
+            .pipe(Effect.mapError((error) => toRepairExecutorError("invalid-plan", error)));
+        } else {
+          const vacancy = yield* deps.placementStore
+            .checkFreshCopySlotVacant({
+              scopeKind,
+              projectId: meta.witness.projectId,
+              checkoutKey: meta.witness.checkoutKey,
+              rootKind: ".agents/skills",
+              ownedRootId,
+              leafKey,
+              ...(inspected.originalPlan.mode === "undo-remove-copy"
+                ? { placementId: inspected.originalPlan.restorePlacement.placementId }
+                : {}),
+            })
+            .pipe(Effect.mapError((error) => toRepairExecutorError("storage-error", error)));
+          if (vacancy.kind !== "vacant") {
+            return yield* toRepairExecutorError("target-conflict");
+          }
+        }
+
+        const persistedPlan: CopyRepairAcknowledgePersistedPlan = {
+          repairVersion: 1,
+          mode: "repair-acknowledge",
+          originalOpId: meta.originalOpId,
+          priorRepairId: meta.priorRepairId,
+          originalTargetIdentity: meta.originalTargetIdentity,
+          finishDisposition: meta.finishDisposition,
+          placementEffect: meta.placementEffect,
+          placementId: meta.placementId,
+          witness: meta.witness,
+          leaf: meta.leaf,
+          observedLeafKind: meta.observedLeafKind,
+          observedLeafSummary: meta.observedLeafSummary,
+          beforePlacement: meta.beforePlacement,
+          beforeTree: meta.beforeTree,
+          publishedTarget: meta.publishedTarget,
+          steps: meta.steps,
+        };
+        const stepImages = copyRepairStepImages(persistedPlan);
+        const ackImage = stepImages[0]!;
+        const steps: ReadonlyArray<Executor.SkillOperationStep> = [
+          {
+            preimage: ackImage.preimage,
+            postimage: ackImage.postimage,
+            undo: null,
+            run: Effect.fn("skillOperationRepair.recordRepairAck")(function* () {
+              if (meta.finishDisposition === "checkout-gone") {
+                const goneResult = yield* Effect.result(
+                  deps.targets.proveDestinationRecoveryOrGone(
+                    meta.witness,
+                    meta.originalTargetIdentity,
+                    meta.leaf,
+                  ),
+                );
+                if (Result.isFailure(goneResult) || goneResult.success.kind !== "verified-gone") {
+                  return { kind: "conflict" as const, reason: "changed" };
+                }
+                return {
+                  kind: "done" as const,
+                  receipt: {
+                    version: 1 as const,
+                    kind: "repair-ack" as const,
+                    disposition: "checkout-gone" as const,
+                    placementId: meta.placementId,
+                  },
+                };
+              }
+
+              const freshProofResult = yield* Effect.result(
+                deps.targets.proveDestinationRecovery(
+                  meta.witness,
+                  meta.originalTargetIdentity,
+                  meta.leaf,
+                ),
+              );
+              if (Result.isFailure(freshProofResult)) {
+                return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
+              }
+              const freshProof = freshProofResult.success;
+              if (!hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)) {
+                return { kind: "conflict" as const, reason: "alternate-parent" };
+              }
+              const checked = yield* verifyPresentAcknowledgeCheckoutState(
+                deps,
+                freshProof,
+                persistedPlan,
+              );
+              if (!checked.ok) {
+                return { kind: "conflict" as const, reason: checked.reason };
+              }
+              return {
+                kind: "done" as const,
+                receipt: {
+                  version: 1 as const,
+                  kind: "repair-ack" as const,
+                  disposition: "resolved" as const,
+                  placementId: meta.placementId,
+                },
+              };
+            }),
+          },
+        ];
+
+        const claims = buildSkillRootClaims({
+          scope: meta.witness.scope,
+          projectId: meta.witness.projectId,
+          checkoutKey: meta.witness.checkoutKey,
+          boundaryIdentity: parseSkillIdentity(meta.witness.boundaryIdentity),
+          rootFamilies: ["neutral"],
+          leafKey,
+        });
+
+        const checkLive =
+          meta.finishDisposition === "checkout-gone"
+            ? composeCheckoutGoneLiveCheck(
+                deps.sql,
+                meta.witness.projectId,
+                meta.witness.workspaceRoot,
+                input.checkLive,
+              )
+            : composeProjectLiveCheck(
+                deps.sql,
+                meta.witness.projectId,
+                meta.witness.workspaceRoot,
+                input.checkLive,
+              );
+
+        return {
+          kind: inspected.originalOp.kind,
+          targetIdentity: expectedTargetIdentity,
+          preconditionDigest: meta.preconditionDigest,
+          operationClasses: ["filesystem"],
+          projectId: meta.witness.projectId,
+          claims,
+          related: {
+            opId: meta.originalOpId,
+            purpose: "repair",
+            mode: "acknowledge",
+            ...(meta.priorRepairId === null ? {} : { priorRepairId: meta.priorRepairId }),
+          },
+          repairFinishDisposition: meta.finishDisposition,
+          plan: persistedPlan,
+          steps,
+          ...(checkLive === undefined ? {} : { checkLive }),
+          observer: makeCopyRepairOperationObserver(deps),
+          commitApplied: (opId) => {
+            if (meta.placementEffect === "delete-before-placement") {
+              if (validatedDeleteDraft === null) {
+                return Effect.fail(
+                  new SkillOperationSettlementError({ reason: "invalid-settlement" }),
+                );
+              }
+              return deps.placementStore.deleteCopyPlacementCas(validatedDeleteDraft).pipe(
+                Effect.asVoid,
+                Effect.catchTags({
+                  SkillPlacementStoreError: (error) =>
+                    Effect.fail(mapPlacementSettlementFailure(error)),
+                }),
+              );
+            }
+            if (meta.placementEffect === "reconcile-before-placement") {
+              if (
+                validatedUpdateDraft === null ||
+                meta.beforePlacement === null ||
+                meta.observedLeafSummary === null
+              ) {
+                return Effect.fail(
+                  new SkillOperationSettlementError({ reason: "invalid-settlement" }),
+                );
+              }
+              return deps.placementStore
+                .updateCopyPlacementCas(validatedUpdateDraft, {
+                  installedFingerprint: meta.beforePlacement.installedFingerprint,
+                  treeFingerprint: meta.observedLeafSummary.digest,
+                  entryIdentity: parseSkillIdentity(meta.observedLeafSummary.identity),
+                  lastOperationId: opId,
+                })
+                .pipe(
+                  Effect.asVoid,
+                  Effect.catchTags({
+                    SkillPlacementStoreError: (error) =>
+                      Effect.fail(mapPlacementSettlementFailure(error)),
+                  }),
+                );
+            }
+            if (meta.placementEffect === "reconcile-published-placement") {
+              if (
+                validatedUpdateDraft === null ||
+                meta.publishedTarget === null ||
+                meta.observedLeafSummary === null
+              ) {
+                return Effect.fail(
+                  new SkillOperationSettlementError({ reason: "invalid-settlement" }),
+                );
+              }
+              return deps.placementStore
+                .updateCopyPlacementCas(validatedUpdateDraft, {
+                  installedFingerprint: meta.publishedTarget.installedFingerprint,
+                  treeFingerprint: meta.observedLeafSummary.digest,
+                  entryIdentity: parseSkillIdentity(meta.observedLeafSummary.identity),
+                  lastOperationId: opId,
+                })
+                .pipe(
+                  Effect.asVoid,
+                  Effect.catchTags({
+                    SkillPlacementStoreError: (error) =>
+                      Effect.fail(mapPlacementSettlementFailure(error)),
+                  }),
+                );
+            }
+            // placementEffect === "none": ensure no concurrent placement row appeared in the slot.
+            return deps.placementStore
+              .checkFreshCopySlotVacant({
+                scopeKind,
+                projectId: meta.witness.projectId,
+                checkoutKey: meta.witness.checkoutKey,
+                rootKind: ".agents/skills",
+                ownedRootId,
+                leafKey,
+                ...(inspected.originalPlan.mode === "undo-remove-copy"
+                  ? { placementId: inspected.originalPlan.restorePlacement.placementId }
+                  : {}),
+              })
+              .pipe(
+                Effect.flatMap((vacancy) =>
+                  vacancy.kind === "vacant"
+                    ? Effect.void
+                    : Effect.fail(
+                        new SkillOperationSettlementError({ reason: "placement-conflict" }),
+                      ),
+                ),
+                Effect.catchTags({
+                  SkillPlacementStoreError: (error) =>
+                    Effect.fail(mapPlacementSettlementFailure(error)),
+                }),
+              );
+          },
+        } satisfies Executor.SkillOperationSealedPlan;
+      }
 
       if (meta.mode === "repair-restore") {
         const selected = selectDispositionFromDecision(inspected.decision, "restore");
