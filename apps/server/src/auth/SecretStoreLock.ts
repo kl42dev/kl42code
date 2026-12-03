@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
-import { resolveStateDirectory } from "./secretStoreLayout.ts";
+import { resolveStateDirectory } from "./secretStoreQuickProbe.ts";
 
 export const SECRET_STORE_LOCK_FILENAME = "secret-store.lock";
 export const SECRET_STORE_LOCK_TEMP_PATTERN =

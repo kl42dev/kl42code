@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as NodePath from "node:path";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import { BUILD_MIGRATION_HEAD, recordedMigrations } from "../persistence/databaseMigrationHead.ts";
 import { skippedV2Migrations } from "../persistence/Migrations.ts";
@@ -35,7 +36,6 @@ import {
   acquireLiveServiceLayout,
   findBlockingServiceUpdateFence,
   physicalServiceDatabaseDirectory,
-  readServiceLayout,
   serviceLayoutMessage,
 } from "./serviceLayoutAdmission.ts";
 import {
@@ -54,6 +54,14 @@ const layoutRefusal = (
     "path" in admission ? admission.path : undefined,
     "launcherBaseDir" in admission ? hostShellWord(platform, admission.launcherBaseDir) : undefined,
   );
+
+export function servicePreflightLayoutBlocker(stateDir: string, allowOwnedCleanup: boolean) {
+  const { status } = classifySecretStoreLayout(stateDir);
+  if (status === "legacy" || status === "v2") return undefined;
+  if (allowOwnedCleanup && (status === "legacy_cleanup" || status === "v2_cleanup"))
+    return undefined;
+  return status;
+}
 
 export function runServicePreflight(input: {
   readonly databasePath: string;
@@ -107,24 +115,15 @@ export function runServicePreflight(input: {
         : serviceLayoutMessage("database-target-unproved"),
     );
   }
-  const layout = readServiceLayout(stateDir);
-  const cleanup = layout === "legacy_cleanup" || layout === "v2_cleanup";
-  if (
-    layout !== "legacy" &&
-    layout !== "v2" &&
-    !(cleanup && input.allowOwnedCleanup && input.updateId === undefined)
-  ) {
-    return { status: "blocked", version, reason: serviceLayoutMessage(layout) };
-  }
+  const blocker = servicePreflightLayoutBlocker(
+    stateDir,
+    input.allowOwnedCleanup === true && input.updateId === undefined,
+  );
+  if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker));
 
   const admission =
     input.updateId === undefined
-      ? acquireLiveServiceLayout(
-          stateDir,
-          input.databasePath,
-          undefined,
-          input.allowOwnedCleanup ? "owned-start" : "stable",
-        )
+      ? acquireLiveServiceLayout(stateDir, input.databasePath, undefined, "current")
       : undefined;
   if (admission?.ok === false) {
     return blocked(layoutRefusal(admission, platform));
@@ -193,12 +192,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
       new PinnedRuntimePreflightBlockedError({ version: input.targetVersion, reason });
     const admission = yield* Effect.acquireRelease(
       Effect.sync(() =>
-        acquireLiveServiceLayout(
-          input.stateDir,
-          input.databasePath,
-          undefined,
-          input.allowOwnedCleanup ? "owned-start" : "stable",
-        ),
+        acquireLiveServiceLayout(input.stateDir, input.databasePath, undefined, "current"),
       ),
       (admission) =>
         Effect.sync(() => {
@@ -206,6 +200,8 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         }),
     );
     if (!admission.ok) return yield* blocked(layoutRefusal(admission, platform));
+    const blocker = servicePreflightLayoutBlocker(input.stateDir, input.allowOwnedCleanup === true);
+    if (blocker !== undefined) return yield* blocked(serviceLayoutMessage(blocker));
     const stateDir = yield* Effect.try({
       try: () => physicalServiceDatabaseDirectory(input.stateDir, input.databasePath),
       catch: () => blocked(serviceLayoutMessage("database-target-unproved")),
@@ -241,7 +237,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     if (capabilities.status === "ready") {
       const guard = yield* run(LAUNCHER_GUARD_ARGS, SERVICE_CAPABILITIES_TIMEOUT_MS);
       const witness = readLauncherGuard(guard);
-      if (witness?.path !== executable.path || (admission.cleanup && witness.version !== 2)) {
+      if (witness?.path !== executable.path || (admission.version === 2 && witness.version !== 2)) {
         return yield* blocked(
           "The target runtime did not answer the capability probe from its own executable.",
         );
@@ -257,7 +253,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         stateDir,
         launcherProtocol,
         supportsStateDir: capabilities.status === "ready",
-        allowOwnedCleanup: admission.cleanup,
+        allowOwnedCleanup: input.allowOwnedCleanup === true,
       }),
       SERVICE_PREFLIGHT_TIMEOUT_MS,
     );

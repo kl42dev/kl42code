@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Exercises the standalone bootstrap in an installed layout.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
@@ -7,6 +8,7 @@ import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { build } from "vite-plus/pack";
@@ -15,7 +17,14 @@ import {
   isExternalCliDependency,
   shouldBundleCliDependency,
 } from "../../../scripts/lib/cli-external-packages.ts";
-import { buildSanitizedChildEnv } from "./auth/secretStoreIsolation.testkit.ts";
+import { acquireLayoutLocks } from "./auth/SecretStoreLock.ts";
+import { runSecretStoreTransition } from "./auth/SecretStoreMigration.ts";
+import {
+  acquireIsolatedHomeFixture,
+  buildSanitizedChildEnv,
+} from "./auth/secretStoreIsolation.testkit.ts";
+import { makeWsServiceLauncher } from "./cloud/wsServiceLauncher.ts";
+import { writeServiceState } from "./serviceLauncher.ts";
 
 const collect = <E>(stream: Stream.Stream<Uint8Array, E>) =>
   stream.pipe(
@@ -198,5 +207,137 @@ export function runCliCommand() {
         stderr: `Service state is missing at ${statePath}. ${recovery}\n`,
         exitCode: 1,
       });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
+  "starts a sealed home from the packed stable launcher without a native dependency",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const fixture = yield* acquireIsolatedHomeFixture("t3-packed-sealed-", {
+        createStateDir: true,
+      });
+      const { baseDir, stateDir, fixtureRoot } = fixture;
+      yield* Effect.promise(async () => {
+        const lease = acquireLayoutLocks(stateDir, [], {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        try {
+          await runSecretStoreTransition({ baseDir, stateDir, command: "upgrade", lease });
+        } finally {
+          lease.release();
+        }
+      });
+      const version = "1.1.0";
+      const runtimeDir = path.join(baseDir, "runtime", "versions", version);
+      const executable = path.join(runtimeDir, "t3");
+      const packDir = path.join(fixtureRoot, "pack");
+      const asset = path.join(fixtureRoot, "binMain.mjs");
+      yield* fs.makeDirectory(runtimeDir, { recursive: true });
+      yield* fs.writeFileString(
+        asset,
+        `import { createRequire } from "node:module";
+export function runCliCommand() {
+  if (process.argv.includes("__service-preflight")) {
+    console.log(JSON.stringify({ status: "ready", launcherProtocol: 3, version: "1.1.0" }));
+    return;
+  }
+  createRequire(import.meta.url)("ffi-" + "rs");
+  console.log("packed sealed runtime ready");
+  process.exitCode = 79;
+  process.send({ type: "secret-store-maintenance", reason: "record_corrupt" }, () => process.disconnect());
+}
+`,
+      );
+      yield* Effect.promise(() =>
+        build({
+          config: false,
+          entry: [path.join(import.meta.dirname, "bin.ts")],
+          outDir: packDir,
+          logLevel: "error",
+          deps: {
+            alwaysBundle: shouldBundleCliDependency,
+            neverBundle: (id) => id === "./binMain.ts" || isExternalCliDependency(id),
+            onlyBundle: false,
+          },
+          outputOptions: { codeSplitting: false },
+          exe: {
+            fileName: "t3",
+            outDir: runtimeDir,
+            seaConfig: {
+              useCodeCache: false,
+              execArgv: ["--require-module"],
+              assets: { "binMain.mjs": asset },
+            },
+          },
+        }),
+      );
+      const require = NodeModule.createRequire(import.meta.url);
+      const ffiManifest = require.resolve("ffi-rs/package.json");
+      const nativePackage = `@yuuang/ffi-rs-darwin-${yield* HostProcess.Architecture}`;
+      const nativeManifest = NodeModule.createRequire(ffiManifest).resolve(
+        `${nativePackage}/package.json`,
+      );
+      yield* fs.makeDirectory(path.join(runtimeDir, "node_modules/@yuuang"), { recursive: true });
+      yield* fs.copy(path.dirname(ffiManifest), path.join(runtimeDir, "node_modules/ffi-rs"));
+      yield* fs.copy(
+        path.dirname(nativeManifest),
+        path.join(runtimeDir, "node_modules", nativePackage),
+      );
+      yield* fs.writeFileString(path.join(runtimeDir, ".install-complete"), version);
+      yield* Effect.promise(() =>
+        writeServiceState(path.join(baseDir, "runtime", "service-state.json"), {
+          protocol: 3,
+          activeVersion: version,
+        }),
+      );
+      const launcher = makeWsServiceLauncher({
+        fs,
+        path,
+        platform: "darwin",
+        baseDir,
+        cliVersion: version,
+        runtimeEntryPath: executable,
+      });
+      yield* launcher.install((file, contents) => fs.writeFileString(file, contents));
+      assert.deepEqual((yield* fs.readDirectory(path.dirname(launcher.entryPath!))).toSorted(), [
+        "t3",
+        "version",
+      ]);
+      const { child, closed } = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const child = NodeChildProcess.spawn(
+            launcher.entryPath!,
+            ["__service-launcher", "--base-dir", baseDir],
+            { cwd: fixtureRoot, env: fixture.childEnv(), stdio: ["ignore", "pipe", "pipe"] },
+          );
+          const closed = new Promise<string>((resolve) => {
+            let output = "";
+            child.on("error", (error) => (output += error.message));
+            child.stdout.on("data", (chunk) => (output += String(chunk)));
+            child.stderr.on("data", (chunk) => {
+              output += String(chunk);
+              if (output.includes("Parking without changing the database")) child.kill("SIGTERM");
+            });
+            child.on("close", () => resolve(output));
+          });
+          return { child, closed };
+        }),
+        ({ child, closed }) =>
+          Effect.promise(async () => {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+            await closed;
+          }),
+      );
+      const output = yield* Effect.promise(() => closed);
+      assert.isNotNull(child.pid);
+      assert.include(output, "packed sealed runtime ready");
+      const packed = yield* fs.readFile(launcher.entryPath!);
+      assert.isFalse(Buffer.from(packed).includes("ffi-rs"), "packed launcher includes ffi-rs");
+      assert.include(output, "parked for maintenance (record_corrupt)");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

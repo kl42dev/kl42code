@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { acquireLayoutLocks, SecretStoreLockError } from "../auth/SecretStoreLock.ts";
-import { classifySecretStoreLayout, resolveStateDirectory } from "../auth/secretStoreLayout.ts";
+import { probeUntouchedSecretStore, resolveStateDirectory } from "../auth/secretStoreQuickProbe.ts";
 import {
   readServiceUpdateFence,
   resolveDatabasePath,
@@ -36,10 +36,18 @@ export function findBlockingServiceUpdateFence(
 }
 
 export function readServiceLayout(stateDir: string) {
-  return classifySecretStoreLayout(stateDir).status;
+  const quick = probeUntouchedSecretStore(stateDir);
+  return quick === "legacy" || quick === "absent" ? "legacy" : "unproved";
 }
 
-type ServiceLayoutUse = "legacy" | "stable" | "owned-start";
+type ServiceLayoutUse = "legacy" | "current";
+
+function serviceLayoutVersion(stateDir: string, directories: ReadonlyArray<string>) {
+  return readServiceLayout(stateDir) === "legacy" &&
+    directories.every((directory) => readServiceLayout(directory) === "legacy")
+    ? 1
+    : 2;
+}
 
 export function acquireServiceLayout(
   stateDir: string,
@@ -47,53 +55,25 @@ export function acquireServiceLayout(
   mode: "shared" | "exclusive",
   use: ServiceLayoutUse = "legacy",
 ) {
-  const classify = (dirs: ReadonlyArray<string>) => {
-    let version = 1;
-    let cleanup = false;
-    for (const directory of dirs) {
-      const status = readServiceLayout(directory);
-      if (status === "legacy") continue;
-      if (status === "v2" && use !== "legacy") {
-        version = 2;
-        continue;
-      }
-      if (
-        (status === "legacy_cleanup" || status === "v2_cleanup") &&
-        use === "owned-start" &&
-        readServiceLayout(stateDir) === status &&
-        dirs.length === 1
-      ) {
-        version = 2;
-        cleanup = true;
-        continue;
-      }
-      return { ok: false, reason: status } as const;
-    }
-    return { ok: true, version, cleanup } as const;
-  };
-  const initial = classify(directories);
-  if (!initial.ok) return initial;
+  if (use === "legacy" && serviceLayoutVersion(stateDir, directories) !== 1)
+    return { ok: false, reason: "secret-store-maintenance" } as const;
   try {
     const lease = acquireLayoutLocks(stateDir, directories, {
       mode,
       busyTimeoutMs: 0,
       createIfMissing: true,
     });
-    const checked = classify(lease.directories);
-    if (!checked.ok) {
+    const version = serviceLayoutVersion(stateDir, lease.directories);
+    if (use === "legacy" && version !== 1) {
       lease.release();
-      return checked;
+      return { ok: false, reason: "secret-store-maintenance" } as const;
     }
     return {
-      ...checked,
+      ok: true,
+      version,
       assertHeld: () => {
         lease.assertHeld();
-        const current = classify(lease.directories);
-        if (
-          !current.ok ||
-          current.version !== checked.version ||
-          current.cleanup !== checked.cleanup
-        ) {
+        if (serviceLayoutVersion(stateDir, lease.directories) !== version) {
           throw new Error("The secret-store layout changed during service admission.");
         }
       },
@@ -158,17 +138,16 @@ export function acquireLiveServiceLayout(
     const resolved = resolveStateDirectory(stateDir);
     const databaseDirectory = resolveDatabaseDirectory();
     if (resolved.status === "absent" && databaseDirectory === undefined) {
-      const status = readServiceLayout(stateDir);
-      const cleanup = status === "legacy_cleanup" && use === "owned-start";
-      if (status !== "legacy" && !cleanup) return { ok: false, reason: status } as const;
+      const version = serviceLayoutVersion(stateDir, []);
+      if (version === 2 && use === "legacy")
+        return { ok: false, reason: "secret-store-maintenance" } as const;
       return {
         ok: true,
-        version: cleanup ? 2 : 1,
-        cleanup,
+        version,
         assertHeld: () => {
           if (
             resolveStateDirectory(stateDir).status !== "absent" ||
-            readServiceLayout(stateDir) !== status
+            serviceLayoutVersion(stateDir, []) !== version
           ) {
             throw new Error(
               "The T3 state directory or secret-store layout changed during preflight.",

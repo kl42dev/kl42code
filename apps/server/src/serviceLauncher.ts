@@ -135,6 +135,7 @@ interface ManagedChild {
   readonly version: string;
   role: ChildRole;
   readonly process: NodeChildProcess.ChildProcess;
+  maintenanceReason?: string;
 }
 
 const runtimePaths = (baseDir: string, version: string) => {
@@ -992,7 +993,7 @@ async function admitServiceDatabase(
   try {
     for (const directory of directories) {
       const status = readServiceLayout(directory);
-      if (status !== "legacy") return refuse(status);
+      if (status !== "legacy") return refuse("secret-store-maintenance");
     }
     if (mode === "exclusive") {
       for (const directory of directories) {
@@ -1392,7 +1393,6 @@ export class Launcher {
     stateDir: string,
     updateId?: string,
     storeVersion = 1,
-    allowOwnedCleanup = false,
   ): Promise<RuntimeProof> {
     const paths = runtimePaths(this.#baseDir, version);
     const { entryPath } = paths;
@@ -1431,9 +1431,17 @@ export class Launcher {
           signal,
         );
         const witness = readLauncherGuard(guard);
-        if (witness?.path !== identity.path || (allowOwnedCleanup && witness.version !== 2)) {
+        if (witness?.path !== identity.path || (storeVersion === 2 && witness.version !== 2)) {
           return { status: "blocked" };
         }
+      }
+      const stillInstalled = async () =>
+        readSmallServiceFile(paths.sentinelPath, 1024)?.trim() === version &&
+        (await serviceExecutableMatches(entryPath, identity));
+      if (storeVersion === 2) {
+        return (await stillInstalled())
+          ? { status: "ready", stillInstalled }
+          : { status: "blocked" };
       }
       const result = await runServiceArtifactProbe(
         artifact,
@@ -1442,15 +1450,11 @@ export class Launcher {
           stateDir,
           launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
           supportsStateDir: capabilities.status === "ready",
-          allowOwnedCleanup,
         }),
         SERVICE_PREFLIGHT_TIMEOUT_MS,
         signal,
         updateId !== undefined,
       );
-      const stillInstalled = async () =>
-        readSmallServiceFile(paths.sentinelPath, 1024)?.trim() === version &&
-        (await serviceExecutableMatches(entryPath, identity));
       if (
         readServicePreflightResult(result, SERVICE_LAUNCHER_PROTOCOL, version)?.status !==
           "ready" ||
@@ -1532,7 +1536,8 @@ export class Launcher {
         layout !== "legacy" ||
         (phase !== "operator-abandon" && this.#servingLock === undefined)
       ) {
-        const reason = layout !== "legacy" ? layout : "service-serving-unproved";
+        const reason =
+          layout !== "legacy" ? "secret-store-maintenance" : "service-serving-unproved";
         return await perform(
           decidePendingServiceUpdate({
             ...facts,
@@ -1776,12 +1781,15 @@ export class Launcher {
     await NodeFSP.rm(stopMarkerPath(this.#baseDir), { force: true }).catch(() => undefined);
     await this.#claimServing();
     const update = this.#state.update;
-    if (update?.status === "pending") {
+    const untouched = readServiceLayout(NodePath.join(this.#baseDir, "userdata")) === "legacy";
+    if (update?.status === "pending" && untouched) {
       await this.#drivePendingUpdate(update, "trial");
       return;
     }
-    const started = await this.#startChild(this.#state.activeVersion, update);
-    if (started && update !== undefined) await this.#repointServiceUnit(this.#state.activeVersion);
+    const activeUpdate = update?.status === "pending" ? undefined : update;
+    const started = await this.#startChild(this.#state.activeVersion, activeUpdate);
+    if (started && activeUpdate !== undefined && untouched)
+      await this.#repointServiceUnit(this.#state.activeVersion);
   }
 
   static async abandonStoppedUpdate(
@@ -2199,20 +2207,15 @@ export class Launcher {
         if (!sameServiceSelection(selected, this.#state)) return decide({ selection: "changed" });
         const stateDir = NodePath.join(this.#baseDir, "userdata");
         const databasePath = NodePath.join(stateDir, "statev2.sqlite");
-        try {
-          await this.#clearFinishedUpdateFences(stateDir);
-        } catch (cause) {
-          if (cause instanceof ServiceUpdateFenceReadError) throw cause;
-          return decide({ selection: "matches", blockage: "service_update_pending" });
+        if (readServiceLayout(stateDir) === "legacy") {
+          try {
+            await this.#clearFinishedUpdateFences(stateDir);
+          } catch (cause) {
+            if (cause instanceof ServiceUpdateFenceReadError) throw cause;
+            return decide({ selection: "matches", blockage: "service_update_pending" });
+          }
         }
-        const canClean =
-          selected.activeVersion === version && selected.update?.status !== "pending";
-        const lease = acquireLiveServiceLayout(
-          stateDir,
-          databasePath,
-          undefined,
-          canClean ? "owned-start" : "stable",
-        );
+        const lease = acquireLiveServiceLayout(stateDir, databasePath, undefined, "current");
         if (!lease.ok)
           return decide({
             selection: "matches",
@@ -2220,7 +2223,10 @@ export class Launcher {
             ...("path" in lease ? { blockagePath: lease.path } : {}),
           });
         try {
-          if ((await this.#serviceStartDiskSpaceBlocker()) !== undefined) {
+          if (lease.version === 1 && selected.update?.status === "pending") {
+            return decide({ selection: "matches", blockage: "database-admission-changed" });
+          }
+          if (lease.version === 1 && (await this.#serviceStartDiskSpaceBlocker()) !== undefined) {
             return decide({ selection: "matches", blockage: "waiting-disk-space" });
           }
           release();
@@ -2228,10 +2234,11 @@ export class Launcher {
           const proved = await this.#probeRuntime(
             version,
             databasePath,
-            physicalServiceDatabaseDirectory(stateDir, databasePath),
+            lease.version === 1
+              ? physicalServiceDatabaseDirectory(stateDir, databasePath)
+              : stateDir,
             undefined,
             lease.version,
-            lease.cleanup,
           );
           if (proved.status !== "ready")
             return decide({
@@ -2396,6 +2403,10 @@ export class Launcher {
     if (this.#child !== child || this.#stopping) return;
     if (message.type === "request-update") {
       await this.#handleUpdateRequest(child, message, receivedAt);
+      return;
+    }
+    if (message.type === "secret-store-maintenance") {
+      child.maintenanceReason = message.reason;
       return;
     }
     await this.#handlePrepared(child, message.updateId);
@@ -2630,7 +2641,7 @@ export class Launcher {
       return;
     }
     if (code === SECRET_STORE_MAINTENANCE_EXIT_CODE) {
-      await this.#parkForMaintenance("child-exit-79");
+      await this.#parkForMaintenance(child.maintenanceReason ?? "child-exit-79");
       return;
     }
     if (child.role === "trial") {

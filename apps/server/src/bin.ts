@@ -5,7 +5,7 @@ import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
 
 import { SERVICE_PROBE_MAX_BYTES } from "./cloud/serviceArtifactProbe.ts";
-import { isEntrypoint, topLevelCommand } from "./entrypoint.ts";
+import { isEntrypoint } from "./entrypoint.ts";
 
 async function redirectLauncherCli(): Promise<boolean> {
   if (!NodeSea.isSea()) return false;
@@ -109,7 +109,7 @@ async function runEntry(args: ReadonlyArray<string>): Promise<void> {
     process.stdout.write(`${JSON.stringify({ secretStoreReadVersions })}\n`);
     return;
   }
-  if (topLevelCommand(args) !== "secrets-store" && (await redirectLauncherCli())) return;
+  if (await redirectLauncherCli()) return;
   const cli = await loadCliMain();
   await cli.runCliCommand();
 }

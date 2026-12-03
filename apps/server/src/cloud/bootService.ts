@@ -26,7 +26,11 @@ import {
   inspectServiceExecutable,
   serviceExecutableMatches,
 } from "./serviceArtifactProbe.ts";
-import { probeServiceLauncherCapabilities, runStagedServicePreflight } from "./servicePreflight.ts";
+import {
+  probeServiceLauncherCapabilities,
+  runStagedServicePreflight,
+  servicePreflightLayoutBlocker,
+} from "./servicePreflight.ts";
 import { replaceFileDurably } from "./serviceFiles.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 import {
@@ -1171,21 +1175,25 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           stateDir,
           databasePath,
           launcherBaseDir,
-          allowOwnedStart ? "owned-start" : "legacy",
+          allowOwnedStart ? "current" : "legacy",
         ),
       ),
       (admission): Effect.Effect<A, E | BootServiceAdmissionError, R> =>
         admission.ok
-          ? work(() => {
-              try {
-                admission.assertHeld();
-              } catch (cause) {
-                throw admissionFailure(
-                  cause instanceof ServiceUpdateFenceReadError
-                    ? cause.message
-                    : serviceLayoutMessage("layout-changed"),
-                );
-              }
+          ? Effect.gen(function* () {
+              const blocker = allowOwnedStart && servicePreflightLayoutBlocker(stateDir, true);
+              if (blocker) return yield* admissionFailure(serviceLayoutMessage(blocker));
+              return yield* work(() => {
+                try {
+                  admission.assertHeld();
+                } catch (cause) {
+                  throw admissionFailure(
+                    cause instanceof ServiceUpdateFenceReadError
+                      ? cause.message
+                      : serviceLayoutMessage("layout-changed"),
+                  );
+                }
+              });
             })
           : admissionFailure(
               serviceLayoutMessage(
