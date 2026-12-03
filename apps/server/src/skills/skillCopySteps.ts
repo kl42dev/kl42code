@@ -35,6 +35,7 @@ export interface CopyStepDependencies {
   readonly targets: SkillMutationTarget["Service"];
   readonly excludes: Excludes.GitSkillExcludes["Service"];
   readonly worker: Worker.SkillMutationWorker["Service"];
+  readonly journal: Journal.SkillOperationJournal["Service"];
 }
 
 export interface BuildCopyInstallStepsInput {
@@ -458,12 +459,14 @@ function makePublishArchiveStep(
 }
 
 function makeDiscardQuarantineStep(
-  deps: Pick<CopyStepDependencies, "targets" | "worker">,
+  deps: Pick<CopyStepDependencies, "targets" | "worker" | "journal">,
   input: {
     readonly witness: SkillCheckoutWitness;
     readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
     readonly leaf: string;
     readonly beforeTree: CopyObservedTree;
+    readonly quarantineOrdinal: number;
+    readonly stagedArchive: Journal.SkillOperationStagedArchive;
     readonly image: CopyStepImagePair;
   },
 ): Executor.SkillOperationStep {
@@ -481,6 +484,33 @@ function makeDiscardQuarantineStep(
       const freshProof = freshProofResult.success;
       if (!hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)) {
         return { kind: "conflict" as const, reason: "alternate-parent" };
+      }
+
+      // R-85: resolve and verify the operation's own adopted archive off-loop immediately before
+      // discard so missing, unreadable, or unverifiable saved bytes leave quarantine intact.
+      const locatedResult = yield* Effect.result(
+        deps.journal.locateUndo(opId, "filesystem", "continuation"),
+      );
+      if (Result.isFailure(locatedResult)) {
+        return { kind: "repair-required" as const, reason: "undo-unavailable" };
+      }
+      const locator = locatedResult.success.locators[input.quarantineOrdinal];
+      if (
+        locator === null ||
+        locator === undefined ||
+        locator.byteLength !== input.stagedArchive.byteLength ||
+        locator.sha256 !== input.stagedArchive.sha256
+      ) {
+        return { kind: "repair-required" as const, reason: "undo-unavailable" };
+      }
+      const verifiedResult = yield* Effect.result(deps.worker.verifyArchive(locator));
+      if (
+        Result.isFailure(verifiedResult) ||
+        !verifiedResult.success.ok ||
+        verifiedResult.success.byteLength !== locator.byteLength ||
+        verifiedResult.success.sha256 !== locator.sha256
+      ) {
+        return { kind: "repair-required" as const, reason: "undo-unavailable" };
       }
 
       const discarded = yield* deps.worker.dispatch({
@@ -553,6 +583,10 @@ export function buildCopyUpdateSteps(
   deps: CopyStepDependencies,
   input: BuildCopyUpdateStepsInput,
 ): Effect.Effect<ReadonlyArray<Executor.SkillOperationStep>, SkillOperationExecutorError> {
+  const quarantineOrdinal = input.steps.indexOf("quarantine-copy");
+  if (quarantineOrdinal < 0) {
+    return Effect.fail(toExecutorError("invalid-plan"));
+  }
   const built: Array<Executor.SkillOperationStep> = [];
   for (let index = 0; index < input.steps.length; index += 1) {
     const stepKind = input.steps[index]!;
@@ -611,6 +645,8 @@ export function buildCopyUpdateSteps(
         targetIdentity: input.targetIdentity,
         leaf: input.leaf,
         beforeTree: input.beforeTree,
+        quarantineOrdinal,
+        stagedArchive: input.stagedArchive,
         image,
       }),
     );
@@ -622,6 +658,10 @@ export function buildCopyRemoveSteps(
   deps: CopyStepDependencies,
   input: BuildCopyRemoveStepsInput,
 ): Effect.Effect<ReadonlyArray<Executor.SkillOperationStep>, SkillOperationExecutorError> {
+  const quarantineOrdinal = input.steps.indexOf("quarantine-copy");
+  if (quarantineOrdinal < 0) {
+    return Effect.fail(toExecutorError("invalid-plan"));
+  }
   const built: Array<Executor.SkillOperationStep> = [];
   for (let index = 0; index < input.steps.length; index += 1) {
     const stepKind = input.steps[index]!;
@@ -665,6 +705,8 @@ export function buildCopyRemoveSteps(
         targetIdentity: input.targetIdentity,
         leaf: input.leaf,
         beforeTree: input.beforeTree,
+        quarantineOrdinal,
+        stagedArchive: input.stagedArchive,
         image,
       }),
     );
@@ -676,6 +718,10 @@ export function buildCopyUndoUpdateSteps(
   deps: CopyStepDependencies,
   input: BuildCopyUndoUpdateStepsInput,
 ): Effect.Effect<ReadonlyArray<Executor.SkillOperationStep>, SkillOperationExecutorError> {
+  const quarantineOrdinal = input.steps.indexOf("quarantine-copy");
+  if (quarantineOrdinal < 0) {
+    return Effect.fail(toExecutorError("invalid-plan"));
+  }
   const built: Array<Executor.SkillOperationStep> = [];
   for (let index = 0; index < input.steps.length; index += 1) {
     const stepKind = input.steps[index]!;
@@ -735,6 +781,8 @@ export function buildCopyUndoUpdateSteps(
         targetIdentity: input.targetIdentity,
         leaf: input.leaf,
         beforeTree: input.beforeTree,
+        quarantineOrdinal,
+        stagedArchive: input.stagedArchive,
         image,
       }),
     );
