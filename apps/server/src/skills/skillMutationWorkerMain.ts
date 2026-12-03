@@ -43,6 +43,7 @@ import {
   holdDescriptor,
   sameIdentity,
   SkillTreeObservationError,
+  SkillTreeObservationLimitKindSchema,
   summarizeSkillTreeImage,
   type SkillTreeSummary,
 } from "./skillTreeObservation.ts";
@@ -242,7 +243,13 @@ const JobS = Union([
   Struct({ op: Lit("observeEntries"), proof: SetupProofS, slot: RootSlotS }),
   Struct({ op: Lit("quarantine"), ...TargetOp, expected: PreS }),
   Struct({ op: Lit("restore"), ...TargetOp, expected: AbsentS, quarantined: PreS }),
-  Struct({ op: Lit("discard"), proof: AnyProofS, expected: PreS, operationId: OpId }),
+  Struct({
+    op: Lit("discard"),
+    proof: AnyProofS,
+    expected: PreS,
+    operationId: OpId,
+    archive: opt(ArchiveFileSourceS),
+  }),
   Struct({ op: Lit("listLeftovers"), proof: AnyProofS }),
   Struct({ op: Lit("createSetupParent"), proof: SetupProofS, expected: SetupImageS }),
   Struct({ op: Lit("createSetupClaudeParent"), proof: SetupProofS, expected: SetupImageS }),
@@ -270,7 +277,12 @@ const EnvelopeS = Struct({ type: Lit("job"), id: Pos, job: Schema.Unknown });
 const SerializedErrorS = Struct({
   reason: Lits(WORKER_CHILD_ERROR_REASONS),
   native: opt(Struct({ call: Str, reason: SkillTreeNativeError.fields.reason, code: opt(Str) })),
-  observation: opt(Struct({ reason: SkillTreeObservationError.fields.reason })),
+  observation: opt(
+    Struct({
+      reason: SkillTreeObservationError.fields.reason,
+      limitKind: opt(SkillTreeObservationLimitKindSchema),
+    }),
+  ),
   fileMayRemain: opt(Lit(true)),
 }).check(Schema.makeFilter((e) => !(e.native !== undefined && e.observation !== undefined)));
 const StatA = { path: Str, dev: Big, ino: Big, mode: Int };
@@ -760,6 +772,15 @@ export function decodeWorkerJob(
     }
     return { ok: true, job };
   }
+  if (job.op === "discard") {
+    if (
+      job.archive !== undefined &&
+      (tooLong(job.archive.directory.path) || job.archive.byteLength > SKILL_TREE_ARCHIVE_MAX_BYTES)
+    ) {
+      return TOO_LARGE;
+    }
+    return { ok: true, job };
+  }
   if (job.op !== "publishCopy") return { ok: true, job };
   if ("source" in job.plan) {
     if (
@@ -821,7 +842,14 @@ const serErr = (
     };
   }
   return isObsError(cause)
-    ? { reason, observation: { reason: cause.reason }, ...remainder }
+    ? {
+        reason,
+        observation:
+          cause.limitKind === undefined
+            ? { reason: cause.reason }
+            : { reason: cause.reason, limitKind: cause.limitKind },
+        ...remainder,
+      }
     : { reason, ...remainder };
 };
 const send = (message: SkillMutationWorkerMessage, onSent?: () => void) => {
@@ -1244,7 +1272,27 @@ const runJobInChild = (
       summarizeSkillTreeImage,
     );
   }
-  if (j.op === "discard") return t.discard(toP(j.proof), j.expected, j.operationId);
+  if (j.op === "discard") {
+    if (measureBytes({ kind: "absent" }, maxReplyBytes) > maxReplyBytes) {
+      return Effect.fail({ reason: "result-undeliverable" as const });
+    }
+    // R-85 sharpened: verify the operation's own saved archive inside the discard job immediately
+    // before native deletion so nothing awaits between the parent's final Git gate and discard.
+    if (j.archive !== undefined) {
+      const verified = verifyArchiveFile(loadNative, j.archive);
+      if (!verified.ok) {
+        return Effect.fail(verified.error);
+      }
+      if (
+        !verified.result.ok ||
+        verified.result.byteLength !== j.archive.byteLength ||
+        verified.result.sha256 !== j.archive.sha256
+      ) {
+        return Effect.fail({ reason: "repair-required" as const });
+      }
+    }
+    return t.discard(toP(j.proof), j.expected, j.operationId);
+  }
   if (j.op === "listLeftovers") return t.listLeftovers(toP(j.proof));
   if (j.op === "createSetupParent") return t.createSetupParent(toS(j.proof), j.expected);
   if (j.op === "createSetupClaudeParent")

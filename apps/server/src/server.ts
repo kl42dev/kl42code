@@ -479,6 +479,8 @@ const layerLowerSkillsConfig = Layer.effect(
       startupInspectors: {
         setup: setupObserver,
         "install-copy": copyObserver,
+        update: copyObserver,
+        "remove-copy": copyObserver,
         ...existing.startupInspectors,
       },
     };
@@ -1000,10 +1002,10 @@ const layerSkillInventory = SkillInventory.layer.pipe(
 );
 
 /** Upper Skills layer built above orchestration and the environment, sharing one inventory. */
-export const layerUpperSkills = Layer.mergeAll(
-  SkillMutationSource.layer,
-  SkillPlacements.SkillPlacements.layer,
-).pipe(Layer.provideMerge(layerSkillInventory));
+export const layerUpperSkills = SkillPlacements.SkillPlacements.layer.pipe(
+  Layer.provideMerge(SkillMutationSource.layer),
+  Layer.provideMerge(layerSkillInventory),
+);
 
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(

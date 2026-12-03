@@ -20,16 +20,33 @@ import {
 } from "./skillTreeArchive.ts";
 import type { SkillTreeNative, SkillTreeStat } from "./skillTreeNative.ts";
 
+export const SkillTreeObservationLimitKindSchema = Schema.Literals([
+  "file-bytes",
+  "total-bytes",
+  "file-count",
+  "entry-count",
+  "depth",
+  "path-length",
+  "segment-length",
+  "archive-bytes",
+]);
+export type SkillTreeObservationLimitKind = typeof SkillTreeObservationLimitKindSchema.Type;
+
 export class SkillTreeObservationError extends Schema.TaggedError<
   SkillTreeObservationError,
   { readonly brand: unique symbol }
 >()("SkillTreeObservationError", {
   reason: Schema.Literals(["changed", "cross-device", "unsupported-entry", "limit"]),
+  limitKind: Schema.optional(SkillTreeObservationLimitKindSchema),
 }) {
   override get message(): string {
-    return `Could not observe the skill tree (${this.reason}).`;
+    return this.limitKind === undefined
+      ? `Could not observe the skill tree (${this.reason}).`
+      : `Could not observe the skill tree (${this.reason}: ${this.limitKind}).`;
   }
 }
+
+export const isSkillTreeObservationError = Schema.is(SkillTreeObservationError);
 
 export type SkillTreeIdentity = Pick<SkillTreeStat, "dev" | "ino">;
 type TreeEntry =
@@ -185,7 +202,7 @@ function walkSkillTree(
       captureLimitBytes < 0 ||
       captureLimitBytes > SKILL_TREE_ARCHIVE_MAX_BYTES)
   ) {
-    throw new SkillTreeObservationError({ reason: "limit" });
+    throw new SkillTreeObservationError({ reason: "limit", limitKind: "archive-bytes" });
   }
 
   function walk(dir: number, name: string, path: string, depth: number): ObservedNode {
@@ -200,7 +217,7 @@ function walkSkillTree(
       throw new SkillTreeObservationError({ reason: "cross-device" });
     }
     if (entries.length > maxEntries) {
-      throw new SkillTreeObservationError({ reason: "limit" });
+      throw new SkillTreeObservationError({ reason: "limit", limitKind: "entry-count" });
     }
     if (
       name.toLowerCase() === ".git" ||
@@ -212,18 +229,21 @@ function walkSkillTree(
     let fileSize = 0;
     if (observed.kind === "directory") {
       if (depth > limits.maxDepth) {
-        throw new SkillTreeObservationError({ reason: "limit" });
+        throw new SkillTreeObservationError({ reason: "limit", limitKind: "depth" });
       }
     } else {
       if (path === "" || observed.nlink !== 1) {
         throw new SkillTreeObservationError({ reason: "unsupported-entry" });
       }
       if (observed.size < 0n || observed.size > BigInt(limits.maxFileBytes)) {
-        throw new SkillTreeObservationError({ reason: "limit" });
+        throw new SkillTreeObservationError({ reason: "limit", limitKind: "file-bytes" });
       }
       fileSize = Number(observed.size);
-      if (files + 1 > limits.maxFiles || total + fileSize > limits.maxTotalBytes) {
-        throw new SkillTreeObservationError({ reason: "limit" });
+      if (files + 1 > limits.maxFiles) {
+        throw new SkillTreeObservationError({ reason: "limit", limitKind: "file-count" });
+      }
+      if (total + fileSize > limits.maxTotalBytes) {
+        throw new SkillTreeObservationError({ reason: "limit", limitKind: "total-bytes" });
       }
     }
 
@@ -235,9 +255,11 @@ function walkSkillTree(
       }
       const validatedPath = validateSkillTreeArchivePath(path, observed.kind);
       if (!validatedPath.ok) {
-        throw new SkillTreeObservationError({
-          reason: validatedPath.reason === "limit-exceeded" ? "limit" : "unsupported-entry",
-        });
+        throw new SkillTreeObservationError(
+          validatedPath.limitKind !== undefined
+            ? { reason: "limit", limitKind: validatedPath.limitKind }
+            : { reason: "unsupported-entry" },
+        );
       }
       const nextEncodedBytes =
         archiveEncodedBytes +
@@ -426,9 +448,11 @@ export function captureSkillTree(
           conflictingPath: "",
         };
       }
-      throw new SkillTreeObservationError({
-        reason: encoded.reason === "limit-exceeded" ? "limit" : "unsupported-entry",
-      });
+      throw new SkillTreeObservationError(
+        encoded.reason === "limit-exceeded"
+          ? { reason: "limit", limitKind: "path-length" }
+          : { reason: "unsupported-entry" },
+      );
     }
     return { kind: "captured", image: walked.image, archive: encoded.archive };
   } catch (caught) {

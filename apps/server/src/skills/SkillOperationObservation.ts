@@ -21,6 +21,9 @@ export class SkillOperationExecutorError extends Schema.TaggedError<
     "scope-required",
     "busy",
     "placement-unavailable",
+    "preimage-too-large",
+    "limit",
+    "not-reproducible",
     "review-invalid",
     "review-expired",
     "review-used",
@@ -30,10 +33,11 @@ export class SkillOperationExecutorError extends Schema.TaggedError<
     "storage-error",
   ]),
   opId: Schema.optionalKey(SkillOps.SkillOperationId),
+  guidance: Schema.optionalKey(Schema.String),
   cause: Schema.optionalKey(Schema.Defect()),
 }) {
   override get message() {
-    return `Skill operation executor refused: ${this.reason}.`;
+    return this.guidance ?? `Skill operation executor refused: ${this.reason}.`;
   }
 }
 
@@ -59,6 +63,8 @@ export type SkillJournalOperation = Effect.Success<
   ReturnType<Journal.SkillOperationJournal["Service"]["reserve"]>
 >["operation"];
 
+export type SkillOperationLiveSlotKind = "stage" | "quarantine" | "swap";
+
 export type SkillOperationObserver = {
   readonly proveTargets: (
     operation: SkillJournalOperation,
@@ -67,6 +73,10 @@ export type SkillOperationObserver = {
     readonly SkillOperationWorkerProof[] | null,
     Target.SkillMutationTargetError | Worker.SkillMutationWorkerError | SkillOperationExecutorError
   >;
+  readonly expectedLiveSlots?: (
+    operation: SkillJournalOperation,
+    plan: Schema.Json,
+  ) => readonly SkillOperationLiveSlotKind[];
   readonly observeSteps: (
     operation: SkillJournalOperation,
     targets: readonly SkillOperationWorkerProof[],
@@ -207,6 +217,7 @@ export const observeOperationOutcome = Effect.fnUntraced(function* (
   operation: SkillJournalOperation,
   observer?: SkillOperationObserver,
   decodedPlans?: Map<SkillOps.SkillOperationId, Schema.Json>,
+  options?: { readonly allowExpectedLiveSlots?: boolean },
 ): Effect.fn.Return<SkillOperationObservationResult, never> {
   const exit = yield* Effect.exit(
     Effect.gen(function* () {
@@ -224,9 +235,18 @@ export const observeOperationOutcome = Effect.fnUntraced(function* (
       if (targets === null || targets.length === 0) {
         return { kind: "inconclusive" as const };
       }
+      const allowedLiveSlots: ReadonlySet<SkillOperationLiveSlotKind> =
+        options?.allowExpectedLiveSlots === true && observer.expectedLiveSlots !== undefined
+          ? new Set(observer.expectedLiveSlots(operation, innerPlan))
+          : new Set();
       for (const proof of targets) {
         const listed = yield* Effect.suspend(() => worker.dispatch({ op: "listLeftovers", proof }));
-        if (!Array.isArray(listed) || listed.some((slot) => slot.operationId === operation.opId)) {
+        if (
+          !Array.isArray(listed) ||
+          listed.some(
+            (slot) => slot.operationId === operation.opId && !allowedLiveSlots.has(slot.kind),
+          )
+        ) {
           return { kind: "inconclusive" as const };
         }
       }

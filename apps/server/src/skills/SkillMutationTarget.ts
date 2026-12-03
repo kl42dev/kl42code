@@ -239,6 +239,12 @@ export class SkillMutationTarget extends Context.Service<
       leaf: string,
       options?: { readonly observeLink: true },
     ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
+    readonly proveOwnedDestination: (
+      session: SkillMutationSession,
+      witness: SkillCheckoutWitness,
+      leaf: string,
+      expectedIdentity: Identity,
+    ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
     readonly proveDestinationRecovery: (
       witness: SkillCheckoutWitness,
       targetIdentity: SkillOperationTargetIdentity,
@@ -889,67 +895,122 @@ const make = Effect.gen(function* () {
     return seal(session, destination, owner, NEUTRAL, observed, null);
   });
 
+  const proveRecordedDestination = Effect.fn("SkillMutationTarget.proveRecordedDestination")(
+    function* (witness: SkillCheckoutWitness, leaf: string) {
+      if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
+      const destination: SkillMutationDestination = witness.requested;
+      const owner = yield* locateOwner(destination);
+      if (
+        owner.scope !== witness.scope ||
+        owner.projectId !== witness.projectId ||
+        owner.checkoutKey !== witness.checkoutKey ||
+        owner.workspaceRoot !== witness.workspaceRoot ||
+        owner.root.path !== witness.boundaryPath ||
+        !sameIdentity(owner.root.identity, parseSkillIdentity(witness.boundaryIdentity))
+      ) {
+        return yield* refuse("changed");
+      }
+      if (owner.git.kind !== witness.git.kind) {
+        return yield* refuse("changed");
+      }
+      if (owner.git.kind === "owned" && witness.git.kind === "owned") {
+        if (
+          owner.git.commonDir.path !== witness.git.commonDirPath ||
+          !sameIdentity(
+            owner.git.commonDir.identity,
+            parseSkillIdentity(witness.git.commonDirIdentity),
+          ) ||
+          owner.git.gitDir.path !== witness.git.gitDirPath ||
+          !sameIdentity(owner.git.gitDir.identity, parseSkillIdentity(witness.git.gitDirIdentity))
+        ) {
+          return yield* refuse("changed");
+        }
+      } else if (
+        owner.git.kind === "none" &&
+        witness.git.kind === "none" &&
+        owner.git.reason !== witness.git.reason
+      ) {
+        return yield* refuse("changed");
+      }
+
+      yield* rejectPersonalOverlap(owner, NEUTRAL);
+      const observed = yield* proveEntry(owner, NEUTRAL, leaf, true);
+      if (observed.parents.length !== witness.parentIdentities.length) {
+        return yield* refuse("changed");
+      }
+      for (let index = 0; index < observed.parents.length; index += 1) {
+        if (
+          !sameIdentity(
+            observed.parents[index]!.identity,
+            parseSkillIdentity(witness.parentIdentities[index]!),
+          )
+        ) {
+          return yield* refuse("changed");
+        }
+      }
+      const targetIdentity = SkillOperationTargetIdentity.make(
+        `skill:v1:${digest([owner.scope, owner.projectId, owner.checkoutKey, NEUTRAL, observed.leaf.normalize("NFC").toLowerCase()])}`,
+      );
+      const checkoutWitness = buildCheckoutWitness(destination, owner, NEUTRAL, observed.parents);
+      return { destination, owner, observed, targetIdentity, checkoutWitness };
+    },
+  );
+
+  const proveOwnedDestination: SkillMutationTarget["Service"]["proveOwnedDestination"] = Effect.fn(
+    "SkillMutationTarget.proveOwnedDestination",
+  )(function* (session, witness, leaf, expectedIdentity) {
+    yield* requireSkillMutationAuthority(session);
+    const { destination, owner, observed, targetIdentity, checkoutWitness } =
+      yield* proveRecordedDestination(witness, leaf);
+    // Occupied filesystem authority comes exclusively from matching store-recorded owned identity.
+    const matchesOwnedCopyDirectory =
+      observed.entry.kind === "present" &&
+      observed.entry.type === "Directory" &&
+      observed.leaf === leaf &&
+      sameIdentity(observed.entry.identity, expectedIdentity);
+    return {
+      rootKind: NEUTRAL,
+      boundary: owner.root,
+      parents: observed.parents,
+      parent: observed.parent,
+      leaf: observed.leaf,
+      entry: observed.entry,
+      sourceDefinition: null,
+      projectId: owner.projectId,
+      checkoutKey: owner.checkoutKey,
+      scope: owner.scope,
+      workspaceRoot: owner.workspaceRoot,
+      ...(checkoutWitness === undefined ? {} : { checkoutWitness }),
+      git: owner.git,
+      projectWideLink: owner.projectWideLink,
+      operationClasses: matchesOwnedCopyDirectory ? FILESYSTEM : [],
+      targetIdentity,
+      observedAt: digest([
+        "owned:v1",
+        session.sessionId,
+        session.authority,
+        [...new Set(session.scopes)].sort(),
+        snapshotKey(destination),
+        owner.root,
+        owner.registered,
+        observed.parents,
+        observed.parent,
+        observed.leaf,
+        observed.entry,
+        owner.git,
+        owner.projectWideLink,
+      ]),
+    } satisfies ProvedTarget;
+  });
+
   const proveDestinationRecovery: SkillMutationTarget["Service"]["proveDestinationRecovery"] =
     Effect.fn("SkillMutationTarget.proveDestinationRecovery")(
       function* (witness, expectedTargetIdentity, leaf) {
-        if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
-        const destination: SkillMutationDestination = witness.requested;
-        const owner = yield* locateOwner(destination);
-        if (
-          owner.scope !== witness.scope ||
-          owner.projectId !== witness.projectId ||
-          owner.checkoutKey !== witness.checkoutKey ||
-          owner.workspaceRoot !== witness.workspaceRoot ||
-          owner.root.path !== witness.boundaryPath ||
-          !sameIdentity(owner.root.identity, parseSkillIdentity(witness.boundaryIdentity))
-        ) {
-          return yield* refuse("changed");
-        }
-        if (owner.git.kind !== witness.git.kind) {
-          return yield* refuse("changed");
-        }
-        if (owner.git.kind === "owned" && witness.git.kind === "owned") {
-          if (
-            owner.git.commonDir.path !== witness.git.commonDirPath ||
-            !sameIdentity(
-              owner.git.commonDir.identity,
-              parseSkillIdentity(witness.git.commonDirIdentity),
-            ) ||
-            owner.git.gitDir.path !== witness.git.gitDirPath ||
-            !sameIdentity(owner.git.gitDir.identity, parseSkillIdentity(witness.git.gitDirIdentity))
-          ) {
-            return yield* refuse("changed");
-          }
-        } else if (
-          owner.git.kind === "none" &&
-          witness.git.kind === "none" &&
-          owner.git.reason !== witness.git.reason
-        ) {
-          return yield* refuse("changed");
-        }
-
-        yield* rejectPersonalOverlap(owner, NEUTRAL);
-        const observed = yield* proveEntry(owner, NEUTRAL, leaf, true);
-        if (observed.parents.length !== witness.parentIdentities.length) {
-          return yield* refuse("changed");
-        }
-        for (let index = 0; index < observed.parents.length; index += 1) {
-          if (
-            !sameIdentity(
-              observed.parents[index]!.identity,
-              parseSkillIdentity(witness.parentIdentities[index]!),
-            )
-          ) {
-            return yield* refuse("changed");
-          }
-        }
-        const targetIdentity = SkillOperationTargetIdentity.make(
-          `skill:v1:${digest([owner.scope, owner.projectId, owner.checkoutKey, NEUTRAL, observed.leaf.normalize("NFC").toLowerCase()])}`,
-        );
+        const { destination, owner, observed, targetIdentity, checkoutWitness } =
+          yield* proveRecordedDestination(witness, leaf);
         if (targetIdentity !== expectedTargetIdentity) {
           return yield* refuse("changed");
         }
-        const checkoutWitness = buildCheckoutWitness(destination, owner, NEUTRAL, observed.parents);
         return {
           rootKind: NEUTRAL,
           boundary: owner.root,
@@ -1230,6 +1291,7 @@ const make = Effect.gen(function* () {
 
   return SkillMutationTarget.of({
     proveDestination,
+    proveOwnedDestination,
     proveDestinationRecovery,
     proveLinkPreflight,
     proveSetupParents,

@@ -2759,6 +2759,113 @@ describe("SkillMutationWorker", () => {
               byteLength: encoded.archive.byteLength,
             });
             assert.deepStrictEqual(wrongDir, { ok: false, reason: "directory-mismatch" });
+
+            // R-85 sharpened: discard with archive verifies the archive inside the job before
+            // native deletion, keeping quarantine intact on missing/unreadable/truncated/corrupt
+            // archives and deleting it only once the saved archive verifies.
+            const publishedForDiscard = yield* worker.publishCopy(
+              fx.proof("discard-verify"),
+              ABSENT,
+              OP_1,
+              smallCopyPlan(),
+            );
+            const quarantinedForDiscard = yield* worker.quarantine(
+              fx.proof("discard-verify"),
+              {
+                identity: publishedForDiscard.identity,
+                digest: publishedForDiscard.digest,
+              },
+              OP_2,
+            );
+            const quarantineSlotPath = fx.path.join(fx.root, `.t3-skill-quarantine-${OP_2}`);
+            const quarantineIno = NodeFS.statSync(quarantineSlotPath, { bigint: true }).ino;
+            const unreadablePath = fx.path.join(archiveDir, "unreadable-discard.bin");
+            NodeFS.writeFileSync(unreadablePath, encoded.archive.bytes);
+            NodeFS.chmodSync(unreadablePath, 0o000);
+            try {
+              const discardBadCases = [
+                {
+                  label: "missing",
+                  fileName: "missing.bin",
+                  sha256: encoded.archive.sha256,
+                  byteLength: encoded.archive.byteLength,
+                  expectedReason: "repair-required",
+                },
+                {
+                  label: "truncated",
+                  fileName: "truncated.bin",
+                  sha256: encoded.archive.sha256,
+                  byteLength: encoded.archive.byteLength,
+                  expectedReason: "repair-required",
+                },
+                {
+                  label: "wrong-digest",
+                  fileName: "valid.bin",
+                  sha256: sha256Digest("wrong-digest"),
+                  byteLength: encoded.archive.byteLength,
+                  expectedReason: "repair-required",
+                },
+                {
+                  label: "foreign-invalid-magic",
+                  fileName: "foreign.bin",
+                  sha256: sha256Digest(foreignBytes),
+                  byteLength: foreignBytes.byteLength,
+                  expectedReason: "repair-required",
+                },
+                {
+                  label: "unreadable",
+                  fileName: "unreadable-discard.bin",
+                  sha256: encoded.archive.sha256,
+                  byteLength: encoded.archive.byteLength,
+                  expectedReason: "io",
+                },
+              ] as const;
+              for (const bad of discardBadCases) {
+                const failed = yield* Effect.flip(
+                  worker.dispatch({
+                    op: "discard",
+                    proof: fx.setupProof(),
+                    expected: {
+                      identity: quarantinedForDiscard.identity,
+                      digest: quarantinedForDiscard.digest,
+                    },
+                    operationId: OP_2,
+                    archive: {
+                      directory: archiveDirLoc,
+                      fileName: bad.fileName,
+                      sha256: bad.sha256,
+                      byteLength: bad.byteLength,
+                    },
+                  }),
+                );
+                assert.strictEqual(failed.reason, bad.expectedReason, bad.label);
+                assert.isTrue(NodeFS.existsSync(quarantineSlotPath), bad.label);
+                assert.strictEqual(
+                  NodeFS.statSync(quarantineSlotPath, { bigint: true }).ino,
+                  quarantineIno,
+                  bad.label,
+                );
+              }
+            } finally {
+              NodeFS.chmodSync(unreadablePath, 0o600);
+            }
+            const discardValid = yield* worker.dispatch({
+              op: "discard",
+              proof: fx.setupProof(),
+              expected: {
+                identity: quarantinedForDiscard.identity,
+                digest: quarantinedForDiscard.digest,
+              },
+              operationId: OP_2,
+              archive: {
+                directory: archiveDirLoc,
+                fileName: "valid.bin",
+                sha256: encoded.archive.sha256,
+                byteLength: encoded.archive.byteLength,
+              },
+            });
+            assert.deepStrictEqual(discardValid, ABSENT);
+            assert.isFalse(NodeFS.existsSync(quarantineSlotPath));
           }).pipe(Effect.ensuring(Scope.close(workerScope, Exit.void)));
 
           // 3. R-80 reply-fit gate refuses before opening the file, and verifyArchive needs no copyMask.
