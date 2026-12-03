@@ -406,4 +406,144 @@ describe("SkillPlacementStore", () => {
         }),
       ),
   );
+
+  it.effect(
+    "updates and deletes Copy placements via strict CAS on row_version and owned entry identity, and supports monotonic re-insert after removal",
+    () =>
+      withStore(
+        Effect.gen(function* () {
+          const store = yield* SkillPlacementStore;
+          const sql = yield* SqlClient.SqlClient;
+          const opTwo = SkillOperationId.make("2".repeat(32));
+          const opThree = SkillOperationId.make("3".repeat(32));
+          const opFour = SkillOperationId.make("4".repeat(32));
+          yield* insertOperation(opOne, projectOne);
+          yield* insertOperation(opTwo, projectOne);
+          yield* insertOperation(opThree, projectOne);
+          yield* insertOperation(opFour, projectOne);
+
+          const created = yield* insertCopy(store);
+          const placementId = created.placement.placementId;
+          const ownedRootId = created.realizations[0]!.ownedRootId;
+          const revisionB = digestB as LibraryRevisionId;
+
+          // CAS update succeeds when row_version and entry_identity match, incrementing row_version to 2.
+          const updateDraft = yield* store.validateCopyPlacementUpdateDraft({
+            placementId,
+            expectedRowVersion: 1,
+            realizationCheckoutKey: "registered",
+            expectedOwnedRootId: ownedRootId,
+            expectedEntryIdentity: { dev: 1n, ino: 500n },
+            packageId: packageA,
+            revisionId: revisionB,
+            componentId: componentA,
+          });
+          const updated = yield* store.updateCopyPlacementCas(updateDraft, {
+            installedFingerprint: digestC,
+            treeFingerprint: digestA,
+            entryIdentity: { dev: 1n, ino: 501n },
+            lastOperationId: opTwo,
+          });
+          assert.strictEqual(updated.placement.rowVersion, 2);
+          assert.strictEqual(updated.placement.revisionId, revisionB);
+          assert.strictEqual(updated.placement.installedFingerprint, digestC);
+          assert.strictEqual(updated.placement.lastOperationId, opTwo);
+          assert.deepStrictEqual(updated.realizations[0]?.entryIdentity, { dev: 1n, ino: 501n });
+          assert.strictEqual(updated.realizations[0]?.treeFingerprint, digestA);
+
+          // Stale row_version or mismatched entry_identity fails with version-conflict and leaves row untouched.
+          const staleUpdate = yield* store
+            .updateCopyPlacementCas(updateDraft, {
+              installedFingerprint: digestA,
+              treeFingerprint: digestB,
+              entryIdentity: { dev: 1n, ino: 502n },
+              lastOperationId: opThree,
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(staleUpdate._tag, "SkillPlacementStoreError");
+          assert.strictEqual(staleUpdate.reason, "version-conflict");
+
+          const wrongIdentityDraft = yield* store.validateCopyPlacementUpdateDraft({
+            placementId,
+            expectedRowVersion: 2,
+            realizationCheckoutKey: "registered",
+            expectedOwnedRootId: ownedRootId,
+            expectedEntryIdentity: { dev: 1n, ino: 999n },
+            packageId: packageA,
+            revisionId: revisionA,
+            componentId: componentA,
+          });
+          const wrongIdentityErr = yield* store
+            .updateCopyPlacementCas(wrongIdentityDraft, {
+              installedFingerprint: digestA,
+              treeFingerprint: digestB,
+              entryIdentity: { dev: 1n, ino: 502n },
+              lastOperationId: opThree,
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(wrongIdentityErr._tag, "SkillPlacementStoreError");
+          assert.strictEqual(wrongIdentityErr.reason, "version-conflict");
+
+          // CAS delete rejects stale row_version and succeeds on exact version + identity, removing both rows.
+          const staleDeleteDraft = yield* store.validateCopyPlacementDeleteDraft({
+            placementId,
+            expectedRowVersion: 1,
+            realizationCheckoutKey: "registered",
+            expectedOwnedRootId: ownedRootId,
+            expectedEntryIdentity: { dev: 1n, ino: 501n },
+          });
+          const staleDeleteErr = yield* store
+            .deleteCopyPlacementCas(staleDeleteDraft)
+            .pipe(Effect.flip);
+          assert.strictEqual(staleDeleteErr._tag, "SkillPlacementStoreError");
+          assert.strictEqual(staleDeleteErr.reason, "version-conflict");
+
+          const deleteDraft = yield* store.validateCopyPlacementDeleteDraft({
+            placementId,
+            expectedRowVersion: 2,
+            realizationCheckoutKey: "registered",
+            expectedOwnedRootId: ownedRootId,
+            expectedEntryIdentity: { dev: 1n, ino: 501n },
+          });
+          yield* store.deleteCopyPlacementCas(deleteDraft);
+          assert.isTrue(Option.isNone(yield* store.findPlacementById(placementId)));
+          const [remainingRealizations] = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_realizations WHERE placement_id = ${placementId}
+          `;
+          assert.strictEqual(remainingRealizations?.count, 0);
+
+          // Monotonic re-insert (Undo of Remove) reuses placementId with rowVersion = 3 and checks placementId vacancy.
+          const vacantAgain = yield* store.checkFreshCopySlotVacant({
+            scopeKind: "project",
+            projectId: projectOne,
+            checkoutKey: "registered",
+            rootKind: ".agents/skills",
+            ownedRootId,
+            leafKey: "demo-skill",
+            placementId,
+          });
+          assert.deepStrictEqual(vacantAgain, { kind: "vacant" });
+
+          const restored = yield* insertCopy(
+            store,
+            { placementId, initialRowVersion: 3 },
+            { lastOperationId: opFour, entryIdentity: { dev: 1n, ino: 503n } },
+          );
+          assert.strictEqual(restored.placement.placementId, placementId);
+          assert.strictEqual(restored.placement.rowVersion, 3);
+
+          // Duplicate placementId check reports target-conflict even on another leaf name.
+          const duplicateIdCheck = yield* store.checkFreshCopySlotVacant({
+            scopeKind: "project",
+            projectId: projectOne,
+            checkoutKey: "registered",
+            rootKind: ".agents/skills",
+            ownedRootId,
+            leafKey: "other-leaf",
+            placementId,
+          });
+          assert.deepStrictEqual(duplicateIdCheck, { kind: "target-conflict", placementId });
+        }),
+      ),
+  );
 });

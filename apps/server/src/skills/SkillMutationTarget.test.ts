@@ -1674,4 +1674,92 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         );
       }),
   );
+
+  it.effect(
+    "proveOwnedDestination grants filesystem authority only when recorded checkout and owned directory identity match",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.init(fx.repo);
+        const skillDir = yield* fx.skill(fx.repo, "Owned-Copy");
+        const skillStat = yield* fx.fs.lstat(skillDir);
+        const ownedIdentity = { dev: skillStat.dev, ino: Option.getOrThrow(skillStat.ino) };
+
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            // Obtain recorded checkout witness from an absent sibling probe.
+            const absentProbe = yield* proofs.proveDestination(SESSION, REGISTERED, "other-leaf", {
+              observeLink: true,
+            });
+            const witness = absentProbe.checkoutWitness!;
+
+            // Exact owned directory grants filesystem class, whereas proveDestination denies occupied leaves.
+            const arbitraryOccupied = yield* proofs.proveDestination(
+              SESSION,
+              REGISTERED,
+              "Owned-Copy",
+              { observeLink: true },
+            );
+            assert.deepStrictEqual(arbitraryOccupied.operationClasses, []);
+
+            const owned = yield* proofs.proveOwnedDestination(
+              SESSION,
+              witness,
+              "Owned-Copy",
+              ownedIdentity,
+            );
+            assert.strictEqual(owned.entry.kind, "present");
+            assert.strictEqual(owned.leaf, "Owned-Copy");
+            assert.deepStrictEqual(owned.operationClasses, ["filesystem"]);
+
+            // Different expected identity (replacement) yields empty operationClasses without failing.
+            const replaced = yield* proofs.proveOwnedDestination(SESSION, witness, "Owned-Copy", {
+              dev: ownedIdentity.dev,
+              ino: ownedIdentity.ino + 1n,
+            });
+            assert.strictEqual(replaced.entry.kind, "present");
+            assert.deepStrictEqual(replaced.operationClasses, []);
+
+            // Absent leaf yields absent entry and empty operationClasses.
+            const absent = yield* proofs.proveOwnedDestination(
+              SESSION,
+              witness,
+              "Missing-Copy",
+              ownedIdentity,
+            );
+            assert.strictEqual(absent.entry.kind, "absent");
+            assert.deepStrictEqual(absent.operationClasses, []);
+
+            // Symlink at leaf is observed without following and receives empty operationClasses.
+            const symlinkPath = fx.path.join(fx.neutral(fx.repo), "Symlink-Copy");
+            yield* fx.fs.symlink(skillDir, symlinkPath);
+            const symlinkStat = yield* fx.fs.lstat(symlinkPath);
+            const symlinkId = { dev: symlinkStat.dev, ino: Option.getOrThrow(symlinkStat.ino) };
+            const symlinked = yield* proofs.proveOwnedDestination(
+              SESSION,
+              witness,
+              "Symlink-Copy",
+              symlinkId,
+            );
+            assert.strictEqual(symlinked.entry.kind, "present");
+            if (symlinked.entry.kind === "present") {
+              assert.strictEqual(symlinked.entry.type, "SymbolicLink");
+            }
+            assert.deepStrictEqual(symlinked.operationClasses, []);
+
+            // Changed boundary identity in witness refuses with changed.
+            yield* expectRefusal(
+              proofs.proveOwnedDestination(
+                SESSION,
+                { ...witness, boundaryIdentity: { dev: "999999", ino: "999999" } },
+                "Owned-Copy",
+                ownedIdentity,
+              ),
+              "changed",
+            );
+          }),
+        );
+      }),
+  );
 });

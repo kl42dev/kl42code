@@ -11,14 +11,17 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type { PackageLibrary } from "../library/PackageLibrary.ts";
 import type { LibraryMaterializeRef } from "../library/librarySkillMaterializationPlan.ts";
 import type * as Excludes from "./GitSkillExcludes.ts";
+import type { SkillMutationSource, SkillMutationSourceRef } from "./SkillMutationSource.ts";
 import {
   requireSkillMutationAuthority,
+  type ProvedTarget,
   type SkillMutationDestination,
   type SkillMutationSession,
   type SkillMutationTarget,
@@ -26,17 +29,33 @@ import {
 } from "./SkillMutationTarget.ts";
 import type * as Worker from "./SkillMutationWorker.ts";
 import type * as Executor from "./SkillOperationExecutor.ts";
+import type * as Journal from "./SkillOperationJournal.ts";
 import {
+  isSqlError,
   SkillOperationExecutorError,
   SkillOperationSettlementError,
 } from "./SkillOperationObservation.ts";
 import type * as Reviews from "./SkillOperationReviews.ts";
-import type { SkillPlacementStore, SkillPlacementStoreError } from "./SkillPlacementStore.ts";
+import {
+  SkillPlacementId,
+  type SkillPlacementStore,
+  type SkillPlacementStoreError,
+} from "./SkillPlacementStore.ts";
 import {
   SkillCheckoutWitnessSchema,
+  matchesSerializedSkillIdentity,
+  parseSkillIdentity,
   sameSkillCheckoutWitness,
+  serializeSkillIdentity,
   type SkillCheckoutWitness,
 } from "./skillCheckoutWitness.ts";
+import {
+  COPY_REFUSAL_GUIDANCE,
+  classifyCopyTree,
+  decideCopyMutationAccess,
+  isCopySummaryOverArchiveCap,
+  type CopyTreeClassification,
+} from "./skillCopyDecisions.ts";
 import {
   buildCopyPacket,
   prepareCopyPacketForReview,
@@ -46,18 +65,26 @@ import {
 import type { CopyProvenanceKind } from "./skillCopyProvenance.ts";
 import {
   COPY_STRICT_SCHEMA,
+  CopyBeforePlacementSchema,
   CopyInstallGitPlanSchema,
   CopyInstallStepKindSchema,
+  CopyObservedTreeSchema,
+  CopyUpdateStepKindSchema,
   copyInstallStepImages,
+  copyPersistedStepImages,
   copySha256Hex,
   hasExactNeutralParentPath,
   isReservedSkillLeafName,
-  makeCopyInstallObserver,
+  makeCopyOperationObserver,
+  type CopyBeforePlacement,
   type CopyInstallGitPlan,
   type CopyInstallPersistedPlan,
   type CopyInstallStepKind,
+  type CopyObservedTree,
+  type CopyUpdatePersistedPlan,
+  type CopyUpdateStepKind,
 } from "./skillCopyRecovery.ts";
-import { buildCopyInstallSteps } from "./skillCopySteps.ts";
+import { buildCopyInstallSteps, buildCopyUpdateSteps } from "./skillCopySteps.ts";
 import { planSkillExcludeEdit } from "./skillGitPaths.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import {
@@ -67,9 +94,14 @@ import {
   skillPhysicalRootKey,
 } from "./skillOperationClaims.ts";
 import { WORKTREE_PARENT_MISSING_GUIDANCE } from "./skillSetupForward.ts";
-import type { SkillTreeImage } from "./skillTreeObservation.ts";
+import {
+  sameIdentity,
+  type SkillTreeImage,
+  type SkillTreeSummary,
+} from "./skillTreeObservation.ts";
 
 const PREVIEW_SAMPLE_STAGE_SLOT = `.t3-skill-stage-${"0".repeat(32)}`;
+const PREVIEW_SAMPLE_QUARANTINE_SLOT = `.t3-skill-quarantine-${"0".repeat(32)}`;
 
 const CopyInstallReviewMetadataSchema = Schema.Struct({
   copyReviewVersion: Schema.Literal(1),
@@ -96,10 +128,45 @@ const CopyInstallReviewMetadataSchema = Schema.Struct({
 });
 type CopyInstallReviewMetadata = typeof CopyInstallReviewMetadataSchema.Type;
 
-const decodeReviewMetadataUnknown = Schema.decodeUnknownOption(CopyInstallReviewMetadataSchema);
+const CopyUpdateReviewMetadataSchema = Schema.Struct({
+  copyReviewVersion: Schema.Literal(1),
+  mode: Schema.Literal("update-copy"),
+  placementId: SkillPlacementId,
+  witness: SkillCheckoutWitnessSchema,
+  leaf: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
+  beforePlacement: CopyBeforePlacementSchema,
+  beforeTree: CopyObservedTreeSchema,
+  overwriteEdited: Schema.Boolean,
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  componentId: LibraryComponentId,
+  spaceHint: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+  ),
+  provenanceKind: Schema.Literals(["frontmatter", "db-only"]),
+  portableDigest: Schema.NullOr(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u))),
+  descriptorDigest: LibraryContentDigest,
+  fileCount: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 512 })),
+  totalBytes: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 32 * 1024 * 1024 })),
+  git: CopyInstallGitPlanSchema,
+  steps: Schema.Array(CopyUpdateStepKindSchema).check(Schema.isMinLength(3), Schema.isMaxLength(4)),
+  preconditionDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+});
+type CopyUpdateReviewMetadata = typeof CopyUpdateReviewMetadataSchema.Type;
+
+const decodeInstallReviewMetadataUnknown = Schema.decodeUnknownOption(
+  CopyInstallReviewMetadataSchema,
+);
+const decodeUpdateReviewMetadataUnknown = Schema.decodeUnknownOption(
+  CopyUpdateReviewMetadataSchema,
+);
 
 function decodeCopyInstallReviewMetadata(value: unknown): Option.Option<CopyInstallReviewMetadata> {
-  return decodeReviewMetadataUnknown(value, COPY_STRICT_SCHEMA);
+  return decodeInstallReviewMetadataUnknown(value, COPY_STRICT_SCHEMA);
+}
+
+function decodeCopyUpdateReviewMetadata(value: unknown): Option.Option<CopyUpdateReviewMetadata> {
+  return decodeUpdateReviewMetadataUnknown(value, COPY_STRICT_SCHEMA);
 }
 
 export type CopyInstallRefusalReason =
@@ -117,6 +184,15 @@ export type CopyInstallRefusalReason =
   | "expired"
   | "generation-ended"
   | "storage-error";
+
+export type CopyUpdateRefusalReason =
+  | CopyInstallRefusalReason
+  | "changed-copy"
+  | "placement-unavailable"
+  | "preimage-too-large"
+  | "not-reproducible"
+  | "undo-capacity"
+  | "undo-unavailable";
 
 export interface CopyInstallPreviewInput {
   readonly session: SkillMutationSession;
@@ -174,7 +250,73 @@ export interface CopyInstallApplyInput {
   readonly checkLive?: Effect.Effect<boolean, SqlError.SqlError>;
 }
 
-export interface CopyInstallDependencies {
+export interface CopyUpdatePreviewInput {
+  readonly session: SkillMutationSession;
+  readonly environmentId: EnvironmentId;
+  readonly placementId: SkillPlacementId;
+  readonly ref: LibraryMaterializeRef;
+  readonly spaceHint?: string | undefined;
+  readonly overwriteEdited?: boolean | undefined;
+  readonly sourceWitness?: SkillMutationSourceRef | undefined;
+}
+
+export type CopyUpdatePreviewResult =
+  | {
+      readonly status: "ready";
+      readonly reviewId: SkillOps.SkillOperationReviewId;
+      readonly expiresAt: number;
+      readonly placementId: SkillPlacementId;
+      readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
+      readonly projectId: ProjectId | null;
+      readonly checkoutKey: string | null;
+      readonly leaf: string;
+      readonly mode: "copy";
+      readonly classification: "unchanged" | "edited";
+      readonly overwriteEdited: boolean;
+      readonly currentRef: LibraryMaterializeRef;
+      readonly nextRef: LibraryMaterializeRef;
+      readonly beforeTree: CopyObservedTree;
+      readonly provenance: {
+        readonly kind: CopyProvenanceKind;
+        readonly portableDigest: string | null;
+        readonly descriptorDigest: LibraryContentDigest;
+      };
+      readonly files: {
+        readonly fileCount: number;
+        readonly totalBytes: number;
+        readonly executableCount: number;
+      };
+      readonly gitEffect:
+        | {
+            readonly kind: "none";
+            readonly reason: "environment" | "no-repository" | "task-folder";
+          }
+        | {
+            readonly kind: "write-exclude-block" | "exclude-block-present";
+            readonly expectedBlockDigest: LibraryContentDigest;
+          };
+      readonly steps: ReadonlyArray<CopyUpdateStepKind>;
+      readonly preconditionDigest: string;
+    }
+  | {
+      readonly status: "unchanged";
+      readonly placementId: SkillPlacementId;
+      readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
+      readonly leaf: string;
+      readonly classification: "unchanged";
+      readonly reason: "already-current";
+      readonly guidance: string;
+    }
+  | {
+      readonly status: "refused";
+      readonly reason: CopyUpdateRefusalReason;
+      readonly classification?: CopyTreeClassification;
+      readonly guidance?: string;
+    };
+
+export type CopyUpdateApplyInput = CopyInstallApplyInput;
+
+export interface CopyDependencies {
   readonly platform: NodeJS.Platform;
   readonly architecture: NodeJS.Architecture;
   readonly sql: SqlClient.SqlClient;
@@ -183,8 +325,10 @@ export interface CopyInstallDependencies {
   readonly worker: Worker.SkillMutationWorker["Service"];
   readonly excludes: Excludes.GitSkillExcludes["Service"];
   readonly reviews: Reviews.SkillOperationReviews["Service"];
+  readonly journal: Journal.SkillOperationJournal["Service"];
   readonly executor: Executor.SkillOperationExecutor["Service"];
   readonly placementStore: SkillPlacementStore["Service"];
+  readonly source?: SkillMutationSource["Service"] | undefined;
 }
 
 function sameStringArray(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
@@ -213,15 +357,42 @@ function copyInstallPreconditionDigest(input: {
   return copySha256Hex(JSON.stringify(["t3-skill-copy-install-precondition:v1", input]));
 }
 
+function copyUpdatePreconditionDigest(input: {
+  readonly placementId: SkillPlacementId;
+  readonly witness: SkillCheckoutWitness;
+  readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
+  readonly leaf: string;
+  readonly beforePlacement: CopyBeforePlacement;
+  readonly beforeTree: CopyObservedTree;
+  readonly overwriteEdited: boolean;
+  readonly ref: LibraryMaterializeRef;
+  readonly provenanceKind: CopyProvenanceKind;
+  readonly portableDigest: string | null;
+  readonly descriptorDigest: LibraryContentDigest;
+  readonly git: CopyInstallGitPlan;
+  readonly steps: ReadonlyArray<CopyUpdateStepKind>;
+}): string {
+  return copySha256Hex(JSON.stringify(["t3-skill-copy-update-precondition:v1", input]));
+}
+
 function toExecutorError(
   reason: SkillOperationExecutorError["reason"],
   cause?: unknown,
+  guidance?: string,
 ): SkillOperationExecutorError {
-  return new SkillOperationExecutorError(cause === undefined ? { reason } : { reason, cause });
+  return new SkillOperationExecutorError({
+    reason,
+    ...(guidance === undefined ? {} : { guidance }),
+    ...(cause === undefined ? {} : { cause }),
+  });
 }
 
 function mapPlacementStoreFailure(error: SkillPlacementStoreError): SkillOperationExecutorError {
-  if (error.reason === "target-conflict" || error.reason === "physical-conflict") {
+  if (
+    error.reason === "target-conflict" ||
+    error.reason === "physical-conflict" ||
+    error.reason === "version-conflict"
+  ) {
     return toExecutorError("target-conflict", error);
   }
   if (error.reason === "limit" || error.reason === "invalid-input") {
@@ -233,14 +404,661 @@ function mapPlacementStoreFailure(error: SkillPlacementStoreError): SkillOperati
 function mapPlacementSettlementFailure(
   error: SkillPlacementStoreError,
 ): SkillOperationSettlementError {
-  if (error.reason === "target-conflict" || error.reason === "physical-conflict") {
+  if (
+    error.reason === "target-conflict" ||
+    error.reason === "physical-conflict" ||
+    error.reason === "version-conflict"
+  ) {
     return new SkillOperationSettlementError({ reason: "placement-conflict", cause: error });
   }
   return new SkillOperationSettlementError({ reason: "invalid-settlement", cause: error });
 }
 
+function mapJournalFailure(error: unknown): SkillOperationExecutorError {
+  if (isSqlError(error)) {
+    return toExecutorError("storage-error", error);
+  }
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "_tag" in error &&
+    error._tag === "SkillOperationJournalRefused" &&
+    "reason" in error
+  ) {
+    const reason = error.reason as SkillOps.SkillOperationRefusalReason;
+    if (reason === "undo-capacity") {
+      return toExecutorError("undo-capacity", error, COPY_REFUSAL_GUIDANCE["undo-capacity"]);
+    }
+    if (reason === "undo-unavailable") {
+      return toExecutorError("undo-unavailable", error, COPY_REFUSAL_GUIDANCE["undo-unavailable"]);
+    }
+    return toExecutorError(reason, error);
+  }
+  return toExecutorError("storage-error", error);
+}
+
+const planOwnedGitExcludesForPreview = Effect.fn("skillCopy.planOwnedGitExcludesForPreview")(
+  function* (
+    deps: Pick<CopyDependencies, "excludes">,
+    input: {
+      readonly proved: ProvedTarget;
+      readonly environmentId: EnvironmentId;
+      readonly verifyPaths: ReadonlyArray<string>;
+    },
+  ): Effect.fn.Return<
+    | {
+        readonly ok: true;
+        readonly gitPlan: CopyInstallGitPlan;
+        readonly needsExcludeWrite: boolean;
+      }
+    | {
+        readonly ok: false;
+        readonly reason: "git-exclude-unavailable" | "git-exclude-ineffective";
+      },
+    never
+  > {
+    if (input.proved.git.kind === "none") {
+      return {
+        ok: true,
+        gitPlan: { kind: "none", reason: input.proved.git.reason },
+        needsExcludeWrite: false,
+      };
+    }
+    const inspectedResult = yield* Effect.result(
+      deps.excludes.inspect({
+        target: input.proved,
+        environmentId: input.environmentId,
+        verifyPaths: input.verifyPaths,
+      }),
+    );
+    if (Result.isFailure(inspectedResult) || inspectedResult.success.status !== "ok") {
+      return { ok: false, reason: "git-exclude-unavailable" };
+    }
+    const inspected = inspectedResult.success;
+    const expectedEdit = planSkillExcludeEdit({
+      existing: null,
+      environmentId: input.environmentId,
+      rules: { managedLinkLeaves: inspected.managedLeaves, slotsInUse: true },
+    });
+    if (!expectedEdit.ok || expectedEdit.blockDigest === null) {
+      return { ok: false, reason: "git-exclude-unavailable" };
+    }
+    const expectedBlockDigest = expectedEdit.blockDigest as LibraryContentDigest;
+    const needsExcludeWrite =
+      !inspected.blockPresent ||
+      !inspected.hasReservedSlotRules ||
+      inspected.blockDigest !== expectedBlockDigest;
+
+    if (inspected.verification?.status === "ineffective") {
+      const obstruction = inspected.verification.obstruction;
+      if (!needsExcludeWrite || obstruction === "tracked" || obstruction === "negated") {
+        return { ok: false, reason: "git-exclude-ineffective" };
+      }
+    }
+    return {
+      ok: true,
+      gitPlan: {
+        kind: "owned",
+        environmentId: input.environmentId,
+        initialBlockPresent: inspected.blockPresent,
+        initialBlockDigest: inspected.blockDigest as LibraryContentDigest | null,
+        expectedBlockDigest,
+        managedLinkLeaves: [...inspected.managedLeaves],
+      },
+      needsExcludeWrite,
+    };
+  },
+);
+
+const verifyGitStateForSeal = Effect.fn("skillCopy.verifyGitStateForSeal")(function* (
+  deps: Pick<CopyDependencies, "excludes">,
+  input: {
+    readonly proved: ProvedTarget;
+    readonly environmentId: EnvironmentId;
+    readonly git: CopyInstallGitPlan;
+  },
+): Effect.fn.Return<void, SkillOperationExecutorError> {
+  if (input.proved.git.kind !== input.git.kind) {
+    return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+  }
+  if (input.proved.git.kind === "owned" && input.git.kind === "owned") {
+    const inspected = yield* deps.excludes
+      .inspect({
+        target: input.proved,
+        environmentId: input.environmentId,
+      })
+      .pipe(
+        Effect.mapError((error) =>
+          toExecutorError("changed", error, COPY_REFUSAL_GUIDANCE.changed),
+        ),
+      );
+    if (
+      inspected.status !== "ok" ||
+      inspected.blockPresent !== input.git.initialBlockPresent ||
+      inspected.blockDigest !== input.git.initialBlockDigest ||
+      !sameStringArray(inspected.managedLeaves, input.git.managedLinkLeaves)
+    ) {
+      return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+    }
+    return;
+  }
+  if (
+    input.proved.git.kind === "none" &&
+    input.git.kind === "none" &&
+    input.proved.git.reason !== input.git.reason
+  ) {
+    return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+  }
+});
+
+interface ProvedOwnedCopySnapshot {
+  readonly placementId: SkillPlacementId;
+  readonly witness: SkillCheckoutWitness;
+  readonly proved: ProvedTarget;
+  readonly leaf: string;
+  readonly beforePlacement: CopyBeforePlacement;
+  readonly beforeTree: CopyObservedTree;
+  readonly summary: SkillTreeSummary;
+  readonly sourceGeneration: Reviews.SkillReviewGenerationBinding | null;
+}
+
+type OwnedCopyProofOutcome =
+  | { readonly ok: true; readonly snapshot: ProvedOwnedCopySnapshot }
+  | {
+      readonly ok: false;
+      readonly reason: CopyUpdateRefusalReason;
+      readonly classification?: CopyTreeClassification;
+      readonly guidance?: string;
+    };
+
+const verifyOptionalSourceWitness = Effect.fn("skillCopy.verifyOptionalSourceWitness")(function* (
+  deps: Pick<CopyDependencies, "source">,
+  input: {
+    readonly session: SkillMutationSession;
+    readonly sourceWitness: SkillMutationSourceRef | undefined;
+    readonly witness: SkillCheckoutWitness;
+    readonly proved: ProvedTarget;
+    readonly leaf: string;
+    readonly entryIdentity: { readonly dev: bigint; readonly ino: bigint };
+  },
+): Effect.fn.Return<
+  | { readonly ok: true; readonly generation: Reviews.SkillReviewGenerationBinding | null }
+  | {
+      readonly ok: false;
+      readonly reason: CopyUpdateRefusalReason;
+      readonly guidance?: string;
+    },
+  never
+> {
+  if (input.sourceWitness === undefined) {
+    return { ok: true, generation: null };
+  }
+  if (deps.source === undefined) {
+    return {
+      ok: false,
+      reason: "placement-unavailable",
+      guidance: COPY_REFUSAL_GUIDANCE["placement-unavailable"],
+    };
+  }
+  const sourceResult = yield* Effect.result(
+    deps.source.proveSourceWithGeneration(
+      input.session,
+      input.sourceWitness,
+      input.witness.requested,
+    ),
+  );
+  if (Result.isFailure(sourceResult)) {
+    const failure = sourceResult.failure;
+    if (failure._tag === "SkillMutationTargetError") {
+      return {
+        ok: false,
+        reason: failure.reason,
+        ...(failure.reason === "protected" ? { guidance: COPY_REFUSAL_GUIDANCE.protected } : {}),
+      };
+    }
+    if (failure.reason === "scope-required") {
+      return { ok: false, reason: "scope-required" };
+    }
+    if (failure.reason === "checkout-fallback") {
+      return { ok: false, reason: "checkout-fallback" };
+    }
+    if (failure.reason === "snapshot-expired") {
+      return { ok: false, reason: "expired" };
+    }
+    return { ok: false, reason: "invalid-evidence" };
+  }
+  const { proved: sourceProved, generation } = sourceResult.success;
+  const matchesOwnedPlacement =
+    sourceProved.targetIdentity === input.proved.targetIdentity &&
+    sourceProved.rootKind === input.proved.rootKind &&
+    sourceProved.projectId === input.proved.projectId &&
+    sourceProved.checkoutKey === input.proved.checkoutKey &&
+    sameIdentity(sourceProved.boundary.identity, input.proved.boundary.identity) &&
+    sameIdentity(sourceProved.parent.identity, input.proved.parent.identity) &&
+    sourceProved.leaf === input.leaf &&
+    sourceProved.entry.kind === "present" &&
+    sourceProved.entry.type === "Directory" &&
+    sameIdentity(sourceProved.entry.identity, input.entryIdentity);
+  if (!matchesOwnedPlacement) {
+    return {
+      ok: false,
+      reason: "target-conflict",
+      guidance: COPY_REFUSAL_GUIDANCE["target-conflict"],
+    };
+  }
+  return { ok: true, generation };
+});
+
+const proveAndClassifyOwnedCopyForPreview = Effect.fn(
+  "skillCopy.proveAndClassifyOwnedCopyForPreview",
+)(function* (
+  deps: Pick<CopyDependencies, "placementStore" | "targets" | "worker" | "source">,
+  input: {
+    readonly session: SkillMutationSession;
+    readonly placementId: SkillPlacementId;
+    readonly sourceWitness?: SkillMutationSourceRef | undefined;
+  },
+): Effect.fn.Return<OwnedCopyProofOutcome, never> {
+  const foundResult = yield* Effect.result(
+    deps.placementStore.findPlacementById(input.placementId),
+  );
+  if (Result.isFailure(foundResult)) {
+    const failure = foundResult.failure;
+    if (failure._tag === "SkillPlacementStoreError" && failure.reason === "invalid-input") {
+      return {
+        ok: false,
+        reason: "placement-unavailable",
+        classification: "not-ours",
+        guidance: COPY_REFUSAL_GUIDANCE["placement-unavailable"],
+      };
+    }
+    return { ok: false, reason: "storage-error" };
+  }
+  if (Option.isNone(foundResult.success)) {
+    return {
+      ok: false,
+      reason: "placement-unavailable",
+      classification: "not-ours",
+      guidance: COPY_REFUSAL_GUIDANCE["placement-unavailable"],
+    };
+  }
+
+  const { placement, realizations } = foundResult.success.value;
+  const realization = realizations.length === 1 ? realizations[0] : undefined;
+  if (
+    placement.mode !== "copy" ||
+    placement.intent !== "active" ||
+    placement.installedFingerprint === null ||
+    realization === undefined ||
+    realization.aliasKind !== "neutral" ||
+    realization.entryIdentity === null ||
+    realization.treeFingerprint === null ||
+    realization.leaf !== placement.leaf ||
+    realization.leafKey !== placement.leafKey
+  ) {
+    return {
+      ok: false,
+      reason: "placement-unavailable",
+      classification: "not-ours",
+      guidance: COPY_REFUSAL_GUIDANCE["placement-unavailable"],
+    };
+  }
+
+  const witness = realization.checkoutLocator;
+  const provedResult = yield* Effect.result(
+    deps.targets.proveOwnedDestination(
+      input.session,
+      witness,
+      placement.leaf,
+      realization.entryIdentity,
+    ),
+  );
+  if (Result.isFailure(provedResult)) {
+    const reason = provedResult.failure.reason;
+    if (reason === "protected") {
+      return { ok: false, reason, guidance: COPY_REFUSAL_GUIDANCE.protected };
+    }
+    if (reason === "parent-missing" && witness.requested.kind === "checkout") {
+      return { ok: false, reason, guidance: WORKTREE_PARENT_MISSING_GUIDANCE };
+    }
+    return { ok: false, reason };
+  }
+  const proved = provedResult.success;
+  if (
+    proved.checkoutWitness === undefined ||
+    !hasExactNeutralParentPath(proved.boundary.path, proved.parent.path)
+  ) {
+    return { ok: false, reason: "alternate-parent" };
+  }
+  if (!sameSkillCheckoutWitness(proved.checkoutWitness, witness)) {
+    return { ok: false, reason: "wrong-checkout" };
+  }
+  const ownedRootId = skillPhysicalRootKey({
+    boundaryIdentity: proved.boundary.identity,
+    rootFamily: "neutral",
+  });
+  if (ownedRootId !== realization.ownedRootId) {
+    return { ok: false, reason: "wrong-checkout" };
+  }
+
+  let diskClassification: CopyTreeClassification | null = null;
+  if (proved.entry.kind === "absent") {
+    diskClassification = classifyCopyTree({ ownership: "owned", disk: { kind: "absent" } });
+  } else if (proved.entry.type !== "Directory") {
+    diskClassification = classifyCopyTree({
+      ownership: "owned",
+      disk: { kind: "non-directory" },
+    });
+  } else if (proved.leaf !== placement.leaf) {
+    diskClassification = classifyCopyTree({ ownership: "owned", disk: { kind: "wrong-case" } });
+  } else if (!sameIdentity(proved.entry.identity, realization.entryIdentity)) {
+    diskClassification = classifyCopyTree({
+      ownership: "owned",
+      disk: { kind: "different-identity" },
+    });
+  }
+
+  if (diskClassification !== null) {
+    const refused = decideCopyMutationAccess({
+      action: "update-copy",
+      classification: diskClassification,
+      overwriteEdited: true,
+      alreadyCurrentTarget: false,
+    });
+    if (refused.kind === "refuse") {
+      return {
+        ok: false,
+        reason: refused.reason,
+        classification: refused.classification,
+        guidance: refused.guidance,
+      };
+    }
+    return { ok: false, reason: "target-conflict", classification: "replaced" };
+  }
+
+  if (!proved.operationClasses.includes("filesystem")) {
+    return {
+      ok: false,
+      reason: "target-conflict",
+      classification: "replaced",
+      guidance: COPY_REFUSAL_GUIDANCE["target-conflict"],
+    };
+  }
+
+  const witnessCheck = yield* verifyOptionalSourceWitness(deps, {
+    session: input.session,
+    sourceWitness: input.sourceWitness,
+    witness,
+    proved,
+    leaf: placement.leaf,
+    entryIdentity: realization.entryIdentity,
+  });
+  if (!witnessCheck.ok) {
+    return witnessCheck;
+  }
+
+  const observedResult = yield* Effect.result(deps.worker.observe(proved));
+  if (Result.isFailure(observedResult)) {
+    return {
+      ok: false,
+      reason:
+        observedResult.failure.reason === "unsupported"
+          ? "unsupported-platform"
+          : "placement-unavailable",
+    };
+  }
+  const observed = observedResult.success;
+  if (observed.kind === "absent") {
+    return {
+      ok: false,
+      reason: "target-unavailable",
+      classification: "absent",
+      guidance: COPY_REFUSAL_GUIDANCE["target-unavailable"],
+    };
+  }
+  if (
+    observed.kind !== "tree-summary" ||
+    !sameIdentity(observed.identity, realization.entryIdentity)
+  ) {
+    return {
+      ok: false,
+      reason: "target-conflict",
+      classification: "replaced",
+      guidance: COPY_REFUSAL_GUIDANCE["target-conflict"],
+    };
+  }
+
+  const classification = classifyCopyTree({
+    ownership: "owned",
+    disk: {
+      kind: "owned-directory",
+      rawFingerprintMatchesInstalled: observed.rawFingerprint === placement.installedFingerprint,
+    },
+  });
+  if (classification !== "unchanged" && classification !== "edited") {
+    return {
+      ok: false,
+      reason: "target-conflict",
+      classification,
+      guidance: COPY_REFUSAL_GUIDANCE["target-conflict"],
+    };
+  }
+
+  const beforePlacement: CopyBeforePlacement = {
+    placementId: placement.placementId,
+    packageId: placement.packageId,
+    revisionId: placement.revisionId,
+    componentId: placement.componentId,
+    installedFingerprint: placement.installedFingerprint,
+    rowVersion: placement.rowVersion,
+    realizationCheckoutKey: realization.checkoutKey,
+    ownedRootId: realization.ownedRootId,
+  };
+  const beforeTree: CopyObservedTree = {
+    identity: serializeSkillIdentity(observed.identity),
+    digest: observed.digest,
+    descriptorDigest: observed.descriptorDigest,
+    rawFingerprint: observed.rawFingerprint,
+    classification,
+  };
+
+  return {
+    ok: true,
+    snapshot: {
+      placementId: placement.placementId,
+      witness,
+      proved,
+      leaf: placement.leaf,
+      beforePlacement,
+      beforeTree,
+      summary: observed,
+      sourceGeneration: witnessCheck.generation,
+    },
+  };
+});
+
+const proveOwnedCopyForSeal = Effect.fn("skillCopy.proveOwnedCopyForSeal")(function* (
+  deps: Pick<CopyDependencies, "placementStore" | "targets" | "worker" | "excludes">,
+  input: {
+    readonly session: SkillMutationSession;
+    readonly environmentId: EnvironmentId;
+    readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
+    readonly witness: SkillCheckoutWitness;
+    readonly leaf: string;
+    readonly beforePlacement: CopyBeforePlacement;
+    readonly beforeTree: CopyObservedTree;
+    readonly git: CopyInstallGitPlan;
+  },
+): Effect.fn.Return<ProvedTarget, SkillOperationExecutorError> {
+  const found = yield* deps.placementStore
+    .findPlacementById(input.beforePlacement.placementId)
+    .pipe(
+      Effect.mapError((error) =>
+        error._tag === "SkillPlacementStoreError"
+          ? mapPlacementStoreFailure(error)
+          : toExecutorError("storage-error", error),
+      ),
+    );
+  if (Option.isNone(found)) {
+    return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+  }
+  const { placement, realizations } = found.value;
+  const realization = realizations.length === 1 ? realizations[0] : undefined;
+  const expectedIdentity = parseSkillIdentity(input.beforeTree.identity);
+  if (
+    placement.mode !== "copy" ||
+    placement.intent !== "active" ||
+    placement.rowVersion !== input.beforePlacement.rowVersion ||
+    placement.packageId !== input.beforePlacement.packageId ||
+    placement.revisionId !== input.beforePlacement.revisionId ||
+    placement.componentId !== input.beforePlacement.componentId ||
+    placement.installedFingerprint !== input.beforePlacement.installedFingerprint ||
+    placement.leaf !== input.leaf ||
+    realization === undefined ||
+    realization.aliasKind !== "neutral" ||
+    realization.checkoutKey !== input.beforePlacement.realizationCheckoutKey ||
+    realization.ownedRootId !== input.beforePlacement.ownedRootId ||
+    realization.entryIdentity === null ||
+    !sameIdentity(realization.entryIdentity, expectedIdentity) ||
+    !sameSkillCheckoutWitness(realization.checkoutLocator, input.witness)
+  ) {
+    return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+  }
+
+  const proved = yield* deps.targets
+    .proveOwnedDestination(input.session, input.witness, input.leaf, expectedIdentity)
+    .pipe(
+      Effect.mapError((error) =>
+        toExecutorError(
+          "changed",
+          error,
+          error.reason === "protected"
+            ? COPY_REFUSAL_GUIDANCE.protected
+            : COPY_REFUSAL_GUIDANCE.changed,
+        ),
+      ),
+    );
+  if (
+    proved.targetIdentity !== input.targetIdentity ||
+    !hasExactNeutralParentPath(proved.boundary.path, proved.parent.path) ||
+    proved.checkoutWitness === undefined ||
+    !sameSkillCheckoutWitness(proved.checkoutWitness, input.witness) ||
+    proved.leaf !== input.leaf ||
+    proved.entry.kind !== "present" ||
+    proved.entry.type !== "Directory" ||
+    !sameIdentity(proved.entry.identity, expectedIdentity) ||
+    !proved.operationClasses.includes("filesystem")
+  ) {
+    return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+  }
+
+  yield* verifyGitStateForSeal(deps, {
+    proved,
+    environmentId: input.environmentId,
+    git: input.git,
+  });
+
+  const observed = yield* deps.worker
+    .observe(proved)
+    .pipe(
+      Effect.mapError((error) =>
+        error.reason === "conflict"
+          ? toExecutorError("changed", error, COPY_REFUSAL_GUIDANCE.changed)
+          : toExecutorError("placement-unavailable", error),
+      ),
+    );
+  if (
+    observed.kind !== "tree-summary" ||
+    !matchesSerializedSkillIdentity(observed.identity, input.beforeTree.identity) ||
+    observed.digest !== input.beforeTree.digest ||
+    observed.descriptorDigest !== input.beforeTree.descriptorDigest ||
+    observed.rawFingerprint !== input.beforeTree.rawFingerprint
+  ) {
+    return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+  }
+  return proved;
+});
+
+const captureOwnedCopyPreimageInSeal = Effect.fn("skillCopy.captureOwnedCopyPreimageInSeal")(
+  function* (
+    deps: Pick<CopyDependencies, "journal" | "worker">,
+    input: {
+      readonly proved: ProvedTarget;
+      readonly beforeTree: CopyObservedTree;
+    },
+  ): Effect.fn.Return<
+    Journal.SkillOperationStagedArchive,
+    SkillOperationExecutorError,
+    Scope.Scope
+  > {
+    const slot = yield* deps.journal.allocateCaptureSlot().pipe(Effect.mapError(mapJournalFailure));
+    const expectedIdentity = parseSkillIdentity(input.beforeTree.identity);
+
+    const capturedResult = yield* Effect.result(
+      deps.worker.captureTree(input.proved, slot.locator, {
+        expected: {
+          identity: expectedIdentity,
+          digest: input.beforeTree.digest,
+        },
+        maxArchiveBytes: slot.maxBytes,
+      }),
+    );
+
+    if (Result.isFailure(capturedResult)) {
+      yield* Effect.ignore(slot.abort());
+      const workerError = capturedResult.failure;
+      if (workerError.reason === "conflict") {
+        return yield* toExecutorError("changed", workerError, COPY_REFUSAL_GUIDANCE.changed);
+      }
+      return yield* toExecutorError("placement-unavailable", workerError);
+    }
+
+    const captured = capturedResult.success;
+    if (captured.kind === "too-large") {
+      yield* Effect.ignore(slot.abort());
+      return yield* toExecutorError(
+        "preimage-too-large",
+        undefined,
+        COPY_REFUSAL_GUIDANCE["preimage-too-large"],
+      );
+    }
+    if (captured.kind === "not-reproducible") {
+      yield* Effect.ignore(slot.abort());
+      return yield* toExecutorError(
+        "not-reproducible",
+        undefined,
+        COPY_REFUSAL_GUIDANCE["not-reproducible"],
+      );
+    }
+
+    if (
+      !sameIdentity(captured.image.identity, expectedIdentity) ||
+      captured.image.digest !== input.beforeTree.digest ||
+      captured.image.descriptorDigest !== input.beforeTree.descriptorDigest ||
+      captured.image.rawFingerprint !== input.beforeTree.rawFingerprint
+    ) {
+      yield* Effect.ignore(slot.abort());
+      return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+    }
+
+    const recorded = yield* Effect.result(slot.recordCaptured(captured.archive.fileIdentity));
+    if (Result.isFailure(recorded)) {
+      yield* Effect.ignore(slot.abort());
+      return yield* mapJournalFailure(recorded.failure);
+    }
+
+    return {
+      kind: "staged-archive",
+      slot,
+      sha256: captured.archive.sha256,
+      byteLength: captured.archive.byteLength,
+      fileIdentity: captured.archive.fileIdentity,
+    };
+  },
+);
+
 export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(function* (
-  deps: CopyInstallDependencies,
+  deps: CopyDependencies,
   input: CopyInstallPreviewInput,
 ): Effect.fn.Return<CopyInstallPreviewResult, never> {
   const authResult = yield* Effect.result(requireSkillMutationAuthority(input.session));
@@ -308,7 +1126,9 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
     return {
       status: "refused",
       reason:
-        failure._tag === "SkillPlacementStoreError" && failure.reason !== "corrupt-row"
+        failure._tag === "SkillPlacementStoreError" &&
+        failure.reason !== "corrupt-row" &&
+        failure.reason !== "version-conflict"
           ? failure.reason
           : "storage-error",
     };
@@ -341,51 +1161,15 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
     };
   }
 
-  let gitPlan: CopyInstallGitPlan;
-  let needsExcludeWrite = false;
-  if (proved.git.kind === "none") {
-    gitPlan = { kind: "none", reason: proved.git.reason };
-  } else {
-    const inspectedResult = yield* Effect.result(
-      deps.excludes.inspect({
-        target: proved,
-        environmentId: input.environmentId,
-        verifyPaths: [PREVIEW_SAMPLE_STAGE_SLOT],
-      }),
-    );
-    if (Result.isFailure(inspectedResult) || inspectedResult.success.status !== "ok") {
-      return { status: "refused", reason: "git-exclude-unavailable" };
-    }
-    const inspected = inspectedResult.success;
-    const expectedEdit = planSkillExcludeEdit({
-      existing: null,
-      environmentId: input.environmentId,
-      rules: { managedLinkLeaves: inspected.managedLeaves, slotsInUse: true },
-    });
-    if (!expectedEdit.ok || expectedEdit.blockDigest === null) {
-      return { status: "refused", reason: "git-exclude-unavailable" };
-    }
-    const expectedBlockDigest = expectedEdit.blockDigest as LibraryContentDigest;
-    needsExcludeWrite =
-      !inspected.blockPresent ||
-      !inspected.hasReservedSlotRules ||
-      inspected.blockDigest !== expectedBlockDigest;
-
-    if (inspected.verification?.status === "ineffective") {
-      const obstruction = inspected.verification.obstruction;
-      if (!needsExcludeWrite || obstruction === "tracked" || obstruction === "negated") {
-        return { status: "refused", reason: "git-exclude-ineffective" };
-      }
-    }
-    gitPlan = {
-      kind: "owned",
-      environmentId: input.environmentId,
-      initialBlockPresent: inspected.blockPresent,
-      initialBlockDigest: inspected.blockDigest as LibraryContentDigest | null,
-      expectedBlockDigest,
-      managedLinkLeaves: [...inspected.managedLeaves],
-    };
+  const gitPreflight = yield* planOwnedGitExcludesForPreview(deps, {
+    proved,
+    environmentId: input.environmentId,
+    verifyPaths: [PREVIEW_SAMPLE_STAGE_SLOT],
+  });
+  if (!gitPreflight.ok) {
+    return { status: "refused", reason: gitPreflight.reason };
   }
+  const { gitPlan, needsExcludeWrite } = gitPreflight;
 
   const packetResult = yield* Effect.result(buildCopyPacket(deps, input.ref, input.spaceHint));
   if (Result.isFailure(packetResult)) {
@@ -479,11 +1263,11 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
 });
 
 const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
-  deps: CopyInstallDependencies,
+  deps: CopyDependencies,
   input: CopyInstallApplyInput,
   claimedReview: Parameters<Executor.SkillOperationExecuteRequest["seal"]>[0],
   packet: PreparedCopyPacket,
-  observer: ReturnType<typeof makeCopyInstallObserver>,
+  observer: ReturnType<typeof makeCopyOperationObserver>,
 ): Effect.fn.Return<Executor.SkillOperationSealedPlan, SkillOperationExecutorError> {
   if (claimedReview.action !== "install-copy") {
     return yield* toExecutorError("review-invalid");
@@ -507,31 +1291,11 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
   ) {
     return yield* toExecutorError("changed");
   }
-  if (proved.git.kind !== meta.git.kind) {
-    return yield* toExecutorError("changed");
-  }
-  if (proved.git.kind === "owned" && meta.git.kind === "owned") {
-    const inspected = yield* deps.excludes
-      .inspect({
-        target: proved,
-        environmentId: input.environmentId,
-      })
-      .pipe(Effect.mapError((error) => toExecutorError("changed", error)));
-    if (
-      inspected.status !== "ok" ||
-      inspected.blockPresent !== meta.git.initialBlockPresent ||
-      inspected.blockDigest !== meta.git.initialBlockDigest ||
-      !sameStringArray(inspected.managedLeaves, meta.git.managedLinkLeaves)
-    ) {
-      return yield* toExecutorError("changed");
-    }
-  } else if (
-    proved.git.kind === "none" &&
-    meta.git.kind === "none" &&
-    proved.git.reason !== meta.git.reason
-  ) {
-    return yield* toExecutorError("changed");
-  }
+  yield* verifyGitStateForSeal(deps, {
+    proved,
+    environmentId: input.environmentId,
+    git: meta.git,
+  });
 
   const scopeKind = meta.witness.scope === "environment" ? "environment" : "project";
   const ownedRootId = skillPhysicalRootKey({
@@ -658,11 +1422,11 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
 });
 
 export const applyCopyInstall = Effect.fn("skillCopy.applyCopyInstall")(function* (
-  deps: CopyInstallDependencies,
+  deps: CopyDependencies,
   input: CopyInstallApplyInput,
 ): Effect.fn.Return<Executor.SkillOperationExecuteResult, SkillOperationExecutorError> {
   let preparedPacket: PreparedCopyPacket | null = null;
-  const observer = makeCopyInstallObserver({
+  const observer = makeCopyOperationObserver({
     targets: deps.targets,
     excludes: deps.excludes,
     worker: deps.worker,
@@ -703,6 +1467,410 @@ export const applyCopyInstall = Effect.fn("skillCopy.applyCopyInstall")(function
         return yield* toExecutorError("review-invalid");
       }
       return yield* sealCopyInstall(deps, input, claimedReview, preparedPacket, observer);
+    }),
+  });
+});
+
+export const previewCopyUpdate = Effect.fn("skillCopy.previewCopyUpdate")(function* (
+  deps: CopyDependencies,
+  input: CopyUpdatePreviewInput,
+): Effect.fn.Return<CopyUpdatePreviewResult, never> {
+  const authResult = yield* Effect.result(requireSkillMutationAuthority(input.session));
+  if (Result.isFailure(authResult)) {
+    return { status: "refused", reason: authResult.failure.reason };
+  }
+  if (!isSupportedWorkerHost(deps.platform, deps.architecture)) {
+    return { status: "refused", reason: "unsupported-platform" };
+  }
+
+  const owned = yield* proveAndClassifyOwnedCopyForPreview(deps, {
+    session: input.session,
+    placementId: input.placementId,
+    sourceWitness: input.sourceWitness,
+  });
+  if (!owned.ok) {
+    return {
+      status: "refused",
+      reason: owned.reason,
+      ...(owned.classification === undefined ? {} : { classification: owned.classification }),
+      ...(owned.guidance === undefined ? {} : { guidance: owned.guidance }),
+    };
+  }
+  const { snapshot } = owned;
+  const overwriteEdited = input.overwriteEdited === true;
+
+  if (snapshot.beforeTree.classification === "edited" && !overwriteEdited) {
+    const decision = decideCopyMutationAccess({
+      action: "update-copy",
+      classification: "edited",
+      overwriteEdited: false,
+      alreadyCurrentTarget: false,
+    });
+    if (decision.kind === "refuse") {
+      return {
+        status: "refused",
+        reason: decision.reason,
+        classification: decision.classification,
+        guidance: decision.guidance,
+      };
+    }
+  }
+
+  const packetResult = yield* Effect.result(buildCopyPacket(deps, input.ref, input.spaceHint));
+  if (Result.isFailure(packetResult)) {
+    return { status: "refused", reason: packetResult.failure };
+  }
+  const packet = packetResult.success;
+
+  const alreadyCurrentTarget =
+    snapshot.beforePlacement.packageId === input.ref.packageId &&
+    snapshot.beforePlacement.revisionId === input.ref.revisionId &&
+    snapshot.beforePlacement.componentId === input.ref.componentId &&
+    snapshot.beforeTree.descriptorDigest === packet.descriptorDigest;
+
+  const accessDecision = decideCopyMutationAccess({
+    action: "update-copy",
+    classification: snapshot.beforeTree.classification,
+    overwriteEdited,
+    alreadyCurrentTarget,
+  });
+  if (accessDecision.kind === "refuse") {
+    return {
+      status: "refused",
+      reason: accessDecision.reason,
+      classification: accessDecision.classification,
+      guidance: accessDecision.guidance,
+    };
+  }
+  if (accessDecision.kind === "unchanged") {
+    return {
+      status: "unchanged",
+      placementId: snapshot.placementId,
+      targetIdentity: snapshot.proved.targetIdentity,
+      leaf: snapshot.leaf,
+      classification: "unchanged",
+      reason: accessDecision.reason,
+      guidance: accessDecision.guidance,
+    };
+  }
+
+  if (isCopySummaryOverArchiveCap(snapshot.summary)) {
+    return {
+      status: "refused",
+      reason: "preimage-too-large",
+      classification: snapshot.beforeTree.classification,
+      guidance: COPY_REFUSAL_GUIDANCE["preimage-too-large"],
+    };
+  }
+
+  const draftCheck = yield* Effect.result(
+    deps.placementStore.validateCopyPlacementUpdateDraft({
+      placementId: snapshot.placementId,
+      expectedRowVersion: snapshot.beforePlacement.rowVersion,
+      realizationCheckoutKey: snapshot.beforePlacement.realizationCheckoutKey,
+      expectedOwnedRootId: snapshot.beforePlacement.ownedRootId,
+      expectedEntryIdentity: parseSkillIdentity(snapshot.beforeTree.identity),
+      packageId: input.ref.packageId,
+      revisionId: input.ref.revisionId,
+      componentId: input.ref.componentId,
+    }),
+  );
+  if (Result.isFailure(draftCheck)) {
+    return {
+      status: "refused",
+      reason: draftCheck.failure.reason === "limit" ? "limit" : "invalid-input",
+    };
+  }
+
+  const gitPreflight = yield* planOwnedGitExcludesForPreview(deps, {
+    proved: snapshot.proved,
+    environmentId: input.environmentId,
+    verifyPaths: [PREVIEW_SAMPLE_QUARANTINE_SLOT, PREVIEW_SAMPLE_STAGE_SLOT],
+  });
+  if (!gitPreflight.ok) {
+    return { status: "refused", reason: gitPreflight.reason };
+  }
+  const { gitPlan, needsExcludeWrite } = gitPreflight;
+
+  const steps: ReadonlyArray<CopyUpdateStepKind> = needsExcludeWrite
+    ? ["ensure-git-exclude", "quarantine-copy", "publish-copy", "discard-quarantine"]
+    : ["quarantine-copy", "publish-copy", "discard-quarantine"];
+
+  const preconditionDigest = copyUpdatePreconditionDigest({
+    placementId: snapshot.placementId,
+    witness: snapshot.witness,
+    targetIdentity: snapshot.proved.targetIdentity,
+    leaf: snapshot.leaf,
+    beforePlacement: snapshot.beforePlacement,
+    beforeTree: snapshot.beforeTree,
+    overwriteEdited,
+    ref: input.ref,
+    provenanceKind: packet.provenanceKind,
+    portableDigest: packet.portableDigest,
+    descriptorDigest: packet.descriptorDigest,
+    git: gitPlan,
+    steps,
+  });
+
+  const metadata: CopyUpdateReviewMetadata = {
+    copyReviewVersion: 1,
+    mode: "update-copy",
+    placementId: snapshot.placementId,
+    witness: snapshot.witness,
+    leaf: snapshot.leaf,
+    beforePlacement: snapshot.beforePlacement,
+    beforeTree: snapshot.beforeTree,
+    overwriteEdited,
+    packageId: input.ref.packageId,
+    revisionId: input.ref.revisionId,
+    componentId: input.ref.componentId,
+    ...(input.spaceHint === undefined ? {} : { spaceHint: input.spaceHint }),
+    provenanceKind: packet.provenanceKind,
+    portableDigest: packet.portableDigest,
+    descriptorDigest: packet.descriptorDigest,
+    fileCount: packet.fileCount,
+    totalBytes: packet.totalBytes,
+    git: gitPlan,
+    steps,
+    preconditionDigest,
+  };
+
+  const issuedResult = yield* Effect.result(
+    deps.reviews.issue({
+      environmentId: input.environmentId,
+      sessionId: input.session.sessionId,
+      authority: input.session.authority,
+      scopes: input.session.scopes,
+      operationClass: "filesystem",
+      action: "update-copy",
+      sourceGeneration: snapshot.sourceGeneration,
+      evidence: {
+        targetIdentity: snapshot.proved.targetIdentity,
+        version: preconditionDigest,
+        metadata,
+      },
+    }),
+  );
+  if (Result.isFailure(issuedResult)) {
+    return { status: "refused", reason: issuedResult.failure.reason };
+  }
+
+  return {
+    status: "ready",
+    reviewId: issuedResult.success.reviewId,
+    expiresAt: issuedResult.success.expiresAt,
+    placementId: snapshot.placementId,
+    targetIdentity: snapshot.proved.targetIdentity,
+    projectId: snapshot.proved.projectId,
+    checkoutKey: snapshot.proved.checkoutKey,
+    leaf: snapshot.leaf,
+    mode: "copy",
+    classification: snapshot.beforeTree.classification,
+    overwriteEdited,
+    currentRef: {
+      packageId: snapshot.beforePlacement.packageId,
+      revisionId: snapshot.beforePlacement.revisionId,
+      componentId: snapshot.beforePlacement.componentId,
+    },
+    nextRef: input.ref,
+    beforeTree: snapshot.beforeTree,
+    provenance: {
+      kind: packet.provenanceKind,
+      portableDigest: packet.portableDigest,
+      descriptorDigest: packet.descriptorDigest,
+    },
+    files: {
+      fileCount: packet.fileCount,
+      totalBytes: packet.totalBytes,
+      executableCount: packet.executableCount,
+    },
+    gitEffect:
+      gitPlan.kind === "none"
+        ? { kind: "none", reason: gitPlan.reason }
+        : {
+            kind: needsExcludeWrite ? "write-exclude-block" : "exclude-block-present",
+            expectedBlockDigest: gitPlan.expectedBlockDigest,
+          },
+    steps,
+    preconditionDigest,
+  };
+});
+
+const sealCopyUpdate = Effect.fn("skillCopy.sealCopyUpdate")(function* (
+  deps: CopyDependencies,
+  input: CopyUpdateApplyInput,
+  claimedReview: Parameters<Executor.SkillOperationExecuteRequest["seal"]>[0],
+  packet: PreparedCopyPacket,
+  observer: ReturnType<typeof makeCopyOperationObserver>,
+): Effect.fn.Return<Executor.SkillOperationSealedPlan, SkillOperationExecutorError, Scope.Scope> {
+  if (claimedReview.action !== "update-copy") {
+    return yield* toExecutorError("review-invalid");
+  }
+  const decoded = decodeCopyUpdateReviewMetadata(claimedReview.evidence.metadata);
+  if (Option.isNone(decoded)) {
+    return yield* toExecutorError("review-invalid");
+  }
+  const meta = decoded.value;
+
+  const proved = yield* proveOwnedCopyForSeal(deps, {
+    session: input.session,
+    environmentId: input.environmentId,
+    targetIdentity: claimedReview.evidence.targetIdentity,
+    witness: meta.witness,
+    leaf: meta.leaf,
+    beforePlacement: meta.beforePlacement,
+    beforeTree: meta.beforeTree,
+    git: meta.git,
+  });
+
+  const validatedUpdateDraft = yield* deps.placementStore
+    .validateCopyPlacementUpdateDraft({
+      placementId: meta.placementId,
+      expectedRowVersion: meta.beforePlacement.rowVersion,
+      realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
+      expectedOwnedRootId: meta.beforePlacement.ownedRootId,
+      expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
+      packageId: meta.packageId,
+      revisionId: meta.revisionId,
+      componentId: meta.componentId,
+    })
+    .pipe(Effect.mapError(mapPlacementStoreFailure));
+
+  const stagedArchive = yield* captureOwnedCopyPreimageInSeal(deps, {
+    proved,
+    beforeTree: meta.beforeTree,
+  });
+
+  const persistedPlan: CopyUpdatePersistedPlan = {
+    copyVersion: 1,
+    mode: "update-copy",
+    placementId: meta.placementId,
+    witness: meta.witness,
+    leaf: meta.leaf,
+    beforePlacement: meta.beforePlacement,
+    beforeTree: meta.beforeTree,
+    afterRowVersion: meta.beforePlacement.rowVersion + 1,
+    packageId: meta.packageId,
+    revisionId: meta.revisionId,
+    componentId: meta.componentId,
+    provenanceKind: meta.provenanceKind,
+    portableDigest: meta.portableDigest,
+    descriptorDigest: meta.descriptorDigest,
+    fileCount: meta.fileCount,
+    totalBytes: meta.totalBytes,
+    git: meta.git,
+    steps: meta.steps,
+  };
+  const stepImages = copyPersistedStepImages(persistedPlan);
+  let publishedImage: SkillTreeImage | null = null;
+  const steps = yield* buildCopyUpdateSteps(deps, {
+    environmentId: input.environmentId,
+    witness: meta.witness,
+    targetIdentity: proved.targetIdentity,
+    leaf: meta.leaf,
+    git: meta.git,
+    beforeTree: meta.beforeTree,
+    stagedArchive,
+    steps: persistedPlan.steps,
+    stepImages,
+    copyPlan: packet.copyPlan,
+    onPublished: (image) => {
+      publishedImage = image;
+    },
+  });
+
+  const claims = buildSkillRootClaims({
+    scope: meta.witness.scope,
+    projectId: meta.witness.projectId,
+    checkoutKey: meta.witness.checkoutKey,
+    boundaryIdentity: proved.boundary.identity,
+    rootFamilies: ["neutral"],
+    leafKey: skillLeafKey(meta.leaf),
+  });
+  const checkLive = composeProjectLiveCheck(
+    deps.sql,
+    meta.witness.projectId,
+    meta.witness.workspaceRoot,
+    input.checkLive,
+  );
+
+  return {
+    kind: "update",
+    targetIdentity: proved.targetIdentity,
+    preconditionDigest: meta.preconditionDigest,
+    operationClasses: ["filesystem"],
+    projectId: meta.witness.projectId,
+    claims,
+    plan: persistedPlan,
+    steps,
+    ...(checkLive === undefined ? {} : { checkLive }),
+    observer,
+    commitApplied: Effect.fn("skillCopy.update.commitApplied")(function* (opId) {
+      if (publishedImage === null) {
+        return yield* new SkillOperationSettlementError({ reason: "invalid-settlement" });
+      }
+      yield* deps.placementStore
+        .updateCopyPlacementCas(validatedUpdateDraft, {
+          installedFingerprint: publishedImage.rawFingerprint,
+          treeFingerprint: publishedImage.digest,
+          entryIdentity: publishedImage.identity,
+          lastOperationId: opId,
+        })
+        .pipe(
+          Effect.catchTags({
+            SkillPlacementStoreError: (error) => Effect.fail(mapPlacementSettlementFailure(error)),
+          }),
+        );
+    }),
+  } satisfies Executor.SkillOperationSealedPlan;
+});
+
+export const applyCopyUpdate = Effect.fn("skillCopy.applyCopyUpdate")(function* (
+  deps: CopyDependencies,
+  input: CopyUpdateApplyInput,
+): Effect.fn.Return<Executor.SkillOperationExecuteResult, SkillOperationExecutorError> {
+  let preparedPacket: PreparedCopyPacket | null = null;
+  const observer = makeCopyOperationObserver({
+    targets: deps.targets,
+    excludes: deps.excludes,
+    worker: deps.worker,
+  });
+
+  return yield* deps.executor.execute({
+    session: input.session,
+    environmentId: input.environmentId,
+    reviewId: input.reviewId,
+    requestId: input.requestId,
+    operationClass: "filesystem",
+    direction: "forward",
+    prepare: Effect.fn("skillCopy.update.prepare")(function* (review) {
+      if (review.action !== "update-copy") {
+        return yield* toExecutorError("review-invalid");
+      }
+      const decoded = decodeCopyUpdateReviewMetadata(review.evidence.metadata);
+      if (Option.isNone(decoded)) {
+        return yield* toExecutorError("review-invalid");
+      }
+      const meta = decoded.value;
+      preparedPacket = yield* prepareCopyPacketForReview(deps, {
+        ref: {
+          packageId: meta.packageId,
+          revisionId: meta.revisionId,
+          componentId: meta.componentId,
+        },
+        ...(meta.spaceHint === undefined ? {} : { spaceHint: meta.spaceHint }),
+        provenanceKind: meta.provenanceKind,
+        portableDigest: meta.portableDigest,
+        descriptorDigest: meta.descriptorDigest,
+        fileCount: meta.fileCount,
+        totalBytes: meta.totalBytes,
+      });
+    }),
+    seal: Effect.fn("skillCopy.update.seal")(function* (claimedReview) {
+      if (preparedPacket === null) {
+        return yield* toExecutorError("review-invalid");
+      }
+      return yield* sealCopyUpdate(deps, input, claimedReview, preparedPacket, observer);
     }),
   });
 });

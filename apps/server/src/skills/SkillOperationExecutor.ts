@@ -559,8 +559,9 @@ const make = Effect.gen(function* () {
         );
         if (
           observer !== undefined &&
-          (yield* observeOperationOutcome(worker, candidateOperation, observer)).kind ===
-            "inconclusive"
+          (yield* observeOperationOutcome(worker, candidateOperation, observer, undefined, {
+            allowExpectedLiveSlots: !isLastStep,
+          })).kind === "inconclusive"
         ) {
           return { reason: "postimage-mismatch", unsent: false } satisfies ForwardDiagnosis;
         }

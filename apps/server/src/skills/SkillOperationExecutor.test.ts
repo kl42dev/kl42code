@@ -7216,4 +7216,198 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         }
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "permits observer-declared live quarantine slots during intermediate forward verification while rejecting them on final step and settlement",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-exec-live-slot-" });
+
+        let activeLeftovers: Array<{
+          readonly kind: "stage" | "quarantine" | "swap";
+          readonly operationId: SkillOperationId;
+        }> = [];
+        let images = ["pre-0", "pre-1"];
+        const worker = {
+          dispatch: (job: { readonly op: string }) => {
+            if (job.op === "listLeftovers") {
+              return Effect.succeed([...activeLeftovers]);
+            }
+            return Effect.succeed({ kind: "absent" });
+          },
+        } as unknown as Worker.SkillMutationWorker["Service"];
+
+        const observer: Executor.SkillOperationObserver = {
+          proveTargets: () => Effect.succeed([fakeProof()]),
+          expectedLiveSlots: (operation) =>
+            operation.steps[0]?.state === "done" && operation.steps[1]?.state === "pending"
+              ? ["quarantine"]
+              : [],
+          observeSteps: () => Effect.succeed([...images]),
+          isSafePartialPrefix: () => true,
+        };
+
+        const dbPath = path.join(root, "statev2.sqlite");
+        const baseDeps = Layer.mergeAll(
+          NodeSqliteClient.layer({ filename: dbPath }),
+          ServerConfig.layerTest(root, root),
+          Layer.succeed(Worker.SkillMutationWorker, worker),
+          Reviews.layer,
+        );
+        const fullLayer = Executor.layer.pipe(
+          Layer.provideMerge(
+            Startup.layer.pipe(
+              Layer.provide(
+                Layer.succeed(Executor.SkillOperationExecutorConfig, {
+                  startupInspectors: { update: observer },
+                }),
+              ),
+            ),
+          ),
+          Layer.provideMerge(Journal.layer),
+          Layer.provideMerge(baseDeps),
+        );
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* runMigrations();
+          const reviews = yield* Reviews.SkillOperationReviews;
+          const executor = yield* Executor.SkillOperationExecutor;
+          yield* executor.classifyOnStart();
+
+          // 1. Happy path: step 0 creates quarantine slot, step 1 removes it -> applied.
+          const revOk = yield* issueReview(reviews, { action: "update" });
+          const resOk = yield* executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revOk.reviewId,
+            requestId: SkillOperationRequestId.make("req-live-slot-ok"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  kind: "update",
+                  observer,
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: (opId) =>
+                        Effect.sync(() => {
+                          activeLeftovers = [{ kind: "quarantine", operationId: opId }];
+                          images = ["post-0", "pre-1"];
+                          return { kind: "done" as const, receipt: absentReceipt };
+                        }),
+                    },
+                    {
+                      preimage: "pre-1",
+                      postimage: "post-1",
+                      undo: null,
+                      run: () =>
+                        Effect.sync(() => {
+                          activeLeftovers = [];
+                          images = ["post-0", "post-1"];
+                          return { kind: "done" as const, receipt: absentReceipt };
+                        }),
+                    },
+                  ],
+                }),
+              ),
+          });
+          assert.strictEqual(resOk.operation.status, "applied");
+
+          // 2. Failure on step 1 while quarantine remains -> settlement NEVER allows live slots -> repair-required!
+          activeLeftovers = [];
+          images = ["pre-0", "pre-1"];
+          const revFail = yield* issueReview(reviews, { action: "update" });
+          const resFail = yield* executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revFail.reviewId,
+            requestId: SkillOperationRequestId.make("req-live-slot-fail"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  kind: "update",
+                  observer,
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: (opId) =>
+                        Effect.sync(() => {
+                          activeLeftovers = [{ kind: "quarantine", operationId: opId }];
+                          images = ["post-0", "pre-1"];
+                          return { kind: "done" as const, receipt: absentReceipt };
+                        }),
+                    },
+                    {
+                      preimage: "pre-1",
+                      postimage: "post-1",
+                      undo: null,
+                      run: () =>
+                        Effect.succeed({ kind: "conflict" as const, reason: "step-1-failed" }),
+                    },
+                  ],
+                }),
+              ),
+          });
+          assert.strictEqual(resFail.operation.status, "repair-required");
+
+          // Clear repair claim so next scenario can test unexpected stage slot.
+          yield* sql`DELETE FROM skill_operation_claims WHERE op_id = ${resFail.operation.opId}`;
+          yield* sql`UPDATE skill_operations SET status = 'retired' WHERE op_id = ${resFail.operation.opId}`;
+
+          // 3. Unexpected stage slot during step 0 is rejected even during forward verification -> repair-required.
+          activeLeftovers = [];
+          images = ["pre-0", "pre-1"];
+          const revStage = yield* issueReview(reviews, { action: "update" });
+          const resStage = yield* executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revStage.reviewId,
+            requestId: SkillOperationRequestId.make("req-live-slot-stage"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  kind: "update",
+                  observer,
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: (opId) =>
+                        Effect.sync(() => {
+                          activeLeftovers = [
+                            { kind: "quarantine", operationId: opId },
+                            { kind: "stage", operationId: opId },
+                          ];
+                          images = ["post-0", "pre-1"];
+                          return { kind: "done" as const, receipt: absentReceipt };
+                        }),
+                    },
+                    {
+                      preimage: "pre-1",
+                      postimage: "post-1",
+                      undo: null,
+                      run: () => Effect.succeed({ kind: "done" as const, receipt: absentReceipt }),
+                    },
+                  ],
+                }),
+              ),
+          });
+          assert.strictEqual(resStage.operation.status, "repair-required");
+        }).pipe(Effect.provide(fullLayer));
+      }).pipe(Effect.provide(runLayer)),
+  );
 });
