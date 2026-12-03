@@ -16,6 +16,7 @@ import { describe, expect } from "vite-plus/test";
 import * as Base64Url from "effect/encoding/Base64Url";
 import { parseTurnDiffFilesFromNumstat } from "./Diffs.ts";
 import * as CheckpointStore from "./CheckpointStore.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ServerConfig from "../config.ts";
@@ -27,15 +28,21 @@ function checkpointRefForThreadTurn(threadId: ThreadId, turnCount: number): Chec
 const layerServerConfig = ServerConfig.ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-checkpoint-store-test-",
 });
+const layerGitProcessTest = GitProcess.layerDefault.pipe(
+  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
 const layerVcsProcessTest = VcsProcess.layer.pipe(
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
-const layerVcsDriverTest = VcsDriverRegistry.layer.pipe(Layer.provide(layerVcsProcessTest));
+const layerVcsDriverTest = VcsDriverRegistry.layer.pipe(
+  Layer.provide(Layer.merge(layerGitProcessTest, layerVcsProcessTest)),
+);
 const layerCheckpointStoreTest = CheckpointStore.layer.pipe(
   Layer.provideMerge(layerVcsDriverTest),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 const layerTest = layerCheckpointStoreTest.pipe(
+  Layer.provideMerge(layerGitProcessTest),
   Layer.provideMerge(layerVcsProcessTest),
   Layer.provideMerge(layerVcsDriverTest),
   Layer.provideMerge(layerServerConfig),
@@ -65,12 +72,13 @@ function git(
   cwd: string,
   args: ReadonlyArray<string>,
   options: { readonly committedAt?: string; readonly allowNonZeroExit?: boolean } = {},
-): Effect.Effect<string, VcsError, VcsProcess.VcsProcess> {
+): Effect.Effect<string, VcsError, GitProcess.GitProcess> {
   return Effect.gen(function* () {
-    const vcsProcess = yield* VcsProcess.VcsProcess;
-    const result = yield* vcsProcess.run({
+    const gitProcess = yield* GitProcess.GitProcess;
+    const result = yield* gitProcess.run({
       operation: "CheckpointStore.test.git",
-      command: "git",
+      executionClass: "automatic",
+      checkout: cwd,
       cwd,
       args,
       timeoutMs: 10_000,
@@ -90,7 +98,7 @@ function initRepoWithCommit(
 ): Effect.Effect<
   void,
   VcsError | PlatformError.PlatformError,
-  VcsProcess.VcsProcess | FileSystem.FileSystem
+  GitProcess.GitProcess | FileSystem.FileSystem
 > {
   return Effect.gen(function* () {
     yield* git(cwd, ["init"]);

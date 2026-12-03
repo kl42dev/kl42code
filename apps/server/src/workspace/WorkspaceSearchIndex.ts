@@ -40,7 +40,7 @@ import {
   type ServerInternalPathGuard,
 } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
-import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
 import { nativeRealPath } from "./resolvedPaths.ts";
 
@@ -551,14 +551,15 @@ function mergeSymlinkMatches(
 
 // fff applies .gitignore files only; Git also ignores paths from .git/info/exclude and the global excludes file.
 const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths")(function* (
-  vcsProcess: VcsProcess.VcsProcess["Service"],
+  gitProcess: GitProcess.GitProcess["Service"],
   cwd: string,
   hostIsWindows: boolean,
 ) {
-  const result = yield* vcsProcess
+  const result = yield* gitProcess
     .run({
       operation: "WorkspaceSearchIndex.listGitIgnoredPaths",
-      command: "git",
+      executionClass: "automatic",
+      checkout: cwd,
       args: [
         "-c",
         "core.fsmonitor=false",
@@ -668,7 +669,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const hostIsWindows = yield* HostProcess.isWindows;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const vcsProcess = yield* VcsProcess.VcsProcess;
+  const gitProcess = yield* GitProcess.resolveOrMake;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const internalPathGuard = Option.isSome(serverConfig)
     ? yield* makeServerInternalPathGuardForConfig(serverConfig.value)
@@ -748,7 +749,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const loadIgnoredState = Effect.fn("WorkspaceSearchIndex.loadIgnoredState")(function* () {
     const decide = makeIgnoreFileDecider();
     const ignored = new Set<string>();
-    for (const entry of yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows)) {
+    for (const entry of yield* listGitIgnoredPaths(gitProcess, cwd, hostIsWindows)) {
       const relativePath = trimDirectorySeparator(entry);
       if ((yield* decide(relativePath, entry.endsWith("/"))) !== "included") {
         ignored.add(relativePath);
@@ -887,10 +888,11 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       readonly onlyMatching: boolean;
     },
   ) {
-    return yield* vcsProcess
+    return yield* gitProcess
       .run({
         operation: "WorkspaceSearchIndex.gitGrep",
-        command: "git",
+        executionClass: "automatic",
+        checkout: cwd,
         args: [
           "-c",
           "core.quotePath=false",
@@ -1370,10 +1372,11 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       repository ? entry.path.slice(repository.length + 1) : entry.path,
     );
     const repositoryCwd = path.join(cwd, repository);
-    const result = yield* vcsProcess
+    const result = yield* gitProcess
       .run({
         operation: "WorkspaceSearchIndex.listGitIgnored",
-        command: "git",
+        executionClass: "automatic",
+        checkout: repositoryCwd,
         // fff applies ignore rules to tracked paths too, so the index is not consulted.
         args: ["-c", "core.fsmonitor=false", "check-ignore", "--no-index", "-z", "--stdin"],
         cwd: repositoryCwd,
@@ -1388,10 +1391,11 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     if (result?.exitCode !== 0 || result.stdoutTruncated) {
       // Outside git no rules apply (git exits before reading stdin, so the cause is lost).
       // Any other failure hides the repository's links rather than leaking ones it ignores.
-      const insideRepository = yield* vcsProcess
+      const insideRepository = yield* gitProcess
         .run({
           operation: "WorkspaceSearchIndex.listGitIgnored",
-          command: "git",
+          executionClass: "automatic",
+          checkout: repositoryCwd,
           args: ["rev-parse", "--git-dir"],
           cwd: repositoryCwd,
           timeoutMs: 10_000,

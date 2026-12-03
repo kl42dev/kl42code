@@ -32,7 +32,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { expandHomePath } from "../os-jank.ts";
-import * as ProcessRunner from "../processRunner.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 
@@ -290,10 +290,16 @@ const listAllProjects = Effect.fn("cli.thread.listAllProjects")(function* (tools
 
 /** The checkouts of the git repository at `directory`, or none outside a repository. */
 const listGitCheckouts = Effect.fn("cli.thread.listGitCheckouts")(function* (directory: string) {
-  const processRunner = yield* ProcessRunner.ProcessRunner;
+  const gitProcess = yield* GitProcess.resolveOrMake;
   const list = (args: ReadonlyArray<string>) =>
-    processRunner
-      .run({ command: "git", args: ["worktree", "list", "--porcelain", ...args], cwd: directory })
+    gitProcess
+      .runRaw({
+        operation: "cli.thread.listGitCheckouts",
+        executionClass: "automatic",
+        checkout: directory,
+        args: ["worktree", "list", "--porcelain", ...args],
+        cwd: directory,
+      })
       .pipe(
         Effect.option,
         Effect.map((result) =>
@@ -354,7 +360,6 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
     Option.isSome(targetInfo) && targetInfo.value.type === "File" ? path.dirname(target) : target;
   const listed = yield* listGitCheckouts(gitDirectory).pipe(
     Effect.flatMap((paths) => Effect.forEach(paths, realPath)),
-    Effect.provide(ProcessRunner.layer),
   );
   const ownCheckout = listed
     .filter((checkout) => contains(checkout, target))

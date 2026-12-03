@@ -1,9 +1,7 @@
 import * as Context from "effect/Context";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Match from "effect/Match";
-import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import { ChildProcessSpawner } from "effect/process";
 
@@ -22,16 +20,8 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { SourceControlProcessInput } from "@t3tools/source-control-core/server/SourceControlHost";
 
-import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import {
-  CHECKPOINT_CAPTURE_OPERATION,
-  explicitBareRepositoryEnv,
-  GIT_INDEX_LOCKED_DETAIL,
-  unsetInheritedRepositoryEnv,
-} from "./GitProcess.ts";
-
-export { CHECKPOINT_CAPTURE_OPERATION, GIT_INDEX_LOCKED_DETAIL };
+import { explicitBareRepositoryEnv, isGitExecutable } from "./GitProcess.ts";
 
 export interface VcsProcessInput {
   readonly operation: string;
@@ -82,26 +72,6 @@ export const Background = Context.Reference<boolean>("t3/vcs/VcsProcess/Backgrou
   defaultValue: () => false,
 });
 
-// Caller operations are diagnostic strings; only known labels may become metric attributes.
-const gitMetricOperations = new Set([
-  CHECKPOINT_CAPTURE_OPERATION,
-  "GitVcsDriver.checkpoints.deleteCheckpointRefs",
-  "GitVcsDriver.checkpoints.diffCheckpoints",
-  "GitVcsDriver.checkpoints.hasHeadCommit",
-  "GitVcsDriver.checkpoints.listAuthoredPaths",
-  "GitVcsDriver.checkpoints.resolveCheckpointCommit",
-  "GitVcsDriver.checkpoints.resolveGitCommonDir",
-  "GitVcsDriver.checkpoints.resolveHeadCommit",
-  "GitVcsDriver.checkpoints.restoreCheckpoint",
-  "GitVcsDriver.detectRepository",
-  "GitVcsDriver.filterIgnoredPaths",
-  "GitVcsDriver.initRepository",
-  "GitVcsDriver.isInsideWorkTree",
-  "GitVcsDriver.listRemotes",
-  "GitVcsDriver.listWorkspaceFiles",
-  "GitVcsDriver.resolveGitCommonDir",
-]);
-
 const classifyNonZeroExit = (
   stderr: string,
   classifyFailure: VcsProcessInput["classifyFailure"],
@@ -133,22 +103,6 @@ const classifyNonZeroExit = (
   return commandKind ?? "command-failed";
 };
 
-// Classify before discarding stderr; keep paths and process output out of errors.
-const isTransientGitExit = (stderr: string) =>
-  /unable to create [^\n]*\.lock['"]?: file exists/i.test(stderr) ||
-  /(?:unable to stat|lstat\(|error: open\()[^\n]+: no such file or directory/i.test(stderr);
-
-// On macOS, Git's fsync uses F_FULLFSYNC; writeout-only still uses fsync(2).
-// Network mounts can reject F_FULLFSYNC. Ref writes omit errno, so retry their
-// bare write error too; explicit unrelated errors remain failures.
-// Linux writeout-only only starts writeback, so it must not use this fallback.
-const FULL_FSYNC_ARG = "core.fsyncMethod=fsync";
-const BATCH_FSYNC_ARG = "core.fsyncMethod=batch";
-const WRITEOUT_ONLY_FSYNC_ARG = "core.fsyncMethod=writeout-only";
-const canRetryFullFsync = (stderr: string) =>
-  /fsync error on [^\r\n]+: operation not supported\r?$/im.test(stderr) ||
-  /cannot update ref [^\r\n]+: couldn't write '[^\r\n]+\.lock'\r?$/im.test(stderr);
-
 export const make = Effect.gen(function* () {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const hostPlatform = yield* HostProcess.Platform;
@@ -169,8 +123,7 @@ export const make = Effect.gen(function* () {
     input: VcsProcessInput,
     baseError: VcsProcessErrorContext,
   ) {
-    let failedExit = false;
-    const execution = processRunner
+    return yield* processRunner
       .run({
         command: input.command,
         args: input.args,
@@ -180,13 +133,8 @@ export const make = Effect.gen(function* () {
         ...(input.onStdoutChunk !== undefined ? { onStdoutChunk: input.onStdoutChunk } : {}),
         ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
         env: {
-          ...(input.command === "git"
-            ? unsetInheritedRepositoryEnv(process.env, hostPlatform)
-            : {}),
-          // Failures are read by English patterns; without LANG, macOS Git follows the system language.
-          // LANGUAGE leaves LC_CTYPE, which hooks inherit, alone.
-          ...(input.command === "git" ? { LANGUAGE: "C" } : {}),
           ...input.env,
+          // Keep forge CLIs that shell out to git from opening a fake bare repository.
           ...explicitBareRepositoryEnv({ ...process.env, ...input.env }, hostPlatform),
         },
         timeout: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -196,10 +144,6 @@ export const make = Effect.gen(function* () {
         timeoutBehavior: "error",
       })
       .pipe(
-        Effect.tap((result) => {
-          failedExit = result.code === null || (!input.allowNonZeroExit && result.code !== 0);
-          return Effect.void;
-        }),
         Effect.mapError(
           Match.valueTags({
             ProcessSpawnError: (error) =>
@@ -228,21 +172,6 @@ export const make = Effect.gen(function* () {
           }),
         ),
       );
-
-    return yield* input.command === "git"
-      ? execution.pipe(
-          withMetrics({
-            counter: gitCommandsTotal,
-            timer: gitCommandDuration,
-            attributes: {
-              operation: gitMetricOperations.has(input.operation) ? input.operation : "other",
-            },
-            outcomeAttributes: (outcome) => ({
-              outcome: outcome === "success" && failedExit ? "failure" : outcome,
-            }),
-          }),
-        )
-      : execution;
   });
 
   const runUnbounded = Effect.fn("VcsProcess.runUnbounded")(function* (input: VcsProcessInput) {
@@ -253,28 +182,7 @@ export const make = Effect.gen(function* () {
       argumentCount: input.args.length,
     };
 
-    let result = yield* spawn(input, baseError);
-
-    if (
-      hostPlatform === "darwin" &&
-      input.operation === CHECKPOINT_CAPTURE_OPERATION &&
-      !input.allowNonZeroExit &&
-      result.code !== null &&
-      result.code !== 0 &&
-      input.command === "git" &&
-      (input.args.includes(FULL_FSYNC_ARG) || input.args.includes(BATCH_FSYNC_ARG)) &&
-      canRetryFullFsync(result.stderr)
-    ) {
-      result = yield* spawn(
-        {
-          ...input,
-          args: input.args.map((arg) =>
-            arg === FULL_FSYNC_ARG || arg === BATCH_FSYNC_ARG ? WRITEOUT_ONLY_FSYNC_ARG : arg,
-          ),
-        },
-        baseError,
-      );
-    }
+    const result = yield* spawn(input, baseError);
 
     if (result.code === null) {
       return yield* new VcsProcessMissingExitCodeError(baseError);
@@ -282,7 +190,7 @@ export const make = Effect.gen(function* () {
 
     if (!input.allowNonZeroExit && result.code !== 0) {
       const failureKind = classifyNonZeroExit(result.stderr, input.classifyFailure);
-      const error = VcsProcessExitError.fromProcessExit(
+      return yield* VcsProcessExitError.fromProcessExit(
         baseError,
         {
           exitCode: result.code,
@@ -290,26 +198,8 @@ export const make = Effect.gen(function* () {
           stderrTruncated: result.stderrTruncated,
         },
         failureKind,
-        {
-          retryable:
-            input.command === "git" &&
-            failureKind === "command-failed" &&
-            isTransientGitExit(result.stderr),
-          ...(input.notFoundDetail === undefined ? {} : { notFoundDetail: input.notFoundDetail }),
-        },
+        input.notFoundDetail === undefined ? {} : { notFoundDetail: input.notFoundDetail },
       );
-      if (
-        input.command === "git" &&
-        /^fatal: unable to create ['"][^\r\n]*[/\\]index\.lock['"]: file exists\.?$/im.test(
-          result.stderr,
-        )
-      ) {
-        return yield* new VcsProcessExitError({
-          ...error,
-          detail: GIT_INDEX_LOCKED_DETAIL,
-        });
-      }
-      return yield* error;
     }
 
     return {
@@ -324,32 +214,22 @@ export const make = Effect.gen(function* () {
   });
 
   const run = Effect.fn("VcsProcess.run")(function* (input: VcsProcessInput) {
-    const bounded = vcsProcesses.withPermits(1)(runUnbounded(input));
-    if (
-      input.command === "git" &&
-      input.operation === CHECKPOINT_CAPTURE_OPERATION &&
-      input.onStdoutChunk === undefined
-    ) {
-      return yield* bounded.pipe(
-        Effect.tapError((error) =>
-          Effect.logDebug("checkpoint Git command failed", {
-            operation: input.operation,
-            errorTag: error._tag,
-          }),
+    if (isGitExecutable(input.command)) {
+      return yield* new VcsProcessSpawnError({
+        operation: input.operation,
+        command: input.command,
+        cwd: input.cwd,
+        argumentCount: input.args.length,
+        cause: new Error(
+          `Git processes must run through GitProcess, not VcsProcess (${input.operation}).`,
         ),
-        Effect.retry({
-          times: 2,
-          while: (error) => error._tag === "VcsProcessExitError" && error.retryable === true,
-          schedule: Schedule.spaced(Duration.millis(75)),
-        }),
-      );
+      });
     }
-    const shared = input.command === "git" ? bounded : nonGitProcesses.withPermits(1)(bounded);
+    const bounded = vcsProcesses.withPermits(1)(runUnbounded(input));
+    const shared = nonGitProcesses.withPermits(1)(bounded);
     const keyed = input.concurrency === undefined ? shared : keyedPermit(input.concurrency)(shared);
     // Taken first, so a background call still waiting holds no permit another call needs.
-    return yield* input.command !== "git" && (yield* Background)
-      ? backgroundProcesses.withPermits(1)(keyed)
-      : keyed;
+    return yield* (yield* Background) ? backgroundProcesses.withPermits(1)(keyed) : keyed;
   });
 
   return VcsProcess.of({ run });

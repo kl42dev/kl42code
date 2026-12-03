@@ -18,6 +18,7 @@ export interface TestProviderHostOptions {
   readonly settings?: ServerSettings;
   readonly runBackgroundWork?: boolean;
   readonly compatibility?: ProviderCompatibilityLookup;
+  readonly resolveGitTopLevel?: (cwd: string) => Effect.Effect<string | undefined>;
 }
 
 export class TestProviderHostSettings extends Context.Service<
@@ -66,6 +67,9 @@ export const layer = (
           return Effect.succeed(options.runBackgroundWork ?? true);
         }),
         resolveAttachmentPath: (attachment) => path.join(attachmentsDir, attachment.id),
+        ...(options.resolveGitTopLevel === undefined
+          ? {}
+          : { resolveGitTopLevel: options.resolveGitTopLevel }),
         credentials: Effect.fn("ProviderHost.credentials")(function (namespace, bindingId) {
           return Effect.sync(() => {
             const key = `${namespace}:${bindingId}`;

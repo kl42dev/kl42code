@@ -30,6 +30,7 @@ import * as CheckpointDiffQuery from "../checkpointing/CheckpointDiffQuery.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { VcsProcessTimeoutError } from "@t3tools/contracts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -1187,9 +1188,14 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
       const labels = new Map<string, string>([[repositoryRootScopeId, "root"]]);
       const committed = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
       const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+      const layerGitProcess = GitProcess.layerDefault.pipe(Layer.provide(layerNode));
       const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(layerNode));
       const layerCheckpointStore = CheckpointStore.layer.pipe(
-        Layer.provide(VcsDriverRegistry.layer.pipe(Layer.provide(layerVcsProcess))),
+        Layer.provide(
+          VcsDriverRegistry.layer.pipe(
+            Layer.provide(Layer.merge(layerGitProcess, layerVcsProcess)),
+          ),
+        ),
         Layer.provide(layerNode),
       );
       const layerCheckpointService = CheckpointService.layer.pipe(
@@ -1211,6 +1217,7 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
       const layer = Layer.mergeAll(
         IdAllocator.layer,
         layerNode,
+        layerGitProcess,
         layerVcsProcess,
         layerCheckpointService,
         CheckpointCaptureService.layer.pipe(
@@ -1252,15 +1259,23 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
       return yield* Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const vcsProcess = yield* VcsProcess.VcsProcess;
+        const gitProcess = yield* GitProcess.GitProcess;
         const checkpoints = yield* CheckpointService.CheckpointServiceV2;
         const capture = yield* CheckpointCaptureService.CheckpointCaptureServiceV2;
         const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: `${name}-` });
         const git = (cwd: string, ...args: ReadonlyArray<string>) =>
-          vcsProcess.run({ operation: "test.git", command: "git", cwd, args }).pipe(
-            Effect.map((result) => result.stdout.trim()),
-            Effect.orDie,
-          );
+          gitProcess
+            .run({
+              operation: "test.git",
+              executionClass: "automatic",
+              checkout: cwd,
+              cwd,
+              args,
+            })
+            .pipe(
+              Effect.map((result) => result.stdout.trim()),
+              Effect.orDie,
+            );
         const write = (file: string, contents: string) =>
           fileSystem
             .makeDirectory(path.dirname(file), { recursive: true })

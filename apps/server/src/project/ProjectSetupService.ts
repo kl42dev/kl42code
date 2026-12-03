@@ -1,5 +1,5 @@
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { projectWorktreesDirectoryRelativePath } from "../projectWorktreesDirectory.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import { makeReadGitEntry, resolveMainCheckout } from "../vcs/mainCheckout.ts";
 import { createPatch } from "diff";
 import * as Digest from "effect/crypto/Digest";
@@ -101,7 +101,7 @@ export class ProjectSetupService extends Context.Service<
 
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const gitProcess = yield* GitProcess.resolveOrMake;
   const readGitEntry = yield* makeReadGitEntry;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
@@ -338,9 +338,19 @@ const make = Effect.gen(function* () {
             'Invalid project worktree location. Use a folder inside the project, such as ".wt", without "~", "..", an absolute path or Git metadata.',
         });
       const git = (args: ReadonlyArray<string>) =>
-        spawner
-          .string(ChildProcess.make("git", [...args], { cwd: inventory.root }))
-          .pipe(Effect.orElseSucceed(() => ""));
+        gitProcess
+          .runRaw({
+            operation: "ProjectSetupService.git",
+            executionClass: "automatic",
+            checkout: inventory.root,
+            args,
+            cwd: inventory.root,
+            resolveExecutable: false,
+          })
+          .pipe(
+            Effect.map((result) => (result.code === 0 ? result.stdout : "")),
+            Effect.orElseSucceed(() => ""),
+          );
       // Worktree creation reads the main checkout's t3.json, so only that one may set it.
       const [commonDir, topLevel] = (yield* git([
         "rev-parse",

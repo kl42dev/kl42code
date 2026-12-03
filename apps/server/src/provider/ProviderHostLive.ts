@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -13,6 +14,7 @@ import * as ServerConfig from "../config.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import * as DocumentText from "./DocumentText.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
@@ -34,6 +36,17 @@ export const layer = Layer.effect(
     const portDiscovery = yield* Effect.serviceOption(PortScanner.PortDiscovery);
     // Optional like the services above; without it the bundled policy still applies.
     const manifest = yield* Effect.serviceOption(ModelManifest.ModelManifest);
+    const gitProcessOption = yield* Effect.serviceOption(GitProcess.GitProcess);
+    const spawnerOption = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+    const gitProcess = Option.isSome(gitProcessOption)
+      ? Option.some(gitProcessOption.value)
+      : Option.isSome(spawnerOption)
+        ? Option.some(
+            yield* GitProcess.make().pipe(
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawnerOption.value),
+            ),
+          )
+        : Option.none();
     const currentManifest = Option.match(manifest, {
       onNone: () => Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
       onSome: (service) => service.current,
@@ -73,6 +86,28 @@ export const layer = Layer.effect(
         },
         Effect.provideService(FileSystem.FileSystem, fileSystem),
       ),
+      ...Option.match(gitProcess, {
+        onNone: () => ({}),
+        onSome: (service) => ({
+          resolveGitTopLevel: Effect.fn("ProviderHost.resolveGitTopLevel")(function* (cwd) {
+            return yield* service
+              .runRaw({
+                operation: "ProviderHost.resolveGitTopLevel",
+                executionClass: "automatic",
+                checkout: cwd,
+                args: ["rev-parse", "--show-toplevel"],
+                cwd,
+                resolveExecutable: false,
+              })
+              .pipe(
+                Effect.map((result) =>
+                  result.code === 0 ? result.stdout.trim() || undefined : undefined,
+                ),
+                Effect.orElseSucceed(() => undefined),
+              );
+          }),
+        }),
+      }),
       credentials: Effect.fn("ProviderHost.credentials")(function (namespace, bindingId) {
         return ProviderCredentialStore.make(namespace, bindingId).pipe(
           Effect.map((store) => ({
