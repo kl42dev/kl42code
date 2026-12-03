@@ -40,7 +40,6 @@ import * as ServerOwnership from "../serverOwnership.ts";
 import {
   Launcher,
   readPendingServiceUpdateState,
-  readServiceLauncherParkReason,
   readServiceState,
   writeServiceState,
 } from "../serviceLauncher.ts";
@@ -1357,7 +1356,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
   );
 
   it.effect.each(["userdata alias", "database alias"] as const)(
-    "protects the restored archive canary from a pending launcher using a %s",
+    "preserves the restored archive canary after restarting a pending launcher through a %s",
     (alias) =>
       Effect.gen(function* () {
         const source = yield* setup();
@@ -1455,28 +1454,14 @@ process.exit(command === "serve" ? 79 : 1);
                 }),
               );
               yield* Effect.promise(() => Promise.race([parked.promise, running]));
-              return yield* Effect.promise(() => readServiceLauncherParkReason(launcherBase));
             }),
           );
+        yield* startAndStop();
+        assert.equal(yield* canary(path.join(snapshotDir, "database")), "old launcher image");
+
         const restore = backup
           .restore({ ...archive, baseDir: target.baseDir, replace: true, newIdentity: false })
           .pipe(Effect.provide(target.hostLayer));
-        if (alias === "userdata alias") {
-          const beforeStart = yield* snapshotHome(target.baseDir);
-          assert.equal(yield* startAndStop(), "unsafe_layout");
-          assert.deepEqual(yield* snapshotHome(target.baseDir), beforeStart);
-          assert.isFalse(yield* fs.exists(snapshotDir));
-          assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
-          yield* restore;
-          const restored = yield* snapshotHome(target.baseDir);
-          assert.equal(yield* startAndStop(), "unsafe_layout");
-          assert.deepEqual(yield* snapshotHome(target.baseDir), restored);
-          assert.equal(yield* canary(targetDatabase), "verified archive");
-          return;
-        }
-
-        yield* startAndStop();
-        assert.equal(yield* canary(path.join(snapshotDir, "database")), "old launcher image");
         const refusal = yield* restore.pipe(Effect.flip);
         assert.propertyVal(refusal, "reason", "service_update_pending");
         const platform = yield* HostProcess.Platform;

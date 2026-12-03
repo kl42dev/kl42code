@@ -3508,12 +3508,71 @@ setInterval(() => {}, 1_000);
 });
 
 it.layer(NodeServices.layer)("managed secret-store admission", (it) => {
+  it.effect("starts an untouched legacy home through linked userdata", () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-legacy-alias-", {
+        createBaseDir: true,
+      });
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const physical = path.join(fixture.fixtureRoot, "physical-state");
+      yield* fs.makeDirectory(physical);
+      yield* fs.symlink(physical, fixture.stateDir);
+      yield* fs.writeFileString(path.join(physical, "statev2.sqlite"), "");
+      const lockPath = path.join(physical, "secret-store.lock");
+      expect(yield* fs.exists(lockPath)).toBe(false);
+      const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.0.0" };
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(fixture.baseDir, "runtime", "versions", state.activeVersion),
+        'process.on("disconnect", () => process.exit(0)); process.send("started");',
+        "",
+        [1],
+      );
+      yield* Effect.promise(() =>
+        writeServiceState(path.join(fixture.baseDir, "runtime", "service-state.json"), state),
+      );
+
+      const result = Promise.withResolvers<string>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          spawnHook.current = (child) =>
+            child.once("message", (value) => {
+              if (value === "started") result.resolve(value);
+            });
+          return vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+            const line = String(chunk);
+            if (line.includes("Parking without changing the database")) result.resolve(line);
+            return true;
+          });
+        }),
+        (spy) =>
+          Effect.sync(() => {
+            spawnHook.current = undefined;
+            spy.mockRestore();
+          }),
+      );
+      const launcher = new Launcher(fixture.baseDir, state, { environment: fixture.childEnv() });
+      const running = launcher.run();
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          await launcher.stop("SIGTERM");
+          await running.catch(() => undefined);
+        }),
+      );
+      expect(yield* Effect.promise(() => Promise.race([result.promise, running]))).toBe("started");
+      expect((yield* fs.lstat(lockPath)).type).toBe("File");
+      expect(yield* fs.realPath(path.join(fixture.stateDir, "secret-store.lock"))).toBe(lockPath);
+    }),
+  );
+
   it.effect.each([
-    ["environment-restore-journal.json", "restore_journal"],
-    ["secret-store-layout.json", "invalid_journal"],
-    ["linked state", "unsafe_layout"],
-    ["linked base", "unsafe_home"],
-  ] as const)("refuses %s without writing to the state directory", ([blocker, reason]) =>
+    ["restore journal", "environment-restore-journal.json", "restore_journal"],
+    ["invalid marker", "secret-store-layout.json", "invalid_journal"],
+    ["linked state", "environment-restore-journal.json", "restore_journal"],
+    ["linked base", "secret-store-layout.json", "unsafe_home"],
+  ] as const)("refuses %s without writing to the state directory", ([blocker, marker, reason]) =>
     Effect.gen(function* () {
       const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-no-layout-lock-", {
         createStateDir: true,
@@ -3539,9 +3598,8 @@ it.layer(NodeServices.layer)("managed secret-store admission", (it) => {
         const linked = blocker === "linked state" ? stateDir : baseDir;
         yield* fs.rename(linked, target);
         yield* fs.symlink(target, linked);
-      } else {
-        yield* fs.writeFileString(path.join(stateDir, blocker), "invalid image", { mode: 0o600 });
       }
+      yield* fs.writeFileString(path.join(stateDir, marker), "invalid image", { mode: 0o600 });
       const directory = blocker === "linked base" ? target : stateDir;
       const before = yield* fs.readDirectory(directory, { recursive: true });
       const parked = Promise.withResolvers<string>();
@@ -3573,9 +3631,7 @@ it.layer(NodeServices.layer)("managed secret-store admission", (it) => {
       const response = yield* Effect.promise(() => Promise.race([parked.promise, running]));
       expect.soft(response).toContain(reason);
       expect.soft(yield* fs.readDirectory(directory, { recursive: true })).toEqual(before);
-      expect(spawnedChildren.length - childCount).toBe(
-        blocker === "secret-store-layout.json" ? 1 : 0,
-      );
+      expect(spawnedChildren.length - childCount).toBe(blocker === "invalid marker" ? 1 : 0);
     }),
   );
 

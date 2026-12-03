@@ -133,12 +133,12 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
           yield* fs.symlink(target, stateDir);
         } else {
           yield* fs.makeDirectory(stateDir, { recursive: true });
-          const marker =
-            blocker === "restore journal"
-              ? "environment-restore-journal.json"
-              : "secret-store-layout.json";
-          yield* fs.writeFileString(path.join(stateDir, marker), "invalid image", { mode: 0o600 });
         }
+        const marker =
+          blocker === "restore journal" || blocker === "linked state"
+            ? "environment-restore-journal.json"
+            : "secret-store-layout.json";
+        yield* fs.writeFileString(path.join(stateDir, marker), "invalid image", { mode: 0o600 });
         const input = {
           stateDir,
           databasePath: path.join(stateDir, "statev2.sqlite"),
@@ -149,7 +149,7 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
           "restore journal": "restore_journal",
           "invalid marker": "invalid_journal",
           "linked base": "unsafe_home",
-          "linked state": "unsafe_layout",
+          "linked state": "restore_journal",
         }[blocker];
         const direct = runServicePreflight({ ...input, platform });
         expect.soft(direct.status).toBe("blocked");

@@ -52,8 +52,14 @@ function missingOrPlainDirectory(path: string) {
 }
 
 export function serviceHomePathBlocker(baseDir: string, stateDir?: string) {
-  if (!missingOrPlainDirectory(baseDir)) return "unsafe_home";
-  if (stateDir !== undefined && !missingOrPlainDirectory(stateDir)) return "unsafe_layout";
+  const plainBase = missingOrPlainDirectory(baseDir);
+  const plainState = stateDir === undefined || missingOrPlainDirectory(stateDir);
+  if (plainBase && plainState) return undefined;
+
+  const quick = probeUntouchedSecretStore(stateDir ?? NodePath.join(baseDir, "userdata"), baseDir);
+  if (quick === "legacy" || quick === "absent") return undefined;
+  if (quick === "restore_journal") return quick;
+  return plainBase && quick === "unsafe_layout" ? "unsafe_layout" : "unsafe_home";
 }
 
 function inspectServiceLayout(

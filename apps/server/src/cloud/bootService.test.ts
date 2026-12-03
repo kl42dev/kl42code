@@ -728,13 +728,12 @@ process.exit(child.status ?? 1);
           const target = path.join(baseDir, "fixture-target");
           yield* fs.rename(stateDir, target);
           yield* fs.symlink(target, stateDir);
-        } else {
-          const marker =
-            blocker === "restore journal"
-              ? "environment-restore-journal.json"
-              : "secret-store-layout.json";
-          yield* fs.writeFileString(path.join(stateDir, marker), "invalid image", { mode: 0o600 });
         }
+        const marker =
+          blocker === "restore journal" || blocker === "linked state"
+            ? "environment-restore-journal.json"
+            : "secret-store-layout.json";
+        yield* fs.writeFileString(path.join(stateDir, marker), "invalid image", { mode: 0o600 });
         const before = yield* fs.readDirectory(stateDir);
         commands.length = 0;
         const restart = yield* service.restart.pipe(Effect.exit);
