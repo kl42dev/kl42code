@@ -77,12 +77,14 @@ export type CopyUndoMode = "undo-install-copy" | "undo-update-copy" | "undo-remo
 
 export type CopyUndoInverseStepKind = "quarantine-copy" | "publish-archive" | "discard-quarantine";
 
+export type CopyUndoStepArchiveFormat = "none" | "tree-archive-v1" | "inline";
+
 export interface CopyUndoSourceStepSnapshot {
   readonly ordinal: number;
   readonly kind: CopyStepKind;
   readonly state: "pending" | "done";
   readonly receiptKind: "git-exclude" | "tree" | "absent" | "other" | null;
-  readonly hasTreeArchiveUndo: boolean;
+  readonly undoFormat: CopyUndoStepArchiveFormat;
 }
 
 export interface CopyUndoPlanInput {
@@ -102,16 +104,37 @@ export type CopyUndoRefusalDetail =
   | "invalid-receipts"
   | "missing-source-archive";
 
-export type CopyUndoPlanDecision =
+export type CopyUndoRunnablePlanDecision =
   | {
       readonly kind: "run-undo";
-      readonly undoMode: CopyUndoMode;
-      readonly requiresSourceArchive: boolean;
-      readonly sourceArchiveStepOrdinal: number | null;
-      readonly capturesOwnPreimage: boolean;
-      readonly treeSteps: ReadonlyArray<CopyUndoInverseStepKind>;
-      readonly placementEffect: "delete" | "update" | "insert";
+      readonly undoMode: "undo-install-copy";
+      readonly requiresSourceArchive: false;
+      readonly sourceArchiveStepOrdinal: null;
+      readonly capturesOwnPreimage: true;
+      readonly treeSteps: readonly ["quarantine-copy", "discard-quarantine"];
+      readonly placementEffect: "delete";
     }
+  | {
+      readonly kind: "run-undo";
+      readonly undoMode: "undo-update-copy";
+      readonly requiresSourceArchive: true;
+      readonly sourceArchiveStepOrdinal: number;
+      readonly capturesOwnPreimage: true;
+      readonly treeSteps: readonly ["quarantine-copy", "publish-archive", "discard-quarantine"];
+      readonly placementEffect: "update";
+    }
+  | {
+      readonly kind: "run-undo";
+      readonly undoMode: "undo-remove-copy";
+      readonly requiresSourceArchive: true;
+      readonly sourceArchiveStepOrdinal: number;
+      readonly capturesOwnPreimage: false;
+      readonly treeSteps: readonly ["publish-archive"];
+      readonly placementEffect: "insert";
+    };
+
+export type CopyUndoPlanDecision =
+  | CopyUndoRunnablePlanDecision
   | {
       readonly kind: "refuse";
       readonly reason: "already-undone" | "target-conflict" | "undo-unavailable";
@@ -332,7 +355,7 @@ export function decideCopyUndoPlan(input: CopyUndoPlanInput): CopyUndoPlanDecisi
 
   let tail = input.steps;
   if (tail[0]?.kind === "ensure-git-exclude") {
-    if (tail[0].receiptKind !== "git-exclude" || tail[0].hasTreeArchiveUndo) {
+    if (tail[0].receiptKind !== "git-exclude" || tail[0].undoFormat !== "none") {
       return {
         kind: "refuse",
         reason: "undo-unavailable",
@@ -352,7 +375,7 @@ export function decideCopyUndoPlan(input: CopyUndoPlanInput): CopyUndoPlanDecisi
       publishStep === undefined ||
       publishStep.kind !== expectedPublishKind ||
       publishStep.receiptKind !== "tree" ||
-      publishStep.hasTreeArchiveUndo
+      publishStep.undoFormat !== "none"
     ) {
       return {
         kind: "refuse",
@@ -385,12 +408,13 @@ export function decideCopyUndoPlan(input: CopyUndoPlanInput): CopyUndoPlanDecisi
       discardStep === undefined ||
       quarantineStep.kind !== "quarantine-copy" ||
       quarantineStep.receiptKind !== "tree" ||
+      quarantineStep.undoFormat === "inline" ||
       publishStep.kind !== expectedPublishKind ||
       publishStep.receiptKind !== "tree" ||
-      publishStep.hasTreeArchiveUndo ||
+      publishStep.undoFormat !== "none" ||
       discardStep.kind !== "discard-quarantine" ||
       discardStep.receiptKind !== "absent" ||
-      discardStep.hasTreeArchiveUndo
+      discardStep.undoFormat !== "none"
     ) {
       return {
         kind: "refuse",
@@ -399,7 +423,7 @@ export function decideCopyUndoPlan(input: CopyUndoPlanInput): CopyUndoPlanDecisi
         guidance: COPY_REFUSAL_GUIDANCE["invalid-receipts"],
       };
     }
-    if (!quarantineStep.hasTreeArchiveUndo) {
+    if (quarantineStep.undoFormat !== "tree-archive-v1") {
       return {
         kind: "refuse",
         reason: "undo-unavailable",
@@ -427,9 +451,10 @@ export function decideCopyUndoPlan(input: CopyUndoPlanInput): CopyUndoPlanDecisi
     discardStep === undefined ||
     quarantineStep.kind !== "quarantine-copy" ||
     quarantineStep.receiptKind !== "tree" ||
+    quarantineStep.undoFormat === "inline" ||
     discardStep.kind !== "discard-quarantine" ||
     discardStep.receiptKind !== "absent" ||
-    discardStep.hasTreeArchiveUndo
+    discardStep.undoFormat !== "none"
   ) {
     return {
       kind: "refuse",
@@ -438,7 +463,7 @@ export function decideCopyUndoPlan(input: CopyUndoPlanInput): CopyUndoPlanDecisi
       guidance: COPY_REFUSAL_GUIDANCE["invalid-receipts"],
     };
   }
-  if (!quarantineStep.hasTreeArchiveUndo) {
+  if (quarantineStep.undoFormat !== "tree-archive-v1") {
     return {
       kind: "refuse",
       reason: "undo-unavailable",

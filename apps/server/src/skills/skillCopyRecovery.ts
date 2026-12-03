@@ -693,19 +693,11 @@ export function makeCopyOperationObserver(deps: {
     const discardImage = expectedImages[discardOrdinal]!;
 
     const expectedPublishedDesc = expectedPublishDescriptorDigest(plan);
-    let cachedQuarantineSlot: ObserveSummaryWorkerResult | undefined;
     const observeQuarantineSlot = Effect.fnUntraced(function* () {
-      if (cachedQuarantineSlot !== undefined) {
-        return cachedQuarantineSlot;
-      }
       const result = yield* Effect.result(
         deps.worker.observe(target, { kind: "quarantine", operationId: operation.opId }),
       );
-      if (Result.isFailure(result)) {
-        return null;
-      }
-      cachedQuarantineSlot = result.success;
-      return cachedQuarantineSlot;
+      return Result.isSuccess(result) ? result.success : null;
     });
 
     const verifyPublishedLeaf = Effect.fnUntraced(function* (

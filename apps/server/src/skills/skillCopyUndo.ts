@@ -33,12 +33,11 @@ import {
 import {
   PREVIEW_SAMPLE_QUARANTINE_SLOT,
   PREVIEW_SAMPLE_STAGE_SLOT,
-  captureOwnedCopyPreimageInSeal,
   mapJournalFailure,
   mapPlacementSettlementFailure,
   mapPlacementStoreFailure,
   planOwnedGitExcludesForPreview,
-  proveOwnedCopyForSeal,
+  sealOwnedCopyQuarantinePlan,
   toCopyExecutorError,
   verifyGitStateForSeal,
   type CopyDependencies,
@@ -49,6 +48,7 @@ import {
   isCopySummaryOverArchiveCap,
   type CopyUndoMode,
   type CopyUndoRefusalDetail,
+  type CopyUndoRunnablePlanDecision,
   type CopyUndoSourceStepSnapshot,
 } from "./skillCopyDecisions.ts";
 import {
@@ -74,11 +74,7 @@ import {
   type CopyUndoUpdatePersistedPlan,
   type CopyUndoUpdateStepKind,
 } from "./skillCopyRecovery.ts";
-import {
-  buildCopyRemoveSteps,
-  buildCopyUndoRemoveSteps,
-  buildCopyUndoUpdateSteps,
-} from "./skillCopySteps.ts";
+import { buildCopyPublishOnlySteps } from "./skillCopySteps.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import {
   buildSkillRootClaims,
@@ -258,8 +254,7 @@ function toReceiptKind(
 interface VerifiedCopyUndoSource {
   readonly sourceOp: SkillJournalOperation;
   readonly sourcePlan: CopyPersistedPlan;
-  readonly undoMode: CopyUndoMode;
-  readonly sourceArchiveStepOrdinal: number | null;
+  readonly decision: CopyUndoRunnablePlanDecision;
   readonly sourceArchiveLocator: Journal.SkillOperationUndoLocator | null;
   readonly expectedArchiveDescriptorDigest: LibraryContentDigest | null;
 }
@@ -358,7 +353,12 @@ const loadAndDecideCopyUndoSource = Effect.fn("skillCopyUndo.loadAndDecideCopyUn
         kind: sourcePlan.steps[index]!,
         state: step.state,
         receiptKind: toReceiptKind(step.receipt),
-        hasTreeArchiveUndo: step.undo?.format === "tree-archive-v1",
+        undoFormat:
+          step.undo === null
+            ? "none"
+            : step.undo.format === "tree-archive-v1"
+              ? "tree-archive-v1"
+              : "inline",
       }),
     );
 
@@ -459,8 +459,7 @@ const loadAndDecideCopyUndoSource = Effect.fn("skillCopyUndo.loadAndDecideCopyUn
       source: {
         sourceOp: located.operation,
         sourcePlan,
-        undoMode: decision.undoMode,
-        sourceArchiveStepOrdinal: decision.sourceArchiveStepOrdinal,
+        decision,
         sourceArchiveLocator,
         expectedArchiveDescriptorDigest,
       },
@@ -679,16 +678,10 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
       ...(loaded.guidance === undefined ? {} : { guidance: loaded.guidance }),
     };
   }
-  const {
-    sourceOp,
-    sourcePlan,
-    undoMode,
-    sourceArchiveStepOrdinal,
-    sourceArchiveLocator,
-    expectedArchiveDescriptorDigest,
-  } = loaded.source;
+  const { sourceOp, sourcePlan, decision, sourceArchiveLocator, expectedArchiveDescriptorDigest } =
+    loaded.source;
 
-  if (undoMode === "undo-install-copy") {
+  if (decision.placementEffect === "delete") {
     if (sourcePlan.mode !== "install-copy" && sourcePlan.mode !== "undo-remove-copy") {
       return {
         status: "refused",
@@ -735,11 +728,11 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
     }
     const { gitPlan, needsExcludeWrite } = gitPreflight;
     const steps: ReadonlyArray<CopyRemoveStepKind> = needsExcludeWrite
-      ? ["ensure-git-exclude", "quarantine-copy", "discard-quarantine"]
-      : ["quarantine-copy", "discard-quarantine"];
+      ? ["ensure-git-exclude", ...decision.treeSteps]
+      : [...decision.treeSteps];
 
     const preconditionDigest = copyUndoPreconditionDigest({
-      mode: "undo-install-copy",
+      mode: decision.undoMode,
       undoOfOpId: sourceOp.opId,
       placementId: afterImage.placementId,
       witness: afterImage.witness,
@@ -753,7 +746,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
 
     const metadata: CopyUndoReviewMetadata = {
       copyReviewVersion: 1,
-      mode: "undo-install-copy",
+      mode: decision.undoMode,
       undoOfOpId: sourceOp.opId,
       placementId: afterImage.placementId,
       witness: afterImage.witness,
@@ -772,7 +765,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
         authority: input.session.authority,
         scopes: input.session.scopes,
         operationClass: "filesystem",
-        action: "undo-install-copy",
+        action: decision.undoMode,
         evidence: {
           targetIdentity: afterImage.proved.targetIdentity,
           version: preconditionDigest,
@@ -789,12 +782,12 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
       reviewId: issued.success.reviewId,
       expiresAt: issued.success.expiresAt,
       undoOfOpId: sourceOp.opId,
-      undoMode: "undo-install-copy",
+      undoMode: decision.undoMode,
       targetIdentity: afterImage.proved.targetIdentity,
       projectId: afterImage.proved.projectId,
       checkoutKey: afterImage.proved.checkoutKey,
       leaf: sourcePlan.leaf,
-      capturesOwnPreimage: true,
+      capturesOwnPreimage: decision.capturesOwnPreimage,
       gitEffect:
         gitPlan.kind === "none"
           ? { kind: "none", reason: gitPlan.reason }
@@ -807,10 +800,9 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
     };
   }
 
-  if (undoMode === "undo-update-copy") {
+  if (decision.placementEffect === "update") {
     if (
       (sourcePlan.mode !== "update-copy" && sourcePlan.mode !== "undo-update-copy") ||
-      sourceArchiveStepOrdinal === null ||
       sourceArchiveLocator === null ||
       expectedArchiveDescriptorDigest === null
     ) {
@@ -864,13 +856,13 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
     }
     const { gitPlan, needsExcludeWrite } = gitPreflight;
     const steps: ReadonlyArray<CopyUndoUpdateStepKind> = needsExcludeWrite
-      ? ["ensure-git-exclude", "quarantine-copy", "publish-archive", "discard-quarantine"]
-      : ["quarantine-copy", "publish-archive", "discard-quarantine"];
+      ? ["ensure-git-exclude", ...decision.treeSteps]
+      : [...decision.treeSteps];
 
     const preconditionDigest = copyUndoPreconditionDigest({
-      mode: "undo-update-copy",
+      mode: decision.undoMode,
       undoOfOpId: sourceOp.opId,
-      sourceArchiveStepOrdinal,
+      sourceArchiveStepOrdinal: decision.sourceArchiveStepOrdinal,
       sourceArchiveSha256: sourceArchiveLocator.sha256,
       sourceArchiveByteLength: sourceArchiveLocator.byteLength,
       expectedArchiveDescriptorDigest,
@@ -887,9 +879,9 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
 
     const metadata: CopyUndoReviewMetadata = {
       copyReviewVersion: 1,
-      mode: "undo-update-copy",
+      mode: decision.undoMode,
       undoOfOpId: sourceOp.opId,
-      sourceArchiveStepOrdinal,
+      sourceArchiveStepOrdinal: decision.sourceArchiveStepOrdinal,
       sourceArchiveSha256: sourceArchiveLocator.sha256,
       sourceArchiveByteLength: sourceArchiveLocator.byteLength,
       expectedArchiveDescriptorDigest,
@@ -911,7 +903,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
         authority: input.session.authority,
         scopes: input.session.scopes,
         operationClass: "filesystem",
-        action: "undo-update-copy",
+        action: decision.undoMode,
         evidence: {
           targetIdentity: afterImage.proved.targetIdentity,
           version: preconditionDigest,
@@ -928,12 +920,12 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
       reviewId: issued.success.reviewId,
       expiresAt: issued.success.expiresAt,
       undoOfOpId: sourceOp.opId,
-      undoMode: "undo-update-copy",
+      undoMode: decision.undoMode,
       targetIdentity: afterImage.proved.targetIdentity,
       projectId: afterImage.proved.projectId,
       checkoutKey: afterImage.proved.checkoutKey,
       leaf: sourcePlan.leaf,
-      capturesOwnPreimage: true,
+      capturesOwnPreimage: decision.capturesOwnPreimage,
       gitEffect:
         gitPlan.kind === "none"
           ? { kind: "none", reason: gitPlan.reason }
@@ -946,10 +938,9 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
     };
   }
 
-  // undoMode === "undo-remove-copy" (reverses remove-copy or undo-install-copy)
+  // decision.placementEffect === "insert" (reverses remove-copy or undo-install-copy)
   if (
     (sourcePlan.mode !== "remove-copy" && sourcePlan.mode !== "undo-install-copy") ||
-    sourceArchiveStepOrdinal === null ||
     sourceArchiveLocator === null ||
     expectedArchiveDescriptorDigest === null
   ) {
@@ -1058,13 +1049,13 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
   }
   const { gitPlan, needsExcludeWrite } = gitPreflight;
   const steps: ReadonlyArray<CopyUndoRemoveStepKind> = needsExcludeWrite
-    ? ["ensure-git-exclude", "publish-archive"]
-    : ["publish-archive"];
+    ? ["ensure-git-exclude", ...decision.treeSteps]
+    : [...decision.treeSteps];
 
   const preconditionDigest = copyUndoPreconditionDigest({
-    mode: "undo-remove-copy",
+    mode: decision.undoMode,
     undoOfOpId: sourceOp.opId,
-    sourceArchiveStepOrdinal,
+    sourceArchiveStepOrdinal: decision.sourceArchiveStepOrdinal,
     sourceArchiveSha256: sourceArchiveLocator.sha256,
     sourceArchiveByteLength: sourceArchiveLocator.byteLength,
     expectedArchiveDescriptorDigest,
@@ -1078,9 +1069,9 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
 
   const metadata: CopyUndoReviewMetadata = {
     copyReviewVersion: 1,
-    mode: "undo-remove-copy",
+    mode: decision.undoMode,
     undoOfOpId: sourceOp.opId,
-    sourceArchiveStepOrdinal,
+    sourceArchiveStepOrdinal: decision.sourceArchiveStepOrdinal,
     sourceArchiveSha256: sourceArchiveLocator.sha256,
     sourceArchiveByteLength: sourceArchiveLocator.byteLength,
     expectedArchiveDescriptorDigest,
@@ -1099,7 +1090,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
       authority: input.session.authority,
       scopes: input.session.scopes,
       operationClass: "filesystem",
-      action: "undo-remove-copy",
+      action: decision.undoMode,
       evidence: {
         targetIdentity: proved.targetIdentity,
         version: preconditionDigest,
@@ -1116,12 +1107,12 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
     reviewId: issued.success.reviewId,
     expiresAt: issued.success.expiresAt,
     undoOfOpId: sourceOp.opId,
-    undoMode: "undo-remove-copy",
+    undoMode: decision.undoMode,
     targetIdentity: proved.targetIdentity,
     projectId: proved.projectId,
     checkoutKey: proved.checkoutKey,
     leaf: sourcePlan.leaf,
-    capturesOwnPreimage: false,
+    capturesOwnPreimage: decision.capturesOwnPreimage,
     gitEffect:
       gitPlan.kind === "none"
         ? { kind: "none", reason: gitPlan.reason }
@@ -1168,60 +1159,16 @@ const sealCopyUndo = Effect.fn("skillCopyUndo.sealCopyUndo")(function* (
   if (!loaded.ok) {
     return yield* mapUndoSourceFailureToExecutorError(loaded);
   }
-  const {
-    sourceOp,
-    undoMode,
-    sourceArchiveStepOrdinal,
-    sourceArchiveLocator,
-    expectedArchiveDescriptorDigest,
-  } = loaded.source;
-  if (undoMode !== meta.mode || sourceOp.targetIdentity !== claimedReview.evidence.targetIdentity) {
+  const { sourceOp, decision, sourceArchiveLocator, expectedArchiveDescriptorDigest } =
+    loaded.source;
+  if (
+    decision.undoMode !== meta.mode ||
+    sourceOp.targetIdentity !== claimedReview.evidence.targetIdentity
+  ) {
     return yield* toCopyExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
   }
 
-  if (meta.mode === "undo-install-copy") {
-    const proved = yield* proveOwnedCopyForSeal(deps, {
-      session: input.session,
-      environmentId: input.environmentId,
-      targetIdentity: claimedReview.evidence.targetIdentity,
-      witness: meta.witness,
-      leaf: meta.leaf,
-      beforePlacement: meta.beforePlacement,
-      beforeTree: meta.beforeTree,
-      git: meta.git,
-    });
-    const currentPlacement = yield* deps.placementStore
-      .findPlacementById(meta.placementId)
-      .pipe(
-        Effect.mapError((error) =>
-          error._tag === "SkillPlacementStoreError"
-            ? mapPlacementStoreFailure(error)
-            : toCopyExecutorError("storage-error", error),
-        ),
-      );
-    if (
-      Option.isNone(currentPlacement) ||
-      currentPlacement.value.placement.lastOperationId !== meta.undoOfOpId
-    ) {
-      return yield* toCopyExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
-    }
-
-    const validatedDeleteDraft = yield* deps.placementStore
-      .validateCopyPlacementDeleteDraft({
-        placementId: meta.placementId,
-        expectedRowVersion: meta.beforePlacement.rowVersion,
-        realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
-        expectedOwnedRootId: meta.beforePlacement.ownedRootId,
-        expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
-      })
-      .pipe(Effect.mapError(mapPlacementStoreFailure));
-
-    const stagedArchive = yield* captureOwnedCopyPreimageInSeal(deps, {
-      proved,
-      beforeTree: meta.beforeTree,
-      overCapReason: "undo-unavailable",
-    });
-
+  if (decision.placementEffect === "delete" && meta.mode === "undo-install-copy") {
     const persistedPlan: CopyUndoInstallPersistedPlan = {
       copyVersion: 1,
       mode: "undo-install-copy",
@@ -1234,60 +1181,31 @@ const sealCopyUndo = Effect.fn("skillCopyUndo.sealCopyUndo")(function* (
       git: meta.git,
       steps: meta.steps,
     };
-    const stepImages = copyPersistedStepImages(persistedPlan);
-    const steps = yield* buildCopyRemoveSteps(deps, {
+    return yield* sealOwnedCopyQuarantinePlan(deps, {
+      session: input.session,
       environmentId: input.environmentId,
-      witness: meta.witness,
-      targetIdentity: proved.targetIdentity,
-      leaf: meta.leaf,
-      git: meta.git,
-      beforeTree: meta.beforeTree,
-      stagedArchive,
-      steps: persistedPlan.steps,
-      stepImages,
-    });
-
-    const claims = buildSkillRootClaims({
-      scope: meta.witness.scope,
-      projectId: meta.witness.projectId,
-      checkoutKey: meta.witness.checkoutKey,
-      boundaryIdentity: proved.boundary.identity,
-      rootFamilies: ["neutral"],
-      leafKey: skillLeafKey(meta.leaf),
-    });
-    const checkLive = composeProjectLiveCheck(
-      deps.sql,
-      meta.witness.projectId,
-      meta.witness.workspaceRoot,
-      input.checkLive,
-    );
-
-    return {
-      kind: "remove-copy",
-      targetIdentity: proved.targetIdentity,
-      preconditionDigest: meta.preconditionDigest,
-      operationClasses: ["filesystem"],
-      projectId: meta.witness.projectId,
-      claims,
-      related: { opId: meta.undoOfOpId, purpose: "undo" },
-      plan: persistedPlan,
-      steps,
-      ...(checkLive === undefined ? {} : { checkLive }),
+      targetIdentity: claimedReview.evidence.targetIdentity,
+      checkLive: input.checkLive,
       observer,
-      commitApplied: Effect.fn("skillCopyUndo.install.commitApplied")(function* () {
-        yield* deps.placementStore.deleteCopyPlacementCas(validatedDeleteDraft).pipe(
-          Effect.catchTags({
-            SkillPlacementStoreError: (error) => Effect.fail(mapPlacementSettlementFailure(error)),
-          }),
-        );
-      }),
-    } satisfies Executor.SkillOperationSealedPlan;
+      kind: "remove-copy",
+      preconditionDigest: meta.preconditionDigest,
+      witness: meta.witness,
+      leaf: meta.leaf,
+      beforePlacement: meta.beforePlacement,
+      beforeTree: meta.beforeTree,
+      git: meta.git,
+      persistedPlan,
+      overCapReason: "undo-unavailable",
+      related: { opId: meta.undoOfOpId, purpose: "undo" },
+      publish: null,
+      placementWrite: { kind: "delete" },
+    });
   }
 
-  if (meta.mode === "undo-update-copy") {
+  if (decision.placementEffect === "update" && meta.mode === "undo-update-copy") {
     if (
       sourceArchiveLocator === null ||
-      sourceArchiveStepOrdinal !== meta.sourceArchiveStepOrdinal ||
+      decision.sourceArchiveStepOrdinal !== meta.sourceArchiveStepOrdinal ||
       sourceArchiveLocator.sha256 !== meta.sourceArchiveSha256 ||
       sourceArchiveLocator.byteLength !== meta.sourceArchiveByteLength ||
       expectedArchiveDescriptorDigest !== meta.expectedArchiveDescriptorDigest
@@ -1298,51 +1216,6 @@ const sealCopyUndo = Effect.fn("skillCopyUndo.sealCopyUndo")(function* (
         COPY_REFUSAL_GUIDANCE["undo-unavailable"],
       );
     }
-
-    const proved = yield* proveOwnedCopyForSeal(deps, {
-      session: input.session,
-      environmentId: input.environmentId,
-      targetIdentity: claimedReview.evidence.targetIdentity,
-      witness: meta.witness,
-      leaf: meta.leaf,
-      beforePlacement: meta.beforePlacement,
-      beforeTree: meta.beforeTree,
-      git: meta.git,
-    });
-    const currentPlacement = yield* deps.placementStore
-      .findPlacementById(meta.placementId)
-      .pipe(
-        Effect.mapError((error) =>
-          error._tag === "SkillPlacementStoreError"
-            ? mapPlacementStoreFailure(error)
-            : toCopyExecutorError("storage-error", error),
-        ),
-      );
-    if (
-      Option.isNone(currentPlacement) ||
-      currentPlacement.value.placement.lastOperationId !== meta.undoOfOpId
-    ) {
-      return yield* toCopyExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
-    }
-
-    const validatedUpdateDraft = yield* deps.placementStore
-      .validateCopyPlacementUpdateDraft({
-        placementId: meta.placementId,
-        expectedRowVersion: meta.beforePlacement.rowVersion,
-        realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
-        expectedOwnedRootId: meta.beforePlacement.ownedRootId,
-        expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
-        packageId: meta.restorePlacement.packageId,
-        revisionId: meta.restorePlacement.revisionId,
-        componentId: meta.restorePlacement.componentId,
-      })
-      .pipe(Effect.mapError(mapPlacementStoreFailure));
-
-    const stagedArchive = yield* captureOwnedCopyPreimageInSeal(deps, {
-      proved,
-      beforeTree: meta.beforeTree,
-      overCapReason: "undo-unavailable",
-    });
 
     const persistedPlan: CopyUndoUpdatePersistedPlan = {
       copyVersion: 1,
@@ -1362,77 +1235,55 @@ const sealCopyUndo = Effect.fn("skillCopyUndo.sealCopyUndo")(function* (
       git: meta.git,
       steps: meta.steps,
     };
-    const stepImages = copyPersistedStepImages(persistedPlan);
     let publishedSummary: SkillTreeSummary | null = null;
-    const steps = yield* buildCopyUndoUpdateSteps(deps, {
+    return yield* sealOwnedCopyQuarantinePlan(deps, {
+      session: input.session,
       environmentId: input.environmentId,
+      targetIdentity: claimedReview.evidence.targetIdentity,
+      checkLive: input.checkLive,
+      observer,
+      kind: "update",
+      preconditionDigest: meta.preconditionDigest,
       witness: meta.witness,
-      targetIdentity: proved.targetIdentity,
       leaf: meta.leaf,
-      git: meta.git,
+      beforePlacement: meta.beforePlacement,
       beforeTree: meta.beforeTree,
-      stagedArchive,
-      archiveLocator: sourceArchiveLocator,
-      expectedArchiveDescriptorDigest: meta.expectedArchiveDescriptorDigest,
-      steps: persistedPlan.steps,
-      stepImages,
-      onPublished: (summary) => {
-        publishedSummary = summary;
+      git: meta.git,
+      persistedPlan,
+      overCapReason: "undo-unavailable",
+      related: { opId: meta.undoOfOpId, purpose: "undo" },
+      publish: {
+        kind: "archive",
+        archiveLocator: sourceArchiveLocator,
+        expectedDescriptorDigest: meta.expectedArchiveDescriptorDigest,
+        onPublished: (summary) => {
+          publishedSummary = summary;
+        },
+      },
+      placementWrite: {
+        kind: "update",
+        packageId: meta.restorePlacement.packageId,
+        revisionId: meta.restorePlacement.revisionId,
+        componentId: meta.restorePlacement.componentId,
+        nextReceipt: () =>
+          publishedSummary === null
+            ? null
+            : {
+                installedFingerprint: meta.restorePlacement.installedFingerprint,
+                treeFingerprint: publishedSummary.digest,
+                entryIdentity: publishedSummary.identity,
+              },
       },
     });
-
-    const claims = buildSkillRootClaims({
-      scope: meta.witness.scope,
-      projectId: meta.witness.projectId,
-      checkoutKey: meta.witness.checkoutKey,
-      boundaryIdentity: proved.boundary.identity,
-      rootFamilies: ["neutral"],
-      leafKey: skillLeafKey(meta.leaf),
-    });
-    const checkLive = composeProjectLiveCheck(
-      deps.sql,
-      meta.witness.projectId,
-      meta.witness.workspaceRoot,
-      input.checkLive,
-    );
-
-    return {
-      kind: "update",
-      targetIdentity: proved.targetIdentity,
-      preconditionDigest: meta.preconditionDigest,
-      operationClasses: ["filesystem"],
-      projectId: meta.witness.projectId,
-      claims,
-      related: { opId: meta.undoOfOpId, purpose: "undo" },
-      plan: persistedPlan,
-      steps,
-      ...(checkLive === undefined ? {} : { checkLive }),
-      observer,
-      commitApplied: Effect.fn("skillCopyUndo.update.commitApplied")(function* (opId) {
-        if (publishedSummary === null) {
-          return yield* new SkillOperationSettlementError({ reason: "invalid-settlement" });
-        }
-        yield* deps.placementStore
-          .updateCopyPlacementCas(validatedUpdateDraft, {
-            installedFingerprint: meta.restorePlacement.installedFingerprint,
-            treeFingerprint: publishedSummary.digest,
-            entryIdentity: publishedSummary.identity,
-            lastOperationId: opId,
-          })
-          .pipe(
-            Effect.catchTags({
-              SkillPlacementStoreError: (error) =>
-                Effect.fail(mapPlacementSettlementFailure(error)),
-            }),
-          );
-      }),
-    } satisfies Executor.SkillOperationSealedPlan;
   }
 
-  // meta.mode === "undo-remove-copy" (no own preimage capture!)
+  // decision.placementEffect === "insert" && meta.mode === "undo-remove-copy" (no own preimage capture!)
+  if (decision.placementEffect !== "insert" || meta.mode !== "undo-remove-copy") {
+    return yield* toCopyExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+  }
   if (
     sourceArchiveLocator === null ||
-    sourceArchiveStepOrdinal !== meta.sourceArchiveStepOrdinal ||
+    decision.sourceArchiveStepOrdinal !== meta.sourceArchiveStepOrdinal ||
     sourceArchiveLocator.sha256 !== meta.sourceArchiveSha256 ||
     sourceArchiveLocator.byteLength !== meta.sourceArchiveByteLength ||
     expectedArchiveDescriptorDigest !== meta.expectedArchiveDescriptorDigest
@@ -1537,18 +1388,21 @@ const sealCopyUndo = Effect.fn("skillCopyUndo.sealCopyUndo")(function* (
   };
   const stepImages = copyPersistedStepImages(persistedPlan);
   let publishedSummary: SkillTreeSummary | null = null;
-  const steps = yield* buildCopyUndoRemoveSteps(deps, {
+  const steps = yield* buildCopyPublishOnlySteps(deps, {
     environmentId: input.environmentId,
     witness: meta.witness,
     targetIdentity: proved.targetIdentity,
     leaf: meta.leaf,
     git: meta.git,
-    archiveLocator: sourceArchiveLocator,
-    expectedArchiveDescriptorDigest: meta.expectedArchiveDescriptorDigest,
     steps: persistedPlan.steps,
     stepImages,
-    onPublished: (summary) => {
-      publishedSummary = summary;
+    publish: {
+      kind: "archive",
+      archiveLocator: sourceArchiveLocator,
+      expectedDescriptorDigest: meta.expectedArchiveDescriptorDigest,
+      onPublished: (summary) => {
+        publishedSummary = summary;
+      },
     },
   });
 

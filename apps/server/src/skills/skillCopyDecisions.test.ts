@@ -278,53 +278,57 @@ describe("skillCopyDecisions", () => {
     const excludeStep = (
       ordinal: number,
       state: "pending" | "done" = "done",
+      undoFormat: "none" | "tree-archive-v1" | "inline" = "none",
     ): CopyUndoSourceStepSnapshot => ({
       ordinal,
       kind: "ensure-git-exclude",
       state,
       receiptKind: state === "done" ? "git-exclude" : null,
-      hasTreeArchiveUndo: false,
+      undoFormat,
     });
     const publishCopyStep = (
       ordinal: number,
       state: "pending" | "done" = "done",
+      undoFormat: "none" | "tree-archive-v1" | "inline" = "none",
     ): CopyUndoSourceStepSnapshot => ({
       ordinal,
       kind: "publish-copy",
       state,
       receiptKind: state === "done" ? "tree" : null,
-      hasTreeArchiveUndo: false,
+      undoFormat,
     });
     const publishArchiveStep = (
       ordinal: number,
       state: "pending" | "done" = "done",
+      undoFormat: "none" | "tree-archive-v1" | "inline" = "none",
     ): CopyUndoSourceStepSnapshot => ({
       ordinal,
       kind: "publish-archive",
       state,
       receiptKind: state === "done" ? "tree" : null,
-      hasTreeArchiveUndo: false,
+      undoFormat,
     });
     const quarantineStep = (
       ordinal: number,
       state: "pending" | "done" = "done",
-      hasTreeArchiveUndo = true,
+      undoFormat: "none" | "tree-archive-v1" | "inline" = "tree-archive-v1",
     ): CopyUndoSourceStepSnapshot => ({
       ordinal,
       kind: "quarantine-copy",
       state,
       receiptKind: state === "done" ? "tree" : null,
-      hasTreeArchiveUndo,
+      undoFormat,
     });
     const discardStep = (
       ordinal: number,
       state: "pending" | "done" = "done",
+      undoFormat: "none" | "tree-archive-v1" | "inline" = "none",
     ): CopyUndoSourceStepSnapshot => ({
       ordinal,
       kind: "discard-quarantine",
       state,
       receiptKind: state === "done" ? "absent" : null,
-      hasTreeArchiveUndo: false,
+      undoFormat,
     });
 
     const runnableCases: ReadonlyArray<{
@@ -656,7 +660,7 @@ describe("skillCopyDecisions", () => {
           status: "applied",
           undoneByOpId: null,
           activeInverseChildStatus: "none",
-          steps: [quarantineStep(0, "done", false), publishCopyStep(1), discardStep(2)],
+          steps: [quarantineStep(0, "done", "none"), publishCopyStep(1), discardStep(2)],
         },
         expectedReason: "undo-unavailable",
         expectedDetail: "missing-source-archive",
@@ -668,7 +672,7 @@ describe("skillCopyDecisions", () => {
           status: "applied",
           undoneByOpId: null,
           activeInverseChildStatus: "none",
-          steps: [quarantineStep(0, "done", false), discardStep(1)],
+          steps: [quarantineStep(0, "done", "none"), discardStep(1)],
         },
         expectedReason: "undo-unavailable",
         expectedDetail: "missing-source-archive",
@@ -686,9 +690,69 @@ describe("skillCopyDecisions", () => {
               kind: "publish-copy",
               state: "done",
               receiptKind: "absent",
-              hasTreeArchiveUndo: false,
+              undoFormat: "none",
             },
           ],
+        },
+        expectedReason: "undo-unavailable",
+        expectedDetail: "invalid-receipts",
+      },
+      {
+        label: "applied install-copy with unexpected inline undo reference is rejected (R-87)",
+        input: {
+          sourceMode: "install-copy",
+          status: "applied",
+          undoneByOpId: null,
+          activeInverseChildStatus: "none",
+          steps: [publishCopyStep(0, "done", "inline")],
+        },
+        expectedReason: "undo-unavailable",
+        expectedDetail: "invalid-receipts",
+      },
+      {
+        label: "applied install-copy with inline undo on ensure-git-exclude is rejected (R-87)",
+        input: {
+          sourceMode: "install-copy",
+          status: "applied",
+          undoneByOpId: null,
+          activeInverseChildStatus: "none",
+          steps: [excludeStep(0, "done", "inline"), publishCopyStep(1)],
+        },
+        expectedReason: "undo-unavailable",
+        expectedDetail: "invalid-receipts",
+      },
+      {
+        label: "applied update-copy with inline undo format on quarantine step is rejected (R-87)",
+        input: {
+          sourceMode: "update-copy",
+          status: "applied",
+          undoneByOpId: null,
+          activeInverseChildStatus: "none",
+          steps: [quarantineStep(0, "done", "inline"), publishCopyStep(1), discardStep(2)],
+        },
+        expectedReason: "undo-unavailable",
+        expectedDetail: "invalid-receipts",
+      },
+      {
+        label: "applied remove-copy with inline undo format on quarantine step is rejected (R-87)",
+        input: {
+          sourceMode: "remove-copy",
+          status: "applied",
+          undoneByOpId: null,
+          activeInverseChildStatus: "none",
+          steps: [quarantineStep(0, "done", "inline"), discardStep(1)],
+        },
+        expectedReason: "undo-unavailable",
+        expectedDetail: "invalid-receipts",
+      },
+      {
+        label: "applied update-copy with unexpected inline undo on discard step is rejected (R-87)",
+        input: {
+          sourceMode: "update-copy",
+          status: "applied",
+          undoneByOpId: null,
+          activeInverseChildStatus: "none",
+          steps: [quarantineStep(0), publishCopyStep(1), discardStep(2, "done", "inline")],
         },
         expectedReason: "undo-unavailable",
         expectedDetail: "invalid-receipts",

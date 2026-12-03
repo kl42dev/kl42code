@@ -54,7 +54,9 @@ import {
   classifyCopyTree,
   decideCopyMutationAccess,
   isCopySummaryOverArchiveCap,
+  type CopyMutationAction,
   type CopyTreeClassification,
+  type CopyTreeClassificationInput,
 } from "./skillCopyDecisions.ts";
 import {
   buildCopyPacket,
@@ -84,13 +86,15 @@ import {
   type CopyObservedTree,
   type CopyRemovePersistedPlan,
   type CopyRemoveStepKind,
+  type CopyUndoInstallPersistedPlan,
+  type CopyUndoUpdatePersistedPlan,
   type CopyUpdatePersistedPlan,
   type CopyUpdateStepKind,
 } from "./skillCopyRecovery.ts";
 import {
-  buildCopyInstallSteps,
-  buildCopyRemoveSteps,
-  buildCopyUpdateSteps,
+  buildCopyPublishOnlySteps,
+  buildCopyQuarantineSteps,
+  type CopyStepPublishSource,
 } from "./skillCopySteps.ts";
 import { planSkillExcludeEdit } from "./skillGitPaths.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
@@ -745,33 +749,51 @@ const proveAndClassifyOwnedCopyForPreview = Effect.fn(
 )(function* (
   deps: Pick<CopyDependencies, "placementStore" | "targets" | "worker" | "source">,
   input: {
+    readonly action: CopyMutationAction;
+    readonly overwriteEdited: boolean;
     readonly session: SkillMutationSession;
     readonly placementId: SkillPlacementId;
     readonly sourceWitness?: SkillMutationSourceRef | undefined;
   },
 ): Effect.fn.Return<OwnedCopyProofOutcome, never> {
+  const decideFor = (classificationInput: CopyTreeClassificationInput) =>
+    decideCopyMutationAccess({
+      action: input.action,
+      classification: classifyCopyTree(classificationInput),
+      overwriteEdited: input.overwriteEdited,
+      alreadyCurrentTarget: false,
+    });
+  const refuseByClassification = (
+    classificationInput: CopyTreeClassificationInput,
+  ): Extract<OwnedCopyProofOutcome, { readonly ok: false }> => {
+    const decision = decideFor(classificationInput);
+    if (decision.kind === "refuse") {
+      return {
+        ok: false,
+        reason: decision.reason,
+        classification: decision.classification,
+        guidance: decision.guidance,
+      };
+    }
+    return {
+      ok: false,
+      reason: "placement-unavailable",
+      guidance: COPY_REFUSAL_GUIDANCE["placement-unavailable"],
+    };
+  };
+
   const foundResult = yield* Effect.result(
     deps.placementStore.findPlacementById(input.placementId),
   );
   if (Result.isFailure(foundResult)) {
     const failure = foundResult.failure;
     if (failure._tag === "SkillPlacementStoreError" && failure.reason === "invalid-input") {
-      return {
-        ok: false,
-        reason: "placement-unavailable",
-        classification: "not-ours",
-        guidance: COPY_REFUSAL_GUIDANCE["placement-unavailable"],
-      };
+      return refuseByClassification({ ownership: "not-ours" });
     }
     return { ok: false, reason: "storage-error" };
   }
   if (Option.isNone(foundResult.success)) {
-    return {
-      ok: false,
-      reason: "placement-unavailable",
-      classification: "not-ours",
-      guidance: COPY_REFUSAL_GUIDANCE["placement-unavailable"],
-    };
+    return refuseByClassification({ ownership: "not-ours" });
   }
 
   const { placement, realizations } = foundResult.success.value;
@@ -787,12 +809,7 @@ const proveAndClassifyOwnedCopyForPreview = Effect.fn(
     realization.leaf !== placement.leaf ||
     realization.leafKey !== placement.leafKey
   ) {
-    return {
-      ok: false,
-      reason: "placement-unavailable",
-      classification: "not-ours",
-      guidance: COPY_REFUSAL_GUIDANCE["placement-unavailable"],
-    };
+    return refuseByClassification({ ownership: "not-ours" });
   }
 
   const witness = realization.checkoutLocator;
@@ -832,48 +849,20 @@ const proveAndClassifyOwnedCopyForPreview = Effect.fn(
     return { ok: false, reason: "wrong-checkout" };
   }
 
-  let diskClassification: CopyTreeClassification | null = null;
   if (proved.entry.kind === "absent") {
-    diskClassification = classifyCopyTree({ ownership: "owned", disk: { kind: "absent" } });
-  } else if (proved.entry.type !== "Directory") {
-    diskClassification = classifyCopyTree({
-      ownership: "owned",
-      disk: { kind: "non-directory" },
-    });
-  } else if (proved.leaf !== placement.leaf) {
-    diskClassification = classifyCopyTree({ ownership: "owned", disk: { kind: "wrong-case" } });
-  } else if (!sameIdentity(proved.entry.identity, realization.entryIdentity)) {
-    diskClassification = classifyCopyTree({
-      ownership: "owned",
-      disk: { kind: "different-identity" },
-    });
+    return refuseByClassification({ ownership: "owned", disk: { kind: "absent" } });
   }
-
-  if (diskClassification !== null) {
-    const refused = decideCopyMutationAccess({
-      action: "update-copy",
-      classification: diskClassification,
-      overwriteEdited: true,
-      alreadyCurrentTarget: false,
-    });
-    if (refused.kind === "refuse") {
-      return {
-        ok: false,
-        reason: refused.reason,
-        classification: refused.classification,
-        guidance: refused.guidance,
-      };
-    }
-    return { ok: false, reason: "target-conflict", classification: "replaced" };
+  if (proved.entry.type !== "Directory") {
+    return refuseByClassification({ ownership: "owned", disk: { kind: "non-directory" } });
   }
-
+  if (proved.leaf !== placement.leaf) {
+    return refuseByClassification({ ownership: "owned", disk: { kind: "wrong-case" } });
+  }
+  if (!sameIdentity(proved.entry.identity, realization.entryIdentity)) {
+    return refuseByClassification({ ownership: "owned", disk: { kind: "different-identity" } });
+  }
   if (!proved.operationClasses.includes("filesystem")) {
-    return {
-      ok: false,
-      reason: "target-conflict",
-      classification: "replaced",
-      guidance: COPY_REFUSAL_GUIDANCE["target-conflict"],
-    };
+    return refuseByClassification({ ownership: "owned", disk: { kind: "different-identity" } });
   }
 
   const witnessCheck = yield* verifyOptionalSourceWitness(deps, {
@@ -900,40 +889,31 @@ const proveAndClassifyOwnedCopyForPreview = Effect.fn(
   }
   const observed = observedResult.success;
   if (observed.kind === "absent") {
-    return {
-      ok: false,
-      reason: "target-unavailable",
-      classification: "absent",
-      guidance: COPY_REFUSAL_GUIDANCE["target-unavailable"],
-    };
+    return refuseByClassification({ ownership: "owned", disk: { kind: "absent" } });
   }
   if (
     observed.kind !== "tree-summary" ||
     !sameIdentity(observed.identity, realization.entryIdentity)
   ) {
-    return {
-      ok: false,
-      reason: "target-conflict",
-      classification: "replaced",
-      guidance: COPY_REFUSAL_GUIDANCE["target-conflict"],
-    };
+    return refuseByClassification({ ownership: "owned", disk: { kind: "different-identity" } });
   }
 
-  const classification = classifyCopyTree({
+  const accessDecision = decideFor({
     ownership: "owned",
     disk: {
       kind: "owned-directory",
       rawFingerprintMatchesInstalled: observed.rawFingerprint === placement.installedFingerprint,
     },
   });
-  if (classification !== "unchanged" && classification !== "edited") {
+  if (accessDecision.kind === "refuse") {
     return {
       ok: false,
-      reason: "target-conflict",
-      classification,
-      guidance: COPY_REFUSAL_GUIDANCE["target-conflict"],
+      reason: accessDecision.reason,
+      classification: accessDecision.classification,
+      guidance: accessDecision.guidance,
     };
   }
+  const classification = accessDecision.classification;
 
   const beforePlacement: CopyBeforePlacement = {
     placementId: placement.placementId,
@@ -968,7 +948,7 @@ const proveAndClassifyOwnedCopyForPreview = Effect.fn(
   };
 });
 
-export const proveOwnedCopyForSeal = Effect.fn("skillCopy.proveOwnedCopyForSeal")(function* (
+const proveOwnedCopyForSeal = Effect.fn("skillCopy.proveOwnedCopyForSeal")(function* (
   deps: Pick<CopyDependencies, "placementStore" | "targets" | "worker" | "excludes">,
   input: {
     readonly session: SkillMutationSession;
@@ -1070,20 +1050,23 @@ export const proveOwnedCopyForSeal = Effect.fn("skillCopy.proveOwnedCopyForSeal"
   return proved;
 });
 
-export const captureOwnedCopyPreimageInSeal = Effect.fn("skillCopy.captureOwnedCopyPreimageInSeal")(
+const captureOwnedCopyPreimageInSeal = Effect.fn("skillCopy.captureOwnedCopyPreimageInSeal")(
   function* (
     deps: Pick<CopyDependencies, "journal" | "worker">,
     input: {
       readonly proved: ProvedTarget;
       readonly beforeTree: CopyObservedTree;
       readonly overCapReason?: "preimage-too-large" | "undo-unavailable";
+      readonly related?: { readonly opId: SkillOps.SkillOperationId; readonly purpose: "undo" };
     },
   ): Effect.fn.Return<
     Journal.SkillOperationStagedArchive,
     SkillOperationExecutorError,
     Scope.Scope
   > {
-    const slot = yield* deps.journal.allocateCaptureSlot().pipe(Effect.mapError(mapJournalFailure));
+    const slot = yield* deps.journal
+      .allocateCaptureSlot(input.related === undefined ? undefined : { related: input.related })
+      .pipe(Effect.mapError(mapJournalFailure));
     const expectedIdentity = parseSkillIdentity(input.beforeTree.identity);
 
     const capturedResult = yield* Effect.result(
@@ -1143,6 +1126,181 @@ export const captureOwnedCopyPreimageInSeal = Effect.fn("skillCopy.captureOwnedC
       byteLength: captured.archive.byteLength,
       fileIdentity: captured.archive.fileIdentity,
     };
+  },
+);
+
+export const sealOwnedCopyQuarantinePlan = Effect.fn("skillCopy.sealOwnedCopyQuarantinePlan")(
+  function* (
+    deps: CopyDependencies,
+    input: {
+      readonly session: SkillMutationSession;
+      readonly environmentId: EnvironmentId;
+      readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
+      readonly checkLive?: Effect.Effect<boolean, SqlError.SqlError> | undefined;
+      readonly observer: ReturnType<typeof makeCopyOperationObserver>;
+      readonly kind: "update" | "remove-copy";
+      readonly preconditionDigest: string;
+      readonly witness: SkillCheckoutWitness;
+      readonly leaf: string;
+      readonly beforePlacement: CopyBeforePlacement;
+      readonly beforeTree: CopyObservedTree;
+      readonly git: CopyInstallGitPlan;
+      readonly persistedPlan:
+        | CopyUpdatePersistedPlan
+        | CopyRemovePersistedPlan
+        | CopyUndoInstallPersistedPlan
+        | CopyUndoUpdatePersistedPlan;
+      readonly overCapReason?: "preimage-too-large" | "undo-unavailable";
+      readonly related?: { readonly opId: SkillOps.SkillOperationId; readonly purpose: "undo" };
+      readonly publish: CopyStepPublishSource | null;
+      readonly placementWrite:
+        | { readonly kind: "delete" }
+        | {
+            readonly kind: "update";
+            readonly packageId: LibraryPackageId;
+            readonly revisionId: LibraryRevisionId;
+            readonly componentId: LibraryComponentId;
+            readonly nextReceipt: () => {
+              readonly installedFingerprint: LibraryContentDigest;
+              readonly treeFingerprint: LibraryContentDigest;
+              readonly entryIdentity: SkillTreeSummary["identity"];
+            } | null;
+          };
+    },
+  ): Effect.fn.Return<Executor.SkillOperationSealedPlan, SkillOperationExecutorError, Scope.Scope> {
+    const proved = yield* proveOwnedCopyForSeal(deps, {
+      session: input.session,
+      environmentId: input.environmentId,
+      targetIdentity: input.targetIdentity,
+      witness: input.witness,
+      leaf: input.leaf,
+      beforePlacement: input.beforePlacement,
+      beforeTree: input.beforeTree,
+      git: input.git,
+    });
+
+    if (input.related !== undefined) {
+      const currentPlacement = yield* deps.placementStore
+        .findPlacementById(input.beforePlacement.placementId)
+        .pipe(
+          Effect.mapError((error) =>
+            error._tag === "SkillPlacementStoreError"
+              ? mapPlacementStoreFailure(error)
+              : toExecutorError("storage-error", error),
+          ),
+        );
+      if (
+        Option.isNone(currentPlacement) ||
+        currentPlacement.value.placement.lastOperationId !== input.related.opId
+      ) {
+        return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+      }
+    }
+
+    const expectedEntryIdentity = parseSkillIdentity(input.beforeTree.identity);
+    let commitApplied: NonNullable<Executor.SkillOperationSealedPlan["commitApplied"]>;
+    if (input.placementWrite.kind === "delete") {
+      const validatedDeleteDraft = yield* deps.placementStore
+        .validateCopyPlacementDeleteDraft({
+          placementId: input.beforePlacement.placementId,
+          expectedRowVersion: input.beforePlacement.rowVersion,
+          realizationCheckoutKey: input.beforePlacement.realizationCheckoutKey,
+          expectedOwnedRootId: input.beforePlacement.ownedRootId,
+          expectedEntryIdentity,
+        })
+        .pipe(Effect.mapError(mapPlacementStoreFailure));
+      commitApplied = Effect.fn("skillCopy.quarantine.commitDelete")(function* () {
+        yield* deps.placementStore.deleteCopyPlacementCas(validatedDeleteDraft).pipe(
+          Effect.catchTags({
+            SkillPlacementStoreError: (error) => Effect.fail(mapPlacementSettlementFailure(error)),
+          }),
+        );
+      });
+    } else {
+      const updateWrite = input.placementWrite;
+      const validatedUpdateDraft = yield* deps.placementStore
+        .validateCopyPlacementUpdateDraft({
+          placementId: input.beforePlacement.placementId,
+          expectedRowVersion: input.beforePlacement.rowVersion,
+          realizationCheckoutKey: input.beforePlacement.realizationCheckoutKey,
+          expectedOwnedRootId: input.beforePlacement.ownedRootId,
+          expectedEntryIdentity,
+          packageId: updateWrite.packageId,
+          revisionId: updateWrite.revisionId,
+          componentId: updateWrite.componentId,
+        })
+        .pipe(Effect.mapError(mapPlacementStoreFailure));
+      commitApplied = Effect.fn("skillCopy.quarantine.commitUpdate")(function* (opId) {
+        const receipt = updateWrite.nextReceipt();
+        if (receipt === null) {
+          return yield* new SkillOperationSettlementError({ reason: "invalid-settlement" });
+        }
+        yield* deps.placementStore
+          .updateCopyPlacementCas(validatedUpdateDraft, {
+            installedFingerprint: receipt.installedFingerprint,
+            treeFingerprint: receipt.treeFingerprint,
+            entryIdentity: receipt.entryIdentity,
+            lastOperationId: opId,
+          })
+          .pipe(
+            Effect.catchTags({
+              SkillPlacementStoreError: (error) =>
+                Effect.fail(mapPlacementSettlementFailure(error)),
+            }),
+          );
+      });
+    }
+
+    const stagedArchive = yield* captureOwnedCopyPreimageInSeal(deps, {
+      proved,
+      beforeTree: input.beforeTree,
+      ...(input.overCapReason === undefined ? {} : { overCapReason: input.overCapReason }),
+      ...(input.related === undefined ? {} : { related: input.related }),
+    });
+
+    const stepImages = copyPersistedStepImages(input.persistedPlan);
+    const steps = yield* buildCopyQuarantineSteps(deps, {
+      environmentId: input.environmentId,
+      witness: input.witness,
+      targetIdentity: proved.targetIdentity,
+      leaf: input.leaf,
+      git: input.git,
+      beforeTree: input.beforeTree,
+      stagedArchive,
+      steps: input.persistedPlan.steps,
+      stepImages,
+      publish: input.publish,
+    });
+
+    const claims = buildSkillRootClaims({
+      scope: input.witness.scope,
+      projectId: input.witness.projectId,
+      checkoutKey: input.witness.checkoutKey,
+      boundaryIdentity: proved.boundary.identity,
+      rootFamilies: ["neutral"],
+      leafKey: skillLeafKey(input.leaf),
+    });
+    const checkLive = composeProjectLiveCheck(
+      deps.sql,
+      input.witness.projectId,
+      input.witness.workspaceRoot,
+      input.checkLive,
+    );
+
+    return {
+      kind: input.kind,
+      targetIdentity: proved.targetIdentity,
+      preconditionDigest: input.preconditionDigest,
+      operationClasses: ["filesystem"],
+      projectId: input.witness.projectId,
+      claims,
+      ...(input.related === undefined ? {} : { related: input.related }),
+      plan: input.persistedPlan,
+      steps,
+      ...(checkLive === undefined ? {} : { checkLive }),
+      observer: input.observer,
+      commitApplied,
+    } satisfies Executor.SkillOperationSealedPlan;
   },
 );
 
@@ -1430,7 +1588,7 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
   };
   const stepImages = copyInstallStepImages(persistedPlan);
   let publishedImage: SkillTreeImage | null = null;
-  const steps = yield* buildCopyInstallSteps(deps, {
+  const steps = yield* buildCopyPublishOnlySteps(deps, {
     environmentId: input.environmentId,
     witness: meta.witness,
     targetIdentity: proved.targetIdentity,
@@ -1438,9 +1596,12 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
     git: meta.git,
     steps: persistedPlan.steps,
     stepImages,
-    copyPlan: packet.copyPlan,
-    onPublished: (image) => {
-      publishedImage = image;
+    publish: {
+      kind: "copy",
+      copyPlan: packet.copyPlan,
+      onPublished: (image) => {
+        publishedImage = image;
+      },
     },
   });
 
@@ -1572,7 +1733,10 @@ export const previewCopyUpdate = Effect.fn("skillCopy.previewCopyUpdate")(functi
     return { status: "refused", reason: "unsupported-platform" };
   }
 
+  const overwriteEdited = input.overwriteEdited === true;
   const owned = yield* proveAndClassifyOwnedCopyForPreview(deps, {
+    action: "update-copy",
+    overwriteEdited,
     session: input.session,
     placementId: input.placementId,
     sourceWitness: input.sourceWitness,
@@ -1586,24 +1750,6 @@ export const previewCopyUpdate = Effect.fn("skillCopy.previewCopyUpdate")(functi
     };
   }
   const { snapshot } = owned;
-  const overwriteEdited = input.overwriteEdited === true;
-
-  if (snapshot.beforeTree.classification === "edited" && !overwriteEdited) {
-    const decision = decideCopyMutationAccess({
-      action: "update-copy",
-      classification: "edited",
-      overwriteEdited: false,
-      alreadyCurrentTarget: false,
-    });
-    if (decision.kind === "refuse") {
-      return {
-        status: "refused",
-        reason: decision.reason,
-        classification: decision.classification,
-        guidance: decision.guidance,
-      };
-    }
-  }
 
   const packetResult = yield* Effect.result(buildCopyPacket(deps, input.ref, input.spaceHint));
   if (Result.isFailure(packetResult)) {
@@ -1800,36 +1946,6 @@ const sealCopyUpdate = Effect.fn("skillCopy.sealCopyUpdate")(function* (
     return yield* toExecutorError("review-invalid");
   }
   const meta = decoded.value;
-
-  const proved = yield* proveOwnedCopyForSeal(deps, {
-    session: input.session,
-    environmentId: input.environmentId,
-    targetIdentity: claimedReview.evidence.targetIdentity,
-    witness: meta.witness,
-    leaf: meta.leaf,
-    beforePlacement: meta.beforePlacement,
-    beforeTree: meta.beforeTree,
-    git: meta.git,
-  });
-
-  const validatedUpdateDraft = yield* deps.placementStore
-    .validateCopyPlacementUpdateDraft({
-      placementId: meta.placementId,
-      expectedRowVersion: meta.beforePlacement.rowVersion,
-      realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
-      expectedOwnedRootId: meta.beforePlacement.ownedRootId,
-      expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
-      packageId: meta.packageId,
-      revisionId: meta.revisionId,
-      componentId: meta.componentId,
-    })
-    .pipe(Effect.mapError(mapPlacementStoreFailure));
-
-  const stagedArchive = yield* captureOwnedCopyPreimageInSeal(deps, {
-    proved,
-    beforeTree: meta.beforeTree,
-  });
-
   const persistedPlan: CopyUpdatePersistedPlan = {
     copyVersion: 1,
     mode: "update-copy",
@@ -1850,68 +1966,43 @@ const sealCopyUpdate = Effect.fn("skillCopy.sealCopyUpdate")(function* (
     git: meta.git,
     steps: meta.steps,
   };
-  const stepImages = copyPersistedStepImages(persistedPlan);
   let publishedImage: SkillTreeImage | null = null;
-  const steps = yield* buildCopyUpdateSteps(deps, {
+  return yield* sealOwnedCopyQuarantinePlan(deps, {
+    session: input.session,
     environmentId: input.environmentId,
+    targetIdentity: claimedReview.evidence.targetIdentity,
+    checkLive: input.checkLive,
+    observer,
+    kind: "update",
+    preconditionDigest: meta.preconditionDigest,
     witness: meta.witness,
-    targetIdentity: proved.targetIdentity,
     leaf: meta.leaf,
-    git: meta.git,
+    beforePlacement: meta.beforePlacement,
     beforeTree: meta.beforeTree,
-    stagedArchive,
-    steps: persistedPlan.steps,
-    stepImages,
-    copyPlan: packet.copyPlan,
-    onPublished: (image) => {
-      publishedImage = image;
+    git: meta.git,
+    persistedPlan,
+    publish: {
+      kind: "copy",
+      copyPlan: packet.copyPlan,
+      onPublished: (image) => {
+        publishedImage = image;
+      },
+    },
+    placementWrite: {
+      kind: "update",
+      packageId: meta.packageId,
+      revisionId: meta.revisionId,
+      componentId: meta.componentId,
+      nextReceipt: () =>
+        publishedImage === null
+          ? null
+          : {
+              installedFingerprint: publishedImage.rawFingerprint,
+              treeFingerprint: publishedImage.digest,
+              entryIdentity: publishedImage.identity,
+            },
     },
   });
-
-  const claims = buildSkillRootClaims({
-    scope: meta.witness.scope,
-    projectId: meta.witness.projectId,
-    checkoutKey: meta.witness.checkoutKey,
-    boundaryIdentity: proved.boundary.identity,
-    rootFamilies: ["neutral"],
-    leafKey: skillLeafKey(meta.leaf),
-  });
-  const checkLive = composeProjectLiveCheck(
-    deps.sql,
-    meta.witness.projectId,
-    meta.witness.workspaceRoot,
-    input.checkLive,
-  );
-
-  return {
-    kind: "update",
-    targetIdentity: proved.targetIdentity,
-    preconditionDigest: meta.preconditionDigest,
-    operationClasses: ["filesystem"],
-    projectId: meta.witness.projectId,
-    claims,
-    plan: persistedPlan,
-    steps,
-    ...(checkLive === undefined ? {} : { checkLive }),
-    observer,
-    commitApplied: Effect.fn("skillCopy.update.commitApplied")(function* (opId) {
-      if (publishedImage === null) {
-        return yield* new SkillOperationSettlementError({ reason: "invalid-settlement" });
-      }
-      yield* deps.placementStore
-        .updateCopyPlacementCas(validatedUpdateDraft, {
-          installedFingerprint: publishedImage.rawFingerprint,
-          treeFingerprint: publishedImage.digest,
-          entryIdentity: publishedImage.identity,
-          lastOperationId: opId,
-        })
-        .pipe(
-          Effect.catchTags({
-            SkillPlacementStoreError: (error) => Effect.fail(mapPlacementSettlementFailure(error)),
-          }),
-        );
-    }),
-  } satisfies Executor.SkillOperationSealedPlan;
 });
 
 export const applyCopyUpdate = Effect.fn("skillCopy.applyCopyUpdate")(function* (
@@ -1976,7 +2067,10 @@ export const previewCopyRemove = Effect.fn("skillCopy.previewCopyRemove")(functi
     return { status: "refused", reason: "unsupported-platform" };
   }
 
+  const overwriteEdited = input.overwriteEdited === true;
   const owned = yield* proveAndClassifyOwnedCopyForPreview(deps, {
+    action: "remove-copy",
+    overwriteEdited,
     session: input.session,
     placementId: input.placementId,
     sourceWitness: input.sourceWitness,
@@ -1990,22 +2084,6 @@ export const previewCopyRemove = Effect.fn("skillCopy.previewCopyRemove")(functi
     };
   }
   const { snapshot } = owned;
-  const overwriteEdited = input.overwriteEdited === true;
-
-  const accessDecision = decideCopyMutationAccess({
-    action: "remove-copy",
-    classification: snapshot.beforeTree.classification,
-    overwriteEdited,
-    alreadyCurrentTarget: false,
-  });
-  if (accessDecision.kind === "refuse") {
-    return {
-      status: "refused",
-      reason: accessDecision.reason,
-      classification: accessDecision.classification,
-      guidance: accessDecision.guidance,
-    };
-  }
 
   if (isCopySummaryOverArchiveCap(snapshot.summary)) {
     return {
@@ -2136,33 +2214,6 @@ const sealCopyRemove = Effect.fn("skillCopy.sealCopyRemove")(function* (
     return yield* toExecutorError("review-invalid");
   }
   const meta = decoded.value;
-
-  const proved = yield* proveOwnedCopyForSeal(deps, {
-    session: input.session,
-    environmentId: input.environmentId,
-    targetIdentity: claimedReview.evidence.targetIdentity,
-    witness: meta.witness,
-    leaf: meta.leaf,
-    beforePlacement: meta.beforePlacement,
-    beforeTree: meta.beforeTree,
-    git: meta.git,
-  });
-
-  const validatedDeleteDraft = yield* deps.placementStore
-    .validateCopyPlacementDeleteDraft({
-      placementId: meta.placementId,
-      expectedRowVersion: meta.beforePlacement.rowVersion,
-      realizationCheckoutKey: meta.beforePlacement.realizationCheckoutKey,
-      expectedOwnedRootId: meta.beforePlacement.ownedRootId,
-      expectedEntryIdentity: parseSkillIdentity(meta.beforeTree.identity),
-    })
-    .pipe(Effect.mapError(mapPlacementStoreFailure));
-
-  const stagedArchive = yield* captureOwnedCopyPreimageInSeal(deps, {
-    proved,
-    beforeTree: meta.beforeTree,
-  });
-
   const persistedPlan: CopyRemovePersistedPlan = {
     copyVersion: 1,
     mode: "remove-copy",
@@ -2174,53 +2225,23 @@ const sealCopyRemove = Effect.fn("skillCopy.sealCopyRemove")(function* (
     git: meta.git,
     steps: meta.steps,
   };
-  const stepImages = copyPersistedStepImages(persistedPlan);
-  const steps = yield* buildCopyRemoveSteps(deps, {
+  return yield* sealOwnedCopyQuarantinePlan(deps, {
+    session: input.session,
     environmentId: input.environmentId,
-    witness: meta.witness,
-    targetIdentity: proved.targetIdentity,
-    leaf: meta.leaf,
-    git: meta.git,
-    beforeTree: meta.beforeTree,
-    stagedArchive,
-    steps: persistedPlan.steps,
-    stepImages,
-  });
-
-  const claims = buildSkillRootClaims({
-    scope: meta.witness.scope,
-    projectId: meta.witness.projectId,
-    checkoutKey: meta.witness.checkoutKey,
-    boundaryIdentity: proved.boundary.identity,
-    rootFamilies: ["neutral"],
-    leafKey: skillLeafKey(meta.leaf),
-  });
-  const checkLive = composeProjectLiveCheck(
-    deps.sql,
-    meta.witness.projectId,
-    meta.witness.workspaceRoot,
-    input.checkLive,
-  );
-
-  return {
-    kind: "remove-copy",
-    targetIdentity: proved.targetIdentity,
-    preconditionDigest: meta.preconditionDigest,
-    operationClasses: ["filesystem"],
-    projectId: meta.witness.projectId,
-    claims,
-    plan: persistedPlan,
-    steps,
-    ...(checkLive === undefined ? {} : { checkLive }),
+    targetIdentity: claimedReview.evidence.targetIdentity,
+    checkLive: input.checkLive,
     observer,
-    commitApplied: Effect.fn("skillCopy.remove.commitApplied")(function* () {
-      yield* deps.placementStore.deleteCopyPlacementCas(validatedDeleteDraft).pipe(
-        Effect.catchTags({
-          SkillPlacementStoreError: (error) => Effect.fail(mapPlacementSettlementFailure(error)),
-        }),
-      );
-    }),
-  } satisfies Executor.SkillOperationSealedPlan;
+    kind: "remove-copy",
+    preconditionDigest: meta.preconditionDigest,
+    witness: meta.witness,
+    leaf: meta.leaf,
+    beforePlacement: meta.beforePlacement,
+    beforeTree: meta.beforeTree,
+    git: meta.git,
+    persistedPlan,
+    publish: null,
+    placementWrite: { kind: "delete" },
+  });
 });
 
 export const applyCopyRemove = Effect.fn("skillCopy.applyCopyRemove")(function* (
