@@ -176,7 +176,7 @@ const readVerifiedMarkerBytes = (
   expectedStat: EntryStat,
   maximum = MAX_LAYOUT_MARKER_BYTES,
   range: "whole" | "prefix" = "whole",
-): Buffer | null => {
+): Buffer | null | undefined => {
   const openFlags =
     NodeFS.constants.O_RDONLY |
     (NodeFS.constants.O_NOFOLLOW ?? 0) |
@@ -184,8 +184,8 @@ const readVerifiedMarkerBytes = (
   let fd: number;
   try {
     fd = NodeFS.openSync(markerPath, openFlags);
-  } catch {
-    return null;
+  } catch (cause) {
+    return errnoCodeOf(cause) === "ENOENT" ? undefined : null;
   }
   try {
     const fdStat = NodeFS.fstatSync(fd, { bigint: true });
@@ -412,7 +412,9 @@ function readPrivateBytes(
   uid: bigint | undefined,
   maximum: number,
 ) {
-  return isPrivateFile(facts, uid) ? readVerifiedMarkerBytes(path, facts.stat, maximum) : null;
+  return isPrivateFile(facts, uid)
+    ? (readVerifiedMarkerBytes(path, facts.stat, maximum) ?? null)
+    : null;
 }
 
 function readKeyFacts(
@@ -431,7 +433,7 @@ function readKeyFacts(
   const live = pathFacts(livePath);
   const read = (path: string, facts: EntryFacts) =>
     isPrivateFile(facts, uid) || isPrivateFile(facts, uid, 2n)
-      ? readVerifiedMarkerBytes(path, facts.stat, KEY_FRAME_BYTES)
+      ? (readVerifiedMarkerBytes(path, facts.stat, KEY_FRAME_BYTES) ?? null)
       : null;
   const liveBytes = read(livePath, live);
   const nextBytes = read(nextPath, next);
@@ -461,7 +463,16 @@ function observeRecordTemps(directory: string, keyId: string, uid: bigint) {
     const bytes = isPrivateFile(facts, uid)
       ? readVerifiedMarkerBytes(path, facts.stat, RECORD_HEADER_BYTES, "prefix")
       : null;
-    const kind = recordTempMeaning(name, facts, bytes, uid, keyId);
+    const disappeared =
+      bytes === undefined ||
+      ("stat" in facts && !facts.exactName && probePath(path).kind === "absent");
+    const kind = recordTempMeaning(
+      name,
+      disappeared ? absentFacts : facts,
+      bytes ?? null,
+      uid,
+      keyId,
+    );
     if (kind === "foreign" || kind === "unreadable") return kind;
     if (kind === "owned") seen = true;
   }

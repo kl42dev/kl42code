@@ -25,6 +25,7 @@ import {
   SecretStoreDiskError,
   isSecretStoreDiskError,
   type StoreDirectory,
+  type StoreFile,
 } from "./secretStoreFiles.ts";
 import {
   authenticateRecord,
@@ -609,8 +610,20 @@ export function openSealedRecordTemp(directory: StoreDirectory, name: string, ke
     throw new SecretStoreDiskError({ reason: "unexpected_artifact" });
   const stat = directory.statAt(name);
   if (stat === null) return undefined;
-  directory.requireExactName(name);
-  const file = directory.file(name, stat);
+  let file: StoreFile;
+  try {
+    directory.requireExactName(name);
+    file = directory.file(name, stat);
+  } catch (cause) {
+    if (isSkillTreeNativeError(cause) && cause.reason === "missing") return undefined;
+    if (
+      isSecretStoreDiskError(cause) &&
+      cause.reason === "unexpected_artifact" &&
+      directory.statAt(name) === null
+    )
+      return undefined;
+    throw cause;
+  }
   try {
     const meaning = recordTempMeaning(
       name,

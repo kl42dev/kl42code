@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeUtil from "node:util";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -12,6 +13,7 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { vi } from "vitest";
 
 import { fixtureCli } from "../cli/secretsStore.testkit.ts";
 import * as ServerConfig from "../config.ts";
@@ -344,6 +346,48 @@ it.effect.each(layoutImages)("agrees across store entry points for %s", ([scenar
       expect(status).toHaveProperty("keyId", expect.any(String));
     }
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each([
+  ["the scratch is published before open", "admitted"],
+  ["opening the scratch is denied", "unexpected_artifact"],
+] as const)("read-only admission when %s", ([scenario, expected]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-scratch-open-race-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    const sealed = NodePath.join(fixture.stateDir, "secrets-v2");
+    const destination = NodePath.join(sealed, record);
+    const scratch = NodePath.join(sealed, ".record.11111111-2222-4333-8444-555555555555.tmp");
+    NodeFS.copyFileSync(destination, scratch, NodeFS.constants.COPYFILE_EXCL);
+    const fs = NodeModule.createRequire(import.meta.url)("node:fs") as typeof NodeFS;
+    const open = fs.openSync;
+    let sawScratch = false;
+    const seam = vi.spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
+      if (target === scratch) {
+        sawScratch = true;
+        if (scenario === "opening the scratch is denied") {
+          throw Object.assign(new Error("Fixture open refused."), { code: "EACCES" });
+        }
+        NodeFS.renameSync(scratch, destination);
+      }
+      return open(target, flags, mode);
+    });
+    NodeModule.syncBuiltinESMExports();
+    try {
+      const admission = yield* SecretStoreAdmission.checkStableLayoutReadOnly(
+        fixture.baseDir,
+        fixture.stateDir,
+      ).pipe(Effect.result);
+      expect(sawScratch).toBe(true);
+      expect(admission._tag === "Success" ? "admitted" : admission.failure.reason).toBe(expected);
+    } finally {
+      seam.mockRestore();
+      NodeModule.syncBuiltinESMExports();
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("read-only admission falls back on a sealed home without a lock", () =>

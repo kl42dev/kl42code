@@ -15,9 +15,12 @@ it.each([
   ["two links", record, { ...file, stat: { ...stat, nlink: 2n } }, "", "foreign"],
   ["non-file", record, { ...file, kind: "other" }, "", "foreign"],
   ["wrong spelling", record, { ...file, exactName: false }, "", "foreign"],
+  ["scratch absent at open", record, { kind: "absent" }, null, undefined],
   ["non-v4 name", record.replace("4333", "1333"), file, "", "foreign"],
 ] as const)("proves or preserves %s", (_case, name, entry, bytes, expected) => {
-  expect(recordTempMeaning(name, entry, Buffer.from(bytes), 501n, keyId)).toBe(expected);
+  expect(
+    recordTempMeaning(name, entry, bytes === null ? null : Buffer.from(bytes), 501n, keyId),
+  ).toBe(expected);
 });
 
 const firstPrepare = `{"version":1,"phase":"upgrade_prepare","operationId":"11111111-2222-4333-8444-555555555555","keyId":"${keyId}"}\n`;
