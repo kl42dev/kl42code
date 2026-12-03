@@ -37,8 +37,60 @@ export type PendingUpdateDecision =
       readonly reason: string;
     };
 
-export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUpdateDecision {
+export interface ActiveServiceStartFacts {
+  readonly phase: "start";
+  readonly stopped: boolean;
+  readonly serving: boolean;
+  readonly selection: "matches" | "changed" | "unreadable";
+  readonly layout: "legacy" | "unproved";
+  readonly update: "pending" | "settled";
+  readonly fence?: {
+    readonly reason: "service_update_pending" | "update-fence-unreadable";
+    readonly path?: string | undefined;
+  };
+  readonly runtime?: RuntimeProof;
+  readonly blockage?: string;
+}
+
+type ActiveServiceStartDecision =
+  | { readonly action: "stop" }
+  | { readonly action: "wait" }
+  | { readonly action: "pending" }
+  | Extract<PendingUpdateDecision, { readonly action: "park" }>
+  | { readonly action: "probe"; readonly storeVersion: 1 | 2 }
+  | { readonly action: "start"; readonly repoint: boolean };
+
+export function decidePendingServiceUpdate(
+  facts: ActiveServiceStartFacts,
+): ActiveServiceStartDecision;
+export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUpdateDecision;
+export function decidePendingServiceUpdate(
+  facts: PendingUpdateFacts | ActiveServiceStartFacts,
+): PendingUpdateDecision | ActiveServiceStartDecision {
   if (facts.stopped) return { action: "stop" };
+  if (facts.phase === "start") {
+    if (!facts.serving) return { action: "park", reason: "service-serving-unproved" };
+    if (facts.selection === "unreadable") return { action: "park", reason: "selection-unreadable" };
+    if (facts.selection === "changed") return { action: "park", reason: "selection-changed" };
+    if (facts.update === "pending" && facts.layout === "unproved")
+      return { action: "park", reason: "secret-store-maintenance" };
+    if (facts.fence !== undefined)
+      return {
+        action: "park",
+        reason: facts.fence.reason,
+        ...(facts.fence.path === undefined ? {} : { path: facts.fence.path }),
+      };
+    if (facts.update === "pending") return { action: "pending" };
+    if (facts.blockage === "waiting-disk-space") return { action: "wait" };
+    if (facts.blockage !== undefined) return { action: "park", reason: facts.blockage };
+    const storeVersion = facts.layout === "legacy" ? 1 : 2;
+    if (facts.runtime === undefined) return { action: "probe", storeVersion };
+    if (facts.runtime !== "ready") {
+      const preflight = storeVersion === 1 ? "active-preflight" : "active-v2-preflight";
+      return { action: "park", reason: `${preflight}-${facts.runtime}` };
+    }
+    return { action: "start", repoint: storeVersion === 1 };
+  }
   if (!facts.selectionMatches) return { action: "park", reason: "selection-changed" };
   if (!facts.admission.ok) return { action: "park", reason: facts.admission.reason };
   if (facts.operationFailure !== undefined)

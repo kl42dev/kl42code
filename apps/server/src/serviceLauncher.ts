@@ -11,6 +11,7 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 import {
   decidePendingServiceUpdate,
+  type ActiveServiceStartFacts,
   type PendingUpdateDecision,
   type PendingUpdateFacts,
 } from "./cloud/pendingServiceUpdateDecision.ts";
@@ -1081,26 +1082,6 @@ class PendingUpdateBlocked {
   }
 }
 
-function decideActiveServiceStart(facts: {
-  readonly stopped: boolean;
-  readonly serving: boolean;
-  readonly selection: "matches" | "changed" | "unreadable";
-  readonly blockage?: string;
-  readonly blockagePath?: string;
-}) {
-  if (facts.stopped) return { action: "stop" } as const;
-  if (!facts.serving) return { action: "park", reason: "service-serving-unproved" } as const;
-  if (facts.selection === "unreadable")
-    return { action: "park", reason: "selection-unreadable" } as const;
-  if (facts.selection === "changed")
-    return { action: "park", reason: "selection-changed" } as const;
-  if (facts.blockage === "waiting-disk-space") return { action: "wait" } as const;
-  if (facts.blockage !== undefined) {
-    return { action: "park", reason: facts.blockage, path: facts.blockagePath } as const;
-  }
-  return { action: "start" } as const;
-}
-
 const stopMarkerPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_STOP_MARKER_FILE);
 const maintenanceParkPath = (baseDir: string) =>
@@ -1338,7 +1319,10 @@ export class Launcher {
 
   async #deferForDiskSpace(retry: () => Promise<void>): Promise<boolean> {
     const reason = await this.#serviceStartDiskSpaceBlocker();
-    const decision = decideActiveServiceStart({
+    const decision = decidePendingServiceUpdate({
+      phase: "start",
+      layout: "legacy",
+      update: "settled",
       stopped: this.#stopRequested,
       serving: this.#servingLock !== undefined,
       selection: "matches",
@@ -1528,21 +1512,15 @@ export class Launcher {
         );
       }
       const stateDir = NodePath.join(this.#baseDir, "userdata");
-      const layout = readServiceLayout(stateDir);
-      if (
-        layout !== "legacy" ||
-        (phase !== "operator-abandon" && this.#servingLock === undefined)
-      ) {
-        const reason =
-          layout !== "legacy" ? "secret-store-maintenance" : "service-serving-unproved";
-        return await perform(
-          decidePendingServiceUpdate({
-            ...facts,
-            selectionMatches,
-            admission: { ok: false, reason },
-          }),
-        );
-      }
+      const gate = decidePendingServiceUpdate({
+        phase: "start",
+        stopped: stopped(),
+        serving: phase === "operator-abandon" || this.#servingLock !== undefined,
+        selection: "matches",
+        layout: readServiceLayout(stateDir),
+        update: "pending",
+      });
+      if (gate.action === "park" || gate.action === "stop") return await perform(gate);
       let target: ServiceDatabaseTarget;
       try {
         target = inspectServiceDatabase(this.#baseDir, pending.dbPath);
@@ -1778,15 +1756,11 @@ export class Launcher {
     await NodeFSP.rm(stopMarkerPath(this.#baseDir), { force: true }).catch(() => undefined);
     await this.#claimServing();
     const update = this.#state.update;
-    const untouched = readServiceLayout(NodePath.join(this.#baseDir, "userdata")) === "legacy";
-    if (update?.status === "pending" && untouched) {
+    if (update?.status === "pending") {
       await this.#drivePendingUpdate(update, "trial");
       return;
     }
-    const activeUpdate = update?.status === "pending" ? undefined : update;
-    const started = await this.#startChild(this.#state.activeVersion, activeUpdate);
-    if (started && activeUpdate !== undefined && untouched)
-      await this.#repointServiceUnit(this.#state.activeVersion);
+    await this.#startChild(this.#state.activeVersion, update, update !== undefined);
   }
 
   static async abandonStoppedUpdate(
@@ -2165,11 +2139,8 @@ export class Launcher {
           reason: "candidate-start-failed",
         });
       }
-    } else if (
-      outcome.action === "fallback" &&
-      (await this.#startChild(pending.fromVersion, outcome.update))
-    ) {
-      await this.#repointServiceUnit(pending.fromVersion);
+    } else if (outcome.action === "fallback") {
+      await this.#startChild(pending.fromVersion, outcome.update, true);
     }
   }
 
@@ -2177,91 +2148,88 @@ export class Launcher {
     this.#childEnvironment ??= await readServiceEnvironment(this.#baseDir, this.#environment);
   }
 
-  async #startChild(version: string, update?: ServiceUpdateRecord): Promise<boolean> {
+  async #startChild(version: string, update?: ServiceUpdateRecord, repoint = false): Promise<void> {
     const stopped = () => this.#stopRequested || this.#stopping;
     const decide = (
-      facts: Pick<
-        Parameters<typeof decideActiveServiceStart>[0],
-        "selection" | "blockage" | "blockagePath"
-      >,
+      facts: Partial<
+        Pick<ActiveServiceStartFacts, "selection" | "layout" | "runtime" | "fence" | "blockage">
+      > = {},
     ) =>
-      decideActiveServiceStart({
-        ...facts,
+      decidePendingServiceUpdate({
+        phase: "start",
+        selection: "matches",
+        layout: "legacy",
+        update: this.#state.update?.status === "pending" ? "pending" : "settled",
         stopped: stopped(),
         serving: this.#servingLock !== undefined,
+        ...facts,
       });
-    const decideStart = async (): Promise<ReturnType<typeof decideActiveServiceStart>> => {
-      if (stopped() || this.#servingLock === undefined) return decide({ selection: "matches" });
+    const blocked = (reason: string, path?: string) =>
+      decide(
+        reason === "service_update_pending" || reason === "update-fence-unreadable"
+          ? { fence: { reason, path } }
+          : { blockage: reason },
+      );
+    const decideStart = async (): Promise<ReturnType<typeof decide>> => {
+      if (stopped() || this.#servingLock === undefined) return decide();
       let release = await acquireServiceSelectionLock(
         this.#statePath,
         this.#stopSignal.signal,
       ).catch(() => undefined);
-      if (release === undefined)
-        return decide({ selection: "matches", blockage: "selection-locked" });
+      if (release === undefined) return blocked("selection-locked");
       try {
         const selected = await readServiceState(this.#statePath).catch(() => undefined);
         if (selected === undefined) return decide({ selection: "unreadable" });
         if (!sameServiceSelection(selected, this.#state)) return decide({ selection: "changed" });
         const stateDir = NodePath.join(this.#baseDir, "userdata");
         const databasePath = NodePath.join(stateDir, "statev2.sqlite");
-        if (readServiceLayout(stateDir) === "legacy") {
+        const plan = decide({ layout: readServiceLayout(stateDir) });
+        if (plan.action !== "probe") return plan;
+        if (plan.storeVersion === 1) {
           try {
             await this.#clearFinishedUpdateFences(stateDir);
           } catch (cause) {
             if (cause instanceof ServiceUpdateFenceReadError) throw cause;
-            return decide({ selection: "matches", blockage: "service_update_pending" });
+            return blocked("service_update_pending");
           }
         }
         const lease = acquireLiveServiceLayout(stateDir, databasePath, undefined, "current");
-        if (!lease.ok)
-          return decide({
-            selection: "matches",
-            blockage: lease.reason,
-            ...("path" in lease ? { blockagePath: lease.path } : {}),
-          });
+        if (!lease.ok) return blocked(lease.reason, "path" in lease ? lease.path : undefined);
         try {
-          if (lease.version === 1 && selected.update?.status === "pending") {
-            return decide({ selection: "matches", blockage: "database-admission-changed" });
-          }
-          if (lease.version === 1 && (await this.#serviceStartDiskSpaceBlocker()) !== undefined) {
-            return decide({ selection: "matches", blockage: "waiting-disk-space" });
+          const layout = lease.version === 1 ? "legacy" : "unproved";
+          const probe = decide({ layout });
+          if (probe.action !== "probe") return probe;
+          const { storeVersion } = probe;
+          if (storeVersion === 1 && (await this.#serviceStartDiskSpaceBlocker()) !== undefined) {
+            return blocked("waiting-disk-space");
           }
           release();
           release = undefined;
           const proved = await this.#probeRuntime(
             version,
             databasePath,
-            lease.version === 1
+            storeVersion === 1
               ? physicalServiceDatabaseDirectory(stateDir, databasePath)
               : stateDir,
             undefined,
-            lease.version,
+            storeVersion,
           );
-          if (proved.status !== "ready")
-            return decide({
-              selection: "matches",
-              blockage:
-                lease.version === 2
-                  ? `active-v2-preflight-${proved.status}`
-                  : `active-preflight-${proved.status}`,
-            });
-          if (stopped()) return decide({ selection: "matches" });
+          if (proved.status !== "ready" || stopped())
+            return decide({ layout, runtime: proved.status });
           release = await acquireServiceSelectionLock(
             this.#statePath,
             this.#stopSignal.signal,
           ).catch(() => undefined);
-          if (release === undefined)
-            return decide({ selection: "matches", blockage: "selection-locked" });
+          if (release === undefined) return blocked("selection-locked");
           const reselected = await readServiceState(this.#statePath).catch(() => undefined);
           if (reselected === undefined) return decide({ selection: "unreadable" });
           if (!sameServiceSelection(reselected, this.#state))
             return decide({ selection: "changed" });
           await this.#loadChildEnvironment();
           lease.assertHeld();
-          if ((await this.#recheckRuntime(proved)) !== "ready") {
-            return decide({ selection: "matches", blockage: "active-runtime-changed" });
-          }
-          return decide({ selection: "matches" });
+          if ((await this.#recheckRuntime(proved)) !== "ready")
+            return blocked("active-runtime-changed");
+          return decide({ layout, runtime: proved.status });
         } finally {
           lease.release();
         }
@@ -2271,30 +2239,33 @@ export class Launcher {
     };
     const decision = await decideStart().catch((cause: unknown) =>
       cause instanceof ServiceUpdateFenceReadError
-        ? decide({ selection: "matches", blockage: cause.reason, blockagePath: cause.path })
-        : decide({ selection: "matches", blockage: "database-admission-changed" }),
+        ? blocked(cause.reason, cause.path)
+        : blocked("database-admission-changed"),
     );
     switch (decision.action) {
       case "stop":
-        return false;
+        return;
       case "park":
-        await this.#parkForMaintenance(
-          decision.reason,
-          "path" in decision ? decision.path : undefined,
-        );
-        return false;
+        await this.#parkForMaintenance(decision.reason, decision.path);
+        return;
+      case "pending":
+        if (this.#state.update?.status === "pending")
+          await this.#drivePendingUpdate(this.#state.update, "trial");
+        return;
+      case "probe":
+        throw new Error("Service startup reached execution without a runtime proof.");
       case "wait": {
-        const retry = async () => {
-          await this.#startChild(version, update);
-        };
+        const retry = () => this.#startChild(version, update, repoint);
         if (!(await this.#deferForDiskSpace(retry))) await retry();
-        return false;
+        return;
       }
-      case "start":
-        return await this.#spawnChild(version, "active", update).catch(async () => {
+      case "start": {
+        const started = await this.#spawnChild(version, "active", update).catch(async () => {
           await this.#parkForMaintenance("active-start-failed");
           return false;
         });
+        if (started && repoint && decision.repoint) await this.#repointServiceUnit(version);
+      }
     }
   }
 
@@ -2661,11 +2632,7 @@ export class Launcher {
       await this.#drivePendingUpdate(pending, "trial");
       return;
     }
-    if (
-      await this.#deferForDiskSpace(() =>
-        this.#startChild(child.version, this.#state.update).then(() => undefined),
-      )
-    )
+    if (await this.#deferForDiskSpace(() => this.#startChild(child.version, this.#state.update)))
       return;
     throw new Error(`Active child exited unexpectedly (${String(code ?? signal ?? "unknown")}).`);
   }

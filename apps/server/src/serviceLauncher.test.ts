@@ -18,14 +18,19 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { FetchHttpClient } from "effect/http";
 import { vi } from "vite-plus/test";
 
 import { acquireLayoutLock } from "./auth/SecretStoreLock.ts";
 import { runSecretStoreTransition } from "./auth/SecretStoreMigration.ts";
 import { acquireIsolatedHomeFixture } from "./auth/secretStoreIsolation.testkit.ts";
+import { serviceMaintenanceLines } from "./cli/service.ts";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
+import { publishServiceUpdateFence } from "./cloud/serviceUpdateFence.ts";
+import * as ProcessRunner from "./processRunner.ts";
 
 import {
+  make as makeBootService,
   renderBootServicePlist,
   renderBootServiceTask,
   renderBootServiceUnit,
@@ -2170,9 +2175,14 @@ if (context.update?.status === "pending") {
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = " + paths.journalMode + ";");
   const insert = db.prepare("INSERT INTO events (payload) VALUES (?)");
-  const writer = setInterval(() => insert.run("written while serving"), 1);
+  insert.run("written while serving");
+  process.on("message", (message) => {
+    if (message.type !== "update-rejected") return;
+    console.error("The fixture update was rejected (" + message.reason + ").");
+    db.close();
+    process.exit(1);
+  });
   process.once("SIGTERM", () => {
-    clearInterval(writer);
     insert.run("last write before stopping");
     const backupRoot = paths.root + "/runtime/db-backup";
     writeFileSync(paths.observationsPath, JSON.stringify({
@@ -2219,9 +2229,14 @@ if (context.update?.status === "pending") {
             },
           },
         );
+        const running = launcher.run();
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            await launcher.stop("SIGTERM");
+            await running.catch(() => undefined);
+          }),
+        );
         if (stopDuringClone) {
-          const running = launcher.run();
-          yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
           assert.isDefined(
             yield* Effect.promise(() => Promise.race([cloneStarted.promise, running])),
           );
@@ -2235,7 +2250,7 @@ if (context.update?.status === "pending") {
           return;
         }
         yield* Effect.promise(() =>
-          launcher.run().then(
+          running.then(
             () => Promise.reject(new Error("launcher unexpectedly completed")),
             () => Promise.resolve(),
           ),
@@ -3494,7 +3509,161 @@ setInterval(() => {}, 1_000);
   );
 });
 
-it.layer(NodeServices.layer)("managed secret-store cleanup admission", (it) => {
+it.layer(NodeServices.layer)("managed secret-store admission", (it) => {
+  it.effect.each([
+    ["sealed with an interrupted rollback", "upgrade", undefined, "rollback"],
+    ["accepted before publishing a fence", "upgrade", undefined, "accepted"],
+    ["sealed with the update fence", "upgrade", undefined, "fenced"],
+    ["upgrade prepare", "upgrade", "upgrade_prepare:after-rename", "accepted"],
+    ["upgrade commit", "upgrade", "upgrade_commit:after-rename", "accepted"],
+    ["sealed cleanup", "upgrade", "v2_cleanup:after-rename", "accepted"],
+    ["downgrade prepare", "downgrade", "downgrade_prepare:after-rename", "accepted"],
+    ["downgrade commit", "downgrade", "downgrade_commit:after-rename", "accepted"],
+    ["legacy cleanup", "downgrade", "legacy_cleanup:after-rename", "accepted"],
+    ["marked legacy", "downgrade", undefined, "accepted"],
+  ] as const)(
+    "parks a pending update on %s before probing a runtime",
+    ([_label, direction, boundary, updateStage]) =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-pending-store-", {
+          createStateDir: true,
+        });
+        const { baseDir, stateDir } = fixture;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const databasePath = path.join(stateDir, "statev2.sqlite");
+        yield* Effect.sync(() => {
+          using db = new NodeSqlite.DatabaseSync(databasePath);
+          db.exec("CREATE TABLE fixture (id INTEGER PRIMARY KEY);");
+        });
+        const before = Buffer.from(yield* fs.readFile(databasePath));
+        yield* Effect.promise(async () => {
+          const lease = acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          const interrupt = new Error("fixture conversion cut");
+          try {
+            if (direction === "downgrade") {
+              await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+            }
+            await runSecretStoreTransition({
+              ...fixture,
+              command: direction,
+              lease,
+              fault: (step) => {
+                if (step === boundary) throw interrupt;
+              },
+            });
+            if (boundary !== undefined) throw new Error("Fixture missed the conversion cut.");
+          } catch (cause) {
+            if (cause !== interrupt) throw cause;
+          } finally {
+            lease.release();
+          }
+        });
+
+        const update = {
+          id: "update-fixture",
+          status: "pending",
+          fromVersion: "1.0.0",
+          targetVersion: "1.1.0",
+          dbPath: databasePath,
+        } as const;
+        const state = {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: update.fromVersion,
+          update,
+        } as const;
+        const runtimeDir = path.join(baseDir, "runtime");
+        const statePath = path.join(runtimeDir, "service-state.json");
+        const backupDir = path.join(runtimeDir, "db-backup", update.id);
+        const rollbackDir = path.join(runtimeDir, "updates", update.id);
+        const writeDatabase = `
+const db = new (require("node:sqlite").DatabaseSync)(${JSON.stringify(databasePath)});
+db.exec("CREATE TABLE unexpected_runtime (id INTEGER PRIMARY KEY);");
+db.close();
+process.exit(79);`;
+        for (const version of [update.fromVersion, update.targetVersion]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(runtimeDir, "versions", version),
+            writeDatabase,
+            "",
+            [1, 2],
+          );
+        }
+        yield* Effect.promise(() => writeServiceState(statePath, state));
+        if (updateStage === "rollback") {
+          yield* fs.makeDirectory(rollbackDir, { recursive: true });
+          yield* fs.writeFileString(path.join(rollbackDir, "rollback-pending"), "interrupted");
+        }
+        if (updateStage === "fenced") {
+          yield* Effect.promise(() =>
+            publishServiceUpdateFence(
+              stateDir,
+              { updateId: update.id, launcherBaseDir: baseDir },
+              () => {},
+            ),
+          );
+        }
+
+        const parked = Promise.withResolvers<string>();
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+              const line = String(chunk);
+              if (line.includes("Parking without changing the database")) parked.resolve(line);
+              return true;
+            }),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        const childCount = spawnedChildren.length;
+        const probe = vi.spyOn(NodeChildProcess, "execFile");
+        yield* Effect.addFinalizer(() => Effect.sync(() => probe.mockRestore()));
+        const launcher = new Launcher(baseDir, state, { environment: fixture.childEnv() });
+        const running = launcher.run();
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            await launcher.stop("SIGTERM");
+            await running.catch(() => undefined);
+          }),
+        );
+        const line = yield* Effect.promise(() => Promise.race([parked.promise, running]));
+        expect.soft(line).toContain("secret-store-maintenance");
+        expect.soft(probe).not.toHaveBeenCalled();
+        expect.soft(spawnedChildren.length - childCount).toBe(0);
+        expect.soft(before.equals(yield* fs.readFile(databasePath))).toBe(true);
+        expect.soft(yield* fs.exists(backupDir)).toBe(false);
+        expect
+          .soft(yield* fs.exists(path.join(stateDir, ".service-update-pending")))
+          .toBe(updateStage === "fenced");
+        expect.soft(yield* Effect.promise(() => readServiceState(statePath))).toEqual(state);
+
+        if (updateStage === "rollback" || (updateStage === "accepted" && boundary === undefined)) {
+          const service = yield* makeBootService({
+            baseDir,
+            logsDir: path.join(stateDir, "logs"),
+            cliVersion: state.activeVersion,
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "darwin"),
+            Effect.provideService(ProcessRunner.ProcessRunner, {
+              run: () => Effect.die("unexpected service manager process"),
+            }),
+            Effect.provide(FetchHttpClient.layer),
+          );
+          const status = yield* service.status;
+          const lines = yield* serviceMaintenanceLines(status, baseDir).pipe(
+            Effect.provide(fixture.hostLayer),
+          );
+          expect(lines[0]).toContain("parked for maintenance (secret-store-maintenance)");
+        }
+      }),
+  );
+
   it.effect.each([
     { direction: "upgrade", versions: [1, 2], guard: 2, starts: true },
     { direction: "downgrade", versions: [1, 2], guard: 2, starts: true },
