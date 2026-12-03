@@ -60,8 +60,10 @@ with mode `0600` on the file.
 ```
 
 After the custodian confirms the match, stop the relay and hold ingress. If the
-relay is still on the previous build, run the explicit migration as the maintenance
-owner. Apply the serving grants and switch the relay service to the
+relay is still on the previous build, switch to the new build and follow the
+[upgrade procedure](../../infra/relay/README.md#upgrading-an-existing-installation)
+for any ownership transfer and explicit migration as the maintenance owner.
+Apply the serving grants and switch the relay service to the
 [restricted serving login](../../infra/relay/README.md#database-roles-and-startup).
 Update any separate scheduled backup configuration to use the serving login and
 save the live keyring path in the service configuration. With the restricted

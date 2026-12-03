@@ -227,8 +227,8 @@ Passwords require at least 12 Unicode characters and at most 256 UTF-8 bytes. Bo
 the first installation administrator and adds them as administrator of the initial team.
 Installation administrators issue 48-hour invitations under `/v1/ws-connect/admin/invitations`
 and hand each code to its recipient once. The recipient redeems it for ten minutes to set their
-password. In `ready/disabled`, reset invitations for enabled members replace the password
-and revoke sessions on completion. Legacy administrator create and reset requests return
+password. In `unprovisioned/disabled` and `ready/disabled`, reset invitations for enabled members
+replace the password and revoke sessions on completion. Legacy administrator create and reset requests return
 `409 invitation_required`.
 Installation administrators can rename and close accounts and assign installation roles under
 `/v1/ws-connect/admin/users`. Closing an account revokes its access, reserves its username and
@@ -280,9 +280,9 @@ upgrades forwarded to T3. Members exchange relay assertions directly on that hos
 
 ### Vault HTTP boundary
 
-Provisioning and a keyed recovery exit leave Vault in `ready/disabled`. In
-this mode the Vault prefix returns an empty, no-store 404. Keep a keyless
-restore offline through first-key provisioning.
+Provisioning and a keyed recovery exit leave Vault in `ready/disabled`. A keyless
+recovery exit leaves it in `unprovisioned/disabled` and ordinary traffic can resume
+after publication. In both modes the Vault prefix returns an empty, no-store 404.
 
 Keep the backend listener reachable only by the approved TLS proxy. Set
 `WS_CONNECT_TRUSTED_PROXY_IP` to the proxy's actual TCP peer address. Configure
