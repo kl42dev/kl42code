@@ -11,6 +11,8 @@ import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { runSecretsStore } from "./secretsStore.ts";
@@ -24,6 +26,21 @@ it.effect.each(["status", "upgrade", "recover", "downgrade"] as const)(
         expect(error.message).toContain("--base-dir");
       }
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["previousBuild", "desktopRollback"] as const)(
+  "recover rejects a rollback override %s before resolving the home",
+  (flag) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-recover-flag-");
+      const error = yield* Effect.flip(
+        runSecretsStore("recover", {
+          baseDir: Option.some(fixture.baseDir),
+          [flag]: Option.some("2.1.0"),
+        }),
+      );
+      expect(error.message).toContain("recover accepts only --base-dir");
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect("converts and downgrades through the CLI with only read-only fake manager probes", () =>
@@ -99,5 +116,30 @@ it.effect("converts and downgrades through the CLI with only read-only fake mana
     expect(Array.from(yield* fs.readFile(path.join(legacy, "opaque.bin")))).toEqual([0, 0xff]);
     expect(yield* fs.exists(path.join(delivery, "synthetic"))).toBe(true);
     expect(commands.length).toBeGreaterThan(0);
+
+    yield* run("upgrade");
+    const cut = new Error("fixture interrupted after downgrade commit");
+    yield* Effect.promise(async () => {
+      const lease = acquireLayoutLock(fixture.stateDir, { mode: "exclusive", busyTimeoutMs: 0 });
+      try {
+        await runSecretStoreTransition({
+          ...fixture,
+          command: "downgrade",
+          previousBuild: "0.1.50",
+          lease,
+          fault: (boundary) => {
+            if (boundary === "downgrade_commit:after-rename") throw cut;
+          },
+        });
+        throw new Error("Expected a downgrade cut.");
+      } catch (cause) {
+        if (cause !== cut) throw cause;
+      } finally {
+        lease.release();
+      }
+    });
+    yield* run("recover");
+    expect(classifySecretStoreLayout(fixture.stateDir).status).toBe("legacy");
+    expect(Array.from(yield* fs.readFile(path.join(legacy, "opaque.bin")))).toEqual([0, 0xff]);
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

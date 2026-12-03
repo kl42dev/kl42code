@@ -121,7 +121,9 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
 
   const runner = yield* ProcessRunner.ProcessRunner;
   const service = yield* BootService.make({ ...paths, cliVersion: packageJson.version });
-  const proveStopped = service.assertStoppedForMaintenance.pipe(
+  const proveStopped = (
+    operation === "recover" ? service.assertStoppedForRecovery : service.assertStoppedForMaintenance
+  ).pipe(
     Effect.mapError((cause) =>
       userError(`${cause.message} Run \`t3 service status --base-dir ${argument}\`.`),
     ),
@@ -184,28 +186,26 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
   if (current.phase !== observed.phase || current.action !== observed.action) {
     return yield* fail("layout_changed", statusCommand);
   }
-  if (stopped.kind === "managed" && stopped.secretStoreGuard !== 2) {
+  if (operation !== "recover" && stopped.kind === "managed" && stopped.secretStoreGuard !== 2) {
     return yield* userError(
       `The installed launcher cannot start a sealed secret store. Install a compatible launcher while the home is legacy. Run \`t3 service status --base-dir ${argument}\`.`,
     );
   }
-  const previousBuild = yield* proveSecretStoreRollback({
-    ...paths,
-    ...overrides,
-    platform,
-    runner,
-    stopped,
-    operation,
-    ...(current.phase !== "unavailable" &&
-    "previousBuild" in current &&
-    current.previousBuild !== undefined
-      ? { recordedBuild: current.previousBuild }
-      : {}),
-  }).pipe(
-    Effect.mapError((cause) =>
-      userError(`${cause.message} Run \`${statusCommand}\` to check the current store.`),
-    ),
-  );
+  const previousBuild =
+    operation === "recover"
+      ? undefined
+      : yield* proveSecretStoreRollback({
+          ...paths,
+          ...overrides,
+          platform,
+          runner,
+          stopped,
+          operation,
+        }).pipe(
+          Effect.mapError((cause) =>
+            userError(`${cause.message} Run \`${statusCommand}\` to check the current store.`),
+          ),
+        );
   if (operation === "upgrade") {
     const { cleanLegacySecretsDirectory } = yield* Effect.promise(
       () => import("../secrets/SecretRequests.ts"),
@@ -254,6 +254,9 @@ export const runSecretsStore = Effect.fn("cli.secretsStore.run")(function* (
   }
   const previousBuild = Option.getOrUndefined(flags.previousBuild ?? Option.none());
   const desktopRollback = Option.getOrUndefined(flags.desktopRollback ?? Option.none());
+  if (operation === "recover" && (previousBuild !== undefined || desktopRollback !== undefined)) {
+    return yield* userError("t3 secrets-store recover accepts only --base-dir.");
+  }
   if (previousBuild !== undefined && !isExactServiceVersion(previousBuild)) {
     return yield* userError("Pass an exact installed version to --previous-build.");
   }
@@ -304,7 +307,10 @@ export const secretsStoreCommand = Command.make("secrets-store").pipe(
       Command.withDescription("Show the store layout and any recovery action."),
       Command.withHandler((flags) => runSecretsStore("status", flags)),
     ),
-    ...(["upgrade", "recover", "downgrade"] as const).map((operation) =>
+    Command.make("recover", { baseDir: baseDirFlag }).pipe(
+      Command.withHandler((flags) => runSecretsStore("recover", flags)),
+    ),
+    ...(["upgrade", "downgrade"] as const).map((operation) =>
       Command.make(operation, maintenanceFlags).pipe(
         Command.withHandler((flags) => runSecretsStore(operation, flags)),
       ),

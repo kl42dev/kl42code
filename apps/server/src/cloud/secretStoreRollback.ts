@@ -105,10 +105,9 @@ export const proveSecretStoreRollback = Effect.fn("SecretStoreRollback.prove")(f
   readonly platform: NodeJS.Platform;
   readonly previousBuild?: string;
   readonly desktopRollback?: string;
-  readonly recordedBuild?: string;
   readonly runner: ProcessRunner.ProcessRunner["Service"];
   readonly stopped: StoppedProof;
-  readonly operation: "upgrade" | "downgrade" | "recover";
+  readonly operation: "upgrade" | "downgrade";
 }) {
   const { stopped } = input;
   const fail = (reason: string) => new SecretStoreRollbackError({ reason });
@@ -127,8 +126,7 @@ export const proveSecretStoreRollback = Effect.fn("SecretStoreRollback.prove")(f
   if (
     stopped.kind === "unmanaged" &&
     input.previousBuild === undefined &&
-    input.desktopRollback === undefined &&
-    input.recordedBuild === undefined
+    input.desktopRollback === undefined
   )
     return undefined;
 
@@ -211,21 +209,13 @@ export const proveSecretStoreRollback = Effect.fn("SecretStoreRollback.prove")(f
         (await serviceExecutableMatches(proof.resources.path, proof.resources)),
       ledger,
     );
-    if (input.recordedBuild !== undefined && version !== input.recordedBuild) {
-      return yield* fail("The prior Desktop app does not match the recorded rollback version.");
-    }
     return version;
   }
 
   const version =
-    input.previousBuild ??
-    input.recordedBuild ??
-    (stopped.kind === "managed" ? stopped.rollbackVersion : undefined);
+    input.previousBuild ?? (stopped.kind === "managed" ? stopped.rollbackVersion : undefined);
   if (version === undefined)
-    return yield* fail("Pass the recorded --desktop-rollback path or --previous-build version.");
-  if (input.recordedBuild !== undefined && version !== input.recordedBuild) {
-    return yield* fail("The rollback version does not match the recorded operation.");
-  }
+    return yield* fail("Pass the --desktop-rollback path or --previous-build version.");
   const probePinned = Effect.fn("SecretStoreRollback.probePinned")(function* (
     exact: string,
     version: 1 | 2,

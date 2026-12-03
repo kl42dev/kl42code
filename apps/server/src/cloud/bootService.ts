@@ -1901,168 +1901,176 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       /could not find service/i.test(`${result.value.stderr}\n${result.value.stdout}`));
 
   // L4 calls this read-only proof around owner → exclusive admission. It never stops or starts a unit.
-  const assertStoppedForMaintenance = Effect.gen(function* () {
-    const manager = yield* requireManager;
-    const pending = yield* Effect.promise(() => readPendingServiceUpdateState(input.baseDir));
-    if (pending !== undefined || (yield* fs.exists(restartPendingPath))) {
-      return yield* admissionFailure(
-        "The service has an unresolved update or restart. Settle it before maintenance.",
-      );
-    }
-    const assertLauncherStopped = Effect.tryPromise({
-      try: async () => {
-        if (
-          (await serviceLauncherIsRunning(serviceLauncherLockPath(input.baseDir))) ||
-          (await serviceLauncherIsRunning(serviceServingLockPath(input.baseDir)))
-        )
-          throw new Error("The launcher is active.");
-      },
-      catch: () =>
-        admissionFailure("Stop the service launcher and verify its locks before maintenance."),
-    });
-    yield* assertLauncherStopped;
-    const managerIsStopped = Effect.fn("cloud.boot_service.maintenance_manager_stopped")(function* (
-      unitExists: boolean,
-    ) {
-      if (manager.kind === "systemd") {
-        const active = yield* probe("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]);
-        return Option.exists(
-          active,
-          (result) =>
-            (result.code === 3 && result.stdout.trim() === "inactive") ||
-            (!unitExists &&
-              result.code === 4 &&
-              ["inactive", "unknown"].includes(result.stdout.trim())),
-        );
-      }
-      if (manager.kind === "launchd") {
-        return launchdVerifiedUnloaded(
-          yield* probe("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`]),
-        );
-      }
-      return false;
-    });
-    const assertNoStandaloneLauncher = Effect.gen(function* () {
-      if (yield* fs.exists(statePath)) {
+  const checkStoppedForMaintenance = Effect.fn("cloud.boot_service.assert_stopped_for_maintenance")(
+    function* (proveArtifacts: boolean) {
+      const manager = yield* requireManager;
+      const pending = yield* Effect.promise(() => readPendingServiceUpdateState(input.baseDir));
+      if (pending !== undefined || (yield* fs.exists(restartPendingPath))) {
         return yield* admissionFailure(
-          "Service selection exists without an installed unit for this home. Verify the standalone launcher before maintenance.",
+          "The service has an unresolved update or restart. Settle it before maintenance.",
         );
       }
-    });
-    const unit = yield* readUnit().pipe(
-      Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
-    );
-    if (unit === undefined) {
-      yield* assertNoStandaloneLauncher;
-      if (!(yield* managerIsStopped(false))) {
-        return yield* admissionFailure(
-          "Could not verify the service manager has no running T3 Code service.",
-        );
-      }
-      return { kind: "unmanaged" } as const;
-    }
-    const installedBaseDir = bootServiceBaseDirOf(unit);
-    const selectedBaseDir = yield* canonicalizePath(input.baseDir);
-    if (
-      installedBaseDir !== undefined &&
-      (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir
-    ) {
-      const installedState = path.join(installedBaseDir, "userdata");
-      const reachesDatabase = yield* Effect.try({
-        try: () => {
-          const selectedDirectories = serviceDatabaseDirectories(stateDir);
-          return serviceDatabaseDirectories(installedState).some((directory) =>
-            selectedDirectories.includes(directory),
-          );
+      const assertLauncherStopped = Effect.tryPromise({
+        try: async () => {
+          if (
+            (await serviceLauncherIsRunning(serviceLauncherLockPath(input.baseDir))) ||
+            (await serviceLauncherIsRunning(serviceServingLockPath(input.baseDir)))
+          )
+            throw new Error("The launcher is active.");
         },
         catch: () =>
-          admissionFailure(
-            "Could not compare the installed service's physical database with this T3 home.",
-          ),
+          admissionFailure("Stop the service launcher and verify its locks before maintenance."),
       });
-      if (!reachesDatabase) {
+      yield* assertLauncherStopped;
+      const managerIsStopped = Effect.fn("cloud.boot_service.maintenance_manager_stopped")(
+        function* (unitExists: boolean) {
+          if (manager.kind === "systemd") {
+            const active = yield* probe("systemctl", [
+              "--user",
+              "is-active",
+              BOOT_SERVICE_UNIT_FILE,
+            ]);
+            return Option.exists(
+              active,
+              (result) =>
+                (result.code === 3 && result.stdout.trim() === "inactive") ||
+                (!unitExists &&
+                  result.code === 4 &&
+                  ["inactive", "unknown"].includes(result.stdout.trim())),
+            );
+          }
+          if (manager.kind === "launchd") {
+            return launchdVerifiedUnloaded(
+              yield* probe("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`]),
+            );
+          }
+          return false;
+        },
+      );
+      const assertNoStandaloneLauncher = Effect.gen(function* () {
+        if (yield* fs.exists(statePath)) {
+          return yield* admissionFailure(
+            "Service selection exists without an installed unit for this home. Verify the standalone launcher before maintenance.",
+          );
+        }
+      });
+      const unit = yield* readUnit().pipe(
+        Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+      );
+      if (unit === undefined) {
         yield* assertNoStandaloneLauncher;
+        if (!(yield* managerIsStopped(false))) {
+          return yield* admissionFailure(
+            "Could not verify the service manager has no running T3 Code service.",
+          );
+        }
         return { kind: "unmanaged" } as const;
       }
-      return yield* admissionFailure(
-        "The installed service reaches this database through another T3 home. Stop it and resolve the alias before maintenance.",
-      );
-    }
-    const program = serviceUnitProgramOf(unit);
-    if (installedBaseDir === undefined || program === undefined || !path.isAbsolute(program)) {
-      return yield* admissionFailure("Could not identify the installed service launcher.");
-    }
-    if (!(yield* managerIsStopped(true))) {
-      return yield* admissionFailure(
-        "Could not verify the service manager is stopped for this T3 home.",
-      );
-    }
-    const launcher = yield* probeServiceLauncherCapabilities(runner, {
-      command: program,
-      args: [],
-      entryPath: program,
-    }).pipe(Effect.mapError((error) => admissionFailure(error.message)));
-    const pinned = (version: string) => pinnedRuntimePaths(path, input.baseDir, version, platform);
-    if (!(yield* wsLauncher.verifyInstallWitness(launcher, pinned))) {
-      return yield* admissionFailure(
-        "The installed launcher does not match its install witness. Reinstall it before maintenance.",
-      );
-    }
-    const selection = yield* Effect.tryPromise({
-      try: () => readServiceState(statePath),
-      catch: () => admissionFailure("The selected service runtime could not be verified."),
-    });
-    const rollbackVersion = selection.previousVersion ?? selection.activeVersion;
-    for (const version of new Set([selection.activeVersion, rollbackVersion])) {
-      const runtime = pinned(version);
+      const installedBaseDir = bootServiceBaseDirOf(unit);
+      const selectedBaseDir = yield* canonicalizePath(input.baseDir);
       if (
-        (yield* fs
-          .readFileString(runtime.sentinelPath)
-          .pipe(Effect.orElseSucceed(() => ""))).trim() !== version
+        installedBaseDir !== undefined &&
+        (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir
       ) {
+        const installedState = path.join(installedBaseDir, "userdata");
+        const reachesDatabase = yield* Effect.try({
+          try: () => {
+            const selectedDirectories = serviceDatabaseDirectories(stateDir);
+            return serviceDatabaseDirectories(installedState).some((directory) =>
+              selectedDirectories.includes(directory),
+            );
+          },
+          catch: () =>
+            admissionFailure(
+              "Could not compare the installed service's physical database with this T3 home.",
+            ),
+        });
+        if (!reachesDatabase) {
+          yield* assertNoStandaloneLauncher;
+          return { kind: "unmanaged" } as const;
+        }
         return yield* admissionFailure(
-          "The active or previous service runtime is missing or incomplete.",
+          "The installed service reaches this database through another T3 home. Stop it and resolve the alias before maintenance.",
         );
       }
-      yield* Effect.tryPromise({
-        try: () => inspectPinnedServiceExecutable(runtime),
-        catch: () =>
-          admissionFailure("The active or previous service runtime is missing or incomplete."),
+      const program = serviceUnitProgramOf(unit);
+      if (installedBaseDir === undefined || program === undefined || !path.isAbsolute(program)) {
+        return yield* admissionFailure("Could not identify the installed service launcher.");
+      }
+      if (!(yield* managerIsStopped(true))) {
+        return yield* admissionFailure(
+          "Could not verify the service manager is stopped for this T3 home.",
+        );
+      }
+      const launcher = proveArtifacts
+        ? yield* probeServiceLauncherCapabilities(runner, {
+            command: program,
+            args: [],
+            entryPath: program,
+          }).pipe(Effect.mapError((error) => admissionFailure(error.message)))
+        : undefined;
+      const pinned = (version: string) =>
+        pinnedRuntimePaths(path, input.baseDir, version, platform);
+      if (launcher !== undefined && !(yield* wsLauncher.verifyInstallWitness(launcher, pinned))) {
+        return yield* admissionFailure(
+          "The installed launcher does not match its install witness. Reinstall it before maintenance.",
+        );
+      }
+      const selection = yield* Effect.tryPromise({
+        try: () => readServiceState(statePath),
+        catch: () => admissionFailure("The selected service runtime could not be verified."),
       });
-    }
-    const currentSelection = yield* Effect.tryPromise({
-      try: () => readServiceState(statePath),
-      catch: () => admissionFailure("The selected service runtime could not be verified."),
-    });
-    if (
-      (yield* readUnit()) !== unit ||
-      currentSelection.activeVersion !== selection.activeVersion ||
-      currentSelection.previousVersion !== selection.previousVersion ||
-      currentSelection.update?.id !== selection.update?.id ||
-      currentSelection.update?.status !== selection.update?.status ||
-      currentSelection.update?.status === "pending" ||
-      (yield* canonicalizePath(input.baseDir)) !== selectedBaseDir ||
-      (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir ||
-      (yield* fs.exists(restartPendingPath)) ||
-      !(yield* managerIsStopped(true))
-    ) {
-      return yield* admissionFailure(
-        "Service selection changed while proving maintenance. Retry with the service stopped.",
-      );
-    }
-    yield* assertLauncherStopped;
-    return {
-      kind: "managed",
-      launcherPath: launcher.path,
-      secretStoreGuard: launcher.secretStoreGuard,
-      activeVersion: selection.activeVersion,
-      activeRuntime: pinned(selection.activeVersion),
-      rollbackVersion,
-      rollbackRuntime: pinned(rollbackVersion),
-    } as const;
-  }).pipe(
+      const rollbackVersion = selection.previousVersion ?? selection.activeVersion;
+      const artifacts = proveArtifacts ? new Set([selection.activeVersion, rollbackVersion]) : [];
+      for (const version of artifacts) {
+        const runtime = pinned(version);
+        if (
+          (yield* fs
+            .readFileString(runtime.sentinelPath)
+            .pipe(Effect.orElseSucceed(() => ""))).trim() !== version
+        ) {
+          return yield* admissionFailure(
+            "The active or previous service runtime is missing or incomplete.",
+          );
+        }
+        yield* Effect.tryPromise({
+          try: () => inspectPinnedServiceExecutable(runtime),
+          catch: () =>
+            admissionFailure("The active or previous service runtime is missing or incomplete."),
+        });
+      }
+      const currentSelection = yield* Effect.tryPromise({
+        try: () => readServiceState(statePath),
+        catch: () => admissionFailure("The selected service runtime could not be verified."),
+      });
+      if (
+        (yield* readUnit()) !== unit ||
+        currentSelection.activeVersion !== selection.activeVersion ||
+        currentSelection.previousVersion !== selection.previousVersion ||
+        currentSelection.update?.id !== selection.update?.id ||
+        currentSelection.update?.status !== selection.update?.status ||
+        currentSelection.update?.status === "pending" ||
+        (yield* canonicalizePath(input.baseDir)) !== selectedBaseDir ||
+        (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir ||
+        (yield* fs.exists(restartPendingPath)) ||
+        !(yield* managerIsStopped(true))
+      ) {
+        return yield* admissionFailure(
+          "Service selection changed while proving maintenance. Retry with the service stopped.",
+        );
+      }
+      yield* assertLauncherStopped;
+      return {
+        kind: "managed",
+        launcherPath: launcher?.path ?? program,
+        secretStoreGuard: launcher?.secretStoreGuard,
+        activeVersion: selection.activeVersion,
+        activeRuntime: pinned(selection.activeVersion),
+        rollbackVersion,
+        rollbackRuntime: pinned(rollbackVersion),
+      } as const;
+    },
     Effect.catchTags({ PlatformError: (cause) => new BootServiceInstallError({ cause }) }),
-    Effect.withSpan("cloud.boot_service.assert_stopped_for_maintenance"),
   );
 
   const withStopped = Effect.fn("cloud.boot_service.with_stopped")(function* <A, E, R>(
@@ -2349,7 +2357,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
 
   return {
     ...BootService.of({ install, restart, withStopped, uninstall, status }),
-    assertStoppedForMaintenance,
+    assertStoppedForMaintenance: checkStoppedForMaintenance(true),
+    assertStoppedForRecovery: checkStoppedForMaintenance(false),
   };
 });
 

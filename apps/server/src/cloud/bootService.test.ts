@@ -528,7 +528,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     ["dangling aliases in the same physical directory", 0, "active", "another T3 home"],
   ] as const)("proves stopped maintenance on Linux for %s", ([scenario, code, stdout, expected]) =>
     Effect.gen(function* () {
-      const { service, fs, baseDir, home, statePath, control, makeService } =
+      const { service, fs, baseDir, home, statePath, control, makeService, runtime } =
         yield* makeHarness("linux");
       const path = yield* Path.Path;
       const stateDirectory = path.join(baseDir, "userdata");
@@ -592,6 +592,14 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         expect(yield* selectedService.assertStoppedForMaintenance).toMatchObject({
           kind: expected,
         });
+        if (scenario === "installed inactive") {
+          yield* fs.remove(runtime.sentinelPath);
+          control.launcherProbe = () =>
+            Effect.die(new Error("Recovery must not probe an artifact."));
+          expect(yield* selectedService.assertStoppedForRecovery).toMatchObject({
+            kind: "managed",
+          });
+        }
       } else {
         expect(
           (yield* selectedService.assertStoppedForMaintenance.pipe(Effect.flip)).message,
