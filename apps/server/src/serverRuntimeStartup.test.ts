@@ -107,9 +107,17 @@ import * as SkillPlacements from "./skills/SkillPlacements.ts";
 import * as SkillSetup from "./skills/skillSetup.ts";
 import {
   copyInstallStepImages,
+  copyPersistedStepImages,
   type CopyInstallPersistedPlan,
+  type CopyRemovePersistedPlan,
+  type CopyUpdatePersistedPlan,
 } from "./skills/skillCopyRecovery.ts";
-import { buildSkillRootClaims, skillLeafKey } from "./skills/skillOperationClaims.ts";
+import { serializeSkillIdentity } from "./skills/skillCheckoutWitness.ts";
+import {
+  buildSkillRootClaims,
+  skillLeafKey,
+  skillPhysicalRootKey,
+} from "./skills/skillOperationClaims.ts";
 import * as WorkerMain from "./skills/skillMutationWorkerMain.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
@@ -1043,6 +1051,261 @@ it.live(
           `;
           assert.strictEqual(cleanClaims[0]?.count, 0);
           assert.isAbove(repairClaims[0]?.count ?? 0, 0);
+        }).pipe(Effect.provide(lowerBoot));
+      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+    ),
+);
+
+it.live(
+  "registers update and remove-copy startup inspectors in layerLowerSkills without the upper graph",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        const architecture = yield* HostProcess.Architecture;
+        if (!WorkerMain.isSupportedWorkerHost(platform, architecture)) return;
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skills-c4-boot-" }),
+        );
+        const home = path.join(root, "home");
+        const baseDir = path.join(root, "t3");
+        const dbPath = path.join(root, "statev2.sqlite");
+        const updateLeafDir = path.join(home, ".agents", "skills", "Boot-Update");
+        const removeLeafDir = path.join(home, ".agents", "skills", "Boot-Remove");
+        yield* fs.makeDirectory(updateLeafDir, { recursive: true });
+        yield* fs.makeDirectory(removeLeafDir, { recursive: true });
+        yield* fs.writeFileString(path.join(updateLeafDir, "SKILL.md"), "# boot update\n");
+        yield* fs.writeFileString(path.join(removeLeafDir, "SKILL.md"), "# boot remove\n");
+        yield* fs.makeDirectory(baseDir, { recursive: true });
+
+        const sqlLayer = Layer.effectDiscard(runMigrations()).pipe(
+          Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })),
+        );
+        const deps = Layer.mergeAll(
+          sqlLayer,
+          ServerConfig.layerTest(root, baseDir),
+          Layer.succeed(HostProcess.HomeDirectory, home),
+          Layer.succeed(HostProcess.Environment, { HOME: home }),
+          Layer.mock(VcsProcess.VcsProcess)({}),
+        );
+        const session = {
+          sessionId: AuthSessionId.make("session-c4-boot"),
+          scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope],
+          authority: "ordinary" as const,
+        };
+
+        const seedStores = Layer.mergeAll(
+          ProjectStore.layer,
+          ProjectionStoreV2.layer,
+          TaskFolderStore.layer,
+        ).pipe(Layer.provide(deps));
+        const seedLayer = Layer.mergeAll(
+          SkillOperationJournal.layer,
+          SkillMutationTarget.layer,
+          SkillMutationWorker.layer.pipe(
+            Layer.provide(Layer.succeed(SkillMutationWorker.SkillMutationWorkerConfig, {})),
+          ),
+        ).pipe(Layer.provide(Layer.mergeAll(seedStores, deps)), Layer.provideMerge(deps));
+
+        const { updateOpId, removeOpId } = yield* Effect.gen(function* () {
+          const targets = yield* SkillMutationTarget.SkillMutationTarget;
+          const journal = yield* SkillOperationJournal.SkillOperationJournal;
+          const worker = yield* SkillMutationWorker.SkillMutationWorker;
+
+          // 1. Pending update crashed before quarantine mutated -> settles to "conflict".
+          const updProved = yield* targets.proveDestination(
+            session,
+            { kind: "environment" },
+            "Boot-Update",
+            { observeLink: true },
+          );
+          const updObserved = yield* worker.observe(updProved);
+          assert.strictEqual(updObserved.kind, "tree-summary");
+          if (updObserved.kind !== "tree-summary") throw new Error("expected tree-summary");
+          const updPlacementId = SkillPlacementStore.SkillPlacementId.make("1".repeat(32));
+          const updPlan: CopyUpdatePersistedPlan = {
+            copyVersion: 1,
+            mode: "update-copy",
+            placementId: updPlacementId,
+            witness: updProved.checkoutWitness!,
+            leaf: "Boot-Update",
+            beforePlacement: {
+              placementId: updPlacementId,
+              packageId: "boot-pkg" as LibraryPackageId,
+              revisionId: `sha256:${"1".repeat(64)}` as LibraryRevisionId,
+              componentId: "boot-skill" as LibraryComponentId,
+              installedFingerprint: updObserved.rawFingerprint,
+              rowVersion: 1,
+              realizationCheckoutKey: "environment",
+              ownedRootId: skillPhysicalRootKey({
+                boundaryIdentity: updProved.boundary.identity,
+                rootFamily: "neutral",
+              }),
+            },
+            beforeTree: {
+              identity: serializeSkillIdentity(updObserved.identity),
+              digest: updObserved.digest,
+              descriptorDigest: updObserved.descriptorDigest,
+              rawFingerprint: updObserved.rawFingerprint,
+              classification: "unchanged",
+            },
+            afterRowVersion: 2,
+            packageId: "boot-pkg" as LibraryPackageId,
+            revisionId: `sha256:${"2".repeat(64)}` as LibraryRevisionId,
+            componentId: "boot-skill" as LibraryComponentId,
+            provenanceKind: "db-only",
+            portableDigest: null,
+            descriptorDigest: `sha256:${"3".repeat(64)}` as LibraryContentDigest,
+            fileCount: 1,
+            totalBytes: 32,
+            git: { kind: "none", reason: "environment" },
+            steps: ["quarantine-copy", "publish-copy", "discard-quarantine"],
+          };
+          const updImages = copyPersistedStepImages(updPlan);
+          const updReserved = yield* journal.reserve(
+            {
+              issuerSessionId: session.sessionId,
+              requestId: SkillOperationRequestId.make("req-c4-boot-upd"),
+              targetIdentity: updProved.targetIdentity,
+              kind: "update",
+              preconditionDigest: "a".repeat(64),
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"b".repeat(64)}`,
+                direction: "forward",
+                operationClass: "filesystem",
+                action: "update-copy",
+                plan: updPlan,
+              },
+              steps: updImages.map((image) => ({
+                preimage: image.preimage,
+                postimage: image.postimage,
+                undo: null,
+              })),
+            },
+            {
+              projectId: null,
+              claims: buildSkillRootClaims({
+                scope: "environment",
+                projectId: null,
+                checkoutKey: null,
+                boundaryIdentity: updProved.boundary.identity,
+                rootFamilies: ["neutral"],
+                leafKey: skillLeafKey("Boot-Update"),
+              }),
+              checkLive: Effect.succeed(true),
+            },
+          );
+          assert.strictEqual(updReserved.kind, "reserved");
+
+          // 2. Pending remove-copy with quarantine marked done while leaf still present -> settles to "repair-required".
+          const rmProved = yield* targets.proveDestination(
+            session,
+            { kind: "environment" },
+            "Boot-Remove",
+            { observeLink: true },
+          );
+          const rmObserved = yield* worker.observe(rmProved);
+          assert.strictEqual(rmObserved.kind, "tree-summary");
+          if (rmObserved.kind !== "tree-summary") throw new Error("expected tree-summary");
+          const rmPlacementId = SkillPlacementStore.SkillPlacementId.make("2".repeat(32));
+          const rmPlan: CopyRemovePersistedPlan = {
+            copyVersion: 1,
+            mode: "remove-copy",
+            placementId: rmPlacementId,
+            witness: rmProved.checkoutWitness!,
+            leaf: "Boot-Remove",
+            beforePlacement: {
+              placementId: rmPlacementId,
+              packageId: "boot-pkg" as LibraryPackageId,
+              revisionId: `sha256:${"1".repeat(64)}` as LibraryRevisionId,
+              componentId: "boot-skill" as LibraryComponentId,
+              installedFingerprint: rmObserved.rawFingerprint,
+              rowVersion: 1,
+              realizationCheckoutKey: "environment",
+              ownedRootId: skillPhysicalRootKey({
+                boundaryIdentity: rmProved.boundary.identity,
+                rootFamily: "neutral",
+              }),
+            },
+            beforeTree: {
+              identity: serializeSkillIdentity(rmObserved.identity),
+              digest: rmObserved.digest,
+              descriptorDigest: rmObserved.descriptorDigest,
+              rawFingerprint: rmObserved.rawFingerprint,
+              classification: "unchanged",
+            },
+            git: { kind: "none", reason: "environment" },
+            steps: ["quarantine-copy", "discard-quarantine"],
+          };
+          const rmImages = copyPersistedStepImages(rmPlan);
+          const rmReserved = yield* journal.reserve(
+            {
+              issuerSessionId: session.sessionId,
+              requestId: SkillOperationRequestId.make("req-c4-boot-rm"),
+              targetIdentity: rmProved.targetIdentity,
+              kind: "remove-copy",
+              preconditionDigest: "c".repeat(64),
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"d".repeat(64)}`,
+                direction: "forward",
+                operationClass: "filesystem",
+                action: "remove-copy",
+                plan: rmPlan,
+              },
+              steps: rmImages.map((image) => ({
+                preimage: image.preimage,
+                postimage: image.postimage,
+                undo: null,
+              })),
+            },
+            {
+              projectId: null,
+              claims: buildSkillRootClaims({
+                scope: "environment",
+                projectId: null,
+                checkoutKey: null,
+                boundaryIdentity: rmProved.boundary.identity,
+                rootFamilies: ["neutral"],
+                leafKey: skillLeafKey("Boot-Remove"),
+              }),
+              checkLive: Effect.succeed(true),
+            },
+          );
+          assert.strictEqual(rmReserved.kind, "reserved");
+          yield* journal.markStepDone(rmReserved.operation.opId, 0, {
+            version: 1,
+            kind: "tree",
+            identity: serializeSkillIdentity(rmObserved.identity),
+            contentModeDigest: rmObserved.digest,
+            descriptorDigest: rmObserved.descriptorDigest,
+          });
+          return { updateOpId: updReserved.operation.opId, removeOpId: rmReserved.operation.opId };
+        }).pipe(Effect.provide(seedLayer));
+
+        // Boot layerLowerSkills ALONE without upper graph!
+        const lowerBoot = layerLowerSkills.pipe(Layer.provideMerge(deps));
+        yield* Effect.gen(function* () {
+          const readiness = yield* SkillOperationExecutor.SkillOperationReadiness;
+          const journal = yield* SkillOperationJournal.SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          assert.strictEqual(yield* readiness.awaitReady, "ready");
+          const upd = yield* journal.findById(updateOpId, { includePaths: true });
+          const rm = yield* journal.findById(removeOpId, { includePaths: true });
+          assert.strictEqual(upd?.status, "conflict");
+          assert.strictEqual(rm?.status, "repair-required");
+          const updClaims = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${updateOpId}
+          `;
+          const rmClaims = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${removeOpId}
+          `;
+          assert.strictEqual(updClaims[0]?.count, 0);
+          assert.isAbove(rmClaims[0]?.count ?? 0, 0);
         }).pipe(Effect.provide(lowerBoot));
       }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
     ),

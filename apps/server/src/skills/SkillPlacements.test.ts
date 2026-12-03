@@ -22,7 +22,7 @@ import type {
   LibraryPackageId,
   LibraryRevisionId,
 } from "@t3tools/contracts/library";
-import { SkillOperationRequestId } from "@t3tools/contracts/skillOperations";
+import { SkillOperationRequestId, type SkillOperationId } from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
@@ -5212,6 +5212,1195 @@ describe("SkillPlacements (C4 Copy removal)", () => {
                 assert.strictEqual(verified.ok, true, cut);
               }
             }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+          }
+        }),
+      ),
+  );
+});
+
+describe("SkillPlacements (C4 Copy Undo)", () => {
+  it.live(
+    "undoes Copy install by capturing its own preimage, removing the tree and placement, recording undoneByOpId, and refusing repeat Undo, post-install edits, and >16 MiB installs",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const store = yield* SkillPlacementStore;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            const worker = yield* Worker.SkillMutationWorker;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-undo-inst",
+              componentId: "uinst",
+              skillMd: "---\nname: uinst\ndescription: Undo install\n---\nBody\n",
+              supportFiles: [
+                { path: "bin/tool.sh", bytes: "#!/bin/sh\necho ok\n", executable: true },
+              ],
+            });
+
+            // 1. Clean Undo of Install in registered Git.
+            const p1 = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "UndoInstClean",
+              ref,
+            });
+            assert.strictEqual(p1.status, "ready");
+            if (p1.status !== "ready") return;
+            const instRes = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: p1.reviewId,
+              requestId: SkillOperationRequestId.make("uinst-apply-1"),
+            });
+            assert.strictEqual(instRes.operation.status, "applied");
+            const installedPlacement = Option.getOrThrow(
+              yield* store.findPlacementByLastOperationId(instRes.operation.opId),
+            );
+
+            const undoPreview = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: instRes.operation.opId,
+            });
+            assert.strictEqual(undoPreview.status, "ready");
+            if (undoPreview.status !== "ready") return;
+            assert.strictEqual(undoPreview.undoMode, "undo-install-copy");
+            assert.strictEqual(undoPreview.capturesOwnPreimage, true);
+            assert.deepStrictEqual(undoPreview.steps, ["quarantine-copy", "discard-quarantine"]);
+
+            const undoRes = yield* placements.applyCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: undoPreview.reviewId,
+              requestId: SkillOperationRequestId.make("uinst-undo-1"),
+            });
+            assert.strictEqual(undoRes.receipt, "reserved");
+            assert.strictEqual(undoRes.operation.kind, "remove-copy");
+            assert.strictEqual(undoRes.operation.undoOfOpId, instRes.operation.opId);
+            assert.strictEqual(undoRes.operation.status, "applied");
+            // Undo of Install captures its own preimage!
+            assert.strictEqual(undoRes.operation.preimageRef, undoRes.operation.opId);
+            assert.isAbove(undoRes.operation.reservedBytes, 0);
+            const ownLocated = yield* journal.locateUndo(
+              undoRes.operation.opId,
+              "filesystem",
+              "undo",
+            );
+            assert.isNotNull(ownLocated.locators[0]);
+            const ownVerified = yield* worker.verifyArchive(ownLocated.locators[0]!);
+            assert.strictEqual(ownVerified.ok, true);
+
+            assert.isFalse(
+              NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "UndoInstClean")),
+            );
+            assert.isTrue(
+              Option.isNone(
+                yield* store.findPlacementById(installedPlacement.placement.placementId),
+              ),
+            );
+            const sourceAfterUndo = yield* journal.findById(instRes.operation.opId, {
+              includePaths: true,
+            });
+            assert.strictEqual(sourceAfterUndo?.undoneByOpId, undoRes.operation.opId);
+
+            // Second Undo of same op refused already-undone.
+            const repeatUndo = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: instRes.operation.opId,
+            });
+            assert.strictEqual(repeatUndo.status, "refused");
+            if (repeatUndo.status === "refused") {
+              assert.strictEqual(repeatUndo.reason, "already-undone");
+            }
+
+            // 2. Post-install local edit refuses Undo as changed (preserves user edit).
+            const p2 = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "UndoInstEdited",
+              ref,
+            });
+            assert.strictEqual(p2.status, "ready");
+            if (p2.status !== "ready") return;
+            const inst2 = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: p2.reviewId,
+              requestId: SkillOperationRequestId.make("uinst-apply-2"),
+            });
+            const editedLeaf = fx.path.join(fx.repo, ".agents", "skills", "UndoInstEdited");
+            NodeFS.writeFileSync(fx.path.join(editedLeaf, "extra.txt"), "user work\n");
+            const editedUndoPreview = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: inst2.operation.opId,
+            });
+            assert.strictEqual(editedUndoPreview.status, "refused");
+            if (editedUndoPreview.status === "refused") {
+              assert.strictEqual(editedUndoPreview.reason, "changed");
+            }
+            assert.isTrue(NodeFS.existsSync(fx.path.join(editedLeaf, "extra.txt")));
+
+            // 3. Over-16 MiB installed Copy (18 MiB across three 6 MiB files) refuses Undo preview as undo-unavailable.
+            const sixMib = Buffer.alloc(6 * 1024 * 1024, 0x61);
+            const bigRef = yield* fx.importPackage(library, {
+              packageId: "ws-undo-big",
+              componentId: "ubig",
+              skillMd: "---\nname: ubig\ndescription: Large install\n---\nBig\n",
+              supportFiles: [
+                { path: "a.bin", bytes: sixMib },
+                { path: "b.bin", bytes: sixMib },
+                { path: "c.bin", bytes: sixMib },
+              ],
+            });
+            const p3 = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "UndoInstBig",
+              ref: bigRef,
+            });
+            assert.strictEqual(p3.status, "ready");
+            if (p3.status !== "ready") return;
+            const instBig = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: p3.reviewId,
+              requestId: SkillOperationRequestId.make("uinst-apply-big"),
+            });
+            assert.strictEqual(instBig.operation.status, "applied");
+            const bigUndoPreview = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: instBig.operation.opId,
+            });
+            assert.strictEqual(bigUndoPreview.status, "refused");
+            if (bigUndoPreview.status === "refused") {
+              assert.strictEqual(bigUndoPreview.reason, "undo-unavailable");
+            }
+          }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "undoes Copy update by capturing its own preimage, restoring edited preimage with mode masking (& 0o777), preserving installedFingerprint edit detection, and refusing missing/corrupted archive",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          const platform = yield* HostProcess.Platform;
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const store = yield* SkillPlacementStore;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            const worker = yield* Worker.SkillMutationWorker;
+            yield* executor.classifyOnStart();
+
+            const refV1 = yield* fx.importPackage(library, {
+              packageId: "ws-undo-upd",
+              componentId: "uupd",
+              skillMd: "---\nname: uupd\ndescription: Undo update v1\n---\nV1 body\n",
+              supportFiles: [
+                { path: "bin/run.sh", bytes: "#!/bin/sh\necho v1\n", executable: true },
+                { path: "sub/data.txt", bytes: "sub v1\n" },
+              ],
+            });
+            const refV2 = yield* fx.importPackage(library, {
+              packageId: "ws-undo-upd",
+              componentId: "uupd",
+              skillMd: "---\nname: uupd\ndescription: Undo update v2\n---\nV2 body\n",
+            });
+
+            // Install v1, add a local edit + special mode bits (setuid/sticky), then overwrite-update to v2.
+            const instP = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "UndoUpdLeaf",
+              ref: refV1,
+            });
+            assert.strictEqual(instP.status, "ready");
+            if (instP.status !== "ready") return;
+            const instRes = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: instP.reviewId,
+              requestId: SkillOperationRequestId.make("uupd-inst"),
+            });
+            const placementBefore = Option.getOrThrow(
+              yield* store.findPlacementByLastOperationId(instRes.operation.opId),
+            );
+            const placementId = placementBefore.placement.placementId;
+            const leafDir = fx.path.join(fx.repo, ".agents", "skills", "UndoUpdLeaf");
+            const runSh = fx.path.join(leafDir, "bin", "run.sh");
+            const subDir = fx.path.join(leafDir, "sub");
+            NodeFS.writeFileSync(fx.path.join(leafDir, "user-edit.txt"), "keep my local edit\n");
+            NodeFS.chmodSync(runSh, 0o4755);
+            NodeFS.chmodSync(subDir, 0o1755);
+
+            const updP = yield* placements.previewCopyUpdate({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              ref: refV2,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(updP.status, "ready");
+            if (updP.status !== "ready") return;
+            const updRes = yield* placements.applyCopyUpdate({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: updP.reviewId,
+              requestId: SkillOperationRequestId.make("uupd-apply"),
+            });
+            assert.strictEqual(updRes.operation.status, "applied");
+
+            // Undo Update -> restores v1 + user-edit.txt with special mode bits stripped!
+            const undoP = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: updRes.operation.opId,
+            });
+            assert.strictEqual(undoP.status, "ready");
+            if (undoP.status !== "ready") return;
+            assert.strictEqual(undoP.undoMode, "undo-update-copy");
+            assert.strictEqual(undoP.capturesOwnPreimage, true);
+            assert.deepStrictEqual(undoP.steps, [
+              "quarantine-copy",
+              "publish-archive",
+              "discard-quarantine",
+            ]);
+
+            const undoRes = yield* placements.applyCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: undoP.reviewId,
+              requestId: SkillOperationRequestId.make("uupd-undo"),
+            });
+            assert.strictEqual(undoRes.operation.kind, "update");
+            assert.strictEqual(undoRes.operation.undoOfOpId, updRes.operation.opId);
+            assert.strictEqual(undoRes.operation.status, "applied");
+            // Undo of Update captures its own preimage of v2!
+            assert.strictEqual(undoRes.operation.preimageRef, undoRes.operation.opId);
+            assert.isAbove(undoRes.operation.reservedBytes, 0);
+            const ownLocated = yield* journal.locateUndo(
+              undoRes.operation.opId,
+              "filesystem",
+              "undo",
+            );
+            assert.isTrue((yield* worker.verifyArchive(ownLocated.locators[0]!)).ok);
+
+            // Verify restored contents & mode masking (& 0o777 strips setuid/sticky on files and dirs).
+            assert.strictEqual(
+              NodeFS.readFileSync(fx.path.join(leafDir, "user-edit.txt"), "utf8"),
+              "keep my local edit\n",
+            );
+            assert.strictEqual(NodeFS.lstatSync(runSh).mode & 0o7777, 0o755);
+            if (platform === "linux") {
+              assert.strictEqual(NodeFS.lstatSync(subDir).mode & 0o5777, 0o755);
+            } else {
+              assert.strictEqual(NodeFS.lstatSync(subDir).mode & 0o7777, 0o755);
+            }
+
+            // Placement row restored to v1 with original installedFingerprint -> restored local edits stay classified as edited!
+            const restoredRow = Option.getOrThrow(yield* store.findPlacementById(placementId));
+            assert.strictEqual(restoredRow.placement.rowVersion, 3);
+            assert.strictEqual(restoredRow.placement.revisionId, refV1.revisionId);
+            assert.strictEqual(
+              restoredRow.placement.installedFingerprint,
+              placementBefore.placement.installedFingerprint,
+            );
+            const silentOverwrite = yield* placements.previewCopyUpdate({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              ref: refV2,
+            });
+            assert.strictEqual(silentOverwrite.status, "refused");
+            if (silentOverwrite.status === "refused") {
+              assert.strictEqual(silentOverwrite.reason, "changed-copy");
+              assert.strictEqual(silentOverwrite.classification, "edited");
+            }
+
+            // Source row records undoneByOpId; second Undo refused already-undone.
+            const sourceAfter = yield* journal.findById(updRes.operation.opId, {
+              includePaths: true,
+            });
+            assert.strictEqual(sourceAfter?.undoneByOpId, undoRes.operation.opId);
+            const repeat = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: updRes.operation.opId,
+            });
+            assert.strictEqual(repeat.status, "refused");
+            if (repeat.status === "refused") {
+              assert.strictEqual(repeat.reason, "already-undone");
+            }
+
+            // Missing / corrupted saved archive refuses Undo preview as undo-unavailable.
+            const updP2 = yield* placements.previewCopyUpdate({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              ref: refV2,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(updP2.status, "ready");
+            if (updP2.status !== "ready") return;
+            const updRes2 = yield* placements.applyCopyUpdate({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: updP2.reviewId,
+              requestId: SkillOperationRequestId.make("uupd-apply-2"),
+            });
+            const archivePath = fx.path.join(
+              fx.baseDir,
+              "userdata",
+              "library",
+              "undo",
+              "v1",
+              updRes2.operation.opId,
+              "0.bin",
+            );
+            NodeFS.rmSync(archivePath);
+            const missingArchiveUndo = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: updRes2.operation.opId,
+            });
+            assert.strictEqual(missingArchiveUndo.status, "refused");
+            if (missingArchiveUndo.status === "refused") {
+              assert.strictEqual(missingArchiveUndo.reason, "undo-unavailable");
+            }
+          }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "undoes Copy removal without capturing a new preimage, re-inserts placement with monotonic rowVersion, strips special mode bits, refuses occupied leaf and missing archive",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          const platform = yield* HostProcess.Platform;
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const store = yield* SkillPlacementStore;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-undo-rm",
+              componentId: "urm",
+              skillMd: "---\nname: urm\ndescription: Undo remove\n---\nRestored body\n",
+              supportFiles: [
+                { path: "bin/script.sh", bytes: "#!/bin/sh\necho restored\n", executable: true },
+                { path: "dir/file.txt", bytes: "payload\n" },
+              ],
+            });
+
+            const instP = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "UndoRmLeaf",
+              ref,
+            });
+            assert.strictEqual(instP.status, "ready");
+            if (instP.status !== "ready") return;
+            const instRes = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: instP.reviewId,
+              requestId: SkillOperationRequestId.make("urm-inst"),
+            });
+            const beforeRow = Option.getOrThrow(
+              yield* store.findPlacementByLastOperationId(instRes.operation.opId),
+            );
+            const placementId = beforeRow.placement.placementId;
+            const leafDir = fx.path.join(fx.repo, ".agents", "skills", "UndoRmLeaf");
+            const scriptPath = fx.path.join(leafDir, "bin", "script.sh");
+            const dirPath = fx.path.join(leafDir, "dir");
+            NodeFS.chmodSync(scriptPath, 0o2755);
+            NodeFS.chmodSync(dirPath, 0o1755);
+
+            const rmP = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(rmP.status, "ready");
+            if (rmP.status !== "ready") return;
+            const rmRes = yield* placements.applyCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: rmP.reviewId,
+              requestId: SkillOperationRequestId.make("urm-rm"),
+            });
+            assert.strictEqual(rmRes.operation.status, "applied");
+            assert.isFalse(NodeFS.existsSync(leafDir));
+
+            // Occupied leaf refuses Undo Remove and preserves the foreign occupant!
+            NodeFS.mkdirSync(leafDir, { recursive: true });
+            NodeFS.writeFileSync(fx.path.join(leafDir, "foreign.txt"), "keep me\n");
+            const occupiedPreview = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: rmRes.operation.opId,
+            });
+            assert.strictEqual(occupiedPreview.status, "refused");
+            if (occupiedPreview.status === "refused") {
+              assert.strictEqual(occupiedPreview.reason, "target-occupied");
+            }
+            assert.strictEqual(
+              NodeFS.readFileSync(fx.path.join(leafDir, "foreign.txt"), "utf8"),
+              "keep me\n",
+            );
+            NodeFS.rmSync(leafDir, { recursive: true, force: true });
+
+            // Clean Undo Remove restores tree with NO own capture (preimageRef: null, reservedBytes: 0).
+            const undoP = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: rmRes.operation.opId,
+            });
+            assert.strictEqual(undoP.status, "ready");
+            if (undoP.status !== "ready") return;
+            assert.strictEqual(undoP.undoMode, "undo-remove-copy");
+            assert.strictEqual(undoP.capturesOwnPreimage, false);
+            assert.deepStrictEqual(undoP.steps, ["publish-archive"]);
+
+            const undoRes = yield* placements.applyCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: undoP.reviewId,
+              requestId: SkillOperationRequestId.make("urm-undo"),
+            });
+            assert.strictEqual(undoRes.operation.kind, "install-copy");
+            assert.strictEqual(undoRes.operation.undoOfOpId, rmRes.operation.opId);
+            assert.strictEqual(undoRes.operation.status, "applied");
+            assert.isNull(undoRes.operation.preimageRef);
+            assert.strictEqual(undoRes.operation.reservedBytes, 0);
+
+            // Verify restored files, stripped modes, monotonic rowVersion, and undoneByOpId.
+            assert.strictEqual(
+              NodeFS.readFileSync(fx.path.join(leafDir, "dir", "file.txt"), "utf8"),
+              "payload\n",
+            );
+            assert.strictEqual(NodeFS.lstatSync(scriptPath).mode & 0o7777, 0o755);
+            if (platform === "linux") {
+              assert.strictEqual(NodeFS.lstatSync(dirPath).mode & 0o5777, 0o755);
+            } else {
+              assert.strictEqual(NodeFS.lstatSync(dirPath).mode & 0o7777, 0o755);
+            }
+            const reinserted = Option.getOrThrow(yield* store.findPlacementById(placementId));
+            assert.strictEqual(reinserted.placement.rowVersion, beforeRow.placement.rowVersion + 1);
+            assert.strictEqual(reinserted.placement.lastOperationId, undoRes.operation.opId);
+            const sourceAfter = yield* journal.findById(rmRes.operation.opId, {
+              includePaths: true,
+            });
+            assert.strictEqual(sourceAfter?.undoneByOpId, undoRes.operation.opId);
+
+            // Corrupted saved archive on a second removal refuses Undo preview as undo-unavailable.
+            const rmP2 = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(rmP2.status, "ready");
+            if (rmP2.status !== "ready") return;
+            const rmRes2 = yield* placements.applyCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: rmP2.reviewId,
+              requestId: SkillOperationRequestId.make("urm-rm-2"),
+            });
+            const archivePath2 = fx.path.join(
+              fx.baseDir,
+              "userdata",
+              "library",
+              "undo",
+              "v1",
+              rmRes2.operation.opId,
+              "0.bin",
+            );
+            const bytes = NodeFS.readFileSync(archivePath2);
+            bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 0xff;
+            NodeFS.writeFileSync(archivePath2, bytes);
+            const corruptUndo = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: rmRes2.operation.opId,
+            });
+            assert.strictEqual(corruptUndo.status, "refused");
+            if (corruptUndo.status === "refused") {
+              assert.strictEqual(corruptUndo.reason, "undo-unavailable");
+            }
+          }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "refuses exclude-only partial Undo (proved prefix only), settles Undo crash cuts across quarantine/publish-archive/mid-discard/final-commit without calling restore (R-79), and completes cross-volume Undo Update",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+
+          // Part 1: Exclude-only partial Copy operation refuses Undo (proved prefix has no Copy change).
+          {
+            const fx = yield* createFixture();
+            let partialInstallOpId: string | null = null;
+            const partialLayer = fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                publishCopy: () =>
+                  Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                reserve: (...args) =>
+                  Effect.tap(real.reserve(...args), (res) =>
+                    Effect.sync(() => {
+                      partialInstallOpId = res.operation.opId;
+                    }),
+                  ),
+              }),
+            });
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const ref = yield* fx.importPackage(library, {
+                packageId: "ws-partial-prefix",
+                componentId: "pp",
+                skillMd: "---\nname: pp\ndescription: Partial prefix\n---\nBody\n",
+              });
+              const p = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "PartialOnly",
+                ref,
+              });
+              assert.strictEqual(p.status, "ready");
+              if (p.status !== "ready") return;
+              const res = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p.reviewId,
+                requestId: SkillOperationRequestId.make("partial-prefix-inst"),
+              });
+              assert.strictEqual(res.operation.status, "partial");
+
+              const undoPartial = yield* placements.previewCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                opId: res.operation.opId,
+              });
+              assert.strictEqual(undoPartial.status, "refused");
+              if (undoPartial.status === "refused") {
+                assert.strictEqual(undoPartial.reason, "undo-unavailable");
+              }
+            }).pipe(Effect.provide(partialLayer));
+            assert.isNotNull(partialInstallOpId);
+          }
+
+          // Part 2: Undo Update crash cuts (publishArchive fail after quarantine, mid-discard, final commit rollback) + R-79.
+          const undoUpdateCuts = [
+            "publish-archive-fails-after-quarantine",
+            "mid-discard-partial-quarantine",
+            "final-commit-rollback-after-discard",
+          ] as const;
+          for (const cut of undoUpdateCuts) {
+            const fx = yield* createFixture();
+            let updateOpId!: SkillOperationId;
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const store = yield* SkillPlacementStore;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const refV1 = yield* fx.importPackage(library, {
+                packageId: `ws-ucut-${cut}`,
+                componentId: "ucut",
+                skillMd: "---\nname: ucut\ndescription: V1\n---\nV1\n",
+                supportFiles: [{ path: "x.txt", bytes: "v1\n" }],
+              });
+              const refV2 = yield* fx.importPackage(library, {
+                packageId: `ws-ucut-${cut}`,
+                componentId: "ucut",
+                skillMd: "---\nname: ucut\ndescription: V2\n---\nV2\n",
+                supportFiles: [
+                  { path: "a.txt", bytes: "a\n" },
+                  { path: "b.txt", bytes: "b\n" },
+                ],
+              });
+              const p1 = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "UCutLeaf",
+                ref: refV1,
+              });
+              assert.strictEqual(p1.status, "ready", cut);
+              if (p1.status !== "ready") return;
+              yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p1.reviewId,
+                requestId: SkillOperationRequestId.make(`ucut-inst-${cut}`),
+              });
+              const pid = (yield* store.listPlacementsByProject(PROJECT_1))[0]!.placement
+                .placementId;
+              const p2 = yield* placements.previewCopyUpdate({
+                session: SESSION,
+                environmentId: ENV_ID,
+                placementId: pid,
+                ref: refV2,
+              });
+              assert.strictEqual(p2.status, "ready", cut);
+              if (p2.status !== "ready") return;
+              const upd = yield* placements.applyCopyUpdate({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p2.reviewId,
+                requestId: SkillOperationRequestId.make(`ucut-upd-${cut}`),
+              });
+              assert.strictEqual(upd.operation.status, "applied", cut);
+              updateOpId = upd.operation.opId;
+            }).pipe(Effect.provide(fx.defaultLayer));
+
+            let restoreCalls = 0;
+            let undoOpId: string | null = null;
+            const undoReq = SkillOperationRequestId.make(`ucut-undo-${cut}`);
+            const sqlErr = new SqlError.SqlError({
+              reason: new SqlError.UnknownError({
+                cause: new Error(`injected-undo-${cut}`),
+                message: `injected-undo-${cut}`,
+              }),
+            });
+
+            const faultLayer = fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                restore: (...args) => {
+                  restoreCalls += 1;
+                  return real.restore(...args);
+                },
+                publishArchive: (...args) => {
+                  if (cut === "publish-archive-fails-after-quarantine") {
+                    return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }));
+                  }
+                  return real.publishArchive(...args);
+                },
+                dispatch: (job) => {
+                  if (cut === "mid-discard-partial-quarantine" && job.op === "discard") {
+                    const slotDir = fx.path.join(
+                      fx.repo,
+                      `.t3-skill-quarantine-${job.operationId}`,
+                    );
+                    const aPath = fx.path.join(slotDir, "a.txt");
+                    if (NodeFS.existsSync(aPath)) {
+                      NodeFS.rmSync(aPath);
+                    }
+                    return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }));
+                  }
+                  return real.dispatch(job);
+                },
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                reserve: (...args) =>
+                  Effect.tap(real.reserve(...args), (res) =>
+                    Effect.sync(() => {
+                      undoOpId = res.operation.opId;
+                    }),
+                  ),
+                finish: (opId, status, details) => {
+                  if (
+                    cut !== "publish-archive-fails-after-quarantine" &&
+                    opId === undoOpId &&
+                    status !== "applied"
+                  ) {
+                    return Effect.fail(sqlErr);
+                  }
+                  return real.finish(opId, status, details);
+                },
+              }),
+              wrapStore: (real) => ({
+                ...real,
+                updateCopyPlacementCas: (...args) => {
+                  if (cut === "final-commit-rollback-after-discard") {
+                    return Effect.fail(sqlErr);
+                  }
+                  return real.updateCopyPlacementCas(...args);
+                },
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const up = yield* placements.previewCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                opId: updateOpId,
+              });
+              assert.strictEqual(up.status, "ready", cut);
+              if (up.status !== "ready") return;
+              const res = yield* Effect.result(
+                placements.applyCopyUndo({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: up.reviewId,
+                  requestId: undoReq,
+                }),
+              );
+              if (cut === "publish-archive-fails-after-quarantine") {
+                assert.strictEqual(res._tag, "Success", cut);
+                if (res._tag === "Success") {
+                  assert.strictEqual(res.success.operation.status, "repair-required", cut);
+                }
+              }
+            }).pipe(Effect.provide(faultLayer));
+
+            assert.strictEqual(restoreCalls, 0, cut);
+            assert.isNotNull(undoOpId, cut);
+
+            // Restart and verify settlement + source undoneByOpId stays null + second Undo blocked as active inverse child!
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const executor = yield* Executor.SkillOperationExecutor;
+              const journal = yield* Journal.SkillOperationJournal;
+              yield* executor.classifyOnStart();
+
+              const persisted = yield* journal.findByRequest(SESSION.sessionId, undoReq);
+              assert.strictEqual(persisted?.status, "repair-required", cut);
+              const source = yield* journal.findById(updateOpId, { includePaths: true });
+              assert.isNull(source?.undoneByOpId, cut);
+
+              const secondUndo = yield* placements.previewCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                opId: updateOpId,
+              });
+              assert.strictEqual(secondUndo.status, "refused", cut);
+              if (secondUndo.status === "refused") {
+                assert.strictEqual(secondUndo.reason, "target-conflict", cut);
+              }
+            }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+          }
+
+          // Part 2b: Undo Install (after-quarantine-before-marker -> repair-required) & Undo Remove
+          // (exclude-only -> partial allowing retry; final commit rollback -> repair-required) crash cuts!
+          {
+            const fx = yield* createFixture();
+            let instOpId!: SkillOperationId;
+            let rmOpId!: SkillOperationId;
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const store = yield* SkillPlacementStore;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const ref = yield* fx.importPackage(library, {
+                packageId: "ws-undo-ir-cuts",
+                componentId: "uirc",
+                skillMd: "---\nname: uirc\ndescription: Undo IR cuts\n---\nBody\n",
+              });
+
+              const p1 = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "UndoInstCut",
+                ref,
+              });
+              assert.strictEqual(p1.status, "ready");
+              if (p1.status !== "ready") return;
+              instOpId = (yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p1.reviewId,
+                requestId: SkillOperationRequestId.make("uirc-inst-1"),
+              })).operation.opId;
+
+              const p2 = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "UndoRmCut",
+                ref,
+              });
+              assert.strictEqual(p2.status, "ready");
+              if (p2.status !== "ready") return;
+              const inst2 = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p2.reviewId,
+                requestId: SkillOperationRequestId.make("uirc-inst-2"),
+              });
+              const pid2 = Option.getOrThrow(
+                yield* store.findPlacementByLastOperationId(inst2.operation.opId),
+              ).placement.placementId;
+              const rmP = yield* placements.previewCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                placementId: pid2,
+              });
+              assert.strictEqual(rmP.status, "ready");
+              if (rmP.status !== "ready") return;
+              rmOpId = (yield* placements.applyCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: rmP.reviewId,
+                requestId: SkillOperationRequestId.make("uirc-rm-2"),
+              })).operation.opId;
+            }).pipe(Effect.provide(fx.defaultLayer));
+
+            const sqlErr = new SqlError.SqlError({
+              reason: new SqlError.UnknownError({ cause: new Error("cut"), message: "cut" }),
+            });
+
+            // 1. Undo Install cut after quarantine before marker -> repair-required on restart.
+            let instRestoreCalls = 0;
+            const instUndoReq = SkillOperationRequestId.make("uirc-undo-inst-cut");
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const up = yield* placements.previewCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                opId: instOpId,
+              });
+              assert.strictEqual(up.status, "ready");
+              if (up.status !== "ready") return;
+              yield* Effect.result(
+                placements.applyCopyUndo({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: up.reviewId,
+                  requestId: instUndoReq,
+                }),
+              );
+            }).pipe(
+              Effect.provide(
+                fx.buildRuntimeLayer({
+                  wrapWorker: (real) => ({
+                    ...real,
+                    restore: (...args) => {
+                      instRestoreCalls += 1;
+                      return real.restore(...args);
+                    },
+                  }),
+                  wrapJournal: (real) => ({
+                    ...real,
+                    markStepDone: () => Effect.fail(sqlErr),
+                    finish: () => Effect.fail(sqlErr),
+                  }),
+                }),
+              ),
+            );
+            assert.strictEqual(instRestoreCalls, 0);
+
+            // 2. Undo Remove cut after exclude marker -> partial (source undoneByOpId stays null, retry succeeds!).
+            const commonGitDir = runGit(
+              fx.repo,
+              "rev-parse",
+              "--path-format=absolute",
+              "--git-common-dir",
+            );
+            NodeFS.writeFileSync(fx.path.join(commonGitDir, "info", "exclude"), "# cleared\n");
+            const rmUndoPartialReq = SkillOperationRequestId.make("uirc-undo-rm-partial");
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const up = yield* placements.previewCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                opId: rmOpId,
+              });
+              assert.strictEqual(up.status, "ready");
+              if (up.status !== "ready") return;
+              assert.deepStrictEqual(up.steps, ["ensure-git-exclude", "publish-archive"]);
+              const res = yield* placements.applyCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: up.reviewId,
+                requestId: rmUndoPartialReq,
+              });
+              assert.strictEqual(res.operation.status, "partial");
+            }).pipe(
+              Effect.provide(
+                fx.buildRuntimeLayer({
+                  wrapWorker: (real) => ({
+                    ...real,
+                    publishArchive: () =>
+                      Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                  }),
+                }),
+              ),
+            );
+
+            // 3. Undo Remove retry after partial hits final commit rollback after publish-archive -> repair-required on restart!
+            const rmUndoRollbackReq = SkillOperationRequestId.make("uirc-undo-rm-rollback");
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const up = yield* placements.previewCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                opId: rmOpId,
+              });
+              assert.strictEqual(up.status, "ready");
+              if (up.status !== "ready") return;
+              yield* Effect.result(
+                placements.applyCopyUndo({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: up.reviewId,
+                  requestId: rmUndoRollbackReq,
+                }),
+              );
+            }).pipe(
+              Effect.provide(
+                fx.buildRuntimeLayer({
+                  wrapStore: (real) => ({
+                    ...real,
+                    insertCopyPlacement: () => Effect.fail(sqlErr),
+                  }),
+                  wrapJournal: (real) => ({
+                    ...real,
+                    finish: (opId, status, details) =>
+                      status !== "applied"
+                        ? Effect.fail(sqlErr)
+                        : real.finish(opId, status, details),
+                  }),
+                }),
+              ),
+            );
+
+            // Fresh restart settles both pending rows to repair-required and keeps source undoneByOpId null.
+            yield* Effect.gen(function* () {
+              const executor = yield* Executor.SkillOperationExecutor;
+              const journal = yield* Journal.SkillOperationJournal;
+              yield* executor.classifyOnStart();
+              assert.strictEqual(
+                (yield* journal.findByRequest(SESSION.sessionId, instUndoReq))?.status,
+                "repair-required",
+              );
+              assert.strictEqual(
+                (yield* journal.findByRequest(SESSION.sessionId, rmUndoRollbackReq))?.status,
+                "repair-required",
+              );
+              assert.isNull(
+                (yield* journal.findById(instOpId, { includePaths: true }))?.undoneByOpId,
+              );
+              assert.isNull(
+                (yield* journal.findById(rmOpId, { includePaths: true }))?.undoneByOpId,
+              );
+            }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+          }
+
+          // Part 3: Cross-volume Undo Update succeeds across distinct checkout and stateDir devices!
+          {
+            const fx = yield* createFixture();
+            const undoRootPath = fx.path.join(fx.baseDir, "userdata", "library", "undo", "v1");
+            const checkoutDev = NodeFS.lstatSync(fx.repo).dev;
+            const virtualUndoDev = BigInt(checkoutDev) + 1000n;
+            const realUndoRootDev = BigInt(NodeFS.lstatSync(fx.baseDir).dev);
+            const undoRootFds = new Set<number>();
+
+            const crossVolumeNative: typeof openSkillTreeNative = (platform, architecture) => {
+              const loaded = openSkillTreeNative(platform, architecture);
+              const real = loaded.native;
+              return {
+                ...loaded,
+                native: {
+                  ...real,
+                  openRoot: (rootPath) => {
+                    const fd = real.openRoot(rootPath);
+                    if (rootPath === undoRootPath || rootPath.startsWith(`${undoRootPath}/`)) {
+                      undoRootFds.add(fd);
+                    }
+                    return fd;
+                  },
+                  openDirectory: (parentFd, name) => {
+                    const fd = real.openDirectory(parentFd, name);
+                    if (undoRootFds.has(parentFd)) {
+                      undoRootFds.add(fd);
+                    }
+                    return fd;
+                  },
+                  close: (fd) => {
+                    undoRootFds.delete(fd);
+                    real.close(fd);
+                  },
+                  stat: (fd) => {
+                    const s = real.stat(fd);
+                    return undoRootFds.has(fd) ? { ...s, dev: virtualUndoDev } : s;
+                  },
+                  statAt: (dirFd, name) => {
+                    const s = real.statAt(dirFd, name);
+                    if (s === null) return null;
+                    return undoRootFds.has(dirFd) ? { ...s, dev: virtualUndoDev } : s;
+                  },
+                  rename: (fromDirFd, fromName, toDirFd, toName, mode) => {
+                    if (undoRootFds.has(fromDirFd) !== undoRootFds.has(toDirFd)) {
+                      throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+                    }
+                    real.rename(fromDirFd, fromName, toDirFd, toName, mode);
+                  },
+                },
+              };
+            };
+
+            const xvolLayer = fx.buildRuntimeLayer({
+              loadNative: crossVolumeNative,
+              wrapWorker: (real) => ({
+                ...real,
+                captureTree: (proof, destination, opts) =>
+                  real
+                    .captureTree(
+                      proof,
+                      {
+                        ...destination,
+                        directory: {
+                          ...destination.directory,
+                          identity: { ...destination.directory.identity, dev: realUndoRootDev },
+                        },
+                      },
+                      opts,
+                    )
+                    .pipe(
+                      Effect.map((result) =>
+                        result.kind === "captured"
+                          ? {
+                              ...result,
+                              archive: {
+                                ...result.archive,
+                                fileIdentity: {
+                                  ...result.archive.fileIdentity,
+                                  dev: virtualUndoDev,
+                                },
+                              },
+                            }
+                          : result,
+                      ),
+                    ),
+                verifyArchive: (archive) =>
+                  real.verifyArchive({
+                    ...archive,
+                    directory: {
+                      ...archive.directory,
+                      identity: { ...archive.directory.identity, dev: realUndoRootDev },
+                    },
+                  }),
+                publishArchive: (proof, expected, operationId, archive) =>
+                  real.publishArchive(proof, expected, operationId, {
+                    ...archive,
+                    directory: {
+                      ...archive.directory,
+                      identity: { ...archive.directory.identity, dev: realUndoRootDev },
+                    },
+                  }),
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const store = yield* SkillPlacementStore;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const refV1 = yield* fx.importPackage(library, {
+                packageId: "ws-xvol-undo",
+                componentId: "xvu",
+                skillMd: "---\nname: xvu\ndescription: XVol Undo v1\n---\nV1\n",
+              });
+              const refV2 = yield* fx.importPackage(library, {
+                packageId: "ws-xvol-undo",
+                componentId: "xvu",
+                skillMd: "---\nname: xvu\ndescription: XVol Undo v2\n---\nV2\n",
+              });
+              const p1 = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "XVolUndoLeaf",
+                ref: refV1,
+              });
+              assert.strictEqual(p1.status, "ready");
+              if (p1.status !== "ready") return;
+              yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p1.reviewId,
+                requestId: SkillOperationRequestId.make("xvu-inst"),
+              });
+              const pid = (yield* store.listPlacementsByProject(PROJECT_1))[0]!.placement
+                .placementId;
+              const p2 = yield* placements.previewCopyUpdate({
+                session: SESSION,
+                environmentId: ENV_ID,
+                placementId: pid,
+                ref: refV2,
+              });
+              assert.strictEqual(p2.status, "ready");
+              if (p2.status !== "ready") return;
+              const upd = yield* placements.applyCopyUpdate({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p2.reviewId,
+                requestId: SkillOperationRequestId.make("xvu-upd"),
+              });
+              const up = yield* placements.previewCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                opId: upd.operation.opId,
+              });
+              assert.strictEqual(up.status, "ready");
+              if (up.status !== "ready") return;
+              const undoRes = yield* placements.applyCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: up.reviewId,
+                requestId: SkillOperationRequestId.make("xvu-undo"),
+              });
+              assert.strictEqual(undoRes.operation.status, "applied");
+              const finalRow = Option.getOrThrow(yield* store.findPlacementById(pid));
+              assert.strictEqual(finalRow.placement.revisionId, refV1.revisionId);
+            }).pipe(Effect.provide(xvolLayer));
           }
         }),
       ),

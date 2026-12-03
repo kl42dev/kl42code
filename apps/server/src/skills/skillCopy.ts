@@ -107,8 +107,8 @@ import {
   type SkillTreeSummary,
 } from "./skillTreeObservation.ts";
 
-const PREVIEW_SAMPLE_STAGE_SLOT = `.t3-skill-stage-${"0".repeat(32)}`;
-const PREVIEW_SAMPLE_QUARANTINE_SLOT = `.t3-skill-quarantine-${"0".repeat(32)}`;
+export const PREVIEW_SAMPLE_STAGE_SLOT = `.t3-skill-stage-${"0".repeat(32)}`;
+export const PREVIEW_SAMPLE_QUARANTINE_SLOT = `.t3-skill-quarantine-${"0".repeat(32)}`;
 
 const CopyInstallReviewMetadataSchema = Schema.Struct({
   copyReviewVersion: Schema.Literal(1),
@@ -462,7 +462,7 @@ function copyRemovePreconditionDigest(input: {
   return copySha256Hex(JSON.stringify(["t3-skill-copy-remove-precondition:v1", input]));
 }
 
-function toExecutorError(
+export function toCopyExecutorError(
   reason: SkillOperationExecutorError["reason"],
   cause?: unknown,
   guidance?: string,
@@ -474,7 +474,11 @@ function toExecutorError(
   });
 }
 
-function mapPlacementStoreFailure(error: SkillPlacementStoreError): SkillOperationExecutorError {
+const toExecutorError = toCopyExecutorError;
+
+export function mapPlacementStoreFailure(
+  error: SkillPlacementStoreError,
+): SkillOperationExecutorError {
   if (
     error.reason === "target-conflict" ||
     error.reason === "physical-conflict" ||
@@ -488,7 +492,7 @@ function mapPlacementStoreFailure(error: SkillPlacementStoreError): SkillOperati
   return toExecutorError("storage-error", error);
 }
 
-function mapPlacementSettlementFailure(
+export function mapPlacementSettlementFailure(
   error: SkillPlacementStoreError,
 ): SkillOperationSettlementError {
   if (
@@ -501,7 +505,7 @@ function mapPlacementSettlementFailure(
   return new SkillOperationSettlementError({ reason: "invalid-settlement", cause: error });
 }
 
-function mapJournalFailure(error: unknown): SkillOperationExecutorError {
+export function mapJournalFailure(error: unknown): SkillOperationExecutorError {
   if (isSqlError(error)) {
     return toExecutorError("storage-error", error);
   }
@@ -524,7 +528,7 @@ function mapJournalFailure(error: unknown): SkillOperationExecutorError {
   return toExecutorError("storage-error", error);
 }
 
-const planOwnedGitExcludesForPreview = Effect.fn("skillCopy.planOwnedGitExcludesForPreview")(
+export const planOwnedGitExcludesForPreview = Effect.fn("skillCopy.planOwnedGitExcludesForPreview")(
   function* (
     deps: Pick<CopyDependencies, "excludes">,
     input: {
@@ -597,7 +601,7 @@ const planOwnedGitExcludesForPreview = Effect.fn("skillCopy.planOwnedGitExcludes
   },
 );
 
-const verifyGitStateForSeal = Effect.fn("skillCopy.verifyGitStateForSeal")(function* (
+export const verifyGitStateForSeal = Effect.fn("skillCopy.verifyGitStateForSeal")(function* (
   deps: Pick<CopyDependencies, "excludes">,
   input: {
     readonly proved: ProvedTarget;
@@ -964,7 +968,7 @@ const proveAndClassifyOwnedCopyForPreview = Effect.fn(
   };
 });
 
-const proveOwnedCopyForSeal = Effect.fn("skillCopy.proveOwnedCopyForSeal")(function* (
+export const proveOwnedCopyForSeal = Effect.fn("skillCopy.proveOwnedCopyForSeal")(function* (
   deps: Pick<CopyDependencies, "placementStore" | "targets" | "worker" | "excludes">,
   input: {
     readonly session: SkillMutationSession;
@@ -1066,12 +1070,13 @@ const proveOwnedCopyForSeal = Effect.fn("skillCopy.proveOwnedCopyForSeal")(funct
   return proved;
 });
 
-const captureOwnedCopyPreimageInSeal = Effect.fn("skillCopy.captureOwnedCopyPreimageInSeal")(
+export const captureOwnedCopyPreimageInSeal = Effect.fn("skillCopy.captureOwnedCopyPreimageInSeal")(
   function* (
     deps: Pick<CopyDependencies, "journal" | "worker">,
     input: {
       readonly proved: ProvedTarget;
       readonly beforeTree: CopyObservedTree;
+      readonly overCapReason?: "preimage-too-large" | "undo-unavailable";
     },
   ): Effect.fn.Return<
     Journal.SkillOperationStagedArchive,
@@ -1103,11 +1108,8 @@ const captureOwnedCopyPreimageInSeal = Effect.fn("skillCopy.captureOwnedCopyPrei
     const captured = capturedResult.success;
     if (captured.kind === "too-large") {
       yield* Effect.ignore(slot.abort());
-      return yield* toExecutorError(
-        "preimage-too-large",
-        undefined,
-        COPY_REFUSAL_GUIDANCE["preimage-too-large"],
-      );
+      const reason = input.overCapReason ?? "preimage-too-large";
+      return yield* toExecutorError(reason, undefined, COPY_REFUSAL_GUIDANCE[reason]);
     }
     if (captured.kind === "not-reproducible") {
       yield* Effect.ignore(slot.abort());

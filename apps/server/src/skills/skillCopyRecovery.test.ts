@@ -40,6 +40,9 @@ import {
   makeCopyStartupObserver,
   type CopyInstallPersistedPlan,
   type CopyRemovePersistedPlan,
+  type CopyUndoInstallPersistedPlan,
+  type CopyUndoRemovePersistedPlan,
+  type CopyUndoUpdatePersistedPlan,
   type CopyUpdatePersistedPlan,
 } from "./skillCopyRecovery.ts";
 import { SkillPlacementId } from "./SkillPlacementStore.ts";
@@ -885,6 +888,208 @@ describe("skillCopyRecovery", () => {
           isStartup: true,
         });
         assert.deepStrictEqual(yield* observeOperationOutcome(worker, op3, startupObserver), {
+          kind: "inconclusive",
+        });
+      }),
+  );
+
+  it.effect(
+    "classifies undo-install-copy, undo-update-copy, and undo-remove-copy plans including mode-masked publish-archive descriptor checks",
+    () =>
+      Effect.gen(function* () {
+        const sourceOpId = SkillOperationId.make("b".repeat(32));
+        const placementId = SkillPlacementId.make("3".repeat(32));
+        const beforeDigest = `sha256:${"a".repeat(64)}` as LibraryContentDigest;
+        const beforeDesc = `sha256:${"b".repeat(64)}` as LibraryContentDigest;
+        const beforeRaw = `sha256:${"c".repeat(64)}` as LibraryContentDigest;
+        const archiveSha = `sha256:${"d".repeat(64)}` as LibraryContentDigest;
+        const restoredDigest = `sha256:${"e".repeat(64)}` as LibraryContentDigest;
+        const restoredDesc = `sha256:${"f".repeat(64)}` as LibraryContentDigest;
+        const restoredRawMasked = `sha256:${"1".repeat(64)}` as LibraryContentDigest;
+        const witness = makePlan(true).witness;
+        const git = makePlan(true).git;
+        const beforePlacement = {
+          placementId,
+          packageId: PKG_ID,
+          revisionId: REV_ID,
+          componentId: COMP_ID,
+          installedFingerprint: beforeRaw,
+          rowVersion: 2,
+          realizationCheckoutKey: "registered",
+          ownedRootId: "physical:v1:neutral:dev:1:ino:10",
+        };
+        const beforeTree = {
+          identity: { dev: "1", ino: "77" },
+          digest: beforeDigest,
+          descriptorDigest: beforeDesc,
+          rawFingerprint: beforeRaw,
+          classification: "unchanged" as const,
+        };
+
+        const undoInstallPlan: CopyUndoInstallPersistedPlan = {
+          copyVersion: 1,
+          mode: "undo-install-copy",
+          undoOfOpId: sourceOpId,
+          placementId,
+          witness,
+          leaf: "Demo-Skill",
+          beforePlacement,
+          beforeTree,
+          git,
+          steps: ["quarantine-copy", "discard-quarantine"],
+        };
+        const undoUpdatePlan: CopyUndoUpdatePersistedPlan = {
+          copyVersion: 1,
+          mode: "undo-update-copy",
+          undoOfOpId: sourceOpId,
+          sourceArchiveStepOrdinal: 0,
+          sourceArchiveSha256: archiveSha,
+          sourceArchiveByteLength: 512,
+          expectedArchiveDescriptorDigest: restoredDesc,
+          placementId,
+          witness,
+          leaf: "Demo-Skill",
+          beforePlacement,
+          restorePlacement: { ...beforePlacement, rowVersion: 1 },
+          afterRowVersion: 3,
+          beforeTree,
+          git,
+          steps: ["quarantine-copy", "publish-archive", "discard-quarantine"],
+        };
+        const undoRemovePlan: CopyUndoRemovePersistedPlan = {
+          copyVersion: 1,
+          mode: "undo-remove-copy",
+          undoOfOpId: sourceOpId,
+          sourceArchiveStepOrdinal: 0,
+          sourceArchiveSha256: archiveSha,
+          sourceArchiveByteLength: 512,
+          expectedArchiveDescriptorDigest: restoredDesc,
+          witness,
+          leaf: "Demo-Skill",
+          restorePlacement: { ...beforePlacement, rowVersion: 1 },
+          git,
+          steps: ["ensure-git-exclude", "publish-archive"],
+        };
+
+        assert.isTrue(Option.isSome(decodeCopyPersistedPlan(undoInstallPlan)));
+        assert.isTrue(Option.isSome(decodeCopyPersistedPlan(undoUpdatePlan)));
+        assert.isTrue(Option.isSome(decodeCopyPersistedPlan(undoRemovePlan)));
+
+        // Verify undo-update-copy live publish-archive accepts mode-masked rawFingerprint as long as
+        // receipt identity + contentModeDigest + expectedArchiveDescriptorDigest match.
+        const images = copyPersistedStepImages(undoUpdatePlan);
+        const beforeSummary: SkillTreeSummary = {
+          kind: "tree-summary",
+          identity: { dev: 1n, ino: 77n },
+          digest: beforeDigest,
+          descriptorDigest: beforeDesc,
+          rawFingerprint: beforeRaw,
+          entryCount: 2,
+          fileCount: 1,
+          directoryCount: 1,
+          totalBytes: 64,
+        };
+        const restoredSummary: SkillTreeSummary = {
+          kind: "tree-summary",
+          identity: { dev: 1n, ino: 88n },
+          digest: restoredDigest,
+          descriptorDigest: restoredDesc,
+          rawFingerprint: restoredRawMasked,
+          entryCount: 2,
+          fileCount: 1,
+          directoryCount: 1,
+          totalBytes: 64,
+        };
+        const targets = {
+          proveDestinationRecovery: () =>
+            Effect.succeed(
+              makeProved({
+                leaf: "Demo-Skill",
+                entry: { kind: "present", type: "Directory", identity: { dev: 1n, ino: 88n } },
+              }),
+            ),
+        } as unknown as Target.SkillMutationTarget["Service"];
+        const excludes = {
+          inspect: () =>
+            Effect.succeed({
+              status: "ok",
+              blockPresent: true,
+              blockDigest: BLOCK_DIGEST,
+              hasReservedSlotRules: true,
+              managedLeaves: [],
+            }),
+        } as unknown as Excludes.GitSkillExcludes["Service"];
+        const worker = {
+          dispatch: (job: { readonly op: string }) =>
+            job.op === "listLeftovers"
+              ? Effect.succeed([{ kind: "quarantine" as const, operationId: OP_ID }])
+              : Effect.die(`unexpected job ${job.op}`),
+          observe: (_target: unknown, slot?: { readonly kind: string }) =>
+            Effect.succeed(slot?.kind === "quarantine" ? beforeSummary : restoredSummary),
+        } as unknown as Worker.SkillMutationWorker["Service"];
+
+        const observer = makeCopyOperationObserver({ targets, excludes, worker });
+        const op: SkillJournalOperation = {
+          opId: OP_ID,
+          issuerSessionId: AuthSessionId.make("sess-1"),
+          requestId: SkillOperationRequestId.make("req-undo-upd"),
+          targetIdentity: TARGET_ID,
+          kind: "update",
+          preconditionDigest: "e".repeat(64),
+          schemaVersion: 1,
+          status: "pending",
+          planJson: JSON.stringify({
+            executorVersion: 1,
+            reviewIdDigest: `sha256:${"f".repeat(64)}`,
+            direction: "undo",
+            operationClass: "filesystem",
+            action: "undo-update-copy",
+            plan: undoUpdatePlan,
+          }),
+          preimageRef: OP_ID,
+          reservedBytes: 256,
+          createdAt: 1,
+          finishedAt: null,
+          projectId: PROJECT_ID,
+          undoOfOpId: sourceOpId,
+          repairsOpId: null,
+          undoneByOpId: null,
+          finishDetails: null,
+          steps: images.map((image, ordinal) => ({
+            ordinal,
+            preimage: image.preimage,
+            postimage: image.postimage,
+            undo:
+              ordinal === 0
+                ? { sha256: "9".repeat(64), size: 256, format: "tree-archive-v1" as const }
+                : null,
+            state: ordinal < 2 ? ("done" as const) : ("pending" as const),
+            receipt:
+              ordinal === 0
+                ? {
+                    version: 1 as const,
+                    kind: "tree" as const,
+                    identity: { dev: "1", ino: "77" },
+                    contentModeDigest: beforeDigest,
+                    descriptorDigest: beforeDesc,
+                  }
+                : ordinal === 1
+                  ? {
+                      version: 1 as const,
+                      kind: "tree" as const,
+                      identity: { dev: "1", ino: "88" },
+                      contentModeDigest: restoredDigest,
+                      descriptorDigest: restoredDesc,
+                    }
+                  : null,
+          })),
+        };
+        const liveRes = yield* observeOperationOutcome(worker, op, observer, undefined, {
+          allowExpectedLiveSlots: true,
+        });
+        assert.strictEqual(liveRes.kind, "proved");
+        // Settlement without allowExpectedLiveSlots rejects remaining quarantine -> repair-required!
+        assert.deepStrictEqual(yield* observeOperationOutcome(worker, op, observer), {
           kind: "inconclusive",
         });
       }),

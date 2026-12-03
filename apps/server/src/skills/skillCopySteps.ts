@@ -25,9 +25,11 @@ import {
   type CopyObservedTree,
   type CopyRemoveStepKind,
   type CopyStepImagePair,
+  type CopyUndoRemoveStepKind,
+  type CopyUndoUpdateStepKind,
   type CopyUpdateStepKind,
 } from "./skillCopyRecovery.ts";
-import type { SkillTreeImage } from "./skillTreeObservation.ts";
+import type { SkillTreeImage, SkillTreeSummary } from "./skillTreeObservation.ts";
 
 export interface CopyStepDependencies {
   readonly targets: SkillMutationTarget["Service"];
@@ -71,6 +73,34 @@ export interface BuildCopyRemoveStepsInput {
   readonly stagedArchive: Journal.SkillOperationStagedArchive;
   readonly steps: ReadonlyArray<CopyRemoveStepKind>;
   readonly stepImages: ReadonlyArray<CopyStepImagePair>;
+}
+
+export interface BuildCopyUndoUpdateStepsInput {
+  readonly environmentId: EnvironmentId;
+  readonly witness: SkillCheckoutWitness;
+  readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
+  readonly leaf: string;
+  readonly git: CopyInstallGitPlan;
+  readonly beforeTree: CopyObservedTree;
+  readonly stagedArchive: Journal.SkillOperationStagedArchive;
+  readonly archiveLocator: Journal.SkillOperationUndoLocator;
+  readonly expectedArchiveDescriptorDigest: LibraryContentDigest;
+  readonly steps: ReadonlyArray<CopyUndoUpdateStepKind>;
+  readonly stepImages: ReadonlyArray<CopyStepImagePair>;
+  readonly onPublished: (summary: SkillTreeSummary) => void;
+}
+
+export interface BuildCopyUndoRemoveStepsInput {
+  readonly environmentId: EnvironmentId;
+  readonly witness: SkillCheckoutWitness;
+  readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
+  readonly leaf: string;
+  readonly git: CopyInstallGitPlan;
+  readonly archiveLocator: Journal.SkillOperationUndoLocator;
+  readonly expectedArchiveDescriptorDigest: LibraryContentDigest;
+  readonly steps: ReadonlyArray<CopyUndoRemoveStepKind>;
+  readonly stepImages: ReadonlyArray<CopyStepImagePair>;
+  readonly onPublished: (summary: SkillTreeSummary) => void;
 }
 
 type ExpectedExcludeLeaf =
@@ -350,6 +380,83 @@ function makePublishCopyStep(
   };
 }
 
+function makePublishArchiveStep(
+  deps: CopyStepDependencies,
+  input: {
+    readonly environmentId: EnvironmentId;
+    readonly witness: SkillCheckoutWitness;
+    readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
+    readonly leaf: string;
+    readonly git: CopyInstallGitPlan;
+    readonly archiveLocator: Journal.SkillOperationUndoLocator;
+    readonly expectedDescriptorDigest: LibraryContentDigest;
+    readonly image: CopyStepImagePair;
+    readonly onPublished: (summary: SkillTreeSummary) => void;
+  },
+): Executor.SkillOperationStep {
+  return {
+    preimage: input.image.preimage,
+    postimage: input.image.postimage,
+    undo: null,
+    run: Effect.fn("skillCopySteps.publishArchive")(function* (opId) {
+      const freshProofResult = yield* Effect.result(
+        deps.targets.proveDestinationRecovery(input.witness, input.targetIdentity, input.leaf),
+      );
+      if (Result.isFailure(freshProofResult)) {
+        return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
+      }
+      const freshProof = freshProofResult.success;
+      if (
+        freshProof.entry.kind !== "absent" ||
+        !hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)
+      ) {
+        return { kind: "conflict" as const, reason: "target-occupied" };
+      }
+
+      if (input.git.kind === "owned") {
+        const stageSlot = slotPathForOp("stage", opId);
+        const inspected = yield* deps.excludes
+          .inspect({
+            target: freshProof,
+            environmentId: input.environmentId,
+            verifyPaths: [stageSlot],
+          })
+          .pipe(Effect.mapError((error) => toExecutorError("invalid-plan", error)));
+        if (
+          inspected.status !== "ok" ||
+          !inspected.blockPresent ||
+          !inspected.hasReservedSlotRules ||
+          inspected.blockDigest !== input.git.expectedBlockDigest ||
+          inspected.verification?.status !== "effective"
+        ) {
+          return { kind: "conflict" as const, reason: "git-exclude-changed" };
+        }
+      }
+
+      const published = yield* deps.worker.publishArchive(
+        freshProof,
+        { kind: "absent" },
+        opId,
+        input.archiveLocator,
+      );
+      if (published.descriptorDigest !== input.expectedDescriptorDigest) {
+        return { kind: "repair-required" as const, reason: "archive-descriptor-mismatch" };
+      }
+      input.onPublished(published);
+      return {
+        kind: "done" as const,
+        receipt: {
+          version: 1 as const,
+          kind: "tree" as const,
+          identity: serializeSkillIdentity(published.identity),
+          contentModeDigest: published.digest,
+          descriptorDigest: published.descriptorDigest,
+        },
+      };
+    }),
+  };
+}
+
 function makeDiscardQuarantineStep(
   deps: Pick<CopyStepDependencies, "targets" | "worker">,
   input: {
@@ -559,6 +666,119 @@ export function buildCopyRemoveSteps(
         leaf: input.leaf,
         beforeTree: input.beforeTree,
         image,
+      }),
+    );
+  }
+  return Effect.succeed(built);
+}
+
+export function buildCopyUndoUpdateSteps(
+  deps: CopyStepDependencies,
+  input: BuildCopyUndoUpdateStepsInput,
+): Effect.Effect<ReadonlyArray<Executor.SkillOperationStep>, SkillOperationExecutorError> {
+  const built: Array<Executor.SkillOperationStep> = [];
+  for (let index = 0; index < input.steps.length; index += 1) {
+    const stepKind = input.steps[index]!;
+    const image = input.stepImages[index]!;
+    if (stepKind === "ensure-git-exclude") {
+      if (input.git.kind !== "owned") {
+        return Effect.fail(toExecutorError("invalid-plan"));
+      }
+      built.push(
+        makeEnsureGitExcludeStep(deps, {
+          environmentId: input.environmentId,
+          witness: input.witness,
+          targetIdentity: input.targetIdentity,
+          leaf: input.leaf,
+          ownedGit: input.git,
+          expectedLeaf: { kind: "owned", identity: input.beforeTree.identity },
+          slotKinds: ["quarantine", "stage"],
+          image,
+        }),
+      );
+      continue;
+    }
+    if (stepKind === "quarantine-copy") {
+      built.push(
+        makeQuarantineCopyStep(deps, {
+          environmentId: input.environmentId,
+          witness: input.witness,
+          targetIdentity: input.targetIdentity,
+          leaf: input.leaf,
+          git: input.git,
+          beforeTree: input.beforeTree,
+          stagedArchive: input.stagedArchive,
+          image,
+        }),
+      );
+      continue;
+    }
+    if (stepKind === "publish-archive") {
+      built.push(
+        makePublishArchiveStep(deps, {
+          environmentId: input.environmentId,
+          witness: input.witness,
+          targetIdentity: input.targetIdentity,
+          leaf: input.leaf,
+          git: input.git,
+          archiveLocator: input.archiveLocator,
+          expectedDescriptorDigest: input.expectedArchiveDescriptorDigest,
+          image,
+          onPublished: input.onPublished,
+        }),
+      );
+      continue;
+    }
+    built.push(
+      makeDiscardQuarantineStep(deps, {
+        witness: input.witness,
+        targetIdentity: input.targetIdentity,
+        leaf: input.leaf,
+        beforeTree: input.beforeTree,
+        image,
+      }),
+    );
+  }
+  return Effect.succeed(built);
+}
+
+export function buildCopyUndoRemoveSteps(
+  deps: CopyStepDependencies,
+  input: BuildCopyUndoRemoveStepsInput,
+): Effect.Effect<ReadonlyArray<Executor.SkillOperationStep>, SkillOperationExecutorError> {
+  const built: Array<Executor.SkillOperationStep> = [];
+  for (let index = 0; index < input.steps.length; index += 1) {
+    const stepKind = input.steps[index]!;
+    const image = input.stepImages[index]!;
+    if (stepKind === "ensure-git-exclude") {
+      if (input.git.kind !== "owned") {
+        return Effect.fail(toExecutorError("invalid-plan"));
+      }
+      built.push(
+        makeEnsureGitExcludeStep(deps, {
+          environmentId: input.environmentId,
+          witness: input.witness,
+          targetIdentity: input.targetIdentity,
+          leaf: input.leaf,
+          ownedGit: input.git,
+          expectedLeaf: { kind: "absent" },
+          slotKinds: ["stage"],
+          image,
+        }),
+      );
+      continue;
+    }
+    built.push(
+      makePublishArchiveStep(deps, {
+        environmentId: input.environmentId,
+        witness: input.witness,
+        targetIdentity: input.targetIdentity,
+        leaf: input.leaf,
+        git: input.git,
+        archiveLocator: input.archiveLocator,
+        expectedDescriptorDigest: input.expectedArchiveDescriptorDigest,
+        image,
+        onPublished: input.onPublished,
       }),
     );
   }
