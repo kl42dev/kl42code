@@ -28,6 +28,7 @@ import {
 import {
   classifySecretStoreLayout,
   probeStateDirectoryStatus,
+  SECRET_STORE_FENCE,
   SECRET_STORE_TRANSITION_DIR,
 } from "./secretStoreLayout.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
@@ -39,6 +40,7 @@ import {
 const lockModuleUrl = new URL("./SecretStoreLock.ts", import.meta.url).href;
 const currentPlatform = HostProcess.Platform.defaultValue();
 const isPosix = currentPlatform === "darwin" || currentPlatform === "linux";
+const sealedMarker = '{"version":1,"phase":"v2","keyId":"01234567-89ab-4cde-8123-456789abcdef"}\n';
 
 it.effect.each(["Effect admission", "service admission"] as const)(
   "takes the first canonical layout lock before publishing the later logical lock in %s",
@@ -106,12 +108,13 @@ it.effect.each(["unsupported_layout", "restore_journal"] as const)(
       NodeFS.writeFileSync(database, "");
       NodeFS.symlinkSync(database, NodePath.join(fixture.stateDir, "statev2.sqlite"));
       if (reason === "unsupported_layout") {
-        NodeFS.writeFileSync(
-          NodePath.join(physical, "secret-store-layout.json"),
-          '{"version":1,"phase":"v2"}',
-        );
-        NodeFS.writeFileSync(NodePath.join(physical, "secrets"), "");
-        NodeFS.mkdirSync(NodePath.join(physical, "secrets-v2"));
+        NodeFS.writeFileSync(NodePath.join(physical, "secret-store-layout.json"), sealedMarker, {
+          mode: 0o600,
+        });
+        NodeFS.writeFileSync(NodePath.join(physical, "secrets"), SECRET_STORE_FENCE, {
+          mode: 0o600,
+        });
+        NodeFS.mkdirSync(NodePath.join(physical, "secrets-v2"), { mode: 0o700 });
       } else {
         NodeFS.writeFileSync(NodePath.join(physical, "environment-restore-journal.json"), "{}");
       }
@@ -619,7 +622,7 @@ it.effect(
 );
 
 it.effect(
-  "classifies legacy, restore journal, layout recovery, V2 unsupported, and unsafe layouts strictly",
+  "classifies legacy, restore journal, layout recovery, sealed, and unsafe layouts strictly",
   () =>
     Effect.gen(function* () {
       const withState = (setup: (stateDir: string, baseDir: string) => void) =>
@@ -652,6 +655,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             '{"version":1,"phase":"legacy"}\n',
+            { mode: 0o600 },
           );
         })).status,
         "legacy",
@@ -664,7 +668,9 @@ it.effect(
             NodePath.join(stateDir, "environment-restore-journal.json"),
             "{not json",
           );
-          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json.next"), "{}");
+          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json.next"), "{}", {
+            mode: 0o600,
+          });
         })).status,
         "restore_journal",
       );
@@ -687,9 +693,11 @@ it.effect(
       // Layout recovery markers and temp/migrate paths.
       assert.equal(
         (yield* withState((stateDir) => {
-          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json.next"), "");
+          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json.next"), "", {
+            mode: 0o600,
+          });
         })).status,
-        "layout_recovery",
+        "legacy_cleanup",
       );
       assert.equal(
         (yield* withState((stateDir) => {
@@ -708,6 +716,7 @@ it.effect(
             NodeFS.writeFileSync(
               NodePath.join(stateDir, "secret-store-layout.json"),
               JSON.stringify({ version: 1, phase }) + "\n",
+              { mode: 0o600 },
             );
           })).status,
           "layout_recovery",
@@ -718,6 +727,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             JSON.stringify({ version: 1, phase: "legacy", cleanupOperationId: "op-1" }) + "\n",
+            { mode: 0o600 },
           );
         })).status,
         "layout_recovery",
@@ -732,33 +742,31 @@ it.effect(
               keyId: "key-1",
               cleanupOperationId: "op-2",
             }) + "\n",
+            { mode: 0o600 },
           );
         })).status,
         "layout_recovery",
       );
 
-      // Coherent settled V2 yields unsupported_layout.
       assert.equal(
         (yield* withState((stateDir) => {
-          NodeFS.writeFileSync(
-            NodePath.join(stateDir, "secret-store-layout.json"),
-            JSON.stringify({ version: 1, phase: "v2", keyId: "key-1" }) + "\n",
-          );
-          NodeFS.writeFileSync(NodePath.join(stateDir, "secrets"), "t3-secret-store-v2\n", {
+          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json"), sealedMarker, {
+            mode: 0o600,
+          });
+          NodeFS.writeFileSync(NodePath.join(stateDir, "secrets"), SECRET_STORE_FENCE, {
             mode: 0o600,
           });
           NodeFS.mkdirSync(NodePath.join(stateDir, "secrets-v2"), { mode: 0o700 });
         })).status,
-        "unsupported_layout",
+        "v2",
       );
 
       // Incoherent V2, extra legacy members, duplicate keys, >4 KiB, invalid UTF-8, trailing data -> unsafe_layout.
       assert.equal(
         (yield* withState((stateDir) => {
-          NodeFS.writeFileSync(
-            NodePath.join(stateDir, "secret-store-layout.json"),
-            JSON.stringify({ version: 1, phase: "v2", keyId: "key-1" }) + "\n",
-          );
+          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json"), sealedMarker, {
+            mode: 0o600,
+          });
           NodeFS.mkdirSync(NodePath.join(stateDir, "secrets"), { mode: 0o700 });
           NodeFS.mkdirSync(NodePath.join(stateDir, "secrets-v2"), { mode: 0o700 });
         })).status,
@@ -769,6 +777,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             JSON.stringify({ version: 1, phase: "legacy", extra: true }) + "\n",
+            { mode: 0o600 },
           );
         })).status,
         "unsafe_layout",
@@ -778,6 +787,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             '{"version":1,"phase":"legacy","phase":"legacy"}\n',
+            { mode: 0o600 },
           );
         })).status,
         "unsafe_layout",
@@ -787,6 +797,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             '{"version":1,"phase":"legacy"} trailing',
+            { mode: 0o600 },
           );
         })).status,
         "unsafe_layout",
@@ -796,6 +807,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             Buffer.from([0x7b, 0xff, 0x7d]),
+            { mode: 0o600 },
           );
         })).status,
         "unsafe_layout",
@@ -805,6 +817,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             '{"version":1,"phase":"legacy"}' + " ".repeat(4097),
+            { mode: 0o600 },
           );
         })).status,
         "unsafe_layout",
@@ -1022,7 +1035,9 @@ it.effect.runIf(isPosix)(
 
       // Symlinked child markers inside the canonical state directory remain unsafe_layout.
       const externalMarker = NodePath.join(fixture.fixtureRoot, "marker.json");
-      NodeFS.writeFileSync(externalMarker, JSON.stringify({ version: 1, phase: "legacy" }));
+      NodeFS.writeFileSync(externalMarker, JSON.stringify({ version: 1, phase: "legacy" }), {
+        mode: 0o600,
+      });
       NodeFS.symlinkSync(
         externalMarker,
         NodePath.join(canonicalTarget, "secret-store-layout.json"),
@@ -1447,6 +1462,7 @@ it.effect(
             NodeFS.writeFileSync(
               NodePath.join(fixture.stateDir, "secret-store-layout.json"),
               bytes,
+              { mode: 0o600 },
             );
             return classifySecretStoreLayout(fixture.stateDir).status;
           }),

@@ -18,23 +18,46 @@ import {
   acquireIsolatedHomeFixture,
   type IsolatedHomeFixture,
 } from "../auth/secretStoreIsolation.testkit.ts";
+import {
+  BOOT_SERVICE_UNIT_FILE,
+  resolveInstalledBootServiceUnitPath,
+} from "../cloud/bootService.ts";
 import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { runSecretsStore } from "./secretsStore.ts";
 
+const linuxUnitPathArgs = [
+  "--user",
+  "--json=short",
+  "get-property",
+  "org.freedesktop.systemd1",
+  "/org/freedesktop/systemd1",
+  "org.freedesktop.systemd1.Manager",
+  "UnitPath",
+] as const;
+
 function fixtureCli(fixture: IsolatedHomeFixture) {
+  const managerUnitDir = `${fixture.xdgConfigHome}/manager/systemd/user`;
   const commands: Array<ReadonlyArray<string>> = [];
   const runner = ProcessRunner.ProcessRunner.of({
     run: ({ command, args }) => {
       commands.push([command, ...args]);
       const mac = command === "launchctl" && args[0] === "print";
       const linux = command === "systemctl" && args[0] === "--user" && args[1] === "is-active";
-      if (!mac && !linux)
+      const unitPath =
+        command === "busctl" &&
+        args.length === linuxUnitPathArgs.length &&
+        linuxUnitPathArgs.every((arg, index) => arg === args[index]);
+      if (!mac && !linux && !unitPath)
         return Effect.die(new Error("An unexpected manager command was requested."));
       return Effect.succeed({
-        stdout: linux ? "inactive" : "",
+        stdout: unitPath
+          ? JSON.stringify({ type: "as", data: [`${managerUnitDir}.control`, managerUnitDir] })
+          : linux
+            ? "inactive"
+            : "",
         stderr: mac ? "Could not find service" : "",
-        code: ChildProcessSpawner.ExitCode(mac ? 113 : 3),
+        code: ChildProcessSpawner.ExitCode(unitPath ? 0 : mac ? 113 : 3),
         timedOut: false,
         stdoutTruncated: false,
         stderrTruncated: false,
@@ -67,7 +90,7 @@ function fixtureCli(fixture: IsolatedHomeFixture) {
         ),
       ),
     );
-  return { run, commands };
+  return { run, commands, runner, managerUnitDir };
 }
 
 const interruptTransition = (
@@ -232,6 +255,24 @@ it.effect.each(["previousBuild", "desktopRollback"] as const)(
       );
       expect(error.message).toContain("recover accepts only --base-dir");
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("reads the Linux manager's UnitPath through the CLI fixture", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-store-unit-path-");
+    const { runner, commands, managerUnitDir } = fixtureCli(fixture);
+    const path = yield* Path.Path;
+    const unitPath = yield* resolveInstalledBootServiceUnitPath({
+      platform: "linux",
+      path,
+      homeDir: fixture.homeDir,
+      uid: 501,
+      env: { XDG_RUNTIME_DIR: fixture.xdgRuntimeDir, XDG_CONFIG_HOME: fixture.xdgConfigHome },
+      runner,
+    });
+    expect(unitPath).toBe(path.join(managerUnitDir, BOOT_SERVICE_UNIT_FILE));
+    expect(commands).toEqual([["busctl", ...linuxUnitPathArgs]]);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("converts and downgrades through the CLI with only read-only fake manager probes", () =>
