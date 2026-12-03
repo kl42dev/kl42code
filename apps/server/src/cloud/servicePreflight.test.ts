@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { Command } from "effect/cli";
+import { ExitCode } from "effect/process/ChildProcessSpawner";
 
 import {
   BUILD_MIGRATION_HEAD,
@@ -143,6 +144,71 @@ it.live("answers both static queries from the real entry without opening the con
 );
 
 it.layer(NodeServices.layer)("service preflight database", (it) => {
+  it.effect.each([undefined, 1, 2] as const)(
+    "passes cleanup to a staged runtime with launcher guard %s only if it supports the flag",
+    (guard) =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-preflight-cleanup-flag-", {
+          createStateDir: true,
+        });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const version = "1.2.3";
+        const databasePath = path.join(fixture.stateDir, "statev2.sqlite");
+        const runtime = pinnedRuntimePaths(path, fixture.baseDir, version, platform);
+        yield* fs.makeDirectory(runtime.versionDir, { recursive: true });
+        yield* fs.writeFileString(runtime.entryPath, "fixture");
+        const reply = (code: number, body: object) => ({
+          code: ExitCode(code),
+          stdout: JSON.stringify(body),
+          stderr: "",
+          timedOut: false,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          stdoutInvalidUtf8: false,
+          stderrInvalidUtf8: false,
+        });
+        const args: Array<ReadonlyArray<string>> = [];
+        yield* runStagedServicePreflight({
+          runner: {
+            run: (input) =>
+              Effect.sync(() => {
+                if (input.args[0] === "secrets-store")
+                  return guard === undefined
+                    ? reply(1, {})
+                    : reply(0, { secretStoreReadVersions: guard === 1 ? [1] : [1, 2] });
+                if (input.args[0] === "__service-launcher")
+                  return reply(0, { secretStoreGuard: guard, executablePath: runtime.entryPath });
+                args.push(input.args);
+                return reply(0, {
+                  status: "ready",
+                  version,
+                  launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+                });
+              }),
+          },
+          runtime,
+          targetVersion: version,
+          databasePath,
+          stateDir: fixture.stateDir,
+          launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+          allowOwnedCleanup: true,
+        });
+        expect(args).toEqual([
+          [
+            "__service-preflight",
+            "--database-path",
+            databasePath,
+            "--launcher-protocol",
+            String(SERVICE_LAUNCHER_PROTOCOL),
+            ...(guard === undefined ? [] : ["--state-dir", fixture.stateDir]),
+            ...(guard === 2 ? ["--allow-owned-cleanup"] : []),
+          ],
+        ]);
+      }),
+  );
+
   it.effect.each(["restore journal", "invalid marker", "linked base", "linked state"] as const)(
     "refuses to lock a home with a %s in service preflight",
     (blocker) =>

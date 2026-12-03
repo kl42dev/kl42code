@@ -247,6 +247,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         "The target runtime could not confirm it supports this T3 home's secret-store layout.",
       );
     }
+    let guardVersion: number | undefined;
     if (capabilities.status === "ready") {
       const guard = yield* run(LAUNCHER_GUARD_ARGS, SERVICE_CAPABILITIES_TIMEOUT_MS);
       const witness = readLauncherGuard(guard);
@@ -255,6 +256,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
           "The target runtime did not answer the capability probe from its own executable.",
         );
       }
+      guardVersion = witness.version;
     }
     const launcherProtocol =
       capabilities.status === "missing"
@@ -266,7 +268,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         stateDir,
         launcherProtocol,
         supportsStateDir: capabilities.status === "ready",
-        allowOwnedCleanup: input.allowOwnedCleanup === true,
+        allowOwnedCleanup: input.allowOwnedCleanup === true && guardVersion === 2,
       }),
       SERVICE_PREFLIGHT_TIMEOUT_MS,
     );

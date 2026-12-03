@@ -7,17 +7,29 @@ import * as NodeUtil from "node:util";
 
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
 import { expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import { Command } from "effect/cli";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { serviceCommand } from "../cli/service.ts";
+import { renderBootServiceUnit } from "../cloud/bootService.ts";
+import { SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
 } from "../serverRuntimeState.ts";
+import { writeServiceState } from "../serviceLauncher.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 
 import { acquireLayoutLock } from "./SecretStoreLock.ts";
@@ -174,6 +186,112 @@ function recordResults(rows: ReadonlyArray<object>) {
       mode: 0o600,
     });
 }
+
+const qualifyHistoricalRestart = Effect.fn("test.qualifyHistoricalRestart")(function* (
+  runtime: Awaited<ReturnType<typeof buildHistoricalSecretStoreRuntime>>,
+  pin: string,
+) {
+  const fixture = yield* acquireIsolatedHomeFixture("t3-vault-historical-restart-", {
+    createStateDir: true,
+  });
+  const version = "0.1.11";
+  const versionDir = NodePath.join(fixture.baseDir, "runtime", "versions", version);
+  const entry = NodePath.join(versionDir, "t3");
+  NodeFS.mkdirSync(versionDir, { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(versionDir, "package.json"), '{"type":"module"}');
+  NodeFS.writeFileSync(NodePath.join(versionDir, ".install-complete"), `${version}\n`);
+  const sourceDir = NodePath.relative(versionDir, NodePath.dirname(runtime.entry));
+  NodeFS.writeFileSync(
+    entry,
+    NodeFS.readFileSync(runtime.entry, "utf8").replace(
+      /(from "|import\(")\.\//g,
+      `$1${sourceDir}/`,
+    ),
+    { mode: 0o700 },
+  );
+  yield* Effect.promise(() =>
+    writeServiceState(NodePath.join(fixture.baseDir, "runtime", "service-state.json"), {
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      activeVersion: version,
+    }),
+  );
+  const unitDir = NodePath.join(fixture.xdgConfigHome, "systemd", "user");
+  const unitPath = NodePath.join(unitDir, "t3code.service");
+  NodeFS.mkdirSync(unitDir, { recursive: true });
+  NodeFS.writeFileSync(
+    unitPath,
+    renderBootServiceUnit({
+      program: [entry, "__service-launcher"],
+      baseDir: fixture.baseDir,
+      logPath: NodePath.join(fixture.stateDir, "logs", "boot-service.log"),
+      unitPath,
+    }),
+  );
+  const preflights: Array<ReadonlyArray<string>> = [];
+  const managerCalls: string[] = [];
+  const spawner = ChildProcessSpawner.make(
+    Effect.fnUntraced(function* (command) {
+      if (!ChildProcess.isStandardCommand(command))
+        return yield* Effect.die("Unexpected pipeline.");
+      const { command: executable, args } = command;
+      let code = 0;
+      let stdout = "";
+      if (executable === entry) {
+        if (args[0] === "__service-preflight") preflights.push(args);
+        const reply = yield* Effect.promise(() => executeHistorical(entry, args, fixture));
+        ({ code, stdout } = reply);
+      } else if (executable === "busctl") {
+        stdout = JSON.stringify({ type: "as", data: [unitDir] });
+      } else if (["systemctl", "loginctl"].includes(executable)) {
+        managerCalls.push(args.join(" "));
+        stdout = executable === "loginctl" ? "yes\n" : "";
+      } else {
+        return yield* Effect.die("Unexpected executable in historical service qualification.");
+      }
+      return ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(123),
+        stdout: Stream.make(Buffer.from(stdout)),
+        stderr: Stream.empty,
+        all: Stream.make(Buffer.from(stdout)),
+        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(code)),
+        isRunning: Effect.succeed(false),
+        kill: () => Effect.void,
+        stdin: Sink.drain,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+        unref: Effect.succeed(Effect.void),
+      });
+    }),
+  );
+  const result = yield* Command.runWith(serviceCommand, { version })([
+    "restart",
+    "--base-dir",
+    fixture.baseDir,
+  ]).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        fixture.hostLayer,
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({ env: historicalRuntimeEnvironment(fixture) }),
+        ),
+        Layer.succeed(HostProcess.Platform, "linux"),
+        Layer.succeed(HostProcess.UserId, 501),
+        Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      ),
+    ),
+    Effect.result,
+  );
+  recordResults([
+    { pin, command: "service restart", result: result._tag, preflights, managerCalls },
+  ]);
+  expect(result._tag, result._tag === "Failure" ? result.failure.message : undefined).toBe(
+    "Success",
+  );
+  expect(preflights).toHaveLength(2);
+  expect(preflights.every((args) => !args.includes("--allow-owned-cleanup"))).toBe(true);
+  expect(managerCalls).toContain("--user stop t3code.service");
+  expect(managerCalls).toContain("--user restart t3code.service");
+});
 
 async function probeHistoricalRuntime(
   entry: string,
@@ -432,6 +550,7 @@ for (const pin of [L3_SECRET_STORE_BASE, INSTALLED_SECRET_STORE_BASE]) {
         createStateDir: true,
       });
       const runtime = yield* Effect.promise(() => buildHistoricalSecretStoreRuntime(build, pin));
+      yield* qualifyHistoricalRestart(runtime, pin);
       const observations = [];
       for (const phase of phaseGroups.flat()) {
         const results = yield* Effect.forEach(
@@ -488,6 +607,8 @@ for (const pin of [L3_SECRET_STORE_BASE, INSTALLED_SECRET_STORE_BASE]) {
       }
       if (pin === L3_SECRET_STORE_BASE) yield* continuity(runtime);
       yield* Console.log(`Qualified ${pin} on ${observations.length} phase/command fixtures.`);
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+    }).pipe(
+      Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer, NetService.layer)),
+    ),
   );
 }
