@@ -32,6 +32,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { expandHomePath } from "../os-jank.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as GitProcess from "../vcs/GitProcess.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
@@ -292,20 +293,24 @@ const listAllProjects = Effect.fn("cli.thread.listAllProjects")(function* (tools
 const listGitCheckouts = Effect.fn("cli.thread.listGitCheckouts")(function* (directory: string) {
   const gitProcess = yield* GitProcess.resolveOrMake;
   const list = (args: ReadonlyArray<string>) =>
-    gitProcess
-      .runRaw({
-        operation: "cli.thread.listGitCheckouts",
-        executionClass: "automatic",
-        checkout: directory,
+    ProcessRunner.runProcessWithSpawn(
+      {
         args: ["worktree", "list", "--porcelain", ...args],
         cwd: directory,
-      })
-      .pipe(
-        Effect.option,
-        Effect.map((result) =>
-          Option.isSome(result) && result.value.code === 0 ? result.value.stdout : undefined,
-        ),
-      );
+      },
+      (options) =>
+        gitProcess.prepare({
+          ...options,
+          operation: "cli.thread.listGitCheckouts",
+          executionClass: "automatic",
+          checkout: directory,
+        }),
+    ).pipe(
+      Effect.option,
+      Effect.map((result) =>
+        Option.isSome(result) && result.value.code === 0 ? result.value.stdout : undefined,
+      ),
+    );
   // Pre-2.36 Git rejects worktree list -z; normalize its line output to NUL records.
   const stdout = (yield* list(["-z"])) ?? (yield* list([]))?.replaceAll("\n", "\0") ?? "";
   return stdout.split("\0\0").flatMap((record) => {

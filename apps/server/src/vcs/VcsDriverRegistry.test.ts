@@ -8,8 +8,7 @@ import * as Path from "effect/Path";
 import { ChildProcessSpawner } from "effect/process";
 import { VcsProcessExitError } from "@t3tools/contracts";
 
-import * as GitProcess from "./GitProcess.ts";
-import type * as VcsProcess from "./VcsProcess.ts";
+import * as VcsProcess from "./VcsProcess.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriverRegistry from "./VcsDriverRegistry.ts";
 
@@ -36,8 +35,8 @@ describe("VcsDriverRegistry", () => {
         }),
       ),
       Layer.provide(
-        Layer.mock(GitProcess.GitProcess)({
-          run: (input) =>
+        Layer.mock(VcsProcess.VcsProcess)({
+          runGit: (input) =>
             Effect.gen(function* () {
               const fs = yield* FileSystem.FileSystem;
               const path = yield* Path.Path;
@@ -139,8 +138,8 @@ describe("VcsDriverRegistry", () => {
         }),
       ),
       Layer.provide(
-        Layer.mock(GitProcess.GitProcess)({
-          run: (input) =>
+        Layer.mock(VcsProcess.VcsProcess)({
+          runGit: (input) =>
             normalizeGitArgs(input.args).join(" ") === DETECT_COMMAND
               ? Effect.succeed(detectOutput)
               : Effect.fail(

@@ -5,7 +5,6 @@ import * as Layer from "effect/Layer";
 
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as GitProcess from "../vcs/GitProcess.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -16,7 +15,6 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const process = yield* VcsProcess.VcsProcess;
-    const gitProcess = yield* GitProcess.resolveOrMake;
     const git = yield* GitVcsDriver.GitVcsDriver;
     const vcsRegistry = yield* VcsDriverRegistry.VcsDriverRegistry;
     const secrets = yield* SecretResolver.SecretResolver;
@@ -42,13 +40,13 @@ export const layer = Layer.effect(
         execute: git.execute,
         executeExplicit: git.executeExplicit,
         runAutomaticProcess: (input) =>
-          gitProcess.run({
+          process.runGit({
             ...input,
             executionClass: "automatic",
             checkout: input.cwd,
           }),
         runExplicitProcess: (input) =>
-          gitProcess.run({
+          process.runGit({
             ...input,
             executionClass: "explicit",
             checkout: input.cwd,

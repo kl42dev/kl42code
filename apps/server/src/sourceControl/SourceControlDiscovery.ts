@@ -12,7 +12,6 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
 import { refreshPathFromLoginShell } from "../os-jank.ts";
-import * as GitProcess from "../vcs/GitProcess.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import {
   detailFromCause,
@@ -76,7 +75,6 @@ export class SourceControlDiscovery extends Context.Service<
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const process = yield* VcsProcess.VcsProcess;
-  const gitProcess = yield* GitProcess.resolveOrMake;
   const sourceControlProviders = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   // Discovery re-reads the login shell so a tool installed since launch
@@ -95,7 +93,7 @@ export const make = Effect.gen(function* () {
 
     const runProbe =
       input.kind === "git"
-        ? gitProcess.run({
+        ? process.runGit({
             operation: "source-control.discovery.probe",
             executionClass: "automatic",
             checkout: config.cwd,
@@ -163,6 +161,4 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(SourceControlDiscovery, make).pipe(
-  Layer.provide(GitProcess.layerDefault),
-);
+export const layer = Layer.effect(SourceControlDiscovery, make);

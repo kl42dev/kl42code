@@ -7,7 +7,7 @@ import type { OrchestrationV2AppThread } from "@t3tools/contracts";
 import { SkillOperationRequestId } from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
 
-import type * as GitProcess from "../vcs/GitProcess.ts";
+import type * as VcsProcess from "../vcs/VcsProcess.ts";
 import {
   isSupportedPosixHost,
   makeSetupHarness,
@@ -30,7 +30,7 @@ describe("skillSetupForward", () => {
     () =>
       Effect.gen(function* () {
         if (!(yield* isSupportedPosixHost)) return;
-        const gitCalls: GitProcess.GitProcessRunInput[] = [];
+        const gitCalls: VcsProcess.VcsProcessInput[] = [];
         const fixture = yield* makeSetupHarness({
           initGit: true,
           inspectGit: (input) => gitCalls.push(input),

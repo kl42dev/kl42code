@@ -12,6 +12,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitProcess from "../vcs/GitProcess.ts";
@@ -42,7 +43,7 @@ export const layer = Layer.effect(
       ? Option.some(gitProcessOption.value)
       : Option.isSome(spawnerOption)
         ? Option.some(
-            yield* GitProcess.make().pipe(
+            yield* GitProcess.make.pipe(
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawnerOption.value),
             ),
           )
@@ -90,21 +91,25 @@ export const layer = Layer.effect(
         onNone: () => ({}),
         onSome: (service) => ({
           resolveGitTopLevel: Effect.fn("ProviderHost.resolveGitTopLevel")(function* (cwd) {
-            return yield* service
-              .runRaw({
-                operation: "ProviderHost.resolveGitTopLevel",
-                executionClass: "automatic",
-                checkout: cwd,
+            return yield* ProcessRunner.runProcessWithSpawn(
+              {
                 args: ["rev-parse", "--show-toplevel"],
                 cwd,
-                resolveExecutable: false,
-              })
-              .pipe(
-                Effect.map((result) =>
-                  result.code === 0 ? result.stdout.trim() || undefined : undefined,
-                ),
-                Effect.orElseSucceed(() => undefined),
-              );
+              },
+              (options) =>
+                service.prepare({
+                  ...options,
+                  operation: "ProviderHost.resolveGitTopLevel",
+                  executionClass: "automatic",
+                  checkout: cwd,
+                  resolveExecutable: false,
+                }),
+            ).pipe(
+              Effect.map((result) =>
+                result.code === 0 ? result.stdout.trim() || undefined : undefined,
+              ),
+              Effect.orElseSucceed(() => undefined),
+            );
           }),
         }),
       }),

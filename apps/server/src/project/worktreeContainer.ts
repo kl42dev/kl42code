@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
+import * as ProcessRunner from "../processRunner.ts";
 import * as GitProcess from "../vcs/GitProcess.ts";
 import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/GitProcess.ts";
 
@@ -55,19 +56,23 @@ export const makeIsWorktreeContainer = Effect.gen(function* () {
     if (!isInside(root.value, gitDir.value)) return false;
 
     const git = (args: ReadonlyArray<string>) =>
-      gitProcess
-        .runRaw({
-          operation: "ProjectService.isWorktreeContainer",
-          executionClass: "automatic",
-          checkout: workspaceRoot,
+      ProcessRunner.runProcessWithSpawn(
+        {
           args: ["-C", workspaceRoot, ...args],
           env,
           timeoutBehavior: "timedOutResult",
-        })
-        .pipe(
-          Effect.map((result) => (result.code === 0 && !result.timedOut ? result.stdout : null)),
-          Effect.orElseSucceed(() => null),
-        );
+        },
+        (options) =>
+          gitProcess.prepare({
+            ...options,
+            operation: "ProjectService.isWorktreeContainer",
+            executionClass: "automatic",
+            checkout: workspaceRoot,
+          }),
+      ).pipe(
+        Effect.map((result) => (result.code === 0 && !result.timedOut ? result.stdout : null)),
+        Effect.orElseSucceed(() => null),
+      );
 
     // Initializing Git in a bare container clears core.bare, so it is refused while still bare.
     const isBare = yield* git(["rev-parse", "--is-bare-repository"]);

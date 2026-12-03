@@ -309,6 +309,90 @@ export const make = Effect.gen(function* () {
     (input: Input) =>
       ensureGit(operation, input.cwd).pipe(Effect.andThen(run(input)));
 
+  const pullCurrentBranchCore = Effect.fn("GitWorkflowService.pullCurrentBranch")(function (
+    cwd: string,
+    explicit: boolean,
+  ) {
+    return ensureGitCommand("GitWorkflowService.pullCurrentBranch", cwd).pipe(
+      Effect.andThen(explicit ? git.pullCurrentBranchExplicit(cwd) : git.pullCurrentBranch(cwd)),
+    );
+  });
+
+  const createWorktreeCore = Effect.fn("GitWorkflowService.createWorktree")(function (
+    input: VcsCreateWorktreeInput,
+    options: GitVcsDriver.CreateWorktreeOptions | undefined,
+    explicit: boolean,
+  ) {
+    return ensureGitCommand("GitWorkflowService.createWorktree", input.cwd).pipe(
+      Effect.andThen(
+        explicit
+          ? gitManager.createWorktreeExplicit(input, options)
+          : gitManager.createWorktree(input, options),
+      ),
+    );
+  });
+
+  const fetchWorktreeBaseCommitCore = Effect.fn("GitWorkflowService.fetchWorktreeBaseCommit")(
+    function (
+      input: Parameters<GitWorkflowService["Service"]["fetchWorktreeBaseCommit"]>[0],
+      explicit: boolean,
+    ) {
+      return ensureGitCommand("GitWorkflowService.fetchWorktreeBaseCommit", input.cwd).pipe(
+        Effect.andThen(
+          explicit
+            ? git.fetchWorktreeBaseCommitExplicit(input)
+            : git.fetchWorktreeBaseCommit(input),
+        ),
+      );
+    },
+  );
+
+  const removeWorktreeCore = Effect.fn("GitWorkflowService.removeWorktree")(function* (
+    input: VcsRemoveWorktreeInput,
+    explicit: boolean,
+  ) {
+    yield* ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd);
+    if (!(yield* isT3CreatedWorktree(input.path, input.cwd))) {
+      return yield* new GitCommandError({
+        operation: "GitWorkflowService.removeWorktree",
+        command: "git worktree remove",
+        cwd: input.cwd,
+        detail: "T3 Code did not create this worktree, so it does not remove it.",
+      });
+    }
+    const nested = yield* nestedWorktrees(input.path, yield* git.listWorktreePaths(input.cwd));
+    if (nested.length > 0) {
+      return yield* new GitCommandError({
+        operation: "GitWorkflowService.removeWorktree",
+        command: "git worktree remove",
+        cwd: input.cwd,
+        detail: `Another worktree is inside this one (${nested[0]}). Remove or move it first.`,
+      });
+    }
+    return yield* explicit ? git.removeWorktreeExplicit(input) : git.removeWorktree(input);
+  });
+
+  const pullCurrentBranch: GitWorkflowService["Service"]["pullCurrentBranch"] = (cwd) =>
+    pullCurrentBranchCore(cwd, false);
+  const pullCurrentBranchExplicit: GitWorkflowService["Service"]["pullCurrentBranchExplicit"] = (
+    cwd,
+  ) => pullCurrentBranchCore(cwd, true);
+  const createWorktree: GitWorkflowService["Service"]["createWorktree"] = (input, options) =>
+    createWorktreeCore(input, options, false);
+  const createWorktreeExplicit: GitWorkflowService["Service"]["createWorktreeExplicit"] = (
+    input,
+    options,
+  ) => createWorktreeCore(input, options, true);
+  const fetchWorktreeBaseCommit: GitWorkflowService["Service"]["fetchWorktreeBaseCommit"] = (
+    input,
+  ) => fetchWorktreeBaseCommitCore(input, false);
+  const fetchWorktreeBaseCommitExplicit: GitWorkflowService["Service"]["fetchWorktreeBaseCommitExplicit"] =
+    (input) => fetchWorktreeBaseCommitCore(input, true);
+  const removeWorktree: GitWorkflowService["Service"]["removeWorktree"] = (input) =>
+    removeWorktreeCore(input, false);
+  const removeWorktreeExplicit: GitWorkflowService["Service"]["removeWorktreeExplicit"] = (input) =>
+    removeWorktreeCore(input, true);
+
   return GitWorkflowService.of({
     repositoryRoot: Effect.fn("GitWorkflowService.repositoryRoot")(function (cwd) {
       return registry.detect({ cwd }).pipe(
@@ -436,18 +520,8 @@ export const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => null),
         );
     }),
-    pullCurrentBranch: Effect.fn("GitWorkflowService.pullCurrentBranch")(function (cwd) {
-      return ensureGitCommand("GitWorkflowService.pullCurrentBranch", cwd).pipe(
-        Effect.andThen(git.pullCurrentBranch(cwd)),
-      );
-    }),
-    pullCurrentBranchExplicit: Effect.fn("GitWorkflowService.pullCurrentBranchExplicit")(
-      function (cwd) {
-        return ensureGitCommand("GitWorkflowService.pullCurrentBranch", cwd).pipe(
-          Effect.andThen(git.pullCurrentBranchExplicit(cwd)),
-        );
-      },
-    ),
+    pullCurrentBranch,
+    pullCurrentBranchExplicit,
     runStackedAction: Effect.fn("GitWorkflowService.runStackedAction")(function (input, options) {
       return ensureGit("GitWorkflowService.runStackedAction", input.cwd).pipe(
         Effect.flatMap((handle) =>
@@ -483,18 +557,8 @@ export const make = Effect.gen(function* () {
         ),
       );
     }),
-    createWorktree: Effect.fn("GitWorkflowService.createWorktree")(function (input, options) {
-      return ensureGitCommand("GitWorkflowService.createWorktree", input.cwd).pipe(
-        Effect.andThen(gitManager.createWorktree(input, options)),
-      );
-    }),
-    createWorktreeExplicit: Effect.fn("GitWorkflowService.createWorktreeExplicit")(
-      function (input, options) {
-        return ensureGitCommand("GitWorkflowService.createWorktree", input.cwd).pipe(
-          Effect.andThen(gitManager.createWorktreeExplicit(input, options)),
-        );
-      },
-    ),
+    createWorktree,
+    createWorktreeExplicit,
     listLocalBranchNames: Effect.fn("GitWorkflowService.listLocalBranchNames")(function (cwd) {
       return ensureGitCommand("GitWorkflowService.listLocalBranchNames", cwd).pipe(
         Effect.andThen(git.listLocalBranchNames(cwd)),
@@ -536,20 +600,8 @@ export const make = Effect.gen(function* () {
         );
       },
     ),
-    fetchWorktreeBaseCommit: Effect.fn("GitWorkflowService.fetchWorktreeBaseCommit")(
-      function (input) {
-        return ensureGitCommand("GitWorkflowService.fetchWorktreeBaseCommit", input.cwd).pipe(
-          Effect.andThen(git.fetchWorktreeBaseCommit(input)),
-        );
-      },
-    ),
-    fetchWorktreeBaseCommitExplicit: Effect.fn(
-      "GitWorkflowService.fetchWorktreeBaseCommitExplicit",
-    )(function (input) {
-      return ensureGitCommand("GitWorkflowService.fetchWorktreeBaseCommit", input.cwd).pipe(
-        Effect.andThen(git.fetchWorktreeBaseCommitExplicit(input)),
-      );
-    }),
+    fetchWorktreeBaseCommit,
+    fetchWorktreeBaseCommitExplicit,
     resolveDefaultBranchName: Effect.fn("GitWorkflowService.resolveDefaultBranchName")(
       function (cwd, remoteName) {
         return ensureGitCommand("GitWorkflowService.resolveDefaultBranchName", cwd).pipe(
@@ -557,50 +609,8 @@ export const make = Effect.gen(function* () {
         );
       },
     ),
-    removeWorktree: Effect.fn("GitWorkflowService.removeWorktree")(function* (input) {
-      yield* ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd);
-      if (!(yield* isT3CreatedWorktree(input.path, input.cwd))) {
-        return yield* new GitCommandError({
-          operation: "GitWorkflowService.removeWorktree",
-          command: "git worktree remove",
-          cwd: input.cwd,
-          detail: "T3 Code did not create this worktree, so it does not remove it.",
-        });
-      }
-      const nested = yield* nestedWorktrees(input.path, yield* git.listWorktreePaths(input.cwd));
-      if (nested.length > 0) {
-        return yield* new GitCommandError({
-          operation: "GitWorkflowService.removeWorktree",
-          command: "git worktree remove",
-          cwd: input.cwd,
-          detail: `Another worktree is inside this one (${nested[0]}). Remove or move it first.`,
-        });
-      }
-      return yield* git.removeWorktree(input);
-    }),
-    removeWorktreeExplicit: Effect.fn("GitWorkflowService.removeWorktreeExplicit")(
-      function* (input) {
-        yield* ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd);
-        if (!(yield* isT3CreatedWorktree(input.path, input.cwd))) {
-          return yield* new GitCommandError({
-            operation: "GitWorkflowService.removeWorktree",
-            command: "git worktree remove",
-            cwd: input.cwd,
-            detail: "T3 Code did not create this worktree, so it does not remove it.",
-          });
-        }
-        const nested = yield* nestedWorktrees(input.path, yield* git.listWorktreePaths(input.cwd));
-        if (nested.length > 0) {
-          return yield* new GitCommandError({
-            operation: "GitWorkflowService.removeWorktree",
-            command: "git worktree remove",
-            cwd: input.cwd,
-            detail: `Another worktree is inside this one (${nested[0]}). Remove or move it first.`,
-          });
-        }
-        return yield* git.removeWorktreeExplicit(input);
-      },
-    ),
+    removeWorktree,
+    removeWorktreeExplicit,
     pruneWorktrees: Effect.fn("GitWorkflowService.pruneWorktrees")(function (input) {
       return ensureGitCommand("GitWorkflowService.pruneWorktrees", input.cwd).pipe(
         Effect.andThen(git.pruneWorktrees(input)),

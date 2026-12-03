@@ -16,7 +16,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
-import * as GitProcess from "../vcs/GitProcess.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as Excludes from "./GitSkillExcludes.ts";
 import {
   SKILL_EXCLUDE_MAX_BYTES,
@@ -158,28 +158,32 @@ const repoFixture = Effect.fn("GitSkillExcludes.testFixture")(function* () {
 
 const baseLayer = Layer.mergeAll(
   NodeServices.layer,
-  GitProcess.layerDefault.pipe(Layer.provide(NodeServices.layer)),
+  VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
 );
 
 const serviceLayer = Excludes.layer.pipe(Layer.provideMerge(baseLayer));
 
 const withVcsSpy = (
   spy: (
-    input: GitProcess.GitProcessRunInput,
-    run: (
-      input: GitProcess.GitProcessRunInput,
-    ) => ReturnType<GitProcess.GitProcess["Service"]["run"]>,
-  ) => ReturnType<GitProcess.GitProcess["Service"]["run"]>,
+    input: VcsProcess.VcsProcessInput,
+    run: (input: VcsProcess.VcsProcessInput) => ReturnType<VcsProcess.VcsProcess["Service"]["run"]>,
+  ) => ReturnType<VcsProcess.VcsProcess["Service"]["run"]>,
 ) =>
   Excludes.layer.pipe(
     Layer.provide(
       Layer.effect(
-        GitProcess.GitProcess,
+        VcsProcess.VcsProcess,
         Effect.gen(function* () {
-          const inner = yield* GitProcess.GitProcess;
-          return GitProcess.GitProcess.of({
-            ...inner,
+          const inner = yield* VcsProcess.VcsProcess;
+          return VcsProcess.VcsProcess.of({
             run: (input) => spy(input, inner.run),
+            runGit: (input) =>
+              spy({ ...input, command: "git" }, (next) =>
+                inner.runGit({
+                  ...input,
+                  ...next,
+                }),
+              ),
           });
         }),
       ),
@@ -1386,7 +1390,7 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         Effect.fail(
           new VcsProcessOutputLimitError({
             operation: input.operation,
-            command: "git",
+            command: input.command,
             cwd: input.cwd,
             argumentCount: input.args.length,
             stream: "stdout",

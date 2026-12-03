@@ -225,9 +225,30 @@ const collectText = Effect.fnUntraced(function* (input: {
   );
 });
 
+export interface PreparedProcessSpawn {
+  readonly command: string;
+  readonly resolvedCommand: string;
+  readonly resolvedArgs: ReadonlyArray<string>;
+  readonly shell: boolean;
+  readonly spawn: () => Effect.Effect<
+    ChildProcessSpawner.ChildProcessHandle,
+    PlatformError.PlatformError,
+    Scope.Scope
+  >;
+}
+
+export type ProcessSpawnPreparer = (options: {
+  readonly args: ReadonlyArray<string>;
+  readonly cwd?: string | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly extendEnv?: boolean | undefined;
+  readonly forceKillAfter: Duration.Input;
+}) => Effect.Effect<PreparedProcessSpawn>;
+
 function finalizeRunProcess<R>(
   effect: Effect.Effect<ProcessRunOutput, ProcessRunError, R | Scope.Scope>,
-  input: ProcessRunInput,
+  input: Omit<ProcessRunInput, "command">,
+  getCommand: () => string,
 ): Effect.Effect<ProcessRunOutput, ProcessRunError, Exclude<R, Scope.Scope>> {
   const timeout = Duration.fromInputUnsafe(input.timeout ?? DEFAULT_TIMEOUT);
   const timeoutBehavior = input.timeoutBehavior ?? "error";
@@ -253,7 +274,7 @@ function finalizeRunProcess<R>(
       }
       return Effect.fail(
         new ProcessTimeoutError({
-          command: input.command,
+          command: getCommand(),
           argumentCount: input.args.length,
           cwd: input.cwd,
           spawnCwd: input.spawnCwd,
@@ -267,10 +288,9 @@ function finalizeRunProcess<R>(
 const commandName = (command: string) => command.replace(/^.*[\\/]/, "");
 
 const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
-  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
-  input: ProcessRunInput,
+  input: Omit<ProcessRunInput, "command">,
+  prepareSpawn: ProcessSpawnPreparer,
 ): Effect.fn.Return<ProcessRunOutput, ProcessRunError, Scope.Scope> {
-  yield* Effect.annotateCurrentSpan("process.command", commandName(input.command));
   const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const outputMode = input.outputMode ?? "error";
   const truncatedMarker = input.truncatedMarker ?? "";
@@ -278,34 +298,33 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
     input.env === undefined && input.extendEnv !== false
       ? {}
       : { env: input.env ?? {}, extendEnv: input.extendEnv ?? true };
-  const spawnCommand = yield* resolveSpawnCommand(input.command, input.args, environment);
+  const executionCwd = input.spawnCwd ?? input.cwd;
+  const prepared = yield* prepareSpawn({
+    args: input.args,
+    ...(executionCwd ? { cwd: executionCwd } : {}),
+    ...environment,
+    forceKillAfter: FORCE_KILL_AFTER,
+  });
+  const command = prepared.command;
+  yield* Effect.annotateCurrentSpan("process.command", commandName(command));
 
   const toSpawnError = (cause: unknown) =>
     new ProcessSpawnError({
-      command: input.command,
+      command,
       argumentCount: input.args.length,
       cwd: input.cwd,
       spawnCwd: input.spawnCwd,
-      resolvedCommand: spawnCommand.command,
-      resolvedArgumentCount: spawnCommand.args.length,
-      shell: spawnCommand.shell,
+      resolvedCommand: prepared.resolvedCommand,
+      resolvedArgumentCount: prepared.resolvedArgs.length,
+      shell: prepared.shell,
       cause,
     });
 
-  const spawn = spawner
-    .spawn(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
-        ...environment,
-        shell: spawnCommand.shell,
-        forceKillAfter: FORCE_KILL_AFTER,
-      }),
-    )
-    .pipe(
-      Effect.mapError(toSpawnError),
-      // Synchronous spawn throws arrive as defects; recover them too so callers see typed spawn failures.
-      Effect.catchDefect((cause) => Effect.fail(toSpawnError(cause))),
-    );
+  const spawn = prepared.spawn().pipe(
+    Effect.mapError(toSpawnError),
+    // Synchronous spawn throws arrive as defects; recover them too so callers see typed spawn failures.
+    Effect.catchDefect((cause) => Effect.fail(toSpawnError(cause))),
+  );
   const child = yield* input.onSpawn === undefined
     ? spawn
     : spawn.pipe(
@@ -322,7 +341,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
           Effect.mapError(
             (cause) =>
               new ProcessStdinError({
-                command: input.command,
+                command,
                 argumentCount: input.args.length,
                 cwd: input.cwd,
                 spawnCwd: input.spawnCwd,
@@ -335,7 +354,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   const [stdout, stderr] = yield* Effect.all(
     [
       collectText({
-        command: input.command,
+        command,
         args: input.args,
         cwd: input.cwd,
         spawnCwd: input.spawnCwd,
@@ -348,7 +367,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
         truncatedMarker,
       }),
       collectText({
-        command: input.command,
+        command,
         args: input.args,
         cwd: input.cwd,
         spawnCwd: input.spawnCwd,
@@ -367,7 +386,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
     Effect.mapError(
       (cause) =>
         new ProcessReadError({
-          command: input.command,
+          command,
           argumentCount: input.args.length,
           cwd: input.cwd,
           spawnCwd: input.spawnCwd,
@@ -389,12 +408,61 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   } satisfies ProcessRunOutput;
 });
 
+/** Runs the ProcessRunner lifecycle using a caller-supplied scoped spawn callback (e.g. GitProcess.prepare). */
+export const runProcessWithSpawn = (
+  input: Omit<ProcessRunInput, "command">,
+  prepareSpawn: ProcessSpawnPreparer,
+): Effect.Effect<ProcessRunOutput, ProcessRunError> =>
+  Effect.suspend(() => {
+    let command = "";
+    const core = runProcessCore(input, (options) =>
+      Effect.tap(prepareSpawn(options), (prepared) =>
+        Effect.sync(() => {
+          command = prepared.command;
+        }),
+      ),
+    );
+    return finalizeRunProcess(core, input, () => command);
+  });
+
 /** @public */
 export const make = Effect.fn("ProcessRunner.make")(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
   const run: ProcessRunner["Service"]["run"] = (input) =>
-    finalizeRunProcess(runProcessCore(spawner, input), input);
+    finalizeRunProcess(
+      runProcessCore(input, (options) =>
+        resolveSpawnCommand(
+          input.command,
+          options.args,
+          options.env === undefined && options.extendEnv !== false
+            ? {}
+            : {
+                ...(options.env !== undefined ? { env: options.env } : {}),
+                ...(options.extendEnv !== undefined ? { extendEnv: options.extendEnv } : {}),
+              },
+        ).pipe(
+          Effect.map((spawnCommand): PreparedProcessSpawn => {
+            const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+              ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+              ...(options.env !== undefined ? { env: options.env } : {}),
+              ...(options.extendEnv !== undefined ? { extendEnv: options.extendEnv } : {}),
+              shell: spawnCommand.shell,
+              forceKillAfter: options.forceKillAfter,
+            });
+            return {
+              command: input.command,
+              resolvedCommand: spawnCommand.command,
+              resolvedArgs: spawnCommand.args,
+              shell: spawnCommand.shell,
+              spawn: () => Effect.suspend(() => spawner.spawn(command)),
+            };
+          }),
+        ),
+      ),
+      input,
+      () => input.command,
+    );
 
   return ProcessRunner.of({
     run,

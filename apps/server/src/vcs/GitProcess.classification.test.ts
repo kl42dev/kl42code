@@ -69,6 +69,14 @@ import * as VcsStatusBroadcaster from "./VcsStatusBroadcaster.ts";
 
 const decodeWorktreeMcpHandoffInput = Schema.decodeEffect(WorktreeMcpHandoffInput);
 
+interface RecordedGitStart {
+  readonly operation: string;
+  readonly executionClass: GitProcess.GitExecutionClass;
+  readonly checkout: string | undefined;
+  readonly args: ReadonlyArray<string>;
+  readonly cwd: string | undefined;
+}
+
 interface RecordedSpanClass {
   readonly spanName: string;
   readonly executionClass: unknown;
@@ -76,15 +84,40 @@ interface RecordedSpanClass {
 }
 
 const makeRecorder = () => {
-  const events: Array<GitProcess.ObservedGitProcessStart> = [];
+  const events: Array<RecordedGitStart> = [];
   const spans: Array<RecordedSpanClass> = [];
-  const observerLayer = Layer.succeed(GitProcess.GitProcessObserver, (event) => {
-    events.push(event);
-  });
-  const gitProcessLayer = GitProcess.layer.pipe(
-    Layer.provideMerge(observerLayer),
-    Layer.provide(NodeServices.layer),
-  );
+  const record = (input: GitProcess.GitProcessSpawnInput) => {
+    events.push({
+      operation: input.operation,
+      executionClass: input.executionClass,
+      checkout: input.checkout,
+      args: input.args,
+      cwd: input.cwd,
+    });
+  };
+  const gitProcessLayer = Layer.effect(
+    GitProcess.GitProcess,
+    Effect.map(GitProcess.make, (inner) =>
+      GitProcess.GitProcess.of({
+        prepare: (input) =>
+          inner.prepare(input).pipe(
+            Effect.map((prepared) => ({
+              ...prepared,
+              spawn: () =>
+                Effect.suspend(() => {
+                  record(input);
+                  return prepared.spawn();
+                }),
+            })),
+          ),
+        spawn: (input) =>
+          Effect.suspend(() => {
+            record(input);
+            return inner.spawn(input);
+          }),
+      }),
+    ),
+  ).pipe(Layer.provide(NodeServices.layer));
   const tracer = Tracer.make({
     span: (options) => {
       const span = new Tracer.NativeSpan(options);
@@ -105,7 +138,6 @@ const makeRecorder = () => {
   return {
     events,
     spans,
-    observerLayer,
     gitProcessLayer,
     tracer,
     clear: () => {
@@ -117,8 +149,8 @@ const makeRecorder = () => {
 
 const runFixtureGit = (cwd: string, args: ReadonlyArray<string>) =>
   Effect.gen(function* () {
-    const gitProcess = yield* GitProcess.GitProcess;
-    const result = yield* gitProcess.run({
+    const vcsProcess = yield* VcsProcess.VcsProcess;
+    const result = yield* vcsProcess.runGit({
       operation: "classification.fixture",
       executionClass: "automatic",
       checkout: cwd,
@@ -160,7 +192,10 @@ const makeGitStackLayer = (
 ) => {
   const nodeLayer = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
   const configLayer = ServerConfig.layerTest(root, { prefix: "t3-git-class-cfg-" });
-  const vcsProcessLayer = VcsProcess.layer.pipe(Layer.provide(nodeLayer));
+  const vcsProcessLayer = VcsProcess.layer.pipe(
+    Layer.provide(gitProcessLayer),
+    Layer.provide(nodeLayer),
+  );
   const driverLayer = GitVcsDriver.layer.pipe(
     Layer.provideMerge(gitProcessLayer),
     Layer.provide(vcsProcessLayer),

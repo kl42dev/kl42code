@@ -1,4 +1,5 @@
 import { projectWorktreesDirectoryRelativePath } from "../projectWorktreesDirectory.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as GitProcess from "../vcs/GitProcess.ts";
 import { makeReadGitEntry, resolveMainCheckout } from "../vcs/mainCheckout.ts";
 import { createPatch } from "diff";
@@ -338,19 +339,23 @@ const make = Effect.gen(function* () {
             'Invalid project worktree location. Use a folder inside the project, such as ".wt", without "~", "..", an absolute path or Git metadata.',
         });
       const git = (args: ReadonlyArray<string>) =>
-        gitProcess
-          .runRaw({
-            operation: "ProjectSetupService.git",
-            executionClass: "automatic",
-            checkout: inventory.root,
+        ProcessRunner.runProcessWithSpawn(
+          {
             args,
             cwd: inventory.root,
-            resolveExecutable: false,
-          })
-          .pipe(
-            Effect.map((result) => (result.code === 0 ? result.stdout : "")),
-            Effect.orElseSucceed(() => ""),
-          );
+          },
+          (options) =>
+            gitProcess.prepare({
+              ...options,
+              operation: "ProjectSetupService.git",
+              executionClass: "automatic",
+              checkout: inventory.root,
+              resolveExecutable: false,
+            }),
+        ).pipe(
+          Effect.map((result) => (result.code === 0 ? result.stdout : "")),
+          Effect.orElseSucceed(() => ""),
+        );
       // Worktree creation reads the main checkout's t3.json, so only that one may set it.
       const [commonDir, topLevel] = (yield* git([
         "rev-parse",

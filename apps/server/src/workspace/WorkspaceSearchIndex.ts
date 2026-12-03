@@ -40,7 +40,7 @@ import {
   type ServerInternalPathGuard,
 } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
-import * as GitProcess from "../vcs/GitProcess.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
 import { nativeRealPath } from "./resolvedPaths.ts";
 
@@ -551,12 +551,12 @@ function mergeSymlinkMatches(
 
 // fff applies .gitignore files only; Git also ignores paths from .git/info/exclude and the global excludes file.
 const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths")(function* (
-  gitProcess: GitProcess.GitProcess["Service"],
+  vcsProcess: VcsProcess.VcsProcess["Service"],
   cwd: string,
   hostIsWindows: boolean,
 ) {
-  const result = yield* gitProcess
-    .run({
+  const result = yield* vcsProcess
+    .runGit({
       operation: "WorkspaceSearchIndex.listGitIgnoredPaths",
       executionClass: "automatic",
       checkout: cwd,
@@ -669,7 +669,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const hostIsWindows = yield* HostProcess.isWindows;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const gitProcess = yield* GitProcess.resolveOrMake;
+  const vcsProcess = yield* VcsProcess.resolveOrMake;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const internalPathGuard = Option.isSome(serverConfig)
     ? yield* makeServerInternalPathGuardForConfig(serverConfig.value)
@@ -749,7 +749,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const loadIgnoredState = Effect.fn("WorkspaceSearchIndex.loadIgnoredState")(function* () {
     const decide = makeIgnoreFileDecider();
     const ignored = new Set<string>();
-    for (const entry of yield* listGitIgnoredPaths(gitProcess, cwd, hostIsWindows)) {
+    for (const entry of yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows)) {
       const relativePath = trimDirectorySeparator(entry);
       if ((yield* decide(relativePath, entry.endsWith("/"))) !== "included") {
         ignored.add(relativePath);
@@ -888,8 +888,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       readonly onlyMatching: boolean;
     },
   ) {
-    return yield* gitProcess
-      .run({
+    return yield* vcsProcess
+      .runGit({
         operation: "WorkspaceSearchIndex.gitGrep",
         executionClass: "automatic",
         checkout: cwd,
@@ -1372,8 +1372,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       repository ? entry.path.slice(repository.length + 1) : entry.path,
     );
     const repositoryCwd = path.join(cwd, repository);
-    const result = yield* gitProcess
-      .run({
+    const result = yield* vcsProcess
+      .runGit({
         operation: "WorkspaceSearchIndex.listGitIgnored",
         executionClass: "automatic",
         checkout: repositoryCwd,
@@ -1391,8 +1391,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     if (result?.exitCode !== 0 || result.stdoutTruncated) {
       // Outside git no rules apply (git exits before reading stdin, so the cause is lost).
       // Any other failure hides the repository's links rather than leaking ones it ignores.
-      const insideRepository = yield* gitProcess
-        .run({
+      const insideRepository = yield* vcsProcess
+        .runGit({
           operation: "WorkspaceSearchIndex.listGitIgnored",
           executionClass: "automatic",
           checkout: repositoryCwd,

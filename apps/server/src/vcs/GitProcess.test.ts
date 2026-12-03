@@ -1,24 +1,24 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, expect, it } from "@effect/vitest";
-import { VcsProcessExitError } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
-import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as ServerConfig from "../config.ts";
+import * as GitManager from "../git/GitManager.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as GitProcess from "./GitProcess.ts";
-
-const encodeExitError = Schema.encodeEffect(Schema.fromJsonString(VcsProcessExitError));
+import * as GitVcsDriver from "./GitVcsDriver.ts";
+import * as VcsDriverRegistry from "./VcsDriverRegistry.ts";
+import * as VcsProcess from "./VcsProcess.ts";
 
 type RawChildCommand = {
   readonly command: string;
@@ -27,6 +27,8 @@ type RawChildCommand = {
     readonly cwd?: string;
     readonly env?: NodeJS.ProcessEnv;
     readonly extendEnv?: boolean;
+    readonly forceKillAfter?: unknown;
+    readonly shell?: boolean;
   };
 };
 
@@ -54,7 +56,27 @@ const makeMockSpawner = (
   f: (command: RawChildCommand) => Effect.Effect<ChildProcessSpawner.ChildProcessHandle>,
 ) => ChildProcessSpawner.make((command) => f(command as unknown as RawChildCommand));
 
-const layerLive = GitProcess.layer.pipe(Layer.provideMerge(NodeServices.layer));
+const makeSpanRecorder = () => {
+  const spans: Array<{
+    readonly name: string;
+    readonly attributes: Record<string, unknown>;
+  }> = [];
+  const tracer = Tracer.make({
+    span(options) {
+      const span = new Tracer.NativeSpan(options);
+      const end = span.end.bind(span);
+      span.end = (endTime, exit) => {
+        spans.push({
+          name: span.name,
+          attributes: Object.fromEntries(span.attributes.entries()),
+        });
+        end(endTime, exit);
+      };
+      return span;
+    },
+  });
+  return { spans, tracer };
+};
 
 describe("GitProcess", () => {
   it.effect("identifies git executable names and rejects non-git binaries", () =>
@@ -72,34 +94,22 @@ describe("GitProcess", () => {
   );
 
   it.effect(
-    "records executionClass, operation, and checkout on spans and notifies GitProcessObserver across spawn, run, and runRaw",
+    "annotates the active span without adding wrapper spans and preserves base span names across VCS and ProcessRunner",
     () =>
       Effect.gen(function* () {
-        const spans: Array<{
-          readonly name: string;
-          readonly attributes: Record<string, unknown>;
-        }> = [];
-        const observed: Array<GitProcess.ObservedGitProcessStart> = [];
-        const tracer = Tracer.make({
-          span(options) {
-            const span = new Tracer.NativeSpan(options);
-            const end = span.end.bind(span);
-            span.end = (endTime, exit) => {
-              spans.push({
-                name: span.name,
-                attributes: Object.fromEntries(span.attributes.entries()),
-              });
-              end(endTime, exit);
-            };
-            return span;
-          },
-        });
+        const { spans, tracer } = makeSpanRecorder();
         const spawner = makeMockSpawner(() => Effect.succeed(makeHandle({ stdout: "ok\n" })));
-        const gitProcess = yield* GitProcess.make().pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        const spawnerLayer = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner);
+        const gitLayer = GitProcess.layer.pipe(Layer.provide(spawnerLayer));
+        const vcsLayer = VcsProcess.layer.pipe(
+          Layer.provide(gitLayer),
+          Layer.provide(spawnerLayer),
         );
 
         yield* Effect.gen(function* () {
+          const gitProcess = yield* GitProcess.GitProcess;
+          const vcsProcess = yield* VcsProcess.VcsProcess;
+
           yield* Effect.scoped(
             gitProcess.spawn({
               operation: "test.spawn.explicit",
@@ -109,331 +119,191 @@ describe("GitProcess", () => {
               cwd: "/repo/a",
               resolveExecutable: false,
             }),
-          );
-          yield* gitProcess.run({
-            operation: "test.run.automatic",
+          ).pipe(Effect.withSpan("caller.spawn"));
+
+          yield* vcsProcess.runGit({
+            operation: "test.vcs.automatic",
             executionClass: "automatic",
             checkout: "/repo/b",
             args: ["status"],
             cwd: "/repo/b",
           });
-          yield* gitProcess.runRaw({
-            operation: "test.runRaw.automatic",
-            executionClass: "automatic",
-            checkout: "/repo/c",
-            args: ["rev-parse", "--show-toplevel"],
-            cwd: "/repo/c",
-            resolveExecutable: false,
-          });
-        }).pipe(
-          Effect.provideService(GitProcess.GitProcessObserver, (event) => {
-            observed.push(event);
-          }),
-          Effect.withTracer(tracer),
-        );
 
-        expect(
-          observed.map((entry) => [entry.operation, entry.executionClass, entry.checkout]),
-        ).toEqual([
-          ["test.spawn.explicit", "explicit", "/repo/a"],
-          ["test.run.automatic", "automatic", "/repo/b"],
-          ["test.runRaw.automatic", "automatic", "/repo/c"],
-        ]);
+          yield* ProcessRunner.runProcessWithSpawn(
+            { args: ["rev-parse", "--show-toplevel"], cwd: "/repo/c" },
+            (options) =>
+              gitProcess.prepare({
+                ...options,
+                operation: "test.raw.automatic",
+                executionClass: "automatic",
+                checkout: "/repo/c",
+                resolveExecutable: false,
+              }),
+          );
+        }).pipe(Effect.provide(Layer.mergeAll(gitLayer, vcsLayer)), Effect.withTracer(tracer));
 
-        const gitSpans = spans.filter((span) => span.name === "GitProcess.spawn");
-        expect(gitSpans.map((span) => span.attributes)).toEqual([
-          {
-            "git.execution_class": "explicit",
-            "git.operation": "test.spawn.explicit",
-            "git.checkout": "/repo/a",
-          },
-          {
-            "git.execution_class": "automatic",
-            "git.operation": "test.run.automatic",
-            "git.checkout": "/repo/b",
-          },
-          {
-            "git.execution_class": "automatic",
-            "git.operation": "test.runRaw.automatic",
-            "git.checkout": "/repo/c",
-          },
-        ]);
-      }),
-  );
+        const spanNames = spans.map((span) => span.name);
+        expect(spanNames).toContain("caller.spawn");
+        expect(spanNames).toContain("VcsProcess.run");
+        expect(spanNames).toContain("VcsProcess.runUnbounded");
+        expect(spanNames).toContain("VcsProcess.spawn");
+        expect(spanNames).toContain("processRunner.runProcessCore");
+        expect(spanNames.some((name) => name.startsWith("GitProcess."))).toBe(false);
 
-  it.effect("explains a locked Git index and allows restore after the lock is released", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const gitProcess = yield* GitProcess.GitProcess;
-      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-git-index-lock-" });
-      const git = (args: readonly string[]) =>
-        gitProcess.run({
-          operation: "test.checkpoint.restore",
-          executionClass: "automatic",
-          cwd,
-          args,
+        const spawnSpan = spans.find((span) => span.name === "caller.spawn");
+        expect(spawnSpan?.attributes).toMatchObject({
+          "git.execution_class": "explicit",
+          "git.operation": "test.spawn.explicit",
+          "git.checkout": "/repo/a",
         });
-      yield* git(["init"]);
-      const file = path.join(cwd, "README.md");
-      yield* fs.writeFileString(file, "before\n");
-      yield* git(["add", "README.md"]);
-      yield* git([
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "-m",
-        "initial",
-      ]);
-      yield* fs.writeFileString(file, "after\n");
-      const lock = path.join(cwd, ".git", "index.lock");
-      yield* fs.writeFileString(lock, "held by another process\n");
-      const restore = ["restore", "--source=HEAD", "--worktree", "--staged", "--", "README.md"];
 
-      const error = yield* Effect.flip(git(restore));
-      expect(error).toBeInstanceOf(VcsProcessExitError);
-      expect(error).toMatchObject({
-        exitCode: 128,
-        failureKind: "command-failed",
-        detail: GitProcess.GIT_INDEX_LOCKED_DETAIL,
-      });
-      expect(error.message).not.toContain("index.lock");
-      expect(yield* fs.readFileString(file)).toBe("after\n");
-
-      yield* fs.remove(lock);
-      yield* git(restore);
-      expect(yield* fs.readFileString(file)).toBe("before\n");
-    }).pipe(Effect.provide(layerLive)),
-  );
-
-  it.effect.each([
-    {
-      stderr: "fatal: Unable to create '/private/repo/index.lock': File exists",
-      retryable: true,
-      detail: GitProcess.GIT_INDEX_LOCKED_DETAIL,
-    },
-    {
-      stderr: "fatal: Unable to create 'C:\\private\\repo\\.git\\index.lock': File exists.",
-      retryable: true,
-      detail: GitProcess.GIT_INDEX_LOCKED_DETAIL,
-    },
-    {
-      stderr: "fatal: Unable to create '/private/repo/.git/config.lock': File exists.",
-      retryable: true,
-    },
-    {
-      stderr: "fatal: Unable to create '/private/repo/index.lock': Permission denied",
-      retryable: false,
-    },
-    { stderr: 'error: open("/private/repo/file"): No such file or directory', retryable: true },
-    {
-      stderr: "fatal: unable to stat '/private/repo/file': No such file or directory",
-      retryable: true,
-    },
-    { stderr: "fatal: index file corrupt", retryable: false },
-  ])(
-    "classifies Git exit retryability and safe detail without retaining stderr: $stderr",
-    ({ stderr, retryable, detail = "Process exited with a non-zero status." }) =>
-      Effect.gen(function* () {
-        const spawner = makeMockSpawner(() => Effect.succeed(makeHandle({ code: 128, stderr })));
-        const gitProcess = yield* GitProcess.make().pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        );
-        const error = yield* Effect.flip(
-          gitProcess.run({
-            operation: "test.process-boundary",
-            executionClass: "automatic",
-            args: ["status", "--short"],
-            cwd: "/workspace",
-          }),
-        );
-        assert.instanceOf(error, VcsProcessExitError);
-        expect(error.retryable === true).toBe(retryable);
-        expect(error.detail).toBe(detail);
-        const encoded = yield* encodeExitError(error);
-        expect(encoded).not.toContain("private");
+        const coreSpans = spans.filter((span) => span.name === "processRunner.runProcessCore");
+        expect(coreSpans).toHaveLength(2);
+        expect(coreSpans[0]?.attributes).toMatchObject({
+          "process.command": "git",
+          "git.execution_class": "automatic",
+          "git.operation": "test.vcs.automatic",
+          "git.checkout": "/repo/b",
+        });
+        expect(coreSpans[1]?.attributes).toMatchObject({
+          "process.command": "git",
+          "git.execution_class": "automatic",
+          "git.operation": "test.raw.automatic",
+          "git.checkout": "/repo/c",
+        });
       }),
   );
 
-  it.effect("reads Git failures in English and retries transient checkpoint failures", () =>
-    Effect.gen(function* () {
-      let attempts = 0;
-      const spawner = makeMockSpawner((command) =>
-        Effect.sync(() => {
-          attempts += 1;
-          return makeHandle({
-            code: attempts % 2 === 0 ? 0 : 128,
-            stderr:
-              attempts % 2 === 0
-                ? ""
-                : command.options.env?.LANGUAGE === "C"
-                  ? "fatal: Unable to create '/private/repo/.git/index.lock': File exists.\n"
-                  : "致命錯誤: 無法建立「/private/repo/.git/index.lock」：File exists。\n",
+  it.effect(
+    "preserves base GitWorkflowService span names on explicit WebSocket routes without an Explicit suffix",
+    () =>
+      Effect.gen(function* () {
+        const { spans, tracer } = makeSpanRecorder();
+        const workflow = yield* GitWorkflowService.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-git-wf-spans-" }),
+              ServerSettings.layerTest(),
+              Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+                resolve: () =>
+                  Effect.succeed({
+                    kind: "git" as const,
+                    repository: {
+                      kind: "git" as const,
+                      rootPath: "/repo",
+                      metadataPath: ".git",
+                    },
+                    driver: {} as never,
+                  } as never),
+              }),
+              Layer.mock(GitVcsDriver.GitVcsDriver)({
+                pullCurrentBranchExplicit: () =>
+                  Effect.succeed({
+                    status: "skipped_up_to_date" as const,
+                    refName: "main",
+                    upstreamRef: "origin/main",
+                  }),
+                fetchWorktreeBaseCommitExplicit: () => Effect.succeed(null),
+                listWorktreePaths: () => Effect.succeed([]),
+                removeWorktreeExplicit: () => Effect.void,
+              }),
+              Layer.mock(GitManager.GitManager)({
+                createWorktreeExplicit: () =>
+                  Effect.succeed({
+                    worktree: { path: "/repo/.wt/a", refName: "t3/a" },
+                  }),
+              }),
+            ).pipe(Layer.provideMerge(NodeServices.layer)),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          yield* workflow.pullCurrentBranchExplicit("/repo");
+          yield* workflow.createWorktreeExplicit({
+            cwd: "/repo",
+            refName: "main",
+            newRefName: "t3/a",
+            path: null,
           });
-        }),
-      );
-      const gitProcess = yield* GitProcess.make().pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
+          yield* workflow.fetchWorktreeBaseCommitExplicit({ cwd: "/repo", refName: "main" });
+          yield* workflow
+            .removeWorktreeExplicit({ cwd: "/repo", path: "/repo/.wt/a" })
+            .pipe(Effect.ignore);
+        }).pipe(Effect.withTracer(tracer));
 
-      const capture = yield* gitProcess
-        .run({
-          operation: GitProcess.CHECKPOINT_CAPTURE_OPERATION,
-          executionClass: "automatic",
-          args: ["add", "--all"],
-          cwd: "/workspace",
-        })
-        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
-      yield* TestClock.adjust("1 second");
-      expect(Exit.isSuccess(yield* Fiber.join(capture))).toBe(true);
-      expect(attempts).toBe(2);
-
-      attempts = 0;
-      const error = yield* Effect.flip(
-        gitProcess.run({
-          operation: "test.process-boundary",
-          executionClass: "automatic",
-          args: ["status", "--short"],
-          cwd: "/workspace",
-        }),
-      );
-      assert.instanceOf(error, VcsProcessExitError);
-      expect(error.detail).toBe(GitProcess.GIT_INDEX_LOCKED_DETAIL);
-    }),
+        const spanNames = spans.map((span) => span.name);
+        expect(spanNames).toContain("GitWorkflowService.pullCurrentBranch");
+        expect(spanNames).toContain("GitWorkflowService.createWorktree");
+        expect(spanNames).toContain("GitWorkflowService.fetchWorktreeBaseCommit");
+        expect(spanNames).toContain("GitWorkflowService.removeWorktree");
+        expect(spanNames.some((name) => name.endsWith("Explicit"))).toBe(false);
+      }),
   );
 
-  it.effect.each([
-    {
-      stderr: "fatal: fsync error on '.git/objects/a5/tmp_obj_Pseg66': Operation not supported",
-      fsyncMethods: ["fsync", "writeout-only"],
-    },
-    {
-      stderr:
-        "fatal: update_ref failed for ref 'refs/t3/checkpoints/x': cannot update ref 'refs/t3/checkpoints/x': couldn't write '/Volumes/share/.git/refs/t3/checkpoints/x.lock'",
-      fsyncMethods: ["fsync", "writeout-only"],
-    },
-    {
-      platform: "linux",
-      stderr: "fatal: fsync error on '.git/objects/a5/tmp_obj_Pseg66': Operation not supported",
-      fsyncMethods: ["fsync"],
-    },
-    {
-      stderr: "fatal: fsync error on '.git/objects/bulk_fsync_Pseg66': Operation not supported",
-      fsyncMethods: ["batch", "writeout-only"],
-    },
-  ] as const)(
-    "falls back to writeout-only only for unsupported flushes on macOS ($fsyncMethods): $stderr",
-    ({ stderr, fsyncMethods, ...scenario }) =>
+  it.effect(
+    "keeps executable-resolution defects outside GitVcsDriverCore's spawn-error mapper",
+    () =>
       Effect.gen(function* () {
-        const seen: Array<ReadonlyArray<string>> = [];
-        const spawner = makeMockSpawner((command) =>
-          Effect.sync(() => {
-            seen.push(command.args);
-            const failed = command.args.includes(`core.fsyncMethod=${fsyncMethods[0]}`);
-            return makeHandle({
-              code: failed ? 128 : 0,
-              stderr: failed ? stderr : "",
-            });
+        const resolverBoom = new Error("synthetic-resolver-defect");
+        const failingGitProcessLayer = Layer.succeed(
+          GitProcess.GitProcess,
+          GitProcess.GitProcess.of({
+            prepare: () => Effect.die(resolverBoom),
+            spawn: () => Effect.die(resolverBoom),
           }),
         );
-        const gitProcess = yield* GitProcess.make().pipe(
-          Effect.provideService(
-            HostProcess.Platform,
-            "platform" in scenario ? scenario.platform : "darwin",
-          ),
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        const driverLayer = GitVcsDriver.layer.pipe(
+          Layer.provide(failingGitProcessLayer),
+          Layer.provide(VcsProcess.layer),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-git-defect-" })),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         );
-        const exit = yield* gitProcess
-          .run({
-            operation: GitProcess.CHECKPOINT_CAPTURE_OPERATION,
-            executionClass: "automatic",
-            cwd: "/workspace",
-            args: [
-              "-c",
-              "core.fsync=objects,reference",
-              "-c",
-              ...(fsyncMethods[0] === "batch" ? ["core.fsyncMethod=fsync", "-c"] : []),
-              `core.fsyncMethod=${fsyncMethods[0]}`,
-              "add",
-            ],
-          })
-          .pipe(Effect.exit);
-        expect(seen).toEqual(
-          fsyncMethods.map((method) => [
-            "-c",
-            "core.fsync=objects,reference",
-            "-c",
-            ...(fsyncMethods[0] === "batch"
-              ? [`core.fsyncMethod=${method === "batch" ? "fsync" : method}`, "-c"]
-              : []),
-            `core.fsyncMethod=${method}`,
-            "add",
-          ]),
-        );
-        expect(Exit.isSuccess(exit)).toBe(fsyncMethods.length === 2);
+
+        const exit = yield* Effect.flatMap(GitVcsDriver.GitVcsDriver, (driver) =>
+          driver.execute({
+            operation: "test.resolverDefect",
+            cwd: process.cwd(),
+            args: ["status"],
+          }),
+        ).pipe(Effect.provide(driverLayer), Effect.exit);
+
+        expect(Exit.isFailure(exit)).toBe(true);
         if (Exit.isFailure(exit)) {
-          expect(Cause.findErrorOption(exit.cause)).toMatchObject({
-            _tag: "Some",
-            value: { _tag: "VcsProcessExitError", exitCode: 128 },
-          });
+          expect(Cause.hasDies(exit.cause)).toBe(true);
         }
       }),
   );
 
-  it.effect("keeps git from opening a folder laid out as a bare repository", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const gitProcess = yield* GitProcess.GitProcess;
-      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-git-bare-" });
-      yield* fileSystem.makeDirectory(path.join(cwd, "objects", "info"), { recursive: true });
-      yield* fileSystem.makeDirectory(path.join(cwd, "refs", "heads"), { recursive: true });
-      yield* fileSystem.writeFileString(path.join(cwd, "HEAD"), "ref: refs/heads/main\n");
-      yield* fileSystem.writeFileString(
-        path.join(cwd, "config"),
-        '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = "echo ran >> fsmonitor-runs; false"\n',
-      );
+  it.effect(
+    "prepare preserves inherited env when no env overlay is passed and keeps forceKillAfter independent of resolveExecutable",
+    () =>
+      Effect.gen(function* () {
+        let seen: RawChildCommand | undefined;
+        const spawner = makeMockSpawner((command) => {
+          seen = command;
+          return Effect.succeed(makeHandle({ stdout: "/repo\n" }));
+        });
+        const gitProcess = yield* GitProcess.make.pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const prepared = yield* gitProcess.prepare({
+          operation: "test.raw",
+          executionClass: "automatic",
+          checkout: "/repo",
+          args: ["rev-parse", "--show-toplevel"],
+          cwd: "/repo",
+          forceKillAfter: "1 second",
+          resolveExecutable: false,
+        });
+        yield* Effect.scoped(prepared.spawn());
 
-      const result = yield* gitProcess.run({
-        operation: "test.bare-repository",
-        executionClass: "automatic",
-        args: ["status"],
-        cwd,
-        allowNonZeroExit: true,
-      });
-
-      expect(result.exitCode).not.toBe(0);
-      expect(yield* fileSystem.exists(path.join(cwd, "fsmonitor-runs"))).toBe(false);
-    }).pipe(Effect.scoped, Effect.provide(layerLive)),
-  );
-
-  it.effect("runRaw preserves inherited env when no env overlay is passed", () =>
-    Effect.gen(function* () {
-      let seen: RawChildCommand | undefined;
-      const spawner = makeMockSpawner((command) => {
-        seen = command;
-        return Effect.succeed(makeHandle({ stdout: "/repo\n" }));
-      });
-      const gitProcess = yield* GitProcess.make().pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
-      const output = yield* gitProcess.runRaw({
-        operation: "test.raw",
-        executionClass: "automatic",
-        checkout: "/repo",
-        args: ["rev-parse", "--show-toplevel"],
-        cwd: "/repo",
-        resolveExecutable: false,
-      });
-      expect(output.stdout).toBe("/repo\n");
-      expect(seen?.command).toBe("git");
-      expect(seen?.args).toEqual(["rev-parse", "--show-toplevel"]);
-      expect(seen?.options.env).toBeUndefined();
-      expect(seen?.options.extendEnv).toBeUndefined();
-      expect(seen?.options.cwd).toBe("/repo");
-    }),
+        expect(seen?.command).toBe("git");
+        expect(seen?.args).toEqual(["rev-parse", "--show-toplevel"]);
+        expect(seen?.options.env).toBeUndefined();
+        expect(seen?.options.extendEnv).toBeUndefined();
+        expect(seen?.options.cwd).toBe("/repo");
+        expect(seen?.options.forceKillAfter).toBe("1 second");
+      }),
   );
 
   it.effect(
@@ -444,15 +314,18 @@ describe("GitProcess", () => {
         const constructed = yield* GitProcess.resolveOrMake.pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         );
-        const fromConstructed = yield* constructed.runRaw({
-          operation: "test.resolveOrMake",
-          executionClass: "automatic",
-          checkout: "/repo",
-          args: ["status"],
-          cwd: "/repo",
-          resolveExecutable: false,
-        });
-        expect(fromConstructed.stdout).toBe("fallback\n");
+        const output = yield* ProcessRunner.runProcessWithSpawn(
+          { args: ["status"], cwd: "/repo" },
+          (options) =>
+            constructed.prepare({
+              ...options,
+              operation: "test.resolveOrMake",
+              executionClass: "automatic",
+              checkout: "/repo",
+              resolveExecutable: false,
+            }),
+        );
+        expect(output.stdout).toBe("fallback\n");
 
         const reused = yield* GitProcess.resolveOrMake.pipe(
           Effect.provideService(GitProcess.GitProcess, constructed),

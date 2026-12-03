@@ -233,6 +233,30 @@ const gitEnv = (platform: NodeJS.Platform): NodeJS.ProcessEnv => ({
   ...explicitBareRepositoryEnv(process.env, platform),
 });
 
+const runGitRaw = (
+  gitProcess: GitProcess.GitProcess["Service"],
+  input: {
+    readonly operation: string;
+    readonly checkout: string;
+    readonly args: ReadonlyArray<string>;
+    readonly env: NodeJS.ProcessEnv;
+  },
+) =>
+  ProcessRunner.runProcessWithSpawn(
+    {
+      args: input.args,
+      env: input.env,
+      timeoutBehavior: "timedOutResult",
+    },
+    (options) =>
+      gitProcess.prepare({
+        ...options,
+        operation: input.operation,
+        executionClass: "automatic",
+        checkout: input.checkout,
+      }),
+  );
+
 const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.resolveCacheKey")(
   function* (cwd: string) {
     const gitProcess = yield* GitProcess.GitProcess;
@@ -249,16 +273,12 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
     if (!isFolder) return null;
 
     // git is always a real executable; cmd shell mode would split spaced paths on re-tokenization.
-    const topLevelResult = yield* gitProcess
-      .runRaw({
-        operation: "RepositoryIdentityResolver.showTopLevel",
-        executionClass: "automatic",
-        checkout: cwd,
-        args: ["-C", cwd, "rev-parse", "--show-toplevel"],
-        env,
-        timeoutBehavior: "timedOutResult",
-      })
-      .pipe(Effect.option);
+    const topLevelResult = yield* runGitRaw(gitProcess, {
+      operation: "RepositoryIdentityResolver.showTopLevel",
+      checkout: cwd,
+      args: ["-C", cwd, "rev-parse", "--show-toplevel"],
+      env,
+    }).pipe(Effect.option);
     if (topLevelResult._tag === "None" || topLevelResult.value.timedOut) {
       return null;
     }
@@ -290,23 +310,19 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
         Effect.orElseSucceed(() => true),
       );
       if (!hasEntry) continue;
-      const bareResult = yield* gitProcess
-        .runRaw({
-          operation: "RepositoryIdentityResolver.checkBareRepository",
-          executionClass: "automatic",
-          checkout: cwd,
-          args: [
-            "-C",
-            cwd,
-            `--git-dir=${gitDir}`,
-            "rev-parse",
-            "--is-bare-repository",
-            "--absolute-git-dir",
-          ],
-          env,
-          timeoutBehavior: "timedOutResult",
-        })
-        .pipe(Effect.option);
+      const bareResult = yield* runGitRaw(gitProcess, {
+        operation: "RepositoryIdentityResolver.checkBareRepository",
+        checkout: cwd,
+        args: [
+          "-C",
+          cwd,
+          `--git-dir=${gitDir}`,
+          "rev-parse",
+          "--is-bare-repository",
+          "--absolute-git-dir",
+        ],
+        env,
+      }).pipe(Effect.option);
       if (bareResult._tag === "None" || bareResult.value.timedOut) return null;
       if (bareResult.value.code !== 0) continue;
 
@@ -333,16 +349,12 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
   const gitProcess = yield* GitProcess.GitProcess;
   const env = gitEnv(yield* HostProcess.Platform);
   const runGit = (args: ReadonlyArray<string>) =>
-    gitProcess
-      .runRaw({
-        operation: "RepositoryIdentityResolver.readRemotes",
-        executionClass: "automatic",
-        checkout: cacheKey.rootPath,
-        args: ["-C", cacheKey.rootPath, ...(cacheKey.isBare ? ["--git-dir=."] : []), ...args],
-        env,
-        timeoutBehavior: "timedOutResult",
-      })
-      .pipe(Effect.option);
+    runGitRaw(gitProcess, {
+      operation: "RepositoryIdentityResolver.readRemotes",
+      checkout: cacheKey.rootPath,
+      args: ["-C", cacheKey.rootPath, ...(cacheKey.isBare ? ["--git-dir=."] : []), ...args],
+      env,
+    }).pipe(Effect.option);
   const [remoteResult, resolvedResult] = yield* Effect.all(
     [runGit(["remote", "-v"]), runGit(["config", "--get-regexp", "^remote\\..*\\.gh-resolved$"])],
     { concurrency: "unbounded" },

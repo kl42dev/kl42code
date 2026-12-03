@@ -12,7 +12,6 @@ import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts
 import type { ProjectionCheckpointContext } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
-import * as GitProcess from "../vcs/GitProcess.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as CheckpointDiffQuery from "./CheckpointDiffQuery.ts";
 import * as CheckpointStore from "./CheckpointStore.ts";
@@ -191,15 +190,12 @@ it.effect.each([false, true])(
   },
 );
 
-const layerGitProcess = GitProcess.layerDefault.pipe(Layer.provide(NodeServices.layer));
 const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(NodeServices.layer));
 const layerStore = CheckpointStore.layer.pipe(
-  Layer.provide(
-    VcsDriverRegistry.layer.pipe(Layer.provide(Layer.merge(layerGitProcess, layerVcsProcess))),
-  ),
+  Layer.provide(VcsDriverRegistry.layer.pipe(Layer.provide(layerVcsProcess))),
   Layer.provide(NodeServices.layer),
 );
-const layerTest = Layer.mergeAll(layerStore, layerGitProcess, layerVcsProcess).pipe(
+const layerTest = Layer.merge(layerStore, layerVcsProcess).pipe(
   Layer.provideMerge(NodeServices.layer),
   Layer.provideMerge(NodeCrypto.layer),
 );
@@ -208,14 +204,13 @@ it.effect("shares the turn and full-thread diff budget across real Git batches",
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const gitProcess = yield* GitProcess.GitProcess;
+    const process = yield* VcsProcess.VcsProcess;
     const store = yield* CheckpointStore.CheckpointStore;
     const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-diff-aggregate-" });
     const git = (args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
-      gitProcess.run({
+      process.runGit({
         operation: "CheckpointDiffQuery.test.git",
         executionClass: "automatic",
-        checkout: cwd,
         cwd,
         args,
         ...(env === undefined ? {} : { env }),

@@ -22,10 +22,10 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
-import * as GitProcess from "../vcs/GitProcess.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
 
-const testLayer = GitProcess.layerDefault.pipe(Layer.provideMerge(NodeServices.layer));
+const testLayer = VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer));
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -48,7 +48,7 @@ it.live("image searches match the image subset of a file search without fetching
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const vcsProcess = yield* GitProcess.GitProcess;
+    const vcsProcess = yield* VcsProcess.VcsProcess;
     const writeFiles = Effect.fn(function* (root: string, relativePaths: ReadonlyArray<string>) {
       for (const relativePath of relativePaths) {
         yield* fileSystem.makeDirectory(path.dirname(path.join(root, relativePath)), {
@@ -60,10 +60,9 @@ it.live("image searches match the image subset of a file search without fetching
     });
 
     const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-image-search-" });
-    yield* vcsProcess.run({
+    yield* vcsProcess.runGit({
       operation: "test.gitInit",
       executionClass: "automatic",
-      checkout: cwd,
       args: ["init"],
       cwd,
     });
@@ -150,11 +149,10 @@ it.effect("fetches past a first page of Git-ignored results", () =>
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-search-ignored-" });
-      const vcsProcess = yield* GitProcess.GitProcess;
-      yield* vcsProcess.run({
+      const vcsProcess = yield* VcsProcess.VcsProcess;
+      yield* vcsProcess.runGit({
         operation: "test.gitInit",
         executionClass: "automatic",
-        checkout: cwd,
         args: ["init"],
         cwd,
       });
@@ -315,12 +313,11 @@ it.live("answers content searches with git grep while a slow content index build
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const vcsProcess = yield* GitProcess.GitProcess;
+    const vcsProcess = yield* VcsProcess.VcsProcess;
     const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-content-warmup-" });
-    yield* vcsProcess.run({
+    yield* vcsProcess.runGit({
       operation: "test.gitInit",
       executionClass: "automatic",
-      checkout: cwd,
       args: ["init"],
       cwd,
     });
@@ -438,10 +435,10 @@ it.live("answers content searches with git grep while a slow content index build
     ) =>
       WorkspaceSearchIndex.make(cwd, "content").pipe(
         Effect.provideService(
-          GitProcess.GitProcess,
-          GitProcess.GitProcess.of({
-            ...vcsProcess,
-            run: (input) =>
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: vcsProcess.run,
+            runGit: (input) =>
               input.args.includes(failingArgument)
                 ? Effect.succeed({
                     exitCode: ChildProcessSpawner.ExitCode(output.exitCode),
@@ -450,7 +447,7 @@ it.live("answers content searches with git grep while a slow content index build
                     stdoutTruncated: output.exitCode === 0,
                     stderrTruncated: false,
                   })
-                : vcsProcess.run(input),
+                : vcsProcess.runGit(input),
           }),
         ),
       );
@@ -622,9 +619,9 @@ it.effect("answers from the last symlink scan while a slow rescan runs", () =>
       // Holding git's ignore check open keeps the rescan from finishing.
       const gate = yield* Deferred.make<void>();
       let holdIgnoreChecks = false;
-      const vcsProcess = yield* GitProcess.GitProcess;
+      const vcsProcess = yield* VcsProcess.VcsProcess;
       const searchIndex = yield* WorkspaceSearchIndex.make(cwd).pipe(
-        Effect.provideService(GitProcess.GitProcess, {
+        Effect.provideService(VcsProcess.VcsProcess, {
           ...vcsProcess,
           run: (input) =>
             holdIgnoreChecks && input.operation === "WorkspaceSearchIndex.listGitIgnored"
@@ -777,12 +774,11 @@ it.live("finds Git-ignored files that a root .ignore re-includes", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const vcsProcess = yield* GitProcess.GitProcess;
+    const vcsProcess = yield* VcsProcess.VcsProcess;
     const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-search-reinclude-" });
-    yield* vcsProcess.run({
+    yield* vcsProcess.runGit({
       operation: "test.gitInit",
       executionClass: "automatic",
-      checkout: cwd,
       args: ["init"],
       cwd,
     });
@@ -850,7 +846,7 @@ it.effect(
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const vcsProcess = yield* GitProcess.GitProcess;
+        const vcsProcess = yield* VcsProcess.VcsProcess;
         const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-search-guard-" });
         const configLayer = ServerConfig.layerTest(baseDir, baseDir);
         const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
@@ -912,9 +908,9 @@ it.effect(
 
         const grepCalls: Array<ReadonlyArray<string>> = [];
         fakeSymlinkFinder([]);
-        const recordingVcs = Layer.succeed(GitProcess.GitProcess, {
+        const recordingVcs = Layer.succeed(VcsProcess.VcsProcess, {
           ...vcsProcess,
-          run: (input) => {
+          runGit: (input) => {
             if (input.operation === "WorkspaceSearchIndex.listGitIgnoredPaths") {
               return Effect.succeed({
                 stdout: ".t3/\0",
@@ -934,7 +930,7 @@ it.effect(
                 stderrTruncated: false,
               });
             }
-            return vcsProcess.run(input);
+            return vcsProcess.runGit(input);
           },
         });
 
@@ -982,16 +978,15 @@ it.live(
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const vcsProcess = yield* GitProcess.GitProcess;
+        const vcsProcess = yield* VcsProcess.VcsProcess;
 
         // 1. Real fff index created with gitignored .t3/, then .ignore re-includes !/.t3/ and refresh() runs.
         const repoDir = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "t3-search-reinclude-",
         });
-        yield* vcsProcess.run({
+        yield* vcsProcess.runGit({
           operation: "test.gitInit",
           executionClass: "automatic",
-          checkout: repoDir,
           args: ["init"],
           cwd: repoDir,
         });
@@ -1056,10 +1051,9 @@ it.live(
         const unignoredRepo = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "t3-search-unignored-",
         });
-        yield* vcsProcess.run({
+        yield* vcsProcess.runGit({
           operation: "test.gitInit",
           executionClass: "automatic",
-          checkout: unignoredRepo,
           args: ["init"],
           cwd: unignoredRepo,
         });
@@ -1183,16 +1177,15 @@ it.effect(
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const vcsProcess = yield* GitProcess.GitProcess;
+        const vcsProcess = yield* VcsProcess.VcsProcess;
         const parentDir = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "t3-search-stubbed-guard-",
         });
         const repoDir = path.join(parentDir, "workspace");
         yield* fileSystem.makeDirectory(path.join(repoDir, "src"), { recursive: true });
-        yield* vcsProcess.run({
+        yield* vcsProcess.runGit({
           operation: "test.gitInit",
           executionClass: "automatic",
-          checkout: repoDir,
           args: ["init"],
           cwd: repoDir,
         });
@@ -1314,14 +1307,13 @@ it.effect(
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const realVcsProcess = yield* GitProcess.GitProcess;
+        const realVcsProcess = yield* VcsProcess.VcsProcess;
         const repoDir = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "t3-search-git-grep-err-",
         });
-        yield* realVcsProcess.run({
+        yield* realVcsProcess.runGit({
           operation: "test.gitInit",
           executionClass: "automatic",
-          checkout: repoDir,
           args: ["init"],
           cwd: repoDir,
         });
@@ -1330,12 +1322,12 @@ it.effect(
 
         let mode: "exit-2" | "timeout" | "not-a-repo" = "exit-2";
         const stubVcsLayer = Layer.succeed(
-          GitProcess.GitProcess,
-          GitProcess.GitProcess.of({
-            ...realVcsProcess,
-            run: (input) => {
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: realVcsProcess.run,
+            runGit: (input) => {
               if (input.operation !== "WorkspaceSearchIndex.gitGrep") {
-                return realVcsProcess.run(input);
+                return realVcsProcess.runGit(input);
               }
               if (mode === "timeout") {
                 return Effect.fail(

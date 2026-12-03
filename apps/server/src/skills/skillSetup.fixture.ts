@@ -30,7 +30,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
-import * as GitProcess from "../vcs/GitProcess.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
 import * as Target from "./SkillMutationTarget.ts";
 import * as Tree from "./SkillMutationTree.ts";
@@ -131,7 +131,7 @@ export type SetupHarnessOptions = {
   readonly workerLaunchUmask027?: boolean;
   readonly platformOverride?: NodeJS.Platform;
   readonly initGit?: boolean;
-  readonly inspectGit?: (input: GitProcess.GitProcessRunInput) => void;
+  readonly inspectGit?: (input: VcsProcess.VcsProcessInput) => void;
   readonly wrapWorker?: (
     base: Worker.SkillMutationWorker["Service"],
   ) => Worker.SkillMutationWorker["Service"];
@@ -174,19 +174,22 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
 
   const vcsLayer =
     options.inspectGit === undefined
-      ? GitProcess.layerDefault
+      ? VcsProcess.layer
       : Layer.effect(
-          GitProcess.GitProcess,
-          Effect.map(GitProcess.GitProcess, (gitProcess) =>
-            GitProcess.GitProcess.of({
-              ...gitProcess,
+          VcsProcess.VcsProcess,
+          Effect.map(VcsProcess.VcsProcess, (vcs) =>
+            VcsProcess.VcsProcess.of({
               run: Effect.fn("skillSetup.fixture.inspectGit")(function* (input) {
                 options.inspectGit?.(input);
-                return yield* gitProcess.run(input);
+                return yield* vcs.run(input);
+              }),
+              runGit: Effect.fn("skillSetup.fixture.inspectGit")(function* (input) {
+                options.inspectGit?.({ ...input, command: "git" });
+                return yield* vcs.runGit(input);
               }),
             }),
           ),
-        ).pipe(Layer.provide(GitProcess.layerDefault));
+        ).pipe(Layer.provide(VcsProcess.layer));
 
   const workerEvents: Array<Worker.SkillMutationWorkerEvent> = [];
   const executable = yield* HostProcess.ExecutablePath;

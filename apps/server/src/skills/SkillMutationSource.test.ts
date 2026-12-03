@@ -31,7 +31,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as Inventory from "../provider/SkillInventory.ts";
-import * as GitProcess from "../vcs/GitProcess.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
 import * as Source from "./SkillMutationSource.ts";
 import * as Target from "./SkillMutationTarget.ts";
@@ -90,7 +90,7 @@ const expectRefusal = Effect.fn(function* (
   assert.strictEqual(result._tag === "Failure" ? result.failure.reason : "accepted", reason);
 });
 
-const fixture = Effect.fn(function* (inspectGit?: (input: GitProcess.GitProcessRunInput) => void) {
+const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessInput) => void) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-c2b1-src-" }));
@@ -144,17 +144,20 @@ const fixture = Effect.fn(function* (inspectGit?: (input: GitProcess.GitProcessR
         Effect.sync(() => (cwd.startsWith(rows.task?.root ?? "\0") ? rows.task : null)),
     }),
     inspectGit === undefined
-      ? GitProcess.layerDefault
+      ? VcsProcess.layer
       : Layer.effect(
-          GitProcess.GitProcess,
-          Effect.map(GitProcess.GitProcess, (gitProcess) =>
-            GitProcess.GitProcess.of({
-              ...gitProcess,
+          VcsProcess.VcsProcess,
+          Effect.map(VcsProcess.VcsProcess, (vcs) =>
+            VcsProcess.VcsProcess.of({
               run: (input) =>
-                Effect.sync(() => inspectGit(input)).pipe(Effect.andThen(gitProcess.run(input))),
+                Effect.sync(() => inspectGit(input)).pipe(Effect.andThen(vcs.run(input))),
+              runGit: (input) =>
+                Effect.sync(() => inspectGit({ ...input, command: "git" })).pipe(
+                  Effect.andThen(vcs.runGit(input)),
+                ),
             }),
           ),
-        ).pipe(Layer.provide(GitProcess.layerDefault)),
+        ).pipe(Layer.provide(VcsProcess.layer)),
   );
   const upperDeps = Layer.mergeAll(
     lowerDeps,
@@ -476,7 +479,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationSource
 
   it.effect("isolates and bounds the Git index process", () =>
     Effect.gen(function* () {
-      const reads: GitProcess.GitProcessRunInput[] = [];
+      const reads: VcsProcess.VcsProcessInput[] = [];
       const fx = yield* fixture((input) => reads.push(input));
       yield* fx.init(fx.repo);
       yield* fx.skill(fx.repo, "alias");

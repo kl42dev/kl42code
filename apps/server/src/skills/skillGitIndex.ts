@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import * as GitProcess from "../vcs/GitProcess.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 
 const EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const EMPTY_TREE_SHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
@@ -55,7 +55,7 @@ function ownershipSkillGitEnv(
 }
 
 function runOwnershipSkillGit(
-  gitProcess: GitProcess.GitProcess["Service"],
+  vcs: VcsProcess.VcsProcess["Service"],
   nullDevice: string,
   git: SkillGitLocation,
   options: {
@@ -66,8 +66,8 @@ function runOwnershipSkillGit(
     readonly maxOutputBytes: number;
   },
 ) {
-  return gitProcess
-    .run({
+  return vcs
+    .runGit({
       operation: options.operation,
       executionClass: "automatic",
       checkout: git.repoRoot,
@@ -86,7 +86,7 @@ export const makeReadSkillGitIndex = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
-  const gitProcess = yield* GitProcess.resolveOrMake;
+  const vcs = yield* VcsProcess.resolveOrMake;
   return Effect.fn("SkillMutationTarget.readGitIndex")(function* (
     git: SkillGitLocation,
     relative: string,
@@ -108,7 +108,7 @@ export const makeReadSkillGitIndex = Effect.gen(function* () {
     const chunks: Array<string> = [];
     let totalBytes = 0;
     for (const pathspecs of queries) {
-      const result = yield* runOwnershipSkillGit(gitProcess, nullDevice, git, {
+      const result = yield* runOwnershipSkillGit(vcs, nullDevice, git, {
         operation: "SkillMutationTarget.readGitIndex",
         args: ["ls-files", "--stage", "-z", "--", ...pathspecs],
         indexFile: index,
@@ -129,7 +129,7 @@ export const makeReadSkillGitIndex = Effect.gen(function* () {
 
 export const makeReadSkillGitHead = Effect.gen(function* () {
   const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
-  const gitProcess = yield* GitProcess.resolveOrMake;
+  const vcs = yield* VcsProcess.resolveOrMake;
   return Effect.fn("SkillMutationTarget.readGitHead")(function* (
     git: SkillGitLocation,
     relative: string,
@@ -137,7 +137,7 @@ export const makeReadSkillGitHead = Effect.gen(function* () {
     const segments = splitValidatedRelativePath(relative);
     if (segments === null) return yield* Effect.fail("unreadable" as const);
     const runIsolated = (args: ReadonlyArray<string>) =>
-      runOwnershipSkillGit(gitProcess, nullDevice, git, {
+      runOwnershipSkillGit(vcs, nullDevice, git, {
         operation: "SkillMutationTarget.readGitHead",
         args,
         allowNonZeroExit: true,
@@ -208,9 +208,9 @@ export const makeReadSkillGitHead = Effect.gen(function* () {
 export const makeReadSkillGitCoreSymlinks = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const nullDevice = platform === "win32" ? "NUL" : "/dev/null";
-  const gitProcess = yield* GitProcess.resolveOrMake;
+  const vcs = yield* VcsProcess.resolveOrMake;
   return Effect.fn("SkillMutationTarget.readGitCoreSymlinks")(function* (git: SkillGitLocation) {
-    const result = yield* runOwnershipSkillGit(gitProcess, nullDevice, git, {
+    const result = yield* runOwnershipSkillGit(vcs, nullDevice, git, {
       operation: "SkillMutationTarget.readGitCoreSymlinks",
       args: ["config", "--local", "--no-includes", "--type=bool", "--get", "core.symlinks"],
       allowNonZeroExit: true,
@@ -284,7 +284,7 @@ function hardenedSkillGitEnv(git: SkillGitLocation, indexFile?: string): NodeJS.
 
 export const makeCheckSkillGitIgnore = Effect.gen(function* () {
   const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
-  const gitProcess = yield* GitProcess.resolveOrMake;
+  const vcs = yield* VcsProcess.resolveOrMake;
   return Effect.fn("GitSkillExcludes.checkIgnore")(function* (
     git: SkillGitLocation,
     paths: ReadonlyArray<string>,
@@ -293,8 +293,8 @@ export const makeCheckSkillGitIgnore = Effect.gen(function* () {
     if (paths.some((item) => item.length === 0 || item.includes("\0"))) {
       return yield* Effect.fail("unreadable" as const);
     }
-    const result = yield* gitProcess
-      .run({
+    const result = yield* vcs
+      .runGit({
         operation: "GitSkillExcludes.checkIgnore",
         executionClass: "automatic",
         checkout: git.repoRoot,
@@ -353,7 +353,7 @@ export const makeListSkillGitTrackedPaths = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
-  const gitProcess = yield* GitProcess.resolveOrMake;
+  const vcs = yield* VcsProcess.resolveOrMake;
   return Effect.fn("GitSkillExcludes.listTrackedPaths")(function* (
     git: SkillGitLocation,
     pathspecs: { readonly globs: ReadonlyArray<string>; readonly literals: ReadonlyArray<string> },
@@ -385,8 +385,8 @@ export const makeListSkillGitTrackedPaths = Effect.gen(function* () {
       args: ReadonlyArray<string>,
       options?: { readonly indexFile?: string; readonly allowNonZeroExit?: boolean },
     ) =>
-      gitProcess
-        .run({
+      vcs
+        .runGit({
           operation: "GitSkillExcludes.listTrackedPaths",
           executionClass: "automatic",
           checkout: git.repoRoot,

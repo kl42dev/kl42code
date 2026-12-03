@@ -817,28 +817,15 @@ const make = Effect.gen(function* () {
         };
         const worktree =
           taskPlan === null
-            ? (yield* (
-                explicit
-                  ? git.createWorktreeExplicit(
-                      {
-                        cwd: project.workspaceRoot,
-                        refName: startRef,
-                        newRefName: branch!,
-                        baseRefName,
-                        path: null,
-                      },
-                      { progress },
-                    )
-                  : git.createWorktree(
-                      {
-                        cwd: project.workspaceRoot,
-                        refName: startRef,
-                        newRefName: branch!,
-                        baseRefName,
-                        path: null,
-                      },
-                      { progress },
-                    )
+            ? (yield* (explicit ? git.createWorktreeExplicit : git.createWorktree)(
+                {
+                  cwd: project.workspaceRoot,
+                  refName: startRef,
+                  newRefName: branch!,
+                  baseRefName,
+                  path: null,
+                },
+                { progress },
               ).pipe(
                 Effect.catchIf(
                   (error) => error.reason === "ref_not_found",
@@ -855,45 +842,24 @@ const make = Effect.gen(function* () {
                 ),
                 Effect.mapError(mapError(input, "provision-worktree", threadId)),
               )).worktree
-            : yield* (
-                explicit
-                  ? taskFolders.createExplicit({
-                      plan: taskPlan,
-                      branch: branch!,
-                      projectStart: { refName: startRef, baseRefName },
-                      baseBranch: input.workspaceStrategy.baseRef,
-                      startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
-                      projectProgress: progress,
-                      onClaimed: (taskFolder, claimedBranch) =>
-                        Effect.sync(() => {
-                          createdTaskFolder = taskFolder.root;
-                          createdWorktreePath = taskFolder.projectPath;
-                          createdBranch = claimedBranch;
-                        }),
-                      onRepository: ({ name, done, total }) =>
-                        setupTracker.stage(threadId, "checkout", {
-                          detail: `${name} (${done} of ${total})`,
-                        }),
-                    })
-                  : taskFolders.create({
-                      plan: taskPlan,
-                      branch: branch!,
-                      projectStart: { refName: startRef, baseRefName },
-                      baseBranch: input.workspaceStrategy.baseRef,
-                      startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
-                      projectProgress: progress,
-                      onClaimed: (taskFolder, claimedBranch) =>
-                        Effect.sync(() => {
-                          createdTaskFolder = taskFolder.root;
-                          createdWorktreePath = taskFolder.projectPath;
-                          createdBranch = claimedBranch;
-                        }),
-                      onRepository: ({ name, done, total }) =>
-                        setupTracker.stage(threadId, "checkout", {
-                          detail: `${name} (${done} of ${total})`,
-                        }),
-                    })
-              ).pipe(
+            : yield* (explicit ? taskFolders.createExplicit : taskFolders.create)({
+                plan: taskPlan,
+                branch: branch!,
+                projectStart: { refName: startRef, baseRefName },
+                baseBranch: input.workspaceStrategy.baseRef,
+                startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
+                projectProgress: progress,
+                onClaimed: (taskFolder, claimedBranch) =>
+                  Effect.sync(() => {
+                    createdTaskFolder = taskFolder.root;
+                    createdWorktreePath = taskFolder.projectPath;
+                    createdBranch = claimedBranch;
+                  }),
+                onRepository: ({ name, done, total }) =>
+                  setupTracker.stage(threadId, "checkout", {
+                    detail: `${name} (${done} of ${total})`,
+                  }),
+              }).pipe(
                 Effect.map((created) => ({
                   path: created.taskFolder.projectPath,
                   refName: created.branch,

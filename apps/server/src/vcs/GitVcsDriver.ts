@@ -52,8 +52,9 @@ import {
 } from "./GitVcsDriverCore.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import * as CheckpointUntrackedBlobs from "./checkpointUntrackedBlobs.ts";
-import * as GitProcess from "./GitProcess.ts";
+import type * as GitProcess from "./GitProcess.ts";
 import * as VcsDriver from "./VcsDriver.ts";
+import * as VcsProcess from "./VcsProcess.ts";
 
 export interface ExecuteGitInput {
   readonly operation: string;
@@ -649,7 +650,7 @@ export const WORK_TREE_PROBE_OPERATION = "GitVcsDriver.probeWorkTree";
 
 const gitCommand = Effect.fn("GitVcsDriver.gitCommand")(
   (
-    process: GitProcess.GitProcess["Service"],
+    process: VcsProcess.VcsProcess["Service"],
     operation: string,
     executionClass: GitProcess.GitExecutionClass,
     cwd: string,
@@ -661,11 +662,11 @@ const gitCommand = Effect.fn("GitVcsDriver.gitCommand")(
       readonly allowNonZeroExit?: boolean;
       readonly timeoutMs?: number;
       readonly maxOutputBytes?: number;
-      readonly outputMode?: GitProcess.GitProcessRunInput["outputMode"];
+      readonly outputMode?: VcsProcess.VcsProcessGitInput["outputMode"];
       readonly appendTruncationMarker?: boolean;
     },
   ) =>
-    process.run({
+    process.runGit({
       operation,
       executionClass,
       checkout: cwd,
@@ -702,7 +703,7 @@ const gitSupportsRemergeDiff = (versionOutput: string): boolean => {
 export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const gitProcess = yield* GitProcess.resolveOrMake;
+  const vcsProcess = yield* VcsProcess.VcsProcess;
   const random = yield* SecureRandom.SecureRandom;
   const hostPlatform = yield* HostProcess.Platform;
   const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
@@ -717,7 +718,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     args: ReadonlyArray<string>,
     maxOutputBytes: number,
   ) {
-    const result = yield* gitCommand(gitProcess, operation, "automatic", cwd, args, {
+    const result = yield* gitCommand(vcsProcess, operation, "automatic", cwd, args, {
       env: { LC_ALL: "C" },
       allowNonZeroExit: true,
       timeoutMs: 5_000,
@@ -755,7 +756,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     ).pipe(Effect.map((stdout) => stdout?.trim() === "true"));
 
   const execute: VcsDriver.VcsDriver["Service"]["execute"] = (input) =>
-    gitCommand(gitProcess, input.operation, "automatic", input.cwd, input.args, {
+    gitCommand(vcsProcess, input.operation, "automatic", input.cwd, input.args, {
       ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
       ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
       ...(input.env !== undefined ? { env: input.env } : {}),
@@ -801,14 +802,14 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     // A newline inside a path breaks the line framing; ask for each path on its own.
     if (lines.length !== 3) {
       const root = yield* gitCommand(
-        gitProcess,
+        vcsProcess,
         "GitVcsDriver.detectRepository",
         "automatic",
         cwd,
         ["rev-parse", "--show-toplevel"],
       );
       const gitCommonDir = yield* gitCommand(
-        gitProcess,
+        vcsProcess,
         "GitVcsDriver.detectRepository",
         "automatic",
         cwd,
@@ -832,7 +833,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
   const listWorkspaceFiles: VcsDriver.VcsDriver["Service"]["listWorkspaceFiles"] = (cwd) =>
     gitCommand(
-      gitProcess,
+      vcsProcess,
       "GitVcsDriver.listWorkspaceFiles",
       "automatic",
       cwd,
@@ -876,7 +877,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const listRemotes: VcsDriver.VcsDriver["Service"]["listRemotes"] = Effect.fn("listRemotes")(
     function* (cwd) {
       const result = yield* gitCommand(
-        gitProcess,
+        vcsProcess,
         "GitVcsDriver.listRemotes",
         "automatic",
         cwd,
@@ -932,7 +933,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
     for (const chunk of chunks) {
       const result = yield* gitCommand(
-        gitProcess,
+        vcsProcess,
         "GitVcsDriver.filterIgnoredPaths",
         "automatic",
         cwd,
@@ -969,7 +970,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   });
 
   const initRepository: VcsDriver.VcsDriver["Service"]["initRepository"] = (input) =>
-    gitCommand(gitProcess, "GitVcsDriver.initRepository", "explicit", input.cwd, ["init"], {
+    gitCommand(vcsProcess, "GitVcsDriver.initRepository", "explicit", input.cwd, ["init"], {
       timeoutMs: 10_000,
       maxOutputBytes: 64 * 1024,
     }).pipe(Effect.asVoid);
@@ -1049,7 +1050,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     cwd: string,
   ) {
     const result = yield* execute({
-      operation: GitProcess.CHECKPOINT_CAPTURE_OPERATION,
+      operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
       cwd,
       args: [
         "rev-parse",
@@ -1083,7 +1084,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     // Separate commands read the paths as before and report a failure the same way.
     const fallbackCommonDir = yield* resolveGitCommonDir(cwd);
     const prefixResult = yield* execute({
-      operation: GitProcess.CHECKPOINT_CAPTURE_OPERATION,
+      operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
       cwd,
       args: ["rev-parse", "--show-prefix"],
     });
@@ -1131,7 +1132,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   // Newest first: the commit each HEAD move landed on, when, and Git's reason for it.
   const readHeadMoves = (cwd: string) =>
     execute({
-      operation: GitProcess.CHECKPOINT_CAPTURE_OPERATION,
+      operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
       cwd,
       args: [
         "-c",
@@ -1215,7 +1216,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     if (indexStat !== null && unflaggedIndexes.get(cwd) === indexStat) return false;
     let flagged = false;
     let recordStart = true;
-    yield* gitProcess.run({
+    yield* vcsProcess.runGit({
       operation: "GitVcsDriver.checkpoints.resolveCleanHead",
       executionClass: "automatic",
       checkout: cwd,
@@ -1246,7 +1247,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
   const checkpoints: VcsDriver.VcsCheckpointOps = {
     captureCheckpoint: Effect.fn("GitVcsDriver.checkpoints.captureCheckpoint")(function* (input) {
-      const operation = GitProcess.CHECKPOINT_CAPTURE_OPERATION;
+      const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
       const canonicalCwd =
         internalPathGuard === undefined
           ? undefined
@@ -1418,7 +1419,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             let record: Uint8Array[] = [];
             const flagged: string[] = [];
             const skipped: string[] = [];
-            yield* gitProcess.run({
+            yield* vcsProcess.runGit({
               operation,
               executionClass: "automatic",
               checkout: input.cwd,
@@ -2049,7 +2050,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
     captureHeadCheckpoint: Effect.fn("GitVcsDriver.checkpoints.captureHeadCheckpoint")(
       function* (input) {
-        const operation = GitProcess.CHECKPOINT_CAPTURE_OPERATION;
+        const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
         // Where HEAD's reflog stood when the folder was seen: the next capture needs the mark to
         // tell a branch switch. Later moves in that same second count only if they end on `head`.
         const seenAt = input.seenAt;
@@ -2176,7 +2177,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             let recordStart = true;
             let keep = false;
             let record: Uint8Array[] = [];
-            yield* gitProcess.run({
+            yield* vcsProcess.runGit({
               operation,
               executionClass: "automatic",
               checkout: input.cwd,
@@ -2627,7 +2628,5 @@ export const make = Effect.gen(function* () {
   return GitVcsDriver.of(git);
 });
 
-export const layerVcs = Layer.effect(VcsDriver.VcsDriver, makeVcsDriver).pipe(
-  Layer.provide(GitProcess.layerDefault),
-);
+export const layerVcs = Layer.effect(VcsDriver.VcsDriver, makeVcsDriver);
 export const layer = Layer.effect(GitVcsDriver, make).pipe(Layer.provide(CheckoutCloner.layer));

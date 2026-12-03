@@ -14,7 +14,7 @@ import { vi } from "vite-plus/test";
 import * as ServerConfig from "../config.ts";
 import { FILESYSTEM_BROWSE_WITH_FILES_LIMIT } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as GitProcess from "../vcs/GitProcess.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 
@@ -26,7 +26,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 const layerTest = Layer.empty.pipe(
   Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
   Layer.provideMerge(WorkspacePaths.layer),
-  Layer.provideMerge(GitProcess.layerDefault),
+  Layer.provideMerge(VcsProcess.layer),
   Layer.provideMerge(
     ServerConfig.ServerConfig.layerTest(process.cwd(), {
       prefix: "t3-workspace-entries-test-",
@@ -62,11 +62,10 @@ function writeTextFile(
 
 const git = (cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
   Effect.gen(function* () {
-    const gitProcess = yield* GitProcess.GitProcess;
-    const result = yield* gitProcess.run({
+    const process = yield* VcsProcess.VcsProcess;
+    const result = yield* process.runGit({
       operation: "WorkspaceEntries.test.git",
       executionClass: "automatic",
-      checkout: cwd,
       cwd,
       args,
       ...(env ? { env } : {}),

@@ -295,15 +295,15 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
 
         yield* git(gitDir, ["init"]);
 
-        const gitProcess = yield* GitProcess.make();
+        const gitProcess = yield* GitProcess.make;
         const runs: Array<ReadonlyArray<string>> = [];
         const resolver = yield* RepositoryIdentityResolver.make().pipe(
           Effect.provideService(GitProcess.GitProcess, {
             ...gitProcess,
-            runRaw: (input) =>
+            prepare: (input) =>
               Effect.suspend(() => {
                 runs.push(input.args);
-                return gitProcess.runRaw(input);
+                return gitProcess.prepare(input);
               }),
           }),
         );

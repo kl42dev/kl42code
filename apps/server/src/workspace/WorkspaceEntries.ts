@@ -33,7 +33,7 @@ import { normalizeSearchQuery } from "@t3tools/shared/searchRanking";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { makeServerInternalPathGuardForDirs } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
-import * as GitProcess from "../vcs/GitProcess.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
 
@@ -164,7 +164,7 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const workspaceSearchIndexes = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
-  const gitProcess = yield* GitProcess.resolveOrMake;
+  const vcsProcess = yield* VcsProcess.resolveOrMake;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const internalPathGuard = Option.isSome(serverConfig)
     ? yield* makeServerInternalPathGuardForDirs({
@@ -377,8 +377,8 @@ export const make = Effect.gen(function* () {
       return [];
     }
     const listWorktrees = (args: ReadonlyArray<string>) =>
-      gitProcess
-        .run({
+      vcsProcess
+        .runGit({
           operation: "WorkspaceEntries.listWorktrees",
           executionClass: "automatic",
           checkout: cwd,
@@ -585,8 +585,8 @@ export const make = Effect.gen(function* () {
         // stdin avoids argument limits; ignore classification is optional without git/repositories.
         const checkIgnore = (paths: ReadonlyArray<string>) => {
           const gitCwd = path.join(normalizedCwd, gitRoot);
-          return gitProcess
-            .run({
+          return vcsProcess
+            .runGit({
               operation: "WorkspaceEntries.list",
               executionClass: "automatic",
               checkout: gitCwd,
@@ -650,8 +650,8 @@ export const make = Effect.gen(function* () {
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
     // `--directory` reports a folder holding nothing but ignored files as one
     // `name/` entry, which is how `node_modules` and build output drop out.
-    const result = yield* gitProcess
-      .run({
+    const result = yield* vcsProcess
+      .runGit({
         operation: "WorkspaceEntries.listIgnoredFiles",
         executionClass: "automatic",
         checkout: normalizedCwd,

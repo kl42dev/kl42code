@@ -1135,24 +1135,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           detail: "Failed to spawn Git process.",
           cause,
         });
-      const child = yield* gitProcess
-        .spawn({
-          operation: commandInput.operation,
-          executionClass,
-          checkout: commandInput.cwd,
-          args: commandInput.args,
-          cwd: commandInput.cwd,
-          env: spawnEnv,
-          // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.
-          forceKillAfter: "1 second",
-          shellFallbackToGit: true,
-          hideConsoleOnWindows: true,
-        })
-        .pipe(
-          Effect.mapError(spawnError),
-          // Synchronous spawn throws (such as E2BIG) arrive as defects.
-          Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
-        );
+      const prepared = yield* gitProcess.prepare({
+        operation: commandInput.operation,
+        executionClass,
+        checkout: commandInput.cwd,
+        args: commandInput.args,
+        cwd: commandInput.cwd,
+        env: spawnEnv,
+        // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.
+        forceKillAfter: "1 second",
+        shellFallbackToGit: true,
+        hideConsoleOnWindows: true,
+      });
+      const child = yield* prepared.spawn().pipe(
+        Effect.mapError(spawnError),
+        // Synchronous spawn throws (such as E2BIG) arrive as defects.
+        Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
+      );
 
       const [stdout, stderr, exitCode] = yield* Effect.all(
         [
