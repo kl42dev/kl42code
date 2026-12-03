@@ -29,6 +29,7 @@ import * as Schema from "effect/Schema";
 
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
+import { foldSkillTreeEntryName } from "../library/librarySkillMaterializationPlan.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { scratchFolderRoot } from "../project/scratchFolderRoot.ts";
@@ -51,6 +52,12 @@ import {
   makeReadSkillGitHead,
   makeReadSkillGitIndex,
 } from "./skillGitIndex.ts";
+import {
+  isSkillTreeNativeError,
+  openSkillTreeNative,
+  type SkillTreeNative,
+} from "./skillTreeNative.ts";
+import { holdDescriptor } from "./skillTreeObservation.ts";
 import { skillLeafKey } from "./skillOperationClaims.ts";
 
 export class SkillMutationTargetError extends Schema.TaggedError<
@@ -79,6 +86,7 @@ export class SkillMutationTargetError extends Schema.TaggedError<
     "changed",
     "unreadable",
   ]),
+  parkReason: Schema.optional(Schema.Literals(["collision", "cross-device", "unsupported"])),
 }) {
   override get message(): string {
     return "The skill mutation target could not be verified.";
@@ -153,6 +161,50 @@ export type ProvedSetupParents = {
   readonly parents: readonly [Directory | null, Directory | null];
   readonly targetIdentity: SkillOperationTargetIdentity;
 };
+
+const PARKED_ROOT = ".agents/skills-off";
+type ParkParentChain = readonly [Directory | null, Directory | null];
+export type ProvedParkParent = {
+  readonly boundary: Directory;
+  readonly parkedRoot: typeof PARKED_ROOT;
+  readonly parkedParents: ParkParentChain;
+  readonly targetIdentity: SkillOperationTargetIdentity;
+  readonly observedAt: string;
+};
+
+type SkillParkLocation = {
+  readonly destination: SkillMutationDestination;
+  readonly originalRoot: RootKind;
+  readonly leaf: string;
+};
+type SkillParkLocator = SkillParkLocation & {
+  readonly boundary: Directory;
+  readonly targetIdentity: SkillOperationTargetIdentity;
+  readonly checkoutSeal: string;
+};
+export type ProvedParkEndpoints = SkillParkLocator & {
+  readonly originalParents: ReadonlyArray<Directory | null>;
+  readonly parkedRoot: typeof PARKED_ROOT;
+  readonly parkedParents: ParkParentChain;
+};
+type ParkDirection = "park" | "restore";
+export type ProvedParkMove = ProvedParkEndpoints & {
+  readonly direction: ParkDirection;
+  readonly sourceIdentity: Identity;
+  readonly sourceDefinition: SourceDefinition;
+  readonly observedAt: string;
+};
+export type SkillParkMoveProofRequest =
+  | {
+      readonly direction: "park";
+      readonly destination: SkillMutationDestination;
+      readonly source: ProvedTarget;
+    }
+  | {
+      readonly direction: ParkDirection;
+      readonly recorded: ProvedParkEndpoints;
+      readonly sourceIdentity: Identity;
+    };
 
 export type SetupClaudeAliasState =
   | { readonly kind: "absent" }
@@ -288,6 +340,25 @@ export class SkillMutationTarget extends Context.Service<
     readonly proveLinkPreflight: (
       proved: ProvedTarget,
     ) => Result.Result<void, SkillMutationTargetError>;
+    readonly proveParkParent: (
+      session: SkillMutationSession,
+      target: SkillMutationDestination,
+    ) => Effect.Effect<ProvedParkParent, SkillMutationTargetError>;
+    readonly proveParkMove: (
+      session: SkillMutationSession,
+      request: SkillParkMoveProofRequest,
+    ) => Effect.Effect<ProvedParkMove, SkillMutationTargetError>;
+    readonly sameParkMove: (
+      preview: ProvedParkMove,
+      current: ProvedParkMove | Result.Result<ProvedParkMove, unknown>,
+    ) => Result.Result<void, SkillMutationTargetError>;
+    readonly proveParkEndpoints: (
+      session: SkillMutationSession,
+      location: SkillParkLocation,
+    ) => Effect.Effect<ProvedParkEndpoints, SkillMutationTargetError>;
+    readonly proveParkEndpointsRecovery: (
+      locator: SkillParkLocator,
+    ) => Effect.Effect<ProvedParkEndpoints, SkillMutationTargetError>;
     readonly proveSetupParents: (
       session: SkillMutationSession,
       destination: SkillMutationDestination,
@@ -344,13 +415,125 @@ const digest = (value: unknown) =>
     .digest("hex");
 const sameIdentity = (a: Identity, b: StatIdentity) => a.dev === b.dev && a.ino === b.ino;
 
-const sameTarget: SkillMutationTarget["Service"]["sameTarget"] = (preview, current) => {
+const sameTarget = <T extends Pick<ProvedTarget, "targetIdentity" | "observedAt">>(
+  preview: T,
+  current: T | Result.Result<T, unknown>,
+): Result.Result<void, SkillMutationTargetError> => {
   const proved = "_tag" in current ? (Result.isSuccess(current) ? current.success : null) : current;
   return proved?.targetIdentity === preview.targetIdentity &&
     proved.observedAt === preview.observedAt
     ? Result.succeed(undefined)
     : Result.fail(refuse("changed"));
 };
+
+const isTargetError = Schema.is(SkillMutationTargetError);
+function refusePark(parkReason: NonNullable<SkillMutationTargetError["parkReason"]>) {
+  return new SkillMutationTargetError({
+    reason: parkReason === "unsupported" ? "target-unavailable" : "changed",
+    parkReason,
+  });
+}
+
+function isSkillParkLeaf(leaf: string) {
+  const key = foldSkillTreeEntryName(leaf);
+  return portableLeaf(leaf) && key !== ".git" && !key.startsWith(".t3-skill-");
+}
+
+function isSkillParkOriginalRoot(
+  destination: SkillMutationDestination["kind"],
+  root: string,
+): root is RootKind {
+  const roots = destination === "environment" ? SOURCE_ROOTS.environment : SOURCE_ROOTS.project;
+  return roots.some((allowed) => root === allowed);
+}
+
+function uniqueParkName(native: SkillTreeNative, fd: number, requested: string) {
+  const key = foldSkillTreeEntryName(requested);
+  let found: string | null = null;
+  for (const name of native.names(fd)) {
+    if (foldSkillTreeEntryName(name) !== key) continue;
+    if (found !== null) throw refusePark("collision");
+    found = name;
+  }
+  return found;
+}
+
+function holdParkDirectory(
+  native: SkillTreeNative,
+  scope: DisposableStack,
+  parent: number,
+  name: string,
+  device: bigint,
+) {
+  const named = native.statAt(parent, name);
+  if (named === null) throw refuse("changed");
+  if (named.kind === "link") throw refuse("symlink");
+  if (named.kind !== "directory") throw refuse("wrong-type");
+  const fd = holdDescriptor(native, native.openDirectory(parent, name), scope);
+  const stat = native.stat(fd);
+  if (stat.dev !== device) throw refusePark("cross-device");
+  if (!sameIdentity(stat, named)) throw refuse("changed");
+  if (native.statAt(fd, ".git") !== null) throw refuse("unowned-repository");
+  return { fd, identity: { dev: stat.dev, ino: stat.ino } };
+}
+
+function holdParkChain(
+  native: SkillTreeNative,
+  scope: DisposableStack,
+  root: number,
+  boundary: Directory,
+  rootKind: RootKind | typeof PARKED_ROOT,
+  expected?: ReadonlyArray<Directory | null>,
+) {
+  const names = rootKind.split("/");
+  if (expected !== undefined && expected.length !== names.length) throw refuse("changed");
+  const parents: Array<Directory | null> = [];
+  const descriptors: number[] = [];
+  let path = boundary.path;
+  let parent = root;
+  let missing: string | null = null;
+  for (const [index, name] of names.entries()) {
+    path += "/" + name;
+    let directory: Directory | null = null;
+    if (missing === null) {
+      const actual = uniqueParkName(native, parent, name);
+      if (actual === null) {
+        if (native.statAt(parent, name) !== null) throw refuse("changed");
+        missing = name;
+      } else {
+        if (actual !== name) throw refusePark("collision");
+        const opened = holdParkDirectory(native, scope, parent, name, boundary.identity.dev);
+        directory = { path, identity: opened.identity };
+        parent = opened.fd;
+        descriptors.push(parent);
+      }
+    }
+    const before = expected?.[index];
+    if (before !== undefined && !sameParkDirectory(before, directory)) throw refuse("changed");
+    parents.push(directory);
+  }
+  return { parents, descriptors, parent, missing };
+}
+
+function sameParkDirectory(left: Directory | null, right: Directory | null) {
+  return left === null || right === null
+    ? left === right
+    : left.path === right.path && sameIdentity(left.identity, right.identity);
+}
+
+function parkPair(parents: ReadonlyArray<Directory | null>): ParkParentChain {
+  return [parents[0]!, parents[1]!];
+}
+
+function parkProofError(error: unknown) {
+  if (isTargetError(error)) return error;
+  if (isSkillTreeNativeError(error)) {
+    if (error.reason === "unsupported" || error.reason === "cross-device")
+      return refusePark(error.reason);
+    if (error.reason === "missing" || error.reason === "changed") return refuse("changed");
+  }
+  return refuse("unreadable");
+}
 
 const proveLinkPreflight: SkillMutationTarget["Service"]["proveLinkPreflight"] = (proved) =>
   proved.projectId !== null && proved.git.kind === "none"
@@ -566,11 +749,7 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const proveParents = Effect.fn("SkillMutationTarget.proveParents")(function* (
-    root: Directory,
-    kind: RootKind,
-    allowMissing: boolean,
-  ) {
+  const protectedStatePath = Effect.fn("SkillMutationTarget.protectedStatePath")(function* () {
     const state = yield* bounded(config.stateDir);
     const statePath =
       state.status === "found"
@@ -579,20 +758,30 @@ const make = Effect.gen(function* () {
           ? state.canonicalLocation
           : null;
     if (statePath === null) return yield* refuse("unreadable");
+    return statePath;
+  });
+  const checkProtected = Effect.fn("SkillMutationTarget.checkProtected")(function* (
+    candidate: string,
+    statePath: string,
+  ) {
     if (
-      isWithinExactRoot(path, root.path, statePath) ||
-      (yield* internalPathGuard.isProtectedPath(root.path))
+      isWithinExactRoot(path, candidate, statePath) ||
+      (yield* internalPathGuard.isProtectedPath(candidate))
     )
       return yield* refuse("protected");
+  });
+  const proveParents = Effect.fn("SkillMutationTarget.proveParents")(function* (
+    root: Directory,
+    kind: RootKind,
+    allowMissing: boolean,
+  ) {
+    const statePath = yield* protectedStatePath();
+    yield* checkProtected(root.path, statePath);
     let requestedParent = root.path;
     const parents: Array<Directory | null> = [];
     for (const component of kind.split("/")) {
       requestedParent = path.join(requestedParent, component);
-      if (
-        isWithinExactRoot(path, requestedParent, statePath) ||
-        (yield* internalPathGuard.isProtectedPath(requestedParent))
-      )
-        return yield* refuse("protected");
+      yield* checkProtected(requestedParent, statePath);
       const observed =
         parents.at(-1) === null
           ? null
@@ -928,6 +1117,257 @@ const make = Effect.gen(function* () {
     yield* rejectPersonalOverlap(owner, NEUTRAL);
     const observed = yield* proveEntry(owner, NEUTRAL, leaf, options?.observeLink);
     return seal(session, destination, owner, NEUTRAL, observed, null);
+  });
+
+  const platform = yield* HostProcess.Platform;
+  const architecture = yield* HostProcess.Architecture;
+  type ParkOwner = Effect.Success<ReturnType<typeof locateOwner>>;
+  const resolveParkOwner = Effect.fn("SkillMutationTarget.resolveParkOwner")(function* (
+    destination: SkillMutationDestination,
+    location?: SkillParkLocation,
+  ) {
+    const owner = yield* locateOwner(destination);
+    // Every project park shares the neutral personal boundary at HOME, even a project-only legacy root.
+    yield* rejectPersonalOverlap(owner, NEUTRAL);
+    if (location !== undefined) {
+      if (!isSkillParkLeaf(location.leaf)) return yield* refuse("invalid-leaf");
+      if (!isSkillParkOriginalRoot(destination.kind, location.originalRoot))
+        return yield* refuse("alternate-parent");
+    }
+    const statePath = yield* protectedStatePath();
+    yield* checkProtected(owner.root.path, statePath);
+    for (const kind of location === undefined
+      ? [PARKED_ROOT]
+      : [PARKED_ROOT, location.originalRoot]) {
+      let candidate = owner.root.path;
+      for (const component of kind.split("/")) {
+        candidate = path.join(candidate, component);
+        yield* checkProtected(candidate, statePath);
+      }
+      if (location !== undefined)
+        yield* checkProtected(path.join(candidate, location.leaf), statePath);
+    }
+    return owner;
+  });
+
+  // Only fixed-chain metadata and immediate sibling names are inspected here. Member reads belong to the child.
+  const atParkBoundary = <A>(
+    owner: ParkOwner,
+    inspect: (native: SkillTreeNative, scope: DisposableStack, root: number) => A,
+  ) =>
+    Effect.try({
+      try: () => {
+        using scope = new DisposableStack();
+        const { native } = scope.use(openSkillTreeNative(platform, architecture));
+        const fd = holdDescriptor(native, native.openRoot(owner.root.path), scope);
+        if (!sameIdentity(native.stat(fd), owner.root.identity)) throw refuse("changed");
+        return inspect(native, scope, fd);
+      },
+      catch: parkProofError,
+    });
+
+  const parkTargetIdentity = (owner: ParkOwner, location?: SkillParkLocation) =>
+    SkillOperationTargetIdentity.make(
+      `skill:park:v1:${digest([
+        owner.scope,
+        owner.projectId,
+        owner.checkoutKey,
+        PARKED_ROOT,
+        location?.originalRoot ?? null,
+        location === undefined ? null : foldSkillTreeEntryName(location.leaf),
+      ])}`,
+    );
+  const checkoutSeal = (owner: ParkOwner) =>
+    digest([
+      owner.scope,
+      owner.projectId,
+      owner.checkoutKey,
+      owner.workspaceRoot,
+      owner.registered,
+      owner.root,
+      owner.git,
+    ]);
+
+  const proveParkParent: SkillMutationTarget["Service"]["proveParkParent"] = Effect.fn(
+    "SkillMutationTarget.proveParkParent",
+  )(function* (session, destination) {
+    yield* requireSkillMutationAuthority(session);
+    const owner = yield* resolveParkOwner(destination);
+    const parkedParents = yield* atParkBoundary(owner, (native, scope, root) =>
+      parkPair(holdParkChain(native, scope, root, owner.root, PARKED_ROOT).parents),
+    );
+    return {
+      boundary: owner.root,
+      parkedRoot: PARKED_ROOT,
+      parkedParents,
+      targetIdentity: parkTargetIdentity(owner),
+      observedAt: digest([
+        session.sessionId,
+        session.authority,
+        [...new Set(session.scopes)].sort(),
+        snapshotKey(destination),
+        checkoutSeal(owner),
+        parkedParents,
+      ]),
+    };
+  });
+
+  const parkEndpoints = (
+    location: SkillParkLocation,
+    owner: ParkOwner,
+    native: SkillTreeNative,
+    scope: DisposableStack,
+    root: number,
+    expected?: ProvedParkEndpoints,
+  ) => {
+    const original = holdParkChain(
+      native,
+      scope,
+      root,
+      owner.root,
+      location.originalRoot,
+      expected?.originalParents,
+    );
+    const parked = holdParkChain(
+      native,
+      scope,
+      root,
+      owner.root,
+      PARKED_ROOT,
+      expected?.parkedParents,
+    );
+    if (
+      location.originalRoot === NEUTRAL &&
+      !sameParkDirectory(original.parents[0]!, parked.parents[0]!)
+    )
+      throw refuse("changed");
+    const proof: ProvedParkEndpoints = {
+      destination: location.destination,
+      originalRoot: location.originalRoot,
+      leaf: location.leaf,
+      boundary: owner.root,
+      parkedRoot: PARKED_ROOT,
+      originalParents: original.parents,
+      parkedParents: parkPair(parked.parents),
+      targetIdentity: parkTargetIdentity(owner, location),
+      checkoutSeal: checkoutSeal(owner),
+    };
+    return { original, parked, proof };
+  };
+  const requireParkLocator = (owner: ParkOwner, locator: SkillParkLocator) => {
+    if (
+      !sameParkDirectory(owner.root, locator.boundary) ||
+      checkoutSeal(owner) !== locator.checkoutSeal ||
+      parkTargetIdentity(owner, locator) !== locator.targetIdentity
+    )
+      throw refuse("changed");
+  };
+
+  const proveParkEndpoints: SkillMutationTarget["Service"]["proveParkEndpoints"] = Effect.fn(
+    "SkillMutationTarget.proveParkEndpoints",
+  )(function* (session, location) {
+    yield* requireSkillMutationAuthority(session);
+    const owner = yield* resolveParkOwner(location.destination, location);
+    return yield* atParkBoundary(
+      owner,
+      (native, scope, root) => parkEndpoints(location, owner, native, scope, root).proof,
+    );
+  });
+  const proveParkEndpointsRecovery: SkillMutationTarget["Service"]["proveParkEndpointsRecovery"] =
+    Effect.fn("SkillMutationTarget.proveParkEndpointsRecovery")(function* (locator) {
+      const owner = yield* resolveParkOwner(locator.destination, locator);
+      return yield* atParkBoundary(owner, (native, scope, root) => {
+        requireParkLocator(owner, locator);
+        return parkEndpoints(locator, owner, native, scope, root).proof;
+      });
+    });
+  const proveParkMove: SkillMutationTarget["Service"]["proveParkMove"] = Effect.fn(
+    "SkillMutationTarget.proveParkMove",
+  )(function* (session, request) {
+    yield* requireSkillMutationAuthority(session);
+    const location: SkillParkLocation =
+      "recorded" in request
+        ? request.recorded
+        : {
+            destination: request.destination,
+            originalRoot: request.source.rootKind,
+            leaf: request.source.leaf,
+          };
+    const owner = yield* resolveParkOwner(location.destination, location);
+    return yield* atParkBoundary(owner, (native, scope, root) => {
+      if ("recorded" in request) requireParkLocator(owner, request.recorded);
+      else if (!sameParkDirectory(owner.root, request.source.boundary)) throw refuse("changed");
+      const { original, parked, proof } = parkEndpoints(
+        location,
+        owner,
+        native,
+        scope,
+        root,
+        "recorded" in request ? request.recorded : undefined,
+      );
+      if (original.missing !== null || parked.missing !== null) throw refuse("parent-missing");
+      const [from, to] = request.direction === "park" ? [original, parked] : [parked, original];
+      const { leaf } = location;
+      if (
+        uniqueParkName(native, to.parent, leaf) !== null ||
+        native.statAt(to.parent, leaf) !== null
+      )
+        throw refusePark("collision");
+      if (uniqueParkName(native, from.parent, leaf) !== leaf) throw refuse("changed");
+      const source = holdParkDirectory(native, scope, from.parent, leaf, owner.root.identity.dev);
+      const name = uniqueParkName(native, source.fd, "SKILL.md");
+      if (name?.toLowerCase() !== "skill.md") throw refuse("changed");
+      const named = native.statAt(source.fd, name);
+      if (named?.kind === "link") throw refuse("symlink");
+      if (named?.kind !== "file" || named.nlink !== 1) throw refuse("wrong-type");
+      const definitionFd = holdDescriptor(native, native.openFile(source.fd, name), scope);
+      const stat = native.stat(definitionFd);
+      if (stat.dev !== owner.root.identity.dev) throw refusePark("cross-device");
+      if (stat.kind !== "file" || stat.nlink !== 1 || !sameIdentity(stat, named))
+        throw refuse("changed");
+      const sourceDefinition = { name, identity: { dev: stat.dev, ino: stat.ino } };
+      if ("source" in request) {
+        const parents = original.parents.filter((parent) => parent !== null);
+        const current = seal(
+          session,
+          location.destination,
+          owner,
+          location.originalRoot,
+          {
+            parents,
+            parent: parents.at(-1)!,
+            leaf,
+            entry: { kind: "present", type: "Directory", identity: source.identity },
+          },
+          sourceDefinition,
+        );
+        if (
+          request.source.sourceDefinition === null ||
+          Result.isFailure(sameTarget(request.source, current))
+        )
+          throw refuse("changed");
+      } else if (!sameIdentity(source.identity, request.sourceIdentity)) throw refuse("changed");
+      return {
+        ...proof,
+        direction: request.direction,
+        sourceIdentity: source.identity,
+        sourceDefinition,
+        observedAt: digest([
+          session.sessionId,
+          session.authority,
+          [...new Set(session.scopes)].sort(),
+          snapshotKey(location.destination),
+          proof.targetIdentity,
+          proof.checkoutSeal,
+          leaf,
+          proof.originalParents,
+          proof.parkedParents,
+          request.direction,
+          source.identity,
+          sourceDefinition,
+        ]),
+      };
+    });
   });
 
   const proveRecordedDestination = Effect.fn("SkillMutationTarget.proveRecordedDestination")(
@@ -1723,6 +2163,11 @@ const make = Effect.gen(function* () {
     });
 
   return SkillMutationTarget.of({
+    proveParkParent,
+    proveParkMove,
+    sameParkMove: sameTarget,
+    proveParkEndpoints,
+    proveParkEndpointsRecovery,
     proveDestination,
     proveOwnedDestination,
     proveDestinationRecovery,

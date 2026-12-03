@@ -28,6 +28,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { resolveSkillPathAncestry } from "../workspace/SkillCheckoutTarget.ts";
 import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import * as Journal from "./SkillOperationJournal.ts";
@@ -583,6 +584,157 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         }),
       );
     }),
+  );
+
+  it.effect("seals Park to the real source, literal inverse, checkout and session", () =>
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.init(fx.repo);
+      const { cwd } = yield* fx.worktree("park-worktree");
+      yield* fx.fs.remove(fx.path.join(cwd, ".agents"), { recursive: true });
+      const folder = fx.path.join(cwd, ".opencode/skills/Straße");
+      const file = fx.path.join(folder, "sKiLl.MD");
+      yield* fx.fs.makeDirectory(folder, { recursive: true });
+      yield* fx.fs.writeFileString(file, "definition");
+      const location = {
+        destination: CHECKOUT,
+        originalRoot: ".opencode/skills",
+        leaf: "Straße",
+      } as const;
+      const stat = yield* fx.fs.stat(file);
+      const root = yield* fx.fs.stat(cwd);
+      const registered = yield* fx.fs.stat(fx.repo);
+      const { ancestry } = yield* resolveSkillPathAncestry(file);
+      yield* fx.use(
+        Effect.gen(function* () {
+          const proofs = yield* Target.SkillMutationTarget;
+          const source = yield* proofs.proveSourceBinding(
+            SESSION,
+            {
+              lexicalPath: file,
+              canonicalPath: file,
+              ancestry: ancestry!,
+              stat: { dev: stat.dev, ino: Option.getOrThrow(stat.ino) },
+              logicalTargetKey: "thread:thread",
+              verifiedCheckout: {
+                resolved: { kind: "worktree" },
+                cwd,
+                identity: { dev: root.dev, ino: Option.getOrThrow(root.ino) },
+                registration: {
+                  projectId: PROJECT,
+                  path: fx.repo,
+                  stat: { dev: registered.dev, ino: Option.getOrThrow(registered.ino) },
+                },
+              },
+            },
+            CHECKOUT,
+          );
+          const request = { direction: "park", destination: CHECKOUT, source } as const;
+          const prove = proofs.proveParkMove(SESSION, request);
+          const parent = yield* proofs.proveParkParent(SESSION, CHECKOUT);
+          assert.deepStrictEqual(parent.parkedParents, [null, null]);
+          const endpoints = yield* proofs.proveParkEndpoints(SESSION, location);
+          assert.deepStrictEqual(endpoints.parkedParents, parent.parkedParents);
+          assert.deepStrictEqual(yield* proofs.proveParkEndpointsRecovery(endpoints), endpoints);
+          yield* expectRefusal(prove, "parent-missing");
+          const off = fx.path.join(cwd, ".agents/skills-off");
+          yield* fx.fs.makeDirectory(off, { recursive: true });
+          const move = yield* prove;
+          assert.strictEqual(move.originalRoot, source.rootKind);
+          assert.deepStrictEqual(move.sourceDefinition, source.sourceDefinition);
+          assert.strictEqual(proofs.sameParkMove(move, yield* prove)._tag, "Success");
+          yield* expectRefusal(
+            proofs.proveParkMove(
+              { ...SESSION, sessionId: AuthSessionId.make("different") },
+              request,
+            ),
+            "changed",
+          );
+          yield* expectRefusal(
+            proofs.proveParkMove(SESSION, { ...request, destination: REGISTERED }),
+            "changed",
+          );
+          yield* fx.fs.makeDirectory(fx.path.join(off, "STRASSE"));
+          assert.strictEqual((yield* Effect.flip(prove)).parkReason, "collision");
+          yield* fx.fs.rename(fx.path.join(off, "STRASSE"), fx.path.join(off, "independent"));
+          yield* fx.fs.rename(folder, fx.path.join(off, location.leaf));
+          const reverse = {
+            direction: "restore",
+            recorded: move,
+            sourceIdentity: move.sourceIdentity,
+          } as const;
+          const restore = yield* proofs.proveParkMove(SESSION, reverse);
+          assert.deepStrictEqual(restore.sourceDefinition, move.sourceDefinition);
+          assert.notStrictEqual(restore.observedAt, move.observedAt);
+          const parkedFile = fx.path.join(off, location.leaf, "sKiLl.MD");
+          yield* fx.fs.writeFileString(parkedFile + ".new", "replacement");
+          yield* fx.fs.rename(parkedFile + ".new", parkedFile);
+          const edited = yield* proofs.proveParkMove(SESSION, reverse);
+          assert.strictEqual(proofs.sameParkMove(restore, edited)._tag, "Failure");
+          yield* fx.fs.rename(fx.path.join(cwd, ".opencode"), fx.path.join(cwd, ".old-opencode"));
+          yield* fx.fs.makeDirectory(fx.path.dirname(folder), { recursive: true });
+          yield* expectRefusal(proofs.proveParkMove(SESSION, reverse), "changed");
+          fx.rows.thread = { ...fx.rows.thread!, worktreePath: null };
+          yield* expectRefusal(proofs.proveParkEndpointsRecovery(move), "changed");
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "restricts Park roots, reserved spellings, nested repositories and personal overlap",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.init(fx.home);
+        const legacy = fx.path.join(fx.home, ".opencode/skills/example");
+        yield* fx.fs.makeDirectory(legacy, { recursive: true });
+        yield* fx.fs.writeFileString(fx.path.join(legacy, "SKILL.md"), "skill");
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            const where = {
+              destination: REGISTERED,
+              originalRoot: ".opencode/skills",
+              leaf: "example",
+            } as const;
+            for (const leaf of [".GiT", ".t3-skill-stage-bad", "../escape", "é".normalize("NFD")]) {
+              yield* expectRefusal(
+                proofs.proveParkEndpoints(SESSION, { ...where, leaf }),
+                "invalid-leaf",
+              );
+            }
+            yield* expectRefusal(
+              proofs.proveParkEndpoints(SESSION, { ...where, destination: ENVIRONMENT }),
+              "alternate-parent",
+            );
+            yield* expectRefusal(
+              proofs.proveParkEndpoints(SESSION, {
+                ...where,
+                originalRoot: ".config/opencode/skills",
+              }),
+              "alternate-parent",
+            );
+            yield* fx.fs.makeDirectory(fx.path.join(fx.repo, ".claude"));
+            yield* fx.fs.symlink("../.agents/skills", fx.path.join(fx.repo, ".claude/skills"));
+            yield* expectRefusal(
+              proofs.proveParkEndpoints(SESSION, { ...where, originalRoot: ".claude/skills" }),
+              "symlink",
+            );
+            yield* fx.fs.makeDirectory(fx.path.join(fx.repo, ".agents/skills-off/.git"), {
+              recursive: true,
+            });
+            yield* expectRefusal(proofs.proveParkParent(SESSION, REGISTERED), "unowned-repository");
+            fx.rows.project = { ...fx.rows.project!, workspaceRoot: fx.home };
+            yield* expectRefusal(proofs.proveParkParent(SESSION, REGISTERED), "alternate-parent");
+            yield* expectRefusal(proofs.proveParkEndpoints(SESSION, where), "alternate-parent");
+            yield* expectRefusal(
+              proofs.proveParkParent({ ...SESSION, authority: "peer-link" }, ENVIRONMENT),
+              "route-forbidden",
+            );
+          }),
+        );
+      }),
   );
 
   it.effect("can observe the literal link without granting rights over it", () =>
