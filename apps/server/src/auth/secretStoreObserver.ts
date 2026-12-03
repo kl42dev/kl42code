@@ -538,11 +538,7 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
     ...(nextInvalid ? { markerTemp: "foreign" as const } : {}),
     ...(key.temp === undefined ? {} : { keyTemp: key.temp }),
     ...(records?.recordTemp === undefined ? {} : { recordTemp: records.recordTemp }),
-    ...(fenceStage === undefined && operationNames.includes(FENCE_STAGE)
-      ? { fenceStage: otherEntry }
-      : stagedFence === undefined
-        ? {}
-        : { fenceStage: stagedFence }),
+    fenceStage: stagedFence ?? (operationNames.includes(FENCE_STAGE) ? otherEntry : absentEntry),
   };
   const finish = (action: RecoveryAction): Observed => ({
     phase,

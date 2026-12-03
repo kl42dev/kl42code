@@ -14,11 +14,13 @@ import { fixtureCli } from "../cli/secretsStore.testkit.ts";
 import { readServiceLayout } from "../cloud/serviceLayoutAdmission.ts";
 import * as ServerConfig from "../config.ts";
 import { holdServerOwnershipLock } from "../serverOwnership.ts";
+import * as SkillTreeNative from "../skills/skillTreeNative.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
 import { StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
+import { reviewImages } from "./secretStoreReviewImages.testkit.ts";
 import {
   finishOwnedSecretStoreCleanup,
   runSecretStoreTransition,
@@ -92,14 +94,22 @@ it.effect.each([
 );
 
 const layoutImages = [
-  // Image, read-only admission, startup, status, recovery.
-  ["legacy", "admitted", "admitted", "legacy", "legacy"],
-  ["sealed", "admitted", "admitted", "v2", "v2"],
-  ["corrupt sealed record", "admitted", "record_corrupt", "record_corrupt", "record_corrupt"],
-  ["owned first marker", "layout_recovery", "admitted", "discard-marker-temp", "legacy"],
+  // Image, read-only admission, launcher, startup, status, recovery.
+  ["legacy", "admitted", "legacy", "admitted", "legacy", "legacy"],
+  ["sealed", "admitted", "v2", "admitted", "v2", "v2"],
+  ["corrupt sealed record", "admitted", "v2", "record_corrupt", "record_corrupt", "record_corrupt"],
+  [
+    "owned first marker",
+    "layout_recovery",
+    "legacy_cleanup",
+    "admitted",
+    "discard-marker-temp",
+    "legacy",
+  ],
   [
     "A: wrong-phase cleanup temp",
     "unexpected_marker_temp",
+    "unsafe_layout",
     "unexpected_marker_temp",
     "unexpected_marker_temp",
     "unexpected_marker_temp",
@@ -107,6 +117,7 @@ const layoutImages = [
   [
     "B: transition root is a file",
     "unexpected_artifact",
+    "unsafe_layout",
     "unexpected_artifact",
     "unexpected_artifact",
     "unexpected_artifact",
@@ -114,6 +125,7 @@ const layoutImages = [
   [
     "C: missing transition root before retirement",
     "missing_image",
+    "unsafe_layout",
     "missing_image",
     "missing_image",
     "missing_image",
@@ -121,17 +133,19 @@ const layoutImages = [
   [
     "D: one-link temp beside a live key",
     "unexpected_key_temp",
+    "unsafe_layout",
     "unexpected_key_temp",
     "unexpected_key_temp",
     "unexpected_key_temp",
   ],
-  ["E: wide key directory on legacy", "admitted", "admitted", "legacy", "legacy"],
-  ["E2: corrupt key on legacy", "admitted", "admitted", "legacy", "legacy"],
-  ["F: group-writable legacy store", "admitted", "admitted", "legacy", "legacy"],
-  ["G: look-alike legacy store", "admitted", "admitted", "legacy", "legacy"],
+  ["E: wide key directory on legacy", "admitted", "legacy", "admitted", "legacy", "legacy"],
+  ["E2: corrupt key on legacy", "admitted", "legacy", "admitted", "legacy", "legacy"],
+  ["F: group-writable legacy store", "admitted", "legacy", "admitted", "legacy", "legacy"],
+  ["G: look-alike legacy store", "admitted", "legacy", "admitted", "legacy", "legacy"],
   [
     "H: wide sealed store",
     "unexpected_layout",
+    "unsafe_layout",
     "unexpected_layout",
     "unexpected_layout",
     "unexpected_layout",
@@ -139,6 +153,7 @@ const layoutImages = [
   [
     "I: wide live fence",
     "unexpected_layout",
+    "unsafe_layout",
     "unexpected_layout",
     "unexpected_layout",
     "unexpected_layout",
@@ -146,6 +161,7 @@ const layoutImages = [
   [
     "J: foreign sealed entry",
     "unexpected_artifact",
+    "unsafe_layout",
     "unexpected_artifact",
     "unexpected_artifact",
     "unexpected_artifact",
@@ -153,6 +169,7 @@ const layoutImages = [
   [
     "K: corrupt record and foreign sealed entry",
     "unexpected_artifact",
+    "unsafe_layout",
     "unexpected_artifact",
     "unexpected_artifact",
     "unexpected_artifact",
@@ -160,12 +177,14 @@ const layoutImages = [
   [
     "L: obsolete transition root",
     "unexpected_artifact",
+    "unsafe_layout",
     "unexpected_artifact",
     "unexpected_artifact",
     "unexpected_artifact",
   ],
   [
     "P2-5a: candidate corrupted before commit publication",
+    "layout_recovery",
     "layout_recovery",
     "layout_recovery",
     "unexpected_marker_temp",
@@ -175,12 +194,14 @@ const layoutImages = [
     "P2-5b: prepare retirement remainder changed",
     "layout_recovery",
     "layout_recovery",
+    "layout_recovery",
     "manifest_mismatch",
     "manifest_mismatch",
   ],
   [
     "P2-5c: wide marker",
     "invalid_journal",
+    "unsafe_layout",
     "invalid_journal",
     "invalid_journal",
     "invalid_journal",
@@ -188,6 +209,7 @@ const layoutImages = [
   [
     "P2-5c: foreign cleanup temp",
     "unexpected_marker_temp",
+    "unsafe_layout",
     "unexpected_marker_temp",
     "unexpected_marker_temp",
     "unexpected_marker_temp",
@@ -195,6 +217,7 @@ const layoutImages = [
   [
     "P2-5d: absent state with owned key temp",
     "layout_recovery",
+    "legacy_cleanup",
     "admitted",
     "discard-key-temp",
     "legacy",
@@ -202,6 +225,7 @@ const layoutImages = [
   [
     "P2-5d: absent state with foreign key temp",
     "unexpected_key_temp",
+    "unsafe_layout",
     "unexpected_key_temp",
     "unexpected_key_temp",
     "unexpected_key_temp",
@@ -322,47 +346,56 @@ const createLayoutImage = Effect.fn("test.createLayoutImage")(function* (scenari
 const actionName = (action: Awaited<ReturnType<typeof statusSecretStore>>["action"]) =>
   typeof action === "string" ? action : action.refuse;
 
+const assessLayout = Effect.fn("test.assessSecretStoreLayout")(function* (
+  fixture: IsolatedHomeFixture,
+  beforeStartup: IsolatedHomeFixture,
+) {
+  const admission = yield* SecretStoreAdmission.checkStableLayoutReadOnly(
+    fixture.baseDir,
+    fixture.stateDir,
+  ).pipe(Effect.result);
+  const launcher = readServiceLayout(fixture.stateDir);
+  const status = yield* Effect.promise(() => statusSecretStore(fixture));
+  const recovered = yield* fixtureCli(fixture).run("recover").pipe(Effect.result);
+  const after =
+    recovered._tag === "Success"
+      ? actionName((yield* Effect.promise(() => statusSecretStore(fixture))).action)
+      : /refused \(([^)]+)\)/i.exec(recovered.failure.message)?.[1];
+  const startup = yield* Effect.scoped(
+    Effect.gen(function* () {
+      yield* ServerConfig.ensureMinimalStateDirectory(beforeStartup.stateDir);
+      yield* holdServerOwnershipLock(NodePath.join(beforeStartup.stateDir, "server-runtime.json"));
+      yield* finishOwnedSecretStoreCleanup(beforeStartup);
+      const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+        ...beforeStartup,
+        mode: "shared",
+        createIfMissing: true,
+        busyTimeoutMs: 0,
+      });
+      yield* verifyAdmittedSecretStoreAtStartup(beforeStartup, lease);
+    }),
+  ).pipe(Effect.result);
+  const answers = [
+    admission._tag === "Success" ? "admitted" : admission.failure.reason,
+    launcher,
+    startup._tag === "Success"
+      ? "admitted"
+      : "reason" in startup.failure
+        ? startup.failure.reason
+        : startup.failure._tag,
+    actionName(status.action),
+    after,
+  ];
+  return { answers, status };
+});
+
+const layoutTestLayers = Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer);
+
 it.effect.each(layoutImages)("agrees across store entry points for %s", ([scenario, ...expected]) =>
   Effect.gen(function* () {
     const fixture = yield* createLayoutImage(scenario);
-    const admission = yield* SecretStoreAdmission.checkStableLayoutReadOnly(
-      fixture.baseDir,
-      fixture.stateDir,
-    ).pipe(Effect.result);
-    const status = yield* Effect.promise(() => statusSecretStore(fixture));
-    const recovered = yield* fixtureCli(fixture).run("recover").pipe(Effect.result);
-    const after =
-      recovered._tag === "Success"
-        ? actionName((yield* Effect.promise(() => statusSecretStore(fixture))).action)
-        : /refused \(([^)]+)\)/i.exec(recovered.failure.message)?.[1];
     const beforeStartup = yield* createLayoutImage(scenario);
-    const startup = yield* Effect.scoped(
-      Effect.gen(function* () {
-        yield* ServerConfig.ensureMinimalStateDirectory(beforeStartup.stateDir);
-        yield* holdServerOwnershipLock(
-          NodePath.join(beforeStartup.stateDir, "server-runtime.json"),
-        );
-        yield* finishOwnedSecretStoreCleanup(beforeStartup);
-        const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
-          ...beforeStartup,
-          mode: "shared",
-          createIfMissing: true,
-          busyTimeoutMs: 0,
-        });
-        yield* verifyAdmittedSecretStoreAtStartup(beforeStartup, lease);
-      }),
-    ).pipe(Effect.result);
-    const answers = [
-      admission._tag === "Success" ? "admitted" : admission.failure.reason,
-      startup._tag === "Success"
-        ? "admitted"
-        : "reason" in startup.failure
-          ? startup.failure.reason
-          : startup.failure._tag,
-      actionName(status.action),
-      after,
-    ];
-    yield* Console.log("VAULT_LAYOUT_AGREEMENT", JSON.stringify({ scenario, answers }));
+    const { answers, status } = yield* assessLayout(fixture, beforeStartup);
     expect(answers).toEqual(expected);
     if (
       scenario === "J: foreign sealed entry" ||
@@ -371,7 +404,34 @@ it.effect.each(layoutImages)("agrees across store entry points for %s", ([scenar
       expect(status.phase).toBe("v2");
       expect(status).toHaveProperty("keyId", expect.any(String));
     }
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+  }).pipe(Effect.provide(layoutTestLayers)),
+);
+
+it.effect.each(reviewImages)("third-review layout agreement for $label", (image) =>
+  Effect.gen(function* () {
+    const make = Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-layout-third-review-", {
+        createBaseDir: true,
+        createStateDir: image.createStateDir,
+      });
+      const changed = yield* Effect.promise(async () => image.setup(fixture));
+      return { ...fixture, ...changed };
+    });
+    const fixture = yield* make;
+    const beforeStartup = yield* make;
+    const expected = image.expect(fixture);
+    if (/^L[0-9]/.test(image.label)) {
+      using native = vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation(() => {
+        throw new SkillTreeNative.SkillTreeNativeError({ call: "load", reason: "unsupported" });
+      });
+      expect
+        .soft(readServiceLayout(fixture.stateDir))
+        .toBe(image.quick ? "legacy" : "unsupported_layout");
+      expect.soft(native).toHaveBeenCalledTimes(image.quick ? 0 : 1);
+    }
+    const { answers } = yield* assessLayout(fixture, beforeStartup);
+    expect(answers).toEqual(expected);
+  }).pipe(Effect.provide(layoutTestLayers)),
 );
 
 it.effect.each([

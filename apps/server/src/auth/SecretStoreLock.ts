@@ -426,7 +426,7 @@ const makeLeaseHandle = (
     }
     let resolvedTarget: string;
     try {
-      resolvedTarget = NodeFS.realpathSync(targetStateDir);
+      resolvedTarget = NodeFS.realpathSync.native(targetStateDir);
     } catch (cause) {
       failLock(
         "unsafe_lock",
