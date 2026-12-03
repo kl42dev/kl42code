@@ -2066,7 +2066,8 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
       return {
         status: "refused",
         reason: inspected.gitPlanError ?? "git-exclude-unavailable",
-        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["target-unavailable"],
+        guidance:
+          "The repository's Git info/exclude file is unavailable or does not ignore temporary skill slots. Restore writable .git/info/exclude rules (or move remaining slots aside to acknowledge) and re-run Preview to reach the restore, restore-saved, or acknowledge row.",
         offeredDispositions: selected.offered,
       };
     }
@@ -2172,7 +2173,8 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
       return {
         status: "refused",
         reason: inspected.gitPlanError ?? "git-exclude-unavailable",
-        guidance: COPY_REPAIR_REFUSAL_GUIDANCE["target-unavailable"],
+        guidance:
+          "The repository's Git info/exclude file is unavailable or does not ignore temporary skill slots. Restore writable .git/info/exclude rules (or move remaining slots aside to acknowledge) and re-run Preview to reach the restore, restore-saved, or acknowledge row.",
         offeredDispositions: selected.offered,
       };
     }

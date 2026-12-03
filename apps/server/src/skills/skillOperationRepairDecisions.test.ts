@@ -855,4 +855,63 @@ describe("decideCopyRepair", () => {
       assert.isFalse(ack.disclosures.releasesOwnership);
     }
   });
+
+  it("guides every refusal toward a concrete action and named row, including both paths for row 2 with intact quarantine (R-92)", () => {
+    const priorId = "d".repeat(32);
+
+    // Row 2 with intact quarantine: guidance names BOTH move-back -> reviewed-before-tree (keeps ownership)
+    // AND move-aside -> acknowledgement row (releases ownership).
+    const row2Intact = decideCopyRepair(
+      baseUpdateInput({
+        originalMode: "remove-copy",
+        steps: removeSteps(1),
+        activeRepairChild: { kind: "repair-required", opId: priorId },
+        checkout: {
+          kind: "present",
+          leaf: "absent",
+          slots: { ...ABSENT_SLOTS, quarantine: "intact" },
+        },
+      }),
+    );
+    assert.strictEqual(row2Intact.kind, "refuse");
+    if (row2Intact.kind === "refuse") {
+      assert.strictEqual(row2Intact.reason, "repair-manual-clear");
+      for (const text of [
+        row2Intact.guidance,
+        row2Intact.unavailable.acknowledge?.guidance ?? "",
+        row2Intact.unavailable.restore?.guidance ?? "",
+        row2Intact.unavailable["restore-saved"]?.guidance ?? "",
+      ]) {
+        assert.include(text, "reviewed-before-tree");
+        assert.include(text, "keeps ownership");
+        assert.include(text, "move");
+        assert.include(text, "acknowledgement");
+      }
+    }
+
+    // Row 2 with non-intact slot (e.g. partial quarantine): names moving slots aside -> single-acknowledgement row.
+    const row2Partial = decideCopyRepair(
+      baseUpdateInput({
+        originalMode: "remove-copy",
+        steps: removeSteps(1),
+        activeRepairChild: { kind: "repair-required", opId: priorId },
+        checkout: {
+          kind: "present",
+          leaf: "absent",
+          slots: { ...ABSENT_SLOTS, quarantine: "partial" },
+        },
+      }),
+    );
+    assert.strictEqual(row2Partial.kind, "refuse");
+    if (row2Partial.kind === "refuse") {
+      assert.include(row2Partial.guidance, "single-acknowledgement row");
+      assert.include(row2Partial.unavailable.restore?.guidance ?? "", "single-acknowledgement row");
+    }
+
+    // Every entry in COPY_REPAIR_REFUSAL_GUIDANCE names a concrete action leading to a named row or state.
+    for (const [reason, guidance] of Object.entries(COPY_REPAIR_REFUSAL_GUIDANCE)) {
+      assert.isAbove(guidance.length, 20, reason);
+      assert.match(guidance, /row|rows|retired|repair-required/iu, `${reason}: ${guidance}`);
+    }
+  });
 });

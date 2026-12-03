@@ -3398,4 +3398,216 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
         );
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.live(
+    "walks row 2 (failed repair child + intact quarantine) -> move back to leaf -> reviewed-before-tree row -> acknowledge keeps ownership (R-92)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture();
+        let blockDiscard = false;
+        let failStep0MarkDoneOnce = false;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const journal = yield* Journal.SkillOperationJournal;
+          const store = yield* SkillPlacementStore;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-r92-walk",
+            componentId: "r92-skill",
+            skillMd: "---\nname: r92-skill\ndescription: r92\n---\n# r92\n",
+            supportFiles: [{ path: "keep.txt", bytes: "owned-bytes\n" }],
+          });
+          const installed = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "r92-walk-leaf",
+            ref,
+            requestId: "req-r92-inst",
+          });
+          const placementBefore = Option.getOrThrow(
+            yield* store.findPlacementById(installed.placementId),
+          );
+
+          // 1. Remove fails at discard -> parent settles repair-required with intact quarantine + absent leaf.
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: installed.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r92-rem"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(remRes.operation.status, "repair-required");
+          const parentOpId = remRes.operation.opId;
+
+          // 2. Strip Git exclude block so restore repair starts with step 0 = ensure-git-exclude;
+          // fail markStepDone after exclude write so the restore child settles repair-required
+          // while the quarantine slot remains 100% intact on disk (real row 2 with intact quarantine!).
+          const excludeFile = fx.path.join(fx.repo, ".git", "info", "exclude");
+          NodeFS.writeFileSync(excludeFile, "# cleared for row-2 test\n");
+
+          const restorePrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(restorePrev.status, "ready");
+          if (restorePrev.status !== "ready") return;
+          assert.deepStrictEqual(restorePrev.steps, ["ensure-git-exclude", "restore-quarantine"]);
+
+          failStep0MarkDoneOnce = true;
+          const childRes = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: restorePrev.reviewId,
+              requestId: SkillOperationRequestId.make("req-r92-child-fail"),
+            }),
+          );
+          failStep0MarkDoneOnce = false;
+          // Wait for / verify the failed repair child settled repair-required with intact quarantine still in slot.
+          const sql = yield* SqlClient.SqlClient;
+          const children = yield* sql<{
+            readonly opId: SkillOperationId;
+            readonly status: string;
+          }>`
+            SELECT op_id AS opId, status FROM skill_operations
+            WHERE repairs_op_id = ${parentOpId}
+            ORDER BY created_at ASC, op_id ASC
+          `;
+          assert.lengthOf(children, 1);
+          assert.strictEqual(children[0]!.status, "repair-required");
+          const childOpId = children[0]!.opId;
+          // Ensure the failed child returned failure or repair-required outcome cleanly.
+          assert.isTrue(
+            Result.isFailure(childRes) || childRes.success.operation.status === "repair-required",
+          );
+
+          const quarantinePath = fx.path.join(fx.repo, `.t3-skill-quarantine-${parentOpId}`);
+          const leafPath = fx.path.join(fx.repo, ".agents", "skills", "r92-walk-leaf");
+          assert.isTrue(NodeFS.existsSync(quarantinePath));
+          assert.isFalse(NodeFS.existsSync(leafPath));
+
+          // 3. Preview at row 2 (failed repair child + intact quarantine): refuses everything and names BOTH paths!
+          const row2Ack = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(row2Ack.status, "refused");
+          if (row2Ack.status === "refused") {
+            assert.strictEqual(row2Ack.reason, "repair-manual-clear");
+            assert.deepStrictEqual(row2Ack.offeredDispositions, []);
+            assert.include(row2Ack.guidance, "reviewed-before-tree");
+            assert.include(row2Ack.guidance, "keeps ownership");
+            assert.include(row2Ack.guidance, "acknowledgement");
+          }
+          const row2Restore = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(row2Restore.status, "refused");
+          if (row2Restore.status === "refused") {
+            assert.strictEqual(row2Restore.reason, "target-conflict");
+            assert.include(row2Restore.guidance, "reviewed-before-tree");
+            assert.include(row2Restore.guidance, "keeps ownership");
+          }
+
+          // 4. Follow the guidance: move the intact quarantine back to the original skill leaf.
+          NodeFS.renameSync(quarantinePath, leafPath);
+
+          // 5. Next Preview reaches row 4 (reviewed-before-tree) and offers acknowledge keeping ownership!
+          const row4Prev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(row4Prev.status, "ready");
+          if (row4Prev.status !== "ready") return;
+          assert.deepStrictEqual(row4Prev.offeredDispositions, ["acknowledge"]);
+          assert.strictEqual(row4Prev.priorRepairId, childOpId);
+          assert.strictEqual(row4Prev.finishDisposition, "resolved");
+          assert.strictEqual(row4Prev.disclosures.reconciledLeafState, "before-tree");
+          assert.isFalse(row4Prev.disclosures.releasesOwnership);
+
+          // 6. Apply acknowledge: retires parent + failed child, keeps placement ownership, preserves skill files!
+          const row4Applied = yield* placements.applyCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: row4Prev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r92-row4-ack"),
+          });
+          assert.strictEqual(row4Applied.operation.status, "applied");
+          assert.strictEqual(row4Applied.operation.finishDetails?.reason, "resolved");
+          assert.strictEqual(
+            (yield* journal.findById(parentOpId, { includePaths: false }))?.status,
+            "retired",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(childOpId, { includePaths: false }))?.status,
+            "retired",
+          );
+          const placementAfter = Option.getOrThrow(
+            yield* store.findPlacementById(installed.placementId),
+          );
+          assert.strictEqual(placementAfter.placement.placementId, installed.placementId);
+          assert.strictEqual(
+            placementAfter.placement.rowVersion,
+            placementBefore.placement.rowVersion + 1,
+          );
+          assert.strictEqual(
+            NodeFS.readFileSync(fx.path.join(leafPath, "keep.txt"), "utf8"),
+            "owned-bytes\n",
+          );
+          assert.isFalse(NodeFS.existsSync(fx.path.join(fx.undoRoot, parentOpId)));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                markStepDone: (opId, ordinal, receipt) => {
+                  if (failStep0MarkDoneOnce && ordinal === 0) {
+                    failStep0MarkDoneOnce = false;
+                    return Effect.fail(
+                      new SqlError.SqlError({
+                        reason: new SqlError.UnknownError({
+                          cause: new Error("simulated crash after exclude write before marker"),
+                        }),
+                      }),
+                    );
+                  }
+                  return real.markStepDone(opId, ordinal, receipt);
+                },
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

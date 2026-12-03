@@ -215,47 +215,100 @@ const COPY_REPAIR_CHECKOUT_UNREGISTERED_DISCLOSURE =
 
 export const COPY_REPAIR_REFUSAL_GUIDANCE: Readonly<Record<CopyRepairRefusalReason, string>> = {
   "invalid-transition":
-    "This operation is not eligible for Copy repair in its current recorded state.",
+    "This operation is not eligible for Copy repair in its current recorded state. Inspect the journal for an operation in repair-required status (targeting the original parent operation, not a repair child) and re-run Preview.",
   "target-conflict":
-    "Another active repair or placement change conflicts with this operation. Resolve or wait for it before retrying.",
+    "Another active repair or placement change conflicts with this operation. Wait for or resolve the conflicting operation or placement change, then re-run Preview to reach a present, checkout-gone, or checkout-unregistered row.",
   "target-occupied":
-    "The original skill leaf is currently occupied on disk and was preserved. Move or remove the existing leaf before restoring, or acknowledge the current state after clearing any remaining slots.",
+    "The original skill leaf is currently occupied on disk and was preserved. Move or remove the existing leaf and re-run Preview to reach the restore or restore-saved row; or move any remaining slots aside to reach the occupied-leaf acknowledgement row.",
   "placement-unavailable":
-    "The recorded skill Copy placement row for this operation is no longer present in the placement store.",
+    "The recorded skill Copy placement row for this operation is no longer present in the placement store. Restore the missing placement record or inspect journal state before retrying Preview to reach a present or checkout-gone row.",
   "undo-unavailable":
-    "The saved Undo archive required for restore-saved is missing, expired, corrupt, or failed independent verification.",
+    "The saved Undo archive required for restore-saved is missing, expired, corrupt, or failed independent verification. Clear any remaining slots and use the offered acknowledge disposition in the cleared-slots absent-leaf row.",
   "repair-manual-clear":
-    "Temporary operation slot directories still remain in the checkout. Move the remaining slot aside in the checkout, then request a fresh repair preview to continue or acknowledge.",
+    "Temporary operation slot directories (.t3-skill-*) still remain in the checkout. Move the remaining slot aside in the checkout and re-run Preview to reach the intact-quarantine restore row, the partial-quarantine restore-saved row, or the cleared-slots rows (restore-saved or acknowledge).",
   "checkout-gone":
     "Nothing exists at the recorded checkout location: the checkout was deleted or moved. Filesystem restore is unavailable; acknowledge the repair (checkout-gone row) so ownership is released and the saved Undo copy is deleted. If it was moved, its contents are untouched and T3 no longer manages the skill there.",
   "checkout-unregistered":
     "The checkout folder is still there, but T3 no longer manages this checkout, so it cannot restore into it or look inside it. Acknowledge the repair (checkout-unregistered row) to release ownership and delete the saved Undo copy; anything in the skill folder and any .t3-skill-* folder beside it stays as it is and is yours to keep or delete.",
   "target-unavailable":
-    "The recorded checkout or project registration is unavailable and could not be verified.",
+    "The recorded checkout volume or project registration could not be verified (such as a detached volume or a repointed project whose old directory is gone). Remount the volume or restore the project registration and re-run Preview to reach a present, checkout-gone, or checkout-unregistered row.",
   "wrong-checkout":
-    "The recorded thread or worktree no longer resolves to the checkout this operation targeted.",
+    "The recorded thread or worktree no longer resolves to the checkout this operation targeted. Restore the thread binding and re-run Preview to reach the present rows, or re-run Preview if the folder is still on disk to reach the checkout-unregistered row.",
   "checkout-fallback":
-    "The recorded worktree is missing and was not fallen back to the registered checkout; absence could not be verified safely.",
+    "The recorded worktree is missing and T3 did not fall back to the registered checkout because absence could not be verified safely. Make the containing directory readable on the original device and re-run Preview to reach the checkout-gone row.",
   protected:
-    "A checkout ancestor or target path overlaps a protected T3 internal directory and cannot be modified.",
+    "A checkout ancestor or target path overlaps a protected T3 internal directory and cannot be modified. Remove the overlap with T3's internal directories and re-run Preview to reach a present or checkout-gone row.",
   unreadable:
-    "The recorded checkout location or containing boundary could not be read or checked for permissions, so neither presence nor absence could be established.",
-  symlink: "A symlink appeared along the recorded checkout path and cannot be followed safely.",
+    "The recorded checkout location or containing directory could not be read due to permissions or I/O errors, so neither presence nor absence could be established. Restore read and traverse permissions and re-run Preview to reach a present, checkout-gone, or checkout-unregistered row.",
+  symlink:
+    "A symlink appeared along the recorded checkout path and cannot be followed safely. Remove or replace the unexpected symlink and re-run Preview to reach a present, checkout-gone, or checkout-unregistered row.",
   "wrong-type":
-    "An unexpected non-directory entry occupies part of the recorded checkout boundary.",
+    "An unexpected non-directory entry occupies part of the recorded checkout boundary. Move or remove that entry and re-run Preview to reach a present or checkout-gone row.",
   "parent-missing":
-    "The neutral .agents/skills parent directory is missing inside the still-present checkout.",
+    "The neutral .agents/skills parent directory is missing inside the still-present checkout. Recreate .agents/skills (or remove or unregister the checkout) and re-run Preview to reach the cleared-slots absent-leaf row, checkout-gone row, or checkout-unregistered row.",
   changed:
-    "The recorded checkout boundary, ancestor, or directory identity changed or was replaced by a different inode.",
+    "The recorded checkout boundary, ancestor, or directory identity changed or was replaced by a different inode. Restore the original directory or remove the replacement entry and re-run Preview to reach a present, checkout-gone, or checkout-unregistered row.",
   "alternate-parent":
-    "The neutral .agents/skills parent resolved outside the expected checkout path.",
-  "unowned-repository": "An unowned nested Git repository was detected in the checkout path.",
-  "read-only-task": "This task folder is outside the registered project root and is read-only.",
-  scratch: "Scratch folders are not eligible for owned skill mutations.",
-  "registered-git-file": "The registered project root uses a .git file rather than an owned repo.",
+    "The neutral .agents/skills parent resolved outside the expected checkout path. Restore .agents/skills as a real directory inside the checkout and re-run Preview to reach the present checkout rows.",
+  "unowned-repository":
+    "An unowned nested Git repository was detected in the checkout path. Remove or move the nested .git entry and re-run Preview to reach the present checkout rows.",
+  "read-only-task":
+    "This task folder is outside the registered project root and is read-only. Re-point the task or project registration to the original root and re-run Preview to reach the present checkout rows or checkout-unregistered row.",
+  scratch:
+    "Scratch folders are not eligible for owned skill mutations. Move the project registration outside the scratch directory and re-run Preview to reach the present checkout rows or checkout-unregistered row.",
+  "registered-git-file":
+    "The registered project root uses a .git file rather than an owned repository directory. Restore the original .git directory or unregister the project and re-run Preview to reach the present checkout rows or checkout-unregistered row.",
   "subdirectory-worktree":
-    "A linked worktree located inside a subdirectory cannot be mutated safely.",
+    "A linked worktree located inside a subdirectory cannot be mutated safely. Restore the original worktree layout or unregister it and re-run Preview to reach the present checkout rows or checkout-unregistered row.",
 };
+
+const ROW2_INTACT_QUARANTINE_GUIDANCE =
+  "An earlier repair child already failed while the intact quarantine tree is still in its slot. Move the intact quarantine back to the original skill leaf (and move any other temporary .t3-skill-* slots aside) to reach the reviewed-before-tree row, where acknowledge reconciles placement and keeps ownership; or move the remaining slots aside to reach the absent-leaf (or current-leaf) acknowledgement row, which releases ownership and drops the saved Undo copy.";
+
+const ROW2_INTACT_NO_SECOND_REPAIR_GUIDANCE =
+  "A second filesystem repair cannot be started after a failed repair child while the intact quarantine tree is still in its slot. Move the intact quarantine back to the original skill leaf (and clear any other .t3-skill-* slots) to reach the reviewed-before-tree row, where acknowledge keeps ownership; or move the remaining slots aside to reach the absent-leaf (or current-leaf) acknowledgement row.";
+
+const ROW2_SLOTS_GUIDANCE =
+  "An earlier repair child already failed and temporary .t3-skill-* slot directories still remain in the checkout. Move every remaining .t3-skill-* slot aside and re-run Preview to reach the single-acknowledgement row (absent, reviewed-before-tree, edited-owned-before-tree, published-marked-tree, or unadopted-occupant).";
+
+const ROW2_NO_SECOND_REPAIR_SLOTS_GUIDANCE =
+  "A second filesystem repair cannot be started after a failed repair child. Move every remaining .t3-skill-* slot aside and re-run Preview to reach the single-acknowledgement row.";
+
+const PRIOR_REPAIR_CLEARED_NO_SECOND_REPAIR_GUIDANCE =
+  "A second filesystem repair cannot be started after a failed repair child. Use the offered acknowledge disposition in the current single-acknowledgement row (absent, reviewed-before-tree, edited-owned-before-tree, published-marked-tree, or unadopted-occupant).";
+
+const INTACT_QUARANTINE_ABSENT_LEAF_GUIDANCE =
+  "An intact quarantine tree is still in its slot while the original skill leaf is absent. Use the offered restore disposition (intact-quarantine row) to put it back with ownership intact, or move the quarantine slot aside and re-run Preview to reach the cleared-slots absent-leaf row (restore-saved or acknowledge).";
+
+const INTACT_QUARANTINE_OCCUPIED_LEAF_GUIDANCE =
+  "An intact quarantine tree remains in its slot while the skill leaf is occupied. Move or remove the leaf occupant and re-run Preview to reach the intact-quarantine restore row; or move the quarantine slot aside to reach the cleared-slots occupied-leaf acknowledgement row.";
+
+const PARTIAL_QUARANTINE_RESTORE_SAVED_GUIDANCE =
+  "A partially discarded quarantine slot remains in the checkout and will not be restored or deleted by T3. Use the offered restore-saved disposition (partial-quarantine row), or move the partial quarantine slot aside and re-run Preview to reach the cleared-slots rows (restore-saved or acknowledge).";
+
+const PARTIAL_QUARANTINE_MANUAL_NOTICE_GUIDANCE =
+  "A partially discarded quarantine slot remains in the checkout and is preserved by restore-saved. Move or delete that leftover .t3-skill-quarantine-* slot manually after restore-saved completes.";
+
+const PARTIAL_QUARANTINE_OCCUPIED_LEAF_GUIDANCE =
+  "A partially discarded quarantine slot remains while the skill leaf is occupied. Move the partial quarantine slot aside and re-run Preview to reach the cleared-slots occupied-leaf acknowledgement row; or move the leaf occupant aside to reach the partial-quarantine restore-saved row (when a verified archive exists).";
+
+const PARTIAL_QUARANTINE_NO_ARCHIVE_GUIDANCE =
+  "A partially discarded quarantine slot remains and no verified saved archive is available. Move the partial quarantine slot aside in the checkout and re-run Preview to reach the cleared-slots absent-leaf acknowledgement row.";
+
+const NO_INTACT_QUARANTINE_ABSENT_WITH_ARCHIVE_GUIDANCE =
+  "No intact quarantine slot exists to restore. Use the offered restore-saved or acknowledge disposition in the cleared-slots absent-leaf row.";
+
+const NO_INTACT_QUARANTINE_ABSENT_ACK_ONLY_GUIDANCE =
+  "No intact quarantine slot exists to restore. Use the offered acknowledge disposition in the cleared-slots absent-leaf row.";
+
+const NO_INTACT_QUARANTINE_OCCUPIED_GUIDANCE =
+  "No intact quarantine slot exists to restore. Use the offered acknowledge disposition in the current occupied-leaf row, or move the leaf aside and re-run Preview to reach the cleared-slots absent-leaf row.";
+
+const NO_SAVED_ARCHIVE_INSTALL_GUIDANCE =
+  "This install-copy operation has no saved Undo archive. Use the offered acknowledge disposition in the cleared-slots absent-leaf row.";
+
+const OCCUPIED_LEAF_ACK_ROW_GUIDANCE =
+  "The original skill leaf is currently occupied on disk and was preserved. Use the offered acknowledge disposition in the current occupied-leaf row (reviewed-before-tree, edited-owned-before-tree, published-marked-tree, or unadopted-occupant), or move or remove the leaf and re-run Preview to reach the cleared-slots absent-leaf row (restore-saved or acknowledge).";
 
 function makeRefusal(
   reason: CopyRepairRefusalReason,
@@ -443,7 +496,7 @@ function buildRestoreSavedPlan(input: {
       ? {
           manualClearNotice: {
             reason: "repair-manual-clear" as const,
-            guidance: COPY_REPAIR_REFUSAL_GUIDANCE["repair-manual-clear"],
+            guidance: PARTIAL_QUARANTINE_MANUAL_NOTICE_GUIDANCE,
           },
         }
       : {}),
@@ -465,14 +518,22 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
   if (input.originalStatus !== "repair-required") {
     return {
       kind: "refuse",
-      ...makeRefusal("invalid-transition", "status-not-repair-required"),
+      ...makeRefusal(
+        "invalid-transition",
+        "status-not-repair-required",
+        "This operation is not in repair-required status. Inspect the journal for an operation in repair-required status before requesting a repair preview.",
+      ),
       unavailable: {},
     };
   }
   if (input.originalRepairsOpId !== null) {
     return {
       kind: "refuse",
-      ...makeRefusal("invalid-transition", "recursive-repair-parent"),
+      ...makeRefusal(
+        "invalid-transition",
+        "recursive-repair-parent",
+        "Repair cannot target a repair child directly. Request a repair preview for its original parent operation to reach the single-acknowledgement rows (or row 2 if slots remain).",
+      ),
       unavailable: {},
     };
   }
@@ -486,7 +547,11 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
   if (input.activeRepairChild.kind === "pending") {
     return {
       kind: "refuse",
-      ...makeRefusal("target-conflict", "active-repair-pending"),
+      ...makeRefusal(
+        "target-conflict",
+        "active-repair-pending",
+        "Another repair child is currently pending for this operation. Wait for the pending repair to settle (or run startup recovery) and re-run Preview to reach either a retired parent or the single-acknowledgement rows.",
+      ),
       unavailable: {},
     };
   }
@@ -503,7 +568,11 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
     if (input.placement === "drifted") {
       return {
         kind: "refuse",
-        ...makeRefusal("target-conflict", "placement-drifted"),
+        ...makeRefusal(
+          "target-conflict",
+          "placement-drifted",
+          "The recorded Copy placement row changed since the failed operation. Reconcile or inspect the conflicting placement change and re-run Preview to reach a present or checkout-gone row.",
+        ),
         unavailable: {},
       };
     }
@@ -518,7 +587,11 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
     if (input.placement === "occupied-row") {
       return {
         kind: "refuse",
-        ...makeRefusal("target-conflict", "placement-occupied"),
+        ...makeRefusal(
+          "target-conflict",
+          "placement-occupied",
+          "Another Copy placement row now occupies this skill slot. Remove or resolve the occupying placement row and re-run Preview to reach the vacant-slot repair rows.",
+        ),
         unavailable: {},
       };
     }
@@ -638,18 +711,37 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
 
   // Single-acknowledgement rule for an earlier failed repair child: no recursive repair chain.
   if (priorRepairId !== null) {
-    const singleAckRefusal = makeRefusal("target-conflict", "prior-repair-single-ack-only");
     if (anySlotPresent) {
+      // R-92: when the intact quarantine tree is still in its slot, name BOTH move-back
+      // (reviewed-before-tree row, keeping ownership) and move-aside (acknowledgement row).
+      const hasIntactQuarantine = slots.quarantine === "intact";
+      const row2ManualClear = makeRefusal(
+        "repair-manual-clear",
+        hasIntactQuarantine ? "intact-quarantine-remaining" : "slots-remaining",
+        hasIntactQuarantine ? ROW2_INTACT_QUARANTINE_GUIDANCE : ROW2_SLOTS_GUIDANCE,
+      );
+      const row2SingleAckRefusal = makeRefusal(
+        "target-conflict",
+        "prior-repair-single-ack-only",
+        hasIntactQuarantine
+          ? ROW2_INTACT_NO_SECOND_REPAIR_GUIDANCE
+          : ROW2_NO_SECOND_REPAIR_SLOTS_GUIDANCE,
+      );
       return {
         kind: "refuse",
-        ...makeRefusal("repair-manual-clear", "slots-remaining"),
+        ...row2ManualClear,
         unavailable: {
-          restore: singleAckRefusal,
-          "restore-saved": singleAckRefusal,
-          acknowledge: makeRefusal("repair-manual-clear", "slots-remaining"),
+          restore: row2SingleAckRefusal,
+          "restore-saved": row2SingleAckRefusal,
+          acknowledge: row2ManualClear,
         },
       };
     }
+    const clearedSingleAckRefusal = makeRefusal(
+      "target-conflict",
+      "prior-repair-single-ack-only",
+      PRIOR_REPAIR_CLEARED_NO_SECOND_REPAIR_GUIDANCE,
+    );
     return {
       kind: "offer",
       offered: [
@@ -663,8 +755,8 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
         }),
       ],
       unavailable: {
-        restore: singleAckRefusal,
-        "restore-saved": singleAckRefusal,
+        restore: clearedSingleAckRefusal,
+        "restore-saved": clearedSingleAckRefusal,
       },
     };
   }
@@ -685,8 +777,12 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
 
   // Intact checkout quarantine: restore into positively absent original leaf (even if archive lost, R-85).
   if (slots.quarantine === "intact") {
-    const manualClear = makeRefusal("repair-manual-clear", "intact-quarantine-remaining");
     if (leaf === "absent") {
+      const intactManualClear = makeRefusal(
+        "repair-manual-clear",
+        "intact-quarantine-remaining",
+        INTACT_QUARANTINE_ABSENT_LEAF_GUIDANCE,
+      );
       const effects: ReadonlyArray<CopyRepairEffectKind> = input.needsOwnedGitExclude
         ? ["ensure-git-exclude", "restore-quarantine"]
         : ["restore-quarantine"];
@@ -714,27 +810,36 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
           },
         ],
         unavailable: {
-          "restore-saved": manualClear,
-          acknowledge: manualClear,
+          "restore-saved": intactManualClear,
+          acknowledge: intactManualClear,
         },
       };
     }
+    const intactOccupiedClear = makeRefusal(
+      "repair-manual-clear",
+      "intact-quarantine-remaining",
+      INTACT_QUARANTINE_OCCUPIED_LEAF_GUIDANCE,
+    );
     const occupied = makeRefusal("target-occupied", "leaf-occupied");
     return {
       kind: "refuse",
-      ...manualClear,
+      ...intactOccupiedClear,
       unavailable: {
         restore: occupied,
         "restore-saved": occupied,
-        acknowledge: manualClear,
+        acknowledge: intactOccupiedClear,
       },
     };
   }
 
   // Partial quarantine after interrupted discard: preserve partial slot; never send to restore/discard.
   if (slots.quarantine === "partial") {
-    const partialRefusal = makeRefusal("repair-manual-clear", "partial-quarantine-remaining");
     if (leaf === "absent" && input.savedArchive === "verified") {
+      const partialRestoreRefusal = makeRefusal(
+        "repair-manual-clear",
+        "partial-quarantine-remaining",
+        PARTIAL_QUARANTINE_RESTORE_SAVED_GUIDANCE,
+      );
       return {
         kind: "offer",
         offered: [
@@ -746,28 +851,34 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
           }),
         ],
         unavailable: {
-          restore: partialRefusal,
-          acknowledge: partialRefusal,
+          restore: partialRestoreRefusal,
+          acknowledge: partialRestoreRefusal,
         },
       };
     }
+    const partialBlockedRefusal = makeRefusal(
+      "repair-manual-clear",
+      "partial-quarantine-remaining",
+      leaf !== "absent"
+        ? PARTIAL_QUARANTINE_OCCUPIED_LEAF_GUIDANCE
+        : PARTIAL_QUARANTINE_NO_ARCHIVE_GUIDANCE,
+    );
     const restoreSavedRefusal =
       leaf !== "absent"
         ? makeRefusal("target-occupied", "leaf-occupied")
         : makeRefusal("undo-unavailable", "archive-unavailable");
     return {
       kind: "refuse",
-      ...partialRefusal,
+      ...partialBlockedRefusal,
       unavailable: {
-        restore: partialRefusal,
+        restore: partialBlockedRefusal,
         "restore-saved": restoreSavedRefusal,
-        acknowledge: partialRefusal,
+        acknowledge: partialBlockedRefusal,
       },
     };
   }
 
   // All slots absent on present checkout.
-  const noIntactQuarantine = makeRefusal("invalid-transition", "no-intact-quarantine");
   const acknowledgePlan = buildPresentAcknowledgePlan({
     originalMode: input.originalMode,
     hasBeforePlacement,
@@ -789,19 +900,27 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
         kind: "offer",
         offered: [restoreSavedPlan, acknowledgePlan],
         unavailable: {
-          restore: noIntactQuarantine,
+          restore: makeRefusal(
+            "invalid-transition",
+            "no-intact-quarantine",
+            NO_INTACT_QUARANTINE_ABSENT_WITH_ARCHIVE_GUIDANCE,
+          ),
         },
       };
     }
     const restoreSavedRefusal =
       input.originalMode === "install-copy"
-        ? makeRefusal("invalid-transition", "no-saved-archive")
+        ? makeRefusal("invalid-transition", "no-saved-archive", NO_SAVED_ARCHIVE_INSTALL_GUIDANCE)
         : makeRefusal("undo-unavailable", "archive-unavailable");
     return {
       kind: "offer",
       offered: [acknowledgePlan],
       unavailable: {
-        restore: noIntactQuarantine,
+        restore: makeRefusal(
+          "invalid-transition",
+          "no-intact-quarantine",
+          NO_INTACT_QUARANTINE_ABSENT_ACK_ONLY_GUIDANCE,
+        ),
         "restore-saved": restoreSavedRefusal,
       },
     };
@@ -812,8 +931,16 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
     kind: "offer",
     offered: [acknowledgePlan],
     unavailable: {
-      restore: noIntactQuarantine,
-      "restore-saved": makeRefusal("target-occupied", "leaf-occupied"),
+      restore: makeRefusal(
+        "invalid-transition",
+        "no-intact-quarantine",
+        NO_INTACT_QUARANTINE_OCCUPIED_GUIDANCE,
+      ),
+      "restore-saved": makeRefusal(
+        "target-occupied",
+        "leaf-occupied",
+        OCCUPIED_LEAF_ACK_ROW_GUIDANCE,
+      ),
     },
   };
 }
