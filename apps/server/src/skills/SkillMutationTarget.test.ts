@@ -1081,6 +1081,9 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         "skillCopyDecisions.ts",
         "skillCopyProvenance.ts",
         "skillCopyRecovery.ts",
+        "skillCopySteps.ts",
+        "skillOperationRepairDecisions.ts",
+        "skillOperationRepair.ts",
       ] as const) {
         const reachable = yield* transitiveImports(path.join(skillsDir, lowerEntry));
         for (const blocked of forbidden) {
@@ -1758,6 +1761,227 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               ),
               "changed",
             );
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "proveDestinationRecoveryOrGone and proveRepairDestination positively prove gone checkouts and refuse replacements, symlink ancestors, unreadable parents, detached volumes, and protected paths (C4 part 3)",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.init(fx.repo);
+        yield* fx.fs.makeDirectory(fx.path.join(fx.root, "worktrees"), { recursive: true });
+        const wt = yield* fx.worktree("worktrees/wt-gone", fx.repo);
+        yield* fx.fs.makeDirectory(fx.neutral(wt.cwd), { recursive: true });
+        yield* fx.fs.makeDirectory(fx.neutral(fx.repo), { recursive: true });
+        yield* fx.fs.makeDirectory(fx.neutral(fx.home), { recursive: true });
+        fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd, deletedAt: null };
+
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+
+            const wtProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
+            const wtWitness = wtProved.checkoutWitness!;
+            const regProved = yield* proofs.proveDestination(SESSION, REGISTERED, "demo");
+            const regWitness = regProved.checkoutWitness!;
+            const envProved = yield* proofs.proveDestination(
+              SESSION,
+              { kind: "environment" },
+              "demo",
+            );
+            const envWitness = envProved.checkoutWitness!;
+
+            // 1. Present checkout returns { kind: "present" }.
+            const presentRes = yield* proofs.proveRepairDestination(
+              SESSION,
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(presentRes.kind, "present");
+
+            // Authority gate enforced on proveRepairDestination.
+            yield* expectRefusal(
+              proofs.proveRepairDestination(
+                { ...SESSION, authority: "viewer" },
+                wtWitness,
+                wtProved.targetIdentity,
+                "demo",
+              ),
+              "team-host",
+            );
+            yield* expectRefusal(
+              proofs.proveRepairDestination(
+                { ...SESSION, scopes: [] },
+                wtWitness,
+                wtProved.targetIdentity,
+                "demo",
+              ),
+              "scope-required",
+            );
+
+            // 2. Missing .agents/skills inside still-present checkout is parent-missing, NEVER verified-gone!
+            yield* fx.fs.remove(fx.neutral(wt.cwd), { recursive: true });
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "parent-missing",
+            );
+
+            // 3. Delete worktree directory -> verified-gone with active thread AND with deleted thread.
+            yield* fx.fs.remove(wt.cwd, { recursive: true });
+            const wtGoneActive = yield* proofs.proveDestinationRecoveryOrGone(
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(wtGoneActive.kind, "verified-gone");
+            if (wtGoneActive.kind === "verified-gone") {
+              assert.strictEqual(wtGoneActive.boundaryPath, wtWitness.boundaryPath);
+              assert.strictEqual(wtGoneActive.missingPath, wtWitness.boundaryPath);
+            }
+
+            fx.rows.thread = {
+              ...fx.rows.thread!,
+              deletedAt: DateTime.makeUnsafe(AT),
+            };
+            const wtGoneDeletedThread = yield* proofs.proveDestinationRecoveryOrGone(
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(wtGoneDeletedThread.kind, "verified-gone");
+            fx.rows.thread = { ...fx.rows.thread!, deletedAt: null };
+
+            // 4. Detached-volume witness (boundaryIdentity.dev differs from containing directory dev) -> target-unavailable.
+            const detachedWitness = {
+              ...wtWitness,
+              boundaryIdentity: {
+                dev: (BigInt(wtWitness.boundaryIdentity.dev) + 999n).toString(),
+                ino: wtWitness.boundaryIdentity.ino,
+              },
+            };
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(
+                detachedWitness,
+                wtProved.targetIdentity,
+                "demo",
+              ),
+              "target-unavailable",
+            );
+
+            // 5. Repointed active project workspaceRoot refuses target-unavailable.
+            const originalWorkspaceRoot = fx.rows.project!.workspaceRoot;
+            fx.rows.project = {
+              ...fx.rows.project!,
+              workspaceRoot: fx.path.join(fx.root, "other-repo"),
+            };
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "target-unavailable",
+            );
+            fx.rows.project = { ...fx.rows.project!, workspaceRoot: originalWorkspaceRoot };
+
+            // 6. Replacement directory inode at wt.cwd MUST refuse changed, NEVER verified-gone.
+            yield* fx.fs.makeDirectory(wt.cwd, { recursive: true });
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "changed",
+            );
+            yield* fx.fs.remove(wt.cwd, { recursive: true });
+
+            // 7. File or symlink at wt.cwd MUST refuse changed.
+            yield* fx.fs.writeFileString(wt.cwd, "not-a-checkout");
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "changed",
+            );
+            yield* fx.fs.remove(wt.cwd);
+
+            const decoyDir = fx.path.join(fx.root, "decoy-dir");
+            yield* fx.fs.makeDirectory(decoyDir, { recursive: true });
+            yield* fx.fs.symlink(decoyDir, wt.cwd);
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "changed",
+            );
+            yield* fx.fs.remove(wt.cwd);
+
+            // 8. Switched symlink ancestor pointing to an empty directory MUST refuse changed.
+            const wtContainer = fx.path.dirname(wt.cwd);
+            const wtContainerBackup = `${wtContainer}-backup`;
+            yield* fx.fs.rename(wtContainer, wtContainerBackup);
+            yield* fx.fs.symlink(decoyDir, wtContainer);
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "changed",
+            ).pipe(
+              Effect.ensuring(
+                fx.fs
+                  .remove(wtContainer)
+                  .pipe(
+                    Effect.andThen(fx.fs.rename(wtContainerBackup, wtContainer)),
+                    Effect.ignore,
+                  ),
+              ),
+            );
+
+            // 9. Denied (0o000) or execute-only unreadable (0o111) containing directory refuses unreadable (non-root POSIX).
+            const hostPlatform = yield* HostProcess.Platform;
+            if (
+              hostPlatform !== "win32" &&
+              typeof process.getuid === "function" &&
+              process.getuid() !== 0
+            ) {
+              for (const mode of [0o000, 0o111] as const) {
+                yield* fx.fs.chmod(wtContainer, mode);
+                yield* expectRefusal(
+                  proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+                  "unreadable",
+                ).pipe(Effect.ensuring(fx.fs.chmod(wtContainer, 0o755).pipe(Effect.ignore)));
+              }
+            }
+
+            // 10. Protected path in witness refuses protected.
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(
+                {
+                  ...wtWitness,
+                  boundaryPath: fx.path.join(fx.baseDir, "userdata", "missing-checkout"),
+                },
+                wtProved.targetIdentity,
+                "demo",
+              ),
+              "protected",
+            );
+
+            // 11. Deleted registered checkout -> verified-gone (even if project row is also marked deleted).
+            yield* fx.fs.remove(fx.repo, { recursive: true });
+            const regGone = yield* proofs.proveDestinationRecoveryOrGone(
+              regWitness,
+              regProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(regGone.kind, "verified-gone");
+
+            fx.rows.project = { ...fx.rows.project!, deletedAt: AT };
+            const regGoneDeletedProject = yield* proofs.proveDestinationRecoveryOrGone(
+              regWitness,
+              regProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(regGoneDeletedProject.kind, "verified-gone");
+
+            // 12. Deleted environment root -> verified-gone.
+            yield* fx.fs.remove(fx.home, { recursive: true });
+            const envGone = yield* proofs.proveDestinationRecoveryOrGone(
+              envWitness,
+              envProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(envGone.kind, "verified-gone");
           }),
         );
       }),

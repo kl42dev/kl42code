@@ -40,6 +40,13 @@ import {
   type CopyUndoPreviewInput,
   type CopyUndoPreviewResult,
 } from "./skillCopyUndo.ts";
+import {
+  applyCopyRepair,
+  previewCopyRepair,
+  type CopyRepairApplyInput,
+  type CopyRepairPreviewInput,
+  type CopyRepairPreviewResult,
+} from "./skillOperationRepair.ts";
 
 export type {
   CopyInstallApplyInput,
@@ -48,6 +55,9 @@ export type {
   CopyRemoveApplyInput,
   CopyRemovePreviewInput,
   CopyRemovePreviewResult,
+  CopyRepairApplyInput,
+  CopyRepairPreviewInput,
+  CopyRepairPreviewResult,
   CopyUndoApplyInput,
   CopyUndoPreviewInput,
   CopyUndoPreviewResult,
@@ -80,6 +90,12 @@ export interface SkillPlacementsShape {
   ) => Effect.Effect<CopyUndoPreviewResult, never>;
   readonly applyCopyUndo: (
     input: CopyUndoApplyInput,
+  ) => Effect.Effect<Executor.SkillOperationExecuteResult, SkillOperationExecutorError>;
+  readonly previewCopyRepair: (
+    input: CopyRepairPreviewInput,
+  ) => Effect.Effect<CopyRepairPreviewResult, never>;
+  readonly applyCopyRepair: (
+    input: CopyRepairApplyInput,
   ) => Effect.Effect<Executor.SkillOperationExecuteResult, SkillOperationExecutorError>;
 }
 
@@ -123,6 +139,12 @@ const make = Effect.gen(function* () {
     ),
     applyCopyUndo: Effect.fn("SkillPlacements.applyCopyUndo")((input) =>
       applyCopyUndo(deps, input),
+    ),
+    previewCopyRepair: Effect.fn("SkillPlacements.previewCopyRepair")((input) =>
+      previewCopyRepair(deps, input),
+    ),
+    applyCopyRepair: Effect.fn("SkillPlacements.applyCopyRepair")((input) =>
+      applyCopyRepair(deps, input),
     ),
   } satisfies SkillPlacementsShape;
 });

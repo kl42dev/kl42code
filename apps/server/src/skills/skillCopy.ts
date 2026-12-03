@@ -95,9 +95,10 @@ import {
 import {
   buildCopyPublishOnlySteps,
   buildCopyQuarantineSteps,
+  planOwnedGitExcludesForPreview,
+  verifyGitStateForSeal,
   type CopyStepPublishSource,
 } from "./skillCopySteps.ts";
-import { planSkillExcludeEdit } from "./skillGitPaths.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import {
   buildSkillRootClaims,
@@ -410,18 +411,6 @@ export interface CopyDependencies {
   readonly source?: SkillMutationSource["Service"] | undefined;
 }
 
-function sameStringArray(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
-  if (left.length !== right.length) {
-    return false;
-  }
-  for (let index = 0; index < left.length; index += 1) {
-    if (left[index] !== right[index]) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function copyInstallPreconditionDigest(input: {
   readonly witness: SkillCheckoutWitness;
   readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
@@ -534,119 +523,7 @@ export function mapJournalFailure(error: unknown): SkillOperationExecutorError {
   return toExecutorError("storage-error", error);
 }
 
-export const planOwnedGitExcludesForPreview = Effect.fn("skillCopy.planOwnedGitExcludesForPreview")(
-  function* (
-    deps: Pick<CopyDependencies, "excludes">,
-    input: {
-      readonly proved: ProvedTarget;
-      readonly environmentId: EnvironmentId;
-      readonly verifyPaths: ReadonlyArray<string>;
-    },
-  ): Effect.fn.Return<
-    | {
-        readonly ok: true;
-        readonly gitPlan: CopyInstallGitPlan;
-        readonly needsExcludeWrite: boolean;
-      }
-    | {
-        readonly ok: false;
-        readonly reason: "git-exclude-unavailable" | "git-exclude-ineffective";
-      },
-    never
-  > {
-    if (input.proved.git.kind === "none") {
-      return {
-        ok: true,
-        gitPlan: { kind: "none", reason: input.proved.git.reason },
-        needsExcludeWrite: false,
-      };
-    }
-    const inspectedResult = yield* Effect.result(
-      deps.excludes.inspect({
-        target: input.proved,
-        environmentId: input.environmentId,
-        verifyPaths: input.verifyPaths,
-      }),
-    );
-    if (Result.isFailure(inspectedResult) || inspectedResult.success.status !== "ok") {
-      return { ok: false, reason: "git-exclude-unavailable" };
-    }
-    const inspected = inspectedResult.success;
-    const expectedEdit = planSkillExcludeEdit({
-      existing: null,
-      environmentId: input.environmentId,
-      rules: { managedLinkLeaves: inspected.managedLeaves, slotsInUse: true },
-    });
-    if (!expectedEdit.ok || expectedEdit.blockDigest === null) {
-      return { ok: false, reason: "git-exclude-unavailable" };
-    }
-    const expectedBlockDigest = expectedEdit.blockDigest as LibraryContentDigest;
-    const needsExcludeWrite =
-      !inspected.blockPresent ||
-      !inspected.hasReservedSlotRules ||
-      inspected.blockDigest !== expectedBlockDigest;
-
-    if (inspected.verification?.status === "ineffective") {
-      const obstruction = inspected.verification.obstruction;
-      if (!needsExcludeWrite || obstruction === "tracked" || obstruction === "negated") {
-        return { ok: false, reason: "git-exclude-ineffective" };
-      }
-    }
-    return {
-      ok: true,
-      gitPlan: {
-        kind: "owned",
-        environmentId: input.environmentId,
-        initialBlockPresent: inspected.blockPresent,
-        initialBlockDigest: inspected.blockDigest as LibraryContentDigest | null,
-        expectedBlockDigest,
-        managedLinkLeaves: [...inspected.managedLeaves],
-      },
-      needsExcludeWrite,
-    };
-  },
-);
-
-export const verifyGitStateForSeal = Effect.fn("skillCopy.verifyGitStateForSeal")(function* (
-  deps: Pick<CopyDependencies, "excludes">,
-  input: {
-    readonly proved: ProvedTarget;
-    readonly environmentId: EnvironmentId;
-    readonly git: CopyInstallGitPlan;
-  },
-): Effect.fn.Return<void, SkillOperationExecutorError> {
-  if (input.proved.git.kind !== input.git.kind) {
-    return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
-  }
-  if (input.proved.git.kind === "owned" && input.git.kind === "owned") {
-    const inspected = yield* deps.excludes
-      .inspect({
-        target: input.proved,
-        environmentId: input.environmentId,
-      })
-      .pipe(
-        Effect.mapError((error) =>
-          toExecutorError("changed", error, COPY_REFUSAL_GUIDANCE.changed),
-        ),
-      );
-    if (
-      inspected.status !== "ok" ||
-      inspected.blockPresent !== input.git.initialBlockPresent ||
-      inspected.blockDigest !== input.git.initialBlockDigest ||
-      !sameStringArray(inspected.managedLeaves, input.git.managedLinkLeaves)
-    ) {
-      return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
-    }
-    return;
-  }
-  if (
-    input.proved.git.kind === "none" &&
-    input.git.kind === "none" &&
-    input.proved.git.reason !== input.git.reason
-  ) {
-    return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
-  }
-});
+export { planOwnedGitExcludesForPreview, verifyGitStateForSeal };
 
 interface ProvedOwnedCopySnapshot {
   readonly placementId: SkillPlacementId;

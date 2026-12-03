@@ -229,6 +229,18 @@ export type SetupClaudeSpellingCheck = {
   readonly claudeAliasIdentity: Identity | null;
 };
 
+export type VerifiedGoneCheckoutProof = {
+  readonly kind: "verified-gone";
+  readonly boundaryPath: string;
+  readonly missingPath: string;
+  readonly containingBoundary: Directory;
+  readonly observedAt: string;
+};
+
+export type RepairDestinationProof =
+  | { readonly kind: "present"; readonly target: ProvedTarget }
+  | VerifiedGoneCheckoutProof;
+
 /** @public Consumed by S2-C when the operation handlers land. */
 export class SkillMutationTarget extends Context.Service<
   SkillMutationTarget,
@@ -250,6 +262,17 @@ export class SkillMutationTarget extends Context.Service<
       targetIdentity: SkillOperationTargetIdentity,
       leaf: string,
     ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
+    readonly proveDestinationRecoveryOrGone: (
+      witness: SkillCheckoutWitness,
+      targetIdentity: SkillOperationTargetIdentity,
+      leaf: string,
+    ) => Effect.Effect<RepairDestinationProof, SkillMutationTargetError>;
+    readonly proveRepairDestination: (
+      session: SkillMutationSession,
+      witness: SkillCheckoutWitness,
+      targetIdentity: SkillOperationTargetIdentity,
+      leaf: string,
+    ) => Effect.Effect<RepairDestinationProof, SkillMutationTargetError>;
     readonly proveLinkPreflight: (
       proved: ProvedTarget,
     ) => Result.Result<void, SkillMutationTargetError>;
@@ -1044,6 +1067,255 @@ const make = Effect.gen(function* () {
       },
     );
 
+  const GONE_CANDIDATE_REASONS = new Set<SkillMutationTargetError["reason"]>([
+    "checkout-fallback",
+    "target-unavailable",
+    "wrong-checkout",
+    "changed",
+    // SkillCheckoutTarget maps a missing registered workspaceRoot to "unreadable";
+    // verifyCheckoutGone still strictly refuses denied/unreadable probes via no-follow lstat + readDirectory.
+    "unreadable",
+  ]);
+
+  const verifyNoFollowDirectoryOrMissing = Effect.fnUntraced(function* (
+    targetPath: string,
+    expectedIdentity: Identity,
+  ): Effect.fn.Return<"missing" | "matched", SkillMutationTargetError> {
+    const parsed = path.parse(targetPath);
+    const segments = targetPath
+      .slice(parsed.root.length)
+      .split(path.sep)
+      .filter((segment) => segment.length > 0);
+    let current = parsed.root;
+    let lastStat: FileSystem.File.Info | null = null;
+    for (const segment of segments) {
+      current = path.join(current, segment);
+      const stat = yield* lstat(current);
+      if (stat === null) {
+        return "missing";
+      }
+      if (stat.type === "SymbolicLink" || stat.type !== "Directory") {
+        return yield* refuse("changed");
+      }
+      lastStat = stat;
+    }
+    if (lastStat === null) {
+      return yield* refuse("changed");
+    }
+    const id = yield* identity(lastStat);
+    if (!sameIdentity(id, expectedIdentity)) {
+      return yield* refuse("changed");
+    }
+    return "matched";
+  });
+
+  const verifyCheckoutGone = Effect.fn("SkillMutationTarget.verifyCheckoutGone")(function* (
+    witness: SkillCheckoutWitness,
+    expectedTargetIdentity: SkillOperationTargetIdentity,
+    leaf: string,
+    originalFailureReason: SkillMutationTargetError["reason"],
+  ): Effect.fn.Return<VerifiedGoneCheckoutProof, SkillMutationTargetError> {
+    if (!portableLeaf(leaf.normalize("NFC"))) {
+      return yield* refuse("invalid-leaf");
+    }
+    const expectedIdentityFromWitness = SkillOperationTargetIdentity.make(
+      `skill:v1:${digest([witness.scope, witness.projectId, witness.checkoutKey, NEUTRAL, leaf.normalize("NFC").toLowerCase()])}`,
+    );
+    if (expectedIdentityFromWitness !== expectedTargetIdentity) {
+      return yield* refuse("changed");
+    }
+    if (
+      !path.isAbsolute(witness.boundaryPath) ||
+      path.normalize(witness.boundaryPath) !== witness.boundaryPath ||
+      path.dirname(witness.boundaryPath) === witness.boundaryPath
+    ) {
+      return yield* refuse("target-unavailable");
+    }
+
+    const state = yield* bounded(config.stateDir);
+    const statePath =
+      state.status === "found"
+        ? state.canonicalPath
+        : state.status === "not-found"
+          ? state.canonicalLocation
+          : null;
+    if (statePath === null) {
+      return yield* refuse("unreadable");
+    }
+    if (
+      isWithinExactRoot(path, witness.boundaryPath, statePath) ||
+      (yield* internalPathGuard.isProtectedPath(witness.boundaryPath))
+    ) {
+      return yield* refuse("protected");
+    }
+
+    // Verify recorded registration or environment context without falling back to registered checkout.
+    if (witness.scope === "environment") {
+      const resolvedHome = yield* bounded(home);
+      if (resolvedHome.status === "found") {
+        return yield* refuse("changed");
+      }
+      if (resolvedHome.status !== "not-found") {
+        return yield* refuse("unreadable");
+      }
+      if (resolvedHome.canonicalLocation !== witness.boundaryPath) {
+        return yield* refuse("target-unavailable");
+      }
+    } else {
+      if (witness.projectId === null || witness.workspaceRoot === null) {
+        return yield* refuse("target-unavailable");
+      }
+      const project = yield* projects
+        .get(witness.projectId)
+        .pipe(Effect.mapError(() => refuse("unreadable")));
+      if (
+        Option.isSome(project) &&
+        project.value.deletedAt === null &&
+        project.value.workspaceRoot !== witness.workspaceRoot
+      ) {
+        return yield* refuse("target-unavailable");
+      }
+      if (witness.scope === "worktree" && witness.git.kind === "owned") {
+        yield* verifyNoFollowDirectoryOrMissing(
+          witness.git.commonDirPath,
+          parseSkillIdentity(witness.git.commonDirIdentity),
+        );
+      }
+    }
+
+    // Strict no-follow component-by-component walk from root to witness.boundaryPath.
+    const parsed = path.parse(witness.boundaryPath);
+    const rootPath = parsed.root;
+    const segments = witness.boundaryPath
+      .slice(rootPath.length)
+      .split(path.sep)
+      .filter((segment) => segment.length > 0);
+    if (segments.length === 0) {
+      return yield* refuse("target-unavailable");
+    }
+    const rootStat = yield* lstat(rootPath);
+    if (rootStat === null || rootStat.type !== "Directory") {
+      return yield* refuse("unreadable");
+    }
+
+    let current = rootPath;
+    let lastExistingDir: Directory | null = null;
+    let missingPath: string | null = null;
+    let missingName: string | null = null;
+
+    for (const segment of segments) {
+      const nextPath = path.join(current, segment);
+      if (
+        isWithinExactRoot(path, nextPath, statePath) ||
+        (yield* internalPathGuard.isProtectedPath(nextPath))
+      ) {
+        return yield* refuse("protected");
+      }
+      const stat = yield* lstat(nextPath);
+      if (stat === null) {
+        missingPath = nextPath;
+        missingName = segment;
+        break;
+      }
+      if (stat.type === "SymbolicLink" || stat.type !== "Directory") {
+        return yield* refuse("changed");
+      }
+      lastExistingDir = { path: nextPath, identity: yield* identity(stat) };
+      current = nextPath;
+    }
+
+    if (missingPath === null || missingName === null) {
+      // Boundary path still exists on disk (replacement inode or live directory) -> never gone.
+      // Preserve "unreadable" if the initial recovery probe failed unreadable below a still-present boundary.
+      return yield* refuse(originalFailureReason === "unreadable" ? "unreadable" : "changed");
+    }
+    if (lastExistingDir === null) {
+      // Absence directly under filesystem root cannot distinguish a detached mount from deletion.
+      return yield* refuse("target-unavailable");
+    }
+
+    // Same-device check ensures the containing boundary is on the same mounted filesystem as the
+    // recorded checkout rather than an empty mountpoint parent after detaching an external volume.
+    const recordedBoundaryIdentity = parseSkillIdentity(witness.boundaryIdentity);
+    if (lastExistingDir.identity.dev !== recordedBoundaryIdentity.dev) {
+      return yield* refuse("target-unavailable");
+    }
+
+    // Positive listing check catches execute-only (0o111) or denied (0o000) containing directories
+    // and confirms no case-colliding sibling replaced the missing directory.
+    const entries = yield* fs
+      .readDirectory(lastExistingDir.path)
+      .pipe(Effect.mapError(() => refuse("unreadable")));
+    const foldedMissing = missingName.normalize("NFC").toLowerCase();
+    if (
+      entries.includes(missingName) ||
+      entries.some((entry) => entry.normalize("NFC").toLowerCase() === foldedMissing)
+    ) {
+      return yield* refuse("changed");
+    }
+
+    const recheckMissing = yield* lstat(missingPath);
+    if (recheckMissing !== null) {
+      return yield* refuse("changed");
+    }
+    const recheckContaining = yield* lstat(lastExistingDir.path);
+    if (
+      recheckContaining === null ||
+      recheckContaining.type !== "Directory" ||
+      !sameIdentity(lastExistingDir.identity, yield* identity(recheckContaining))
+    ) {
+      return yield* refuse("changed");
+    }
+
+    return {
+      kind: "verified-gone",
+      boundaryPath: witness.boundaryPath,
+      missingPath,
+      containingBoundary: lastExistingDir,
+      observedAt: digest([
+        "verified-gone:v1",
+        witness.scope,
+        witness.projectId,
+        witness.checkoutKey,
+        witness.boundaryPath,
+        missingPath,
+        lastExistingDir,
+      ]),
+    } satisfies VerifiedGoneCheckoutProof;
+  });
+
+  const proveDestinationRecoveryOrGone: SkillMutationTarget["Service"]["proveDestinationRecoveryOrGone"] =
+    Effect.fn("SkillMutationTarget.proveDestinationRecoveryOrGone")(
+      function* (witness, expectedTargetIdentity, leaf) {
+        const presentResult = yield* Effect.result(
+          proveDestinationRecovery(witness, expectedTargetIdentity, leaf),
+        );
+        if (Result.isSuccess(presentResult)) {
+          return {
+            kind: "present",
+            target: presentResult.success,
+          } satisfies RepairDestinationProof;
+        }
+        if (!GONE_CANDIDATE_REASONS.has(presentResult.failure.reason)) {
+          return yield* presentResult.failure;
+        }
+        return yield* verifyCheckoutGone(
+          witness,
+          expectedTargetIdentity,
+          leaf,
+          presentResult.failure.reason,
+        );
+      },
+    );
+
+  const proveRepairDestination: SkillMutationTarget["Service"]["proveRepairDestination"] =
+    Effect.fn("SkillMutationTarget.proveRepairDestination")(
+      function* (session, witness, expectedTargetIdentity, leaf) {
+        yield* requireSkillMutationAuthority(session);
+        return yield* proveDestinationRecoveryOrGone(witness, expectedTargetIdentity, leaf);
+      },
+    );
+
   const proveSetupParents: SkillMutationTarget["Service"]["proveSetupParents"] = Effect.fn(
     "SkillMutationTarget.proveSetupParents",
   )(function* (session, destination) {
@@ -1293,6 +1565,8 @@ const make = Effect.gen(function* () {
     proveDestination,
     proveOwnedDestination,
     proveDestinationRecovery,
+    proveDestinationRecoveryOrGone,
+    proveRepairDestination,
     proveLinkPreflight,
     proveSetupParents,
     proveSetup,
