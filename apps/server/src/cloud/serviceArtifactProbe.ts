@@ -63,6 +63,15 @@ export function readRuntimeCapabilities(result: ProbeOutput) {
   return { status: "ready", versions: versions as ReadonlyArray<number> } as const;
 }
 
+export function runtimeCanReadSecretStore(
+  capabilities: ReturnType<typeof readRuntimeCapabilities>,
+  version: number,
+) {
+  return capabilities.status === "ready"
+    ? capabilities.versions.includes(version)
+    : capabilities.status === "missing" && version === 1;
+}
+
 export type ServicePreflightResult =
   | {
       readonly status: "ready";

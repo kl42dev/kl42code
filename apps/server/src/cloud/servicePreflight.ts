@@ -23,6 +23,7 @@ import {
   LAUNCHER_GUARD_ARGS,
   type ServiceArtifactCommand,
   readRuntimeCapabilities,
+  runtimeCanReadSecretStore,
   readServicePreflightResult,
   RUNTIME_CAPABILITIES_ARGS,
   SERVICE_CAPABILITIES_TIMEOUT_MS,
@@ -225,11 +226,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     const capabilities = readRuntimeCapabilities(
       yield* run(RUNTIME_CAPABILITIES_ARGS, SERVICE_CAPABILITIES_TIMEOUT_MS),
     );
-    if (
-      capabilities.status === "invalid" ||
-      (capabilities.status === "missing" && admission.version === 2) ||
-      (capabilities.status === "ready" && !capabilities.versions.includes(admission.version))
-    ) {
+    if (!runtimeCanReadSecretStore(capabilities, admission.version)) {
       return yield* blocked(
         "The target runtime could not confirm it supports this T3 home's secret-store layout.",
       );

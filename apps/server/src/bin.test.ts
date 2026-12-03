@@ -23,6 +23,7 @@ import {
   acquireIsolatedHomeFixture,
   buildSanitizedChildEnv,
 } from "./auth/secretStoreIsolation.testkit.ts";
+import { SERVICE_LAUNCHER_PROTOCOL } from "./cloud/serviceProtocol.ts";
 import { makeWsServiceLauncher } from "./cloud/wsServiceLauncher.ts";
 import { writeServiceState } from "./serviceLauncher.ts";
 
@@ -243,7 +244,7 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
         `import { createRequire } from "node:module";
 export function runCliCommand() {
   if (process.argv.includes("__service-preflight")) {
-    console.log(JSON.stringify({ status: "ready", launcherProtocol: 3, version: "1.1.0" }));
+    console.log(JSON.stringify({ status: "ready", launcherProtocol: ${SERVICE_LAUNCHER_PROTOCOL}, version: "1.1.0" }));
     return;
   }
   createRequire(import.meta.url)("ffi-" + "rs");
@@ -291,7 +292,7 @@ export function runCliCommand() {
       yield* fs.writeFileString(path.join(runtimeDir, ".install-complete"), version);
       yield* Effect.promise(() =>
         writeServiceState(path.join(baseDir, "runtime", "service-state.json"), {
-          protocol: 3,
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: version,
         }),
       );

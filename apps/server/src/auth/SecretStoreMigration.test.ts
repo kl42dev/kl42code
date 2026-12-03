@@ -12,6 +12,10 @@ import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
 import { fixtureCli } from "../cli/secretsStore.testkit.ts";
+import {
+  readRuntimeCapabilities,
+  runtimeCanReadSecretStore,
+} from "../cloud/serviceArtifactProbe.ts";
 import { readServiceLayout } from "../cloud/serviceLayoutAdmission.ts";
 import * as ServerConfig from "../config.ts";
 import { holdServerOwnershipLock } from "../serverOwnership.ts";
@@ -21,7 +25,11 @@ import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks, reserveStoreWriter } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
 import { SecretStoreDiskError, StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
-import { fourthReviewPaths, reviewImages } from "./secretStoreReviewImages.testkit.ts";
+import {
+  fourthReviewImages,
+  fourthReviewPaths,
+  reviewImages,
+} from "./secretStoreReviewImages.testkit.ts";
 import {
   finishOwnedSecretStoreCleanup,
   runSecretStoreTransition,
@@ -80,7 +88,7 @@ it.effect.each([
       Effect.result,
     );
     expect.soft(classifySecretStoreLayout(stateDir)).toEqual(layout);
-    expect.soft(readServiceLayout(stateDir)).toBe(layout.status);
+    expect.soft(readServiceLayout(stateDir)).toBe(foreign ? "unproved" : "legacy");
     expect
       .soft(admitted)
       .toMatchObject(
@@ -97,12 +105,19 @@ it.effect.each([
 const layoutImages = [
   // Image, read-only admission, launcher, startup, status, recovery.
   ["legacy", "admitted", "legacy", "admitted", "legacy", "legacy"],
-  ["sealed", "admitted", "v2", "admitted", "v2", "v2"],
-  ["corrupt sealed record", "admitted", "v2", "record_corrupt", "record_corrupt", "record_corrupt"],
+  ["sealed", "admitted", "start the capable runtime", "admitted", "v2", "v2"],
+  [
+    "corrupt sealed record",
+    "admitted",
+    "start the capable runtime",
+    "record_corrupt",
+    "record_corrupt",
+    "record_corrupt",
+  ],
   [
     "owned first marker",
     "layout_recovery",
-    "legacy_cleanup",
+    "start the capable runtime",
     "admitted",
     "discard-marker-temp",
     "legacy",
@@ -110,7 +125,7 @@ const layoutImages = [
   [
     "A: wrong-phase cleanup temp",
     "unexpected_marker_temp",
-    "unsafe_layout",
+    "start the capable runtime",
     "unexpected_marker_temp",
     "unexpected_marker_temp",
     "unexpected_marker_temp",
@@ -118,7 +133,7 @@ const layoutImages = [
   [
     "B: transition root is a file",
     "unexpected_artifact",
-    "unsafe_layout",
+    "start the capable runtime",
     "unexpected_artifact",
     "unexpected_artifact",
     "unexpected_artifact",
@@ -126,7 +141,7 @@ const layoutImages = [
   [
     "C: missing transition root before retirement",
     "missing_image",
-    "unsafe_layout",
+    "start the capable runtime",
     "missing_image",
     "missing_image",
     "missing_image",
@@ -134,7 +149,7 @@ const layoutImages = [
   [
     "D: one-link temp beside a live key",
     "unexpected_key_temp",
-    "unsafe_layout",
+    "start the capable runtime",
     "unexpected_key_temp",
     "unexpected_key_temp",
     "unexpected_key_temp",
@@ -146,7 +161,7 @@ const layoutImages = [
   [
     "H: wide sealed store",
     "unexpected_layout",
-    "unsafe_layout",
+    "start the capable runtime",
     "unexpected_layout",
     "unexpected_layout",
     "unexpected_layout",
@@ -154,23 +169,23 @@ const layoutImages = [
   [
     "I: wide live fence",
     "unexpected_layout",
-    "unsafe_layout",
+    "start the capable runtime",
     "unexpected_layout",
     "unexpected_layout",
     "unexpected_layout",
   ],
   [
     "J: foreign sealed entry",
-    "unexpected_artifact",
-    "unsafe_layout",
+    "admitted",
+    "start the capable runtime",
     "unexpected_artifact",
     "unexpected_artifact",
     "unexpected_artifact",
   ],
   [
     "K: corrupt record and foreign sealed entry",
-    "unexpected_artifact",
-    "unsafe_layout",
+    "admitted",
+    "start the capable runtime",
     "unexpected_artifact",
     "unexpected_artifact",
     "unexpected_artifact",
@@ -178,7 +193,7 @@ const layoutImages = [
   [
     "L: obsolete transition root",
     "unexpected_artifact",
-    "unsafe_layout",
+    "start the capable runtime",
     "unexpected_artifact",
     "unexpected_artifact",
     "unexpected_artifact",
@@ -186,7 +201,7 @@ const layoutImages = [
   [
     "P2-5a: candidate corrupted before commit publication",
     "layout_recovery",
-    "layout_recovery",
+    "start the capable runtime",
     "layout_recovery",
     "unexpected_marker_temp",
     "unexpected_marker_temp",
@@ -194,7 +209,7 @@ const layoutImages = [
   [
     "P2-5b: prepare retirement remainder changed",
     "layout_recovery",
-    "layout_recovery",
+    "start the capable runtime",
     "layout_recovery",
     "manifest_mismatch",
     "manifest_mismatch",
@@ -202,7 +217,7 @@ const layoutImages = [
   [
     "P2-5c: wide marker",
     "invalid_journal",
-    "unsafe_layout",
+    "start the capable runtime",
     "invalid_journal",
     "invalid_journal",
     "invalid_journal",
@@ -210,7 +225,7 @@ const layoutImages = [
   [
     "P2-5c: foreign cleanup temp",
     "unexpected_marker_temp",
-    "unsafe_layout",
+    "start the capable runtime",
     "unexpected_marker_temp",
     "unexpected_marker_temp",
     "unexpected_marker_temp",
@@ -218,7 +233,7 @@ const layoutImages = [
   [
     "P2-5d: absent state with owned key temp",
     "layout_recovery",
-    "legacy_cleanup",
+    "start the capable runtime",
     "admitted",
     "discard-key-temp",
     "legacy",
@@ -226,7 +241,7 @@ const layoutImages = [
   [
     "P2-5d: absent state with foreign key temp",
     "unexpected_key_temp",
-    "unsafe_layout",
+    "start the capable runtime",
     "unexpected_key_temp",
     "unexpected_key_temp",
     "unexpected_key_temp",
@@ -355,7 +370,17 @@ const assessLayout = Effect.fn("test.assessSecretStoreLayout")(function* (
     fixture.baseDir,
     fixture.stateDir,
   ).pipe(Effect.result);
-  const launcher = readServiceLayout(fixture.stateDir);
+  const quick = readServiceLayout(fixture.stateDir);
+  const launcher = (versions: ReadonlyArray<number>) => {
+    if (quick === "legacy") return "legacy";
+    const reply = readRuntimeCapabilities({
+      code: 0,
+      stdout: JSON.stringify({ secretStoreReadVersions: versions }),
+    });
+    return runtimeCanReadSecretStore(reply, 2)
+      ? "start the capable runtime"
+      : "park: no capable runtime";
+  };
   const status = yield* Effect.promise(() => statusSecretStore(fixture));
   const recovered = yield* fixtureCli(fixture).run("recover").pipe(Effect.result);
   const after =
@@ -364,6 +389,10 @@ const assessLayout = Effect.fn("test.assessSecretStoreLayout")(function* (
       : /refused \(([^)]+)\)/i.exec(recovered.failure.message)?.[1];
   const startup = yield* Effect.scoped(
     Effect.gen(function* () {
+      yield* SecretStoreAdmission.checkStartupLayoutReadOnly(
+        beforeStartup.baseDir,
+        beforeStartup.stateDir,
+      );
       yield* ServerConfig.ensureMinimalStateDirectory(beforeStartup.stateDir);
       yield* holdServerOwnershipLock(NodePath.join(beforeStartup.stateDir, "server-runtime.json"));
       yield* finishOwnedSecretStoreCleanup(beforeStartup);
@@ -378,7 +407,7 @@ const assessLayout = Effect.fn("test.assessSecretStoreLayout")(function* (
   ).pipe(Effect.result);
   const answers = [
     admission._tag === "Success" ? "admitted" : admission.failure.reason,
-    launcher,
+    launcher([1, 2]),
     startup._tag === "Success"
       ? "admitted"
       : "reason" in startup.failure
@@ -387,7 +416,7 @@ const assessLayout = Effect.fn("test.assessSecretStoreLayout")(function* (
     actionName(status.action),
     after,
   ];
-  return { answers, status };
+  return { answers, status, withoutCapableRuntime: launcher([1]) };
 });
 
 const layoutTestLayers = Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer);
@@ -396,7 +425,10 @@ it.effect.each(layoutImages)("agrees across store entry points for %s", ([scenar
   Effect.gen(function* () {
     const fixture = yield* createLayoutImage(scenario);
     const beforeStartup = yield* createLayoutImage(scenario);
-    const { answers, status } = yield* assessLayout(fixture, beforeStartup);
+    const { answers, status, withoutCapableRuntime } = yield* assessLayout(fixture, beforeStartup);
+    expect(withoutCapableRuntime).toBe(
+      expected[1] === "legacy" ? "legacy" : "park: no capable runtime",
+    );
     expect(answers).toEqual(expected);
     if (
       scenario === "J: foreign sealed entry" ||
@@ -408,31 +440,46 @@ it.effect.each(layoutImages)("agrees across store entry points for %s", ([scenar
   }).pipe(Effect.provide(layoutTestLayers)),
 );
 
-it.effect.each(reviewImages)("third-review layout agreement for $label", (image) =>
-  Effect.gen(function* () {
-    const make = Effect.gen(function* () {
-      const fixture = yield* acquireIsolatedHomeFixture("t3-layout-third-review-", {
-        createBaseDir: true,
-        createStateDir: image.createStateDir,
+it.effect.each([...reviewImages, ...fourthReviewImages])(
+  "review layout agreement for $label",
+  (image) =>
+    Effect.gen(function* () {
+      const make = Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-layout-review-", {
+          createBaseDir: true,
+          createStateDir: image.createStateDir,
+        });
+        if (image.restoreMode !== undefined) {
+          const name = NodePath.join(fixture.baseDir, image.restoreMode);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              if (NodeFS.existsSync(name)) NodeFS.chmodSync(name, 0o700);
+            }),
+          );
+        }
+        const changed = yield* Effect.promise(async () => image.setup(fixture));
+        return { ...fixture, ...changed };
       });
-      const changed = yield* Effect.promise(async () => image.setup(fixture));
-      return { ...fixture, ...changed };
-    });
-    const fixture = yield* make;
-    const beforeStartup = yield* make;
-    const expected = image.expect(fixture);
-    if (/^L[0-9]/.test(image.label)) {
-      using native = vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation(() => {
-        throw new SkillTreeNative.SkillTreeNativeError({ call: "load", reason: "unsupported" });
-      });
-      expect
-        .soft(readServiceLayout(fixture.stateDir))
-        .toBe(image.quick ? "legacy" : "unsupported_layout");
-      expect.soft(native).toHaveBeenCalledTimes(image.quick ? 0 : 1);
-    }
-    const { answers } = yield* assessLayout(fixture, beforeStartup);
-    expect(answers).toEqual(expected);
-  }).pipe(Effect.provide(layoutTestLayers)),
+      const fixture = yield* make;
+      const beforeStartup = yield* make;
+      const expected = image.expect(fixture);
+      if (image.quick || /^L[0-9]/.test(image.label)) {
+        using native = vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation(() => {
+          throw new SkillTreeNative.SkillTreeNativeError({ call: "load", reason: "unsupported" });
+        });
+        expect.soft(readServiceLayout(fixture.stateDir)).toBe(image.quick ? "legacy" : "unproved");
+        expect.soft(native).not.toHaveBeenCalled();
+        expect
+          .soft(classifySecretStoreLayout(fixture.stateDir, fixture.baseDir).status)
+          .toBe(image.quick ? "legacy" : "unsupported_layout");
+        expect.soft(native).toHaveBeenCalledTimes(image.quick ? 0 : 1);
+      }
+      const { answers, withoutCapableRuntime } = yield* assessLayout(fixture, beforeStartup);
+      expect(withoutCapableRuntime).toBe(
+        expected[1] === "legacy" ? "legacy" : "park: no capable runtime",
+      );
+      expect(answers).toEqual(expected);
+    }).pipe(Effect.provide(layoutTestLayers)),
 );
 
 it.effect.each([
@@ -614,8 +661,14 @@ it.effect.each([
         );
       expect(messages.join("\n")).toContain("Records were not checked.");
     }
-    expect.soft(prefix.mock.contexts.some((file) => file.name === scratchName)).toBe(false);
-    expect.soft(records.mock.contexts.some((file) => file.name === record)).toBe(false);
+    expect
+      .soft(
+        prefix.mock.contexts.some((file) => file instanceof StoreFile && file.name === scratchName),
+      )
+      .toBe(false);
+    expect
+      .soft(records.mock.contexts.some((file) => file instanceof StoreFile && file.name === record))
+      .toBe(false);
     expect(listings).toBe(0);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -1104,9 +1157,8 @@ it.effect.each([
         NodeFS.writeFileSync(NodePath.join(sealed, "stray.txt"), "fixture", { mode: 0o600 });
     }
     const reason = "unexpected_artifact";
-    expect
-      .soft(classifySecretStoreLayout(fixture.stateDir))
-      .toMatchObject({ status: "unsafe_layout", reason });
+    const layout = phase === "downgrade_prepare" ? "layout_recovery" : phase;
+    expect.soft(classifySecretStoreLayout(fixture.stateDir)).toMatchObject({ status: layout });
     expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
       phase,
       action: { refuse: reason },

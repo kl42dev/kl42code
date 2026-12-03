@@ -658,11 +658,22 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
       };
     } else if (
       prepare?.candidateDir !== undefined &&
-      retirement !== undefined &&
+      candidate.directory !== undefined &&
       candidateProof === undefined
     ) {
-      const checked = await verifyImage(candidate, retirement.digest, undefined, retirement);
-      disk = { ...disk, [candidateName]: checked.entry };
+      if (retirement !== undefined) {
+        const checked = await verifyImage(candidate, retirement.digest, undefined, retirement);
+        disk = { ...disk, [candidateName]: checked.entry };
+      } else {
+        try {
+          for (const name of candidate.directory.names()) {
+            using _file = recordFile(candidate.directory, name, false);
+          }
+        } catch (cause) {
+          if (diskReason(cause) !== "unexpected_artifact") throw cause;
+          disk = { ...disk, namespace: "unexpected_members" };
+        }
+      }
     }
     let action = decideSecretStoreRecovery(phase, disk);
     if (

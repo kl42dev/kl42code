@@ -20,6 +20,7 @@ import {
   readLauncherGuard,
   LAUNCHER_GUARD_ARGS,
   readRuntimeCapabilities,
+  runtimeCanReadSecretStore,
   readServicePreflightResult,
   RUNTIME_CAPABILITIES_ARGS,
   runServiceArtifactProbe,
@@ -1416,11 +1417,7 @@ export class Launcher {
           signal,
         ),
       );
-      if (
-        capabilities.status === "invalid" ||
-        (capabilities.status === "missing" && storeVersion === 2) ||
-        (capabilities.status === "ready" && !capabilities.versions.includes(storeVersion))
-      ) {
+      if (!runtimeCanReadSecretStore(capabilities, storeVersion)) {
         return { status: "blocked" };
       }
       if (capabilities.status === "ready") {

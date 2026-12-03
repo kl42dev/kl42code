@@ -27,6 +27,7 @@ type Image = {
   readonly setup: Setup;
   readonly createStateDir: boolean;
   readonly quick: boolean;
+  readonly restoreMode?: string;
   readonly expect: (fixture: IsolatedHomeFixture) => ReviewAnswers;
 };
 
@@ -123,18 +124,15 @@ function installedStartupFiles(fixture: IsolatedHomeFixture, legacy: boolean) {
   }
 }
 
+const currentRuntime = "start the capable runtime";
+
 const legacy: ReviewAnswers = ["admitted", "legacy", "admitted", "legacy", "legacy"];
-const stableV2: ReviewAnswers = ["admitted", "v2", "admitted", "v2", "v2"];
-const refuse = (reason: string, launcher = "unsafe_layout"): ReviewAnswers => [
-  reason,
-  launcher,
-  reason,
-  reason,
-  reason,
-];
+const markedLegacy: ReviewAnswers = ["admitted", currentRuntime, "admitted", "legacy", "legacy"];
+const stableV2: ReviewAnswers = ["admitted", currentRuntime, "admitted", "v2", "v2"];
+const refuse = (reason: string): ReviewAnswers => [reason, currentRuntime, reason, reason, reason];
 const ownedCleanupRefusal = (reason: string): ReviewAnswers => [
   "layout_recovery",
-  "v2_cleanup",
+  currentRuntime,
   reason,
   reason,
   reason,
@@ -144,31 +142,46 @@ const badLayout = refuse("unexpected_layout");
 const keyMissing = refuse("key_missing");
 const keyUnavailable = refuse("key_unavailable");
 const marker = refuse("unexpected_marker_temp");
-const restore = refuse("restore_journal", "restore_journal");
+const restore = refuse("restore_journal");
 const invalidJournal = refuse("invalid_journal");
 const missingImage = refuse("missing_image");
+const memberRefusal = (reason: string): ReviewAnswers => [
+  "admitted",
+  currentRuntime,
+  reason,
+  reason,
+  reason,
+];
+const transitionRefusal = (reason: string): ReviewAnswers => [
+  "layout_recovery",
+  currentRuntime,
+  "layout_recovery",
+  reason,
+  reason,
+];
+
 const expected = {
   C1: ownedCleanupRefusal("record_corrupt"),
   C2: keyMissing,
   C3: keyMissing,
   C4: badLayout,
   C5: keyUnavailable,
-  C6: legacy,
-  C7: legacy,
+  C6: markedLegacy,
+  C7: markedLegacy,
   C8: artifact,
   C9: keyMissing,
   C10: keyUnavailable,
   C11: keyUnavailable,
   C12: refuse("identity_mismatch"),
-  C13: artifact,
+  C13: ownedCleanupRefusal("unexpected_artifact"),
   C14: ownedCleanupRefusal("manifest_mismatch"),
-  C15: artifact,
+  C15: ownedCleanupRefusal("unexpected_artifact"),
   C16: keyMissing,
   C17: keyMissing,
   C18: refuse("proof_missing"),
   C19: refuse("identity_mismatch"),
-  C20: artifact,
-  C21: artifact,
+  C20: transitionRefusal("unexpected_artifact"),
+  C21: memberRefusal("unexpected_artifact"),
   C22: refuse("unexpected_key_temp"),
   C23: refuse("unexpected_key_temp"),
   T1: artifact,
@@ -198,21 +211,21 @@ const expected = {
   D11: badLayout,
   D12: badLayout,
   D13: badLayout,
-  D14: artifact,
-  D15: artifact,
+  D14: memberRefusal("unexpected_artifact"),
+  D15: memberRefusal("unexpected_artifact"),
   D16: restore,
   N1: invalidJournal,
   N2: marker,
   N3: badLayout,
   N4: badLayout,
-  N5: legacy,
+  N5: markedLegacy,
   N6: keyUnavailable,
   N7: keyUnavailable,
   N8: refuse("unexpected_key_temp"),
   N9: artifact,
   N10: artifact,
   N11: artifact,
-  N12: artifact,
+  N12: memberRefusal("unexpected_artifact"),
   N13: legacy,
   N14: artifact,
   N15: restore,
@@ -222,14 +235,14 @@ const expected = {
   L1: legacy,
   L2: legacy,
   L3: legacy,
-  L4: legacy,
+  L4: markedLegacy,
   L5: legacy,
   L6: legacy,
   L7: legacy,
   L8: legacy,
   L9: legacy,
   L10: legacy,
-  L11: legacy,
+  L11: markedLegacy,
   L12: legacy,
   L13: legacy,
   L14: legacy,
@@ -1089,4 +1102,247 @@ export const fourthReviewPaths: ReadonlyArray<{
       reviewUppercaseState(f);
     },
   },
+];
+
+function fourthImage(
+  label: string,
+  setup: Setup,
+  answers: ReviewAnswers | ((fixture: IsolatedHomeFixture) => ReviewAnswers),
+  options?: {
+    readonly createStateDir?: boolean;
+    readonly quick?: boolean;
+    readonly restoreMode?: string;
+  },
+): Image {
+  return {
+    label,
+    setup,
+    createStateDir: options?.createStateDir ?? true,
+    quick: options?.quick ?? false,
+    ...(options?.restoreMode === undefined ? {} : { restoreMode: options.restoreMode }),
+    expect: typeof answers === "function" ? answers : () => answers,
+  };
+}
+
+function foreignRetiree(fixture: IsolatedHomeFixture, name: string) {
+  NodeFS.writeFileSync(
+    NodePath.join(
+      fixture.stateDir,
+      ".secret-store-transition",
+      opIdOf(fixture.stateDir),
+      name,
+      "stray.txt",
+    ),
+    "fixture",
+    { mode: 0o600 },
+  );
+}
+
+export const fourthReviewImages: ReadonlyArray<Image> = [
+  ...fourthReviewPaths.map((row) =>
+    fourthImage(row.label, row.setup, (fixture) =>
+      row.caseAlias && !NodeFS.existsSync(fixture.stateDir)
+        ? legacy
+        : refuse(row.restore ? "restore_journal" : "unsafe_home"),
+    ),
+  ),
+  fourthImage(
+    "Q2-C3: untouched legacy in USERDATA",
+    (f) => {
+      seed(f);
+      reviewUppercaseState(f);
+    },
+    legacy,
+    { quick: true },
+  ),
+  fourthImage(
+    "Q2-D1: 0000 sealed layout marker temp",
+    async (f) => {
+      await sealed(f);
+      const next = NodePath.join(f.stateDir, "secret-store-layout.json.next");
+      NodeFS.writeFileSync(next, "fixture", { mode: 0o600 });
+      NodeFS.chmodSync(next, 0o000);
+    },
+    refuse("unreadable_image"),
+  ),
+  fourthImage(
+    "Q2-D2: 0000 sealed record",
+    async (f) => {
+      await sealed(f);
+      NodeFS.chmodSync(NodePath.join(f.stateDir, "secrets-v2", record), 0o000);
+    },
+    memberRefusal("unreadable_image"),
+  ),
+  ...([0o775, 0o700] as const).map((mode, index) =>
+    fourthImage(
+      `Q2-D${index + 3}: legacy mode ${mode.toString(8)} with 0000 private-keys`,
+      (f) => {
+        seed(f, mode);
+        const directory = NodePath.join(f.baseDir, "private-keys");
+        NodeFS.mkdirSync(directory, { mode: 0o700 });
+        NodeFS.chmodSync(directory, 0o000);
+      },
+      mode === 0o775 ? refuse("unexpected_layout") : markedLegacy,
+      { restoreMode: "private-keys" },
+    ),
+  ),
+  fourthImage(
+    "Q2-E1: hard-linked sealed record",
+    async (f) => {
+      await sealed(f);
+      NodeFS.linkSync(
+        NodePath.join(f.stateDir, "secrets-v2", record),
+        NodePath.join(f.fixtureRoot, "other-link"),
+      );
+    },
+    memberRefusal("unexpected_artifact"),
+  ),
+  fourthImage(
+    "Q2-E2: symlink among sealed records",
+    async (f) => {
+      await sealed(f);
+      const target = NodePath.join(f.fixtureRoot, "target.bin");
+      NodeFS.writeFileSync(target, "fixture");
+      NodeFS.symlinkSync(target, NodePath.join(f.stateDir, "secrets-v2", "sym.bin"));
+    },
+    memberRefusal("unexpected_artifact"),
+  ),
+  fourthImage(
+    "Q2-E3: hard-linked fence",
+    async (f) => {
+      await sealed(f);
+      NodeFS.linkSync(
+        NodePath.join(f.stateDir, "secrets"),
+        NodePath.join(f.fixtureRoot, "fence-link"),
+      );
+    },
+    refuse("unexpected_layout"),
+  ),
+  fourthImage(
+    "Q2-E4: hard-linked layout marker",
+    async (f) => {
+      await sealed(f);
+      NodeFS.linkSync(
+        NodePath.join(f.stateDir, "secret-store-layout.json"),
+        NodePath.join(f.fixtureRoot, "marker-link"),
+      );
+    },
+    refuse("invalid_journal"),
+  ),
+  fourthImage(
+    "Q2-F1: stray file in parked legacy store",
+    async (f) => {
+      seed(f);
+      await runRaw(f, "upgrade", "v2_cleanup:after-rename");
+      foreignRetiree(f, "v1.previous");
+    },
+    [
+      "layout_recovery",
+      currentRuntime,
+      "unexpected_layout",
+      "unexpected_layout",
+      "unexpected_layout",
+    ],
+  ),
+  fourthImage(
+    "Q2-F2: stray file in bound sealed candidate",
+    async (f) => {
+      seed(f);
+      await runRaw(f, "upgrade", "prepare-candidate:after-rename");
+      foreignRetiree(f, "v2.next");
+    },
+    transitionRefusal("unexpected_artifact"),
+  ),
+  fourthImage(
+    "Q2-F3: stray file in parked sealed store",
+    async (f) => {
+      await sealed(f);
+      await runRaw(f, "downgrade", "legacy_cleanup:after-rename");
+      foreignRetiree(f, "v2.previous");
+    },
+    [
+      "layout_recovery",
+      currentRuntime,
+      "unexpected_layout",
+      "unexpected_layout",
+      "unexpected_layout",
+    ],
+  ),
+  fourthImage(
+    "Q2-F4: retirement temp with a bogus digest",
+    async (f) => {
+      seed(f);
+      await runRaw(f, "upgrade", "retirement-marker:after-partial-write");
+      const next = NodePath.join(f.stateDir, "secret-store-layout.json.next");
+      NodeFS.writeFileSync(
+        next,
+        NodeFS.readFileSync(next, "utf8").replace(
+          /sha256:[a-f0-9]+/g,
+          (digest) => `sha256:${"0".repeat(digest.length - 7)}`,
+        ),
+        { mode: 0o600 },
+      );
+    },
+    refuse("unexpected_marker_temp"),
+  ),
+  fourthImage(
+    "Q2-G1: marked legacy store mode 0775",
+    (f) => {
+      seed(f, 0o775);
+      reviewLegacyMarker(f.stateDir);
+    },
+    refuse("unexpected_layout"),
+  ),
+  fourthImage(
+    "Q2-G2: marked legacy with SECRETS",
+    (f) => {
+      NodeFS.mkdirSync(NodePath.join(f.stateDir, "SECRETS"), { mode: 0o700 });
+      reviewLegacyMarker(f.stateDir);
+    },
+    (f) =>
+      NodeFS.existsSync(NodePath.join(f.stateDir, "secrets"))
+        ? refuse("unexpected_layout")
+        : ["admitted", currentRuntime, "admitted", "legacy", "legacy"],
+  ),
+  fourthImage(
+    "Q2-G3: unrelated private-keys sibling",
+    async (f) => {
+      await sealed(f);
+      NodeFS.writeFileSync(NodePath.join(f.baseDir, "private-keys", "stray.txt"), "fixture", {
+        mode: 0o600,
+      });
+    },
+    stableV2,
+  ),
+  fourthImage(
+    "Q2-G4: wide sealed record during downgrade prepare",
+    async (f) => {
+      await sealed(f);
+      await runRaw(f, "downgrade", "downgrade_prepare:after-rename");
+      NodeFS.chmodSync(NodePath.join(f.stateDir, "secrets-v2", record), 0o644);
+    },
+    transitionRefusal("unexpected_artifact"),
+  ),
+  fourthImage(
+    "Q2-G5: file at the configured home",
+    (f) => {
+      const baseDir = NodePath.join(f.fixtureRoot, "file-base");
+      NodeFS.writeFileSync(baseDir, "fixture", { mode: 0o600 });
+      return { baseDir, stateDir: NodePath.join(baseDir, "userdata") };
+    },
+    refuse("unsafe_home"),
+    { createStateDir: false },
+  ),
+  fourthImage(
+    "Q2-G6: SQLite alias to an untouched home",
+    async (f) => {
+      await sealed(f);
+      const foreign = NodePath.join(f.fixtureRoot, "other-db-home", "userdata");
+      NodeFS.mkdirSync(foreign, { recursive: true });
+      const database = NodePath.join(foreign, "statev2.sqlite");
+      NodeFS.writeFileSync(database, "", { mode: 0o600 });
+      NodeFS.symlinkSync(database, NodePath.join(f.stateDir, "statev2.sqlite"));
+    },
+    ["admitted", currentRuntime, "admitted", "v2", "unsafe_home"],
+  ),
 ];
