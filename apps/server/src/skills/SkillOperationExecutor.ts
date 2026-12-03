@@ -68,7 +68,7 @@ export type SkillOperationStepResult =
 export type SkillOperationStep = {
   readonly preimage: string;
   readonly postimage: string;
-  readonly undo: Uint8Array | null;
+  readonly undo: Journal.SkillOperationStepUndo;
   readonly run: (
     opId: SkillOps.SkillOperationId,
     ordinal: number,

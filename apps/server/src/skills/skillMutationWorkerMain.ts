@@ -302,6 +302,7 @@ const CapturedArchiveSummaryS = Struct({
       maximum: SKILL_TREE_ARCHIVE_MAX_BYTES,
     }),
   ),
+  fileIdentity: IdS,
   entryCount: Int.check(Schema.isBetween({ minimum: 1, maximum: SKILL_TREE_ARCHIVE_MAX_ENTRIES })),
   fileCount: Int.check(Schema.isBetween({ minimum: 0, maximum: SKILL_TREE_ARCHIVE_MAX_FILES })),
   directoryCount: Int.check(
@@ -829,7 +830,9 @@ function writeExclusiveArchiveFile(
   dirDev: bigint,
   fileName: string,
   bytes: Uint8Array,
-): { readonly ok: true } | { readonly ok: false; readonly error: ChildJobError } {
+):
+  | { readonly ok: true; readonly identity: { readonly dev: bigint; readonly ino: bigint } }
+  | { readonly ok: false; readonly error: ChildJobError } {
   let created = false;
   let createdIdentity: { readonly dev: bigint; readonly ino: bigint } | null = null;
   try {
@@ -854,7 +857,7 @@ function writeExclusiveArchiveFile(
       native.sync(fileFd);
     }
     native.sync(dirFd);
-    return { ok: true };
+    return { ok: true, identity: createdIdentity };
   } catch (caught) {
     let fileMayRemain = created;
     if (createdIdentity !== null) {
@@ -946,20 +949,21 @@ const runJobInChild = (
             return captured;
           }
 
-          const reply: CaptureTreeWorkerResult = {
+          const replyTemplate: CaptureTreeWorkerResult = {
             kind: "captured",
             image: summarizeSkillTreeImage(captured.image),
             archive: {
               version: captured.archive.version,
               sha256: captured.archive.sha256,
               byteLength: captured.archive.byteLength,
+              fileIdentity: { dev: 0n, ino: 0n },
               entryCount: captured.archive.entryCount,
               fileCount: captured.archive.fileCount,
               directoryCount: captured.archive.directoryCount,
             },
           };
-          // R-80: prove the reply fits before creating or writing the capture file.
-          if (measureBytes(reply, maxReplyBytes) > maxReplyBytes) {
+          // R-80: prove the reply fits before creating or writing the capture file; bigint values have constant measureBytes.
+          if (measureBytes(replyTemplate, maxReplyBytes) > maxReplyBytes) {
             return yield* Effect.fail({ reason: "result-undeliverable" as const });
           }
 
@@ -974,7 +978,13 @@ const runJobInChild = (
             return yield* Effect.fail(written.error);
           }
 
-          return reply;
+          return {
+            ...replyTemplate,
+            archive: {
+              ...replyTemplate.archive,
+              fileIdentity: written.identity,
+            },
+          };
         }),
       ({ scope }) =>
         Effect.sync(() => {

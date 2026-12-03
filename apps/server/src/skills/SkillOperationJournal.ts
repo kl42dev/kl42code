@@ -1,6 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Persisted identifiers and file checksums use Node crypto.
 import * as NodeCrypto from "node:crypto";
 import { AuthSessionId, type ProjectId } from "@t3tools/contracts";
+import type { LibraryContentDigest } from "@t3tools/contracts/library";
 import {
   SkillOperationFinishedStatus,
   SkillOperationId,
@@ -31,7 +32,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as ServerConfig from "../config.ts";
-import { openSkillTreeNative, SkillTreeNativeError } from "./skillTreeNative.ts";
+import {
+  isSkillTreeNativeError,
+  openSkillTreeNative,
+  SkillTreeNativeError,
+} from "./skillTreeNative.ts";
 import { sameIdentity } from "./skillTreeObservation.ts";
 
 const schemaVersion = 1;
@@ -145,6 +150,36 @@ export interface SkillOperationCaptureSlot {
   ) => Effect.Effect<void, SkillOperationJournalRefused>;
 }
 
+export type SkillOperationStagedArchive = {
+  readonly kind: "staged-archive";
+  readonly slot: SkillOperationCaptureSlot;
+  readonly sha256: LibraryContentDigest;
+  readonly byteLength: number;
+  readonly fileIdentity: SkillOperationDirectoryIdentity;
+};
+
+export type SkillOperationStepUndo = Uint8Array | SkillOperationStagedArchive | null;
+
+const TREE_ARCHIVE_UNDO_FORMAT = "tree-archive-v1" as const;
+const ARCHIVE_DIGEST_BOUNDARY_PATTERN = /^sha256:([a-f0-9]{64})$/u;
+
+function toStoredArchiveDigest(digest: unknown): string | null {
+  if (typeof digest !== "string") {
+    return null;
+  }
+  const matched = ARCHIVE_DIGEST_BOUNDARY_PATTERN.exec(digest);
+  return matched?.[1] ?? null;
+}
+
+function isStagedArchiveInput(value: unknown): value is SkillOperationStagedArchive {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "kind" in value &&
+    value.kind === "staged-archive"
+  );
+}
+
 const StoredPreimage = Schema.fromJsonString(
   Struct({
     fingerprint: Schema.String,
@@ -152,6 +187,7 @@ const StoredPreimage = Schema.fromJsonString(
       Struct({
         sha256: Digest,
         size: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: undoBytesPerOperation })),
+        format: optionalKey(Literal(TREE_ARCHIVE_UNDO_FORMAT)),
       }),
     ),
   }),
@@ -202,7 +238,7 @@ type Reservation = typeof ReservationIdentity.Type & {
   readonly steps: ReadonlyArray<{
     readonly preimage: string;
     readonly postimage: string;
-    readonly undo: Uint8Array | null;
+    readonly undo: SkillOperationStepUndo;
   }>;
 };
 interface OperationHistory {
@@ -385,6 +421,7 @@ const make = Effect.gen(function* () {
     held: HeldUndoRoot | null;
   };
   const activeCaptureSlots = new Map<string, CaptureSlotState>();
+  const slotStatesByHandle = new WeakMap<SkillOperationCaptureSlot, CaptureSlotState>();
   let inFlightCaptureBytes = 0;
 
   const releaseCaptureSlotBudget = (slotState: CaptureSlotState): void => {
@@ -448,8 +485,8 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const makeCaptureSlotHandle = (slotState: CaptureSlotState): SkillOperationCaptureSlot =>
-    Object.freeze({
+  const makeCaptureSlotHandle = (slotState: CaptureSlotState): SkillOperationCaptureSlot => {
+    const handle: SkillOperationCaptureSlot = Object.freeze({
       [captureSlotTag]: slotState.id,
       locator: slotState.locator,
       maxBytes: slotState.maxBytes,
@@ -476,6 +513,9 @@ const make = Effect.gen(function* () {
         slotState.fileMayRemain = false;
       }),
     });
+    slotStatesByHandle.set(handle, slotState);
+    return handle;
+  };
 
   const allocateCaptureSlot = Effect.fn("SkillOperationJournal.allocateCaptureSlot")(
     function* (options?: {
@@ -869,6 +909,278 @@ const make = Effect.gen(function* () {
       (operation) => ({ kind: "existing", operation }) as const,
     );
 
+  type ResolvedStepUndo =
+    | null
+    | { readonly kind: "inline"; readonly bytes: Uint8Array }
+    | {
+        readonly kind: "staged";
+        readonly slotState: CaptureSlotState;
+        readonly storedSha256: string;
+        readonly byteLength: number;
+        readonly fileIdentity: SkillOperationDirectoryIdentity;
+      };
+
+  const syncUndoAncestors = Effect.fnUntraced(function* () {
+    for (let ancestor = path.dirname(undoRoot); ; ancestor = path.dirname(ancestor)) {
+      yield* fs.open(ancestor, { flag: "r" }).pipe(
+        Effect.flatMap((file) => file.sync),
+        Effect.scoped,
+      );
+      if (ancestor === stateDir) break;
+    }
+  });
+
+  const settleMovedSlotsAborted = Effect.fnUntraced(function* (
+    opId: SkillOperationId,
+    participatingSlots: ReadonlyArray<CaptureSlotState>,
+    movedSlots: ReadonlyArray<CaptureSlotState>,
+    removeOperationDirectory: boolean,
+  ) {
+    const primaryHeld = movedSlots[0]?.held ?? participatingSlots[0]?.held ?? null;
+    if (removeOperationDirectory) {
+      yield* removeUndo(opId);
+      if (primaryHeld !== null) {
+        try {
+          primaryHeld.library.native.sync(primaryHeld.rootFd);
+        } catch {
+          // Best-effort root sync after rollback cleanup; preserve the primary error.
+        }
+      }
+    }
+    const movedSet = new Set(movedSlots);
+    for (const slotState of participatingSlots) {
+      if (movedSet.has(slotState)) {
+        closeHeldUndoRoot(slotState);
+        releaseCaptureSlotBudget(slotState);
+        slotState.status = "aborted";
+      } else if (slotState.status === "adopting") {
+        slotState.status = "allocated";
+      }
+    }
+  });
+
+  const stageAdoptedUndo = Effect.fn("SkillOperationJournal.stageAdoptedUndo")(function* (
+    opId: SkillOperationId,
+    resolvedSteps: ReadonlyArray<ResolvedStepUndo>,
+    participatingSlots: ReadonlyArray<CaptureSlotState>,
+    movedSlots: Array<CaptureSlotState>,
+  ) {
+    const stagedSteps = resolvedSteps.flatMap((step, ordinal) =>
+      step !== null && step.kind === "staged" ? [{ ordinal, ...step }] : [],
+    );
+    const primarySlot = stagedSteps[0]!.slotState;
+    for (const slotState of participatingSlots) {
+      slotState.status = "adopting";
+    }
+
+    const releaseHandlesOnCrash = () => {
+      for (const slotState of participatingSlots) {
+        closeHeldUndoRoot(slotState);
+        releaseCaptureSlotBudget(slotState);
+        slotState.status = "aborted";
+      }
+    };
+
+    // Step 1: Prove every staged file under its held root descriptor before mutating disk.
+    const verified = yield* Effect.try({
+      try: () => {
+        const primaryHeld = primarySlot.held;
+        if (primaryHeld === null) {
+          return false;
+        }
+        const liveRootFd = primaryHeld.library.native.openRoot(undoRoot);
+        let liveRootStat;
+        try {
+          liveRootStat = primaryHeld.library.native.stat(liveRootFd);
+        } finally {
+          primaryHeld.library.native.close(liveRootFd);
+        }
+        if (
+          liveRootStat.kind !== "directory" ||
+          !sameIdentity(liveRootStat, primarySlot.rootIdentity)
+        ) {
+          return false;
+        }
+
+        for (const step of stagedSteps) {
+          const held = step.slotState.held;
+          if (
+            held === null ||
+            !sameIdentity(step.slotState.rootIdentity, primarySlot.rootIdentity)
+          ) {
+            return false;
+          }
+          const rootStat = held.library.native.stat(held.rootFd);
+          if (
+            rootStat.kind !== "directory" ||
+            !sameIdentity(rootStat, step.slotState.rootIdentity)
+          ) {
+            return false;
+          }
+          const fileStat = held.library.native.statAt(held.rootFd, step.slotState.fileName);
+          if (
+            fileStat === null ||
+            fileStat.kind !== "file" ||
+            fileStat.nlink !== 1 ||
+            fileStat.dev !== rootStat.dev ||
+            !sameIdentity(fileStat, step.fileIdentity) ||
+            fileStat.size !== BigInt(step.byteLength)
+          ) {
+            return false;
+          }
+        }
+        return true;
+      },
+      catch: (cause) => (isSkillTreeNativeError(cause) ? refuse("undo-unavailable", cause) : cause),
+    }).pipe(
+      Effect.catch((error) => {
+        if (error instanceof SkillOperationJournalRefused) {
+          for (const slotState of participatingSlots) {
+            if (slotState.status === "adopting") {
+              slotState.status = "allocated";
+            }
+          }
+          return Effect.fail(error);
+        }
+        releaseHandlesOnCrash();
+        return Effect.die(error);
+      }),
+    );
+    if (!verified) {
+      for (const slotState of participatingSlots) {
+        if (slotState.status === "adopting") {
+          slotState.status = "allocated";
+        }
+      }
+      return yield* refuse("undo-unavailable");
+    }
+
+    // Step 2: Create <opId>, rename staged files into <opId>/<ordinal>.bin, write any inline steps,
+    // and sync destination dir, undoRoot, and ancestors up to stateDir.
+    yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const primaryHeld = primarySlot.held!;
+        const native = primaryHeld.library.native;
+        let opDirCreated = false;
+        let opDirFd = -1;
+
+        const closeOpDir = () => {
+          if (opDirFd < 0) {
+            return;
+          }
+          const fd = opDirFd;
+          opDirFd = -1;
+          try {
+            native.close(fd);
+          } catch {
+            // Ignore secondary close failure.
+          }
+        };
+
+        const nativeStageResult = yield* Effect.try({
+          try: () => {
+            native.mkdir(primaryHeld.rootFd, opId);
+            opDirCreated = true;
+            opDirFd = native.openDirectory(primaryHeld.rootFd, opId);
+            const opDirStat = native.stat(opDirFd);
+            if (opDirStat.kind !== "directory" || opDirStat.dev !== primarySlot.rootIdentity.dev) {
+              throw new SkillTreeNativeError({ call: "fstat", reason: "changed" });
+            }
+            for (const step of stagedSteps) {
+              const slotHeld = step.slotState.held!;
+              native.rename(
+                slotHeld.rootFd,
+                step.slotState.fileName,
+                opDirFd,
+                `${step.ordinal}.bin`,
+                "exclusive",
+              );
+              movedSlots.push(step.slotState);
+            }
+            return "staged" as const;
+          },
+          catch: (cause) =>
+            isSkillTreeNativeError(cause) ? refuse("undo-unavailable", cause) : cause,
+        }).pipe(Effect.result);
+
+        if (nativeStageResult._tag === "Failure") {
+          closeOpDir();
+          if (nativeStageResult.failure instanceof SkillOperationJournalRefused) {
+            yield* settleMovedSlotsAborted(opId, participatingSlots, movedSlots, opDirCreated);
+            return yield* Effect.fail(nativeStageResult.failure);
+          }
+          releaseHandlesOnCrash();
+          return yield* Effect.die(nativeStageResult.failure);
+        }
+
+        const writeInlineAndSync = Effect.gen(function* () {
+          for (const [ordinal, step] of resolvedSteps.entries()) {
+            if (step === null || step.kind !== "inline") continue;
+            yield* fs.open(fileFor(opId, ordinal), { flag: "wx", mode: 0o600 }).pipe(
+              Effect.flatMap((file) => file.writeAll(step.bytes).pipe(Effect.andThen(file.sync))),
+              Effect.scoped,
+            );
+          }
+
+          const syncDirsResult = yield* Effect.try({
+            try: () => {
+              native.sync(opDirFd);
+              closeOpDir();
+              native.sync(primaryHeld.rootFd);
+            },
+            catch: (cause) =>
+              isSkillTreeNativeError(cause) ? refuse("undo-unavailable", cause) : cause,
+          }).pipe(Effect.result);
+
+          if (syncDirsResult._tag === "Failure") {
+            closeOpDir();
+            if (syncDirsResult.failure instanceof SkillOperationJournalRefused) {
+              return yield* Effect.fail(syncDirsResult.failure);
+            }
+            releaseHandlesOnCrash();
+            return yield* Effect.die(syncDirsResult.failure);
+          }
+
+          yield* syncUndoAncestors();
+        });
+
+        yield* restore(writeInlineAndSync).pipe(
+          Effect.onInterrupt(() => {
+            closeOpDir();
+            return settleMovedSlotsAborted(opId, participatingSlots, movedSlots, opDirCreated);
+          }),
+          Effect.catchTags({
+            PlatformError: (cause) => {
+              closeOpDir();
+              return settleMovedSlotsAborted(
+                opId,
+                participatingSlots,
+                movedSlots,
+                opDirCreated,
+              ).pipe(Effect.andThen(Effect.fail(undoError(cause))));
+            },
+            SkillOperationJournalRefused: (error) => {
+              closeOpDir();
+              return settleMovedSlotsAborted(
+                opId,
+                participatingSlots,
+                movedSlots,
+                opDirCreated,
+              ).pipe(Effect.andThen(Effect.fail(error)));
+            },
+          }),
+          Effect.onExit((exit) => {
+            if (exit._tag === "Failure" && exit.cause.reasons.some((r) => r._tag === "Die")) {
+              closeOpDir();
+              releaseHandlesOnCrash();
+            }
+            return Effect.void;
+          }),
+        );
+      }),
+    );
+  });
+
   const reserve = Effect.fn("SkillOperationJournal.reserve")(function* (
     input: Reservation,
     admission?: SkillOperationAdmission,
@@ -878,39 +1190,121 @@ const make = Effect.gen(function* () {
       !isReservationIdentity(input) ||
       !Arr.isReadonlyArrayNonEmpty(input.steps) ||
       input.steps.length > stepLimit ||
-      input.steps.some(
-        (step) =>
-          !validImages(step.preimage, step.postimage) ||
-          (step.undo !== null && !(step.undo instanceof Uint8Array)),
-      ) ||
+      input.steps.some((step) => !validImages(step.preimage, step.postimage)) ||
       (admission !== undefined && !validAdmission(admission))
     )
       return yield* refuse("invalid-plan");
+
+    const resolvedSteps: Array<ResolvedStepUndo> = [];
+    const participatingSlots: Array<CaptureSlotState> = [];
+    const seenSlotIds = new Set<string>();
+    let reservedBytes = 0;
+    let adoptingSlotBudgetBytes = 0;
+
+    for (const step of input.steps) {
+      if (step.undo === null) {
+        resolvedSteps.push(null);
+        continue;
+      }
+      if (step.undo instanceof Uint8Array) {
+        const copy = new Uint8Array(step.undo);
+        reservedBytes += copy.byteLength;
+        resolvedSteps.push({ kind: "inline", bytes: copy });
+        continue;
+      }
+      if (!isStagedArchiveInput(step.undo)) {
+        return yield* refuse("invalid-plan");
+      }
+      const rawSlot = step.undo.slot as unknown;
+      if (typeof rawSlot !== "object" || rawSlot === null || !(captureSlotTag in rawSlot)) {
+        return yield* refuse("invalid-plan");
+      }
+      const slotHandle = rawSlot as SkillOperationCaptureSlot;
+      const ownedSlotState = slotStatesByHandle.get(slotHandle);
+      if (ownedSlotState === undefined) {
+        return yield* refuse("invalid-plan");
+      }
+      if (seenSlotIds.has(ownedSlotState.id)) {
+        return yield* refuse("invalid-plan");
+      }
+      seenSlotIds.add(ownedSlotState.id);
+      const slotState = activeCaptureSlots.get(ownedSlotState.id);
+      if (slotState === undefined || slotState.status !== "allocated") {
+        return yield* refuse("invalid-transition");
+      }
+      const storedSha256 = toStoredArchiveDigest(step.undo.sha256);
+      if (storedSha256 === null) {
+        return yield* refuse("invalid-plan");
+      }
+      const byteLength = step.undo.byteLength;
+      if (!Number.isInteger(byteLength) || byteLength < 1) {
+        return yield* refuse("invalid-plan");
+      }
+      if (byteLength > slotState.maxBytes || byteLength > undoBytesPerOperation) {
+        return yield* refuse("undo-capacity");
+      }
+      const fileIdentity = step.undo.fileIdentity as unknown;
+      if (
+        typeof fileIdentity !== "object" ||
+        fileIdentity === null ||
+        !("dev" in fileIdentity) ||
+        !("ino" in fileIdentity) ||
+        typeof fileIdentity.dev !== "bigint" ||
+        typeof fileIdentity.ino !== "bigint"
+      ) {
+        return yield* refuse("invalid-plan");
+      }
+      if (fileIdentity.dev !== slotState.rootIdentity.dev) {
+        return yield* refuse("undo-unavailable");
+      }
+      if (
+        slotState.knownIdentity !== null &&
+        !sameIdentity(slotState.knownIdentity, fileIdentity)
+      ) {
+        return yield* refuse("invalid-plan");
+      }
+      reservedBytes += byteLength;
+      adoptingSlotBudgetBytes += slotState.maxBytes;
+      participatingSlots.push(slotState);
+      resolvedSteps.push({
+        kind: "staged",
+        slotState,
+        storedSha256,
+        byteLength,
+        fileIdentity: { dev: fileIdentity.dev, ino: fileIdentity.ino },
+      });
+    }
+
     const planJson = yield* encodePlan(input.plan).pipe(Effect.mapError(planError));
     if (Buffer.byteLength(planJson) > planBytesLimit) return yield* refuse("invalid-plan");
-    const reservedBytes = input.steps.reduce(
-      (total, step) => total + (step.undo?.byteLength ?? 0),
-      0,
-    );
     if (reservedBytes > undoBytesPerOperation) return yield* refuse("undo-capacity");
+
+    const otherInFlightBytes = inFlightCaptureBytes - adoptingSlotBudgetBytes;
+    const incomingQuotaBytes = reservedBytes + otherInFlightBytes;
     const now = yield* Clock.currentTimeMillis;
-    const precheck = yield* snapshot(
-      checkReservation(input, admission, now, reservedBytes + inFlightCaptureBytes),
-    );
+    const precheck = yield* snapshot(checkReservation(input, admission, now, incomingQuotaBytes));
     if (precheck.kind === "existing-raw") return yield* decodeExisting(precheck);
 
     const opId = SkillOperationId.make(NodeCrypto.randomBytes(16).toString("hex"));
     const projectId = admission?.projectId ?? null;
     const undoOfOpId = admission?.related?.purpose === "undo" ? admission.related.opId : null;
-    const preimages = input.steps.map((s) => (s.undo === null ? null : new Uint8Array(s.undo)));
-    const preimageRef = preimages.some((bytes) => bytes !== null) ? opId : null;
+    const preimageRef = resolvedSteps.some((step) => step !== null) ? opId : null;
     const steps = Arr.map(input.steps, (step, ordinal): JournalStep => {
-      const bytes = preimages[ordinal]!;
+      const resolved = resolvedSteps[ordinal]!;
       return {
         ordinal,
         preimage: step.preimage,
         postimage: step.postimage,
-        undo: bytes === null ? null : { sha256: sha256(bytes), size: bytes.byteLength },
+        undo:
+          resolved === null
+            ? null
+            : resolved.kind === "inline"
+              ? { sha256: sha256(resolved.bytes), size: resolved.bytes.byteLength }
+              : {
+                  sha256: resolved.storedSha256,
+                  size: resolved.byteLength,
+                  format: TREE_ARCHIVE_UNDO_FORMAT,
+                },
         state: "pending",
         receipt: null,
       };
@@ -958,19 +1352,21 @@ const make = Effect.gen(function* () {
             leaf_key: c.leafKey,
           }))
         : null;
+    const hasStagedArchives = participatingSlots.length > 0;
+    const movedSlots: Array<CaptureSlotState> = [];
     let committed = false;
     const commit = durable(
       Effect.gen(function* () {
-        const checked = yield* checkReservation(
-          input,
-          admission,
-          now,
-          reservedBytes + inFlightCaptureBytes,
-        );
+        const checked = yield* checkReservation(input, admission, now, incomingQuotaBytes);
         if (checked.kind === "existing-raw") return checked;
         yield* sql.afterCommit(
           Effect.sync(() => {
             committed = true;
+            for (const slotState of movedSlots) {
+              slotState.status = "adopted";
+              closeHeldUndoRoot(slotState);
+              releaseCaptureSlotBudget(slotState);
+            }
           }),
         );
         yield* evict(checked.evictions);
@@ -991,16 +1387,36 @@ const make = Effect.gen(function* () {
     );
     const rawResult = !preimageRef
       ? yield* commit
-      : yield* Effect.uninterruptibleMask((restore) =>
-          Effect.gen(function* () {
-            yield* restore(writeUndo(opId, preimages)).pipe(Effect.mapError(undoError));
-            const result = yield* restore(commit).pipe(
-              Effect.onError(() => (committed ? Effect.void : removeUndo(opId))),
-            );
-            if (result.kind === "existing-raw") yield* removeUndo(opId);
-            return result;
-          }),
-        );
+      : !hasStagedArchives
+        ? yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              const inlinePreimages = resolvedSteps.map((step) =>
+                step !== null && step.kind === "inline" ? step.bytes : null,
+              );
+              yield* restore(writeUndo(opId, inlinePreimages)).pipe(Effect.mapError(undoError));
+              const result = yield* restore(commit).pipe(
+                Effect.onError(() => (committed ? Effect.void : removeUndo(opId))),
+              );
+              if (result.kind === "existing-raw") yield* removeUndo(opId);
+              return result;
+            }),
+          )
+        : yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              yield* restore(stageAdoptedUndo(opId, resolvedSteps, participatingSlots, movedSlots));
+              const result = yield* restore(commit).pipe(
+                Effect.onError(() =>
+                  committed
+                    ? Effect.void
+                    : settleMovedSlotsAborted(opId, participatingSlots, movedSlots, true),
+                ),
+              );
+              if (result.kind === "existing-raw") {
+                yield* settleMovedSlotsAborted(opId, participatingSlots, movedSlots, true);
+              }
+              return result;
+            }),
+          );
     return rawResult.kind === "existing-raw" ? yield* decodeExisting(rawResult) : rawResult;
   }, reservations.withPermit);
 

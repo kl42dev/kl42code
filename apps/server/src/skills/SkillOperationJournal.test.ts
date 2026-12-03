@@ -9,6 +9,7 @@ import {
   SkillOperationRequestId,
   SkillOperationTargetIdentity,
 } from "@t3tools/contracts/skillOperations";
+import type { LibraryContentDigest } from "@t3tools/contracts/library";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
@@ -27,8 +28,12 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
 import * as ServerConfig from "../config.ts";
+import { sha256Digest } from "../library/libraryRevision.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import type { ProvedTarget } from "./SkillMutationTarget.ts";
+import * as Worker from "./SkillMutationWorker.ts";
 import * as Journal from "./SkillOperationJournal.ts";
+import { encodeSkillTreeArchive } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
 
 const MiB = 1024 * 1024;
@@ -2586,4 +2591,621 @@ it.effect(
         }).pipe(Effect.provideService(Journal.LoadSkillTreeNative, trackedLoad)),
       );
     }).pipe(Effect.provide(setup)),
+);
+
+const isPosixNativeHost = Effect.all([HostProcess.Platform, HostProcess.Architecture]).pipe(
+  Effect.map(
+    ([platform, architecture]) =>
+      (platform === "darwin" || platform === "linux") &&
+      (architecture === "arm64" || architecture === "x64"),
+  ),
+);
+
+function makeSampleArchiveBytes(content = "hello archived skill\n"): {
+  readonly bytes: Uint8Array;
+  readonly sha256: LibraryContentDigest;
+  readonly byteLength: number;
+} {
+  const encoded = encodeSkillTreeArchive([
+    { kind: "directory", path: "", mode: 0o755 },
+    { kind: "file", path: "SKILL.md", mode: 0o644, bytes: new TextEncoder().encode(content) },
+  ]);
+  if (!encoded.ok) {
+    throw new Error(`Failed to encode test archive: ${encoded.detail}`);
+  }
+  return {
+    bytes: encoded.archive.bytes,
+    sha256: encoded.archive.sha256,
+    byteLength: encoded.archive.byteLength,
+  };
+}
+
+function writeStagedSlotFile(
+  locator: Journal.SkillOperationCaptureSlotLocator,
+  bytes: Uint8Array,
+): {
+  readonly filePath: string;
+  readonly fileIdentity: { readonly dev: bigint; readonly ino: bigint };
+} {
+  const filePath = `${locator.directory.path}/${locator.fileName}`;
+  NodeFS.writeFileSync(filePath, bytes, { mode: 0o600 });
+  const stat = NodeFS.lstatSync(filePath, { bigint: true });
+  return { filePath, fileIdentity: { dev: stat.dev, ino: stat.ino } };
+}
+
+it.live(
+  "adopts a real-worker captured archive at reserve by same-filesystem rename with zero server-loop reads (R-21, R-73)",
+  () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosixNativeHost)) return;
+      const { dbPath, fs, path, root, stateDir, use: open } = yield* fixture();
+      const checkout = path.join(stateDir, "checkout");
+      const agents = path.join(checkout, ".agents");
+      const skills = path.join(agents, "skills");
+      const leafDir = path.join(skills, "demo-skill");
+      NodeFS.mkdirSync(leafDir, { recursive: true });
+      NodeFS.writeFileSync(path.join(leafDir, "SKILL.md"), "# Demo\n", { mode: 0o644 });
+      const dirInfo = (dirPath: string) => {
+        const st = NodeFS.lstatSync(dirPath, { bigint: true });
+        return { path: dirPath, identity: { dev: st.dev, ino: st.ino } };
+      };
+      const leafStat = NodeFS.lstatSync(leafDir, { bigint: true });
+      const proof: ProvedTarget = {
+        rootKind: ".agents/skills",
+        boundary: dirInfo(checkout),
+        parents: [dirInfo(agents), dirInfo(skills)],
+        parent: dirInfo(skills),
+        leaf: "demo-skill",
+        entry: {
+          kind: "present",
+          type: "Directory",
+          identity: { dev: leafStat.dev, ino: leafStat.ino },
+        },
+        sourceDefinition: null,
+        projectId: null,
+        checkoutKey: null,
+        git: { kind: "none", reason: "environment" },
+        projectWideLink: "unavailable",
+        operationClasses: ["filesystem"],
+        targetIdentity: SkillOperationTargetIdentity.make("environment:.agents/skills:demo-skill"),
+        observedAt: "2026-01-01T00:00:00.000Z",
+      };
+
+      let serverReads = 0;
+      let nativeReads = 0;
+      let nativeRenames = 0;
+      const openFds = new Set<number>();
+      const observedFs = FileSystem.make({
+        ...fs,
+        readFile: (target) => {
+          serverReads += 1;
+          return fs.readFile(target);
+        },
+      });
+      const trackedLoad: typeof openSkillTreeNative = (p, a) => {
+        const lib = openSkillTreeNative(p, a);
+        return {
+          [Symbol.dispose]: () => lib[Symbol.dispose](),
+          native: {
+            ...lib.native,
+            openRoot: (absPath) => {
+              const fd = lib.native.openRoot(absPath);
+              openFds.add(fd);
+              return fd;
+            },
+            openDirectory: (dirFd, name) => {
+              const fd = lib.native.openDirectory(dirFd, name);
+              openFds.add(fd);
+              return fd;
+            },
+            read: (fd, buf) => {
+              nativeReads += 1;
+              return lib.native.read(fd, buf);
+            },
+            rename: (from, src, to, dst, mode) => {
+              nativeRenames += 1;
+              // Verify SQLite writer is NOT held during the filesystem rename (B1 P1-1).
+              const probe = new NodeSqlite.DatabaseSync(dbPath);
+              probe.exec("PRAGMA busy_timeout = 0;");
+              try {
+                probe.exec("BEGIN IMMEDIATE; ROLLBACK;");
+              } finally {
+                probe.close();
+              }
+              return lib.native.rename(from, src, to, dst, mode);
+            },
+            close: (fd) => {
+              openFds.delete(fd);
+              lib.native.close(fd);
+            },
+          },
+        };
+      };
+
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const worker = yield* Worker.SkillMutationWorker;
+          const sql = yield* SqlClient.SqlClient;
+
+          // Seed 240 MiB pinned so a 16 MiB slot succeeds and adoption must NOT double-count itself.
+          for (let i = 0; i < 15; i += 1) {
+            const seededOpId = (i + 1).toString(16).padStart(32, "0");
+            yield* sql`
+              INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+                operation_kind, schema_version, status, precondition_digest, plan_json, preimage_ref,
+                reserved_bytes, created_at)
+              VALUES (${seededOpId}, 'fixture', ${`pin-${i}`}, ${`/pin/${i}`},
+                'update', 1, 'pending', ${"a".repeat(64)}, '{}', ${seededOpId},
+                ${16 * MiB}, 1)
+            `;
+          }
+
+          const slotScope = yield* Scope.make();
+          const slot = yield* journal.allocateCaptureSlot().pipe(Scope.provide(slotScope));
+          const captured = yield* worker.captureTree(proof, slot.locator);
+          assert.strictEqual(captured.kind, "captured");
+          if (captured.kind !== "captured") return;
+          yield* slot.recordCaptured(captured.archive.fileIdentity);
+
+          const stagedPath = path.join(root, slot.locator.fileName);
+          const stagedStat = NodeFS.lstatSync(stagedPath, { bigint: true });
+          assert.deepStrictEqual(captured.archive.fileIdentity, {
+            dev: stagedStat.dev,
+            ino: stagedStat.ino,
+          });
+
+          // Digest spelling boundary: bare hex (missing "sha256:") is refused with invalid-plan.
+          const bareHexRefusal = yield* journal
+            .reserve({
+              ...input("bare-digest", "/adopt/bare"),
+              steps: [
+                {
+                  preimage: "before:0",
+                  postimage: "after:0",
+                  undo: {
+                    kind: "staged-archive",
+                    slot,
+                    sha256: captured.archive.sha256.slice("sha256:".length) as LibraryContentDigest,
+                    byteLength: captured.archive.byteLength,
+                    fileIdentity: captured.archive.fileIdentity,
+                  },
+                },
+              ],
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(bareHexRefusal.reason, "invalid-plan");
+
+          // Adopt via reserve.
+          serverReads = 0;
+          nativeReads = 0;
+          nativeRenames = 0;
+          const reserved = yield* journal.reserve({
+            ...input("adopt-real", "/adopt/real"),
+            steps: [
+              {
+                preimage: "before:0",
+                postimage: "after:0",
+                undo: {
+                  kind: "staged-archive",
+                  slot,
+                  sha256: captured.archive.sha256,
+                  byteLength: captured.archive.byteLength,
+                  fileIdentity: captured.archive.fileIdentity,
+                },
+              },
+            ],
+          });
+          assert.strictEqual(reserved.kind, "reserved");
+          assert.strictEqual(serverReads, 0);
+          assert.strictEqual(nativeReads, 0);
+          assert.strictEqual(nativeRenames, 1);
+          assert.strictEqual(openFds.size, 0);
+          assert.strictEqual(reserved.operation.preimageRef, reserved.operation.opId);
+          assert.strictEqual(reserved.operation.reservedBytes, captured.archive.byteLength);
+          assert.deepStrictEqual(reserved.operation.steps[0]?.undo, {
+            sha256: captured.archive.sha256.slice("sha256:".length),
+            size: captured.archive.byteLength,
+            format: "tree-archive-v1",
+          });
+
+          // Same inode moved into <undoRoot>/<opId>/0.bin; staging filename is gone.
+          assert.isFalse(NodeFS.existsSync(stagedPath));
+          const finalPath = path.join(root, reserved.operation.opId, "0.bin");
+          const finalStat = NodeFS.lstatSync(finalPath, { bigint: true });
+          assert.strictEqual(finalStat.dev, stagedStat.dev);
+          assert.strictEqual(finalStat.ino, stagedStat.ino);
+          assert.strictEqual(finalStat.size, BigInt(captured.archive.byteLength));
+
+          // Reusing an already-adopted handle is refused; closing slotScope leaves the adopted file intact.
+          const reuseErr = yield* journal
+            .reserve({
+              ...input("adopt-reuse", "/adopt/reuse"),
+              steps: [
+                {
+                  preimage: "before:0",
+                  postimage: "after:0",
+                  undo: {
+                    kind: "staged-archive",
+                    slot,
+                    sha256: captured.archive.sha256,
+                    byteLength: captured.archive.byteLength,
+                    fileIdentity: captured.archive.fileIdentity,
+                  },
+                },
+              ],
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(reuseErr.reason, "invalid-transition");
+
+          yield* Scope.close(slotScope, Exit.void);
+          assert.isTrue(NodeFS.existsSync(finalPath));
+        }).pipe(
+          Effect.provide(Layer.fresh(Worker.layer)),
+          Effect.provideService(Journal.LoadSkillTreeNative, trackedLoad),
+        ),
+        observedFs,
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect.each([
+  "swapped",
+  "grown",
+  "truncated",
+  "hard-linked",
+  "replaced-by-symlink",
+  "replaced-by-directory",
+  "missing",
+  "root-replaced",
+] as const)("refuses staged file tampered (%s) before adoption without reading bytes", (tamper) =>
+  Effect.gen(function* () {
+    if (!(yield* isPosixNativeHost)) return;
+    const { fs, path, root, stateDir, use: open } = yield* fixture();
+    const archive = makeSampleArchiveBytes("tamper-fixture\n");
+    let serverReads = 0;
+    const observedFs = FileSystem.make({
+      ...fs,
+      readFile: (target) => {
+        serverReads += 1;
+        return fs.readFile(target);
+      },
+    });
+
+    yield* open(
+      Effect.gen(function* () {
+        const journal = yield* SkillOperationJournal;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const slot = yield* journal.allocateCaptureSlot();
+            const { filePath, fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+            yield* slot.recordCaptured(fileIdentity);
+
+            if (tamper === "swapped") {
+              const replacement = path.join(stateDir, "replacement.bin");
+              NodeFS.writeFileSync(replacement, Buffer.alloc(archive.byteLength, 0x41), {
+                mode: 0o600,
+              });
+              NodeFS.renameSync(replacement, filePath);
+            } else if (tamper === "grown") {
+              NodeFS.appendFileSync(filePath, "X");
+            } else if (tamper === "truncated") {
+              NodeFS.truncateSync(filePath, archive.byteLength - 1);
+            } else if (tamper === "hard-linked") {
+              NodeFS.linkSync(filePath, path.join(stateDir, "extra-hard-link.bin"));
+            } else if (tamper === "replaced-by-symlink") {
+              const target = path.join(stateDir, "symlink-target.bin");
+              NodeFS.writeFileSync(target, archive.bytes, { mode: 0o600 });
+              NodeFS.unlinkSync(filePath);
+              NodeFS.symlinkSync(target, filePath);
+            } else if (tamper === "replaced-by-directory") {
+              NodeFS.unlinkSync(filePath);
+              NodeFS.mkdirSync(filePath, { mode: 0o700 });
+            } else if (tamper === "missing") {
+              NodeFS.unlinkSync(filePath);
+            } else if (tamper === "root-replaced") {
+              const moved = path.join(stateDir, "moved-undo-root");
+              NodeFS.renameSync(root, moved);
+              NodeFS.mkdirSync(root, { mode: 0o700 });
+            }
+
+            serverReads = 0;
+            const err = yield* journal
+              .reserve({
+                ...input(`tamper-${tamper}`, `/tamper/${tamper}`),
+                steps: [
+                  {
+                    preimage: "before:0",
+                    postimage: "after:0",
+                    undo: {
+                      kind: "staged-archive",
+                      slot,
+                      sha256: archive.sha256,
+                      byteLength: archive.byteLength,
+                      fileIdentity,
+                    },
+                  },
+                ],
+              })
+              .pipe(Effect.flip);
+            assert.strictEqual(err.reason, "undo-unavailable");
+            assert.strictEqual(serverReads, 0);
+            assert.isUndefined(
+              yield* journal.findByRequest(
+                AuthSessionId.make("session-a"),
+                SkillOperationRequestId.make(`tamper-${tamper}`),
+              ),
+            );
+          }),
+        );
+      }),
+      observedFs,
+    );
+  }).pipe(Effect.provide(setup)),
+);
+
+it.effect.each([
+  "mkdir",
+  "rename",
+  "sync-op",
+  "sync-root",
+  "sync-undo",
+  "sync-library",
+  "sync-state",
+  "rollback-checkLive",
+  "rollback-sql",
+  "concurrent-existing",
+  "lost-ack-after-commit",
+] as const)("adoption cut at %s keeps B1 before/after COMMIT invariants across restart", (cut) =>
+  Effect.gen(function* () {
+    if (!(yield* isPosixNativeHost)) return;
+    const { dbPath, fs, path, root, stateDir, use: open } = yield* fixture();
+    const archive = makeSampleArchiveBytes(`cut-${cut}\n`);
+    const request = input(`adopt-cut-${cut}`, `/adopt/cut/${cut}`);
+    const directories = {
+      "sync-undo": path.dirname(root),
+      "sync-library": path.join(stateDir, "library"),
+      "sync-state": stateDir,
+    } as const;
+
+    let stagedIno: bigint | null = null;
+    let opDirFd = -1;
+    let rootFd = -1;
+    let injectedSql = false;
+    const evictedOpId = SkillOperationId.make("e".repeat(32));
+    const existingRaceOpId = SkillOperationId.make("9".repeat(32));
+    const afterCommitEntered = yield* Deferred.make<void>();
+    const afterCommitResume = yield* Deferred.make<void>();
+
+    const faultFs = FileSystem.make({
+      ...fs,
+      open: (target, options) =>
+        fs.open(target, options).pipe(
+          Effect.map((file) => {
+            if (
+              (cut === "sync-undo" || cut === "sync-library" || cut === "sync-state") &&
+              options?.flag === "r" &&
+              target === directories[cut]
+            ) {
+              Object.defineProperty(file, "sync", {
+                value: file.sync.pipe(Effect.andThen(Effect.die("injected crash"))),
+              });
+            }
+            return file;
+          }),
+        ),
+      remove: (target, options) =>
+        cut === "lost-ack-after-commit" && target === path.join(root, evictedOpId)
+          ? Deferred.succeed(afterCommitEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(afterCommitResume)),
+              Effect.andThen(fs.remove(target, options)),
+            )
+          : fs.remove(target, options),
+    });
+
+    const faultLoad: typeof openSkillTreeNative = (p, a) => {
+      const lib = openSkillTreeNative(p, a);
+      return {
+        [Symbol.dispose]: () => lib[Symbol.dispose](),
+        native: {
+          ...lib.native,
+          openRoot: (absPath) => {
+            const fd = lib.native.openRoot(absPath);
+            if (absPath === root && rootFd === -1) rootFd = fd;
+            return fd;
+          },
+          mkdir: (dirFd, name) => {
+            lib.native.mkdir(dirFd, name);
+            if (cut === "mkdir") throw new Error("injected crash");
+          },
+          openDirectory: (dirFd, name) => {
+            const fd = lib.native.openDirectory(dirFd, name);
+            opDirFd = fd;
+            return fd;
+          },
+          rename: (from, src, to, dst, mode) => {
+            lib.native.rename(from, src, to, dst, mode);
+            if (cut === "rename") throw new Error("injected crash");
+            if (cut === "concurrent-existing") {
+              const other = new NodeSqlite.DatabaseSync(dbPath);
+              try {
+                other.exec(`
+                  INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+                    operation_kind, schema_version, status, precondition_digest, plan_json, preimage_ref,
+                    reserved_bytes, created_at)
+                  VALUES ('${existingRaceOpId}', '${request.issuerSessionId}', '${request.requestId}',
+                    '${request.targetIdentity}', '${request.kind}', 1, 'pending', '${request.preconditionDigest}',
+                    '${JSON.stringify(request.plan)}', NULL, 0, 1);
+                  INSERT INTO skill_operation_steps (op_id, ordinal, state, expected_preimage, expected_postimage)
+                  VALUES ('${existingRaceOpId}', 0, 'pending', '{"fingerprint":"before:0","undo":null}', 'after:0');
+                `);
+              } finally {
+                other.close();
+              }
+            }
+          },
+          sync: (fd) => {
+            lib.native.sync(fd);
+            if (cut === "sync-op" && fd === opDirFd) throw new Error("injected crash");
+            if (cut === "sync-root" && fd === rootFd) throw new Error("injected crash");
+          },
+          close: (fd) => {
+            if (fd === opDirFd) opDirFd = -1;
+            if (fd === rootFd) rootFd = -1;
+            lib.native.close(fd);
+          },
+        },
+      };
+    };
+
+    const runResult = yield* open(
+      Effect.gen(function* () {
+        const journal = yield* SkillOperationJournal;
+        const sql = yield* SqlClient.SqlClient;
+        if (cut === "lost-ack-after-commit") {
+          // Seed one aged terminal row so commit triggers afterCommit(removeUndo(evictedOpId))
+          // right after COMMIT + committed = true, letting us simulate lost acknowledgement after COMMIT.
+          yield* TestClock.adjust(`${31 * 24 * 60 * 60 * 1000} millis`);
+          yield* sql`
+            INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+              operation_kind, schema_version, status, precondition_digest, plan_json, preimage_ref,
+              reserved_bytes, created_at, finished_at)
+            VALUES (${evictedOpId}, 'fixture', 'aged-evict', '/aged/evict',
+              'update', 1, 'applied', ${"b".repeat(64)}, '{}', NULL, 0, 1, 2)
+          `;
+        }
+        return yield* Effect.scoped(
+          Effect.gen(function* () {
+            const slot = yield* journal.allocateCaptureSlot();
+            const { fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+            stagedIno = fileIdentity.ino;
+            yield* slot.recordCaptured(fileIdentity);
+
+            let checkLiveCount = 0;
+            const liveCheck =
+              cut === "rollback-checkLive"
+                ? Effect.sync(() => {
+                    checkLiveCount += 1;
+                    return checkLiveCount === 1;
+                  })
+                : Effect.succeed(true);
+
+            const sqlTransformer: Statement.Transformer = (statement) => {
+              const [text] = statement.compile();
+              if (
+                cut === "rollback-sql" &&
+                !injectedSql &&
+                text.includes("INSERT INTO skill_operation_steps")
+              ) {
+                injectedSql = true;
+                return Effect.die("injected sql rollback") as never;
+              }
+              return Effect.succeed(statement);
+            };
+
+            const reserveEffect = journal
+              .reserve(
+                {
+                  ...request,
+                  steps: [
+                    {
+                      preimage: "before:0",
+                      postimage: "after:0",
+                      undo: {
+                        kind: "staged-archive",
+                        slot,
+                        sha256: archive.sha256,
+                        byteLength: archive.byteLength,
+                        fileIdentity,
+                      },
+                    },
+                  ],
+                },
+                cut === "rollback-checkLive"
+                  ? { projectId: null, claims: [], checkLive: liveCheck }
+                  : undefined,
+              )
+              .pipe(Effect.provideService(Statement.CurrentTransformer, sqlTransformer));
+
+            if (cut === "lost-ack-after-commit") {
+              // Interrupt the reserving fiber while SQLite's post-COMMIT afterCommit callback runs:
+              // COMMIT already succeeded and committed=true, so the interrupt fires at mask exit
+              // without removing the adopted archive or rolling back the row.
+              const fiber = yield* Effect.forkChild(reserveEffect);
+              yield* Deferred.await(afterCommitEntered);
+              const interruption = yield* Effect.forkChild(Fiber.interrupt(fiber), {
+                startImmediately: true,
+              });
+              yield* Deferred.succeed(afterCommitResume, undefined);
+              yield* Fiber.join(interruption);
+              const fiberExit = yield* Fiber.await(fiber);
+              assert.isTrue(Exit.isFailure(fiberExit) && Cause.hasInterruptsOnly(fiberExit.cause));
+              return yield* Effect.failCause(fiberExit.cause);
+            }
+
+            const res = yield* reserveEffect;
+            if (cut === "concurrent-existing") {
+              assert.strictEqual(res.kind, "existing");
+              assert.strictEqual(res.operation.opId, existingRaceOpId);
+              assert.deepStrictEqual(NodeFS.readdirSync(root), []);
+            }
+            return res;
+          }),
+        );
+      }).pipe(Effect.provideService(Journal.LoadSkillTreeNative, faultLoad)),
+      faultFs,
+    ).pipe(Effect.exit);
+
+    if (cut === "concurrent-existing") {
+      assert.isTrue(Exit.isSuccess(runResult), String(runResult));
+      return;
+    }
+
+    assert.isTrue(Exit.isFailure(runResult));
+    if (cut === "rollback-checkLive") {
+      assert.include(String(runResult), "invalid-transition");
+    } else if (cut === "rollback-sql") {
+      assert.isTrue(injectedSql);
+      assert.include(String(runResult), "injected sql rollback");
+    } else if (cut === "lost-ack-after-commit") {
+      assert.isTrue(Cause.hasInterruptsOnly(runResult.cause));
+    } else {
+      assert.include(String(runResult), "injected crash");
+    }
+
+    // Restart and compare SQLite rows and files on disk.
+    yield* open(
+      SkillOperationJournal.use((journal) =>
+        Effect.gen(function* () {
+          const found = yield* journal.findByRequest(request.issuerSessionId, request.requestId);
+          if (cut === "lost-ack-after-commit") {
+            assert.isDefined(found);
+            assert.strictEqual(found?.status, "pending");
+            assert.strictEqual(found?.preimageRef, found?.opId);
+            assert.strictEqual(found?.reservedBytes, archive.byteLength);
+            const adoptedFile = path.join(root, found!.opId, "0.bin");
+            assert.isTrue(NodeFS.existsSync(adoptedFile));
+            const st = NodeFS.lstatSync(adoptedFile, { bigint: true });
+            assert.strictEqual(st.ino, stagedIno);
+            assert.strictEqual(sha256Digest(NodeFS.readFileSync(adoptedFile)), archive.sha256);
+            return;
+          }
+
+          // Every cut before COMMIT leaves zero SQLite row for this request.
+          assert.isUndefined(found);
+          if (cut === "rollback-checkLive" || cut === "rollback-sql") {
+            // Live pre-COMMIT rollback cleans up the moved op directory immediately.
+            assert.deepStrictEqual(NodeFS.readdirSync(root), []);
+          } else {
+            // Simulated hard crash during staging/sync: classifyOnStart reclaims uncommitted op dir.
+            yield* journal.classifyOnStart(() => Effect.die("no pending rows expected"));
+            const remainingOpDirs = NodeFS.readdirSync(root).filter((name) =>
+              /^[a-f0-9]{32}$/u.test(name),
+            );
+            assert.deepStrictEqual(remainingOpDirs, []);
+          }
+        }),
+      ),
+    );
+  }).pipe(Effect.provide(setup)),
 );
