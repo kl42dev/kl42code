@@ -391,16 +391,17 @@ function matchesMarkerCandidate(bytes: Buffer, candidate: MarkerCandidate) {
 
 export function markerTempMeaning(bytes: Buffer, facts: MarkerFacts) {
   if (typeof facts.action !== "string") return { kind: "foreign" } as const;
-  if (bytes.length === 0) return { kind: "owned" } as const;
   if (facts.action === "legacy" || facts.action === "v2") {
     return {
-      kind: matchesFirstPrepareWrite(
-        bytes,
-        facts.action === "legacy" ? "upgrade_prepare" : "downgrade_prepare",
-        facts.keyId,
-      )
-        ? "owned"
-        : "foreign",
+      kind:
+        facts.keyId !== undefined &&
+        matchesFirstPrepareWrite(
+          bytes,
+          facts.action === "legacy" ? "upgrade_prepare" : "downgrade_prepare",
+          facts.keyId,
+        )
+          ? "owned"
+          : "foreign",
     } as const;
   }
   const proofs: DigestProof[] = [];

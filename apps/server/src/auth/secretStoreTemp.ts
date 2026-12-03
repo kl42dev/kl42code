@@ -51,7 +51,7 @@ export function serializeStoreJournal(journal: object) {
 export function matchesFirstPrepareWrite(
   bytes: Buffer,
   phase: "upgrade_prepare" | "downgrade_prepare",
-  keyId: string | undefined,
+  keyId: string,
 ) {
   const start = Buffer.from(`{"version":1,"phase":"${phase}","operationId":"`);
   if (!matchesStoreWrite(bytes.subarray(0, start.length), start)) return false;
@@ -66,9 +66,6 @@ export function matchesFirstPrepareWrite(
     }
   }
   const operationId = observed + sample.slice(observed.length);
-  if (keyId === undefined) {
-    return matchesStoreWrite(bytes, Buffer.from(`${start}${operationId}","keyId":"`));
-  }
   const prepare = { version: 1, phase, operationId, keyId };
   if (matchesStoreWrite(bytes, serializeStoreJournal(prepare))) return true;
   const versionStart = Buffer.from(`${JSON.stringify(prepare).slice(0, -1)},"previousBuild":"`);

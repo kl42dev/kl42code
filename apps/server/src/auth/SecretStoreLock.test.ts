@@ -690,14 +690,13 @@ it.effect(
         "restore_journal",
       );
 
-      // Layout recovery markers and temp/migrate paths.
-      assert.equal(
-        (yield* withState((stateDir) => {
+      assert.deepEqual(
+        yield* withState((stateDir) => {
           NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json.next"), "", {
             mode: 0o600,
           });
-        })).status,
-        "legacy_cleanup",
+        }),
+        { status: "unsafe_layout", reason: "unexpected_marker_temp" },
       );
       assert.deepEqual(
         yield* withState((stateDir) => {

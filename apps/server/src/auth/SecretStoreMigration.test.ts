@@ -692,6 +692,104 @@ it.effect.each(["after-create", "after-partial-write"] as const)(
 );
 
 it.effect.each([
+  ["publish-v2", "upgrade", "upgrade_commit:after-rename"],
+  ["park-v1", "upgrade", "publish-v2:after-rename"],
+  ["stage-fence", "upgrade", "park-v1:after-rename"],
+  ["complete-fence", "upgrade", "upgrade-fence:after-create"],
+  ["publish-fence", "upgrade", "upgrade-fence:after-sync"],
+  ["park-fence", "downgrade", "downgrade_commit:after-rename"],
+  ["publish-v1", "downgrade", "park-fence:after-rename"],
+  ["park-v2", "downgrade", "publish-v1:after-rename"],
+  ["remove-parked-fence", "downgrade", "retirement-park:after-rmdir"],
+] as const)(
+  "preserves an empty marker temp when the next action is %s",
+  ([action, direction, boundary]) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-foreign-empty-marker-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      if (direction === "downgrade")
+        expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      expect(yield* run(fixture, direction, boundary)).toBe(interruption);
+      expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(action);
+      const next = NodePath.join(fixture.stateDir, "secret-store-layout.json.next");
+      NodeFS.writeFileSync(next, "", { flag: "wx", mode: 0o600 });
+      expect
+        .soft((yield* Effect.promise(() => statusSecretStore(fixture))).action)
+        .toEqual({ refuse: "unexpected_marker_temp" });
+      const admission = yield* SecretStoreAdmission.checkStableLayoutReadOnly(
+        fixture.baseDir,
+        fixture.stateDir,
+      ).pipe(Effect.result);
+      expect
+        .soft(admission._tag === "Failure" && admission.failure.reason)
+        .toBe("unexpected_marker_temp");
+      expect
+        .soft(yield* run(fixture, "recover"))
+        .toMatchObject({ reason: "unexpected_marker_temp" });
+      expect(NodeFS.existsSync(next)).toBe(true);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  ["empty", ""],
+  [
+    "partial",
+    '{"version":1,"phase":"upgrade_prepare","operationId":"11111111-2222-4333-8444-555555555555","keyId":"',
+  ],
+] as const)("preserves a %s first-prepare temp when the host key is absent", ([_kind, bytes]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-keyless-marker-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    const next = NodePath.join(fixture.stateDir, "secret-store-layout.json.next");
+    NodeFS.writeFileSync(next, bytes, { mode: 0o600 });
+    expect
+      .soft((yield* Effect.promise(() => statusSecretStore(fixture))).action)
+      .toEqual({ refuse: "unexpected_marker_temp" });
+    const admission = yield* SecretStoreAdmission.checkStableLayoutReadOnly(
+      fixture.baseDir,
+      fixture.stateDir,
+    ).pipe(Effect.result);
+    expect
+      .soft(admission._tag === "Failure" && admission.failure.reason)
+      .toBe("unexpected_marker_temp");
+    expect.soft(yield* run(fixture, "recover")).toMatchObject({ reason: "unexpected_marker_temp" });
+    expect(NodeFS.existsSync(next)).toBe(true);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("one recover discards both owned marker and record scratch on a sealed home", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-recover-two-temps-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    expect(yield* run(fixture, "downgrade", "downgrade_prepare-marker:after-partial-write")).toBe(
+      interruption,
+    );
+    const next = NodePath.join(fixture.stateDir, "secret-store-layout.json.next");
+    const scratch = NodePath.join(
+      fixture.stateDir,
+      "secrets-v2",
+      ".record.11111111-2222-4333-8444-555555555555.tmp",
+    );
+    NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+    expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
+      action: "discard-marker-temp",
+      recordTemp: "owned",
+    });
+    yield* fixtureCli(fixture).run("recover");
+    expect(NodeFS.existsSync(next)).toBe(false);
+    expect(NodeFS.existsSync(scratch)).toBe(false);
+    expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({ action: "v2" });
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each([
   ["remove-key", "key_missing"],
   ["corrupt-target", "record_corrupt"],
   ["remove-target-record", "manifest_mismatch"],

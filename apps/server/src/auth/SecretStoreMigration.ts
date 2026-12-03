@@ -1193,7 +1193,7 @@ export async function runSecretStoreTransition(
     } catch (cause) {
       throw new SecretStoreTransitionError(diskReason(cause));
     }
-    const { phase, action, keyId } = observed;
+    const { phase, action, keyId, recordTemp } = observed;
     if (typeof action !== "string") throw new SecretStoreTransitionError(action.refuse);
     if (
       input.command === "startup-cleanup" &&
@@ -1202,7 +1202,7 @@ export async function runSecretStoreTransition(
       throw new SecretStoreTransitionError("layout_recovery");
     }
     if (action === "legacy" || action === "v2") {
-      if (direction === undefined || entered) return { phase, action, keyId };
+      if (direction === undefined || entered) return { phase, action, keyId, recordTemp };
       if (direction === "upgrade" ? action !== "legacy" : action !== "v2") {
         throw new SecretStoreTransitionError(
           direction === "upgrade" ? "already_sealed" : "already_legacy",
@@ -1252,14 +1252,8 @@ export const runAdmittedSecretStoreTransition = Effect.fn(
     readonly lease: SecretStoreAdmission.SecretStoreLayoutLeaseWitness;
   },
 ) {
-  const classification = classifySecretStoreLayout(input.stateDir);
-  if (
-    input.command !== "upgrade" &&
-    classification.status === "v2" &&
-    classification.recordTemp === "owned" &&
-    classification.keyId !== undefined
-  ) {
-    yield* sweepAdmittedRecordTemps(input.lease, classification.keyId).pipe(
+  const sweep = (keyId: string) =>
+    sweepAdmittedRecordTemps(input.lease, keyId).pipe(
       Effect.mapError(
         (cause) =>
           new SecretStoreTransitionError(
@@ -1267,8 +1261,17 @@ export const runAdmittedSecretStoreTransition = Effect.fn(
           ),
       ),
     );
+  if (input.command === "downgrade") {
+    const layout = classifySecretStoreLayout(input.stateDir);
+    if (layout.status === "v2" && layout.recordTemp === "owned" && layout.keyId !== undefined)
+      yield* sweep(layout.keyId);
   }
-  return yield* withMaintenanceTask((signal) => runSecretStoreTransition({ ...input, signal }));
+  const { recordTemp, ...settled } = yield* withMaintenanceTask((signal) =>
+    runSecretStoreTransition({ ...input, signal }),
+  );
+  if (settled.action === "v2" && recordTemp === "owned" && settled.keyId !== undefined)
+    yield* sweep(settled.keyId);
+  return settled;
 });
 
 export const finishOwnedSecretStoreCleanup = Effect.fn("SecretStoreMigration.finishOwnedCleanup")(
