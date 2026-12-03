@@ -100,7 +100,14 @@ async function runEntry(args: ReadonlyArray<string>): Promise<void> {
     args[1] === "capabilities" &&
     args[2] === "--json"
   ) {
-    process.stdout.write('{"secretStoreReadVersions":[1,2]}\n');
+    const HostProcess = await import("@t3tools/shared/HostProcess");
+    const platform = HostProcess.Platform.defaultValue();
+    const architecture = HostProcess.Architecture.defaultValue();
+    const sealedStoreSupported =
+      (platform === "darwin" || platform === "linux") &&
+      (architecture === "arm64" || architecture === "x64");
+    const secretStoreReadVersions = sealedStoreSupported ? [1, 2] : [1];
+    process.stdout.write(`${JSON.stringify({ secretStoreReadVersions })}\n`);
     return;
   }
   if (topLevelCommand(args) !== "secrets-store" && (await redirectLauncherCli())) return;

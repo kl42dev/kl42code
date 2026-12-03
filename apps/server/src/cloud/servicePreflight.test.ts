@@ -64,10 +64,28 @@ it.live("answers both static queries from the real entry without opening the con
     const fs = yield* FileSystem.FileSystem;
     const entry = NodeURL.fileURLToPath(new URL("../bin.ts", import.meta.url));
     const canonicalEntry = yield* fs.realPath(entry);
-    const run = (args: ReadonlyArray<string>) =>
-      NodeUtil.promisify(NodeChildProcess.execFile)(process.execPath, [entry, ...args], {
-        env: fixture.childEnv(),
-      });
+    const run = (
+      args: ReadonlyArray<string>,
+      host?: { readonly platform: NodeJS.Platform; readonly architecture: NodeJS.Architecture },
+    ) => {
+      const preloader =
+        host === undefined
+          ? []
+          : [
+              "--import",
+              `data:text/javascript,${encodeURIComponent(
+                `Object.defineProperties(process, ${JSON.stringify({
+                  platform: { value: host.platform },
+                  arch: { value: host.architecture },
+                })})`,
+              )}`,
+            ];
+      return NodeUtil.promisify(NodeChildProcess.execFile)(
+        process.execPath,
+        [...preloader, entry, ...args],
+        { env: fixture.childEnv() },
+      );
+    };
 
     const launcher = yield* Effect.promise(() =>
       run(["__service-launcher", "--secret-store-capabilities"]),
@@ -76,8 +94,16 @@ it.live("answers both static queries from the real entry without opening the con
       secretStoreGuard: 2,
       executablePath: canonicalEntry,
     });
-    const runtime = yield* Effect.promise(() => run(["secrets-store", "capabilities", "--json"]));
-    expect(JSON.parse(runtime.stdout)).toEqual({ secretStoreReadVersions: [1, 2] });
+    const capabilityArgs = ["secrets-store", "capabilities", "--json"];
+    for (const [platform, architecture, expected] of [
+      ["darwin", "arm64", [1, 2]],
+      ["linux", "x64", [1, 2]],
+      ["win32", "x64", [1]],
+      ["linux", "arm", [1]],
+    ] as const) {
+      const runtime = yield* Effect.promise(() => run(capabilityArgs, { platform, architecture }));
+      expect(JSON.parse(runtime.stdout)).toEqual({ secretStoreReadVersions: expected });
+    }
     expect(yield* fs.exists(fixture.baseDir)).toBe(false);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
