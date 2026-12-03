@@ -197,7 +197,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
         SecretStoreAdmission.isSecretStoreAdmissionError(error) &&
         error.reason === "lock_missing",
       () =>
-        SecretStoreAdmission.checkLegacyLayoutReadOnly(baseDir, stateDir).pipe(
+        SecretStoreAdmission.checkStableLayoutReadOnly(baseDir, stateDir).pipe(
           Effect.as(Option.none<DatabaseInspectResult>()),
         ),
     ),

@@ -20,6 +20,7 @@ import {
   type LayoutLockMode,
 } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout, probeStateDirectoryStatus } from "./secretStoreLayout.ts";
+import { decideSecretStoreRecovery } from "./secretStoreRecovery.ts";
 import { observeLocalKey } from "./LocalKeyStore.ts";
 import { openSecretStoreHome } from "./secretStoreFiles.ts";
 
@@ -196,19 +197,19 @@ const checkLayoutClassification = Effect.fn("SecretStoreAdmission.checkLayoutCla
     if (status !== "v2") return yield* refusal(classification.reason ?? status);
     if (purpose === "legacy") return yield* refusal("unsupported_layout");
 
-    const reason = yield* Effect.try({
+    const decision = yield* Effect.try({
       try: () => {
         using home = openSecretStoreHome(baseDir, canonicalStateDir);
         using local = observeLocalKey(home, classification.keyId);
-        if (local.temp !== undefined) return "unexpected_key_temp";
-        if (local.entry.kind === "absent") return "key_missing";
-        if (local.entry.kind !== "file") return "key_unavailable";
-        if (local.entry.identity !== "verified") return "key_mismatch";
-        return undefined;
+        return decideSecretStoreRecovery("v2", {
+          depth: "layout",
+          key: local.entry,
+          ...(local.temp === undefined ? {} : { keyTemp: local.temp }),
+        });
       },
       catch: () => refusal("unsafe_home"),
     });
-    if (reason !== undefined) return yield* refusal(reason);
+    if (typeof decision === "object") return yield* refusal(decision.refuse);
   },
 );
 
@@ -244,16 +245,22 @@ export const checkServiceUpdateAdmission = Effect.fn(
   return directories;
 });
 
-export const checkLegacyLayoutReadOnly = (baseDir: string, stateDir: string) =>
+const checkLayoutReadOnly = (baseDir: string, stateDir: string, purpose: "legacy" | "stable") =>
   checkServiceUpdateAdmission(baseDir, stateDir).pipe(
     Effect.flatMap((directories) =>
       Effect.forEach(
         directories.length === 0 ? [stateDir] : directories,
-        (directory) => checkLayoutClassification(baseDir, directory, "legacy"),
+        (directory) => checkLayoutClassification(baseDir, directory, purpose),
         { discard: true },
       ),
     ),
   );
+
+export const checkLegacyLayoutReadOnly = (baseDir: string, stateDir: string) =>
+  checkLayoutReadOnly(baseDir, stateDir, "legacy");
+
+export const checkStableLayoutReadOnly = (baseDir: string, stateDir: string) =>
+  checkLayoutReadOnly(baseDir, stateDir, "stable");
 
 export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLayoutAdmission")(
   function* (input: {
@@ -429,7 +436,7 @@ export const withManagedHomeAdmission = Effect.fn("SecretStoreAdmission.withMana
           isSecretStoreAdmissionError(error) &&
           error.reason === "lock_missing",
         () =>
-          checkLegacyLayoutReadOnly(input.baseDir, input.stateDir).pipe(
+          checkStableLayoutReadOnly(input.baseDir, input.stateDir).pipe(
             Effect.andThen(input.onLockMissing!),
           ),
       ),

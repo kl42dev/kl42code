@@ -290,7 +290,7 @@ const preloadPersistedObservabilitySettings = Effect.fn(
         error._tag === "SecretStoreAdmissionError" &&
         error.reason === "lock_missing",
       () =>
-        SecretStoreAdmission.checkLegacyLayoutReadOnly(input.baseDir, input.stateDir).pipe(
+        SecretStoreAdmission.checkStableLayoutReadOnly(input.baseDir, input.stateDir).pipe(
           Effect.as(EMPTY_OBSERVABILITY_SETTINGS),
         ),
     ),

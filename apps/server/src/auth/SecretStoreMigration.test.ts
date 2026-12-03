@@ -25,6 +25,7 @@ import {
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks } from "./SecretStoreLock.ts";
+import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
 import {
   finishOwnedSecretStoreCleanup,
   runSecretStoreTransition,
@@ -41,6 +42,86 @@ const record = "fixture-record.bin";
 const alternate = "empty.bin";
 const mtime = 1691051445;
 const interruption = new Error("fixture interruption");
+
+it.effect.each([
+  ["legacy", "legacy", "legacy", undefined],
+  ["wide marker", "unsafe_layout", { refuse: "invalid_journal" }, "invalid_journal"],
+  ["owned first marker", "legacy_cleanup", "discard-marker-temp", undefined],
+  ["owned key temp", "legacy_cleanup", "discard-key-temp", undefined],
+  [
+    "foreign cleanup temp",
+    "unsafe_layout",
+    { refuse: "unexpected_marker_temp" },
+    "unexpected_marker_temp",
+  ],
+  ["v2", "v2", "v2", undefined],
+  ["corrupt record", "v2", { refuse: "record_corrupt" }, undefined],
+] as const)(
+  "cheap and deep decisions over the same %s image",
+  ([scenario, status, action, reason]) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-layout-image-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      switch (scenario) {
+        case "wide marker":
+          NodeFS.writeFileSync(marker, '{"version":1,"phase":"legacy"}\n', { mode: 0o644 });
+          break;
+        case "owned first marker":
+          expect(yield* run(fixture, "upgrade", "upgrade_prepare-marker:after-partial-write")).toBe(
+            interruption,
+          );
+          break;
+        case "owned key temp":
+          expect(yield* run(fixture, "upgrade", "key-file:after-partial-write")).toBe(interruption);
+          break;
+        case "foreign cleanup temp":
+          expect(yield* run(fixture, "upgrade", "v2_cleanup:after-rename")).toBe(interruption);
+          NodeFS.writeFileSync(`${marker}.next`, "foreign", { mode: 0o600 });
+          break;
+        case "v2":
+        case "corrupt record":
+          expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+          if (scenario === "corrupt record") {
+            NodeFS.writeFileSync(
+              NodePath.join(fixture.stateDir, "secrets-v2", record),
+              "changed fixture",
+            );
+          }
+          break;
+        case "legacy":
+          break;
+      }
+      expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({ action });
+      const layout = classifySecretStoreLayout(fixture.stateDir);
+      expect(layout.status).toBe(status);
+      expect(layout.reason).toBe(reason);
+    }),
+);
+
+it.effect("read-only admission falls back on a sealed home without a lock", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-no-sealed-lock-", {
+      createStateDir: true,
+    });
+    expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    const lock = NodePath.join(fixture.stateDir, "secret-store.lock");
+    NodeFS.unlinkSync(lock);
+    const fallback = yield* SecretStoreAdmission.withManagedHomeAdmission(
+      {
+        ...fixture,
+        busyTimeoutMs: 0,
+        createIfMissing: false,
+        onLockMissing: Effect.succeed("fallback"),
+      },
+      () => Effect.die(new Error("The test must use the read-only fallback.")),
+    );
+    expect(fallback).toBe("fallback");
+    expect(NodeFS.existsSync(lock)).toBe(false);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect.each([
   ["missing operation", "publish-v2:after-rename", "missing_image"],

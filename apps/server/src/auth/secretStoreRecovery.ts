@@ -58,6 +58,7 @@ export type ObservedEntry = {
 };
 
 export type RecoveryDisk = {
+  readonly depth?: "layout";
   readonly legacy?: ObservedEntry;
   readonly sealed?: ObservedEntry;
   readonly key?: ObservedEntry;
@@ -75,7 +76,8 @@ export type RecoveryDisk = {
   readonly times?: "mismatch";
   readonly retirement?: "pending" | "complete";
   readonly keyTemp?: "owned" | "foreign";
-  readonly markerTemp?: "owned" | "foreign";
+  readonly markerTemp?: "owned" | "foreign" | "unread";
+  readonly recordTemp?: "owned" | "foreign" | "unreadable";
 };
 
 type EntryName =
@@ -150,6 +152,7 @@ export function decideSecretStoreRecovery(
 ): RecoveryAction {
   const entryKind = (name: EntryName) => disk[name]?.kind ?? "absent";
   const present = (name: EntryName) => entryKind(name) !== "absent";
+  const unread = (name: EntryName) => disk.depth === "layout" && disk[name] === undefined;
   const settled = phase === "legacy" || phase === "absent" || phase === "v2";
   const legacyPhase = phase === "legacy" || phase === "absent";
   const committed = phase.endsWith("_commit") || phase.endsWith("_cleanup");
@@ -158,6 +161,8 @@ export function decideSecretStoreRecovery(
   if (disk.namespace !== undefined || disk.fenceStage?.kind === "other") {
     return { refuse: "unexpected_artifact" };
   }
+  if (disk.recordTemp === "foreign") return { refuse: "unexpected_artifact" };
+  if (disk.recordTemp === "unreadable") return { refuse: "unreadable_image" };
   if (disk.markerTemp === "foreign") return { refuse: "unexpected_marker_temp" };
   if (disk.operationProof === "changed" || disk.candidateProof === "changed") {
     return { refuse: "identity_mismatch" };
@@ -169,7 +174,7 @@ export function decideSecretStoreRecovery(
   if (disk.keyTemp !== undefined && (!legacyPhase || disk.keyTemp === "foreign")) {
     return { refuse: "unexpected_key_temp" };
   }
-  if (disk.key !== undefined || !legacyPhase) {
+  if (disk.key !== undefined || (!legacyPhase && disk.depth !== "layout")) {
     const keyKind = disk.key?.kind ?? "absent";
     if (keyKind === "absent" && !legacyPhase) return { refuse: "key_missing" };
     if (keyKind !== "absent") {
@@ -188,7 +193,7 @@ export function decideSecretStoreRecovery(
   }
 
   const matched = table[phase].find(([shape]) =>
-    entryNames.every((name) => entryKind(name) === (shape[name] ?? "absent")),
+    entryNames.every((name) => unread(name) || entryKind(name) === (shape[name] ?? "absent")),
   );
   for (const name of entryNames) {
     const entry = disk[name];
@@ -199,14 +204,19 @@ export function decideSecretStoreRecovery(
     if (entry.digest === "mismatch") return { refuse: "manifest_mismatch" };
     if (
       entry.identity !== "verified" ||
-      ((entry.kind === "fence" || (committed && entry.kind === "directory")) &&
+      ((entry.kind === "fence" ||
+        (committed && disk.depth !== "layout" && entry.kind === "directory")) &&
         entry.digest !== "verified")
     ) {
       return { refuse: "proof_missing" };
     }
   }
   const hasPrivateEntries = entryNames.slice(2).some(present);
-  if (phase.endsWith("_commit") && !disk.operation) return { refuse: "missing_image" };
+  if (
+    phase.endsWith("_commit") &&
+    (disk.operation === false || (disk.depth !== "layout" && !disk.operation))
+  )
+    return { refuse: "missing_image" };
   if ((settled && disk.operation) || (hasPrivateEntries && !disk.operation)) {
     return { refuse: "unexpected_layout" };
   }
@@ -222,6 +232,7 @@ export function decideSecretStoreRecovery(
             : undefined;
   if (
     retiring !== undefined &&
+    !unread(retiring) &&
     !present(retiring) &&
     (phase.endsWith("_cleanup") || disk.retirement === "pending") &&
     disk.retirement !== "complete"

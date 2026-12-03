@@ -1187,15 +1187,19 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           },
           {
             name: "layout-next-file",
-            expectedReason: "layout_recovery",
+            expectedReason: "unexpected_marker_temp",
             setup: (stateDir: string) =>
-              fs.writeFileString(path.join(stateDir, "secret-store-layout.json.next"), "{}\n"),
+              fs.writeFileString(path.join(stateDir, "secret-store-layout.json.next"), "{}\n", {
+                mode: 0o600,
+              }),
           },
           {
             name: "incoherent-layout",
-            expectedReason: "unsafe_layout",
+            expectedReason: "invalid_journal",
             setup: (stateDir: string) =>
-              fs.writeFileString(path.join(stateDir, "secret-store-layout.json"), "not-json\n"),
+              fs.writeFileString(path.join(stateDir, "secret-store-layout.json"), "not-json\n", {
+                mode: 0o600,
+              }),
           },
         ] as const;
 
