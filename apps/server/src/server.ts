@@ -250,7 +250,7 @@ import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
 import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
 import * as SkillPlacementStore from "./skills/SkillPlacementStore.ts";
 import * as SkillPlacements from "./skills/SkillPlacements.ts";
-import * as SkillCopyRecovery from "./skills/skillCopyRecovery.ts";
+import * as SkillOperationRepair from "./skills/skillOperationRepair.ts";
 import * as SkillSetup from "./skills/skillSetup.ts";
 import * as SkillSetupRecovery from "./skills/skillSetupRecovery.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
@@ -473,7 +473,7 @@ const layerLowerSkillsConfig = Layer.effect(
   Effect.gen(function* () {
     const existing = yield* SkillOperationStartup.SkillOperationExecutorConfig;
     const setupObserver = yield* SkillSetupRecovery.makeSetupStartupObserver;
-    const copyObserver = yield* SkillCopyRecovery.makeCopyStartupObserver;
+    const copyObserver = yield* SkillOperationRepair.makeCombinedCopyStartupObserver;
     return {
       ...existing,
       startupInspectors: {

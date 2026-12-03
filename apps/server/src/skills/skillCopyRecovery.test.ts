@@ -20,6 +20,7 @@ import {
 } from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Tracer from "effect/Tracer";
 
 import * as Excludes from "./GitSkillExcludes.ts";
 import * as Target from "./SkillMutationTarget.ts";
@@ -32,6 +33,7 @@ import {
 } from "./SkillOperationObservation.ts";
 import type { SkillTreeSummary } from "./skillTreeObservation.ts";
 import { applyCopyInstall, previewCopyInstall, type CopyDependencies } from "./skillCopy.ts";
+import { planOwnedGitExcludesForPreview, verifyGitStateForSeal } from "./skillCopySteps.ts";
 import {
   copyInstallStepImages,
   copyPersistedStepImages,
@@ -1092,6 +1094,39 @@ describe("skillCopyRecovery", () => {
         assert.deepStrictEqual(yield* observeOperationOutcome(worker, op, observer), {
           kind: "inconclusive",
         });
+      }),
+  );
+
+  it.effect(
+    "preserves the original skillCopy span names on planOwnedGitExcludesForPreview and verifyGitStateForSeal",
+    () =>
+      Effect.gen(function* () {
+        const spanNames: Array<string> = [];
+        const tracer = Tracer.make({
+          span(options) {
+            spanNames.push(options.name);
+            return Tracer.nativeTracer.span(options);
+          },
+        });
+        const nonGitProved = makeProved({ git: { kind: "none", reason: "no-repository" } });
+        const excludesStub = {} as Excludes.GitSkillExcludes["Service"];
+
+        const planned = yield* planOwnedGitExcludesForPreview(
+          { excludes: excludesStub },
+          { proved: nonGitProved, environmentId: ENV_ID, verifyPaths: [] },
+        ).pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
+        assert.isTrue(planned.ok);
+        if (!planned.ok) return;
+
+        yield* verifyGitStateForSeal(
+          { excludes: excludesStub },
+          { proved: nonGitProved, environmentId: ENV_ID, git: planned.gitPlan },
+        ).pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
+
+        assert.isTrue(spanNames.includes("skillCopy.planOwnedGitExcludesForPreview"));
+        assert.isTrue(spanNames.includes("skillCopy.verifyGitStateForSeal"));
+        assert.isFalse(spanNames.includes("skillCopySteps.planOwnedGitExcludesForPreview"));
+        assert.isFalse(spanNames.includes("skillCopySteps.verifyGitStateForSeal"));
       }),
   );
 });

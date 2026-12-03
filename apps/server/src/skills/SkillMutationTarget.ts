@@ -1,5 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Stable target and Git blob identities.
 import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Bounded 1-entry opendir readability probe for gone-checkout proofs (R-91).
+import * as NodeFSP from "node:fs/promises";
 
 import {
   AuthFilesystemReadScope,
@@ -229,6 +231,28 @@ export type SetupClaudeSpellingCheck = {
   readonly claudeAliasIdentity: Identity | null;
 };
 
+export type VerifiedGoneCheckoutProof = {
+  readonly kind: "verified-gone";
+  readonly boundaryPath: string;
+  readonly missingPath: string;
+  readonly containingBoundary: Directory;
+  readonly observedAt: string;
+};
+
+export type PresentUnregisteredCheckoutProof = {
+  readonly kind: "present-unregistered";
+  readonly boundaryPath: string;
+  readonly boundary: Directory;
+  readonly observedAt: string;
+  /** When unregistered because an active worktree thread now points elsewhere, that raw thread path. */
+  readonly repointedWorktreePath?: string;
+};
+
+export type RepairDestinationProof =
+  | { readonly kind: "present"; readonly target: ProvedTarget }
+  | VerifiedGoneCheckoutProof
+  | PresentUnregisteredCheckoutProof;
+
 /** @public Consumed by S2-C when the operation handlers land. */
 export class SkillMutationTarget extends Context.Service<
   SkillMutationTarget,
@@ -250,6 +274,17 @@ export class SkillMutationTarget extends Context.Service<
       targetIdentity: SkillOperationTargetIdentity,
       leaf: string,
     ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
+    readonly proveDestinationRecoveryOrGone: (
+      witness: SkillCheckoutWitness,
+      targetIdentity: SkillOperationTargetIdentity,
+      leaf: string,
+    ) => Effect.Effect<RepairDestinationProof, SkillMutationTargetError>;
+    readonly proveRepairDestination: (
+      session: SkillMutationSession,
+      witness: SkillCheckoutWitness,
+      targetIdentity: SkillOperationTargetIdentity,
+      leaf: string,
+    ) => Effect.Effect<RepairDestinationProof, SkillMutationTargetError>;
     readonly proveLinkPreflight: (
       proved: ProvedTarget,
     ) => Result.Result<void, SkillMutationTargetError>;
@@ -896,9 +931,21 @@ const make = Effect.gen(function* () {
   });
 
   const proveRecordedDestination = Effect.fn("SkillMutationTarget.proveRecordedDestination")(
-    function* (witness: SkillCheckoutWitness, leaf: string) {
+    function* (
+      witness: SkillCheckoutWitness,
+      leaf: string,
+      options?: { readonly resolveRegisteredRootByProject?: boolean },
+    ) {
       if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
-      const destination: SkillMutationDestination = witness.requested;
+      // R-90 (A.29, narrowed to repair proofs): repair resolves a project's registered root through
+      // the project regardless of what later happened to the requesting thread; forward operations
+      // keep the strict requested-destination binding.
+      const destination: SkillMutationDestination =
+        options?.resolveRegisteredRootByProject === true &&
+        witness.scope === "registered" &&
+        witness.projectId !== null
+          ? { kind: "registered", projectId: witness.projectId }
+          : witness.requested;
       const owner = yield* locateOwner(destination);
       if (
         owner.scope !== witness.scope ||
@@ -951,7 +998,12 @@ const make = Effect.gen(function* () {
       const targetIdentity = SkillOperationTargetIdentity.make(
         `skill:v1:${digest([owner.scope, owner.projectId, owner.checkoutKey, NEUTRAL, observed.leaf.normalize("NFC").toLowerCase()])}`,
       );
-      const checkoutWitness = buildCheckoutWitness(destination, owner, NEUTRAL, observed.parents);
+      const checkoutWitness = buildCheckoutWitness(
+        witness.requested,
+        owner,
+        NEUTRAL,
+        observed.parents,
+      );
       return { destination, owner, observed, targetIdentity, checkoutWitness };
     },
   );
@@ -1003,44 +1055,425 @@ const make = Effect.gen(function* () {
     } satisfies ProvedTarget;
   });
 
+  // Untraced: shared recovery builder already covered by the enclosing traced proveDestinationRecovery / proveDestinationRecoveryOrGone spans.
+  const buildRecoveredTarget = Effect.fnUntraced(function* (
+    witness: SkillCheckoutWitness,
+    expectedTargetIdentity: SkillOperationTargetIdentity,
+    leaf: string,
+    options?: { readonly resolveRegisteredRootByProject?: boolean },
+  ) {
+    const { destination, owner, observed, targetIdentity, checkoutWitness } =
+      yield* proveRecordedDestination(witness, leaf, options);
+    if (targetIdentity !== expectedTargetIdentity) {
+      return yield* refuse("changed");
+    }
+    return {
+      rootKind: NEUTRAL,
+      boundary: owner.root,
+      parents: observed.parents,
+      parent: observed.parent,
+      leaf: observed.leaf,
+      entry: observed.entry,
+      sourceDefinition: null,
+      projectId: owner.projectId,
+      checkoutKey: owner.checkoutKey,
+      scope: owner.scope,
+      workspaceRoot: owner.workspaceRoot,
+      ...(checkoutWitness === undefined ? {} : { checkoutWitness }),
+      git: owner.git,
+      projectWideLink: owner.projectWideLink,
+      operationClasses: observed.entry.kind === "absent" ? FILESYSTEM : [],
+      targetIdentity,
+      observedAt: digest([
+        "recovery:v1",
+        snapshotKey(destination),
+        owner.root,
+        owner.registered,
+        observed.parents,
+        observed.parent,
+        observed.leaf,
+        observed.entry,
+        owner.git,
+        owner.projectWideLink,
+      ]),
+    } satisfies ProvedTarget;
+  });
+
   const proveDestinationRecovery: SkillMutationTarget["Service"]["proveDestinationRecovery"] =
     Effect.fn("SkillMutationTarget.proveDestinationRecovery")(
       function* (witness, expectedTargetIdentity, leaf) {
-        const { destination, owner, observed, targetIdentity, checkoutWitness } =
-          yield* proveRecordedDestination(witness, leaf);
-        if (targetIdentity !== expectedTargetIdentity) {
-          return yield* refuse("changed");
+        return yield* buildRecoveredTarget(witness, expectedTargetIdentity, leaf);
+      },
+    );
+
+  const GONE_CANDIDATE_REASONS = new Set<SkillMutationTargetError["reason"]>([
+    "checkout-fallback",
+    "target-unavailable",
+    "wrong-checkout",
+    "changed",
+    // SkillCheckoutTarget maps a missing registered workspaceRoot to "unreadable";
+    // verifyCheckoutGone still strictly refuses denied/unreadable probes via no-follow lstat + readDirectory.
+    "unreadable",
+  ]);
+
+  const verifyNoFollowDirectoryOrMissing = Effect.fnUntraced(function* (
+    targetPath: string,
+    expectedIdentity: Identity,
+  ): Effect.fn.Return<"missing" | "matched", SkillMutationTargetError> {
+    const parsed = path.parse(targetPath);
+    const segments = targetPath
+      .slice(parsed.root.length)
+      .split(path.sep)
+      .filter((segment) => segment.length > 0);
+    let current = parsed.root;
+    let lastStat: FileSystem.File.Info | null = null;
+    for (const segment of segments) {
+      current = path.join(current, segment);
+      const stat = yield* lstat(current);
+      if (stat === null) {
+        return "missing";
+      }
+      if (stat.type === "SymbolicLink" || stat.type !== "Directory") {
+        return yield* refuse("changed");
+      }
+      lastStat = stat;
+    }
+    if (lastStat === null) {
+      return yield* refuse("changed");
+    }
+    const id = yield* identity(lastStat);
+    if (!sameIdentity(id, expectedIdentity)) {
+      return yield* refuse("changed");
+    }
+    return "matched";
+  });
+
+  // Untraced: internal helper already covered by the enclosing traced proveDestinationRecoveryOrGone / verifyCheckoutGone spans.
+  const checkRegistrationStatus = Effect.fnUntraced(function* (
+    witness: SkillCheckoutWitness,
+  ): Effect.fn.Return<
+    {
+      readonly status: "registered" | "unregistered" | "project-repointed";
+      readonly repointedWorktreePath?: string;
+    },
+    SkillMutationTargetError
+  > {
+    if (witness.scope === "environment") {
+      return { status: "registered" };
+    }
+    if (witness.projectId === null || witness.workspaceRoot === null) {
+      return yield* refuse("target-unavailable");
+    }
+    const project = yield* projects
+      .get(witness.projectId)
+      .pipe(Effect.mapError(() => refuse("unreadable")));
+    if (
+      Option.isNone(project) ||
+      project.value.deletedAt !== null ||
+      project.value.projectId !== witness.projectId
+    ) {
+      return { status: "unregistered" };
+    }
+    if (project.value.workspaceRoot !== witness.workspaceRoot) {
+      return { status: "project-repointed" };
+    }
+    // R-90 (A.29): for registered-root checkouts, the project is the registration; only worktrees depend on the thread.
+    if (witness.scope === "worktree") {
+      if (witness.requested.kind !== "checkout") {
+        return yield* refuse("changed");
+      }
+      const thread = yield* threads
+        .findThread(witness.requested.threadId)
+        .pipe(Effect.mapError(() => refuse("unreadable")));
+      if (
+        thread === null ||
+        thread.id !== witness.requested.threadId ||
+        thread.deletedAt !== null ||
+        thread.projectId !== witness.projectId
+      ) {
+        return { status: "unregistered" };
+      }
+      if (thread.worktreePath === null) {
+        return { status: "unregistered" };
+      }
+      if (thread.worktreePath !== witness.boundaryPath) {
+        // R-89 (A.29): a failed bounded lookup of the thread's worktree path refuses unreadable
+        // rather than treating the lookup failure as an unregistered checkout.
+        const resolvedWt = yield* bounded(thread.worktreePath);
+        if (resolvedWt.status !== "found" && resolvedWt.status !== "not-found") {
+          return yield* refuse("unreadable");
         }
+        const resolvedPath =
+          resolvedWt.status === "found" ? resolvedWt.canonicalPath : resolvedWt.canonicalLocation;
+        if (resolvedPath !== witness.boundaryPath) {
+          return { status: "unregistered", repointedWorktreePath: thread.worktreePath };
+        }
+      }
+    }
+    return { status: "registered" };
+  });
+
+  // Untraced: single-caller bounded readability probe (opendir + at most one read) inside the traced verifyCheckoutGone span.
+  const verifyDirectoryReadableBounded = Effect.fnUntraced(function* (
+    dirPath: string,
+  ): Effect.fn.Return<void, SkillMutationTargetError> {
+    yield* Effect.acquireUseRelease(
+      Effect.tryPromise({
+        try: () => NodeFSP.opendir(dirPath, { bufferSize: 1 }),
+        catch: () => refuse("unreadable"),
+      }),
+      (dir) =>
+        Effect.tryPromise({
+          try: () => dir.read(),
+          catch: () => refuse("unreadable"),
+        }).pipe(Effect.asVoid),
+      (dir) => Effect.promise(() => dir.close()).pipe(Effect.ignore),
+    );
+  });
+
+  const verifyCheckoutGone = Effect.fn("SkillMutationTarget.verifyCheckoutGone")(function* (
+    witness: SkillCheckoutWitness,
+    expectedTargetIdentity: SkillOperationTargetIdentity,
+    leaf: string,
+    originalFailureReason: SkillMutationTargetError["reason"],
+  ): Effect.fn.Return<
+    VerifiedGoneCheckoutProof | PresentUnregisteredCheckoutProof,
+    SkillMutationTargetError
+  > {
+    if (!portableLeaf(leaf.normalize("NFC"))) {
+      return yield* refuse("invalid-leaf");
+    }
+    const expectedIdentityFromWitness = SkillOperationTargetIdentity.make(
+      `skill:v1:${digest([witness.scope, witness.projectId, witness.checkoutKey, NEUTRAL, leaf.normalize("NFC").toLowerCase()])}`,
+    );
+    if (expectedIdentityFromWitness !== expectedTargetIdentity) {
+      return yield* refuse("changed");
+    }
+    if (
+      !path.isAbsolute(witness.boundaryPath) ||
+      path.normalize(witness.boundaryPath) !== witness.boundaryPath ||
+      path.dirname(witness.boundaryPath) === witness.boundaryPath
+    ) {
+      return yield* refuse("target-unavailable");
+    }
+
+    const state = yield* bounded(config.stateDir);
+    const statePath =
+      state.status === "found"
+        ? state.canonicalPath
+        : state.status === "not-found"
+          ? state.canonicalLocation
+          : null;
+    if (statePath === null) {
+      return yield* refuse("unreadable");
+    }
+    if (
+      isWithinExactRoot(path, witness.boundaryPath, statePath) ||
+      (yield* internalPathGuard.isProtectedPath(witness.boundaryPath))
+    ) {
+      return yield* refuse("protected");
+    }
+
+    const registration = yield* checkRegistrationStatus(witness);
+    const registrationStatus = registration.status;
+
+    // Strict no-follow component-by-component walk from root to witness.boundaryPath.
+    const parsed = path.parse(witness.boundaryPath);
+    const rootPath = parsed.root;
+    const segments = witness.boundaryPath
+      .slice(rootPath.length)
+      .split(path.sep)
+      .filter((segment) => segment.length > 0);
+    if (segments.length === 0) {
+      return yield* refuse("target-unavailable");
+    }
+    const rootStat = yield* lstat(rootPath);
+    if (rootStat === null || rootStat.type !== "Directory") {
+      return yield* refuse("unreadable");
+    }
+    const rootIdentity = yield* identity(rootStat);
+
+    let current = rootPath;
+    const existingAncestors: Array<Directory> = [];
+    let lastExistingDir: Directory | null = null;
+    let missingPath: string | null = null;
+    let missingName: string | null = null;
+
+    for (const segment of segments) {
+      const nextPath = path.join(current, segment);
+      if (
+        isWithinExactRoot(path, nextPath, statePath) ||
+        (yield* internalPathGuard.isProtectedPath(nextPath))
+      ) {
+        return yield* refuse("protected");
+      }
+      const stat = yield* lstat(nextPath);
+      if (stat === null) {
+        missingPath = nextPath;
+        missingName = segment;
+        break;
+      }
+      if (stat.type === "SymbolicLink" || stat.type !== "Directory") {
+        return yield* refuse("changed");
+      }
+      lastExistingDir = { path: nextPath, identity: yield* identity(stat) };
+      existingAncestors.push(lastExistingDir);
+      current = nextPath;
+    }
+
+    const recordedBoundaryIdentity = parseSkillIdentity(witness.boundaryIdentity);
+
+    if (missingPath === null || missingName === null) {
+      // R-90: recorded boundary is still present with its recorded identity, but the recorded
+      // registration (thread or project) no longer resolves to it. Never looks inside the checkout.
+      if (
+        lastExistingDir !== null &&
+        witness.scope !== "environment" &&
+        (registrationStatus === "unregistered" || registrationStatus === "project-repointed") &&
+        sameIdentity(lastExistingDir.identity, recordedBoundaryIdentity)
+      ) {
         return {
-          rootKind: NEUTRAL,
-          boundary: owner.root,
-          parents: observed.parents,
-          parent: observed.parent,
-          leaf: observed.leaf,
-          entry: observed.entry,
-          sourceDefinition: null,
-          projectId: owner.projectId,
-          checkoutKey: owner.checkoutKey,
-          scope: owner.scope,
-          workspaceRoot: owner.workspaceRoot,
-          ...(checkoutWitness === undefined ? {} : { checkoutWitness }),
-          git: owner.git,
-          projectWideLink: owner.projectWideLink,
-          operationClasses: observed.entry.kind === "absent" ? FILESYSTEM : [],
-          targetIdentity,
+          kind: "present-unregistered",
+          boundaryPath: witness.boundaryPath,
+          boundary: lastExistingDir,
           observedAt: digest([
-            "recovery:v1",
-            snapshotKey(destination),
-            owner.root,
-            owner.registered,
-            observed.parents,
-            observed.parent,
-            observed.leaf,
-            observed.entry,
-            owner.git,
-            owner.projectWideLink,
+            "present-unregistered:v1",
+            witness.scope,
+            witness.projectId,
+            witness.checkoutKey,
+            witness.boundaryPath,
+            lastExistingDir,
           ]),
-        } satisfies ProvedTarget;
+          ...(registration.repointedWorktreePath === undefined
+            ? {}
+            : { repointedWorktreePath: registration.repointedWorktreePath }),
+        } satisfies PresentUnregisteredCheckoutProof;
+      }
+      // Boundary path still exists with a different inode (replacement) or active registration failed -> never gone.
+      return yield* refuse(originalFailureReason === "unreadable" ? "unreadable" : "changed");
+    }
+
+    // Verify recorded registration or environment context for the gone branch.
+    if (witness.scope === "environment") {
+      const resolvedHome = yield* bounded(home);
+      if (resolvedHome.status === "found") {
+        return yield* refuse("changed");
+      }
+      if (resolvedHome.status !== "not-found") {
+        return yield* refuse("unreadable");
+      }
+      if (resolvedHome.canonicalLocation !== witness.boundaryPath) {
+        return yield* refuse("target-unavailable");
+      }
+    } else {
+      if (registrationStatus === "project-repointed") {
+        return yield* refuse("target-unavailable");
+      }
+      if (witness.scope === "worktree" && witness.git.kind === "owned") {
+        yield* verifyNoFollowDirectoryOrMissing(
+          witness.git.commonDirPath,
+          parseSkillIdentity(witness.git.commonDirIdentity),
+        );
+      }
+    }
+
+    if (lastExistingDir === null) {
+      // Absence directly under filesystem root cannot distinguish a detached mount from deletion.
+      return yield* refuse("target-unavailable");
+    }
+
+    // R-91: every existing ancestor once on the recorded device must remain a real directory on
+    // the recorded device (no cross-device hop or detached mount), and the last one must be on it.
+    let enteredRecordedDevice = rootIdentity.dev === recordedBoundaryIdentity.dev;
+    for (const ancestor of existingAncestors) {
+      if (ancestor.identity.dev === recordedBoundaryIdentity.dev) {
+        enteredRecordedDevice = true;
+      } else if (enteredRecordedDevice) {
+        return yield* refuse("target-unavailable");
+      }
+    }
+    if (!enteredRecordedDevice || lastExistingDir.identity.dev !== recordedBoundaryIdentity.dev) {
+      return yield* refuse("target-unavailable");
+    }
+
+    // R-91: bounded readability probe (open the last existing ancestor and read at most one entry)
+    // catches execute-only (0o111) or denied (0o000) directories without unbounded readDirectory.
+    yield* verifyDirectoryReadableBounded(lastExistingDir.path);
+
+    const recheckMissing = yield* lstat(missingPath);
+    if (recheckMissing !== null) {
+      return yield* refuse("changed");
+    }
+    const recheckContaining = yield* lstat(lastExistingDir.path);
+    if (
+      recheckContaining === null ||
+      recheckContaining.type !== "Directory" ||
+      !sameIdentity(lastExistingDir.identity, yield* identity(recheckContaining))
+    ) {
+      return yield* refuse("changed");
+    }
+
+    return {
+      kind: "verified-gone",
+      boundaryPath: witness.boundaryPath,
+      missingPath,
+      containingBoundary: lastExistingDir,
+      observedAt: digest([
+        "verified-gone:v1",
+        witness.scope,
+        witness.projectId,
+        witness.checkoutKey,
+        witness.boundaryPath,
+        missingPath,
+        lastExistingDir,
+      ]),
+    } satisfies VerifiedGoneCheckoutProof;
+  });
+
+  const proveDestinationRecoveryOrGone: SkillMutationTarget["Service"]["proveDestinationRecoveryOrGone"] =
+    Effect.fn("SkillMutationTarget.proveDestinationRecoveryOrGone")(
+      function* (witness, expectedTargetIdentity, leaf) {
+        const presentResult = yield* Effect.result(
+          buildRecoveredTarget(witness, expectedTargetIdentity, leaf, {
+            resolveRegisteredRootByProject: true,
+          }),
+        );
+        if (Result.isSuccess(presentResult)) {
+          return {
+            kind: "present",
+            target: presentResult.success,
+          } satisfies RepairDestinationProof;
+        }
+        if (
+          presentResult.failure.reason === "invalid-leaf" ||
+          presentResult.failure.reason === "protected"
+        ) {
+          return yield* presentResult.failure;
+        }
+        if (!GONE_CANDIDATE_REASONS.has(presentResult.failure.reason)) {
+          const regStatus = yield* Effect.result(checkRegistrationStatus(witness));
+          if (
+            Result.isFailure(regStatus) ||
+            (regStatus.success.status !== "unregistered" &&
+              regStatus.success.status !== "project-repointed")
+          ) {
+            return yield* presentResult.failure;
+          }
+        }
+        return yield* verifyCheckoutGone(
+          witness,
+          expectedTargetIdentity,
+          leaf,
+          presentResult.failure.reason,
+        );
+      },
+    );
+
+  const proveRepairDestination: SkillMutationTarget["Service"]["proveRepairDestination"] =
+    Effect.fn("SkillMutationTarget.proveRepairDestination")(
+      function* (session, witness, expectedTargetIdentity, leaf) {
+        yield* requireSkillMutationAuthority(session);
+        return yield* proveDestinationRecoveryOrGone(witness, expectedTargetIdentity, leaf);
       },
     );
 
@@ -1293,6 +1726,8 @@ const make = Effect.gen(function* () {
     proveDestination,
     proveOwnedDestination,
     proveDestinationRecovery,
+    proveDestinationRecoveryOrGone,
+    proveRepairDestination,
     proveLinkPreflight,
     proveSetupParents,
     proveSetup,

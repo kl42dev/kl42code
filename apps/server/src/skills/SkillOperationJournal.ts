@@ -98,6 +98,10 @@ const SkillStepReceiptSchema = Schema.Union([
     marker: SafeToken,
     realizationId: optionalKey(OpaqueId),
   }),
+  receipt("repair-ack", {
+    disposition: Literals(["resolved", "checkout-gone", "checkout-unregistered"]),
+    placementId: NullOr(OpaqueId),
+  }),
 ]);
 /** @public Consumed by S2-C when the executor lands. */
 export type SkillStepReceipt = typeof SkillStepReceiptSchema.Type;
@@ -227,11 +231,17 @@ const ReservationIdentity = Struct({
 });
 const isReservationIdentity = Schema.is(ReservationIdentity);
 
+const SkillOperationJournalRefusalReason = Schema.Literals([
+  ...SkillOperationRefusalReason.literals,
+  "storage-error",
+]);
+type SkillOperationJournalRefusalReason = typeof SkillOperationJournalRefusalReason.Type;
+
 class SkillOperationJournalRefused extends Schema.TaggedError<
   SkillOperationJournalRefused,
   { readonly brand: unique symbol }
 >()("SkillOperationJournalRefused", {
-  reason: SkillOperationRefusalReason,
+  reason: SkillOperationJournalRefusalReason,
   cause: optionalKey(Schema.Defect()),
 }) {
   override get message() {
@@ -248,11 +258,35 @@ export type SkillOperationClaim = {
   readonly physicalRootKey: string;
   readonly leafKey: string | null;
 };
+/** @public Consumed by S2-C repair admission. */
+export type SkillOperationRepairMode = "filesystem" | "acknowledge";
+/** @public Consumed by S2-C undo and repair admission. */
+export type SkillOperationAdmissionRelated =
+  | {
+      readonly opId: SkillOperationId;
+      readonly purpose: "undo";
+    }
+  | {
+      readonly opId: SkillOperationId;
+      readonly purpose: "repair";
+      readonly mode?: SkillOperationRepairMode;
+      readonly priorRepairId?: SkillOperationId;
+    };
+/** @public Consumed by S2-C repair settlement. */
+export type SkillRepairFinishDisposition =
+  | "restored"
+  | "resolved"
+  | "checkout-gone"
+  | "checkout-unregistered";
+/** @public Consumed by S2-C repair archive locator reads. */
+export type LocateUndoOptions = {
+  readonly forRepairOfOpId?: SkillOperationId;
+};
 /** @public Consumed by S2-C when the executor lands. */
 export type SkillOperationAdmission = {
   readonly projectId: ProjectId | null;
   readonly claims: ReadonlyArray<SkillOperationClaim>;
-  readonly related?: { readonly opId: SkillOperationId; readonly purpose: "undo" | "repair" };
+  readonly related?: SkillOperationAdmissionRelated;
   readonly checkLive: Effect.Effect<boolean, Failure>;
 };
 type Reservation = typeof ReservationIdentity.Type & {
@@ -314,7 +348,7 @@ type Observe = (operation: Operation) => Effect.Effect<ReadonlyArray<string | nu
 
 type Refused<A> = Effect.Effect<A, SkillOperationJournalRefused>;
 const sha256 = (bytes: Uint8Array) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-const refuse = (reason: SkillOperationRefusalReason, cause?: unknown) =>
+const refuse = (reason: SkillOperationJournalRefusalReason, cause?: unknown) =>
   new SkillOperationJournalRefused(cause === undefined ? { reason } : { reason, cause });
 const undoError = (cause: unknown) => refuse("undo-unavailable", cause);
 const planError = (cause: Schema.SchemaError) => refuse("invalid-plan", cause);
@@ -364,6 +398,25 @@ const claimsOverlap = (a: SkillOperationClaim, b: SkillOperationClaim) =>
   (a.logicalRootKey === b.logicalRootKey || a.physicalRootKey === b.physicalRootKey) &&
   (a.leafKey === null || b.leafKey === null || a.leafKey === b.leafKey);
 
+function validRelated(related: SkillOperationAdmission["related"]): boolean {
+  if (related === undefined) return true;
+  if (typeof related !== "object" || related === null || !isOpId(related.opId)) return false;
+  if (related.purpose === "undo") {
+    const raw = related as Record<string, unknown>;
+    return raw.mode === undefined && raw.priorRepairId === undefined;
+  }
+  if (related.purpose === "repair") {
+    const mode = related.mode ?? "filesystem";
+    if (mode !== "filesystem" && mode !== "acknowledge") return false;
+    if (related.priorRepairId !== undefined) {
+      if (mode !== "acknowledge") return false;
+      if (!isOpId(related.priorRepairId) || related.priorRepairId === related.opId) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 function validAdmission({ projectId, claims, related }: SkillOperationAdmission): boolean {
   const validProject =
     projectId === null ||
@@ -384,18 +437,21 @@ function validAdmission({ projectId, claims, related }: SkillOperationAdmission)
       return false;
     for (let j = 0; j < i; j++) if (claimsOverlap(c, claims[j]!)) return false;
   }
-  return (
-    related === undefined ||
-    (isOpId(related.opId) && (related.purpose === "undo" || related.purpose === "repair"))
-  );
+  return validRelated(related);
 }
 
 const boundPrecondition = (
   preconditionDigest: string,
   related: SkillOperationAdmission["related"],
-) => (related ? `${related.purpose}:${related.opId}:${preconditionDigest}` : preconditionDigest);
+) => {
+  if (!related) return preconditionDigest;
+  if (related.purpose === "repair" && related.priorRepairId !== undefined) {
+    return `repair:${related.opId}:${related.priorRepairId}:${preconditionDigest}`;
+  }
+  return `${related.purpose}:${related.opId}:${preconditionDigest}`;
+};
 const rawPrecondition = (stored: string) =>
-  /^(?:undo|repair):[a-f0-9]{32}:([a-f0-9]{64})$/u.exec(stored)?.[1] ?? stored;
+  /^(?:undo|repair):[a-f0-9]{32}(?::[a-f0-9]{32})?:([a-f0-9]{64})$/u.exec(stored)?.[1] ?? stored;
 
 function visiblePrefix(operation: Operation, observed: ReadonlyArray<string | null>) {
   if (observed.length !== operation.steps.length) return undefined;
@@ -642,7 +698,12 @@ const make = Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
             const pinned =
               options?.related?.purpose === "undo" ? [options.related.opId] : undefined;
-            yield* snapshot(evictionPlan(now, inFlightCaptureBytes + maxBytes, pinned));
+            yield* snapshot(
+              evictionPlan(now, inFlightCaptureBytes + maxBytes, pinned, {
+                releasedPins: 0,
+                isAcknowledge: false,
+              }),
+            );
             yield* fs
               .makeDirectory(undoRoot, { recursive: true, mode: 0o700 })
               .pipe(Effect.mapError(undoError));
@@ -795,37 +856,88 @@ const make = Effect.gen(function* () {
     } satisfies Operation;
   });
 
+  type AdmissionHeadroom = {
+    readonly releasedPins: number;
+    readonly isAcknowledge: boolean;
+  };
+
+  // Unified R-84 pin query across Undo and Repair relations: pending operations pin their inverse
+  // source (and repaired parent/source) for recordUndo/recovery, and repair-required inverses or
+  // repair children pin archive-bearing sources until resolved while archive-free repair-required
+  // inverses preserve B1's 100-row finished cap.
+  const pinnedTerminalOpIds = Effect.fnUntraced(function* () {
+    const rows = yield* sql<{ opId: SkillOperationId }>`
+      SELECT DISTINCT source.op_id AS opId
+      FROM skill_operations source
+      WHERE ${sql.literal("source.status IN ('applied', 'conflict', 'partial', 'retired')")}
+        AND EXISTS (
+          SELECT 1
+          FROM skill_operations holder
+          LEFT JOIN skill_operations repaired ON repaired.op_id = holder.repairs_op_id
+          WHERE holder.status IN ('pending', 'repair-required')
+            AND (
+              (
+                holder.undo_of_op_id = source.op_id
+                AND (
+                  holder.status = 'pending'
+                  OR (
+                    holder.status = 'repair-required'
+                    AND (source.preimage_ref IS NOT NULL OR source.reserved_bytes > 0)
+                  )
+                )
+              )
+              OR holder.repairs_op_id = source.op_id
+              OR (
+                repaired.undo_of_op_id = source.op_id
+                AND (
+                  holder.status = 'pending'
+                  OR (
+                    holder.status = 'repair-required'
+                    AND (source.preimage_ref IS NOT NULL OR source.reserved_bytes > 0)
+                  )
+                )
+              )
+            )
+        )
+    `;
+    return new Set(rows.map((row) => row.opId));
+  });
+
   const evictionPlan = Effect.fn("SkillOperationJournal.evictionPlan")(function* (
     now: number,
     incoming?: number,
     protectedIds?: ReadonlyArray<SkillOperationId>,
+    admissionHeadroom?: AdmissionHeadroom,
   ) {
     const [usage] = yield* sql<{ bytes: number }>`
       SELECT COALESCE(SUM(reserved_bytes), 0) AS bytes FROM skill_operations
     `;
     let total = (usage?.bytes ?? 0) + (incoming ?? 0);
-    const pinned = new Set<SkillOperationId>(protectedIds);
-    // R-84: pending operations pin their inverse source for recordUndo, and repair-required
-    // inverses pin any archive-bearing source until resolved; archive-free repair-required
-    // inverses keep B1's finished-history cap.
-    for (const { opId } of yield* sql<{ opId: SkillOperationId }>`
-      SELECT child.undo_of_op_id AS opId
-      FROM skill_operations child
-      JOIN skill_operations source ON source.op_id = child.undo_of_op_id
-      WHERE child.undo_of_op_id IS NOT NULL
-        AND (
-          child.status = 'pending'
-          OR (
-            child.status = 'repair-required'
-            AND (source.preimage_ref IS NOT NULL OR source.reserved_bytes > 0)
-          )
-        )
-    `)
-      pinned.add(opId);
+    const pinned = yield* pinnedTerminalOpIds();
+    if (protectedIds) {
+      for (const id of protectedIds) {
+        pinned.add(id);
+      }
+    }
     const terminal = yield* sql<{ opId: SkillOperationId; bytes: number; finishedAt: number }>`
       SELECT op_id AS opId, reserved_bytes AS bytes, finished_at AS finishedAt
       FROM skill_operations WHERE ${evictableStatus} ORDER BY finished_at ASC, op_id ASC
     `;
+    if (admissionHeadroom !== undefined) {
+      let pinnedTerminalCount = 0;
+      for (const row of terminal) {
+        if (pinned.has(row.opId)) {
+          pinnedTerminalCount += 1;
+        }
+      }
+      const [pendingRow] = yield* sql<{ count: number }>`
+        SELECT COUNT(*) AS count FROM skill_operations WHERE status = 'pending'
+      `;
+      const pendingCount = pendingRow?.count ?? 0;
+      if (pinnedTerminalCount - admissionHeadroom.releasedPins + pendingCount + 1 > finishedLimit) {
+        return yield* refuse("undo-capacity");
+      }
+    }
     const evicted: SkillOperationId[] = [];
     for (const row of terminal) {
       if (pinned.has(row.opId)) continue;
@@ -838,7 +950,13 @@ const make = Effect.gen(function* () {
       total -= row.bytes;
       evicted.push(row.opId);
     }
-    if (incoming !== undefined && total > undoBytesTotal) return yield* refuse("undo-capacity");
+    if (
+      admissionHeadroom?.isAcknowledge !== true &&
+      incoming !== undefined &&
+      total > undoBytesTotal
+    ) {
+      return yield* refuse("undo-capacity");
+    }
     return evicted;
   });
 
@@ -1042,11 +1160,23 @@ const make = Effect.gen(function* () {
     return bytes;
   });
 
+  const isMissingUndoDirectoryError = (cause: unknown): boolean =>
+    isSkillTreeNativeError(cause) && cause.reason === "missing";
+
   const proveOperationUndoDirectory = Effect.fn(
     "SkillOperationJournal.proveOperationUndoDirectory",
   )(function* (opId: SkillOperationId) {
+    // R-89 (A.29): only ENOENT proves the undo directory is absent ("undo-unavailable");
+    // failure to open or stat the undo root or operation directory (EACCES, EMFILE, EIO,
+    // native load failure, non-directory/cross-device) is "storage-error".
     const opened = yield* openHeldUndoRoot().pipe(
-      Effect.mapError((cause) => refuse("undo-unavailable", cause)),
+      Effect.mapError((error) => {
+        const rawCause = error.cause;
+        return refuse(
+          isMissingUndoDirectoryError(rawCause) ? "undo-unavailable" : "storage-error",
+          rawCause,
+        );
+      }),
     );
     const { held, rootIdentity } = opened;
     return yield* Effect.try({
@@ -1066,7 +1196,8 @@ const make = Effect.gen(function* () {
           native.close(opDirFd);
         }
       },
-      catch: (cause) => refuse("undo-unavailable", cause),
+      catch: (cause) =>
+        refuse(isMissingUndoDirectoryError(cause) ? "undo-unavailable" : "storage-error", cause),
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
@@ -1173,7 +1304,14 @@ const make = Effect.gen(function* () {
   });
 
   // Separate indexed equality probes covered by checkReservation's span.
-  const checkClaims = Effect.fnUntraced(function* (claims: ReadonlyArray<SkillOperationClaim>) {
+  const checkClaims = Effect.fnUntraced(function* (
+    claims: ReadonlyArray<SkillOperationClaim>,
+    allowedOwners?: ReadonlyArray<SkillOperationId>,
+  ) {
+    const excludeOwners =
+      allowedOwners && allowedOwners.length > 0
+        ? sql`AND NOT (${sql.in("op_id", allowedOwners)})`
+        : sql``;
     for (const { logicalRootKey, physicalRootKey, leafKey } of claims) {
       for (const [col, rootKey] of [
         [sql`logical_root_key`, logicalRootKey],
@@ -1181,36 +1319,191 @@ const make = Effect.gen(function* () {
       ] as const) {
         const [hit] =
           leafKey === null
-            ? yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} LIMIT 1`
-            : (yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} AND leaf_key IS NULL LIMIT 1`)[0]
+            ? yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} ${excludeOwners} LIMIT 1`
+            : (yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} AND leaf_key IS NULL ${excludeOwners} LIMIT 1`)[0]
               ? [1]
-              : yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} AND leaf_key = ${leafKey} LIMIT 1`;
+              : yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} AND leaf_key = ${leafKey} ${excludeOwners} LIMIT 1`;
         if (hit) return yield* refuse("target-conflict");
       }
     }
   });
 
-  // Indexed Undo target admission check covered by checkReservation's span (C4 adds repair admission).
+  type RelatedAdmissionPlan = {
+    readonly allowedClaimOwners: ReadonlyArray<SkillOperationId>;
+    readonly protectedIds: ReadonlyArray<SkillOperationId>;
+    readonly releasedPins: number;
+    readonly isAcknowledge: boolean;
+    readonly extraClaimsToCheck: ReadonlyArray<SkillOperationClaim>;
+  };
+
+  // Indexed Undo and Repair target admission checks covered by checkReservation's span.
   const checkRelated = Effect.fnUntraced(function* (
-    related: NonNullable<SkillOperationAdmission["related"]>,
-    projectId: ProjectId | null,
-  ) {
-    if (related.purpose !== "undo") return yield* refuse("invalid-transition");
-    const [target] = yield* sql<Pick<OperationHistory, "status" | "projectId" | "undoneByOpId">>`
-      SELECT status, project_id AS projectId, undone_by_op_id AS undoneByOpId
+    input: Reservation,
+    admission: SkillOperationAdmission,
+    related: SkillOperationAdmissionRelated,
+  ): Effect.fn.Return<RelatedAdmissionPlan, Failure> {
+    if (related.purpose === "undo") {
+      const [target] = yield* sql<Pick<OperationHistory, "status" | "projectId" | "undoneByOpId">>`
+        SELECT status, project_id AS projectId, undone_by_op_id AS undoneByOpId
+        FROM skill_operations WHERE op_id = ${related.opId}
+      `;
+      if (
+        !target ||
+        target.projectId !== admission.projectId ||
+        (target.status !== "applied" && target.status !== "partial") ||
+        target.undoneByOpId !== null
+      )
+        return yield* refuse("invalid-transition");
+      const [active] = yield* sql`
+        SELECT 1 FROM skill_operations WHERE undo_of_op_id = ${related.opId} AND ${activeStatus} LIMIT 1
+      `;
+      if (active) return yield* refuse("target-conflict");
+      return {
+        allowedClaimOwners: [],
+        protectedIds: [related.opId],
+        releasedPins: 0,
+        isAcknowledge: false,
+        extraClaimsToCheck: [],
+      };
+    }
+
+    const mode: SkillOperationRepairMode = related.mode ?? "filesystem";
+    const [parent] = yield* sql<{
+      opId: SkillOperationId;
+      kind: SkillOperationKind;
+      status: SkillOperationStatus;
+      projectId: ProjectId | null;
+      targetIdentity: SkillOperationTargetIdentity;
+      undoOfOpId: SkillOperationId | null;
+      repairsOpId: SkillOperationId | null;
+    }>`
+      SELECT op_id AS opId, operation_kind AS kind, status, project_id AS projectId,
+        target_identity AS targetIdentity, undo_of_op_id AS undoOfOpId, repairs_op_id AS repairsOpId
       FROM skill_operations WHERE op_id = ${related.opId}
     `;
     if (
-      !target ||
-      target.projectId !== projectId ||
-      (target.status !== "applied" && target.status !== "partial") ||
-      target.undoneByOpId !== null
-    )
+      !parent ||
+      parent.status !== "repair-required" ||
+      parent.repairsOpId !== null ||
+      parent.projectId !== admission.projectId ||
+      skillOperationClass(parent.kind) !== skillOperationClass(input.kind)
+    ) {
       return yield* refuse("invalid-transition");
-    const [active] = yield* sql`
-      SELECT 1 FROM skill_operations WHERE undo_of_op_id = ${related.opId} AND ${activeStatus} LIMIT 1
+    }
+    if (parent.targetIdentity === input.targetIdentity) {
+      return yield* refuse("target-conflict");
+    }
+
+    const activeChildren = yield* sql<{ opId: SkillOperationId; status: SkillOperationStatus }>`
+      SELECT op_id AS opId, status FROM skill_operations
+      WHERE repairs_op_id = ${related.opId} AND ${activeStatus}
     `;
-    if (active) return yield* refuse("target-conflict");
+    if (activeChildren.some((child) => child.status === "pending")) {
+      return yield* refuse("target-conflict");
+    }
+
+    if (mode === "filesystem") {
+      if (activeChildren.length > 0) {
+        return yield* refuse("target-conflict");
+      }
+    } else if (related.priorRepairId === undefined) {
+      if (activeChildren.length > 0) {
+        return yield* refuse("target-conflict");
+      }
+    } else {
+      const [prior] = yield* sql<{
+        opId: SkillOperationId;
+        kind: SkillOperationKind;
+        status: SkillOperationStatus;
+        projectId: ProjectId | null;
+        repairsOpId: SkillOperationId | null;
+      }>`
+        SELECT op_id AS opId, operation_kind AS kind, status, project_id AS projectId,
+          repairs_op_id AS repairsOpId
+        FROM skill_operations WHERE op_id = ${related.priorRepairId}
+      `;
+      if (
+        !prior ||
+        prior.repairsOpId !== related.opId ||
+        prior.status !== "repair-required" ||
+        prior.projectId !== admission.projectId ||
+        skillOperationClass(prior.kind) !== skillOperationClass(input.kind)
+      ) {
+        return yield* refuse("invalid-transition");
+      }
+      if (activeChildren.some((child) => child.opId !== related.priorRepairId)) {
+        return yield* refuse("target-conflict");
+      }
+    }
+
+    const parentClaims = yield* sql<SkillOperationClaim>`
+      SELECT logical_root_key AS logicalRootKey, physical_root_key AS physicalRootKey,
+        leaf_key AS leafKey
+      FROM skill_operation_claims WHERE op_id = ${related.opId} ORDER BY ordinal
+    `;
+    const isCoveredByParent = (claim: SkillOperationClaim) =>
+      parentClaims.some(
+        (parentClaim) =>
+          parentClaim.logicalRootKey === claim.logicalRootKey &&
+          parentClaim.physicalRootKey === claim.physicalRootKey &&
+          (parentClaim.leafKey === null || parentClaim.leafKey === claim.leafKey),
+      );
+    if (!admission.claims.every(isCoveredByParent)) {
+      return yield* refuse("invalid-transition");
+    }
+    if (mode === "filesystem" && parentClaims.length > 0 && admission.claims.length === 0) {
+      return yield* refuse("invalid-transition");
+    }
+
+    const allowedClaimOwners: ReadonlyArray<SkillOperationId> =
+      related.priorRepairId !== undefined ? [related.opId, related.priorRepairId] : [related.opId];
+    const protectedIds: ReadonlyArray<SkillOperationId> =
+      parent.undoOfOpId !== null ? [parent.undoOfOpId] : [];
+    let releasedPins = 0;
+    if (mode === "acknowledge" && parent.undoOfOpId !== null) {
+      const [source] = yield* sql<{
+        status: SkillOperationStatus;
+        preimageRef: SkillOperationId | null;
+        reservedBytes: number;
+      }>`
+        SELECT status, preimage_ref AS preimageRef, reserved_bytes AS reservedBytes
+        FROM skill_operations WHERE op_id = ${parent.undoOfOpId}
+      `;
+      const sourceIsPinnedTerminal =
+        source !== undefined &&
+        (source.status === "applied" ||
+          source.status === "conflict" ||
+          source.status === "partial" ||
+          source.status === "retired") &&
+        (source.preimageRef !== null || source.reservedBytes > 0);
+      if (sourceIsPinnedTerminal) {
+        const [otherHolder] = yield* sql`
+          SELECT 1
+          FROM skill_operations holder
+          LEFT JOIN skill_operations repaired ON repaired.op_id = holder.repairs_op_id
+          WHERE holder.status IN ('pending', 'repair-required')
+            AND NOT (${sql.in("holder.op_id", allowedClaimOwners)})
+            AND (
+              holder.undo_of_op_id = ${parent.undoOfOpId}
+              OR holder.repairs_op_id = ${parent.undoOfOpId}
+              OR repaired.undo_of_op_id = ${parent.undoOfOpId}
+            )
+          LIMIT 1
+        `;
+        if (!otherHolder) {
+          releasedPins = 1;
+        }
+      }
+    }
+
+    return {
+      allowedClaimOwners,
+      protectedIds,
+      releasedPins,
+      isAcknowledge: mode === "acknowledge",
+      extraClaimsToCheck:
+        mode === "acknowledge" && admission.claims.length === 0 ? parentClaims : [],
+    };
   });
 
   const checkReservation = Effect.fn("SkillOperationJournal.checkReservation")(function* (
@@ -1239,13 +1532,33 @@ const make = Effect.gen(function* () {
       SELECT 1 FROM skill_operations WHERE target_identity = ${input.targetIdentity} AND ${activeStatus}
     `;
     if (active) return yield* refuse("target-conflict");
+    let relatedPlan: RelatedAdmissionPlan = {
+      allowedClaimOwners: [],
+      protectedIds: [],
+      releasedPins: 0,
+      isAcknowledge: false,
+      extraClaimsToCheck: [],
+    };
     if (admission !== undefined) {
-      if (admission.related) yield* checkRelated(admission.related, admission.projectId);
-      yield* checkClaims(admission.claims);
+      if (admission.related) {
+        relatedPlan = yield* checkRelated(input, admission, admission.related);
+      }
+      yield* checkClaims(admission.claims, relatedPlan.allowedClaimOwners);
+      if (relatedPlan.extraClaimsToCheck.length > 0) {
+        yield* checkClaims(relatedPlan.extraClaimsToCheck, relatedPlan.allowedClaimOwners);
+      }
       if (!(yield* admission.checkLive)) return yield* refuse("invalid-transition");
     }
-    const pinned = admission?.related?.purpose === "undo" ? [admission.related.opId] : undefined;
-    return { kind: "admit", evictions: yield* evictionPlan(now, reservedBytes, pinned) } as const;
+    const evictions = yield* evictionPlan(
+      now,
+      relatedPlan.isAcknowledge ? 0 : reservedBytes,
+      relatedPlan.protectedIds.length > 0 ? relatedPlan.protectedIds : undefined,
+      {
+        releasedPins: relatedPlan.releasedPins,
+        isAcknowledge: relatedPlan.isAcknowledge,
+      },
+    );
+    return { kind: "admit", evictions } as const;
   });
 
   const decodeExisting = (found: { row: OperationRow; rawSteps: ReadonlyArray<StepRow> }) =>
@@ -1685,6 +1998,13 @@ const make = Effect.gen(function* () {
 
     const planJson = yield* encodePlan(input.plan).pipe(Effect.mapError(planError));
     if (Buffer.byteLength(planJson) > planBytesLimit) return yield* refuse("invalid-plan");
+    if (
+      admission?.related?.purpose === "repair" &&
+      admission.related.mode === "acknowledge" &&
+      (reservedBytes > 0 || hasInlineUndo || hasStagedUndo)
+    ) {
+      return yield* refuse("invalid-plan");
+    }
     if (reservedBytes > undoBytesPerOperation) return yield* refuse("undo-capacity");
 
     const otherInFlightBytes = inFlightCaptureBytes - adoptingSlotBudgetBytes;
@@ -1696,6 +2016,7 @@ const make = Effect.gen(function* () {
     const opId = SkillOperationId.make(NodeCrypto.randomBytes(16).toString("hex"));
     const projectId = admission?.projectId ?? null;
     const undoOfOpId = admission?.related?.purpose === "undo" ? admission.related.opId : null;
+    const repairsOpId = admission?.related?.purpose === "repair" ? admission.related.opId : null;
     const preimageRef = resolvedSteps.some((step) => step !== null) ? opId : null;
     const steps = Arr.map(input.steps, (step, ordinal): JournalStep => {
       const resolved = resolvedSteps[ordinal]!;
@@ -1733,7 +2054,7 @@ const make = Effect.gen(function* () {
       finishedAt: null,
       projectId,
       undoOfOpId,
-      repairsOpId: null,
+      repairsOpId,
       undoneByOpId: null,
       finishDetails: null,
       steps,
@@ -1785,7 +2106,7 @@ const make = Effect.gen(function* () {
           VALUES (${opId}, ${operation.issuerSessionId}, ${operation.requestId}, ${operation.targetIdentity},
             ${operation.kind}, ${schemaVersion}, 'pending',
             ${boundPrecondition(operation.preconditionDigest, admission?.related)}, ${planJson},
-            ${preimageRef}, ${reservedBytes}, ${now}, ${projectId}, ${undoOfOpId}, ${null})
+            ${preimageRef}, ${reservedBytes}, ${now}, ${projectId}, ${undoOfOpId}, ${repairsOpId})
         `;
         yield* sql`INSERT INTO skill_operation_steps ${sql.insert(records)}`;
         if (claimRecords !== null)
@@ -1964,6 +2285,14 @@ const make = Effect.gen(function* () {
             : current?.status === "pending" &&
               (status === "repair-required" || status === progress);
         if (!allowed || !current) return yield* refuse("invalid-transition");
+        if (status === "retired") {
+          const [activeChild] = yield* sql`
+            SELECT 1 FROM skill_operations
+            WHERE repairs_op_id = ${opId} AND ${activeStatus}
+            LIMIT 1
+          `;
+          if (activeChild) return yield* refuse("invalid-transition");
+        }
         yield* sql`
           UPDATE skill_operations SET status = ${status}, finished_at = ${now}
             ${
@@ -1989,6 +2318,174 @@ const make = Effect.gen(function* () {
     details?: SkillFinishDetails | PreparedFinishDetails,
   ) => transition(opId, status, details);
   const retireRepair = (opId: SkillOperationId) => transition(opId, "retired");
+
+  const validRepairDisposition = (value: unknown): value is SkillRepairFinishDisposition =>
+    value === "restored" ||
+    value === "resolved" ||
+    value === "checkout-gone" ||
+    value === "checkout-unregistered";
+
+  const finishRepair = Effect.fn("SkillOperationJournal.finishRepair")(function* (
+    repairId: SkillOperationId,
+    originalId: SkillOperationId,
+    disposition: SkillRepairFinishDisposition,
+    priorRepairId?: SkillOperationId,
+    details?: SkillFinishDetails | PreparedFinishDetails,
+  ) {
+    if (
+      !isOpId(repairId) ||
+      !isOpId(originalId) ||
+      repairId === originalId ||
+      !validRepairDisposition(disposition) ||
+      (priorRepairId !== undefined &&
+        (!isOpId(priorRepairId) || priorRepairId === repairId || priorRepairId === originalId))
+    ) {
+      return yield* refuse("invalid-transition");
+    }
+    const detailsJson =
+      details === undefined
+        ? yield* finishDetailsCodec.encode({ version: 1, reason: disposition, targets: [] })
+        : yield* detailsField.resolve(details);
+
+    yield* durable(
+      Effect.gen(function* () {
+        const lookupIds: ReadonlyArray<SkillOperationId> =
+          priorRepairId !== undefined
+            ? [repairId, originalId, priorRepairId]
+            : [repairId, originalId];
+        type RepairRow = {
+          readonly opId: SkillOperationId;
+          readonly kind: SkillOperationKind;
+          readonly status: SkillOperationStatus;
+          readonly projectId: ProjectId | null;
+          readonly undoOfOpId: SkillOperationId | null;
+          readonly repairsOpId: SkillOperationId | null;
+          readonly finishDetailsJson: string | null;
+          readonly total: number;
+          readonly done: number;
+        };
+        const rows = yield* sql<RepairRow>`
+          SELECT op.op_id AS opId, op.operation_kind AS kind, op.status,
+            op.project_id AS projectId, op.undo_of_op_id AS undoOfOpId,
+            op.repairs_op_id AS repairsOpId, op.finish_details_json AS finishDetailsJson,
+            COUNT(step.ordinal) AS total, COALESCE(SUM(step.state = 'done'), 0) AS done
+          FROM skill_operations op LEFT JOIN skill_operation_steps step USING (op_id)
+          WHERE ${sql.in("op.op_id", lookupIds)} GROUP BY op.op_id
+        `;
+        const repair = rows.find((row) => row.opId === repairId);
+        const original = rows.find((row) => row.opId === originalId);
+        const prior =
+          priorRepairId !== undefined ? rows.find((row) => row.opId === priorRepairId) : undefined;
+        if (
+          !repair ||
+          repair.repairsOpId !== originalId ||
+          repair.undoOfOpId !== null ||
+          repair.total === 0 ||
+          repair.done !== repair.total
+        ) {
+          return yield* refuse("invalid-transition");
+        }
+
+        const accountedChildren: ReadonlyArray<SkillOperationId> =
+          priorRepairId !== undefined ? [repairId, priorRepairId] : [repairId];
+        const [unaccountedChild] = yield* sql`
+          SELECT 1 FROM skill_operations
+          WHERE repairs_op_id = ${originalId}
+            AND ${activeStatus}
+            AND NOT (${sql.in("op_id", accountedChildren)})
+          LIMIT 1
+        `;
+        if (unaccountedChild) {
+          return yield* refuse("invalid-transition");
+        }
+
+        // Idempotent replay when already committed with exact disposition/details and retired targets.
+        if (repair.status === "applied") {
+          const originalRetired = original === undefined || original.status === "retired";
+          const priorRetired =
+            priorRepairId === undefined ||
+            prior === undefined ||
+            (prior.status === "retired" && prior.repairsOpId === originalId);
+          if (repair.finishDetailsJson === detailsJson && originalRetired && priorRetired) {
+            return;
+          }
+          return yield* refuse("invalid-transition");
+        }
+
+        if (
+          repair.status !== "pending" ||
+          !original ||
+          original.status !== "repair-required" ||
+          original.repairsOpId !== null ||
+          original.projectId !== repair.projectId ||
+          skillOperationClass(original.kind) !== skillOperationClass(repair.kind)
+        ) {
+          return yield* refuse("invalid-transition");
+        }
+        if (priorRepairId !== undefined) {
+          if (
+            disposition === "restored" ||
+            !prior ||
+            prior.repairsOpId !== originalId ||
+            prior.status !== "repair-required" ||
+            prior.projectId !== repair.projectId ||
+            skillOperationClass(prior.kind) !== skillOperationClass(repair.kind)
+          ) {
+            return yield* refuse("invalid-transition");
+          }
+        }
+
+        // Verify the marked step receipts match the requested recovery disposition.
+        const stepReceipts = yield* sql<{ receiptJson: string | null }>`
+          SELECT receipt_json AS receiptJson FROM skill_operation_steps
+          WHERE op_id = ${repairId} ORDER BY ordinal
+        `;
+        const ackDispositions: Array<"resolved" | "checkout-gone" | "checkout-unregistered"> = [];
+        for (const stepRow of stepReceipts) {
+          const decoded = yield* receiptCodec.decodeOrNull(stepRow.receiptJson);
+          if (decoded?.kind === "repair-ack") {
+            ackDispositions.push(decoded.disposition);
+          }
+        }
+        if (disposition === "restored") {
+          if (ackDispositions.length > 0) {
+            return yield* refuse("invalid-transition");
+          }
+        } else {
+          if (
+            ackDispositions.length === 0 ||
+            ackDispositions.some((recorded) => recorded !== disposition)
+          ) {
+            return yield* refuse("invalid-transition");
+          }
+        }
+
+        const now = yield* Clock.currentTimeMillis;
+        const retiredIds: ReadonlyArray<SkillOperationId> =
+          priorRepairId !== undefined ? [originalId, priorRepairId] : [originalId];
+        yield* sql`
+          UPDATE skill_operations
+          SET status = 'applied', finished_at = ${now}, finish_details_json = ${detailsJson}
+          WHERE op_id = ${repairId}
+        `;
+        yield* sql`
+          UPDATE skill_operations
+          SET status = 'retired', finished_at = ${now}, preimage_ref = NULL, reserved_bytes = 0
+          WHERE ${sql.in("op_id", retiredIds)}
+        `;
+        yield* sql`
+          DELETE FROM skill_operation_claims WHERE ${sql.in("op_id", [repairId, ...retiredIds])}
+        `;
+        yield* sql.afterCommit(Effect.forEach(retiredIds, removeUndo, { discard: true }));
+
+        const activePins = yield* pinnedTerminalOpIds();
+        const preferredProtected = [repairId, ...retiredIds];
+        const combinedCount = new Set([...activePins, ...preferredProtected]).size;
+        const protectedIds = combinedCount <= finishedLimit ? preferredProtected : [repairId];
+        yield* evict(yield* evictionPlan(now, undefined, protectedIds));
+      }),
+    );
+  });
 
   const recordUndo = Effect.fn("SkillOperationJournal.recordUndo")(function* (
     originalId: SkillOperationId,
@@ -2045,23 +2542,114 @@ const make = Effect.gen(function* () {
     opId: SkillOperationId,
     expectedClass: SkillOperationClass,
     purpose: UndoPurpose,
+    options?: LocateUndoOptions,
   ) {
     const now = yield* Clock.currentTimeMillis;
-    const eligible =
-      purpose === "repair"
-        ? sql`status = 'repair-required'`
-        : purpose === "continuation"
-          ? sql`status = 'pending'`
-          : sql`status IN ('applied', 'partial') AND finished_at > ${now - historyAgeMs}`;
     const kinds = SkillOperationKind.literals.filter(
       (kind) => skillOperationClass(kind) === expectedClass,
     );
-    const found = yield* readOperation(
-      sql<OperationRow>`
-        SELECT ${operationColumns} FROM skill_operations
-        WHERE op_id = ${opId} AND ${eligible} AND ${sql.in("operation_kind", kinds)}
-      `.pipe(Effect.map((rows) => rows[0])),
-    );
+    const forRepairOfOpId = options?.forRepairOfOpId;
+    if (forRepairOfOpId !== undefined && (purpose !== "repair" || !isOpId(forRepairOfOpId))) {
+      return yield* refuse("undo-unavailable");
+    }
+
+    const found =
+      purpose === "repair" && forRepairOfOpId !== undefined
+        ? yield* snapshot(
+            Effect.gen(function* () {
+              const [holder] = yield* sql<{
+                opId: SkillOperationId;
+                kind: SkillOperationKind;
+                status: SkillOperationStatus;
+                projectId: ProjectId | null;
+                undoOfOpId: SkillOperationId | null;
+                repairsOpId: SkillOperationId | null;
+              }>`
+                SELECT op_id AS opId, operation_kind AS kind, status, project_id AS projectId,
+                  undo_of_op_id AS undoOfOpId, repairs_op_id AS repairsOpId
+                FROM skill_operations WHERE op_id = ${forRepairOfOpId}
+              `;
+              if (!holder || skillOperationClass(holder.kind) !== expectedClass) {
+                return undefined;
+              }
+              let authorized = false;
+              let allowedStatuses: ReadonlyArray<SkillOperationStatus> = [];
+              let expectedProjectId: ProjectId | null = holder.projectId;
+
+              if (holder.opId === opId && holder.status === "repair-required") {
+                authorized = true;
+                allowedStatuses = ["repair-required"];
+              } else if (
+                holder.status === "repair-required" &&
+                holder.repairsOpId === null &&
+                holder.undoOfOpId === opId
+              ) {
+                // Repair-required Undo operation reading its pinned applied/partial source, even past 30d.
+                authorized = true;
+                allowedStatuses = ["applied", "partial"];
+              } else if (
+                (holder.status === "pending" || holder.status === "repair-required") &&
+                holder.repairsOpId !== null
+              ) {
+                const [parent] = yield* sql<{
+                  opId: SkillOperationId;
+                  kind: SkillOperationKind;
+                  status: SkillOperationStatus;
+                  projectId: ProjectId | null;
+                  undoOfOpId: SkillOperationId | null;
+                  repairsOpId: SkillOperationId | null;
+                }>`
+                  SELECT op_id AS opId, operation_kind AS kind, status, project_id AS projectId,
+                    undo_of_op_id AS undoOfOpId, repairs_op_id AS repairsOpId
+                  FROM skill_operations WHERE op_id = ${holder.repairsOpId}
+                `;
+                if (
+                  parent &&
+                  parent.status === "repair-required" &&
+                  parent.repairsOpId === null &&
+                  parent.projectId === holder.projectId &&
+                  skillOperationClass(parent.kind) === expectedClass
+                ) {
+                  expectedProjectId = parent.projectId;
+                  if (opId === parent.opId) {
+                    authorized = true;
+                    allowedStatuses = ["repair-required"];
+                  } else if (parent.undoOfOpId === opId) {
+                    authorized = true;
+                    allowedStatuses = ["applied", "partial"];
+                  }
+                }
+              }
+
+              if (!authorized || allowedStatuses.length === 0) {
+                return undefined;
+              }
+              const [row] = yield* sql<OperationRow>`
+                SELECT ${operationColumns} FROM skill_operations
+                WHERE op_id = ${opId}
+                  AND ${sql.in("status", allowedStatuses)}
+                  AND ${sql.in("operation_kind", kinds)}
+              `;
+              if (!row || row.projectId !== expectedProjectId) {
+                return undefined;
+              }
+              return { row, rawSteps: yield* readStepsRaw(row.opId) };
+            }),
+          )
+        : yield* readOperation(
+            sql<OperationRow>`
+              SELECT ${operationColumns} FROM skill_operations
+              WHERE op_id = ${opId}
+                AND ${
+                  purpose === "repair"
+                    ? sql`status = 'repair-required'`
+                    : purpose === "continuation"
+                      ? sql`status = 'pending'`
+                      : sql`status IN ('applied', 'partial') AND finished_at > ${now - historyAgeMs}`
+                }
+                AND ${sql.in("operation_kind", kinds)}
+            `.pipe(Effect.map((rows) => rows[0])),
+          );
     if (!found) return yield* refuse("undo-unavailable");
     return yield* decodeOperation(found.row, found.rawSteps).pipe(
       Effect.catchTags({
@@ -2074,9 +2662,10 @@ const make = Effect.gen(function* () {
     opId: SkillOperationId,
     expectedClass: SkillOperationClass,
     purpose: UndoPurpose = "undo",
+    options?: LocateUndoOptions,
   ) {
     yield* requireStandalone();
-    const operation = yield* lookupUndo(opId, expectedClass, purpose);
+    const operation = yield* lookupUndo(opId, expectedClass, purpose, options);
     return { operation, preimages: yield* verifyUndo(operation) };
   });
 
@@ -2084,9 +2673,10 @@ const make = Effect.gen(function* () {
     opId: SkillOperationId,
     expectedClass: SkillOperationClass,
     purpose: UndoPurpose = "undo",
+    options?: LocateUndoOptions,
   ) {
     yield* requireStandalone();
-    const operation = yield* lookupUndo(opId, expectedClass, purpose);
+    const operation = yield* lookupUndo(opId, expectedClass, purpose, options);
     return { operation, locators: yield* locateOperationUndo(operation) };
   });
 
@@ -2148,6 +2738,7 @@ const make = Effect.gen(function* () {
     findByRequest,
     findById,
     retireRepair,
+    finishRepair,
     prepareStepReceipt: receiptField.prepare,
     prepareFinishDetails: detailsField.prepare,
     markStepDone,

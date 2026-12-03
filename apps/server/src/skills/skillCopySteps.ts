@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 
 import type * as Excludes from "./GitSkillExcludes.ts";
-import type { SkillMutationTarget } from "./SkillMutationTarget.ts";
+import type { ProvedTarget, SkillMutationTarget } from "./SkillMutationTarget.ts";
 import type * as Worker from "./SkillMutationWorker.ts";
 import type * as Executor from "./SkillOperationExecutor.ts";
 import type * as Journal from "./SkillOperationJournal.ts";
@@ -17,6 +17,7 @@ import {
   type SkillCheckoutWitness,
   type SkillSerializedIdentity,
 } from "./skillCheckoutWitness.ts";
+import { COPY_REFUSAL_GUIDANCE } from "./skillCopyDecisions.ts";
 import type { CopyPlan } from "./skillCopyPacket.ts";
 import {
   hasExactNeutralParentPath,
@@ -29,6 +30,7 @@ import {
   type CopyUndoUpdateStepKind,
   type CopyUpdateStepKind,
 } from "./skillCopyRecovery.ts";
+import { planSkillExcludeEdit } from "./skillGitPaths.ts";
 import type { SkillTreeImage, SkillTreeSummary } from "./skillTreeObservation.ts";
 
 export interface CopyStepDependencies {
@@ -83,55 +85,191 @@ type ProvedRecoveryTarget = Effect.Success<
   ReturnType<SkillMutationTarget["Service"]["proveDestinationRecovery"]>
 >;
 
+function sameStringArray(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function toExecutorError(
   reason: SkillOperationExecutorError["reason"],
   cause?: unknown,
+  guidance?: string,
 ): SkillOperationExecutorError {
-  return new SkillOperationExecutorError(cause === undefined ? { reason } : { reason, cause });
+  return new SkillOperationExecutorError({
+    reason,
+    ...(guidance === undefined ? {} : { guidance }),
+    ...(cause === undefined ? {} : { cause }),
+  });
 }
 
-function slotPathForOp(kind: "stage" | "quarantine", opId: SkillOps.SkillOperationId): string {
+export function copySlotPathForOp(
+  kind: "stage" | "quarantine",
+  opId: SkillOps.SkillOperationId,
+): string {
   return kind === "stage" ? `.t3-skill-stage-${opId}` : `.t3-skill-quarantine-${opId}`;
 }
 
-// R-69 / R-78 / R-86: one shared point-of-use owned-Git exclude verification gate for every
-// native slot step (quarantine, publication, and discard).
-const verifyOwnedGitExcludeSlot = Effect.fn("skillCopySteps.verifyOwnedGitExcludeSlot")(function* (
+export const planOwnedGitExcludesForPreview = Effect.fn("skillCopy.planOwnedGitExcludesForPreview")(
+  function* (
+    deps: Pick<CopyStepDependencies, "excludes">,
+    input: {
+      readonly proved: ProvedTarget;
+      readonly environmentId: EnvironmentId;
+      readonly verifyPaths: ReadonlyArray<string>;
+    },
+  ): Effect.fn.Return<
+    | {
+        readonly ok: true;
+        readonly gitPlan: CopyInstallGitPlan;
+        readonly needsExcludeWrite: boolean;
+      }
+    | {
+        readonly ok: false;
+        readonly reason: "git-exclude-unavailable" | "git-exclude-ineffective";
+      },
+    never
+  > {
+    if (input.proved.git.kind === "none") {
+      return {
+        ok: true,
+        gitPlan: { kind: "none", reason: input.proved.git.reason },
+        needsExcludeWrite: false,
+      };
+    }
+    const inspectedResult = yield* Effect.result(
+      deps.excludes.inspect({
+        target: input.proved,
+        environmentId: input.environmentId,
+        verifyPaths: input.verifyPaths,
+      }),
+    );
+    if (Result.isFailure(inspectedResult) || inspectedResult.success.status !== "ok") {
+      return { ok: false, reason: "git-exclude-unavailable" };
+    }
+    const inspected = inspectedResult.success;
+    const expectedEdit = planSkillExcludeEdit({
+      existing: null,
+      environmentId: input.environmentId,
+      rules: { managedLinkLeaves: inspected.managedLeaves, slotsInUse: true },
+    });
+    if (!expectedEdit.ok || expectedEdit.blockDigest === null) {
+      return { ok: false, reason: "git-exclude-unavailable" };
+    }
+    const expectedBlockDigest = expectedEdit.blockDigest as LibraryContentDigest;
+    const needsExcludeWrite =
+      !inspected.blockPresent ||
+      !inspected.hasReservedSlotRules ||
+      inspected.blockDigest !== expectedBlockDigest;
+
+    if (inspected.verification?.status === "ineffective") {
+      const obstruction = inspected.verification.obstruction;
+      if (!needsExcludeWrite || obstruction === "tracked" || obstruction === "negated") {
+        return { ok: false, reason: "git-exclude-ineffective" };
+      }
+    }
+    return {
+      ok: true,
+      gitPlan: {
+        kind: "owned",
+        environmentId: input.environmentId,
+        initialBlockPresent: inspected.blockPresent,
+        initialBlockDigest: inspected.blockDigest as LibraryContentDigest | null,
+        expectedBlockDigest,
+        managedLinkLeaves: [...inspected.managedLeaves],
+      },
+      needsExcludeWrite,
+    };
+  },
+);
+
+export const verifyGitStateForSeal = Effect.fn("skillCopy.verifyGitStateForSeal")(function* (
   deps: Pick<CopyStepDependencies, "excludes">,
   input: {
+    readonly proved: ProvedTarget;
     readonly environmentId: EnvironmentId;
     readonly git: CopyInstallGitPlan;
-    readonly freshProof: ProvedRecoveryTarget;
-    readonly slotKind: "stage" | "quarantine";
-    readonly opId: SkillOps.SkillOperationId;
   },
-) {
-  if (input.git.kind !== "owned") {
-    return null;
+): Effect.fn.Return<void, SkillOperationExecutorError> {
+  if (input.proved.git.kind !== input.git.kind) {
+    return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
   }
-  if (input.freshProof.git.kind !== "owned") {
-    return { kind: "conflict" as const, reason: "wrong-checkout" };
+  if (input.proved.git.kind === "owned" && input.git.kind === "owned") {
+    const inspected = yield* deps.excludes
+      .inspect({
+        target: input.proved,
+        environmentId: input.environmentId,
+      })
+      .pipe(
+        Effect.mapError((error) =>
+          toExecutorError("changed", error, COPY_REFUSAL_GUIDANCE.changed),
+        ),
+      );
+    if (
+      inspected.status !== "ok" ||
+      inspected.blockPresent !== input.git.initialBlockPresent ||
+      inspected.blockDigest !== input.git.initialBlockDigest ||
+      !sameStringArray(inspected.managedLeaves, input.git.managedLinkLeaves)
+    ) {
+      return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+    }
+    return;
   }
-  const inspected = yield* deps.excludes
-    .inspect({
-      target: input.freshProof,
-      environmentId: input.environmentId,
-      verifyPaths: [slotPathForOp(input.slotKind, input.opId)],
-    })
-    .pipe(Effect.mapError((error) => toExecutorError("invalid-plan", error)));
   if (
-    inspected.status !== "ok" ||
-    !inspected.blockPresent ||
-    !inspected.hasReservedSlotRules ||
-    inspected.blockDigest !== input.git.expectedBlockDigest ||
-    inspected.verification?.status !== "effective"
+    input.proved.git.kind === "none" &&
+    input.git.kind === "none" &&
+    input.proved.git.reason !== input.git.reason
   ) {
-    return { kind: "conflict" as const, reason: "git-exclude-changed" };
+    return yield* toExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
   }
-  return null;
 });
 
-function makeEnsureGitExcludeStep(
+// R-69 / R-78 / R-86: one shared point-of-use owned-Git exclude verification gate for every
+// native slot step (quarantine, publication, discard, and repair).
+export const verifyOwnedGitExcludeSlot = Effect.fn("skillCopySteps.verifyOwnedGitExcludeSlot")(
+  function* (
+    deps: Pick<CopyStepDependencies, "excludes">,
+    input: {
+      readonly environmentId: EnvironmentId;
+      readonly git: CopyInstallGitPlan;
+      readonly freshProof: ProvedRecoveryTarget;
+      readonly slotKind: "stage" | "quarantine";
+      readonly opId: SkillOps.SkillOperationId;
+    },
+  ) {
+    if (input.git.kind !== "owned") {
+      return null;
+    }
+    if (input.freshProof.git.kind !== "owned") {
+      return { kind: "conflict" as const, reason: "wrong-checkout" };
+    }
+    const inspected = yield* deps.excludes
+      .inspect({
+        target: input.freshProof,
+        environmentId: input.environmentId,
+        verifyPaths: [copySlotPathForOp(input.slotKind, input.opId)],
+      })
+      .pipe(Effect.mapError((error) => toExecutorError("invalid-plan", error)));
+    if (
+      inspected.status !== "ok" ||
+      !inspected.blockPresent ||
+      !inspected.hasReservedSlotRules ||
+      inspected.blockDigest !== input.git.expectedBlockDigest ||
+      inspected.verification?.status !== "effective"
+    ) {
+      return { kind: "conflict" as const, reason: "git-exclude-changed" };
+    }
+    return null;
+  },
+);
+
+export function makeEnsureGitExcludeStep(
   deps: Pick<CopyStepDependencies, "targets" | "excludes">,
   input: {
     readonly environmentId: EnvironmentId;
@@ -141,6 +279,8 @@ function makeEnsureGitExcludeStep(
     readonly ownedGit: Extract<CopyInstallGitPlan, { readonly kind: "owned" }>;
     readonly expectedLeaf: ExpectedExcludeLeaf;
     readonly slotKinds: ReadonlyArray<"stage" | "quarantine">;
+    readonly verifyPathsForOp?: (opId: SkillOps.SkillOperationId) => ReadonlyArray<string>;
+    readonly forRepair?: boolean;
     readonly image: CopyStepImagePair;
   },
 ): Executor.SkillOperationStep {
@@ -149,15 +289,40 @@ function makeEnsureGitExcludeStep(
     postimage: input.image.postimage,
     undo: null,
     run: Effect.fn("skillCopySteps.ensureGitExclude")(function* (opId) {
-      // R-78: re-resolve the requested destination against the sealed witness at the exclude
-      // boundary before writing .git/info/exclude, matching every native step's fresh proof.
-      const freshProofResult = yield* Effect.result(
-        deps.targets.proveDestinationRecovery(input.witness, input.targetIdentity, input.leaf),
-      );
-      if (Result.isFailure(freshProofResult)) {
-        return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
+      // R-78: re-resolve the destination against the sealed witness at the exclude boundary
+      // before writing .git/info/exclude. Forward operations keep strict requested-destination
+      // binding; repair steps use proveDestinationRecoveryOrGone (project registers its root).
+      let freshProof: ProvedTarget;
+      if (input.forRepair === true) {
+        const repairProofResult = yield* Effect.result(
+          deps.targets.proveDestinationRecoveryOrGone(
+            input.witness,
+            input.targetIdentity,
+            input.leaf,
+          ),
+        );
+        if (Result.isFailure(repairProofResult)) {
+          return { kind: "conflict" as const, reason: repairProofResult.failure.reason };
+        }
+        if (repairProofResult.success.kind !== "present") {
+          return {
+            kind: "conflict" as const,
+            reason:
+              repairProofResult.success.kind === "verified-gone"
+                ? "checkout-gone"
+                : "checkout-unregistered",
+          };
+        }
+        freshProof = repairProofResult.success.target;
+      } else {
+        const freshProofResult = yield* Effect.result(
+          deps.targets.proveDestinationRecovery(input.witness, input.targetIdentity, input.leaf),
+        );
+        if (Result.isFailure(freshProofResult)) {
+          return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
+        }
+        freshProof = freshProofResult.success;
       }
-      const freshProof = freshProofResult.success;
       if (!hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)) {
         return { kind: "conflict" as const, reason: "alternate-parent" };
       }
@@ -177,7 +342,9 @@ function makeEnsureGitExcludeStep(
         return { kind: "conflict" as const, reason: "wrong-checkout" };
       }
 
-      const verifyPaths = input.slotKinds.map((kind) => slotPathForOp(kind, opId));
+      const verifyPaths = input.verifyPathsForOp
+        ? input.verifyPathsForOp(opId)
+        : input.slotKinds.map((kind) => copySlotPathForOp(kind, opId));
       const outcome = yield* deps.excludes
         .sync({
           target: freshProof,

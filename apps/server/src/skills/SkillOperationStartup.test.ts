@@ -1381,4 +1381,146 @@ describe("SkillOperationStartup", () => {
         }
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "never auto-applies pending repair operations on startup and supports allowZeroTargets for pending gone-checkout acknowledgements (C4 part 3)",
+    () =>
+      Effect.gen(function* () {
+        const observedByOp = new Map<string, ReadonlyArray<string | null>>();
+        let leftoverCalls = 0;
+
+        const h = yield* makeStartupHarness({
+          worker: {
+            dispatch: (job) => {
+              if (job.op === "listLeftovers") {
+                leftoverCalls += 1;
+                return Effect.succeed([]);
+              }
+              return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }));
+            },
+          },
+          startupInspectors: {
+            update: {
+              allowZeroTargets: (_op, plan) =>
+                typeof plan === "object" && plan !== null && "gone" in plan && plan.gone === true,
+              proveTargets: (op, plan) =>
+                typeof plan === "object" && plan !== null && "gone" in plan && plan.gone === true
+                  ? Effect.succeed([])
+                  : Effect.succeed([fakeProof(op.opId)]),
+              observeSteps: (op) => Effect.succeed(observedByOp.get(op.opId) ?? null),
+            },
+          },
+        });
+
+        const seedParent = (suffix: string) =>
+          Effect.gen(function* () {
+            const c = defaultClaim(`startup-rep-${suffix}`);
+            const parent = yield* h.journal.reserve(
+              {
+                issuerSessionId: SESSION_1,
+                requestId: SkillOperationRequestId.make(`req-startup-parent-${suffix}`),
+                targetIdentity: SkillOperationTargetIdentity.make(
+                  `environment:.agents/skills:startup-parent-${suffix}`,
+                ),
+                kind: "update",
+                preconditionDigest: DIGEST_1,
+                plan: {
+                  executorVersion: 1,
+                  reviewIdDigest: `sha256:${"a".repeat(64)}`,
+                  direction: "forward",
+                  operationClass: "filesystem",
+                  action: "update",
+                  plan: { suffix },
+                },
+                steps: [{ preimage: "p-pre", postimage: "p-post", undo: null }],
+              },
+              { projectId: null, claims: [c], checkLive: Effect.succeed(true) },
+            );
+            yield* h.journal.finish(parent.operation.opId, "repair-required");
+            return { parent: parent.operation, claim: c };
+          });
+
+        // 1. Pending repair with all steps already marked done and matching postimages:
+        // startup MUST fail closed to repair-required (cannot run finishRepair / CAS here).
+        const s1 = yield* seedParent("all-done");
+        const repAllDone = (yield* h.journal.reserve(
+          {
+            issuerSessionId: SESSION_1,
+            requestId: SkillOperationRequestId.make("req-startup-rep-all-done"),
+            targetIdentity: SkillOperationTargetIdentity.make(
+              `skill:repair:v1:fs:${s1.parent.opId}`,
+            ),
+            kind: "update",
+            preconditionDigest: DIGEST_1,
+            plan: {
+              executorVersion: 1,
+              reviewIdDigest: `sha256:${"b".repeat(64)}`,
+              direction: "repair",
+              operationClass: "filesystem",
+              action: "repair-copy",
+              plan: { gone: false },
+            },
+            steps: [{ preimage: "r-pre", postimage: "r-post", undo: null }],
+          },
+          {
+            projectId: null,
+            claims: [s1.claim],
+            related: { opId: s1.parent.opId, purpose: "repair" },
+            checkLive: Effect.succeed(true),
+          },
+        )).operation;
+        yield* h.journal.markStepDone(repAllDone.opId, 0, absentReceipt);
+        observedByOp.set(repAllDone.opId, ["r-post"]);
+
+        // 2. Pending zero-target gone-checkout acknowledge with 0 visible steps -> conflict without listLeftovers.
+        const s2 = yield* seedParent("gone-unchanged");
+        const repGone = (yield* h.journal.reserve(
+          {
+            issuerSessionId: SESSION_1,
+            requestId: SkillOperationRequestId.make("req-startup-rep-gone"),
+            targetIdentity: SkillOperationTargetIdentity.make(
+              `skill:repair:v1:ack:${s2.parent.opId}:none`,
+            ),
+            kind: "update",
+            preconditionDigest: DIGEST_1,
+            plan: {
+              executorVersion: 1,
+              reviewIdDigest: `sha256:${"c".repeat(64)}`,
+              direction: "repair",
+              operationClass: "filesystem",
+              action: "repair-copy",
+              plan: { gone: true },
+            },
+            steps: [{ preimage: "ack-pre", postimage: "ack-post", undo: null }],
+          },
+          {
+            projectId: null,
+            claims: [s2.claim],
+            related: { opId: s2.parent.opId, purpose: "repair", mode: "acknowledge" },
+            checkLive: Effect.succeed(true),
+          },
+        )).operation;
+        observedByOp.set(repGone.opId, ["ack-pre"]);
+
+        const report = yield* h.startup.classifyOnStart();
+        assert.strictEqual(report.readiness, "ready");
+        assert.deepStrictEqual(
+          Object.fromEntries(report.outcomes.map((entry) => [entry.opId, entry.status])),
+          {
+            [repAllDone.opId]: "repair-required",
+            [repGone.opId]: "conflict",
+          },
+        );
+        // Only repAllDone had targets and called listLeftovers; repGone skipped listLeftovers.
+        assert.strictEqual(leftoverCalls, 1);
+        assert.strictEqual(
+          (yield* h.journal.findById(s1.parent.opId, { includePaths: false }))?.status,
+          "repair-required",
+        );
+        assert.strictEqual(
+          (yield* h.journal.findById(s2.parent.opId, { includePaths: false }))?.status,
+          "repair-required",
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

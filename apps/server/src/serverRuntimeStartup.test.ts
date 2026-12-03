@@ -108,6 +108,7 @@ import * as SkillSetup from "./skills/skillSetup.ts";
 import {
   copyInstallStepImages,
   copyPersistedStepImages,
+  copySha256Hex,
   type CopyInstallPersistedPlan,
   type CopyRemovePersistedPlan,
   type CopyUpdatePersistedPlan,
@@ -1306,6 +1307,493 @@ it.live(
           `;
           assert.strictEqual(updClaims[0]?.count, 0);
           assert.isAbove(rmClaims[0]?.count ?? 0, 0);
+        }).pipe(Effect.provide(lowerBoot));
+      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+    ),
+);
+
+it.live(
+  "classifies pending Copy repair operations (restore + verified-gone acknowledge) in layerLowerSkills without the upper graph",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        const architecture = yield* HostProcess.Architecture;
+        if (!WorkerMain.isSupportedWorkerHost(platform, architecture)) return;
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skills-c4-repair-boot-" }),
+        );
+        const home = path.join(root, "home");
+        const baseDir = path.join(root, "t3");
+        const dbPath = path.join(root, "statev2.sqlite");
+        const proj1Dir = path.join(root, "gone-project-1");
+        const proj2Dir = path.join(root, "gone-project-2");
+        const proj1Id = ProjectId.make("boot-repair-proj-1");
+        const proj2Id = ProjectId.make("boot-repair-proj-2");
+
+        yield* fs.makeDirectory(path.join(home, ".agents", "skills", "Boot-Restore"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          path.join(home, ".agents", "skills", "Boot-Restore", "SKILL.md"),
+          "# restore\n",
+        );
+        yield* fs.makeDirectory(path.join(proj1Dir, ".agents", "skills", "Boot-Gone-Pending"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          path.join(proj1Dir, ".agents", "skills", "Boot-Gone-Pending", "SKILL.md"),
+          "# gone 1\n",
+        );
+        yield* fs.makeDirectory(path.join(proj2Dir, ".agents", "skills", "Boot-Gone-Done"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          path.join(proj2Dir, ".agents", "skills", "Boot-Gone-Done", "SKILL.md"),
+          "# gone 2\n",
+        );
+        yield* fs.makeDirectory(baseDir, { recursive: true });
+
+        const sqlLayer = Layer.effectDiscard(
+          Effect.gen(function* () {
+            yield* runMigrations();
+            const sql = yield* SqlClient.SqlClient;
+            for (const [projectId, title, workspaceRoot] of [
+              [proj1Id, "Gone 1", proj1Dir],
+              [proj2Id, "Gone 2", proj2Dir],
+            ] as const) {
+              yield* sql`
+                INSERT INTO projection_projects (
+                  project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at
+                ) VALUES (
+                  ${projectId}, ${title}, ${workspaceRoot}, '[]', '2026-12-01T00:00:00Z',
+                  '2026-12-01T00:00:00Z', NULL
+                )
+                ON CONFLICT(project_id) DO NOTHING
+              `;
+            }
+          }),
+        ).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })));
+
+        const deps = Layer.mergeAll(
+          sqlLayer,
+          ServerConfig.layerTest(root, baseDir),
+          Layer.succeed(HostProcess.HomeDirectory, home),
+          Layer.succeed(HostProcess.Environment, { HOME: home }),
+          VcsProcess.layer,
+        );
+        const session = {
+          sessionId: AuthSessionId.make("session-c4-repair-boot"),
+          scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope],
+          authority: "ordinary" as const,
+        };
+
+        const seedStores = Layer.mergeAll(
+          ProjectStore.layer,
+          ProjectionStoreV2.layer,
+          TaskFolderStore.layer,
+        ).pipe(Layer.provide(deps));
+        const seedLayer = Layer.mergeAll(
+          SkillOperationJournal.layer,
+          SkillMutationTarget.layer,
+          SkillMutationWorker.layer.pipe(
+            Layer.provide(Layer.succeed(SkillMutationWorker.SkillMutationWorkerConfig, {})),
+          ),
+        ).pipe(Layer.provide(Layer.mergeAll(seedStores, deps)), Layer.provideMerge(deps));
+
+        const stepImg = (mode: string, phase: "preimage" | "postimage", payload: unknown) =>
+          copySha256Hex(`t3-skill-copy-repair:${mode}:v1\0${phase}\0${JSON.stringify(payload)}`);
+
+        const {
+          goneParentOpId,
+          gonePendingAckOpId,
+          goneDoneParentOpId,
+          goneDoneAckOpId,
+          restoreParentOpId,
+          restoreDoneOpId,
+        } = yield* Effect.gen(function* () {
+          const targets = yield* SkillMutationTarget.SkillMutationTarget;
+          const journal = yield* SkillOperationJournal.SkillOperationJournal;
+          const worker = yield* SkillMutationWorker.SkillMutationWorker;
+
+          const seedRepairRequiredRemove = Effect.fn(
+            "serverRuntimeStartupTest.seedRepairRequiredRemove",
+          )(function* (
+            destination: SkillMutationTarget.SkillMutationDestination,
+            leaf: string,
+            placementIdHex: string,
+            reqId: string,
+          ) {
+            const proved = yield* targets.proveDestination(session, destination, leaf, {
+              observeLink: true,
+            });
+            const obs = yield* worker.observe(proved);
+            assert.strictEqual(obs.kind, "tree-summary");
+            if (obs.kind !== "tree-summary") throw new Error("expected tree-summary");
+            const placementId = SkillPlacementStore.SkillPlacementId.make(placementIdHex);
+            const beforePlacement = {
+              placementId,
+              packageId: "boot-pkg" as LibraryPackageId,
+              revisionId: `sha256:${"1".repeat(64)}` as LibraryRevisionId,
+              componentId: "boot-skill" as LibraryComponentId,
+              installedFingerprint: obs.rawFingerprint,
+              rowVersion: 1,
+              realizationCheckoutKey: proved.checkoutKey ?? "environment",
+              ownedRootId: skillPhysicalRootKey({
+                boundaryIdentity: proved.boundary.identity,
+                rootFamily: "neutral",
+              }),
+            };
+            const beforeTree = {
+              identity: serializeSkillIdentity(obs.identity),
+              digest: obs.digest,
+              descriptorDigest: obs.descriptorDigest,
+              rawFingerprint: obs.rawFingerprint,
+              classification: "unchanged" as const,
+            };
+            const rmPlan: CopyRemovePersistedPlan = {
+              copyVersion: 1,
+              mode: "remove-copy",
+              placementId,
+              witness: proved.checkoutWitness!,
+              leaf,
+              beforePlacement,
+              beforeTree,
+              git: {
+                kind: "none",
+                reason: proved.scope === "environment" ? "environment" : "no-repository",
+              },
+              steps: ["quarantine-copy", "discard-quarantine"],
+            };
+            const rmImages = copyPersistedStepImages(rmPlan);
+            const claims = buildSkillRootClaims({
+              scope: proved.checkoutWitness!.scope,
+              projectId: proved.projectId,
+              checkoutKey: proved.checkoutKey,
+              boundaryIdentity: proved.boundary.identity,
+              rootFamilies: ["neutral"],
+              leafKey: skillLeafKey(leaf),
+            });
+            const reserved = yield* journal.reserve(
+              {
+                issuerSessionId: session.sessionId,
+                requestId: SkillOperationRequestId.make(reqId),
+                targetIdentity: proved.targetIdentity,
+                kind: "remove-copy",
+                preconditionDigest: "a".repeat(64),
+                plan: {
+                  executorVersion: 1,
+                  reviewIdDigest: `sha256:${"b".repeat(64)}`,
+                  direction: "forward",
+                  operationClass: "filesystem",
+                  action: "remove-copy",
+                  plan: rmPlan,
+                },
+                steps: rmImages.map((image) => ({
+                  preimage: image.preimage,
+                  postimage: image.postimage,
+                  undo: null,
+                })),
+              },
+              {
+                projectId: proved.projectId,
+                claims,
+                checkLive: Effect.succeed(true),
+              },
+            );
+            assert.strictEqual(reserved.kind, "reserved");
+            yield* journal.finish(reserved.operation.opId, "repair-required");
+            return {
+              opId: reserved.operation.opId,
+              proved,
+              placementId,
+              beforePlacement,
+              beforeTree,
+              claims,
+            };
+          });
+
+          // 1. Verified-gone pending acknowledge (step 0 pending -> settles conflict on startup!).
+          const gone1 = yield* seedRepairRequiredRemove(
+            { kind: "registered", projectId: proj1Id },
+            "Boot-Gone-Pending",
+            "3".repeat(32),
+            "req-boot-gone-parent-1",
+          );
+          const ackPlan1 = {
+            repairVersion: 1 as const,
+            mode: "repair-acknowledge" as const,
+            originalOpId: gone1.opId,
+            priorRepairId: null,
+            originalTargetIdentity: gone1.proved.targetIdentity,
+            finishDisposition: "checkout-gone" as const,
+            placementEffect: "delete-before-placement" as const,
+            placementId: gone1.placementId,
+            witness: gone1.proved.checkoutWitness!,
+            leaf: "Boot-Gone-Pending",
+            observedLeafKind: "checkout-gone" as const,
+            observedLeafSummary: null,
+            beforePlacement: gone1.beforePlacement,
+            beforeTree: gone1.beforeTree,
+            publishedTarget: null,
+            steps: ["record-repair-ack"] as const,
+          };
+          const ack1Payload = {
+            step: "record-repair-ack",
+            originalOpId: ackPlan1.originalOpId,
+            priorRepairId: null,
+            finishDisposition: "checkout-gone",
+            placementEffect: "delete-before-placement",
+            placementId: ackPlan1.placementId,
+            boundary: ackPlan1.witness.boundaryIdentity,
+            leaf: ackPlan1.leaf,
+            observedLeafKind: "checkout-gone",
+            observedLeafSummary: null,
+          };
+          const ack1Reserved = yield* journal.reserve(
+            {
+              issuerSessionId: session.sessionId,
+              requestId: SkillOperationRequestId.make("req-boot-gone-ack-1"),
+              targetIdentity: SkillOperationTargetIdentity.make(
+                `skill:repair:v1:ack:${gone1.opId}:none`,
+              ),
+              kind: "remove-copy",
+              preconditionDigest: "c".repeat(64),
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"d".repeat(64)}`,
+                direction: "repair",
+                operationClass: "filesystem",
+                action: "repair-copy",
+                plan: ackPlan1,
+              },
+              steps: [
+                {
+                  preimage: stepImg("repair-acknowledge", "preimage", ack1Payload),
+                  postimage: stepImg("repair-acknowledge", "postimage", ack1Payload),
+                  undo: null,
+                },
+              ],
+            },
+            {
+              projectId: proj1Id,
+              claims: gone1.claims,
+              related: { opId: gone1.opId, purpose: "repair", mode: "acknowledge" },
+              checkLive: Effect.succeed(true),
+            },
+          );
+          assert.strictEqual(ack1Reserved.kind, "reserved");
+
+          // 2. Verified-gone acknowledge with step 0 marked done -> settles repair-required (never auto-applies!).
+          const gone2 = yield* seedRepairRequiredRemove(
+            { kind: "registered", projectId: proj2Id },
+            "Boot-Gone-Done",
+            "4".repeat(32),
+            "req-boot-gone-parent-2",
+          );
+          const ackPlan2 = {
+            repairVersion: 1 as const,
+            mode: "repair-acknowledge" as const,
+            originalOpId: gone2.opId,
+            priorRepairId: null,
+            originalTargetIdentity: gone2.proved.targetIdentity,
+            finishDisposition: "checkout-gone" as const,
+            placementEffect: "delete-before-placement" as const,
+            placementId: gone2.placementId,
+            witness: gone2.proved.checkoutWitness!,
+            leaf: "Boot-Gone-Done",
+            observedLeafKind: "checkout-gone" as const,
+            observedLeafSummary: null,
+            beforePlacement: gone2.beforePlacement,
+            beforeTree: gone2.beforeTree,
+            publishedTarget: null,
+            steps: ["record-repair-ack"] as const,
+          };
+          const ack2Payload = {
+            step: "record-repair-ack",
+            originalOpId: ackPlan2.originalOpId,
+            priorRepairId: null,
+            finishDisposition: "checkout-gone",
+            placementEffect: "delete-before-placement",
+            placementId: ackPlan2.placementId,
+            boundary: ackPlan2.witness.boundaryIdentity,
+            leaf: ackPlan2.leaf,
+            observedLeafKind: "checkout-gone",
+            observedLeafSummary: null,
+          };
+          const ack2Reserved = yield* journal.reserve(
+            {
+              issuerSessionId: session.sessionId,
+              requestId: SkillOperationRequestId.make("req-boot-gone-ack-2"),
+              targetIdentity: SkillOperationTargetIdentity.make(
+                `skill:repair:v1:ack:${gone2.opId}:none`,
+              ),
+              kind: "remove-copy",
+              preconditionDigest: "e".repeat(64),
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"f".repeat(64)}`,
+                direction: "repair",
+                operationClass: "filesystem",
+                action: "repair-copy",
+                plan: ackPlan2,
+              },
+              steps: [
+                {
+                  preimage: stepImg("repair-acknowledge", "preimage", ack2Payload),
+                  postimage: stepImg("repair-acknowledge", "postimage", ack2Payload),
+                  undo: null,
+                },
+              ],
+            },
+            {
+              projectId: proj2Id,
+              claims: gone2.claims,
+              related: { opId: gone2.opId, purpose: "repair", mode: "acknowledge" },
+              checkLive: Effect.succeed(true),
+            },
+          );
+          assert.strictEqual(ack2Reserved.kind, "reserved");
+          yield* journal.markStepDone(ack2Reserved.operation.opId, 0, {
+            version: 1,
+            kind: "repair-ack",
+            disposition: "checkout-gone",
+            placementId: gone2.placementId,
+          });
+
+          // 3. Pending repair-restore with step 0 marked done -> settles repair-required (never auto-applies!).
+          const rest = yield* seedRepairRequiredRemove(
+            { kind: "environment" },
+            "Boot-Restore",
+            "5".repeat(32),
+            "req-boot-restore-parent",
+          );
+          const restorePlan = {
+            repairVersion: 1 as const,
+            mode: "repair-restore" as const,
+            originalOpId: rest.opId,
+            originalTargetIdentity: rest.proved.targetIdentity,
+            witness: rest.proved.checkoutWitness!,
+            leaf: "Boot-Restore",
+            beforePlacement: rest.beforePlacement,
+            beforeTree: rest.beforeTree,
+            git: { kind: "none" as const, reason: "environment" as const },
+            steps: ["restore-quarantine"] as const,
+          };
+          const restoreReserved = yield* journal.reserve(
+            {
+              issuerSessionId: session.sessionId,
+              requestId: SkillOperationRequestId.make("req-boot-restore-done"),
+              targetIdentity: SkillOperationTargetIdentity.make(`skill:repair:v1:fs:${rest.opId}`),
+              kind: "remove-copy",
+              preconditionDigest: "1".repeat(64),
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"2".repeat(64)}`,
+                direction: "repair",
+                operationClass: "filesystem",
+                action: "repair-copy",
+                plan: restorePlan,
+              },
+              steps: [
+                {
+                  preimage: stepImg("repair-restore", "preimage", {
+                    step: "restore-quarantine",
+                    originalOpId: rest.opId,
+                    boundary: restorePlan.witness.boundaryIdentity,
+                    parents: restorePlan.witness.parentIdentities,
+                    leaf: restorePlan.leaf,
+                    leafState: "absent",
+                    quarantineState: "intact",
+                    beforeIdentity: restorePlan.beforeTree.identity,
+                    beforeDigest: restorePlan.beforeTree.digest,
+                  }),
+                  postimage: stepImg("repair-restore", "postimage", {
+                    step: "restore-quarantine",
+                    originalOpId: rest.opId,
+                    boundary: restorePlan.witness.boundaryIdentity,
+                    parents: restorePlan.witness.parentIdentities,
+                    leaf: restorePlan.leaf,
+                    leafState: "present",
+                    quarantineState: "absent",
+                    beforeIdentity: restorePlan.beforeTree.identity,
+                    beforeDigest: restorePlan.beforeTree.digest,
+                  }),
+                  undo: null,
+                },
+              ],
+            },
+            {
+              projectId: null,
+              claims: rest.claims,
+              related: { opId: rest.opId, purpose: "repair", mode: "filesystem" },
+              checkLive: Effect.succeed(true),
+            },
+          );
+          assert.strictEqual(restoreReserved.kind, "reserved");
+          yield* journal.markStepDone(restoreReserved.operation.opId, 0, {
+            version: 1,
+            kind: "tree",
+            identity: rest.beforeTree.identity,
+            contentModeDigest: rest.beforeTree.digest,
+            descriptorDigest: rest.beforeTree.descriptorDigest,
+          });
+
+          return {
+            goneParentOpId: gone1.opId,
+            gonePendingAckOpId: ack1Reserved.operation.opId,
+            goneDoneParentOpId: gone2.opId,
+            goneDoneAckOpId: ack2Reserved.operation.opId,
+            restoreParentOpId: rest.opId,
+            restoreDoneOpId: restoreReserved.operation.opId,
+          };
+        }).pipe(Effect.provide(seedLayer));
+
+        // Remove both registered project directories so both checkouts are positively verified gone.
+        yield* fs.remove(proj1Dir, { recursive: true });
+        yield* fs.remove(proj2Dir, { recursive: true });
+
+        // Boot layerLowerSkills ALONE without upper graph!
+        const lowerBoot = layerLowerSkills.pipe(Layer.provideMerge(deps));
+        yield* Effect.gen(function* () {
+          const readiness = yield* SkillOperationExecutor.SkillOperationReadiness;
+          const journal = yield* SkillOperationJournal.SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          assert.strictEqual(yield* readiness.awaitReady, "ready");
+
+          assert.strictEqual(
+            (yield* journal.findById(gonePendingAckOpId, { includePaths: true }))?.status,
+            "conflict",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(goneDoneAckOpId, { includePaths: true }))?.status,
+            "repair-required",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(restoreDoneOpId, { includePaths: true }))?.status,
+            "repair-required",
+          );
+          // Parents were never retired by startup.
+          assert.strictEqual(
+            (yield* journal.findById(goneParentOpId, { includePaths: true }))?.status,
+            "repair-required",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(goneDoneParentOpId, { includePaths: true }))?.status,
+            "repair-required",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(restoreParentOpId, { includePaths: true }))?.status,
+            "repair-required",
+          );
+
+          const pendingAckClaims = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${gonePendingAckOpId}
+          `;
+          assert.strictEqual(pendingAckClaims[0]?.count, 0);
         }).pipe(Effect.provide(lowerBoot));
       }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
     ),

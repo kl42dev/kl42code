@@ -1081,6 +1081,9 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         "skillCopyDecisions.ts",
         "skillCopyProvenance.ts",
         "skillCopyRecovery.ts",
+        "skillCopySteps.ts",
+        "skillOperationRepairDecisions.ts",
+        "skillOperationRepair.ts",
       ] as const) {
         const reachable = yield* transitiveImports(path.join(skillsDir, lowerEntry));
         for (const blocked of forbidden) {
@@ -1760,6 +1763,645 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             );
           }),
         );
+      }),
+  );
+
+  it.effect(
+    "proveDestinationRecoveryOrGone and proveRepairDestination positively prove gone checkouts and refuse replacements, symlink ancestors, unreadable parents, detached volumes, and protected paths (C4 part 3)",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.init(fx.repo);
+        yield* fx.fs.makeDirectory(fx.path.join(fx.root, "worktrees"), { recursive: true });
+        const wt = yield* fx.worktree("worktrees/wt-gone", fx.repo);
+        yield* fx.fs.makeDirectory(fx.neutral(wt.cwd), { recursive: true });
+        yield* fx.fs.makeDirectory(fx.neutral(fx.repo), { recursive: true });
+        yield* fx.fs.makeDirectory(fx.neutral(fx.home), { recursive: true });
+        fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd, deletedAt: null };
+
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+
+            const wtProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
+            const wtWitness = wtProved.checkoutWitness!;
+            const regProved = yield* proofs.proveDestination(SESSION, REGISTERED, "demo");
+            const regWitness = regProved.checkoutWitness!;
+            const envProved = yield* proofs.proveDestination(
+              SESSION,
+              { kind: "environment" },
+              "demo",
+            );
+            const envWitness = envProved.checkoutWitness!;
+
+            // 1. Present checkout returns { kind: "present" }.
+            const presentRes = yield* proofs.proveRepairDestination(
+              SESSION,
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(presentRes.kind, "present");
+
+            // Authority gate enforced on proveRepairDestination.
+            yield* expectRefusal(
+              proofs.proveRepairDestination(
+                { ...SESSION, authority: "viewer" },
+                wtWitness,
+                wtProved.targetIdentity,
+                "demo",
+              ),
+              "team-host",
+            );
+            yield* expectRefusal(
+              proofs.proveRepairDestination(
+                { ...SESSION, scopes: [] },
+                wtWitness,
+                wtProved.targetIdentity,
+                "demo",
+              ),
+              "scope-required",
+            );
+
+            // 2. Missing .agents/skills inside still-present checkout is parent-missing, NEVER verified-gone!
+            yield* fx.fs.remove(fx.neutral(wt.cwd), { recursive: true });
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "parent-missing",
+            );
+
+            // Pre-create replacement staging directory before removing wt.cwd so ext4 cannot reuse the deleted inode in step 6.
+            const wtReplacementStaging = fx.path.join(fx.root, "wt-gone-replacement-staging");
+            yield* fx.fs.makeDirectory(wtReplacementStaging, { recursive: true });
+            // 3. Delete worktree directory -> verified-gone with active thread AND with deleted thread.
+            yield* fx.fs.remove(wt.cwd, { recursive: true });
+            const wtGoneActive = yield* proofs.proveDestinationRecoveryOrGone(
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(wtGoneActive.kind, "verified-gone");
+            if (wtGoneActive.kind === "verified-gone") {
+              assert.strictEqual(wtGoneActive.boundaryPath, wtWitness.boundaryPath);
+              assert.strictEqual(wtGoneActive.missingPath, wtWitness.boundaryPath);
+            }
+
+            fx.rows.thread = {
+              ...fx.rows.thread!,
+              deletedAt: DateTime.makeUnsafe(AT),
+            };
+            const wtGoneDeletedThread = yield* proofs.proveDestinationRecoveryOrGone(
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(wtGoneDeletedThread.kind, "verified-gone");
+            fx.rows.thread = { ...fx.rows.thread!, deletedAt: null };
+
+            // 4. Detached-volume witness (boundaryIdentity.dev differs from containing directory dev) -> target-unavailable.
+            const detachedWitness = {
+              ...wtWitness,
+              boundaryIdentity: {
+                dev: (BigInt(wtWitness.boundaryIdentity.dev) + 999n).toString(),
+                ino: wtWitness.boundaryIdentity.ino,
+              },
+            };
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(
+                detachedWitness,
+                wtProved.targetIdentity,
+                "demo",
+              ),
+              "target-unavailable",
+            );
+
+            // 5. Repointed active project workspaceRoot refuses target-unavailable.
+            const originalWorkspaceRoot = fx.rows.project!.workspaceRoot;
+            fx.rows.project = {
+              ...fx.rows.project!,
+              workspaceRoot: fx.path.join(fx.root, "other-repo"),
+            };
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "target-unavailable",
+            );
+            fx.rows.project = { ...fx.rows.project!, workspaceRoot: originalWorkspaceRoot };
+
+            // 6. Replacement directory inode at wt.cwd MUST refuse changed, NEVER verified-gone.
+            yield* fx.fs.rename(wtReplacementStaging, wt.cwd);
+            assert.notStrictEqual(
+              Option.getOrThrow((yield* fx.fs.lstat(wt.cwd)).ino).toString(),
+              wtWitness.boundaryIdentity.ino,
+            );
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "changed",
+            );
+            yield* fx.fs.remove(wt.cwd, { recursive: true });
+
+            // 7. File or symlink at wt.cwd MUST refuse changed.
+            yield* fx.fs.writeFileString(wt.cwd, "not-a-checkout");
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "changed",
+            );
+            yield* fx.fs.remove(wt.cwd);
+
+            const decoyDir = fx.path.join(fx.root, "decoy-dir");
+            yield* fx.fs.makeDirectory(decoyDir, { recursive: true });
+            yield* fx.fs.symlink(decoyDir, wt.cwd);
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "changed",
+            );
+            yield* fx.fs.remove(wt.cwd);
+
+            // 8. Switched symlink ancestor pointing to an empty directory MUST refuse changed.
+            const wtContainer = fx.path.dirname(wt.cwd);
+            const wtContainerBackup = `${wtContainer}-backup`;
+            yield* fx.fs.rename(wtContainer, wtContainerBackup);
+            yield* fx.fs.symlink(decoyDir, wtContainer);
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "changed",
+            ).pipe(
+              Effect.ensuring(
+                fx.fs
+                  .remove(wtContainer)
+                  .pipe(
+                    Effect.andThen(fx.fs.rename(wtContainerBackup, wtContainer)),
+                    Effect.ignore,
+                  ),
+              ),
+            );
+
+            // 9. Denied (0o000) or execute-only unreadable (0o111) containing directory refuses unreadable (non-root POSIX).
+            const hostPlatform = yield* HostProcess.Platform;
+            if (
+              hostPlatform !== "win32" &&
+              typeof process.getuid === "function" &&
+              process.getuid() !== 0
+            ) {
+              for (const mode of [0o000, 0o111] as const) {
+                yield* fx.fs.chmod(wtContainer, mode);
+                yield* expectRefusal(
+                  proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+                  "unreadable",
+                ).pipe(Effect.ensuring(fx.fs.chmod(wtContainer, 0o755).pipe(Effect.ignore)));
+              }
+            }
+
+            // 10. Protected path in witness refuses protected.
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(
+                {
+                  ...wtWitness,
+                  boundaryPath: fx.path.join(fx.baseDir, "userdata", "missing-checkout"),
+                },
+                wtProved.targetIdentity,
+                "demo",
+              ),
+              "protected",
+            );
+
+            // 11. Deleted registered checkout -> verified-gone (even if project row is also marked deleted).
+            yield* fx.fs.remove(fx.repo, { recursive: true });
+            const regGone = yield* proofs.proveDestinationRecoveryOrGone(
+              regWitness,
+              regProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(regGone.kind, "verified-gone");
+
+            fx.rows.project = { ...fx.rows.project!, deletedAt: AT };
+            const regGoneDeletedProject = yield* proofs.proveDestinationRecoveryOrGone(
+              regWitness,
+              regProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(regGoneDeletedProject.kind, "verified-gone");
+
+            // 12. Deleted environment root -> verified-gone.
+            yield* fx.fs.remove(fx.home, { recursive: true });
+            const envGone = yield* proofs.proveDestinationRecoveryOrGone(
+              envWitness,
+              envProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(envGone.kind, "verified-gone");
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "proves present-unregistered when recorded boundary identity still exists on disk but registration no longer resolves, while replacement inodes stay changed (R-90)",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.init(fx.repo);
+        yield* fx.fs.makeDirectory(fx.path.join(fx.root, "worktrees"), { recursive: true });
+        const wt = yield* fx.worktree("worktrees/wt-unreg", fx.repo);
+        const wtOther = yield* fx.worktree("worktrees/wt-other", fx.repo);
+        const otherRepo = fx.path.join(fx.root, "other-repo");
+        yield* fx.init(otherRepo);
+        yield* fx.fs.makeDirectory(fx.neutral(wt.cwd), { recursive: true });
+        yield* fx.fs.makeDirectory(fx.neutral(wtOther.cwd), { recursive: true });
+        yield* fx.fs.makeDirectory(fx.neutral(fx.repo), { recursive: true });
+        yield* fx.fs.makeDirectory(fx.neutral(otherRepo), { recursive: true });
+        fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd, deletedAt: null };
+
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            const wtProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
+            const wtWitness = wtProved.checkoutWitness!;
+            const regProved = yield* proofs.proveDestination(SESSION, REGISTERED, "demo");
+            const regWitness = regProved.checkoutWitness!;
+            const envProved = yield* proofs.proveDestination(SESSION, ENVIRONMENT, "demo");
+            const envWitness = envProved.checkoutWitness!;
+
+            const savedProject = fx.rows.project!;
+            const savedThread = fx.rows.thread!;
+
+            // Prove a registered-scope witness requested through a thread (worktreePath: null).
+            fx.rows.thread = { ...savedThread, worktreePath: null };
+            const threadRootProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
+            assert.strictEqual(threadRootProved.scope, "registered");
+            assert.strictEqual(threadRootProved.targetIdentity, regProved.targetIdentity);
+            const threadRootWitness = threadRootProved.checkoutWitness!;
+            fx.rows.thread = savedThread;
+
+            // Table of who registers the directory x what happened to it -> proof kind (R-90 / A.29).
+            const matrix: ReadonlyArray<{
+              readonly label: string;
+              readonly witness: NonNullable<Target.ProvedTarget["checkoutWitness"]>;
+              readonly targetIdentity: Target.ProvedTarget["targetIdentity"];
+              readonly project: typeof fx.rows.project | null;
+              readonly thread: typeof fx.rows.thread | null;
+              readonly expected: Target.RepairDestinationProof["kind"];
+            }> = [
+              // Project registered root (requested directly via registered)
+              {
+                label: "registered-direct / active",
+                witness: regWitness,
+                targetIdentity: regProved.targetIdentity,
+                project: savedProject,
+                thread: savedThread,
+                expected: "present",
+              },
+              {
+                label: "registered-direct / project soft-deleted",
+                witness: regWitness,
+                targetIdentity: regProved.targetIdentity,
+                project: { ...savedProject, deletedAt: AT },
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              {
+                label: "registered-direct / project hard-deleted",
+                witness: regWitness,
+                targetIdentity: regProved.targetIdentity,
+                project: null,
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              {
+                label: "registered-direct / project repointed",
+                witness: regWitness,
+                targetIdentity: regProved.targetIdentity,
+                project: { ...savedProject, workspaceRoot: otherRepo },
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              // Project registered root (requested through a root thread: project is the registration)
+              {
+                label: "registered-via-thread / thread active on root",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, worktreePath: null },
+                expected: "present",
+              },
+              {
+                label: "registered-via-thread / thread soft-deleted",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, worktreePath: null, deletedAt: DateTime.makeUnsafe(AT) },
+                expected: "present",
+              },
+              {
+                label: "registered-via-thread / thread hard-deleted",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: savedProject,
+                thread: null,
+                expected: "present",
+              },
+              {
+                label: "registered-via-thread / thread moved to worktree",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, worktreePath: wt.cwd },
+                expected: "present",
+              },
+              {
+                label: "registered-via-thread / thread moved to other project",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, projectId: ProjectId.make("other-project") },
+                expected: "present",
+              },
+              {
+                label: "registered-via-thread / project soft-deleted",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: { ...savedProject, deletedAt: AT },
+                thread: { ...savedThread, worktreePath: null },
+                expected: "present-unregistered",
+              },
+              {
+                label: "registered-via-thread / project hard-deleted",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: null,
+                thread: { ...savedThread, worktreePath: null },
+                expected: "present-unregistered",
+              },
+              {
+                label: "registered-via-thread / project repointed",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: { ...savedProject, workspaceRoot: otherRepo },
+                thread: { ...savedThread, worktreePath: null },
+                expected: "present-unregistered",
+              },
+              // Thread worktree (thread is the registration, anchored in project)
+              {
+                label: "worktree / thread and project active",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: savedThread,
+                expected: "present",
+              },
+              {
+                label: "worktree / thread soft-deleted",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, deletedAt: DateTime.makeUnsafe(AT) },
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / thread hard-deleted",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: null,
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / thread repointed to other worktree",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, worktreePath: wtOther.cwd },
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / thread repointed to null (root)",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, worktreePath: null },
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / thread moved to other project",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, projectId: ProjectId.make("other-project") },
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / project soft-deleted",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: { ...savedProject, deletedAt: AT },
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / project hard-deleted",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: null,
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / project repointed",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: { ...savedProject, workspaceRoot: otherRepo },
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              // Environment (never present-unregistered while home exists)
+              {
+                label: "environment / home present",
+                witness: envWitness,
+                targetIdentity: envProved.targetIdentity,
+                project: null,
+                thread: null,
+                expected: "present",
+              },
+            ];
+
+            for (const row of matrix) {
+              fx.rows.project = row.project;
+              fx.rows.thread = row.thread;
+              const proof = yield* proofs.proveDestinationRecoveryOrGone(
+                row.witness,
+                row.targetIdentity,
+                "demo",
+              );
+              assert.strictEqual(proof.kind, row.expected, row.label);
+            }
+            fx.rows.project = savedProject;
+            fx.rows.thread = savedThread;
+
+            // R-89 (A.29): failed lookup of a thread's worktree path refuses unreadable, NEVER present-unregistered.
+            const loopA = fx.path.join(fx.root, "wt-loop-a");
+            const loopB = fx.path.join(fx.root, "wt-loop-b");
+            yield* fx.fs.symlink(loopB, loopA);
+            yield* fx.fs.symlink(loopA, loopB);
+            fx.rows.thread = { ...savedThread, worktreePath: loopA };
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "unreadable",
+            );
+            const blockingFile = fx.path.join(fx.root, "not-a-dir-file");
+            yield* fx.fs.writeFileString(blockingFile, "not a dir\n");
+            fx.rows.thread = {
+              ...savedThread,
+              worktreePath: fx.path.join(blockingFile, "nested-wt"),
+            };
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "unreadable",
+            );
+            const hostPlatform = yield* HostProcess.Platform;
+            if (
+              hostPlatform !== "win32" &&
+              typeof process.getuid === "function" &&
+              process.getuid() !== 0
+            ) {
+              const deniedDir = fx.path.join(fx.root, "denied-wt-parent");
+              yield* fx.fs.makeDirectory(deniedDir, { recursive: true });
+              yield* fx.fs.chmod(deniedDir, 0o000);
+              fx.rows.thread = {
+                ...savedThread,
+                worktreePath: fx.path.join(deniedDir, "nested-wt"),
+              };
+              yield* expectRefusal(
+                proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+                "unreadable",
+              ).pipe(Effect.ensuring(fx.fs.chmod(deniedDir, 0o755).pipe(Effect.ignore)));
+            }
+            fx.rows.thread = savedThread;
+
+            // Negative: boundary replaced by a different directory inode stays changed even while thread/project is deleted.
+            fx.rows.project = null;
+            fx.rows.thread = null;
+            const wtReplacedStaging = fx.path.join(fx.root, "worktrees", "wt-unreg-replacement");
+            yield* fx.fs.makeDirectory(wtReplacedStaging, { recursive: true });
+            yield* fx.fs.remove(wt.cwd, { recursive: true });
+            yield* fx.fs.rename(wtReplacedStaging, wt.cwd);
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "changed",
+            );
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "proves verified-gone for moved checkout, replaced parent, and moved .git without full readDirectory of the container (R-91)",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.init(fx.repo);
+        const wtContainer = fx.path.join(fx.root, "worktrees");
+        yield* fx.fs.makeDirectory(wtContainer, { recursive: true });
+        const wt = yield* fx.worktree("worktrees/wt-r91", fx.repo);
+        yield* fx.fs.makeDirectory(fx.neutral(wt.cwd), { recursive: true });
+        fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd, deletedAt: null };
+
+        let wtWitness!: NonNullable<Target.ProvedTarget["checkoutWitness"]>;
+        let wtTargetId!: Target.ProvedTarget["targetIdentity"];
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            const wtProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
+            wtWitness = wtProved.checkoutWitness!;
+            wtTargetId = wtProved.targetIdentity;
+          }),
+        );
+
+        // Wrap FileSystem so full fs.readDirectory on wtContainer throws if ever called by verifyCheckoutGone.
+        let containerReadDirectoryCalls = 0;
+        const noContainerReadDirFs: FileSystem.FileSystem = {
+          ...fx.fs,
+          readDirectory: (targetPath, options) => {
+            if (targetPath === wtContainer) {
+              containerReadDirectoryCalls += 1;
+              return Effect.die(
+                new Error(`unexpected unbounded fs.readDirectory on container ${targetPath}`),
+              );
+            }
+            return fx.fs.readDirectory(targetPath, options);
+          },
+        };
+
+        yield* fx
+          .use(
+            Effect.gen(function* () {
+              const proofs = yield* Target.SkillMutationTarget;
+
+              // Probe 1: checkout renamed in place -> verified-gone (bounded readability check, no readDirectory).
+              const movedWt = fx.path.join(wtContainer, "wt-r91-moved");
+              yield* fx.fs.rename(wt.cwd, movedWt);
+              const movedRes = yield* proofs.proveDestinationRecoveryOrGone(
+                wtWitness,
+                wtTargetId,
+                "demo",
+              );
+              assert.strictEqual(movedRes.kind, "verified-gone");
+              assert.strictEqual(containerReadDirectoryCalls, 0);
+              yield* fx.fs.rename(movedWt, wt.cwd);
+
+              // Probe 2: parent directory renamed away and replaced by fresh empty directory -> verified-gone.
+              const oldContainer = fx.path.join(fx.root, "worktrees-old");
+              yield* fx.fs.rename(wtContainer, oldContainer);
+              yield* fx.fs.makeDirectory(wtContainer, { recursive: true });
+              const replacedParentRes = yield* proofs.proveDestinationRecoveryOrGone(
+                wtWitness,
+                wtTargetId,
+                "demo",
+              );
+              assert.strictEqual(replacedParentRes.kind, "verified-gone");
+              assert.strictEqual(containerReadDirectoryCalls, 0);
+              yield* fx.fs.remove(wtContainer, { recursive: true });
+              yield* fx.fs.rename(oldContainer, wtContainer);
+
+              // Probe 3a: worktree and repository .git both moved aside -> verified-gone.
+              const gitDir = fx.path.join(fx.repo, ".git");
+              const movedGitDir = fx.path.join(fx.root, "repo-git-moved");
+              yield* fx.fs.rename(wt.cwd, movedWt);
+              yield* fx.fs.rename(gitDir, movedGitDir);
+              const movedBothRes = yield* proofs.proveDestinationRecoveryOrGone(
+                wtWitness,
+                wtTargetId,
+                "demo",
+              );
+              assert.strictEqual(movedBothRes.kind, "verified-gone");
+              assert.strictEqual(containerReadDirectoryCalls, 0);
+
+              // Probe 3b: .git replaced by a new directory -> changed.
+              yield* fx.fs.makeDirectory(gitDir, { recursive: true });
+              yield* expectRefusal(
+                proofs.proveDestinationRecoveryOrGone(wtWitness, wtTargetId, "demo"),
+                "changed",
+              );
+              yield* fx.fs.remove(gitDir, { recursive: true });
+              yield* fx.fs.rename(movedGitDir, gitDir);
+
+              // Bounded readability check still catches 0o000 / 0o111 unreadable container on non-root POSIX.
+              const hostPlatform = yield* HostProcess.Platform;
+              if (
+                hostPlatform !== "win32" &&
+                typeof process.getuid === "function" &&
+                process.getuid() !== 0
+              ) {
+                for (const mode of [0o000, 0o111] as const) {
+                  yield* fx.fs.chmod(wtContainer, mode);
+                  yield* expectRefusal(
+                    proofs.proveDestinationRecoveryOrGone(wtWitness, wtTargetId, "demo"),
+                    "unreadable",
+                  ).pipe(Effect.ensuring(fx.fs.chmod(wtContainer, 0o755).pipe(Effect.ignore)));
+                }
+              }
+              assert.strictEqual(containerReadDirectoryCalls, 0);
+            }),
+          )
+          .pipe(Effect.provideService(FileSystem.FileSystem, noContainerReadDirFs));
       }),
   );
 });

@@ -2005,19 +2005,14 @@ it.effect(
             "invalid-transition",
           );
 
-          // Repair admission (and its parent-claim exclusion / pinning headroom) belongs to C4 and fails closed here.
-          const broken = yield* journal.reserve(
-            { ...input("broken", "/repair/broken"), steps: oneStep },
-            admissionOf([rootClaim], { projectId }),
-          );
-          yield* journal.finish(broken.operation.opId, "repair-required");
+          // Repair admission refuses non-repair-required targets (applied op cannot be repaired).
           assert.propertyVal(
             yield* journal
               .reserve(
-                { ...input("repair-1", "/repair/child-1"), steps: oneStep },
+                { ...input("repair-applied", "/repair/applied-child"), steps: oneStep },
                 admissionOf([rootClaim], {
                   projectId,
-                  related: { opId: broken.operation.opId, purpose: "repair" },
+                  related: { opId: orig.operation.opId, purpose: "repair" },
                 }),
               )
               .pipe(Effect.flip),
@@ -4328,6 +4323,795 @@ it.effect(
           );
           assert.isFalse(NodeFS.existsSync(path.join(root, sourceB.operation.opId)));
           assert.isFalse(NodeFS.existsSync(path.join(root, inverseB.operation.opId)));
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "enforces repair and acknowledge admission rules, claim relations, single active filesystem repair child, and racing repairs (C4 part 3)",
+  () =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const projectA = ProjectId.make("project-repair-a");
+          const projectB = ProjectId.make("project-repair-b");
+          const claimA = claim("logical:rep-a", "physical:90:1", "leaf-a");
+          const claimB = claim("logical:rep-b", "physical:90:2", "leaf-b");
+          const claimRootA = claim("logical:rep-a", "physical:90:1", null);
+          const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
+          const withUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: payload }];
+
+          // Parent in repair-required holding claimA.
+          const parent = yield* journal.reserve(
+            { ...input("rep-parent", "/rep/parent"), kind: "update", steps: withUndoStep },
+            admissionOf([claimA], { projectId: projectA }),
+          );
+          yield* journal.finish(parent.operation.opId, "repair-required");
+
+          // Non-repair-required parent statuses refuse.
+          const pendingOp = yield* journal.reserve(
+            { ...input("rep-pending", "/rep/pending"), kind: "update", steps: noUndoStep },
+            admissionOf([claimB], { projectId: projectA }),
+          );
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                {
+                  ...input("rep-on-pending", "/rep/repair-pending"),
+                  kind: "update",
+                  steps: noUndoStep,
+                },
+                admissionOf([claimB], {
+                  projectId: projectA,
+                  related: { opId: pendingOp.operation.opId, purpose: "repair" },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          yield* journal.finish(pendingOp.operation.opId, "conflict");
+
+          // Table of invalid filesystem repair admissions against repair-required parent.
+          const invalidCases: ReadonlyArray<{
+            readonly name: string;
+            readonly req: Parameters<Journal.SkillOperationJournal["Service"]["reserve"]>[0];
+            readonly admission: Parameters<Journal.SkillOperationJournal["Service"]["reserve"]>[1];
+            readonly expected: "invalid-transition" | "target-conflict" | "invalid-plan";
+          }> = [
+            {
+              name: "wrong operation class (library repairing filesystem)",
+              req: {
+                ...input("rep-wrong-class", "/rep/wrong-class"),
+                kind: "add-to-library",
+                steps: noUndoStep,
+              },
+              admission: admissionOf([claimA], {
+                projectId: projectA,
+                related: { opId: parent.operation.opId, purpose: "repair" },
+              }),
+              expected: "invalid-transition",
+            },
+            {
+              name: "wrong projectId",
+              req: {
+                ...input("rep-wrong-proj", "/rep/wrong-proj"),
+                kind: "update",
+                steps: noUndoStep,
+              },
+              admission: admissionOf([claimA], {
+                projectId: projectB,
+                related: { opId: parent.operation.opId, purpose: "repair" },
+              }),
+              expected: "invalid-transition",
+            },
+            {
+              name: "same targetIdentity as parent",
+              req: {
+                ...input("rep-same-target", "/rep/parent"),
+                kind: "update",
+                steps: noUndoStep,
+              },
+              admission: admissionOf([claimA], {
+                projectId: projectA,
+                related: { opId: parent.operation.opId, purpose: "repair" },
+              }),
+              expected: "target-conflict",
+            },
+            {
+              name: "claim outside original parent claim",
+              req: {
+                ...input("rep-wrong-claim", "/rep/wrong-claim"),
+                kind: "update",
+                steps: noUndoStep,
+              },
+              admission: admissionOf([claimB], {
+                projectId: projectA,
+                related: { opId: parent.operation.opId, purpose: "repair" },
+              }),
+              expected: "invalid-transition",
+            },
+            {
+              name: "widening leaf claim to null root claim",
+              req: {
+                ...input("rep-widen-claim", "/rep/widen-claim"),
+                kind: "update",
+                steps: noUndoStep,
+              },
+              admission: admissionOf([claimRootA], {
+                projectId: projectA,
+                related: { opId: parent.operation.opId, purpose: "repair" },
+              }),
+              expected: "invalid-transition",
+            },
+            {
+              name: "omitting claim on filesystem repair when parent holds claim",
+              req: { ...input("rep-no-claim", "/rep/no-claim"), kind: "update", steps: noUndoStep },
+              admission: admissionOf([], {
+                projectId: projectA,
+                related: { opId: parent.operation.opId, purpose: "repair" },
+              }),
+              expected: "invalid-transition",
+            },
+            {
+              name: "filesystem repair passing priorRepairId",
+              req: { ...input("rep-fs-prior", "/rep/fs-prior"), kind: "update", steps: noUndoStep },
+              admission: admissionOf([claimA], {
+                projectId: projectA,
+                related: {
+                  opId: parent.operation.opId,
+                  purpose: "repair",
+                  mode: "filesystem",
+                  priorRepairId: SkillOperationId.make("e".repeat(32)),
+                },
+              }),
+              expected: "invalid-plan",
+            },
+            {
+              name: "metadata-only acknowledge carrying non-null undo bytes",
+              req: {
+                ...input("rep-ack-bytes", "/rep/ack-bytes"),
+                kind: "update",
+                steps: withUndoStep,
+              },
+              admission: admissionOf([claimA], {
+                projectId: projectA,
+                related: {
+                  opId: parent.operation.opId,
+                  purpose: "repair",
+                  mode: "acknowledge",
+                },
+              }),
+              expected: "invalid-plan",
+            },
+          ];
+
+          for (const testCase of invalidCases) {
+            const refused = yield* Effect.flip(journal.reserve(testCase.req, testCase.admission));
+            assert.strictEqual(refused.reason, testCase.expected, testCase.name);
+          }
+
+          // Two filesystem repairs racing for the same parent claim: exactly one succeeds, one gets target-conflict.
+          const [raceLeft, raceRight] = yield* Effect.all(
+            [
+              Effect.result(
+                journal.reserve(
+                  { ...input("rep-race-1", "/rep/race-1"), kind: "update", steps: noUndoStep },
+                  admissionOf([claimA], {
+                    projectId: projectA,
+                    related: { opId: parent.operation.opId, purpose: "repair" },
+                  }),
+                ),
+              ),
+              Effect.result(
+                journal.reserve(
+                  { ...input("rep-race-2", "/rep/race-2"), kind: "update", steps: noUndoStep },
+                  admissionOf([claimA], {
+                    projectId: projectA,
+                    related: { opId: parent.operation.opId, purpose: "repair" },
+                  }),
+                ),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const raceOutcomes = [raceLeft, raceRight];
+          const winners = raceOutcomes.filter((outcome) => outcome._tag === "Success");
+          const losers = raceOutcomes.filter((outcome) => outcome._tag === "Failure");
+          assert.strictEqual(winners.length, 1);
+          assert.strictEqual(losers.length, 1);
+          assert.strictEqual(losers[0]!.failure.reason, "target-conflict");
+          const repairChild = winners[0]!.success.operation;
+          assert.strictEqual(repairChild.repairsOpId, parent.operation.opId);
+          assert.strictEqual(repairChild.undoOfOpId, null);
+
+          // While repairChild is pending, acknowledge cannot admit without finishing it, and parent cannot retireRepair.
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                {
+                  ...input("rep-ack-while-pending", "/rep/ack-1"),
+                  kind: "update",
+                  steps: noUndoStep,
+                },
+                admissionOf([claimA], {
+                  projectId: projectA,
+                  related: { opId: parent.operation.opId, purpose: "repair", mode: "acknowledge" },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "target-conflict",
+          );
+          assert.propertyVal(
+            yield* journal.retireRepair(parent.operation.opId).pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // Repair child settles repair-required: no recursive repair chain, no second filesystem repair,
+          // and acknowledge MUST name exact priorRepairId.
+          yield* journal.finish(repairChild.opId, "repair-required");
+
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                { ...input("rep-recursive", "/rep/recursive"), kind: "update", steps: noUndoStep },
+                admissionOf([claimA], {
+                  projectId: projectA,
+                  related: { opId: repairChild.opId, purpose: "repair" },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                { ...input("rep-second-fs", "/rep/second-fs"), kind: "update", steps: noUndoStep },
+                admissionOf([claimA], {
+                  projectId: projectA,
+                  related: { opId: parent.operation.opId, purpose: "repair" },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "target-conflict",
+          );
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                {
+                  ...input("rep-ack-missing-prior", "/rep/ack-missing-prior"),
+                  kind: "update",
+                  steps: noUndoStep,
+                },
+                admissionOf([claimA], {
+                  projectId: projectA,
+                  related: { opId: parent.operation.opId, purpose: "repair", mode: "acknowledge" },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "target-conflict",
+          );
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                {
+                  ...input("rep-ack-wrong-prior", "/rep/ack-wrong-prior"),
+                  kind: "update",
+                  steps: noUndoStep,
+                },
+                admissionOf([claimA], {
+                  projectId: projectA,
+                  related: {
+                    opId: parent.operation.opId,
+                    purpose: "repair",
+                    mode: "acknowledge",
+                    priorRepairId: SkillOperationId.make("d".repeat(32)),
+                  },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // Another conflicting third-party claim on the same physical root (different logical root) STILL refuses acknowledge.
+          const conflictingThird = yield* journal
+            .reserve(
+              { ...input("rep-third", "/rep/third"), kind: "update", steps: noUndoStep },
+              admissionOf([claim("logical:other-proj", "physical:90:1", "leaf-a")], {
+                projectId: projectB,
+              }),
+            )
+            .pipe(Effect.flip);
+          assert.strictEqual(conflictingThird.reason, "target-conflict");
+
+          // Acknowledge naming exact known parent + priorRepairId succeeds!
+          const ack = yield* journal.reserve(
+            { ...input("rep-ack-both", "/rep/ack-both"), kind: "update", steps: noUndoStep },
+            admissionOf([claimA], {
+              projectId: projectA,
+              related: {
+                opId: parent.operation.opId,
+                purpose: "repair",
+                mode: "acknowledge",
+                priorRepairId: repairChild.opId,
+              },
+            }),
+          );
+          assert.strictEqual(ack.kind, "reserved");
+          assert.strictEqual(ack.operation.repairsOpId, parent.operation.opId);
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "authorizes repair-authority archive reads on expired pinned Undo sources and pins parent+source through repair children (C4 part 3)",
+  () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosixNativeHost)) return;
+      const { path, root, use: open } = yield* fixture();
+      const archive = makeSampleArchiveBytes("expired-source-for-repair\n");
+
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.make("project-repair-locate");
+          const claimA = claim("logical:loc-a", "physical:91:1", "leaf-loc");
+          const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
+
+          const source = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const slot = yield* journal.allocateCaptureSlot({ maxBytes: archive.byteLength });
+              const { fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+              yield* slot.recordCaptured(fileIdentity);
+              return yield* journal.reserve(
+                {
+                  ...input("loc-src", "/loc/src"),
+                  kind: "remove-copy",
+                  steps: [
+                    {
+                      preimage: "before:0",
+                      postimage: "after:0",
+                      undo: {
+                        kind: "staged-archive",
+                        slot,
+                        sha256: archive.sha256,
+                        byteLength: archive.byteLength,
+                        fileIdentity,
+                      },
+                    },
+                  ],
+                },
+                admissionOf([claimA], { projectId }),
+              );
+            }),
+          );
+          yield* journal.markStepDone(source.operation.opId, 0);
+          yield* journal.finish(source.operation.opId, "applied");
+
+          // Undo Remove fails and settles repair-required.
+          const undoRemove = yield* journal.reserve(
+            { ...input("loc-undo", "/loc/undo"), kind: "install-copy", steps: noUndoStep },
+            admissionOf([claimA], {
+              projectId,
+              related: { opId: source.operation.opId, purpose: "undo" },
+            }),
+          );
+          yield* journal.finish(undoRemove.operation.opId, "repair-required");
+
+          // Age past 30 days and insert 105 filler terminal rows so ordinary Undo retention has expired.
+          yield* TestClock.adjust("31 days");
+          const now = yield* Clock.currentTimeMillis;
+          yield* sql`
+            WITH RECURSIVE filler(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM filler WHERE i < 105)
+            INSERT INTO skill_operations (
+              op_id, issuer_session_id, request_id, target_identity, operation_kind,
+              schema_version, status, precondition_digest, plan_json, reserved_bytes,
+              created_at, finished_at
+            )
+            SELECT printf('c1%030x', i), 'fixture', 'loc-fill:' || i, 'loc-fill:' || i,
+              'update', 1, 'conflict', ${"a".repeat(64)}, '{}', 0, ${now - 1000}, ${now - 500}
+            FROM filler
+          `;
+          yield* journal.classifyOnStart(() => Effect.succeed(null));
+
+          // Ordinary undo and ordinary repair locators refuse the expired applied source.
+          assert.propertyVal(
+            yield* journal
+              .locateUndo(source.operation.opId, "filesystem", "undo")
+              .pipe(Effect.flip),
+            "reason",
+            "undo-unavailable",
+          );
+          assert.propertyVal(
+            yield* journal
+              .locateUndo(source.operation.opId, "filesystem", "repair")
+              .pipe(Effect.flip),
+            "reason",
+            "undo-unavailable",
+          );
+
+          // Relationship-aware repair-authority read succeeds for the repair-required Undo Remove.
+          const locatedViaUndo = yield* journal.locateUndo(
+            source.operation.opId,
+            "filesystem",
+            "repair",
+            { forRepairOfOpId: undoRemove.operation.opId },
+          );
+          assert.strictEqual(locatedViaUndo.operation.opId, source.operation.opId);
+          assert.strictEqual(locatedViaUndo.locators[0]?.sha256, archive.sha256);
+          assert.strictEqual(locatedViaUndo.locators[0]?.byteLength, archive.byteLength);
+
+          // Wrong class or unrelated forRepairOfOpId refuses.
+          assert.propertyVal(
+            yield* journal
+              .locateUndo(source.operation.opId, "library", "repair", {
+                forRepairOfOpId: undoRemove.operation.opId,
+              })
+              .pipe(Effect.flip),
+            "reason",
+            "undo-unavailable",
+          );
+          assert.propertyVal(
+            yield* journal
+              .locateUndo(source.operation.opId, "filesystem", "repair", {
+                forRepairOfOpId: SkillOperationId.make("f".repeat(32)),
+              })
+              .pipe(Effect.flip),
+            "reason",
+            "undo-unavailable",
+          );
+
+          // Pending repair child can also read the pinned Undo source archive with repair authority.
+          const repairChild = yield* journal.reserve(
+            { ...input("loc-repair", "/loc/repair"), kind: "install-copy", steps: noUndoStep },
+            admissionOf([claimA], {
+              projectId,
+              related: { opId: undoRemove.operation.opId, purpose: "repair" },
+            }),
+          );
+          const locatedViaChild = yield* journal.locateUndo(
+            source.operation.opId,
+            "filesystem",
+            "repair",
+            { forRepairOfOpId: repairChild.operation.opId },
+          );
+          assert.strictEqual(locatedViaChild.locators[0]?.sha256, archive.sha256);
+
+          // If repairChild fails and settles repair-required, both parent and expired source remain pinned across restart.
+          yield* journal.finish(repairChild.operation.opId, "repair-required");
+          yield* journal.classifyOnStart(() => Effect.succeed(null));
+          assert.strictEqual(
+            (yield* journal.findById(source.operation.opId, { includePaths: false }))?.status,
+            "applied",
+          );
+          assert.isTrue(NodeFS.existsSync(path.join(root, source.operation.opId, "0.bin")));
+
+          // A single acknowledge covering undoRemove + repairChild finishes via finishRepair and unpins/evicts expired source!
+          const ack = yield* journal.reserve(
+            { ...input("loc-ack", "/loc/ack"), kind: "install-copy", steps: noUndoStep },
+            admissionOf([claimA], {
+              projectId,
+              related: {
+                opId: undoRemove.operation.opId,
+                purpose: "repair",
+                mode: "acknowledge",
+                priorRepairId: repairChild.operation.opId,
+              },
+            }),
+          );
+          yield* journal.markStepDone(ack.operation.opId, 0, {
+            version: 1,
+            kind: "repair-ack",
+            disposition: "resolved",
+            placementId: null,
+          });
+          yield* journal.finishRepair(
+            ack.operation.opId,
+            undoRemove.operation.opId,
+            "resolved",
+            repairChild.operation.opId,
+          );
+
+          assert.strictEqual(
+            (yield* journal.findById(ack.operation.opId, { includePaths: false }))?.status,
+            "applied",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(undoRemove.operation.opId, { includePaths: false }))?.status,
+            "retired",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(repairChild.operation.opId, { includePaths: false }))?.status,
+            "retired",
+          );
+          assert.isUndefined(
+            yield* journal.findById(source.operation.opId, { includePaths: false }),
+          );
+          assert.isFalse(NodeFS.existsSync(path.join(root, source.operation.opId)));
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "accounts for terminal receipt headroom and released pins/bytes so regular work refuses at saturation while acknowledge closes debt (C4 part 3)",
+  () =>
+    Effect.gen(function* () {
+      const { path, root, use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const now = yield* Clock.currentTimeMillis;
+          const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
+
+          // 1. Terminal receipt headroom saturation: 100 pinned archive-bearing applied sources + 100 repair-required Undo children.
+          for (let i = 1; i <= 100; i += 1) {
+            const srcId = SkillOperationId.make(`d1${i.toString(16).padStart(30, "0")}`);
+            const undoId = SkillOperationId.make(`d2${i.toString(16).padStart(30, "0")}`);
+            yield* sql`
+              INSERT INTO skill_operations (
+                op_id, issuer_session_id, request_id, target_identity, operation_kind,
+                schema_version, status, precondition_digest, plan_json, preimage_ref, reserved_bytes,
+                created_at, finished_at
+              ) VALUES (
+                ${srcId}, 'fixture', ${`hr-src-${i}`}, ${`/hr/src/${i}`}, 'remove-copy',
+                1, 'applied', ${"a".repeat(64)}, '{}', ${srcId}, 1024,
+                ${now - 2000 + i}, ${now - 1000 + i}
+              )
+            `;
+            yield* sql`
+              INSERT INTO skill_operations (
+                op_id, issuer_session_id, request_id, target_identity, operation_kind,
+                schema_version, status, precondition_digest, plan_json, preimage_ref, reserved_bytes,
+                created_at, finished_at, undo_of_op_id
+              ) VALUES (
+                ${undoId}, 'fixture', ${`hr-undo-${i}`}, ${`/hr/undo/${i}`}, 'install-copy',
+                1, 'repair-required', ${"b".repeat(64)}, '{}', NULL, 0,
+                ${now - 500 + i}, ${now - 400 + i}, ${srcId}
+              )
+            `;
+            yield* sql`
+              INSERT INTO skill_operation_claims (op_id, ordinal, logical_root_key, physical_root_key, leaf_key)
+              VALUES (${undoId}, 0, ${`logical:hr-${i}`}, ${`physical:92:${i}`}, ${`leaf-${i}`})
+            `;
+          }
+
+          // Regular work cannot fit because 100 terminal rows are pinned (100 + 1 > 100).
+          const regularRefused = yield* Effect.flip(
+            journal.reserve(
+              { ...input("hr-regular", "/hr/regular"), kind: "update", steps: noUndoStep },
+              admissionOf([claim("logical:hr-new", "physical:92:999", "leaf-new")]),
+            ),
+          );
+          assert.strictEqual(regularRefused.reason, "undo-capacity");
+
+          // Acknowledge of the 1st repair-required Undo child counts the 1 pin it releases atomically (100 - 1 + 1 = 100 <= 100)!
+          const firstSrcId = SkillOperationId.make(`d1${(1).toString(16).padStart(30, "0")}`);
+          const firstUndoId = SkillOperationId.make(`d2${(1).toString(16).padStart(30, "0")}`);
+          const firstClaim = claim("logical:hr-1", "physical:92:1", "leaf-1");
+          const ack = yield* journal.reserve(
+            { ...input("hr-ack-1", "/hr/ack/1"), kind: "install-copy", steps: noUndoStep },
+            admissionOf([firstClaim], {
+              related: { opId: firstUndoId, purpose: "repair", mode: "acknowledge" },
+            }),
+          );
+          yield* journal.markStepDone(ack.operation.opId, 0, {
+            version: 1,
+            kind: "repair-ack",
+            disposition: "checkout-gone",
+            placementId: null,
+          });
+          yield* journal.finishRepair(ack.operation.opId, firstUndoId, "checkout-gone");
+
+          // Acknowledge receipt survived, firstSrcId was evicted, all 99 other pinned sources remain, finished count <= 100.
+          assert.strictEqual(
+            (yield* journal.findById(ack.operation.opId, { includePaths: false }))?.status,
+            "applied",
+          );
+          assert.isUndefined(yield* journal.findById(firstSrcId, { includePaths: false }));
+          const [counts] = yield* sql<{ finished: number }>`
+            SELECT COUNT(*) AS finished FROM skill_operations
+            WHERE status IN ('applied', 'conflict', 'partial', 'retired')
+          `;
+          assert.strictEqual(counts?.finished, 100);
+
+          // 2. Byte quota saturation (256 MiB across repair-required rows): regular byte-bearing reserve refuses,
+          // while zero-byte acknowledge succeeds and frees its 16 MiB debt.
+          const mib = 1024 * 1024;
+          const debtIds: Array<SkillOperationId> = [];
+          for (let i = 1; i <= 16; i += 1) {
+            const debtId = SkillOperationId.make(`e1${i.toString(16).padStart(30, "0")}`);
+            debtIds.push(debtId);
+            yield* sql`
+              INSERT INTO skill_operations (
+                op_id, issuer_session_id, request_id, target_identity, operation_kind,
+                schema_version, status, precondition_digest, plan_json, preimage_ref, reserved_bytes,
+                created_at, finished_at
+              ) VALUES (
+                ${debtId}, 'fixture', ${`byte-debt-${i}`}, ${`/debt/${i}`}, 'update',
+                1, 'repair-required', ${"c".repeat(64)}, '{}', ${debtId}, ${16 * mib},
+                ${now + i}, ${now + i}
+              )
+            `;
+            yield* sql`
+              INSERT INTO skill_operation_claims (op_id, ordinal, logical_root_key, physical_root_key, leaf_key)
+              VALUES (${debtId}, 0, ${`logical:debt-${i}`}, ${`physical:93:${i}`}, ${`debt-${i}`})
+            `;
+            NodeFS.mkdirSync(path.join(root, debtId), { recursive: true });
+            NodeFS.writeFileSync(path.join(root, debtId, "0.bin"), "debt");
+          }
+          // Release 2 more pinned terminal rows so terminal headroom is open while 256 MiB byte quota is full.
+          yield* sql`DELETE FROM skill_operations WHERE op_id LIKE 'd1%' OR op_id LIKE 'd2%'`;
+
+          const byteRefused = yield* Effect.flip(
+            journal.reserve({
+              ...input("debt-over", "/debt/over"),
+              steps: [{ preimage: "before", postimage: "after", undo: new Uint8Array(1024) }],
+            }),
+          );
+          assert.strictEqual(byteRefused.reason, "undo-capacity");
+
+          const debtClaim = claim("logical:debt-1", "physical:93:1", "debt-1");
+          const debtAck = yield* journal.reserve(
+            { ...input("debt-ack", "/debt/ack-1"), kind: "update", steps: noUndoStep },
+            admissionOf([debtClaim], {
+              related: { opId: debtIds[0]!, purpose: "repair", mode: "acknowledge" },
+            }),
+          );
+          yield* journal.markStepDone(debtAck.operation.opId, 0, {
+            version: 1,
+            kind: "repair-ack",
+            disposition: "resolved",
+            placementId: null,
+          });
+          yield* journal.finishRepair(debtAck.operation.opId, debtIds[0]!, "resolved");
+
+          assert.strictEqual(
+            (yield* journal.findById(debtIds[0]!, { includePaths: false }))?.status,
+            "retired",
+          );
+          const [debtRow] = yield* sql<{ preimageRef: string | null; reservedBytes: number }>`
+            SELECT preimage_ref AS preimageRef, reserved_bytes AS reservedBytes
+            FROM skill_operations WHERE op_id = ${debtIds[0]!}
+          `;
+          assert.isNull(debtRow?.preimageRef);
+          assert.strictEqual(debtRow?.reservedBytes, 0);
+          assert.isFalse(NodeFS.existsSync(path.join(root, debtIds[0]!)));
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "finishRepair validates marked steps and relation, runs inside caller durable transaction with rollback preservation, and removes archives only after commit (C4 part 3)",
+  () =>
+    Effect.gen(function* () {
+      const { path, root, use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const durable = NodeSqliteClient.withDurableTransaction(sql);
+          const projectId = ProjectId.make("project-finish-repair");
+          const claimA = claim("logical:fr-a", "physical:94:1", "leaf-fr");
+          const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
+          const withUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: payload }];
+
+          const parent = yield* journal.reserve(
+            { ...input("fr-parent", "/fr/parent"), kind: "update", steps: withUndoStep },
+            admissionOf([claimA], { projectId }),
+          );
+          yield* journal.finish(parent.operation.opId, "repair-required");
+          assert.isTrue(NodeFS.existsSync(path.join(root, parent.operation.opId, "0.bin")));
+
+          const repair = yield* journal.reserve(
+            { ...input("fr-repair", "/fr/repair"), kind: "update", steps: noUndoStep },
+            admissionOf([claimA], {
+              projectId,
+              related: { opId: parent.operation.opId, purpose: "repair" },
+            }),
+          );
+
+          // Refuses before all repair steps are marked done.
+          assert.propertyVal(
+            yield* journal
+              .finishRepair(repair.operation.opId, parent.operation.opId, "restored")
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // Refuses wrong originalId.
+          assert.propertyVal(
+            yield* journal
+              .finishRepair(
+                repair.operation.opId,
+                SkillOperationId.make("a".repeat(32)),
+                "restored",
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // Rollback of enclosing durable transaction preserves pending repair, repair-required parent, claims, and private archive!
+          const rollbackError = yield* Effect.flip(
+            durable(
+              Effect.gen(function* () {
+                yield* journal.markStepDone(repair.operation.opId, 0);
+                yield* journal.finishRepair(
+                  repair.operation.opId,
+                  parent.operation.opId,
+                  "restored",
+                );
+                return yield* Effect.fail("abort-before-commit");
+              }),
+            ),
+          );
+          assert.strictEqual(rollbackError, "abort-before-commit");
+
+          assert.strictEqual(
+            (yield* journal.findById(repair.operation.opId, { includePaths: false }))?.status,
+            "pending",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(parent.operation.opId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          const [claimsBeforeCommit] = yield* sql<{ n: number }>`
+            SELECT COUNT(*) AS n FROM skill_operation_claims
+            WHERE op_id IN (${parent.operation.opId}, ${repair.operation.opId})
+          `;
+          assert.strictEqual(claimsBeforeCommit?.n, 2);
+          assert.isTrue(NodeFS.existsSync(path.join(root, parent.operation.opId, "0.bin")));
+
+          // Commit in one durable transaction finishes repair, retires parent, clears claims and preimage_ref, and deletes archive after commit!
+          yield* durable(
+            Effect.gen(function* () {
+              yield* journal.markStepDone(repair.operation.opId, 0);
+              yield* journal.finishRepair(repair.operation.opId, parent.operation.opId, "restored");
+            }),
+          );
+
+          const finishedRepair = yield* journal.findById(repair.operation.opId, {
+            includePaths: true,
+          });
+          const retiredParent = yield* journal.findById(parent.operation.opId, {
+            includePaths: true,
+          });
+          assert.strictEqual(finishedRepair?.status, "applied");
+          assert.strictEqual(finishedRepair?.finishDetails?.reason, "restored");
+          assert.strictEqual(retiredParent?.status, "retired");
+          assert.strictEqual(retiredParent?.details?.preimageRef, null);
+          assert.strictEqual(retiredParent?.details?.reservedBytes, 0);
+          const [claimsAfterCommit] = yield* sql<{ n: number }>`
+            SELECT COUNT(*) AS n FROM skill_operation_claims
+            WHERE op_id IN (${parent.operation.opId}, ${repair.operation.opId})
+          `;
+          assert.strictEqual(claimsAfterCommit?.n, 0);
+          assert.isFalse(NodeFS.existsSync(path.join(root, parent.operation.opId)));
+
+          // Idempotent repeat with same disposition succeeds; mismatched disposition refuses.
+          yield* journal.finishRepair(repair.operation.opId, parent.operation.opId, "restored");
+          assert.propertyVal(
+            yield* journal
+              .finishRepair(repair.operation.opId, parent.operation.opId, "resolved")
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
         }),
       );
     }).pipe(Effect.provide(setup)),
