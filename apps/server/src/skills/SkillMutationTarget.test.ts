@@ -1830,6 +1830,9 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               "parent-missing",
             );
 
+            // Pre-create replacement staging directory before removing wt.cwd so ext4 cannot reuse the deleted inode in step 6.
+            const wtReplacementStaging = fx.path.join(fx.root, "wt-gone-replacement-staging");
+            yield* fx.fs.makeDirectory(wtReplacementStaging, { recursive: true });
             // 3. Delete worktree directory -> verified-gone with active thread AND with deleted thread.
             yield* fx.fs.remove(wt.cwd, { recursive: true });
             const wtGoneActive = yield* proofs.proveDestinationRecoveryOrGone(
@@ -1885,7 +1888,11 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             fx.rows.project = { ...fx.rows.project!, workspaceRoot: originalWorkspaceRoot };
 
             // 6. Replacement directory inode at wt.cwd MUST refuse changed, NEVER verified-gone.
-            yield* fx.fs.makeDirectory(wt.cwd, { recursive: true });
+            yield* fx.fs.rename(wtReplacementStaging, wt.cwd);
+            assert.notStrictEqual(
+              Option.getOrThrow((yield* fx.fs.lstat(wt.cwd)).ino).toString(),
+              wtWitness.boundaryIdentity.ino,
+            );
             yield* expectRefusal(
               proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
               "changed",

@@ -3638,6 +3638,73 @@ describe("skillOperationRepair — Repair cuts with real worker and journal rest
       reason: new SqlError.UnknownError({ cause: new Error(label) }),
     });
 
+  const verifyPostPublishArchiveAcknowledge = (input: {
+    readonly parentOpId: SkillOperationId;
+    readonly repairOpId: SkillOperationId;
+    readonly placementId: SkillPlacementId;
+    readonly leafPath: string;
+    readonly checkFilePath: string;
+    readonly expectedBytes: string;
+    readonly applyRequestId: string;
+  }) =>
+    Effect.gen(function* () {
+      const journal = yield* Journal.SkillOperationJournal;
+      const store = yield* SkillPlacementStore;
+      const placements = yield* SkillPlacements;
+
+      const recordedIdentity = Option.getOrThrow(yield* store.findPlacementById(input.placementId))
+        .realizations[0]?.entryIdentity;
+      assert.isNotNull(recordedIdentity);
+      if (recordedIdentity === null || recordedIdentity === undefined) return;
+      const publishedStat = NodeFS.lstatSync(input.leafPath, { bigint: true });
+      // Branch on inode equality because inode numbers are reused on ext4.
+      const reusedRecordedIdentity =
+        publishedStat.dev === recordedIdentity.dev && publishedStat.ino === recordedIdentity.ino;
+
+      const nextPrev = yield* placements.previewCopyRepair({
+        session: SESSION,
+        environmentId: ENV_ID,
+        opId: input.parentOpId,
+        disposition: "acknowledge",
+      });
+      assert.strictEqual(nextPrev.status, "ready");
+      if (nextPrev.status !== "ready") return;
+      assert.deepStrictEqual(nextPrev.offeredDispositions, ["acknowledge"]);
+      assert.strictEqual(nextPrev.priorRepairId, input.repairOpId);
+      if (reusedRecordedIdentity) {
+        assert.isFalse(nextPrev.disclosures.unadoptedLeafPreserved);
+        assert.isFalse(nextPrev.disclosures.releasesOwnership);
+        assert.strictEqual(nextPrev.disclosures.reconciledLeafState, "before-tree");
+      } else {
+        assert.isTrue(nextPrev.disclosures.unadoptedLeafPreserved);
+        assert.isTrue(nextPrev.disclosures.releasesOwnership);
+        assert.strictEqual(nextPrev.disclosures.reconciledLeafState, "unadopted-occupant");
+      }
+
+      const applied = yield* placements.applyCopyRepair({
+        session: SESSION,
+        environmentId: ENV_ID,
+        reviewId: nextPrev.reviewId,
+        requestId: SkillOperationRequestId.make(input.applyRequestId),
+      });
+      assert.strictEqual(applied.operation.status, "applied");
+      assert.strictEqual(
+        (yield* journal.findById(input.parentOpId, { includePaths: false }))?.status,
+        "retired",
+      );
+      assert.strictEqual(
+        (yield* journal.findById(input.repairOpId, { includePaths: false }))?.status,
+        "retired",
+      );
+      const placementAfter = yield* store.findPlacementById(input.placementId);
+      if (reusedRecordedIdentity) {
+        assert.isTrue(Option.isSome(placementAfter));
+      } else {
+        assert.isTrue(Option.isNone(placementAfter));
+      }
+      assert.strictEqual(NodeFS.readFileSync(input.checkFilePath, "utf8"), input.expectedBytes);
+    });
+
   it.live(
     "restore: cut before native restore effect + journal restart settles conflict and next Preview offers restore",
     () =>
@@ -4312,6 +4379,7 @@ describe("skillOperationRepair — Repair cuts with real worker and journal rest
         let sawPublishExit = false;
         let parentOpId!: SkillOperationId;
         let repairOpId!: SkillOperationId;
+        let placementId!: SkillPlacementId;
         const leafPath = fx.path.join(fx.repo, ".agents", "skills", "cut-saved-exit");
 
         // Phase 1: real child worker exits with code 42 right after native rename publishes archive to leaf.
@@ -4333,6 +4401,7 @@ describe("skillOperationRepair — Repair cuts with real worker and journal rest
             ref,
             requestId: "req-cut-s2-inst",
           });
+          placementId = inst.placementId;
           blockDiscard = true;
           const remPrev = yield* placements.previewCopyRemove({
             session: SESSION,
@@ -4446,11 +4515,10 @@ await runSkillMutationWorker({
         );
 
         // Phase 2: fresh journal + worker restart -> startup settles repair-required;
-        // next Preview offers single acknowledge (row 6, preserving published occupant unadopted).
+        // next Preview offers single acknowledge (row 6 if new inode, or row 4 if ext4 reused inode).
         yield* Effect.gen(function* () {
           const startup = yield* Startup.SkillOperationStartup;
           const journal = yield* Journal.SkillOperationJournal;
-          const placements = yield* SkillPlacements;
 
           assert.strictEqual(
             (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
@@ -4466,23 +4534,15 @@ await runSkillMutationWorker({
             "repair-required",
           );
 
-          const nextPrev = yield* placements.previewCopyRepair({
-            session: SESSION,
-            environmentId: ENV_ID,
-            opId: parentOpId,
-            disposition: "acknowledge",
+          yield* verifyPostPublishArchiveAcknowledge({
+            parentOpId,
+            repairOpId,
+            placementId,
+            leafPath,
+            checkFilePath: fx.path.join(leafPath, "published.txt"),
+            expectedBytes: "real-published-bytes\n",
+            applyRequestId: "req-cut-s2-ack",
           });
-          assert.strictEqual(nextPrev.status, "ready");
-          if (nextPrev.status === "ready") {
-            assert.deepStrictEqual(nextPrev.offeredDispositions, ["acknowledge"]);
-            assert.strictEqual(nextPrev.priorRepairId, repairOpId);
-            assert.isTrue(nextPrev.disclosures.unadoptedLeafPreserved);
-            assert.strictEqual(nextPrev.disclosures.reconciledLeafState, "unadopted-occupant");
-          }
-          assert.strictEqual(
-            NodeFS.readFileSync(fx.path.join(leafPath, "published.txt"), "utf8"),
-            "real-published-bytes\n",
-          );
         }).pipe(Effect.provide(fx.buildRuntimeLayer()));
       }).pipe(Effect.provide(runLayer)),
   );
@@ -4502,6 +4562,8 @@ await runSkillMutationWorker({
         let blockFinish = false;
         let parentOpId!: SkillOperationId;
         let repairOpId!: SkillOperationId;
+        let placementId!: SkillPlacementId;
+        const leafPath = fx.path.join(fx.repo, ".agents", "skills", "cut-saved-commit");
         const reachedCut = yield* Deferred.make<void>();
         const releaseCut = yield* Deferred.make<void>();
 
@@ -4522,6 +4584,7 @@ await runSkillMutationWorker({
             ref,
             requestId: "req-cut-s3-inst",
           });
+          placementId = inst.placementId;
           blockDiscard = true;
           const remPrev = yield* placements.previewCopyRemove({
             session: SESSION,
@@ -4606,11 +4669,11 @@ await runSkillMutationWorker({
           ),
         );
 
-        // Phase 2: fresh journal restart -> startup settles repair-required; next Preview offers single acknowledge.
+        // Phase 2: fresh journal restart -> startup settles repair-required;
+        // next Preview offers single acknowledge (row 6 if new inode, or row 4 if ext4 reused inode).
         yield* Effect.gen(function* () {
           const startup = yield* Startup.SkillOperationStartup;
           const journal = yield* Journal.SkillOperationJournal;
-          const placements = yield* SkillPlacements;
 
           assert.strictEqual(
             (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
@@ -4626,18 +4689,15 @@ await runSkillMutationWorker({
             "repair-required",
           );
 
-          const nextPrev = yield* placements.previewCopyRepair({
-            session: SESSION,
-            environmentId: ENV_ID,
-            opId: parentOpId,
-            disposition: "acknowledge",
+          yield* verifyPostPublishArchiveAcknowledge({
+            parentOpId,
+            repairOpId,
+            placementId,
+            leafPath,
+            checkFilePath: fx.path.join(leafPath, "f.txt"),
+            expectedBytes: "cut-s3\n",
+            applyRequestId: "req-cut-s3-ack",
           });
-          assert.strictEqual(nextPrev.status, "ready");
-          if (nextPrev.status === "ready") {
-            assert.deepStrictEqual(nextPrev.offeredDispositions, ["acknowledge"]);
-            assert.strictEqual(nextPrev.priorRepairId, repairOpId);
-            assert.isTrue(nextPrev.disclosures.unadoptedLeafPreserved);
-          }
         }).pipe(Effect.provide(fx.buildRuntimeLayer()));
       }).pipe(Effect.provide(runLayer)),
   );
