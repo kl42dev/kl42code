@@ -816,7 +816,98 @@ const make = Effect.gen(function* () {
     yield* sql.afterCommit(Effect.forEach(ids, removeUndo, { discard: true }));
   });
 
-  // Startup runs before reservation admission, so unreferenced directories cannot be in flight.
+  const sweepOrphanedCaptureSlots = Effect.fn("SkillOperationJournal.sweepOrphanedCaptureSlots")(
+    function* (slotEntries: ReadonlyArray<string>) {
+      if (slotEntries.length === 0) {
+        return;
+      }
+      const opened = yield* openHeldUndoRoot().pipe(Effect.result);
+      if (opened._tag === "Success") {
+        const { held, rootIdentity } = opened.success;
+        const native = held.library.native;
+        let unlinkedAny = false;
+        yield* Effect.forEach(
+          slotEntries,
+          (entry) =>
+            Effect.try({
+              try: () => {
+                const stat = native.statAt(held.rootFd, entry);
+                if (stat !== null && stat.kind === "file" && stat.dev === rootIdentity.dev) {
+                  native.unlink(held.rootFd, entry, "file");
+                  unlinkedAny = true;
+                }
+              },
+              catch: (cause) => cause,
+            }).pipe(
+              Effect.catch((cause) => {
+                if (isSkillTreeNativeError(cause) && cause.reason === "missing") {
+                  return Effect.void;
+                }
+                return Effect.logWarning("Could not reclaim orphaned skill capture slot.");
+              }),
+            ),
+          { discard: true },
+        ).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              if (!unlinkedAny) {
+                return Effect.void;
+              }
+              return Effect.try({
+                try: () => {
+                  native.sync(held.rootFd);
+                },
+                catch: (cause) => cause,
+              }).pipe(
+                Effect.catch(() =>
+                  Effect.logWarning("Could not sync skill undo root after capture slot sweep."),
+                ),
+              );
+            }),
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              try {
+                native.close(held.rootFd);
+              } catch {
+                // Ignore secondary close failure.
+              }
+              try {
+                held.library[Symbol.dispose]();
+              } catch {
+                // Ignore secondary dispose failure.
+              }
+            }),
+          ),
+        );
+        return;
+      }
+
+      const cause = opened.failure.cause;
+      if (!isSkillTreeNativeError(cause) || cause.reason !== "unsupported") {
+        yield* Effect.logWarning("Could not open skill undo root for capture slot sweep.");
+        return;
+      }
+      for (const entry of slotEntries) {
+        const target = path.join(undoRoot, entry);
+        const info = yield* fs.lstat(target).pipe(
+          Effect.catchTags({
+            PlatformError: () => Effect.succeed(null),
+          }),
+        );
+        if (info !== null && info.type === "File") {
+          yield* fs.remove(target).pipe(
+            Effect.catchTags({
+              PlatformError: () =>
+                Effect.logWarning("Could not reclaim orphaned skill capture slot."),
+            }),
+          );
+        }
+      }
+    },
+  );
+
+  // Startup runs before reservation admission, so unreferenced directories and unadopted slots cannot be in flight.
   const reclaimUndo = Effect.fn("SkillOperationJournal.reclaimUndo")(function* () {
     const entries = yield* fs.readDirectory(undoRoot).pipe(
       Effect.catchTags({
@@ -829,9 +920,18 @@ const make = Effect.gen(function* () {
       SELECT op_id AS opId FROM skill_operations WHERE status <> 'retired'
     `;
     const referenced = new Set(retained.map(({ opId }) => opId));
+    const activeSlotNames = new Set(
+      Array.from(activeCaptureSlots.values(), (slotState) => slotState.fileName),
+    );
+    const orphanSlotEntries: Array<string> = [];
     for (const entry of entries) {
-      if (isOpId(entry) && !referenced.has(entry)) yield* removeUndo(entry);
+      if (isOpId(entry) && !referenced.has(entry)) {
+        yield* removeUndo(entry);
+      } else if (isCaptureSlotFileName(entry) && !activeSlotNames.has(entry)) {
+        orphanSlotEntries.push(entry);
+      }
     }
+    yield* sweepOrphanedCaptureSlots(orphanSlotEntries);
   });
 
   const writeUndo = Effect.fn("SkillOperationJournal.writeUndo")(function* (

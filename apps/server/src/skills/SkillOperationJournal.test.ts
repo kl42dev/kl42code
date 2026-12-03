@@ -3403,3 +3403,127 @@ it.effect(
       );
     }).pipe(Effect.provide(setup)),
 );
+
+it.effect(
+  "start-up sweep removes only unadopted regular files of the capture slot grammar and unreferenced op directories",
+  () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosixNativeHost)) return;
+      const { path, root, stateDir, use: open } = yield* fixture();
+      const archive = makeSampleArchiveBytes("adopted-archive\n");
+
+      // 1. Create one committed operation with an adopted archive, then close the first journal instance.
+      const adoptedOpId = yield* open(
+        SkillOperationJournal.use((journal) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const slot = yield* journal.allocateCaptureSlot();
+              const { fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+              yield* slot.recordCaptured(fileIdentity);
+              const reserved = yield* journal.reserve({
+                ...input("sweep-adopted", "/sweep/adopted"),
+                steps: [
+                  {
+                    preimage: "before:0",
+                    postimage: "after:0",
+                    undo: {
+                      kind: "staged-archive",
+                      slot,
+                      sha256: archive.sha256,
+                      byteLength: archive.byteLength,
+                      fileIdentity,
+                    },
+                  },
+                ],
+              });
+              yield* journal.markStepDone(reserved.operation.opId, 0);
+              yield* journal.finish(reserved.operation.opId, "applied");
+              return reserved.operation.opId;
+            }),
+          ),
+        ),
+      );
+
+      // 2. Populate undoRoot with every category of entry before restart.
+      const orphanSlot1 = `.staging-${"a".repeat(32)}.bin`;
+      const orphanSlot2 = `.staging-${"0123456789abcdef".repeat(2)}.bin`;
+      const unreferencedOpDir = "f".repeat(32);
+      const foreignFiles = [
+        "notes.txt",
+        ".staging-short.bin",
+        `.staging-${"B".repeat(32)}.bin`,
+        `.staging-${"b".repeat(32)}.tmp`,
+        `.staging-${"c".repeat(33)}.bin`,
+        "staging-without-dot.bin",
+      ];
+      const symlinkSlot = `.staging-${"d".repeat(32)}.bin`;
+      const dirSlot = `.staging-${"e".repeat(32)}.bin`;
+      const externalTarget = path.join(stateDir, "external-symlink-target.txt");
+
+      NodeFS.writeFileSync(path.join(root, orphanSlot1), "abandoned-1", { mode: 0o600 });
+      NodeFS.writeFileSync(path.join(root, orphanSlot2), "abandoned-2", { mode: 0o600 });
+      NodeFS.mkdirSync(path.join(root, unreferencedOpDir), { mode: 0o700 });
+      NodeFS.writeFileSync(path.join(root, unreferencedOpDir, "0.bin"), "stale-op", {
+        mode: 0o600,
+      });
+      for (const name of foreignFiles) {
+        NodeFS.writeFileSync(path.join(root, name), `keep:${name}`, { mode: 0o600 });
+      }
+      NodeFS.writeFileSync(externalTarget, "must-survive", { mode: 0o600 });
+      NodeFS.symlinkSync(externalTarget, path.join(root, symlinkSlot));
+      NodeFS.mkdirSync(path.join(root, dirSlot), { mode: 0o700 });
+      NodeFS.writeFileSync(path.join(root, dirSlot, "inside.txt"), "keep-dir", { mode: 0o600 });
+
+      // 3. Restart and run classifyOnStart with tracked native calls (verifies undoRoot is synced and no fd leaks).
+      let sweepRootSyncs = 0;
+      const openFds = new Set<number>();
+      const trackedLoad: typeof openSkillTreeNative = (p, a) => {
+        const lib = openSkillTreeNative(p, a);
+        return {
+          [Symbol.dispose]: () => lib[Symbol.dispose](),
+          native: {
+            ...lib.native,
+            openRoot: (absPath) => {
+              const fd = lib.native.openRoot(absPath);
+              openFds.add(fd);
+              return fd;
+            },
+            sync: (fd) => {
+              if (openFds.has(fd)) sweepRootSyncs += 1;
+              lib.native.sync(fd);
+            },
+            close: (fd) => {
+              openFds.delete(fd);
+              lib.native.close(fd);
+            },
+          },
+        };
+      };
+
+      yield* open(
+        SkillOperationJournal.use((journal) =>
+          journal.classifyOnStart(() => Effect.die("no pending rows expected")),
+        ).pipe(Effect.provideService(Journal.LoadSkillTreeNative, trackedLoad)),
+      );
+
+      assert.strictEqual(openFds.size, 0);
+      assert.strictEqual(sweepRootSyncs, 1);
+
+      // Swept: unadopted regular slot files + unreferenced op directory.
+      assert.isFalse(NodeFS.existsSync(path.join(root, orphanSlot1)));
+      assert.isFalse(NodeFS.existsSync(path.join(root, orphanSlot2)));
+      assert.isFalse(NodeFS.existsSync(path.join(root, unreferencedOpDir)));
+
+      // Preserved: adopted op directory & file, foreign files, symlink + target, directory matching slot grammar.
+      assert.isTrue(NodeFS.existsSync(path.join(root, adoptedOpId, "0.bin")));
+      for (const name of foreignFiles) {
+        assert.strictEqual(NodeFS.readFileSync(path.join(root, name), "utf8"), `keep:${name}`);
+      }
+      assert.isTrue(NodeFS.lstatSync(path.join(root, symlinkSlot)).isSymbolicLink());
+      assert.strictEqual(NodeFS.readFileSync(externalTarget, "utf8"), "must-survive");
+      assert.strictEqual(
+        NodeFS.readFileSync(path.join(root, dirSlot, "inside.txt"), "utf8"),
+        "keep-dir",
+      );
+    }).pipe(Effect.provide(setup)),
+);
