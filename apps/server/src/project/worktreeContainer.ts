@@ -3,8 +3,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import * as ProcessRunner from "../processRunner.ts";
-import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
+import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/GitProcess.ts";
 
 const parseGitfileTarget = (contents: string): string | undefined => {
   const firstLine = contents.split(/\r?\n/u, 1)[0] ?? "";
@@ -24,7 +24,7 @@ const splitNul = (stdout: string) => stdout.split("\0").filter((entry) => entry 
 export const makeIsWorktreeContainer = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const processRunner = yield* ProcessRunner.ProcessRunner;
+  const gitProcess = yield* GitProcess.resolveOrMake;
   const platform = yield* HostProcess.Platform;
   const env = {
     ...unsetInheritedRepositoryEnv(process.env, platform),
@@ -55,9 +55,11 @@ export const makeIsWorktreeContainer = Effect.gen(function* () {
     if (!isInside(root.value, gitDir.value)) return false;
 
     const git = (args: ReadonlyArray<string>) =>
-      processRunner
-        .run({
-          command: "git",
+      gitProcess
+        .runRaw({
+          operation: "ProjectService.isWorktreeContainer",
+          executionClass: "automatic",
+          checkout: workspaceRoot,
           args: ["-C", workspaceRoot, ...args],
           env,
           timeoutBehavior: "timedOutResult",

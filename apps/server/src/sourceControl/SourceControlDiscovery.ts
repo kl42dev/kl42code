@@ -12,6 +12,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
 import { refreshPathFromLoginShell } from "../os-jank.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import {
   detailFromCause,
@@ -75,6 +76,7 @@ export class SourceControlDiscovery extends Context.Service<
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const process = yield* VcsProcess.VcsProcess;
+  const gitProcess = yield* GitProcess.resolveOrMake;
   const sourceControlProviders = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   // Discovery re-reads the login shell so a tool installed since launch
@@ -91,48 +93,60 @@ export const make = Effect.gen(function* () {
     const executable = input.executable;
     const versionArgs = input.versionArgs;
 
-    return process
-      .run({
-        operation: "source-control.discovery.probe",
-        command: executable,
-        args: versionArgs,
-        cwd: config.cwd,
-        timeoutMs: 5_000,
-        maxOutputBytes: 8_000,
-        appendTruncationMarker: true,
-      })
-      .pipe(
-        Effect.map(
-          (result) =>
-            ({
-              kind: input.kind,
-              label: input.label,
-              executable,
-              implemented: input.implemented,
-              status: "available" as const,
-              version: Option.orElse(firstNonEmptyLine(result.stdout), () =>
-                firstNonEmptyLine(result.stderr),
-              ),
-              installHint: input.installHint,
-              detail: Option.none<string>(),
-            }) satisfies DiscoveryProbeResult<Kind>,
-        ),
-        Effect.catch((cause) =>
-          Effect.gen(function* () {
-            const installHint = yield* failedProbeHint(input, cause);
-            return {
-              kind: input.kind,
-              label: input.label,
-              executable,
-              implemented: input.implemented,
-              status: "missing" as const,
-              version: Option.none<string>(),
-              installHint,
-              detail: detailFromCause(cause),
-            } satisfies DiscoveryProbeResult<Kind>;
-          }),
-        ),
-      );
+    const runProbe =
+      input.kind === "git"
+        ? gitProcess.run({
+            operation: "source-control.discovery.probe",
+            executionClass: "automatic",
+            checkout: config.cwd,
+            args: versionArgs,
+            cwd: config.cwd,
+            timeoutMs: 5_000,
+            maxOutputBytes: 8_000,
+            appendTruncationMarker: true,
+          })
+        : process.run({
+            operation: "source-control.discovery.probe",
+            command: executable,
+            args: versionArgs,
+            cwd: config.cwd,
+            timeoutMs: 5_000,
+            maxOutputBytes: 8_000,
+            appendTruncationMarker: true,
+          });
+
+    return runProbe.pipe(
+      Effect.map(
+        (result) =>
+          ({
+            kind: input.kind,
+            label: input.label,
+            executable,
+            implemented: input.implemented,
+            status: "available" as const,
+            version: Option.orElse(firstNonEmptyLine(result.stdout), () =>
+              firstNonEmptyLine(result.stderr),
+            ),
+            installHint: input.installHint,
+            detail: Option.none<string>(),
+          }) satisfies DiscoveryProbeResult<Kind>,
+      ),
+      Effect.catch((cause) =>
+        Effect.gen(function* () {
+          const installHint = yield* failedProbeHint(input, cause);
+          return {
+            kind: input.kind,
+            label: input.label,
+            executable,
+            implemented: input.implemented,
+            status: "missing" as const,
+            version: Option.none<string>(),
+            installHint,
+            detail: detailFromCause(cause),
+          } satisfies DiscoveryProbeResult<Kind>;
+        }),
+      ),
+    );
   };
 
   return SourceControlDiscovery.of({
@@ -149,4 +163,6 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(SourceControlDiscovery, make);
+export const layer = Layer.effect(SourceControlDiscovery, make).pipe(
+  Layer.provide(GitProcess.layerDefault),
+);

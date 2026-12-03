@@ -28,6 +28,7 @@ import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSour
 
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as SourceControlDiscovery from "./SourceControlDiscovery.ts";
@@ -122,6 +123,11 @@ const layerDiscovery = (
     Layer.provideMerge(ServerSettings.ServerSettingsService.layerTest()),
     Layer.provideMerge(Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({})),
     Layer.provideMerge(Layer.mock(VcsProcess.VcsProcess)({ run: runProcess })),
+    Layer.provideMerge(
+      Layer.mock(GitProcess.GitProcess)({
+        run: (input) => runProcess({ ...input, command: "git" }),
+      }),
+    ),
     Layer.provideMerge(
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-discovery-" }),
     ),

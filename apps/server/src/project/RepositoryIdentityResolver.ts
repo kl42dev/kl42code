@@ -15,7 +15,8 @@ import * as Path from "effect/Path";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
-import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
+import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/GitProcess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 const DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY = 512;
@@ -234,7 +235,7 @@ const gitEnv = (platform: NodeJS.Platform): NodeJS.ProcessEnv => ({
 
 const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.resolveCacheKey")(
   function* (cwd: string) {
-    const processRunner = yield* ProcessRunner.ProcessRunner;
+    const gitProcess = yield* GitProcess.GitProcess;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const env = gitEnv(yield* HostProcess.Platform);
@@ -248,9 +249,11 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
     if (!isFolder) return null;
 
     // git is always a real executable; cmd shell mode would split spaced paths on re-tokenization.
-    const topLevelResult = yield* processRunner
-      .run({
-        command: "git",
+    const topLevelResult = yield* gitProcess
+      .runRaw({
+        operation: "RepositoryIdentityResolver.showTopLevel",
+        executionClass: "automatic",
+        checkout: cwd,
         args: ["-C", cwd, "rev-parse", "--show-toplevel"],
         env,
         timeoutBehavior: "timedOutResult",
@@ -287,9 +290,11 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
         Effect.orElseSucceed(() => true),
       );
       if (!hasEntry) continue;
-      const bareResult = yield* processRunner
-        .run({
-          command: "git",
+      const bareResult = yield* gitProcess
+        .runRaw({
+          operation: "RepositoryIdentityResolver.checkBareRepository",
+          executionClass: "automatic",
+          checkout: cwd,
           args: [
             "-C",
             cwd,
@@ -320,13 +325,19 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
   "RepositoryIdentityResolver.resolveFromCacheKey",
 )(function* (
   cacheKey: RepositoryIdentityCacheKey,
-): Effect.fn.Return<RepositoryIdentity | null, never, ProcessRunner.ProcessRunner> {
-  const processRunner = yield* ProcessRunner.ProcessRunner;
+): Effect.fn.Return<
+  RepositoryIdentity | null,
+  never,
+  ProcessRunner.ProcessRunner | GitProcess.GitProcess
+> {
+  const gitProcess = yield* GitProcess.GitProcess;
   const env = gitEnv(yield* HostProcess.Platform);
   const runGit = (args: ReadonlyArray<string>) =>
-    processRunner
-      .run({
-        command: "git",
+    gitProcess
+      .runRaw({
+        operation: "RepositoryIdentityResolver.readRemotes",
+        executionClass: "automatic",
+        checkout: cacheKey.rootPath,
         args: ["-C", cacheKey.rootPath, ...(cacheKey.isBare ? ["--git-dir=."] : []), ...args],
         env,
         timeoutBehavior: "timedOutResult",
@@ -367,6 +378,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   options: RepositoryIdentityResolverOptions = {},
 ) {
   const processRunner = yield* ProcessRunner.ProcessRunner;
+  const gitProcess = yield* GitProcess.resolveOrMake;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const cacheCapacity = options.cacheCapacity ?? DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY;
@@ -381,7 +393,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   const repositoryRootCache = yield* Cache.makeWith<string, RepositoryIdentityCacheKey | null>(
     (cwd) =>
       resolveRepositoryIdentityCacheKey(cwd).pipe(
-        Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
+        Effect.provideService(GitProcess.GitProcess, gitProcess),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       ),
@@ -395,6 +407,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
     (cacheKey) =>
       resolveRepositoryIdentityFromCacheKey(cacheKey).pipe(
         Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
+        Effect.provideService(GitProcess.GitProcess, gitProcess),
         Effect.filterOrElse(
           (identity): identity is null => identity === null,
           (identity) => refine(identity).pipe(Effect.orElseSucceed(() => identity)),
@@ -418,4 +431,5 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
 
 export const layer = Layer.effect(RepositoryIdentityResolver, make()).pipe(
   Layer.provide(ProcessRunner.layer),
+  Layer.provide(GitProcess.layerDefault),
 );

@@ -34,7 +34,6 @@ import {
 
 export {
   CHECKPOINT_CAPTURE_OPERATION,
-  explicitBareRepositoryEnv,
   GIT_INDEX_LOCKED_DETAIL,
   gitConfigEnv,
   unsetInheritedRepositoryEnv,

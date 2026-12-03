@@ -11,6 +11,7 @@ import { vi } from "vite-plus/test";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 
 const normalizePathSeparators = (value: string) => value.replaceAll("\\", "/");
@@ -294,14 +295,15 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
 
         yield* git(gitDir, ["init"]);
 
-        const runner = yield* ProcessRunner.ProcessRunner;
+        const gitProcess = yield* GitProcess.make();
         const runs: Array<ReadonlyArray<string>> = [];
         const resolver = yield* RepositoryIdentityResolver.make().pipe(
-          Effect.provideService(ProcessRunner.ProcessRunner, {
-            run: (input) =>
+          Effect.provideService(GitProcess.GitProcess, {
+            ...gitProcess,
+            runRaw: (input) =>
               Effect.suspend(() => {
                 runs.push(input.args);
-                return runner.run(input);
+                return gitProcess.runRaw(input);
               }),
           }),
         );
