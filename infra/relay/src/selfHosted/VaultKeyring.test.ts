@@ -392,6 +392,33 @@ describe("first Vault key", () => {
     }).pipe(Effect.provide(layerTestDatabase)),
   );
 
+  it.effect.each(["state SELECT", "public USAGE"] as const)(
+    "reports missing serving grants for %s",
+    (missing) =>
+      Effect.gen(function* () {
+        yield* Database.migrate;
+        const { $client: sql } = yield* RelayDb.RelayDb;
+        yield* sql`CREATE ROLE partial_runtime`;
+        yield* sql`GRANT USAGE ON SCHEMA drizzle TO partial_runtime`;
+        yield* sql`GRANT SELECT ON drizzle.__drizzle_migrations TO partial_runtime`;
+        if (missing === "public USAGE") {
+          yield* sql`REVOKE USAGE ON SCHEMA public FROM PUBLIC`;
+          yield* sql`GRANT SELECT, UPDATE ON ws_vault_state TO partial_runtime`;
+        }
+        const preflight = sql.withTransaction(
+          sql`SET LOCAL ROLE partial_runtime`.pipe(
+            Effect.andThen(VaultKeyring.verify(undefined, undefined, "serve")),
+          ),
+        );
+        expect(yield* Effect.result(preflight)).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            message: "The WS Connect role is missing required PostgreSQL serving grants.",
+          },
+        });
+      }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
   it.effect("refuses an unprovisioned Vault with invalid state or key path", () =>
     Effect.gen(function* () {
       yield* Database.migrate;

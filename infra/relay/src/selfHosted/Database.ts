@@ -84,7 +84,7 @@ const migrationRequired = new DatabasePreflightError({
 const servingRoleError = new DatabasePreflightError({
   message: "Use a restricted PostgreSQL serving role for WS Connect.",
 });
-const servingGrantsError = new DatabasePreflightError({
+export const servingGrantsError = new DatabasePreflightError({
   message: "The WS Connect role is missing required PostgreSQL serving grants.",
 });
 const migrationOwnershipError = new DatabasePreflightError({

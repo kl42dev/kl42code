@@ -1,9 +1,14 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Vault files use a pure Node descriptor boundary shared with escrow.
 import * as NodeCrypto from "node:crypto";
 
+import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as SqlError from "effect/sql/SqlError";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
 import * as VaultAudit from "./VaultAudit.ts";
 import * as VaultState from "./VaultState.ts";
@@ -300,6 +305,29 @@ export const verify = Effect.fn("wsConnect.vaultKeyring.verify")(function* (
       });
       if (!requireMatch(state, canaries, ring)) return yield* mismatch;
       return { status: keyStatus(ring), witness: undefined };
+    }),
+  ).pipe(
+    Effect.catchTags({
+      EffectDrizzleQueryError: Effect.fn("wsConnect.vaultKeyring.mapStartupQueryError")(
+        function* (error) {
+          if (command !== "serve" || !Cause.isCause(error.cause)) return yield* error;
+          const sqlError = Option.getOrUndefined(Cause.findErrorOption(error.cause));
+          if (!SqlError.isSqlError(sqlError)) return yield* error;
+          if (sqlError.reason._tag === "AuthorizationError") {
+            return yield* Database.servingGrantsError;
+          }
+          const cause = sqlError.reason.cause;
+          // PostgreSQL hides unqualified relations when the role lacks schema USAGE.
+          if (Predicate.hasProperty(cause, "code") && cause.code === "42P01") {
+            const { $client: sql } = yield* RelayDb.RelayDb;
+            const [access] = yield* sql<{ allowed: boolean }>`
+              SELECT pg_catalog.has_schema_privilege('public', 'USAGE') AS allowed
+            `.pipe(Effect.orElseSucceed(() => []));
+            if (access?.allowed === false) return yield* Database.servingGrantsError;
+          }
+          return yield* error;
+        },
+      ),
     }),
   );
 });
