@@ -7,9 +7,11 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { expect, it } from "@effect/vitest";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { Command } from "effect/cli";
 
 import {
   BUILD_MIGRATION_HEAD,
@@ -17,6 +19,7 @@ import {
 } from "../persistence/databaseMigrationHead.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import { hostShellWord } from "../cli/invocation.ts";
+import { servicePreflightCommand } from "../cli/servicePreflight.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
 
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
@@ -27,6 +30,32 @@ import {
   servicePreflightLayoutBlocker,
 } from "./servicePreflight.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+
+it.effect("runs the service preflight command with the cleanup flag omitted", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-cli-preflight-", {
+      createStateDir: true,
+    });
+    const path = yield* Path.Path;
+    const output: Array<unknown> = [];
+    yield* Command.runWith(servicePreflightCommand, { version: "test" })([
+      "--database-path",
+      path.join(fixture.stateDir, "statev2.sqlite"),
+      "--launcher-protocol",
+      String(SERVICE_LAUNCHER_PROTOCOL),
+    ]).pipe(
+      Effect.provide(fixture.hostLayer),
+      Effect.provideService(Console.Console, {
+        ...globalThis.console,
+        log: (line) => output.push(line),
+      }),
+    );
+    expect(JSON.parse(String(output[0]))).toMatchObject({
+      status: "ready",
+      launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 // regression: #13239 a stale CLI shadowing the updated one kept "updating" to itself
 it.each([1])("blocks legacy launcher protocol %i with exact recovery steps", (launcherProtocol) => {

@@ -1,31 +1,40 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Exercises the standalone bootstrap in an installed layout.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import { FetchHttpClient, HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { build } from "vite-plus/pack";
 import type { TestContext } from "vite-plus/test";
 
+import packageJson from "../package.json" with { type: "json" };
 import {
   isExternalCliDependency,
   shouldBundleCliDependency,
 } from "../../../scripts/lib/cli-external-packages.ts";
-import { acquireLayoutLocks } from "./auth/SecretStoreLock.ts";
+import { cliUndiciPlugin } from "../../../scripts/lib/cli-undici-plugin.ts";
+import { acquireLayoutLocks, secretStoreLockPath } from "./auth/SecretStoreLock.ts";
 import { runSecretStoreTransition } from "./auth/SecretStoreMigration.ts";
 import {
   acquireIsolatedHomeFixture,
   buildSanitizedChildEnv,
 } from "./auth/secretStoreIsolation.testkit.ts";
+import { pinnedRuntimePaths } from "./cloud/pinnedRuntime.ts";
+import { runStagedServicePreflight } from "./cloud/servicePreflight.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./cloud/serviceProtocol.ts";
 import { makeWsServiceLauncher } from "./cloud/wsServiceLauncher.ts";
+import * as ProcessRunner from "./processRunner.ts";
 import { writeServiceState } from "./serviceLauncher.ts";
 
 const collect = <E>(stream: Stream.Stream<Uint8Array, E>) =>
@@ -359,4 +368,199 @@ export function runCliCommand() {
       assert.isFalse(Buffer.from(packed).includes("ffi-rs"), "packed launcher includes ffi-rs");
       assert.include(output, "parked for maintenance (record_corrupt)");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
+  "starts untouched legacy homes and passes staged preflight with the real packed runtime",
+  (context) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const runner = yield* ProcessRunner.ProcessRunner;
+      const net = yield* NetService.NetService;
+      const buildFixture = yield* acquireIsolatedHomeFixture("t3-packed-legacy-build-");
+      const root = buildFixture.fixtureRoot;
+      yield* requireSeaBuild(context, root, buildFixture.childEnv());
+
+      const assetDir = path.join(root, "asset");
+      const exeDir = path.join(root, "exe");
+      const packOptions = {
+        config: false as const,
+        cwd: path.join(import.meta.dirname, ".."),
+        logLevel: "error" as const,
+        plugins: [cliUndiciPlugin()],
+        alias: { "jsonc-parser": "jsonc-parser/lib/esm/main.js" },
+        outputOptions: { codeSplitting: false },
+        define: {
+          __T3CODE_BUILD_CHANNEL__: '"dev"',
+          __T3CODE_TELEMETRY_CHANNEL__: '"dev"',
+          __T3CODE_PI_DURABLE_MANIFEST_SHA256__: '""',
+          __T3CODE_BUILD_RELAY_URL__: '""',
+          __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: '""',
+          __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: '""',
+          __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: '""',
+          __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: '""',
+          __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: '""',
+        },
+      };
+      yield* Effect.promise(() =>
+        build({
+          ...packOptions,
+          entry: [path.join(import.meta.dirname, "binMain.ts")],
+          outDir: assetDir,
+          deps: {
+            alwaysBundle: shouldBundleCliDependency,
+            neverBundle: isExternalCliDependency,
+            onlyBundle: false,
+          },
+        }),
+      );
+      yield* Effect.promise(() =>
+        build({
+          ...packOptions,
+          entry: [path.join(import.meta.dirname, "bin.ts")],
+          outDir: path.join(root, "bootstrap"),
+          deps: {
+            alwaysBundle: shouldBundleCliDependency,
+            neverBundle: (id) => id === "./binMain.ts" || isExternalCliDependency(id),
+            onlyBundle: false,
+          },
+          exe: {
+            fileName: "t3",
+            outDir: exeDir,
+            seaConfig: {
+              useCodeCache: false,
+              execArgv: ["--require-module"],
+              assets: { "binMain.mjs": path.join(assetDir, "binMain.mjs") },
+            },
+          },
+        }),
+      );
+
+      for (const shape of ["plain", "linked"] as const) {
+        yield* Effect.gen(function* () {
+          const fixture = yield* acquireIsolatedHomeFixture(`t3-packed-legacy-${shape}-`, {
+            createBaseDir: true,
+          });
+          const { baseDir, stateDir, fixtureRoot } = fixture;
+          const physicalStateDir = shape === "plain" ? stateDir : path.join(fixtureRoot, "state");
+          yield* fs.makeDirectory(physicalStateDir);
+          if (shape === "linked") yield* fs.symlink(physicalStateDir, stateDir);
+
+          const version = packageJson.version;
+          const runtime = pinnedRuntimePaths(path, baseDir, version, "darwin");
+          yield* fs.makeDirectory(runtime.versionDir, { recursive: true });
+          yield* fs.copyFile(path.join(exeDir, "t3"), runtime.entryPath);
+          yield* fs.chmod(runtime.entryPath, 0o755);
+          yield* fs.writeFileString(runtime.sentinelPath, version);
+          yield* fs.symlink(
+            path.join(import.meta.dirname, "../node_modules"),
+            path.join(runtime.versionDir, "node_modules"),
+          );
+          yield* Effect.promise(() =>
+            writeServiceState(path.join(baseDir, "runtime", "service-state.json"), {
+              protocol: SERVICE_LAUNCHER_PROTOCOL,
+              activeVersion: version,
+            }),
+          );
+          const launcher = makeWsServiceLauncher({
+            fs,
+            path,
+            platform: "darwin",
+            baseDir,
+            cliVersion: version,
+            runtimeEntryPath: runtime.entryPath,
+          });
+          yield* launcher.install((file, contents) => fs.writeFileString(file, contents));
+
+          // Use a fixture login shell so PATH hydration cannot load a user profile or query launchd.
+          const shell = path.join(fixtureRoot, "fixture-shell");
+          yield* fs.writeFileString(
+            shell,
+            `#!/bin/sh\nprintf '%s\\n' '__T3CODE_ENV_PATH_START__' "$PATH" '__T3CODE_ENV_PATH_END__'\n`,
+            { mode: 0o700 },
+          );
+          const port = yield* net.reserveLoopbackPort();
+          const env = {
+            HOME: fixture.homeDir,
+            T3CODE_HOME: baseDir,
+            XDG_CONFIG_HOME: fixture.xdgConfigHome,
+            XDG_RUNTIME_DIR: fixture.xdgRuntimeDir,
+            TMPDIR: fixture.tmpDir,
+            PATH: fixtureRoot,
+            SHELL: shell,
+            NODE_DISABLE_COMPILE_CACHE: "1",
+            T3CODE_HOST: "127.0.0.1",
+            T3CODE_PORT: String(port),
+            T3CODE_TAILSCALE_SERVE: "false",
+            T3CODE_TELEMETRY_ENABLED: "false",
+          };
+          const preflight = yield* runStagedServicePreflight({
+            runner: { run: (input) => runner.run({ ...input, env, extendEnv: false }) },
+            runtime,
+            targetVersion: version,
+            databasePath: path.join(stateDir, "statev2.sqlite"),
+            stateDir,
+            baseDir,
+            launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+          }).pipe(Effect.result);
+          expect.soft(preflight, `${shape} staged preflight`).toMatchObject({ _tag: "Success" });
+          yield* fs.remove(secretStoreLockPath(physicalStateDir), { force: true });
+
+          const { ready } = yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              const { promise: ready, resolve } = Promise.withResolvers<string>();
+              const watcher = NodeFS.watch(physicalStateDir, (_event, file) => {
+                if (file === "server-runtime.json") resolve("serving");
+              });
+              const child = NodeChildProcess.spawn(
+                launcher.entryPath!,
+                ["__service-launcher", "--base-dir", baseDir],
+                { cwd: fixtureRoot, env, stdio: ["ignore", "ignore", "pipe"] },
+              );
+              let diagnostic = "";
+              child.stderr.on("data", (chunk) => {
+                diagnostic = (diagnostic + String(chunk)).slice(-4096);
+                const parked = /parked for maintenance \(([\w-]+)\)/.exec(diagnostic);
+                if (parked !== null) resolve(parked[1]!);
+              });
+              child.on("error", (error) => resolve(error.name));
+              const closed = new Promise<void>((done) => {
+                child.once("close", (code) => {
+                  resolve(`launcher exited ${code}`);
+                  done();
+                });
+              });
+              return { child, closed, watcher, ready };
+            }),
+            ({ child, closed, watcher }) =>
+              Effect.promise(async () => {
+                watcher.close();
+                if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+                await closed;
+              }),
+          );
+          const observed = yield* Effect.promise(() => ready);
+          expect.soft(observed, `${shape} launcher`).toBe("serving");
+          if (observed === "serving") {
+            const origin = `http://127.0.0.1:${port}`;
+            const state = yield* fs.readFileString(
+              path.join(physicalStateDir, "server-runtime.json"),
+            );
+            expect(JSON.parse(state)).toMatchObject({ origin, serviceManaged: true });
+            const response = yield* HttpClient.get(`${origin}/api/auth/session`);
+            expect(response.status).toBe(200);
+            expect(yield* response.json).toMatchObject({ authenticated: false });
+            expect(yield* fs.exists(secretStoreLockPath(physicalStateDir))).toBe(true);
+          }
+        }).pipe(Effect.scoped);
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(ProcessRunner.layer, NetService.layer, FetchHttpClient.layer).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
 );

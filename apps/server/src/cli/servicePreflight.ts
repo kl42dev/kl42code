@@ -15,7 +15,7 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
   databasePath: Flag.String("database-path"),
   stateDir: Flag.String("state-dir").pipe(Flag.optional),
   launcherProtocol: Flag.Int("launcher-protocol"),
-  allowOwnedCleanup: Flag.Boolean("allow-owned-cleanup"),
+  allowOwnedCleanup: Flag.Boolean("allow-owned-cleanup").pipe(Flag.withDefault(false)),
 }).pipe(
   Command.unlisted,
   Command.withHandler(
