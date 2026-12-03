@@ -37,6 +37,7 @@ import {
   acquireLiveServiceLayout,
   findBlockingServiceUpdateFence,
   physicalServiceDatabaseDirectory,
+  serviceHomePathBlocker,
   serviceLayoutMessage,
 } from "./serviceLayoutAdmission.ts";
 import {
@@ -92,6 +93,8 @@ export function runServicePreflight(input: {
 
   const stateDir = input.stateDir ?? NodePath.dirname(input.databasePath);
   const blocked = (reason: string) => ({ status: "blocked", version, reason }) as const;
+  const pathBlocker = serviceHomePathBlocker(NodePath.dirname(stateDir), stateDir);
+  if (pathBlocker !== undefined) return blocked(serviceLayoutMessage(pathBlocker));
   try {
     const physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
     const stateFence = findBlockingServiceUpdateFence(stateDir, input.updateId);
@@ -116,15 +119,19 @@ export function runServicePreflight(input: {
         : serviceLayoutMessage("database-target-unproved"),
     );
   }
-  const blocker = servicePreflightLayoutBlocker(
-    stateDir,
-    input.allowOwnedCleanup === true && input.updateId === undefined,
-  );
-  if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker));
+  const checkLayout = (directory: string) =>
+    servicePreflightLayoutBlocker(
+      directory,
+      input.allowOwnedCleanup === true && input.updateId === undefined,
+    );
+  if (input.updateId !== undefined) {
+    const blocker = checkLayout(stateDir);
+    if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker));
+  }
 
   const admission =
     input.updateId === undefined
-      ? acquireLiveServiceLayout(stateDir, input.databasePath, undefined, "current")
+      ? acquireLiveServiceLayout(stateDir, input.databasePath, undefined, checkLayout)
       : undefined;
   if (admission?.ok === false) {
     return blocked(layoutRefusal(admission, platform));
@@ -193,7 +200,9 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
       new PinnedRuntimePreflightBlockedError({ version: input.targetVersion, reason });
     const admission = yield* Effect.acquireRelease(
       Effect.sync(() =>
-        acquireLiveServiceLayout(input.stateDir, input.databasePath, undefined, "current"),
+        acquireLiveServiceLayout(input.stateDir, input.databasePath, undefined, (directory) =>
+          servicePreflightLayoutBlocker(directory, input.allowOwnedCleanup === true),
+        ),
       ),
       (admission) =>
         Effect.sync(() => {
@@ -201,8 +210,6 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         }),
     );
     if (!admission.ok) return yield* blocked(layoutRefusal(admission, platform));
-    const blocker = servicePreflightLayoutBlocker(input.stateDir, input.allowOwnedCleanup === true);
-    if (blocker !== undefined) return yield* blocked(serviceLayoutMessage(blocker));
     const stateDir = yield* Effect.try({
       try: () => physicalServiceDatabaseDirectory(input.stateDir, input.databasePath),
       catch: () => blocked(serviceLayoutMessage("database-target-unproved")),

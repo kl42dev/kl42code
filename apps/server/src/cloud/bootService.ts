@@ -20,7 +20,11 @@ import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
 
 import { hostShellWord } from "../cli/invocation.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { acquireLiveServiceLayout, serviceLayoutMessage } from "./serviceLayoutAdmission.ts";
+import {
+  acquireLiveServiceLayout,
+  serviceHomePathBlocker,
+  serviceLayoutMessage,
+} from "./serviceLayoutAdmission.ts";
 import {
   inspectPinnedServiceExecutable,
   inspectServiceExecutable,
@@ -1168,32 +1172,32 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     work: (assertHeld: () => void) => Effect.Effect<A, E, R>,
     launcherBaseDir?: string,
     allowOwnedStart = false,
+    layoutBaseDir = input.baseDir,
   ) =>
     Effect.acquireUseRelease(
-      Effect.sync(() =>
-        acquireLiveServiceLayout(
-          stateDir,
-          databasePath,
+      Effect.sync(() => {
+        const layoutStateDir = path.join(layoutBaseDir, "userdata");
+        return acquireLiveServiceLayout(
+          layoutStateDir,
+          path.join(layoutStateDir, "statev2.sqlite"),
           launcherBaseDir,
-          allowOwnedStart ? "current" : "legacy",
-        ),
-      ),
+          allowOwnedStart
+            ? (directory) => servicePreflightLayoutBlocker(directory, true)
+            : "legacy",
+        );
+      }),
       (admission): Effect.Effect<A, E | BootServiceAdmissionError, R> =>
         admission.ok
-          ? Effect.gen(function* () {
-              const blocker = allowOwnedStart && servicePreflightLayoutBlocker(stateDir, true);
-              if (blocker) return yield* admissionFailure(serviceLayoutMessage(blocker));
-              return yield* work(() => {
-                try {
-                  admission.assertHeld();
-                } catch (cause) {
-                  throw admissionFailure(
-                    cause instanceof ServiceUpdateFenceReadError
-                      ? cause.message
-                      : serviceLayoutMessage("layout-changed"),
-                  );
-                }
-              });
+          ? work(() => {
+              try {
+                admission.assertHeld();
+              } catch (cause) {
+                throw admissionFailure(
+                  cause instanceof ServiceUpdateFenceReadError
+                    ? cause.message
+                    : serviceLayoutMessage("layout-changed"),
+                );
+              }
             })
           : admissionFailure(
               serviceLayoutMessage(
@@ -1788,6 +1792,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       .realPath(input.baseDir)
       .pipe(Effect.orElseSucceed(() => path.resolve(input.baseDir)));
     const preflightRestart = Effect.gen(function* () {
+      const blocker =
+        serviceHomePathBlocker(input.baseDir, stateDir) ??
+        servicePreflightLayoutBlocker(stateDir, true);
+      if (blocker !== undefined) return yield* admissionFailure(serviceLayoutMessage(blocker));
       const selection = yield* fs
         .readFileString(statePath)
         .pipe(
@@ -2200,7 +2208,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         )
           return Effect.void;
         // Start only: `activate` would also enable a unit the user disabled.
-        const start = checkLayout.pipe(
+        const start = withLayout(() => Effect.void, undefined, false, installedBaseDir).pipe(
           Effect.andThen(runSteps(manager.restart)),
           Effect.mapError(failedToRestart),
         );

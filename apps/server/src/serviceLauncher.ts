@@ -35,6 +35,7 @@ import {
   acquireServiceLayout,
   physicalServiceDatabaseDirectory,
   readServiceLayout,
+  serviceHomePathBlocker,
   serviceLayoutMessage,
 } from "./cloud/serviceLayoutAdmission.ts";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
@@ -993,6 +994,8 @@ async function admitServiceDatabase(
     return { ok: false, reason };
   };
   try {
+    const blockage = serviceHomePathBlocker(baseDir, statePath);
+    if (blockage !== undefined) return refuse(blockage);
     for (const directory of directories) {
       const status = readServiceLayout(directory);
       if (status !== "legacy") return refuse("secret-store-maintenance");
@@ -1160,6 +1163,8 @@ export class Launcher {
   }
 
   async run(): Promise<void> {
+    const blocker = serviceHomePathBlocker(this.#baseDir);
+    if (blocker !== undefined) throw new Error(serviceLayoutMessage(blocker));
     const onSigterm = () => void this.stop("SIGTERM");
     const onSigint = () => void this.stop("SIGINT");
     process.once("SIGTERM", onSigterm);
@@ -1753,6 +1758,11 @@ export class Launcher {
 
   async #recover(): Promise<void> {
     if (this.#stopRequested) return;
+    const blocker = serviceHomePathBlocker(this.#baseDir, NodePath.join(this.#baseDir, "userdata"));
+    if (blocker !== undefined) {
+      await this.#parkForMaintenance(blocker);
+      return;
+    }
     await NodeFSP.rm(stopMarkerPath(this.#baseDir), { force: true }).catch(() => undefined);
     await this.#claimServing();
     const update = this.#state.update;
@@ -1767,6 +1777,8 @@ export class Launcher {
     baseDir: string,
     options: { readonly acceptUnprovedSnapshot?: boolean } = {},
   ): Promise<"abandoned" | "none"> {
+    const blocker = serviceHomePathBlocker(baseDir, NodePath.join(baseDir, "userdata"));
+    if (blocker !== undefined) throw new Error(serviceLayoutMessage(blocker));
     const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     const acceptUnprovedSnapshot = options.acceptUnprovedSnapshot ?? false;
     const noPending = () => {
@@ -2183,6 +2195,8 @@ export class Launcher {
         if (!sameServiceSelection(selected, this.#state)) return decide({ selection: "changed" });
         const stateDir = NodePath.join(this.#baseDir, "userdata");
         const databasePath = NodePath.join(stateDir, "statev2.sqlite");
+        const pathBlocker = serviceHomePathBlocker(this.#baseDir, stateDir);
+        if (pathBlocker !== undefined) return blocked(pathBlocker);
         const plan = decide({ layout: readServiceLayout(stateDir) });
         if (plan.action !== "probe") return plan;
         if (plan.storeVersion === 1) {
@@ -2193,7 +2207,7 @@ export class Launcher {
             return blocked("service_update_pending");
           }
         }
-        const lease = acquireLiveServiceLayout(stateDir, databasePath, undefined, "current");
+        const lease = acquireLiveServiceLayout(stateDir, databasePath, undefined, "launcher");
         if (!lease.ok) return blocked(lease.reason, "path" in lease ? lease.path : undefined);
         try {
           const layout = lease.version === 1 ? "legacy" : "unproved";
@@ -2740,8 +2754,16 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
   if (baseDir === undefined || baseDir.trim() === "") {
     throw new Error("T3CODE_HOME is required by the T3 Code service launcher.");
   }
+  const blocker = serviceHomePathBlocker(baseDir);
+  if (blocker !== undefined) throw new Error(serviceLayoutMessage(blocker));
+  const stateDir = NodePath.join(baseDir, "userdata");
+  const canWriteLogs =
+    serviceHomePathBlocker(baseDir, stateDir) === undefined &&
+    readServiceLayout(stateDir) === "legacy";
   const output =
-    options.logFile === undefined ? undefined : NodeFS.openSync(options.logFile, "a", 0o600);
+    options.logFile === undefined || !canWriteLogs
+      ? undefined
+      : NodeFS.openSync(options.logFile, "a", 0o600);
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const windows = process.platform === "win32";
   let logTimer: NodeJS.Timeout | undefined;
@@ -2757,7 +2779,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
       ...(options.serviceUnit === undefined ? {} : { [SERVICE_UNIT_ENV]: options.serviceUnit }),
     };
     const serviceUnit = await serviceUnitFromEnvironment(managerEnvironment);
-    const logPath = await serviceLogPath(options, serviceUnit);
+    const logPath = canWriteLogs ? await serviceLogPath(options, serviceUnit) : undefined;
     if (logPath !== undefined) {
       await boundServiceLog(logPath);
       logTimer = setInterval(

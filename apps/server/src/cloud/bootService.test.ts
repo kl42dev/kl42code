@@ -710,6 +710,44 @@ process.exit(child.status ?? 1);
       }
     }),
   );
+  it.effect.each(["restore journal", "invalid marker", "linked state", "linked base"] as const)(
+    "refuses restart before locking a home with a %s",
+    (blocker) =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir, home, commands } = yield* makeHarness();
+        const path = yield* Path.Path;
+        yield* service.install();
+        const stateDir = path.join(baseDir, "userdata");
+        const lock = path.join(stateDir, "secret-store.lock");
+        if (yield* fs.exists(lock)) yield* fs.rename(lock, path.join(baseDir, "fixture-lock"));
+        if (blocker === "linked base") {
+          const target = path.join(home, "fixture-target");
+          yield* fs.rename(baseDir, target);
+          yield* fs.symlink(target, baseDir);
+        } else if (blocker === "linked state") {
+          const target = path.join(baseDir, "fixture-target");
+          yield* fs.rename(stateDir, target);
+          yield* fs.symlink(target, stateDir);
+        } else {
+          const marker =
+            blocker === "restore journal"
+              ? "environment-restore-journal.json"
+              : "secret-store-layout.json";
+          yield* fs.writeFileString(path.join(stateDir, marker), "invalid image", { mode: 0o600 });
+        }
+        const before = yield* fs.readDirectory(stateDir);
+        commands.length = 0;
+        const restart = yield* service.restart.pipe(Effect.exit);
+        expect.soft(restart._tag).toBe("Failure");
+        expect(
+          commands.filter((command) =>
+            /^systemd-run |^systemctl --user (stop|restart)/.test(command),
+          ),
+        ).toEqual([]);
+        expect(yield* fs.readDirectory(stateDir)).toEqual(before);
+      }),
+  );
+
   it.effect.each(["install", "restart"] as const)(
     "releases the layout at stop and selection at preflight during %s",
     (operation) =>

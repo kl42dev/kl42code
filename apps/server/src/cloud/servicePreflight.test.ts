@@ -20,7 +20,12 @@ import { hostShellWord } from "../cli/invocation.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
 
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
-import { runServicePreflight, runStagedServicePreflight } from "./servicePreflight.ts";
+import { acquireServiceLayout } from "./serviceLayoutAdmission.ts";
+import {
+  runServicePreflight,
+  runStagedServicePreflight,
+  servicePreflightLayoutBlocker,
+} from "./servicePreflight.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 
 // regression: #13239 a stale CLI shadowing the updated one kept "updating" to itself
@@ -109,6 +114,57 @@ it.live("answers both static queries from the real entry without opening the con
 );
 
 it.layer(NodeServices.layer)("service preflight database", (it) => {
+  it.effect.each(["restore journal", "invalid marker", "linked base", "linked state"] as const)(
+    "refuses to lock a home with a %s in service preflight",
+    (blocker) =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-preflight-no-lock-");
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const { baseDir, stateDir, fixtureRoot } = fixture;
+        const target = path.join(fixtureRoot, "link-target");
+        if (blocker === "linked base") {
+          yield* fs.makeDirectory(path.join(target, "userdata"), { recursive: true });
+          yield* fs.symlink(target, baseDir);
+        } else if (blocker === "linked state") {
+          yield* fs.makeDirectory(target);
+          yield* fs.makeDirectory(baseDir);
+          yield* fs.symlink(target, stateDir);
+        } else {
+          yield* fs.makeDirectory(stateDir, { recursive: true });
+          const marker =
+            blocker === "restore journal"
+              ? "environment-restore-journal.json"
+              : "secret-store-layout.json";
+          yield* fs.writeFileString(path.join(stateDir, marker), "invalid image", { mode: 0o600 });
+        }
+        const input = {
+          stateDir,
+          databasePath: path.join(stateDir, "statev2.sqlite"),
+          launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+        };
+        const before = yield* fs.readDirectory(stateDir);
+        expect.soft(runServicePreflight({ ...input, platform }).status).toBe("blocked");
+        expect.soft(yield* fs.readDirectory(stateDir)).toEqual(before);
+
+        const staged = yield* runStagedServicePreflight({
+          ...input,
+          targetVersion: "1.2.3",
+          runtime: pinnedRuntimePaths(path, baseDir, "1.2.3", platform),
+          runner: { run: () => Effect.die("staged runtime started on a blocked home") },
+        }).pipe(Effect.flip);
+        expect.soft(staged._tag).toBe("PinnedRuntimePreflightBlockedError");
+        expect.soft(yield* fs.readDirectory(stateDir)).toEqual(before);
+        const lease = acquireServiceLayout(stateDir, [stateDir], "shared", (directory) =>
+          servicePreflightLayoutBlocker(directory, false),
+        );
+        if (lease.ok) lease.release();
+        expect.soft(lease.ok).toBe(false);
+        expect(yield* fs.readDirectory(stateDir)).toEqual(before);
+      }),
+  );
+
   it.effect.each([
     ["unreadable", "direct"],
     ["unreadable", "staged"],

@@ -2037,15 +2037,13 @@ if (context.update?.status === "pending") {
         const databasePath = path.join(root, "userdata", "state.sqlite");
         const databaseFile =
           kind === "file" ? databasePath : path.join(root, "data", "original.sqlite");
-        const linkTarget = kind === "dangling symlink" ? "../original.sqlite" : databaseFile;
+        const linkTarget =
+          kind === "dangling symlink"
+            ? path.relative(path.dirname(databasePath), databaseFile)
+            : databaseFile;
         const original = "database before migration";
         yield* fs.makeDirectory(path.dirname(databaseFile), { recursive: true });
-        if (kind === "dangling symlink") {
-          yield* fs.makeDirectory(path.join(root, "data", "sub"));
-          yield* fs.symlink(path.join(root, "data", "sub"), path.dirname(databasePath));
-        } else {
-          yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
-        }
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
         yield* fs.writeFileString(databaseFile, original);
         if (kind !== "file") yield* fs.symlink(linkTarget, databasePath);
         const encodedDatabasePath = JSON.stringify(databasePath);
@@ -3510,6 +3508,77 @@ setInterval(() => {}, 1_000);
 });
 
 it.layer(NodeServices.layer)("managed secret-store admission", (it) => {
+  it.effect.each([
+    ["environment-restore-journal.json", "restore_journal"],
+    ["secret-store-layout.json", "invalid_journal"],
+    ["linked state", "unsafe_layout"],
+    ["linked base", "unsafe_home"],
+  ] as const)("refuses %s without writing to the state directory", ([blocker, reason]) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-no-layout-lock-", {
+        createStateDir: true,
+      });
+      const { baseDir, stateDir, fixtureRoot } = fixture;
+      const environment = fixture.childEnv();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.0.0" };
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(baseDir, "runtime", "versions", state.activeVersion),
+        `process.send({ type: "secret-store-maintenance", reason: ${JSON.stringify(reason)} }, () => process.exit(79));`,
+        "",
+        [1, 2],
+      );
+      yield* Effect.promise(() =>
+        writeServiceState(path.join(baseDir, "runtime", "service-state.json"), state),
+      );
+      const target = path.join(fixtureRoot, "link-target");
+      if (blocker === "linked state" || blocker === "linked base") {
+        const linked = blocker === "linked state" ? stateDir : baseDir;
+        yield* fs.rename(linked, target);
+        yield* fs.symlink(target, linked);
+      } else {
+        yield* fs.writeFileString(path.join(stateDir, blocker), "invalid image", { mode: 0o600 });
+      }
+      const directory = blocker === "linked base" ? target : stateDir;
+      const before = yield* fs.readDirectory(directory, { recursive: true });
+      const parked = Promise.withResolvers<string>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+            const line = String(chunk);
+            if (line.includes("Parking without changing the database")) parked.resolve(line);
+            return true;
+          }),
+        ),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      );
+      const childCount = spawnedChildren.length;
+      const launcher = new Launcher(baseDir, state, { environment });
+      let completed = false;
+      const running = launcher
+        .run()
+        .catch((cause: unknown) => String(cause))
+        .finally(() => {
+          completed = true;
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          if (!completed) await launcher.stop("SIGTERM");
+          await running;
+        }),
+      );
+      const response = yield* Effect.promise(() => Promise.race([parked.promise, running]));
+      expect.soft(response).toContain(reason);
+      expect.soft(yield* fs.readDirectory(directory, { recursive: true })).toEqual(before);
+      expect(spawnedChildren.length - childCount).toBe(
+        blocker === "secret-store-layout.json" ? 1 : 0,
+      );
+    }),
+  );
+
   it.effect.each([
     ["sealed with an interrupted rollback", "upgrade", undefined, "rollback"],
     ["accepted before publishing a fence", "upgrade", undefined, "accepted"],

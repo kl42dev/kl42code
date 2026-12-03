@@ -40,13 +40,46 @@ export function readServiceLayout(stateDir: string) {
   return quick === "legacy" || quick === "absent" ? "legacy" : "unproved";
 }
 
-type ServiceLayoutUse = "legacy" | "current";
+type ServiceLayoutUse = "legacy" | "launcher" | ((stateDir: string) => string | undefined);
 
-function serviceLayoutVersion(stateDir: string, directories: ReadonlyArray<string>) {
-  return readServiceLayout(stateDir) === "legacy" &&
-    directories.every((directory) => readServiceLayout(directory) === "legacy")
-    ? 1
-    : 2;
+function missingOrPlainDirectory(path: string) {
+  try {
+    const entry = NodeFS.lstatSync(path, { throwIfNoEntry: false });
+    return entry === undefined || entry.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function serviceHomePathBlocker(baseDir: string, stateDir?: string) {
+  if (!missingOrPlainDirectory(baseDir)) return "unsafe_home";
+  if (stateDir !== undefined && !missingOrPlainDirectory(stateDir)) return "unsafe_layout";
+}
+
+function inspectServiceLayout(
+  stateDir: string,
+  directories: ReadonlyArray<string>,
+  use: ServiceLayoutUse,
+):
+  | { readonly ok: true; readonly version: 1 | 2 }
+  | { readonly ok: false; readonly reason: string } {
+  let version: 1 | 2 = 1;
+  for (const directory of new Set([stateDir, ...directories])) {
+    const blockage = serviceHomePathBlocker(NodePath.dirname(directory), directory);
+    if (blockage !== undefined) return { ok: false, reason: blockage };
+    const quick = probeUntouchedSecretStore(directory);
+    if (quick === "restore_journal" || quick === "unsafe_layout") {
+      return { ok: false, reason: quick };
+    }
+    if (quick !== undefined) continue;
+    if (use === "legacy") return { ok: false, reason: "secret-store-maintenance" };
+    if (typeof use === "function") {
+      const reason = use(directory);
+      if (reason !== undefined) return { ok: false, reason };
+    }
+    version = 2;
+  }
+  return { ok: true, version };
 }
 
 export function acquireServiceLayout(
@@ -55,27 +88,35 @@ export function acquireServiceLayout(
   mode: "shared" | "exclusive",
   use: ServiceLayoutUse = "legacy",
 ) {
-  if (use === "legacy" && serviceLayoutVersion(stateDir, directories) !== 1)
-    return { ok: false, reason: "secret-store-maintenance" } as const;
+  const initial = inspectServiceLayout(stateDir, directories, use);
+  if (!initial.ok) return initial;
+  const assertLayout = () => {
+    const current = inspectServiceLayout(stateDir, directories, use);
+    if (!current.ok || current.version !== initial.version) {
+      throw new Error("The secret-store layout changed during service admission.");
+    }
+  };
+  // The packed launcher leaves touched homes to the capable runtime's startup admission.
+  if (directories.length === 0 || (use === "launcher" && initial.version === 2)) {
+    return { ...initial, assertHeld: assertLayout, release: () => undefined };
+  }
   try {
     const lease = acquireLayoutLocks(stateDir, directories, {
       mode,
       busyTimeoutMs: 0,
       createIfMissing: true,
     });
-    const version = serviceLayoutVersion(stateDir, lease.directories);
-    if (use === "legacy" && version !== 1) {
+    try {
+      assertLayout();
+    } catch (cause) {
       lease.release();
-      return { ok: false, reason: "secret-store-maintenance" } as const;
+      throw cause;
     }
     return {
-      ok: true,
-      version,
+      ...initial,
       assertHeld: () => {
         lease.assertHeld();
-        if (serviceLayoutVersion(stateDir, lease.directories) !== version) {
-          throw new Error("The secret-store layout changed during service admission.");
-        }
+        assertLayout();
       },
       release: lease.release,
     } as const;
@@ -127,6 +168,8 @@ export function acquireLiveServiceLayout(
     }
   };
   try {
+    const blockage = serviceHomePathBlocker(NodePath.dirname(stateDir), stateDir);
+    if (blockage !== undefined) return { ok: false, reason: blockage } as const;
     const fence = findBlockingServiceUpdateFence(stateDir, undefined, launcherBaseDir);
     if (fence !== undefined) {
       return {
@@ -138,24 +181,22 @@ export function acquireLiveServiceLayout(
     const resolved = resolveStateDirectory(stateDir);
     const databaseDirectory = resolveDatabaseDirectory();
     if (resolved.status === "absent" && databaseDirectory === undefined) {
-      const version = serviceLayoutVersion(stateDir, []);
-      if (version === 2 && use === "legacy")
-        return { ok: false, reason: "secret-store-maintenance" } as const;
+      const layout = acquireServiceLayout(stateDir, [], "shared", use);
+      if (!layout.ok) return layout;
       return {
-        ok: true,
-        version,
+        ...layout,
         assertHeld: () => {
           if (
             resolveStateDirectory(stateDir).status !== "absent" ||
-            serviceLayoutVersion(stateDir, []) !== version
+            resolveDatabaseDirectory() !== undefined
           ) {
             throw new Error(
               "The T3 state directory or secret-store layout changed during preflight.",
             );
           }
+          layout.assertHeld();
           assertFenceAbsent();
         },
-        release: () => undefined,
       } as const;
     }
     if (resolved.status !== "directory") {
@@ -175,7 +216,12 @@ export function acquireLiveServiceLayout(
       assertHeld: () => {
         layout.assertHeld();
         assertFenceAbsent();
-        if ((resolveDatabaseDirectory() ?? canonical) !== physical) {
+        const current = resolveStateDirectory(stateDir);
+        if (
+          current.status !== "directory" ||
+          current.canonicalStateDir !== canonical ||
+          (resolveDatabaseDirectory() ?? canonical) !== physical
+        ) {
           throw new Error("The physical database directory changed.");
         }
       },
