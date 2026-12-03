@@ -459,11 +459,13 @@ function makePublishArchiveStep(
 }
 
 function makeDiscardQuarantineStep(
-  deps: Pick<CopyStepDependencies, "targets" | "worker" | "journal">,
+  deps: CopyStepDependencies,
   input: {
+    readonly environmentId: EnvironmentId;
     readonly witness: SkillCheckoutWitness;
     readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
     readonly leaf: string;
+    readonly git: CopyInstallGitPlan;
     readonly beforeTree: CopyObservedTree;
     readonly quarantineOrdinal: number;
     readonly stagedArchive: Journal.SkillOperationStagedArchive;
@@ -484,6 +486,31 @@ function makeDiscardQuarantineStep(
       const freshProof = freshProofResult.success;
       if (!hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)) {
         return { kind: "conflict" as const, reason: "alternate-parent" };
+      }
+
+      // R-86 / R-69: verify the owned-Git exclude block for the concrete quarantine slot
+      // at discard time rather than assuming an earlier ordinal's proof still holds.
+      if (input.git.kind === "owned") {
+        if (freshProof.git.kind !== "owned") {
+          return { kind: "conflict" as const, reason: "wrong-checkout" };
+        }
+        const quarantineSlot = slotPathForOp("quarantine", opId);
+        const inspected = yield* deps.excludes
+          .inspect({
+            target: freshProof,
+            environmentId: input.environmentId,
+            verifyPaths: [quarantineSlot],
+          })
+          .pipe(Effect.mapError((error) => toExecutorError("invalid-plan", error)));
+        if (
+          inspected.status !== "ok" ||
+          !inspected.blockPresent ||
+          !inspected.hasReservedSlotRules ||
+          inspected.blockDigest !== input.git.expectedBlockDigest ||
+          inspected.verification?.status !== "effective"
+        ) {
+          return { kind: "conflict" as const, reason: "git-exclude-changed" };
+        }
       }
 
       // R-85: resolve and verify the operation's own adopted archive off-loop immediately before
@@ -641,9 +668,11 @@ export function buildCopyUpdateSteps(
     }
     built.push(
       makeDiscardQuarantineStep(deps, {
+        environmentId: input.environmentId,
         witness: input.witness,
         targetIdentity: input.targetIdentity,
         leaf: input.leaf,
+        git: input.git,
         beforeTree: input.beforeTree,
         quarantineOrdinal,
         stagedArchive: input.stagedArchive,
@@ -701,9 +730,11 @@ export function buildCopyRemoveSteps(
     }
     built.push(
       makeDiscardQuarantineStep(deps, {
+        environmentId: input.environmentId,
         witness: input.witness,
         targetIdentity: input.targetIdentity,
         leaf: input.leaf,
+        git: input.git,
         beforeTree: input.beforeTree,
         quarantineOrdinal,
         stagedArchive: input.stagedArchive,
@@ -777,9 +808,11 @@ export function buildCopyUndoUpdateSteps(
     }
     built.push(
       makeDiscardQuarantineStep(deps, {
+        environmentId: input.environmentId,
         witness: input.witness,
         targetIdentity: input.targetIdentity,
         leaf: input.leaf,
+        git: input.git,
         beforeTree: input.beforeTree,
         quarantineOrdinal,
         stagedArchive: input.stagedArchive,

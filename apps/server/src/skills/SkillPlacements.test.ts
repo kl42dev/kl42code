@@ -6890,4 +6890,237 @@ await runSkillMutationWorker({
         }),
       ),
   );
+
+  it.live(
+    "enforces fresh-proof owned-Git exclude verification immediately before discard and preserves quarantine as repair-required on exclude drift across remove, update, undo-install, and undo-update (R-86)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const modes = ["remove", "update", "undo-install", "undo-update"] as const;
+
+          for (const mode of modes) {
+            const fx = yield* createFixture();
+            let placementId!: SkillPlacementId;
+            let installOpId!: SkillOperationId;
+            let updateOpId!: SkillOperationId;
+            let refV2!: Awaited<ReturnType<typeof fx.importPackage>> extends Effect.Effect<
+              infer R,
+              any,
+              any
+            >
+              ? R
+              : never;
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const store = yield* SkillPlacementStore;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+
+              const refV1 = yield* fx.importPackage(library, {
+                packageId: `ws-r86-${mode}`,
+                componentId: "r86",
+                skillMd: "---\nname: r86\ndescription: R86 v1\n---\nV1\n",
+              });
+              refV2 = yield* fx.importPackage(library, {
+                packageId: `ws-r86-${mode}`,
+                componentId: "r86",
+                skillMd: "---\nname: r86\ndescription: R86 v2\n---\nV2\n",
+              });
+              const p1 = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "R86Skill",
+                ref: refV1,
+              });
+              assert.strictEqual(p1.status, "ready", mode);
+              if (p1.status !== "ready") return;
+              const installed = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p1.reviewId,
+                requestId: SkillOperationRequestId.make(`r86-inst-${mode}`),
+              });
+              installOpId = installed.operation.opId;
+              placementId = (yield* store.listPlacementsByProject(PROJECT_1))[0]!.placement
+                .placementId;
+
+              if (mode === "undo-update") {
+                const p2 = yield* placements.previewCopyUpdate({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  placementId,
+                  ref: refV2,
+                });
+                assert.strictEqual(p2.status, "ready", mode);
+                if (p2.status !== "ready") return;
+                const updated = yield* placements.applyCopyUpdate({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: p2.reviewId,
+                  requestId: SkillOperationRequestId.make(`r86-upd-src-${mode}`),
+                });
+                updateOpId = updated.operation.opId;
+              }
+            }).pipe(Effect.provide(fx.defaultLayer));
+
+            const leafDir = fx.path.join(fx.repo, ".agents", "skills", "R86Skill");
+            const editMarker = `r86-local-edit-${mode}\n`;
+            const hasLocalEdit = mode === "remove" || mode === "update";
+            if (hasLocalEdit) {
+              NodeFS.writeFileSync(fx.path.join(leafDir, "local-note.txt"), editMarker);
+            }
+            const expectedSkillMd = NodeFS.readFileSync(fx.path.join(leafDir, "SKILL.md"), "utf8");
+            // Tamper right before discard: ordinal 0 for 2-step remove/undo-install, ordinal 1 for 3-step update/undo-update.
+            const triggerOrdinal = mode === "remove" || mode === "undo-install" ? 0 : 1;
+            const excludePath = fx.path.join(fx.repo, ".git", "info", "exclude");
+
+            let targetOpId: SkillOperationId | null = null;
+            let excludeTampered = false;
+            let discardDispatches = 0;
+
+            const faultLayer = fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) => {
+                  if (job.op === "discard") {
+                    discardDispatches += 1;
+                  }
+                  return real.dispatch(job);
+                },
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                reserve: (...args) =>
+                  Effect.tap(real.reserve(...args), (res) =>
+                    Effect.sync(() => {
+                      targetOpId = res.operation.opId;
+                    }),
+                  ),
+                markStepDone: (opId, ordinal, receipt) =>
+                  Effect.tap(real.markStepDone(opId, ordinal, receipt), () =>
+                    Effect.sync(() => {
+                      if (
+                        !excludeTampered &&
+                        targetOpId !== null &&
+                        opId === targetOpId &&
+                        ordinal === triggerOrdinal
+                      ) {
+                        excludeTampered = true;
+                        NodeFS.writeFileSync(excludePath, "# drifted exclude rules\n");
+                      }
+                    }),
+                  ),
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const store = yield* SkillPlacementStore;
+              const journal = yield* Journal.SkillOperationJournal;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+
+              const rowBefore = Option.getOrThrow(yield* store.findPlacementById(placementId));
+              let applyResult!: Executor.SkillOperationExecuteResult;
+
+              if (mode === "remove") {
+                const preview = yield* placements.previewCopyRemove({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  placementId,
+                  overwriteEdited: true,
+                });
+                assert.strictEqual(preview.status, "ready", mode);
+                if (preview.status !== "ready") return;
+                assert.deepStrictEqual(
+                  preview.steps,
+                  ["quarantine-copy", "discard-quarantine"],
+                  mode,
+                );
+                applyResult = yield* placements.applyCopyRemove({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: preview.reviewId,
+                  requestId: SkillOperationRequestId.make("r86-apply-remove"),
+                });
+              } else if (mode === "update") {
+                const preview = yield* placements.previewCopyUpdate({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  placementId,
+                  ref: refV2,
+                  overwriteEdited: true,
+                });
+                assert.strictEqual(preview.status, "ready", mode);
+                if (preview.status !== "ready") return;
+                assert.deepStrictEqual(
+                  preview.steps,
+                  ["quarantine-copy", "publish-copy", "discard-quarantine"],
+                  mode,
+                );
+                applyResult = yield* placements.applyCopyUpdate({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: preview.reviewId,
+                  requestId: SkillOperationRequestId.make("r86-apply-update"),
+                });
+              } else {
+                const sourceOpId = mode === "undo-install" ? installOpId : updateOpId;
+                const preview = yield* placements.previewCopyUndo({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  opId: sourceOpId,
+                });
+                assert.strictEqual(preview.status, "ready", mode);
+                if (preview.status !== "ready") return;
+                applyResult = yield* placements.applyCopyUndo({
+                  session: SESSION,
+                  environmentId: ENV_ID,
+                  reviewId: preview.reviewId,
+                  requestId: SkillOperationRequestId.make(`r86-apply-${mode}`),
+                });
+              }
+
+              assert.isTrue(excludeTampered, mode);
+              assert.strictEqual(discardDispatches, 0, mode);
+              assert.strictEqual(applyResult.operation.status, "repair-required", mode);
+
+              const quarantineDir = fx.path.join(
+                fx.repo,
+                `.t3-skill-quarantine-${applyResult.operation.opId}`,
+              );
+              assert.isTrue(NodeFS.existsSync(quarantineDir), mode);
+              assert.strictEqual(
+                NodeFS.readFileSync(fx.path.join(quarantineDir, "SKILL.md"), "utf8"),
+                expectedSkillMd,
+                mode,
+              );
+              if (hasLocalEdit) {
+                assert.strictEqual(
+                  NodeFS.readFileSync(fx.path.join(quarantineDir, "local-note.txt"), "utf8"),
+                  editMarker,
+                  mode,
+                );
+              }
+
+              const rowAfter = Option.getOrThrow(yield* store.findPlacementById(placementId));
+              assert.strictEqual(
+                rowAfter.placement.rowVersion,
+                rowBefore.placement.rowVersion,
+                mode,
+              );
+              if (mode === "undo-install" || mode === "undo-update") {
+                const sourceOpId = mode === "undo-install" ? installOpId : updateOpId;
+                const sourceRow = yield* journal.findById(sourceOpId, { includePaths: false });
+                assert.isNull(sourceRow?.undoneByOpId ?? null, mode);
+              }
+            }).pipe(Effect.provide(faultLayer));
+          }
+        }),
+      ),
+  );
 });
