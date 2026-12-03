@@ -3508,6 +3508,148 @@ setInterval(() => {}, 1_000);
 });
 
 it.layer(NodeServices.layer)("managed secret-store admission", (it) => {
+  it.effect.each([
+    ["explicit log", "sealed", undefined],
+    ["manager log", "sealed", undefined],
+    ["explicit log", "child refusal", "record_corrupt"],
+    ["manager log", "child refusal", "record_corrupt"],
+    ["explicit log", "linked state", "restore_journal"],
+    ["explicit log", "legacy preflight refusal", "active-preflight-blocked"],
+  ] as const)("handles the %s on a %s home", ([logging, image, refusal]) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-logs-", {
+        createStateDir: true,
+      });
+      const { baseDir, stateDir, fixtureRoot, homeDir } = fixture;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const version = "1.0.0";
+      if (image === "sealed" || image === "child refusal") {
+        yield* Effect.promise(async () => {
+          const lease = acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          try {
+            await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+          } finally {
+            lease.release();
+          }
+        });
+      }
+      const physicalStateDir =
+        image === "linked state" ? path.join(fixtureRoot, "state") : stateDir;
+      if (image === "linked state") {
+        yield* fs.rename(stateDir, physicalStateDir);
+        yield* fs.symlink(physicalStateDir, stateDir);
+        yield* fs.writeFileString(path.join(stateDir, "environment-restore-journal.json"), "{}");
+      }
+      const logPath = path.join(stateDir, "logs", "boot-service.log");
+      yield* fs.makeDirectory(path.dirname(logPath));
+      const size = 11 * 1024 * 1024;
+      const unitName = "fixture.plist";
+      if (logging === "manager log") {
+        yield* writeSparseFile(logPath, size);
+        const unit = path.join(homeDir, "Library", "LaunchAgents", unitName);
+        yield* fs.makeDirectory(path.dirname(unit), { recursive: true });
+        yield* fs.writeFileString(
+          unit,
+          renderBootServicePlist(
+            { ...unitPlan(baseDir, version), logPath },
+            {
+              homeDir,
+              environmentPath: "",
+            },
+          ),
+        );
+      }
+
+      const readyPath = path.join(stateDir, "server-runtime.json");
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(baseDir, "runtime", "versions", version),
+        refusal === undefined
+          ? `const fs = require("node:fs");
+const ready = ${JSON.stringify(readyPath)};
+fs.writeFileSync(ready + ".next", JSON.stringify({ version: 1, pid: process.pid, serviceManaged: true }));
+fs.renameSync(ready + ".next", ready);
+process.stdout.write("serving fixture\\n", () => process.disconnect());`
+          : `process.stdout.write("refused fixture\\n");
+process.send({ type: "secret-store-maintenance", reason: ${JSON.stringify(refusal)} }, () => process.exit(79));`,
+        image === "legacy preflight refusal" ? "process.exit(1);" : "",
+        [1, 2],
+      );
+      yield* Effect.promise(() =>
+        writeServiceState(path.join(baseDir, "runtime", "service-state.json"), {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: version,
+        }),
+      );
+      const { outcome } = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const { promise: outcome, resolve } = Promise.withResolvers<string>();
+          const runtimeDir = path.join(baseDir, "runtime");
+          const watcher = NodeFS.watch(runtimeDir, (_event, file) => {
+            if (file === ".service-maintenance-parked") {
+              resolve(NodeFS.readFileSync(path.join(runtimeDir, file), "utf8"));
+            }
+          });
+          const child = NodeChildProcess.spawn(
+            process.execPath,
+            [
+              path.join(import.meta.dirname, "bin.ts"),
+              "__service-launcher",
+              "--base-dir",
+              baseDir,
+              ...(logging === "explicit log"
+                ? ["--log-file", logPath]
+                : ["--service-unit", unitName]),
+            ],
+            { env: fixture.childEnv(), stdio: ["ignore", "ignore", "pipe"] },
+          );
+          let diagnostics = "";
+          child.stderr.on("data", (chunk) => {
+            diagnostics += String(chunk);
+            if (diagnostics.includes("Parking without changing the database")) resolve(diagnostics);
+          });
+          child.on("error", (error) => resolve(error.message));
+          const closed = new Promise<void>((done) => {
+            child.once("close", () => {
+              resolve(diagnostics);
+              done();
+            });
+          });
+          return { child, closed, outcome, watcher };
+        }),
+        ({ child, closed, watcher }) =>
+          Effect.promise(async () => {
+            watcher.close();
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+            await closed;
+          }),
+      );
+      const diagnostics = yield* Effect.promise(() => outcome);
+      const files = yield* fs.readDirectory(path.join(physicalStateDir, "logs"));
+      if (refusal !== undefined) {
+        expect.soft(files).toEqual(logging === "manager log" ? ["boot-service.log"] : []);
+        if (logging === "manager log") expect(Number((yield* fs.stat(logPath)).size)).toBe(size);
+        expect(diagnostics).toContain(refusal);
+      } else {
+        expect(diagnostics).toContain("Active child exited unexpectedly (0)");
+        if (logging === "manager log") {
+          expect(files.toSorted()).toEqual(["boot-service.log", "boot-service.log.1"]);
+          expect(Number((yield* fs.stat(`${logPath}.1`)).size)).toBe(size);
+          expect(Number((yield* fs.stat(logPath)).size)).toBeLessThan(size);
+        } else {
+          expect(files).toEqual(["boot-service.log"]);
+          expect(yield* fs.readFileString(logPath)).toContain("serving fixture");
+        }
+      }
+    }),
+  );
+
   it.effect("starts an untouched legacy home through linked userdata", () =>
     Effect.gen(function* () {
       const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-legacy-alias-", {

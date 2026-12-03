@@ -377,6 +377,111 @@ async function serviceLogPath(
   return contents === undefined ? undefined : serviceUnitLogPathOf(contents);
 }
 
+function serviceLogs(logPath: string, redirect: boolean) {
+  let starting: Promise<void> | undefined;
+  let rotation: NodeJS.Timeout | undefined;
+  let output: NodeFS.WriteStream | undefined;
+  const pending: Array<Buffer> = [];
+  let pendingBytes = 0;
+  return {
+    redirect,
+    start: () =>
+      (starting ??= (async () => {
+        await boundServiceLog(logPath);
+        if (redirect) {
+          output = NodeFS.createWriteStream(logPath, { flags: "a", mode: 0o600 });
+          output.on("error", () => undefined);
+          for (const chunk of pending) output.write(chunk);
+          pending.length = 0;
+        }
+        rotation = setInterval(() => void boundServiceLog(logPath), SERVICE_LOG_CHECK_INTERVAL_MS);
+        rotation.unref();
+      })()),
+    write: (chunk: Buffer): boolean => {
+      if (!redirect) return false;
+      if (output !== undefined) {
+        if (output.writableLength + chunk.length <= MAX_PENDING_OUTPUT_BYTES) output.write(chunk);
+        return true;
+      }
+      if (pendingBytes + chunk.length <= MAX_PENDING_OUTPUT_BYTES) {
+        pending.push(chunk);
+        pendingBytes += chunk.length;
+      }
+      return false;
+    },
+    close: async () => {
+      await starting?.catch(() => undefined);
+      clearInterval(rotation);
+      if (output === undefined) return;
+      const drained = NodeStreamPromises.finished(output, { cleanup: true }).catch(() => undefined);
+      output.end();
+      await drained;
+    },
+  };
+}
+
+function readRuntimeRecord(stateDir: string): string | undefined {
+  try {
+    return readSmallServiceFile(NodePath.join(stateDir, "server-runtime.json"), 4096);
+  } catch {
+    return undefined;
+  }
+}
+
+// The child publishes this record after admission and HTTP activation, including on older builds.
+function watchRuntimeServing(
+  stateDir: string,
+  child: NodeChildProcess.ChildProcess,
+  previous: string | undefined,
+  start: () => Promise<void>,
+  rotateOnCleanExit: boolean,
+): void {
+  let stateWatcher: NodeFS.FSWatcher | undefined;
+  let parentWatcher: NodeFS.FSWatcher | undefined;
+  const close = () => {
+    stateWatcher?.close();
+    parentWatcher?.close();
+  };
+  const check = () => {
+    const raw = readRuntimeRecord(stateDir);
+    if (raw === undefined || raw === previous) return;
+    try {
+      const record = JSON.parse(raw);
+      if (record?.version === 1 && record.pid === child.pid && record.serviceManaged === true) {
+        close();
+        void start().catch(() => undefined);
+      }
+    } catch {}
+  };
+  const watch = (directory: string, listener: NodeFS.WatchListener<string>) => {
+    try {
+      return NodeFS.watch(directory, { persistent: false }, listener).on("error", close);
+    } catch {
+      return undefined;
+    }
+  };
+  const watchState = () =>
+    watch(stateDir, (_event, file) => {
+      if (file === null || file === "server-runtime.json") check();
+    });
+  stateWatcher = watchState();
+  if (stateWatcher === undefined) {
+    parentWatcher = watch(NodePath.dirname(stateDir), () => {
+      stateWatcher = watchState();
+      if (stateWatcher !== undefined) parentWatcher?.close();
+      check();
+    });
+  }
+  check();
+  child.once("exit", (code) => {
+    close();
+    if (code === STATE_DIR_OWNED_EXIT_CODE || code === SECRET_STORE_MAINTENANCE_EXIT_CODE) return;
+    check();
+    // A clean legacy exit can remove its ready record before the launcher sees it.
+    if (code === 0 && rotateOnCleanExit) void start().catch(() => undefined);
+  });
+}
+
 async function pathExists(target: string): Promise<boolean> {
   try {
     await NodeFSP.access(target);
@@ -1128,7 +1233,7 @@ export class Launcher {
   #childEnvironment: NodeJS.ProcessEnv | undefined;
   readonly #stateDirOwnerPollMs: number;
   #stateDirFreeProbes = 0;
-  readonly #output: number | undefined;
+  readonly #logs: ReturnType<typeof serviceLogs> | undefined;
   readonly #lockPath: string;
   #servingLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
@@ -1141,8 +1246,7 @@ export class Launcher {
       readonly serviceUnit?: ServiceUnit;
       readonly environment?: Readonly<NodeJS.ProcessEnv>;
       readonly stateDirOwnerPollMs?: number;
-      /** Launcher and server output, for managers that cannot redirect it. */
-      readonly output?: number;
+      readonly logs?: ReturnType<typeof serviceLogs> | undefined;
       /** Makes this the only launcher for its home; a replacement waits for the one stopping. */
       readonly lockPath?: string;
       /** Windows `kill()` is TerminateProcess, which skips the server's shutdown finalizers. */
@@ -1154,7 +1258,7 @@ export class Launcher {
     this.#backupSpaceProbe = options.backupSpaceProbe;
     this.#serviceUnit = options.serviceUnit;
     this.#environment = { ...(options.environment ?? process.env) };
-    this.#output = options.output;
+    this.#logs = options.logs;
     this.#lockPath = options.lockPath ?? serviceLauncherLockPath(baseDir);
     // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
     this.#stopChildOverIpc = options.stopChildOverIpc ?? process.platform === "win32";
@@ -1237,8 +1341,7 @@ export class Launcher {
   // Diagnostics are best-effort: a full log filesystem must not stop the launcher waiting for space.
   #log(line: string): void {
     try {
-      if (this.#output === undefined) process.stderr.write(line);
-      else NodeFS.writeSync(this.#output, line);
+      if (this.#logs?.write(Buffer.from(line)) !== true) process.stderr.write(line);
     } catch {}
   }
 
@@ -2274,10 +2377,12 @@ export class Launcher {
         return;
       }
       case "start": {
-        const started = await this.#spawnChild(version, "active", update).catch(async () => {
-          await this.#parkForMaintenance("active-start-failed");
-          return false;
-        });
+        const started = await this.#spawnChild(version, "active", update, decision.repoint).catch(
+          async () => {
+            await this.#parkForMaintenance("active-start-failed");
+            return false;
+          },
+        );
         if (started && repoint && decision.repoint) await this.#repointServiceUnit(version);
       }
     }
@@ -2316,6 +2421,7 @@ export class Launcher {
     version: string,
     role: ChildRole,
     update?: ServiceUpdateRecord,
+    legacy = false,
   ): Promise<boolean> {
     if (this.#stopRequested || this.#stopping) return false;
     const paths = runtimePaths(this.#baseDir, version);
@@ -2326,17 +2432,28 @@ export class Launcher {
       ...(update === undefined ? {} : { update }),
     };
     const spawnArguments = runtimeSpawnArguments(paths);
-    const appendStdout = this.#output === undefined && isRegularFile(1);
-    const appendStderr = this.#output === undefined && isRegularFile(2);
+    const logs = this.#logs;
+    const stateDir = NodePath.join(this.#baseDir, "userdata");
+    const previousRecord = logs === undefined ? undefined : readRuntimeRecord(stateDir);
+    const redirect = logs?.redirect === true;
+    const appendStdout = redirect || isRegularFile(1);
+    const appendStderr = redirect || isRegularFile(2);
     const child = NodeChildProcess.spawn(spawnArguments.command, spawnArguments.args, {
       env: { ...this.#childEnvironment, [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context) },
-      stdio:
-        this.#output === undefined
-          ? ["inherit", appendStdout ? "pipe" : "inherit", appendStderr ? "pipe" : "inherit", "ipc"]
-          : ["ignore", this.#output, this.#output, "ipc"],
+      stdio: [
+        redirect ? "ignore" : "inherit",
+        appendStdout ? "pipe" : "inherit",
+        appendStderr ? "pipe" : "inherit",
+        "ipc",
+      ],
     });
-    if (child.stdout !== null) appendOutput(child.stdout, 1);
-    if (child.stderr !== null) appendOutput(child.stderr, 2);
+    if (logs?.redirect) {
+      child.stdout?.on("data", logs.write);
+      child.stderr?.on("data", logs.write);
+    } else {
+      if (child.stdout !== null) appendOutput(child.stdout, 1);
+      if (child.stderr !== null) appendOutput(child.stderr, 2);
+    }
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => reject(error);
       child.once("error", onError);
@@ -2349,6 +2466,9 @@ export class Launcher {
     if (this.#stopRequested || this.#stopping) {
       await this.#terminate(child);
       return false;
+    }
+    if (logs !== undefined) {
+      watchRuntimeServing(stateDir, child, previousRecord, logs.start, legacy && !redirect);
     }
 
     const managed: ManagedChild = {
@@ -2756,17 +2876,9 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
   }
   const blocker = serviceHomePathBlocker(baseDir);
   if (blocker !== undefined) throw new Error(serviceLayoutMessage(blocker));
-  const stateDir = NodePath.join(baseDir, "userdata");
-  const canWriteLogs =
-    serviceHomePathBlocker(baseDir, stateDir) === undefined &&
-    readServiceLayout(stateDir) === "legacy";
-  const output =
-    options.logFile === undefined || !canWriteLogs
-      ? undefined
-      : NodeFS.openSync(options.logFile, "a", 0o600);
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const windows = process.platform === "win32";
-  let logTimer: NodeJS.Timeout | undefined;
+  let logs: ReturnType<typeof serviceLogs> | undefined;
   // A failed stderr write (ENOSPC on a redirected log) is emitted asynchronously; without a listener it is fatal.
   const ignoreOutputError = () => undefined;
   process.stderr.on("error", ignoreOutputError);
@@ -2779,18 +2891,12 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
       ...(options.serviceUnit === undefined ? {} : { [SERVICE_UNIT_ENV]: options.serviceUnit }),
     };
     const serviceUnit = await serviceUnitFromEnvironment(managerEnvironment);
-    const logPath = canWriteLogs ? await serviceLogPath(options, serviceUnit) : undefined;
-    if (logPath !== undefined) {
-      await boundServiceLog(logPath);
-      logTimer = setInterval(
-        () => void boundServiceLog(logPath),
-        SERVICE_LOG_CHECK_INTERVAL_MS,
-      ).unref();
-    }
+    const logPath = await serviceLogPath(options, serviceUnit);
+    if (logPath !== undefined) logs = serviceLogs(logPath, options.logFile !== undefined);
     const launcher = new Launcher(baseDir, undefined, {
       environment: managerEnvironment,
       ...(serviceUnit === undefined ? {} : { serviceUnit }),
-      ...(output === undefined ? {} : { output }),
+      logs,
     });
     // Ending a scheduled task kills its console host without a signal; the console read fails instead.
     const watchConsole = windows && process.stdin.isTTY === true;
@@ -2809,12 +2915,9 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
       }
     }
   } catch (cause) {
-    if (output !== undefined) {
-      NodeFS.writeSync(
-        output,
-        `[service-launcher] ${cause instanceof Error ? cause.message : String(cause)}\n`,
-      );
-    }
+    logs?.write(
+      Buffer.from(`[service-launcher] ${cause instanceof Error ? cause.message : String(cause)}\n`),
+    );
     // Agents the server left behind keep the console host, and so the task, running; ending it
     // lets the next repeating trigger start the service again.
     if (windows && options.serviceUnit !== undefined) {
@@ -2826,8 +2929,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     }
     throw cause;
   } finally {
-    clearInterval(logTimer);
+    await logs?.close();
     process.stderr.off("error", ignoreOutputError);
-    if (output !== undefined) NodeFS.closeSync(output);
   }
 }
