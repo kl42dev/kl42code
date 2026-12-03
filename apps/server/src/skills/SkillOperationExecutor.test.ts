@@ -7365,9 +7365,11 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
           yield* sql`DELETE FROM skill_operation_claims WHERE op_id = ${resFail.operation.opId}`;
           yield* sql`UPDATE skill_operations SET status = 'retired' WHERE op_id = ${resFail.operation.opId}`;
 
-          // 3. Unexpected stage slot during step 0 is rejected even during forward verification -> repair-required.
+          // 3. Unexpected stage slot during step 0 is rejected even during forward verification ->
+          // step 0 marker must NOT commit and step 1 must NEVER be dispatched.
           activeLeftovers = [];
           images = ["pre-0", "pre-1"];
+          let step1Dispatches = 0;
           const revStage = yield* issueReview(reviews, { action: "update" });
           const resStage = yield* executor.execute({
             session: ordinarySession(),
@@ -7400,13 +7402,80 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
                       preimage: "pre-1",
                       postimage: "post-1",
                       undo: null,
-                      run: () => Effect.succeed({ kind: "done" as const, receipt: absentReceipt }),
+                      run: () =>
+                        Effect.sync(() => {
+                          step1Dispatches += 1;
+                          return { kind: "done" as const, receipt: absentReceipt };
+                        }),
                     },
                   ],
                 }),
               ),
           });
           assert.strictEqual(resStage.operation.status, "repair-required");
+          assert.strictEqual(step1Dispatches, 0);
+          assert.deepStrictEqual(
+            resStage.operation.steps.map((step) => step.state),
+            ["pending", "pending"],
+          );
+
+          // Clear repair claim so final-candidate scenario can run on the same target.
+          yield* sql`DELETE FROM skill_operation_claims WHERE op_id = ${resStage.operation.opId}`;
+          yield* sql`UPDATE skill_operations SET status = 'retired' WHERE op_id = ${resStage.operation.opId}`;
+
+          // 4. Final candidate with a remaining slot MUST be refused even when an observer
+          // willingly declares that slot allowed on the final step.
+          const willingFinalObserver: Executor.SkillOperationObserver = {
+            ...observer,
+            expectedLiveSlots: () => ["quarantine"],
+          };
+          activeLeftovers = [];
+          images = ["pre-0", "pre-1"];
+          const revFinalSlot = yield* issueReview(reviews, { action: "update" });
+          const resFinalSlot = yield* executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revFinalSlot.reviewId,
+            requestId: SkillOperationRequestId.make("req-live-slot-final"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  kind: "update",
+                  observer: willingFinalObserver,
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: (opId) =>
+                        Effect.sync(() => {
+                          activeLeftovers = [{ kind: "quarantine", operationId: opId }];
+                          images = ["post-0", "pre-1"];
+                          return { kind: "done" as const, receipt: absentReceipt };
+                        }),
+                    },
+                    {
+                      preimage: "pre-1",
+                      postimage: "post-1",
+                      undo: null,
+                      run: () =>
+                        Effect.sync(() => {
+                          // Leave the quarantine slot behind on the final step!
+                          images = ["post-0", "post-1"];
+                          return { kind: "done" as const, receipt: absentReceipt };
+                        }),
+                    },
+                  ],
+                }),
+              ),
+          });
+          assert.strictEqual(resFinalSlot.operation.status, "repair-required");
+          assert.deepStrictEqual(
+            resFinalSlot.operation.steps.map((step) => step.state),
+            ["done", "pending"],
+          );
         }).pipe(Effect.provide(fullLayer));
       }).pipe(Effect.provide(runLayer)),
   );

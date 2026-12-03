@@ -4253,7 +4253,53 @@ describe("SkillPlacements (C4 Copy update)", () => {
               cut === "mid-discard-partial-quarantine" ||
               cut === "final-commit-rollback-after-discard";
 
+            let sawMidDiscardWorkerExit = false;
+            const workerEntry = NodeURL.pathToFileURL(
+              fx.path.resolve(import.meta.dirname, "./skillMutationWorkerMain.ts"),
+            ).href;
+            const nativeEntry = NodeURL.pathToFileURL(
+              fx.path.resolve(import.meta.dirname, "./skillTreeNative.ts"),
+            ).href;
             const faultLayer = fx.buildRuntimeLayer({
+              ...(cut === "mid-discard-partial-quarantine"
+                ? {
+                    workerConfig: {
+                      launch: () => ({
+                        command: process.execPath,
+                        args: [
+                          "--input-type=module",
+                          "-e",
+                          `import { runSkillMutationWorker } from ${JSON.stringify(workerEntry)};
+import { openSkillTreeNative } from ${JSON.stringify(nativeEntry)};
+await runSkillMutationWorker({
+  loadNative: (...args) => {
+    const library = openSkillTreeNative(...args);
+    return {
+      ...library,
+      native: {
+        ...library.native,
+        unlink: (dirFd, name, kind) => {
+          library.native.unlink(dirFd, name, kind);
+          if (name === "a.txt") {
+            process.exit(1);
+          }
+        },
+      },
+    };
+  },
+});`,
+                        ],
+                        cwd: "/",
+                        env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                      }),
+                      onEvent: (event) => {
+                        if (event.type === "exit") {
+                          sawMidDiscardWorkerExit = true;
+                        }
+                      },
+                    },
+                  }
+                : {}),
               wrapWorker: (real) => ({
                 ...real,
                 restore: (...args) => {
@@ -4274,21 +4320,6 @@ describe("SkillPlacements (C4 Copy update)", () => {
                     return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }));
                   }
                   return real.publishCopy(...args);
-                },
-                dispatch: (job) => {
-                  if (cut === "mid-discard-partial-quarantine" && job.op === "discard") {
-                    // Simulate mid-discard partial removal of quarantine slot before failure.
-                    const slotDir = fx.path.join(
-                      fx.repo,
-                      `.t3-skill-quarantine-${job.operationId}`,
-                    );
-                    const aPath = fx.path.join(slotDir, "a.txt");
-                    if (NodeFS.existsSync(aPath)) {
-                      NodeFS.rmSync(aPath);
-                    }
-                    return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }));
-                  }
-                  return real.dispatch(job);
                 },
               }),
               wrapJournal: (real) => ({
@@ -4380,6 +4411,7 @@ describe("SkillPlacements (C4 Copy update)", () => {
               const journal = yield* Journal.SkillOperationJournal;
               const store = yield* SkillPlacementStore;
               const worker = yield* Worker.SkillMutationWorker;
+              const sql = yield* SqlClient.SqlClient;
               yield* executor.classifyOnStart();
 
               const persisted = yield* journal.findByRequest(SESSION.sessionId, cutReqId);
@@ -4388,18 +4420,89 @@ describe("SkillPlacements (C4 Copy update)", () => {
                 cut === "after-exclude-marker-healthy" ? "partial" : "repair-required";
               assert.strictEqual(persisted!.status, expectedStatus, cut);
 
+              const expectedStepStates =
+                cut === "after-exclude-marker-healthy" ||
+                cut === "after-exclude-marker-corrupt-archive" ||
+                cut === "after-quarantine-before-marker"
+                  ? ["done", "pending", "pending", "pending"]
+                  : cut === "after-quarantine-marker-publish-fails" ||
+                      cut === "after-publish-before-marker"
+                    ? ["done", "done", "pending", "pending"]
+                    : ["done", "done", "done", "pending"];
+              assert.deepStrictEqual(
+                persisted!.steps.map((step) => step.state),
+                expectedStepStates,
+                cut,
+              );
+
+              const [claimRow] = yield* sql<{ count: number }>`
+                SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${persisted!.opId}
+              `;
+              if (expectedStatus === "partial") {
+                assert.strictEqual(claimRow?.count ?? 0, 0, cut);
+              } else {
+                assert.isAbove(claimRow?.count ?? 0, 0, cut);
+              }
+
               // Placement row must NOT have advanced on any cut.
               const placement = Option.getOrUndefined(yield* store.findPlacementById(placementId));
               assert.strictEqual(placement?.placement.rowVersion, 1, cut);
 
+              const leafDir = fx.path.join(fx.repo, ".agents", "skills", "CutSkill");
+              const slotDir = fx.path.join(fx.repo, `.t3-skill-quarantine-${updateOpId}`);
+              const stageDir = fx.path.join(fx.repo, `.t3-skill-stage-${updateOpId}`);
+              assert.isFalse(NodeFS.existsSync(stageDir), cut);
+
+              if (
+                cut === "after-exclude-marker-healthy" ||
+                cut === "after-exclude-marker-corrupt-archive"
+              ) {
+                assert.isTrue(NodeFS.existsSync(fx.path.join(leafDir, "a.txt")), cut);
+                assert.isFalse(NodeFS.existsSync(slotDir), cut);
+              } else if (
+                cut === "after-quarantine-before-marker" ||
+                cut === "after-quarantine-marker-publish-fails"
+              ) {
+                assert.isFalse(NodeFS.existsSync(leafDir), cut);
+                assert.isTrue(NodeFS.existsSync(fx.path.join(slotDir, "a.txt")), cut);
+                assert.isTrue(NodeFS.existsSync(fx.path.join(slotDir, "b.txt")), cut);
+              } else if (cut === "after-publish-before-marker") {
+                assert.isTrue(
+                  NodeFS.readFileSync(fx.path.join(leafDir, "SKILL.md"), "utf8").includes(
+                    "Body v2",
+                  ),
+                  cut,
+                );
+                assert.isTrue(NodeFS.existsSync(fx.path.join(slotDir, "a.txt")), cut);
+              } else if (cut === "mid-discard-partial-quarantine") {
+                assert.isTrue(sawMidDiscardWorkerExit, cut);
+                assert.isTrue(
+                  NodeFS.readFileSync(fx.path.join(leafDir, "SKILL.md"), "utf8").includes(
+                    "Body v2",
+                  ),
+                  cut,
+                );
+                assert.isTrue(NodeFS.existsSync(slotDir), cut);
+                assert.isFalse(NodeFS.existsSync(fx.path.join(slotDir, "a.txt")), cut);
+              } else {
+                // final-commit-rollback-after-discard: new leaf present, quarantine already removed.
+                assert.isTrue(
+                  NodeFS.readFileSync(fx.path.join(leafDir, "SKILL.md"), "utf8").includes(
+                    "Body v2",
+                  ),
+                  cut,
+                );
+                assert.isFalse(NodeFS.existsSync(slotDir), cut);
+              }
+
               if (
                 cut === "after-quarantine-before-marker" ||
                 cut === "after-quarantine-marker-publish-fails" ||
-                cut === "mid-discard-partial-quarantine"
+                cut === "after-publish-before-marker" ||
+                cut === "mid-discard-partial-quarantine" ||
+                cut === "final-commit-rollback-after-discard"
               ) {
-                const slotDir = fx.path.join(fx.repo, `.t3-skill-quarantine-${updateOpId}`);
-                assert.isTrue(NodeFS.existsSync(slotDir), cut);
-                // Saved archive in journal remains complete & verifiable for part 3 repair!
+                // Saved archive in journal remains complete & verifiable for part 3 repair.
                 const located = yield* journal.locateUndo(persisted!.opId, "filesystem", "repair");
                 assert.isNotNull(located.locators[1], cut);
                 const verified = yield* worker.verifyArchive(located.locators[1]!);
@@ -5088,7 +5191,53 @@ describe("SkillPlacements (C4 Copy removal)", () => {
               }),
             });
 
+            let sawMidDiscardWorkerExit = false;
+            const workerEntry = NodeURL.pathToFileURL(
+              fx.path.resolve(import.meta.dirname, "./skillMutationWorkerMain.ts"),
+            ).href;
+            const nativeEntry = NodeURL.pathToFileURL(
+              fx.path.resolve(import.meta.dirname, "./skillTreeNative.ts"),
+            ).href;
             const faultLayer = fx.buildRuntimeLayer({
+              ...(cut === "mid-discard-partial-quarantine"
+                ? {
+                    workerConfig: {
+                      launch: () => ({
+                        command: process.execPath,
+                        args: [
+                          "--input-type=module",
+                          "-e",
+                          `import { runSkillMutationWorker } from ${JSON.stringify(workerEntry)};
+import { openSkillTreeNative } from ${JSON.stringify(nativeEntry)};
+await runSkillMutationWorker({
+  loadNative: (...args) => {
+    const library = openSkillTreeNative(...args);
+    return {
+      ...library,
+      native: {
+        ...library.native,
+        unlink: (dirFd, name, kind) => {
+          library.native.unlink(dirFd, name, kind);
+          if (name === "a.txt") {
+            process.exit(1);
+          }
+        },
+      },
+    };
+  },
+});`,
+                        ],
+                        cwd: "/",
+                        env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                      }),
+                      onEvent: (event) => {
+                        if (event.type === "exit") {
+                          sawMidDiscardWorkerExit = true;
+                        }
+                      },
+                    },
+                  }
+                : {}),
               wrapWorker: (real) => ({
                 ...real,
                 restore: (...args) => {
@@ -5103,20 +5252,6 @@ describe("SkillPlacements (C4 Copy removal)", () => {
                     return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }));
                   }
                   return real.quarantine(...args);
-                },
-                dispatch: (job) => {
-                  if (cut === "mid-discard-partial-quarantine" && job.op === "discard") {
-                    const slotDir = fx.path.join(
-                      fx.repo,
-                      `.t3-skill-quarantine-${job.operationId}`,
-                    );
-                    const aPath = fx.path.join(slotDir, "a.txt");
-                    if (NodeFS.existsSync(aPath)) {
-                      NodeFS.rmSync(aPath);
-                    }
-                    return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }));
-                  }
-                  return real.dispatch(job);
                 },
               }),
               wrapJournal: (real) => ({
@@ -5195,6 +5330,7 @@ describe("SkillPlacements (C4 Copy removal)", () => {
               const journal = yield* Journal.SkillOperationJournal;
               const store = yield* SkillPlacementStore;
               const worker = yield* Worker.SkillMutationWorker;
+              const sql = yield* SqlClient.SqlClient;
               yield* executor.classifyOnStart();
 
               const persisted = yield* journal.findByRequest(SESSION.sessionId, cutReqId);
@@ -5203,15 +5339,58 @@ describe("SkillPlacements (C4 Copy removal)", () => {
                 cut === "after-exclude-marker-healthy" ? "partial" : "repair-required";
               assert.strictEqual(persisted!.status, expectedStatus, cut);
 
+              const expectedStepStates =
+                cut === "after-exclude-marker-healthy" ||
+                cut === "after-exclude-marker-corrupt-archive" ||
+                cut === "after-quarantine-before-marker"
+                  ? ["done", "pending", "pending"]
+                  : ["done", "done", "pending"];
+              assert.deepStrictEqual(
+                persisted!.steps.map((step) => step.state),
+                expectedStepStates,
+                cut,
+              );
+
+              const [claimRow] = yield* sql<{ count: number }>`
+                SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${persisted!.opId}
+              `;
+              if (expectedStatus === "partial") {
+                assert.strictEqual(claimRow?.count ?? 0, 0, cut);
+              } else {
+                assert.isAbove(claimRow?.count ?? 0, 0, cut);
+              }
+
               // Placement row must STILL exist on every non-applied cut!
               assert.isTrue(Option.isSome(yield* store.findPlacementById(placementId)), cut);
 
+              const leafDir = fx.path.join(fx.repo, ".agents", "skills", "RmCutSkill");
+              const slotDir = fx.path.join(fx.repo, `.t3-skill-quarantine-${removeOpId}`);
+              if (
+                cut === "after-exclude-marker-healthy" ||
+                cut === "after-exclude-marker-corrupt-archive"
+              ) {
+                assert.isTrue(NodeFS.existsSync(fx.path.join(leafDir, "a.txt")), cut);
+                assert.isFalse(NodeFS.existsSync(slotDir), cut);
+              } else if (cut === "after-quarantine-before-marker") {
+                assert.isFalse(NodeFS.existsSync(leafDir), cut);
+                assert.isTrue(NodeFS.existsSync(fx.path.join(slotDir, "a.txt")), cut);
+                assert.isTrue(NodeFS.existsSync(fx.path.join(slotDir, "b.txt")), cut);
+              } else if (cut === "mid-discard-partial-quarantine") {
+                assert.isTrue(sawMidDiscardWorkerExit, cut);
+                assert.isFalse(NodeFS.existsSync(leafDir), cut);
+                assert.isTrue(NodeFS.existsSync(slotDir), cut);
+                assert.isFalse(NodeFS.existsSync(fx.path.join(slotDir, "a.txt")), cut);
+              } else {
+                // final-commit-rollback-after-discard: both leaf and quarantine are absent.
+                assert.isFalse(NodeFS.existsSync(leafDir), cut);
+                assert.isFalse(NodeFS.existsSync(slotDir), cut);
+              }
+
               if (
                 cut === "after-quarantine-before-marker" ||
-                cut === "mid-discard-partial-quarantine"
+                cut === "mid-discard-partial-quarantine" ||
+                cut === "final-commit-rollback-after-discard"
               ) {
-                const slotDir = fx.path.join(fx.repo, `.t3-skill-quarantine-${removeOpId}`);
-                assert.isTrue(NodeFS.existsSync(slotDir), cut);
                 const located = yield* journal.locateUndo(persisted!.opId, "filesystem", "repair");
                 assert.isNotNull(located.locators[1], cut);
                 const verified = yield* worker.verifyArchive(located.locators[1]!);
@@ -6216,19 +6395,60 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
               ),
             );
 
-            // Fresh restart settles both pending rows to repair-required and keeps source undoneByOpId null.
+            // Fresh restart settles both pending rows to repair-required, verifies exact marked
+            // prefixes, disk state, and retained claims, and keeps source undoneByOpId null.
             yield* Effect.gen(function* () {
               const executor = yield* Executor.SkillOperationExecutor;
               const journal = yield* Journal.SkillOperationJournal;
+              const sql = yield* SqlClient.SqlClient;
               yield* executor.classifyOnStart();
-              assert.strictEqual(
-                (yield* journal.findByRequest(SESSION.sessionId, instUndoReq))?.status,
-                "repair-required",
+              const instUndo = yield* journal.findByRequest(SESSION.sessionId, instUndoReq);
+              const rmPartial = yield* journal.findByRequest(SESSION.sessionId, rmUndoPartialReq);
+              const rmRollback = yield* journal.findByRequest(SESSION.sessionId, rmUndoRollbackReq);
+              assert.strictEqual(instUndo?.status, "repair-required");
+              assert.deepStrictEqual(
+                instUndo?.steps.map((step) => step.state),
+                ["pending", "pending"],
               );
-              assert.strictEqual(
-                (yield* journal.findByRequest(SESSION.sessionId, rmUndoRollbackReq))?.status,
-                "repair-required",
+              assert.isFalse(
+                NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "UndoInstCut")),
               );
+              assert.isTrue(
+                NodeFS.existsSync(
+                  fx.path.join(fx.repo, `.t3-skill-quarantine-${instUndo!.opId}`, "SKILL.md"),
+                ),
+              );
+
+              assert.strictEqual(rmPartial?.status, "partial");
+              assert.deepStrictEqual(
+                rmPartial?.steps.map((step) => step.state),
+                ["done", "pending"],
+              );
+
+              assert.strictEqual(rmRollback?.status, "repair-required");
+              assert.deepStrictEqual(
+                rmRollback?.steps.map((step) => step.state),
+                ["pending"],
+              );
+              assert.isTrue(
+                NodeFS.existsSync(
+                  fx.path.join(fx.repo, ".agents", "skills", "UndoRmCut", "SKILL.md"),
+                ),
+              );
+
+              const [instClaims] = yield* sql<{ count: number }>`
+                SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${instUndo!.opId}
+              `;
+              const [rmPartialClaims] = yield* sql<{ count: number }>`
+                SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${rmPartial!.opId}
+              `;
+              const [rmRollbackClaims] = yield* sql<{ count: number }>`
+                SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${rmRollback!.opId}
+              `;
+              assert.isAbove(instClaims?.count ?? 0, 0);
+              assert.strictEqual(rmPartialClaims?.count ?? 0, 0);
+              assert.isAbove(rmRollbackClaims?.count ?? 0, 0);
+
               assert.isNull(
                 (yield* journal.findById(instOpId, { includePaths: true }))?.undoneByOpId,
               );
