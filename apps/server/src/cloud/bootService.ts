@@ -1175,25 +1175,23 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     work: (assertHeld: () => void) => Effect.Effect<A, E, R>,
     launcherBaseDir?: string,
     allowOwnedStart = false,
-    layoutBaseDir = input.baseDir,
   ) =>
     Effect.acquireUseRelease(
-      Effect.sync(() => {
-        const layoutStateDir = path.join(layoutBaseDir, "userdata");
-        return acquireLiveServiceLayout(
-          layoutStateDir,
-          path.join(layoutStateDir, "statev2.sqlite"),
+      Effect.sync(() =>
+        acquireLiveServiceLayout(
+          stateDir,
+          databasePath,
           launcherBaseDir,
           allowOwnedStart
             ? (directory) =>
                 servicePreflightLayoutBlocker(
                   directory,
                   true,
-                  directory === layoutStateDir ? layoutBaseDir : undefined,
+                  directory === stateDir ? input.baseDir : undefined,
                 )
             : "legacy",
-        );
-      }),
+        ),
+      ),
       (admission): Effect.Effect<A, E | BootServiceAdmissionError, R> =>
         admission.ok
           ? work(() => {
@@ -2217,7 +2215,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         )
           return Effect.void;
         // Start only: `activate` would also enable a unit the user disabled.
-        const start = withLayout(() => Effect.void, undefined, false, installedBaseDir).pipe(
+        const start = checkLayout.pipe(
           Effect.andThen(runSteps(manager.restart)),
           Effect.mapError(failedToRestart),
         );
