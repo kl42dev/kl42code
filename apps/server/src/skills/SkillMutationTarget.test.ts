@@ -2097,4 +2097,117 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         );
       }),
   );
+
+  it.effect(
+    "proves verified-gone for moved checkout, replaced parent, and moved .git without full readDirectory of the container (R-91)",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.init(fx.repo);
+        const wtContainer = fx.path.join(fx.root, "worktrees");
+        yield* fx.fs.makeDirectory(wtContainer, { recursive: true });
+        const wt = yield* fx.worktree("worktrees/wt-r91", fx.repo);
+        yield* fx.fs.makeDirectory(fx.neutral(wt.cwd), { recursive: true });
+        fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd, deletedAt: null };
+
+        let wtWitness!: NonNullable<Target.ProvedTarget["checkoutWitness"]>;
+        let wtTargetId!: Target.ProvedTarget["targetIdentity"];
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            const wtProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
+            wtWitness = wtProved.checkoutWitness!;
+            wtTargetId = wtProved.targetIdentity;
+          }),
+        );
+
+        // Wrap FileSystem so full fs.readDirectory on wtContainer throws if ever called by verifyCheckoutGone.
+        let containerReadDirectoryCalls = 0;
+        const noContainerReadDirFs: FileSystem.FileSystem = {
+          ...fx.fs,
+          readDirectory: (targetPath, options) => {
+            if (targetPath === wtContainer) {
+              containerReadDirectoryCalls += 1;
+              return Effect.die(
+                new Error(`unexpected unbounded fs.readDirectory on container ${targetPath}`),
+              );
+            }
+            return fx.fs.readDirectory(targetPath, options);
+          },
+        };
+
+        yield* fx
+          .use(
+            Effect.gen(function* () {
+              const proofs = yield* Target.SkillMutationTarget;
+
+              // Probe 1: checkout renamed in place -> verified-gone (bounded readability check, no readDirectory).
+              const movedWt = fx.path.join(wtContainer, "wt-r91-moved");
+              yield* fx.fs.rename(wt.cwd, movedWt);
+              const movedRes = yield* proofs.proveDestinationRecoveryOrGone(
+                wtWitness,
+                wtTargetId,
+                "demo",
+              );
+              assert.strictEqual(movedRes.kind, "verified-gone");
+              assert.strictEqual(containerReadDirectoryCalls, 0);
+              yield* fx.fs.rename(movedWt, wt.cwd);
+
+              // Probe 2: parent directory renamed away and replaced by fresh empty directory -> verified-gone.
+              const oldContainer = fx.path.join(fx.root, "worktrees-old");
+              yield* fx.fs.rename(wtContainer, oldContainer);
+              yield* fx.fs.makeDirectory(wtContainer, { recursive: true });
+              const replacedParentRes = yield* proofs.proveDestinationRecoveryOrGone(
+                wtWitness,
+                wtTargetId,
+                "demo",
+              );
+              assert.strictEqual(replacedParentRes.kind, "verified-gone");
+              assert.strictEqual(containerReadDirectoryCalls, 0);
+              yield* fx.fs.remove(wtContainer, { recursive: true });
+              yield* fx.fs.rename(oldContainer, wtContainer);
+
+              // Probe 3a: worktree and repository .git both moved aside -> verified-gone.
+              const gitDir = fx.path.join(fx.repo, ".git");
+              const movedGitDir = fx.path.join(fx.root, "repo-git-moved");
+              yield* fx.fs.rename(wt.cwd, movedWt);
+              yield* fx.fs.rename(gitDir, movedGitDir);
+              const movedBothRes = yield* proofs.proveDestinationRecoveryOrGone(
+                wtWitness,
+                wtTargetId,
+                "demo",
+              );
+              assert.strictEqual(movedBothRes.kind, "verified-gone");
+              assert.strictEqual(containerReadDirectoryCalls, 0);
+
+              // Probe 3b: .git replaced by a new directory -> changed.
+              yield* fx.fs.makeDirectory(gitDir, { recursive: true });
+              yield* expectRefusal(
+                proofs.proveDestinationRecoveryOrGone(wtWitness, wtTargetId, "demo"),
+                "changed",
+              );
+              yield* fx.fs.remove(gitDir, { recursive: true });
+              yield* fx.fs.rename(movedGitDir, gitDir);
+
+              // Bounded readability check still catches 0o000 / 0o111 unreadable container on non-root POSIX.
+              const hostPlatform = yield* HostProcess.Platform;
+              if (
+                hostPlatform !== "win32" &&
+                typeof process.getuid === "function" &&
+                process.getuid() !== 0
+              ) {
+                for (const mode of [0o000, 0o111] as const) {
+                  yield* fx.fs.chmod(wtContainer, mode);
+                  yield* expectRefusal(
+                    proofs.proveDestinationRecoveryOrGone(wtWitness, wtTargetId, "demo"),
+                    "unreadable",
+                  ).pipe(Effect.ensuring(fx.fs.chmod(wtContainer, 0o755).pipe(Effect.ignore)));
+                }
+              }
+              assert.strictEqual(containerReadDirectoryCalls, 0);
+            }),
+          )
+          .pipe(Effect.provideService(FileSystem.FileSystem, noContainerReadDirFs));
+      }),
+  );
 });

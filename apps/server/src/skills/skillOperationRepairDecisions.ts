@@ -207,6 +207,9 @@ export interface CopyRepairDecisionSnapshot {
   readonly selected: CopyRepairDispositionPlan;
 }
 
+const COPY_REPAIR_CHECKOUT_GONE_DISCLOSURE =
+  "Nothing exists at the recorded checkout location: the checkout was deleted or moved. If it was moved, its contents are untouched, T3 no longer manages the skill there, ownership is released, and the saved Undo copy is deleted.";
+
 const COPY_REPAIR_CHECKOUT_UNREGISTERED_DISCLOSURE =
   "The checkout folder is still there. T3 no longer manages this checkout, so it cannot restore into it or look inside it; ownership is released and the saved Undo copy is deleted. Anything in the skill folder and any .t3-skill-* folder beside it stays as it is and is yours to keep or delete.";
 
@@ -224,7 +227,7 @@ export const COPY_REPAIR_REFUSAL_GUIDANCE: Readonly<Record<CopyRepairRefusalReas
   "repair-manual-clear":
     "Temporary operation slot directories still remain in the checkout. Move the remaining slot aside in the checkout, then request a fresh repair preview to continue or acknowledge.",
   "checkout-gone":
-    "The recorded checkout location was positively verified absent on disk. Filesystem restore is unavailable; acknowledge the repair to release ownership and drop saved Undo data.",
+    "Nothing exists at the recorded checkout location: the checkout was deleted or moved. Filesystem restore is unavailable; acknowledge the repair (checkout-gone row) so ownership is released and the saved Undo copy is deleted. If it was moved, its contents are untouched and T3 no longer manages the skill there.",
   "checkout-unregistered":
     "The checkout folder is still there, but T3 no longer manages this checkout, so it cannot restore into it or look inside it. Acknowledge the repair (checkout-unregistered row) to release ownership and delete the saved Undo copy; anything in the skill folder and any .t3-skill-* folder beside it stays as it is and is yours to keep or delete.",
   "target-unavailable":
@@ -558,6 +561,7 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
         preservesNewerOwnedEdits: false,
         unadoptedLeafPreserved: false,
         reconciledLeafState: "checkout-gone",
+        reviewSummary: COPY_REPAIR_CHECKOUT_GONE_DISCLOSURE,
       },
     };
     return {

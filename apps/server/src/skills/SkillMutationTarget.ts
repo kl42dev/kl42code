@@ -1,5 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Stable target and Git blob identities.
 import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Bounded 1-entry opendir readability probe for gone-checkout proofs (R-91).
+import * as NodeFSP from "node:fs/promises";
 
 import {
   AuthFilesystemReadScope,
@@ -1173,6 +1175,24 @@ const make = Effect.gen(function* () {
     return "registered";
   });
 
+  // R-91: bounded readability probe (open directory and read at most one entry; never reads full directory).
+  const verifyDirectoryReadableBounded = Effect.fnUntraced(function* (
+    dirPath: string,
+  ): Effect.fn.Return<void, SkillMutationTargetError> {
+    yield* Effect.acquireUseRelease(
+      Effect.tryPromise({
+        try: () => NodeFSP.opendir(dirPath, { bufferSize: 1 }),
+        catch: () => refuse("unreadable"),
+      }),
+      (dir) =>
+        Effect.tryPromise({
+          try: () => dir.read(),
+          catch: () => refuse("unreadable"),
+        }).pipe(Effect.asVoid),
+      (dir) => Effect.promise(() => dir.close()).pipe(Effect.ignore),
+    );
+  });
+
   const verifyCheckoutGone = Effect.fn("SkillMutationTarget.verifyCheckoutGone")(function* (
     witness: SkillCheckoutWitness,
     expectedTargetIdentity: SkillOperationTargetIdentity,
@@ -1232,8 +1252,10 @@ const make = Effect.gen(function* () {
     if (rootStat === null || rootStat.type !== "Directory") {
       return yield* refuse("unreadable");
     }
+    const rootIdentity = yield* identity(rootStat);
 
     let current = rootPath;
+    const existingAncestors: Array<Directory> = [];
     let lastExistingDir: Directory | null = null;
     let missingPath: string | null = null;
     let missingName: string | null = null;
@@ -1256,6 +1278,7 @@ const make = Effect.gen(function* () {
         return yield* refuse("changed");
       }
       lastExistingDir = { path: nextPath, identity: yield* identity(stat) };
+      existingAncestors.push(lastExistingDir);
       current = nextPath;
     }
 
@@ -1317,24 +1340,23 @@ const make = Effect.gen(function* () {
       return yield* refuse("target-unavailable");
     }
 
-    // Same-device check ensures the containing boundary is on the same mounted filesystem as the
-    // recorded checkout rather than an empty mountpoint parent after detaching an external volume.
-    if (lastExistingDir.identity.dev !== recordedBoundaryIdentity.dev) {
+    // R-91: every existing ancestor once on the recorded device must remain a real directory on
+    // the recorded device (no cross-device hop or detached mount), and the last one must be on it.
+    let enteredRecordedDevice = rootIdentity.dev === recordedBoundaryIdentity.dev;
+    for (const ancestor of existingAncestors) {
+      if (ancestor.identity.dev === recordedBoundaryIdentity.dev) {
+        enteredRecordedDevice = true;
+      } else if (enteredRecordedDevice) {
+        return yield* refuse("target-unavailable");
+      }
+    }
+    if (!enteredRecordedDevice || lastExistingDir.identity.dev !== recordedBoundaryIdentity.dev) {
       return yield* refuse("target-unavailable");
     }
 
-    // Positive listing check catches execute-only (0o111) or denied (0o000) containing directories
-    // and confirms no case-colliding sibling replaced the missing directory.
-    const entries = yield* fs
-      .readDirectory(lastExistingDir.path)
-      .pipe(Effect.mapError(() => refuse("unreadable")));
-    const foldedMissing = missingName.normalize("NFC").toLowerCase();
-    if (
-      entries.includes(missingName) ||
-      entries.some((entry) => entry.normalize("NFC").toLowerCase() === foldedMissing)
-    ) {
-      return yield* refuse("changed");
-    }
+    // R-91: bounded readability probe (open the last existing ancestor and read at most one entry)
+    // catches execute-only (0o111) or denied (0o000) directories without unbounded readDirectory.
+    yield* verifyDirectoryReadableBounded(lastExistingDir.path);
 
     const recheckMissing = yield* lstat(missingPath);
     if (recheckMissing !== null) {

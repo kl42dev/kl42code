@@ -2170,6 +2170,10 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           assert.isTrue(gonePrev.disclosures.releasesOwnership);
           assert.isTrue(gonePrev.disclosures.dropsSavedUndo);
           assert.strictEqual(gonePrev.disclosures.reconciledLeafState, "checkout-gone");
+          assert.include(gonePrev.disclosures.reviewSummary ?? "", "deleted or moved");
+          assert.include(gonePrev.disclosures.reviewSummary ?? "", "contents are untouched");
+          assert.include(gonePrev.disclosures.reviewSummary ?? "", "no longer manages");
+          assert.include(gonePrev.disclosures.reviewSummary ?? "", "saved Undo copy is deleted");
           assert.strictEqual(totalWorkerCalls, 0);
 
           // If a replacement directory appears at the old worktree path before Apply -> MUST refuse "changed"!

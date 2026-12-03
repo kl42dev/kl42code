@@ -614,8 +614,16 @@ describe("decideCopyRepair", () => {
       assert.isTrue(ack.disclosures.checkoutGone);
       assert.isTrue(ack.disclosures.releasesOwnership);
       assert.isTrue(ack.disclosures.dropsSavedUndo);
+      assert.include(ack.disclosures.reviewSummary ?? "", "deleted or moved");
+      assert.include(ack.disclosures.reviewSummary ?? "", "contents are untouched");
+      assert.include(ack.disclosures.reviewSummary ?? "", "no longer manages");
+      assert.include(ack.disclosures.reviewSummary ?? "", "saved Undo copy is deleted");
       assert.strictEqual(goneRowBearing.unavailable.restore?.reason, "checkout-gone");
       assert.strictEqual(goneRowBearing.unavailable["restore-saved"]?.reason, "checkout-gone");
+      assert.include(COPY_REPAIR_REFUSAL_GUIDANCE["checkout-gone"], "deleted or moved");
+      assert.include(COPY_REPAIR_REFUSAL_GUIDANCE["checkout-gone"], "contents are untouched");
+      assert.include(COPY_REPAIR_REFUSAL_GUIDANCE["checkout-gone"], "no longer manages");
+      assert.include(COPY_REPAIR_REFUSAL_GUIDANCE["checkout-gone"], "saved Undo copy is deleted");
     }
 
     // 2. Verified-gone checkout with prior failed repair child -> single acknowledge covers BOTH.
