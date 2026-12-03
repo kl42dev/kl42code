@@ -263,6 +263,7 @@ type MarkerFacts = {
   readonly keyId: string | undefined;
   readonly keyFile: SecretStoreFileIdentity | undefined;
   readonly operation: SecretStoreFileIdentity | undefined;
+  readonly rootPresent: boolean;
   readonly legacy: SecretStoreFileIdentity | undefined;
   readonly sealed: SecretStoreFileIdentity | undefined;
   readonly v1Next: SecretStoreFileIdentity | undefined;
@@ -270,6 +271,7 @@ type MarkerFacts = {
   readonly fence: SecretStoreFileIdentity | undefined;
   readonly fenceStage: SecretStoreFileIdentity | undefined;
   readonly retiree: SecretStoreFileIdentity | undefined;
+  readonly retireeHasRecords: boolean;
   readonly manifest?: string | null;
   readonly retirement?: RetirementProof | null;
 };
@@ -303,18 +305,28 @@ function markerCandidates(facts: MarkerFacts): ReadonlyArray<MarkerCandidate> {
     action,
     journal,
     operation,
+    rootPresent,
     keyId,
     keyFile,
     fence,
     fenceStage,
     retiree,
+    retireeHasRecords,
     manifest,
     retirement,
   } = facts;
   if (typeof action !== "string" || journal === undefined || keyId === undefined) return [];
-  if ((action === "abort-upgrade" || action === "finish-legacy-cleanup") && operation === undefined)
+  if (
+    (action === "abort-upgrade" || action === "finish-legacy-cleanup") &&
+    !rootPresent &&
+    operation === undefined
+  )
     return [{ journal: { version: 1, phase: "legacy" } }];
-  if ((action === "abort-downgrade" || action === "finish-v2-cleanup") && operation === undefined)
+  if (
+    (action === "abort-downgrade" || action === "finish-v2-cleanup") &&
+    !rootPresent &&
+    operation === undefined
+  )
     return [{ journal: { version: 1, phase: "v2", keyId } }];
   if (action === "commit-v2" || action === "commit-legacy") {
     const liveFence = action === "commit-v2" ? fence : fenceStage;
@@ -335,7 +347,9 @@ function markerCandidates(facts: MarkerFacts): ReadonlyArray<MarkerCandidate> {
     "cleanupOperationId" in journal &&
     retiree !== undefined
   )
-    return retirementCandidates(journal, retiree, retirement);
+    return retireeHasRecords || journal.retirement === undefined
+      ? retirementCandidates(journal, retiree, retirement)
+      : [];
   if ((action !== "abort-upgrade" && action !== "abort-downgrade") || operation === undefined)
     return [];
   const prepare = journal as PrepareSecretStoreJournal;
@@ -346,7 +360,10 @@ function markerCandidates(facts: MarkerFacts): ReadonlyArray<MarkerCandidate> {
   if (candidate === undefined) return [];
   if (prepare.candidateDir === undefined)
     return [{ journal: { ...prepare, candidateDir: candidate } }];
-  const retiring = retirementCandidates(prepare, candidate, retirement);
+  const retiring =
+    retireeHasRecords || prepare.retirement === undefined
+      ? retirementCandidates(prepare, candidate, retirement)
+      : [];
   const source = upgrading ? facts.legacy : facts.sealed;
   if (
     prepare.retirement !== undefined ||

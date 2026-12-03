@@ -39,6 +39,7 @@ it.each([
       keyId,
       keyFile: undefined,
       operation: undefined,
+      rootPresent: false,
       legacy: undefined,
       sealed: undefined,
       v1Next: undefined,
@@ -46,6 +47,7 @@ it.each([
       fence: undefined,
       fenceStage: undefined,
       retiree: undefined,
+      retireeHasRecords: false,
     }).kind,
   ).toBe(expected);
 });

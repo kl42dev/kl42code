@@ -354,14 +354,21 @@ async function markerProof<A>(gather: () => Promise<A>): Promise<A | null> {
   }
 }
 
-function observeSealedRecords(directory: StoreDirectory, keyId: string) {
-  const names = directory.names();
+function observeSealedRecords(directory: StoreDirectory, keyId: string, allowScratch: boolean) {
+  const names: string[] = [];
   let recordTemp: RecoveryDisk["recordTemp"];
-  for (const name of names) {
-    if (isRecordBasename(name)) continue;
+  for (const name of directory.names()) {
     try {
-      using file = openSealedRecordTemp(directory, name, keyId);
-      if (file !== undefined) recordTemp = "owned";
+      if (isRecordBasename(name)) {
+        const stat = directory.statAt(name);
+        if (stat === null) continue;
+        using _file = openSealedStoreRecord(directory, name, stat);
+        names.push(name);
+      } else {
+        if (!allowScratch) return { names, recordTemp: "foreign" as const };
+        using file = openSealedRecordTemp(directory, name, keyId);
+        if (file !== undefined) recordTemp = "owned";
+      }
     } catch (cause) {
       if (
         ((isSkillTreeNativeError(cause) && cause.reason === "missing") ||
@@ -374,7 +381,7 @@ function observeSealedRecords(directory: StoreDirectory, keyId: string) {
       throw cause;
     }
   }
-  return { names: names.filter(isRecordBasename), recordTemp };
+  return { names, recordTemp };
 }
 
 export type Observed = {
@@ -476,8 +483,8 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
     journal !== undefined && "retirement" in journal ? journal.retirement : undefined;
   const retirementKind = retirementState(journal);
   const records =
-    phase === "v2" && keyId !== undefined && sealed.directory !== undefined
-      ? observeSealedRecords(sealed.directory, keyId)
+    keyId !== undefined && sealed.directory !== undefined
+      ? observeSealedRecords(sealed.directory, keyId, phase === "v2")
       : undefined;
 
   const published = journal !== undefined && "sourceDir" in journal ? journal : undefined;
@@ -574,6 +581,7 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
         keyId: key.key?.id,
         keyFile: key.key?.identity,
         operation: operation?.identity,
+        rootPresent: root !== undefined,
         legacy: legacy.directory?.identity,
         sealed: sealed.directory?.identity,
         v1Next: v1Next.directory?.identity,
@@ -581,12 +589,13 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
         fence: fence?.file?.identity,
         fenceStage: fenceStage?.file?.identity,
         retiree: retiree?.identity,
+        retireeHasRecords: retiree !== undefined && retiree.names().length !== 0,
       },
     };
   };
   if (depth === "layout") {
     const action = decideSecretStoreRecovery(phase, layout);
-    if (next === undefined) return finish(action);
+    if (next === undefined || typeof action !== "string") return finish(action);
     const { kind } = markerTempMeaning(next.bytes, markerState(action).facts);
     return finish(decideSecretStoreRecovery(phase, { ...layout, markerTemp: kind }));
   }
@@ -645,7 +654,7 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
         action = decideSecretStoreRecovery(phase, disk);
       }
     }
-    if (next !== undefined) {
+    if (next !== undefined && typeof action === "string") {
       const { retiree, facts } = markerState(action);
       let meaning = markerTempMeaning(next.bytes, facts);
       const provedRetirement =

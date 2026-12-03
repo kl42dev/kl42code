@@ -830,6 +830,130 @@ it.effect.each([
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each([
+  ["corrupt live record", "record_corrupt"],
+  ["missing key", "key_missing"],
+  ["changed retirement remainder", "manifest_mismatch"],
+] as const)("keeps the original refusal with a marker temp and %s", ([fault, reason]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-marker-refusal-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    if (fault === "changed retirement remainder") {
+      expect(yield* run(fixture, "upgrade", "retirement-marker:after-partial-write")).toBe(
+        interruption,
+      );
+      const root = NodePath.join(fixture.stateDir, ".secret-store-transition");
+      const parked = NodePath.join(root, NodeFS.readdirSync(root)[0]!, "v1.previous", record);
+      NodeFS.writeFileSync(parked, "changed");
+    } else {
+      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      expect(yield* run(fixture, "downgrade", "downgrade_prepare-marker:after-partial-write")).toBe(
+        interruption,
+      );
+      if (fault === "missing key") {
+        NodeFS.unlinkSync(
+          NodePath.join(fixture.baseDir, "private-keys", "server-secret-store-key.v1"),
+        );
+      } else {
+        NodeFS.writeFileSync(NodePath.join(fixture.stateDir, "secrets-v2", record), "changed");
+      }
+    }
+    const next = NodePath.join(fixture.stateDir, "secret-store-layout.json.next");
+    expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toEqual({
+      refuse: reason,
+    });
+    expect(yield* run(fixture, "recover")).toMatchObject({ reason });
+    expect(NodeFS.existsSync(next)).toBe(true);
+  }),
+);
+
+it.effect.each([
+  ["upgrade", "transition-retired:before-rmdir", "unexpected_marker_temp"],
+  ["downgrade", "transition-retired:before-rmdir", "unexpected_marker_temp"],
+  ["upgrade", "retirement-park:before-rmdir", "unexpected_marker_temp"],
+  ["downgrade", "retirement-park:before-rmdir", "unexpected_marker_temp"],
+  ["upgrade", "transition-retired:after-rmdir", "discard-marker-temp"],
+  ["downgrade", "transition-retired:after-rmdir", "discard-marker-temp"],
+] as const)("empty marker authorship in %s at %s", ([direction, cut, expected]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-empty-retirement-marker-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    if (direction === "downgrade")
+      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    expect(yield* run(fixture, direction, cut)).toBe(interruption);
+    const next = NodePath.join(fixture.stateDir, "secret-store-layout.json.next");
+    NodeFS.writeFileSync(next, "", { mode: 0o600 });
+    const status = yield* Effect.promise(() => statusSecretStore(fixture));
+    if (expected === "discard-marker-temp") {
+      expect(status.action).toBe(expected);
+      expect(yield* run(fixture, "recover")).toMatchObject({
+        action: direction === "upgrade" ? "v2" : "legacy",
+      });
+      expect(NodeFS.existsSync(next)).toBe(false);
+    } else {
+      expect(status.action).toEqual({ refuse: expected });
+      expect(yield* run(fixture, "recover")).toMatchObject({ reason: expected });
+      expect(NodeFS.existsSync(next)).toBe(true);
+    }
+  }),
+);
+
+it.effect.each([
+  ["wide sealed record", "v2"],
+  ["sealed record directory", "v2"],
+  ["foreign name during upgrade cleanup", "v2_cleanup"],
+  ["writer scratch during upgrade cleanup", "v2_cleanup"],
+  ["foreign name during downgrade prepare", "downgrade_prepare"],
+] as const)("reports a sealed member as an unexpected artifact for %s", ([member, phase]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-invalid-sealed-member-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    if (phase === "v2_cleanup") {
+      expect(yield* run(fixture, "upgrade", "v2_cleanup:after-rename")).toBe(interruption);
+    } else {
+      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      if (phase === "downgrade_prepare") {
+        expect(yield* run(fixture, "downgrade", "downgrade_prepare:after-rename")).toBe(
+          interruption,
+        );
+      }
+    }
+    const sealed = NodePath.join(fixture.stateDir, "secrets-v2");
+    switch (member) {
+      case "wide sealed record":
+        NodeFS.chmodSync(NodePath.join(sealed, record), 0o644);
+        break;
+      case "sealed record directory":
+        NodeFS.mkdirSync(NodePath.join(sealed, "stray.bin"));
+        break;
+      case "writer scratch during upgrade cleanup":
+        NodeFS.writeFileSync(
+          NodePath.join(sealed, ".record.11111111-2222-4333-8444-555555555555.tmp"),
+          "",
+          { mode: 0o600 },
+        );
+        break;
+      default:
+        NodeFS.writeFileSync(NodePath.join(sealed, "stray.txt"), "fixture", { mode: 0o600 });
+    }
+    const reason = "unexpected_artifact";
+    expect
+      .soft(classifySecretStoreLayout(fixture.stateDir))
+      .toMatchObject({ status: "unsafe_layout", reason });
+    expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
+      phase,
+      action: { refuse: reason },
+    });
+    expect(yield* run(fixture, "recover")).toMatchObject({ reason });
+  }),
+);
+
 it.effect("one recover discards both owned marker and record scratch on a sealed home", () =>
   Effect.gen(function* () {
     const fixture = yield* acquireIsolatedHomeFixture("t3-recover-two-temps-", {
