@@ -1,12 +1,6 @@
-import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
 import { isRecordBasename, SecretStoreFormatError } from "./SecretStoreFormat.ts";
 import { recordTempMeaning } from "./secretStoreEntries.ts";
-import {
-  isSecretStoreDiskError,
-  SecretStoreDiskError,
-  type StoreDirectory,
-  type StoreFile,
-} from "./secretStoreFiles.ts";
+import { SecretStoreDiskError, type StoreDirectory } from "./secretStoreFiles.ts";
 import { RECORD_HEADER_BYTES, RECORD_TEMP_NAME } from "./secretStoreTemp.ts";
 
 export function openSealedStoreRecord(
@@ -23,20 +17,8 @@ export function openSealedRecordTemp(directory: StoreDirectory, name: string, ke
     throw new SecretStoreDiskError({ reason: "unexpected_artifact" });
   const stat = directory.statAt(name);
   if (stat === null) return undefined;
-  let file: StoreFile;
-  try {
-    directory.requireExactName(name);
-    file = directory.file(name, stat);
-  } catch (cause) {
-    if (isSkillTreeNativeError(cause) && cause.reason === "missing") return undefined;
-    if (
-      isSecretStoreDiskError(cause) &&
-      cause.reason === "unexpected_artifact" &&
-      directory.statAt(name) === null
-    )
-      return undefined;
-    throw cause;
-  }
+  directory.requireExactName(name);
+  const file = directory.file(name, stat);
   try {
     const meaning = recordTempMeaning(
       name,

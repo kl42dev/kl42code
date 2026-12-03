@@ -18,7 +18,7 @@ import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
-import { StoreDirectory } from "./secretStoreFiles.ts";
+import { StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
 import {
   finishOwnedSecretStoreCleanup,
   runSecretStoreTransition,
@@ -410,6 +410,53 @@ it.effect.each([
     expect(sawScratch).toBe(true);
     expect(admission._tag === "Success" ? "admitted" : admission.failure.reason).toBe(expected);
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  ["create attaches", "attach", false],
+  ["set reads", "read", false],
+  ["set reads a replaced scratch", "read", true],
+] as const)("status when a writer publishes as %s", ([_label, boundary, replace]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-scratch-attach-race-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    const directory = NodePath.join(fixture.stateDir, "secrets-v2");
+    const destination = NodePath.join(directory, record);
+    const name = ".record.11111111-2222-4333-8444-555555555555.tmp";
+    const scratch = NodePath.join(directory, name);
+    if (boundary === "attach") NodeFS.renameSync(destination, scratch);
+    else NodeFS.copyFileSync(destination, scratch, NodeFS.constants.COPYFILE_EXCL);
+    let published = false;
+    const publish = (file: StoreFile, at: "attach" | "read") => {
+      if (file.name !== name || at !== boundary || published) return;
+      published = true;
+      NodeFS.renameSync(scratch, destination);
+      if (replace) NodeFS.writeFileSync(scratch, "replacement", { mode: 0o600 });
+    };
+    const attach = StoreFile.prototype.assertAttached;
+    const read = StoreFile.prototype.readBounded;
+    using _attach = vi.spyOn(StoreFile.prototype, "assertAttached").mockImplementation(function (
+      this: StoreFile,
+    ) {
+      publish(this, "attach");
+      return attach.call(this);
+    });
+    using _read = vi.spyOn(StoreFile.prototype, "readBounded").mockImplementation(function (
+      this: StoreFile,
+      ...args
+    ) {
+      publish(this, "read");
+      return read.apply(this, args);
+    });
+    const status = yield* Effect.promise(() => statusSecretStore(fixture));
+    expect(published).toBe(true);
+    expect(status.action).toEqual(replace ? { refuse: "identity_mismatch" } : "v2");
+    expect(status).not.toHaveProperty("recordTemp");
+    expect(NodeFS.existsSync(scratch)).toBe(replace);
+  }),
 );
 
 it.effect("read-only admission falls back on a sealed home without a lock", () =>

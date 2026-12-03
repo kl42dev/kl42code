@@ -359,12 +359,20 @@ function observeSealedRecords(directory: StoreDirectory, keyId: string) {
   let recordTemp: RecoveryDisk["recordTemp"];
   for (const name of names) {
     if (isRecordBasename(name)) continue;
-    const scratch = observeStoreEntry(() => {
+    try {
       using file = openSealedRecordTemp(directory, name, keyId);
-      return file !== undefined;
-    });
-    if (scratch.invalid) return { names, recordTemp: "foreign" as const };
-    if (scratch.entry === true) recordTemp = "owned";
+      if (file !== undefined) recordTemp = "owned";
+    } catch (cause) {
+      if (
+        ((isSkillTreeNativeError(cause) && cause.reason === "missing") ||
+          (isSecretStoreDiskError(cause) && cause.reason === "identity_mismatch") ||
+          isInvalidEntry(cause)) &&
+        directory.statAt(name) === null
+      )
+        continue;
+      if (isInvalidEntry(cause)) return { names, recordTemp: "foreign" as const };
+      throw cause;
+    }
   }
   return { names: names.filter(isRecordBasename), recordTemp };
 }
