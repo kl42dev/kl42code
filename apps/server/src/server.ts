@@ -1110,7 +1110,7 @@ const layerMakeServer = Layer.unwrap(
     const initialConfig = yield* ServerConfig.ServerConfig;
     const fs = yield* FileSystem.FileSystem;
     const trialUpdateId = yield* ServiceLauncherClient.resolveTrialUpdateId(initialConfig.baseDir);
-    yield* SecretStoreAdmission.checkServiceUpdateAdmission(
+    yield* SecretStoreAdmission.checkStartupLayoutReadOnly(
       initialConfig.baseDir,
       initialConfig.stateDir,
       trialUpdateId,

@@ -36,9 +36,12 @@ export interface SecretStoreLayoutClassification {
   readonly reason?: RecoveryRefusal;
 }
 
-export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutClassification {
-  const quick = probeUntouchedSecretStore(stateDir);
+export function classifySecretStoreLayout(
+  stateDir: string,
+  baseDir = NodePath.dirname(stateDir),
+): SecretStoreLayoutClassification {
+  const quick = probeUntouchedSecretStore(stateDir, baseDir);
   return quick === undefined
-    ? observeSecretStoreLayout({ stateDir, baseDir: NodePath.dirname(stateDir) })
+    ? observeSecretStoreLayout({ stateDir, baseDir })
     : { status: quick === "absent" ? "legacy" : quick };
 }

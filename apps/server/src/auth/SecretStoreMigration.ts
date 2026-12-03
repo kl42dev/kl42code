@@ -104,7 +104,14 @@ function tryStatusRecordLease(stateDir: string, lifetime: DisposableStack) {
 }
 
 export async function statusSecretStore(paths: MigrationPaths) {
-  const quick = probeUntouchedSecretStore(paths.stateDir);
+  const quick = probeUntouchedSecretStore(paths.stateDir, paths.baseDir);
+  if (quick === "restore_journal") {
+    return {
+      phase: "unavailable",
+      action: { refuse: "restore_journal" },
+      upgradeRefusal: undefined,
+    } as const;
+  }
   if (quick !== "legacy" && quick !== "absent") {
     using scope = new DisposableStack();
     const lease = tryStatusRecordLease(paths.stateDir, scope);
@@ -683,7 +690,7 @@ export const runAdmittedSecretStoreTransition = Effect.fn(
 
 export const finishOwnedSecretStoreCleanup = Effect.fn("SecretStoreMigration.finishOwnedCleanup")(
   function* (paths: MigrationPaths) {
-    const { status } = classifySecretStoreLayout(paths.stateDir);
+    const { status } = classifySecretStoreLayout(paths.stateDir, paths.baseDir);
     if (status !== "legacy_cleanup" && status !== "v2_cleanup") return;
     const platform = yield* HostProcess.Platform;
     const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
@@ -715,8 +722,17 @@ export const finishOwnedSecretStoreCleanup = Effect.fn("SecretStoreMigration.fin
 export const verifyAdmittedSecretStoreAtStartup = Effect.fn(
   "SecretStoreMigration.verifyAdmittedStartup",
 )(function* (paths: MigrationPaths, lease: SecretStoreAdmission.SecretStoreLayoutLeaseWitness) {
-  const layout = classifySecretStoreLayout(paths.stateDir);
-  if (layout.status !== "v2" || layout.keyId === undefined) return;
+  const layout = classifySecretStoreLayout(paths.stateDir, paths.baseDir);
+  if (layout.status === "legacy") return;
+  const refusal = SecretStoreAdmission.layoutAdmissionRefusal(layout, "stable");
+  if (refusal !== undefined) {
+    return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
+      baseDir: paths.baseDir,
+      stateDir: paths.stateDir,
+      reason: refusal,
+    });
+  }
+  const keyId = layout.keyId!;
   const platform = yield* HostProcess.Platform;
   yield* withStoreWriter(lease, (writer) =>
     withMaintenanceTask(async (signal) => {
@@ -729,7 +745,7 @@ export const verifyAdmittedSecretStoreAtStartup = Effect.fn(
           typeof observed.action === "object" ? observed.action.refuse : "layout_recovery";
         throw new SecretStoreTransitionError(reason);
       }
-      if (observed.recordTemp === "owned") sweepSealedRecordTemps(observed.sealed!, layout.keyId!);
+      if (observed.recordTemp === "owned") sweepSealedRecordTemps(observed.sealed!, keyId);
     }),
   ).pipe(
     Effect.mapError(

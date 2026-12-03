@@ -128,20 +128,24 @@ export function resolveDatabasePath(logicalPath: string): string {
   throw new Error("Could not resolve the database target.");
 }
 
-export function serviceDatabaseDirectories(stateDir: string): ReadonlyArray<string> {
+export function resolveServiceDatabaseDirectories(stateDir: string) {
   try {
     const canonical = NodeFS.realpathSync.native(stateDir);
     const paths = ["statev2.sqlite", "state.sqlite"].map((file) =>
       NodePath.dirname(resolveDatabasePath(NodePath.join(canonical, file))),
     );
-    return [...new Set([canonical, ...paths])].sort();
+    return { canonical, directories: [...new Set([canonical, ...paths])].sort() };
   } catch (cause) {
     if (
       (cause as NodeJS.ErrnoException).code === "ENOENT" &&
       NodeFS.lstatSync(stateDir, { throwIfNoEntry: false }) === undefined
     ) {
-      return [];
+      return { canonical: undefined, directories: [] };
     }
     throw cause;
   }
+}
+
+export function serviceDatabaseDirectories(stateDir: string): ReadonlyArray<string> {
+  return resolveServiceDatabaseDirectories(stateDir).directories;
 }

@@ -16,7 +16,7 @@ import {
 } from "../auth/SecretStoreMigration.ts";
 import {
   isSecretStoreDiskError,
-  openSecretStoreBase,
+  openSecretStoreForObservation,
   openSecretStoreHome,
   SecretStoreDiskError,
 } from "../auth/secretStoreFiles.ts";
@@ -106,21 +106,24 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
         : diskReason(cause),
       statusCommand,
     );
-  const untouched =
-    operation === "recover" && probeUntouchedSecretStore(paths.stateDir) === "legacy";
+  const quick = probeUntouchedSecretStore(paths.stateDir, paths.baseDir);
+  if (quick === "restore_journal")
+    return yield* fail("restore_journal", `t3 backup recover --base-dir ${argument}`);
+  const untouched = operation === "recover" && quick === "legacy";
   const stateExists =
     untouched ||
     (yield* Effect.try({
       try: () => {
-        using home = openSecretStoreBase(paths.baseDir, paths.stateDir, platform, architecture);
+        using home = openSecretStoreForObservation(
+          paths.baseDir,
+          paths.stateDir,
+          platform,
+          architecture,
+        );
         if (home === undefined && operation !== "recover") {
           throw new SecretStoreDiskError({ reason: "unsafe_home" });
         }
-        using state = home?.base.directory("userdata", "home");
-        if (state !== undefined && !state.native.isLocalStoreVolume(state.fd)) {
-          throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
-        }
-        return state !== undefined;
+        return home?.state !== undefined;
       },
       catch: explainHomeError,
     }));
@@ -131,7 +134,10 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     if (typeof absent.action === "object") return yield* fail(absent.action.refuse, statusCommand);
     if (absent.phase === "absent" && absent.action === "legacy") return absent;
   }
-  if (operation === "upgrade" && classifySecretStoreLayout(paths.stateDir).status === "legacy") {
+  if (
+    operation === "upgrade" &&
+    classifySecretStoreLayout(paths.stateDir, paths.baseDir).status === "legacy"
+  ) {
     const status = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
     if (status.upgradeRefusal !== undefined)
       return yield* fail(status.upgradeRefusal, statusCommand);
@@ -226,7 +232,10 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
   ) {
     return yield* fail("service_selection_changed", retryCommand);
   }
-  if (operation === "recover" && probeUntouchedSecretStore(paths.stateDir) === "legacy") {
+  if (
+    operation === "recover" &&
+    probeUntouchedSecretStore(paths.stateDir, paths.baseDir) === "legacy"
+  ) {
     const current = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
     if (current.action === "legacy") return current;
   }

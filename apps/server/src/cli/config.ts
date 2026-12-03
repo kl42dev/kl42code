@@ -413,7 +413,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   }
   const layout =
     options?.deferSecretStoreCleanup === true
-      ? classifySecretStoreLayout(derivedPaths.stateDir).status
+      ? classifySecretStoreLayout(derivedPaths.stateDir, baseDir).status
       : undefined;
   const deferredObservability = layout === "legacy_cleanup" || layout === "v2_cleanup";
   const persistedObservabilitySettings =

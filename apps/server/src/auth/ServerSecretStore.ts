@@ -605,7 +605,7 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     Effect.try({
       try: () => {
         using scope = new DisposableStack();
-        const home = scope.use(openSecretStoreHome(config.baseDir, layout.stateDir, platform));
+        const home = scope.use(openSecretStoreHome(config.baseDir, config.stateDir, platform));
         const directory = scope.use(home.state.directory(V2_SECRETS_DIRNAME));
         const observed = scope.use(observeLocalKey(home, keyId));
         if (
@@ -939,13 +939,14 @@ const makeAdmittedStore = Effect.fn("ServerSecretStore.makeAdmittedStore")(funct
   config: ServerConfig.ServerConfig["Service"],
   layout: SecretStoreAdmission.SecretStoreLayoutLeaseWitness,
 ) {
-  const classification = classifySecretStoreLayout(layout.stateDir);
+  const classification = classifySecretStoreLayout(config.stateDir, config.baseDir);
   if (classification.status === "legacy") return yield* makeLegacyDirectoryStore(config.secretsDir);
   if (classification.status === "v2" && classification.keyId !== undefined) {
     return yield* makeV2Store(config, layout, classification.keyId);
   }
   return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
-    reason: "layout_recovery",
+    reason:
+      SecretStoreAdmission.layoutAdmissionRefusal(classification, "stable") ?? "layout_recovery",
     baseDir: config.baseDir,
     stateDir: config.stateDir,
   });

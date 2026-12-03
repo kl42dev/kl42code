@@ -80,6 +80,7 @@ const conversionNames = [
 
 export function probeUntouchedSecretStore(
   stateDir: string,
+  baseDir = NodePath.dirname(stateDir),
 ): "legacy" | "absent" | "restore_journal" | "unsafe_layout" | undefined {
   try {
     const state = NodeFS.lstatSync(stateDir, { throwIfNoEntry: false });
@@ -97,7 +98,7 @@ export function probeUntouchedSecretStore(
       const legacy = entry(LEGACY_SECRETS_DIRNAME);
       if (legacy !== undefined && !legacy.isDirectory()) return undefined;
     }
-    const nextKey = NodePath.join(NodePath.dirname(stateDir), KEY_DIRECTORY, KEY_TEMP_NAME);
+    const nextKey = NodePath.join(baseDir, KEY_DIRECTORY, KEY_TEMP_NAME);
     try {
       if (NodeFS.lstatSync(nextKey, { throwIfNoEntry: false }) !== undefined) return undefined;
     } catch (cause) {

@@ -979,3 +979,114 @@ export const reviewImages = [
     return configuredSpelling(subNfd, subNfc);
   }),
 ] as const;
+
+function reviewBaseLink(fixture: IsolatedHomeFixture): FixturePaths {
+  const baseDir = NodePath.join(fixture.fixtureRoot, "base-link");
+  NodeFS.symlinkSync(fixture.baseDir, baseDir);
+  return { baseDir, stateDir: NodePath.join(baseDir, "userdata") };
+}
+
+function reviewStateLink(fixture: IsolatedHomeFixture, target: string) {
+  NodeFS.rmdirSync(fixture.stateDir);
+  NodeFS.symlinkSync(target, fixture.stateDir);
+}
+
+function reviewLegacyMarker(stateDir: string) {
+  NodeFS.writeFileSync(
+    NodePath.join(stateDir, "secret-store-layout.json"),
+    '{"version":1,"phase":"legacy"}\n',
+    { mode: 0o600 },
+  );
+}
+
+function reviewUppercaseState(fixture: IsolatedHomeFixture) {
+  const temporary = NodePath.join(fixture.baseDir, "temp-userdata");
+  NodeFS.renameSync(fixture.stateDir, temporary);
+  NodeFS.renameSync(temporary, NodePath.join(fixture.baseDir, "USERDATA"));
+}
+
+export const fourthReviewPaths: ReadonlyArray<{
+  readonly label: string;
+  readonly setup: Setup;
+  readonly caseAlias?: boolean;
+  readonly restore?: boolean;
+}> = [
+  {
+    label: "Q2-A1: base symlink to a sealed home",
+    setup: async (f) => {
+      await sealed(f);
+      return reviewBaseLink(f);
+    },
+  },
+  {
+    label: "Q2-A2: base symlink to a sealed home with a corrupt record",
+    setup: async (f) => {
+      await sealed(f);
+      NodeFS.writeFileSync(NodePath.join(f.stateDir, "secrets-v2", record), "corrupt", {
+        mode: 0o600,
+      });
+      return reviewBaseLink(f);
+    },
+  },
+  {
+    label: "Q2-B1: userdata symlink to a marked legacy store",
+    setup: (f) => {
+      const target = NodePath.join(f.fixtureRoot, "real-userdata");
+      NodeFS.mkdirSync(target);
+      seed({ baseDir: f.fixtureRoot, stateDir: target });
+      reviewLegacyMarker(target);
+      reviewStateLink(f, target);
+    },
+  },
+  {
+    label: "Q2-B2: userdata symlink to an interrupted restore",
+    restore: true,
+    setup: (f) => {
+      const target = NodePath.join(f.fixtureRoot, "real-userdata");
+      NodeFS.mkdirSync(target);
+      NodeFS.writeFileSync(NodePath.join(target, "environment-restore-journal.json"), "{}");
+      reviewStateLink(f, target);
+    },
+  },
+  {
+    label: "Q2-B3: userdata symlink with a foreign key temp in the configured base",
+    setup: (f) => {
+      const target = NodePath.join(f.fixtureRoot, "real-userdata");
+      NodeFS.mkdirSync(target);
+      seed({ baseDir: f.fixtureRoot, stateDir: target });
+      reviewStateLink(f, target);
+      const keys = NodePath.join(f.baseDir, "private-keys");
+      NodeFS.mkdirSync(keys, { mode: 0o700 });
+      NodeFS.writeFileSync(NodePath.join(keys, ".server-secret-store-key.v1.next"), "foreign", {
+        mode: 0o600,
+      });
+    },
+  },
+  {
+    label: "Q2-B4: userdata symlink to a different sealed home",
+    setup: async (f) => {
+      const baseDir = NodePath.join(f.fixtureRoot, "other-home");
+      const stateDir = NodePath.join(baseDir, "userdata");
+      NodeFS.mkdirSync(stateDir, { recursive: true });
+      await sealed({ baseDir, stateDir });
+      reviewStateLink(f, stateDir);
+    },
+  },
+  {
+    label: "Q2-C1: sealed store in USERDATA",
+    caseAlias: true,
+    setup: async (f) => {
+      await sealed(f);
+      reviewUppercaseState(f);
+    },
+  },
+  {
+    label: "Q2-C2: marked legacy store in USERDATA",
+    caseAlias: true,
+    setup: (f) => {
+      seed(f);
+      reviewLegacyMarker(f.stateDir);
+      reviewUppercaseState(f);
+    },
+  },
+];

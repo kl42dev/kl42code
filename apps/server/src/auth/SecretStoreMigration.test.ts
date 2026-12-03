@@ -21,7 +21,7 @@ import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks, reserveStoreWriter } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
 import { StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
-import { reviewImages } from "./secretStoreReviewImages.testkit.ts";
+import { fourthReviewPaths, reviewImages } from "./secretStoreReviewImages.testkit.ts";
 import {
   finishOwnedSecretStoreCleanup,
   runSecretStoreTransition,
@@ -432,6 +432,47 @@ it.effect.each(reviewImages)("third-review layout agreement for $label", (image)
     }
     const { answers } = yield* assessLayout(fixture, beforeStartup);
     expect(answers).toEqual(expected);
+  }).pipe(Effect.provide(layoutTestLayers)),
+);
+
+it.effect.each(fourthReviewPaths)("uses the configured home for $label", (image) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-layout-configured-home-", {
+      createStateDir: true,
+    });
+    const configured = { ...fixture, ...(yield* Effect.promise(async () => image.setup(fixture))) };
+    if (image.caseAlias && !NodeFS.existsSync(configured.stateDir)) return;
+    const admission = yield* SecretStoreAdmission.checkStableLayoutReadOnly(
+      configured.baseDir,
+      configured.stateDir,
+    ).pipe(Effect.result);
+    expect.soft(admission._tag).toBe("Failure");
+    const lease = acquireLayoutLocks(configured.stateDir, [], {
+      mode: "shared",
+      busyTimeoutMs: 0,
+      createIfMissing: true,
+    });
+    try {
+      expect
+        .soft(
+          (yield* verifyAdmittedSecretStoreAtStartup(configured, {
+            ...lease,
+            baseDir: configured.baseDir,
+          }).pipe(Effect.result))._tag,
+        )
+        .toBe("Failure");
+    } finally {
+      lease.release();
+    }
+    const status = yield* Effect.promise(() => statusSecretStore(configured));
+    expect
+      .soft(status.action)
+      .toEqual({ refuse: image.restore ? "restore_journal" : "unsafe_home" });
+    const recovered = yield* fixtureCli(configured).run("recover").pipe(Effect.result);
+    expect.soft(recovered._tag).toBe("Failure");
+    if (image.restore && recovered._tag === "Failure") {
+      expect(recovered.failure.message).toContain("restore_journal");
+    }
   }).pipe(Effect.provide(layoutTestLayers)),
 );
 

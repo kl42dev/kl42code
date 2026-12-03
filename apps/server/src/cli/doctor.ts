@@ -164,7 +164,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
     });
   }
 
-  if (classifySecretStoreLayout(stateDir).status !== "legacy") {
+  if (classifySecretStoreLayout(stateDir, baseDir).status !== "legacy") {
     const { statusSecretStore } = yield* Effect.promise(
       () => import("../auth/SecretStoreMigration.ts"),
     );

@@ -401,7 +401,7 @@ function openStoreBase(
       throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
     }
     const lifetime = scope.move();
-    return { base, physicalBase, [Symbol.dispose]: () => lifetime.dispose() };
+    return { base, [Symbol.dispose]: () => lifetime.dispose() };
   } catch (cause) {
     if (
       isSkillTreeNativeError(cause) &&
@@ -437,15 +437,10 @@ export function openSecretStoreForObservation(
   signal?: AbortSignal,
 ) {
   using scope = new DisposableStack();
-  const home = scope.use(openStoreBase(baseDir, platform, architecture, signal));
-  const stateParent = NodePath.dirname(stateDir);
-  if (stateParent !== baseDir && stateParent !== home?.physicalBase)
-    throw new SecretStoreDiskError({ reason: "unsafe_home" });
+  const home = scope.use(openSecretStoreBase(baseDir, stateDir, platform, architecture, signal));
   if (home === undefined) return undefined;
   const { base } = home;
-  const state = scope.use(
-    base.directory(NodePath.basename(stateDir), "home", createStateIfMissing),
-  );
+  const state = scope.use(base.directory("userdata", "home", createStateIfMissing));
   if (state !== undefined && !base.native.isLocalStoreVolume(state.fd)) {
     throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
   }
@@ -462,8 +457,6 @@ export function openSecretStoreHome(
   createStateIfMissing = false,
   signal?: AbortSignal,
 ) {
-  if (NodePath.basename(stateDir) !== "userdata")
-    throw new SecretStoreDiskError({ reason: "unsafe_home" });
   const home = openSecretStoreForObservation(
     baseDir,
     stateDir,

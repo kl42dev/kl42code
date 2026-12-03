@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Interprets an auxiliary SQLite file alias separately from the configured home.
+import * as NodePath from "node:path";
+
 import { SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -10,6 +13,7 @@ import { ensureMinimalStateDirectory } from "../config.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import {
   readServiceUpdateFence,
+  resolveServiceDatabaseDirectories,
   serviceDatabaseDirectories,
   serviceUpdateFencePath,
 } from "../cloud/serviceUpdateFence.ts";
@@ -19,7 +23,12 @@ import {
   SecretStoreLockError,
   type LayoutLockMode,
 } from "./SecretStoreLock.ts";
-import { classifySecretStoreLayout, probeStateDirectoryStatus } from "./secretStoreLayout.ts";
+import {
+  classifySecretStoreLayout,
+  probeStateDirectoryStatus,
+  probeUntouchedSecretStore,
+  type SecretStoreLayoutClassification,
+} from "./secretStoreLayout.ts";
 
 export { probeStateDirectoryStatus };
 
@@ -177,34 +186,67 @@ const mapLockError = (
         cause: error,
       });
 
+type LayoutPurpose = "legacy" | "stable" | "startup" | "maintenance";
+
+export function layoutAdmissionRefusal(
+  layout: SecretStoreLayoutClassification,
+  purpose: LayoutPurpose,
+): SecretStoreAdmissionReason | undefined {
+  if (layout.status === "restore_journal") return layout.status;
+  if (purpose === "maintenance" || layout.status === "legacy") return undefined;
+  if (layout.status === "legacy_cleanup" || layout.status === "v2_cleanup") {
+    return purpose === "startup" ? undefined : "layout_recovery";
+  }
+  if (layout.status === "v2") {
+    if (purpose === "legacy") return "unsupported_layout";
+    return layout.keyId === undefined ? "layout_recovery" : undefined;
+  }
+  return layout.reason ?? layout.status;
+}
+
 const checkLayoutClassification = Effect.fn("SecretStoreAdmission.checkLayoutClassification")(
+  function* (baseDir: string, stateDir: string, purpose: LayoutPurpose) {
+    const reason = layoutAdmissionRefusal(classifySecretStoreLayout(stateDir, baseDir), purpose);
+    if (reason !== undefined)
+      return yield* new SecretStoreAdmissionError({ reason, baseDir, stateDir });
+  },
+);
+
+const checkDatabaseAliasLayouts = Effect.fn("SecretStoreAdmission.checkDatabaseAliasLayouts")(
   function* (
     baseDir: string,
-    canonicalStateDir: string,
-    purpose: "stable" | "legacy" | "maintenance",
+    canonical: string | undefined,
+    directories: ReadonlyArray<string>,
+    purpose: LayoutPurpose,
   ) {
-    const classification = classifySecretStoreLayout(canonicalStateDir);
-    const refusal = (reason: SecretStoreAdmissionReason) =>
-      new SecretStoreAdmissionError({ reason, baseDir, stateDir: canonicalStateDir });
-    const { status } = classification;
-    if (purpose === "maintenance" && status !== "restore_journal") return;
-    if (status === "legacy") return;
-    if (status === "legacy_cleanup" || status === "v2_cleanup")
-      return yield* refusal("layout_recovery");
-    if (status !== "v2") return yield* refusal(classification.reason ?? status);
-    if (purpose === "legacy") return yield* refusal("unsupported_layout");
+    for (const directory of directories) {
+      if (directory === canonical) continue;
+      if (NodePath.basename(directory) === "userdata") {
+        yield* checkLayoutClassification(NodePath.dirname(directory), directory, purpose);
+        continue;
+      }
+      // A file-only SQLite alias can land outside any T3 home.
+      const quick = probeUntouchedSecretStore(directory);
+      if (quick !== "legacy" && quick !== "absent") {
+        return yield* new SecretStoreAdmissionError({
+          baseDir,
+          stateDir: directory,
+          reason: quick ?? "unsupported_layout",
+        });
+      }
+    }
   },
 );
 
 export const checkServiceUpdateAdmission = Effect.fn(
   "SecretStoreAdmission.checkServiceUpdateAdmission",
 )(function* (baseDir: string, stateDir: string, trialUpdateId?: string) {
-  const directories = yield* Effect.try({
-    try: () => serviceDatabaseDirectories(stateDir),
+  const targets = yield* Effect.try({
+    try: () => resolveServiceDatabaseDirectories(stateDir),
     catch: (cause) =>
       new SecretStoreAdmissionError({ reason: "unsafe_layout", baseDir, stateDir, cause }),
   });
-  for (const directory of directories) {
+  for (const directory of targets.directories) {
     const fence = yield* Effect.try({
       try: () => readServiceUpdateFence(directory),
       catch: (cause) =>
@@ -225,25 +267,35 @@ export const checkServiceUpdateAdmission = Effect.fn(
       });
     }
   }
-  return directories;
+  return targets;
 });
 
-const checkLayoutReadOnly = (baseDir: string, stateDir: string, purpose: "legacy" | "stable") =>
-  checkServiceUpdateAdmission(baseDir, stateDir).pipe(
-    Effect.flatMap((directories) =>
-      Effect.forEach(
-        directories.length === 0 ? [stateDir] : directories,
-        (directory) => checkLayoutClassification(baseDir, directory, purpose),
-        { discard: true },
-      ),
-    ),
+const checkLayoutReadOnly = Effect.fn("SecretStoreAdmission.checkLayoutReadOnly")(function* (
+  baseDir: string,
+  stateDir: string,
+  purpose: LayoutPurpose,
+  trialUpdateId?: string,
+) {
+  const { canonical, directories } = yield* checkServiceUpdateAdmission(
+    baseDir,
+    stateDir,
+    trialUpdateId,
   );
+  yield* checkLayoutClassification(baseDir, stateDir, purpose);
+  yield* checkDatabaseAliasLayouts(baseDir, canonical, directories, purpose);
+});
 
 export const checkLegacyLayoutReadOnly = (baseDir: string, stateDir: string) =>
   checkLayoutReadOnly(baseDir, stateDir, "legacy");
 
 export const checkStableLayoutReadOnly = (baseDir: string, stateDir: string) =>
   checkLayoutReadOnly(baseDir, stateDir, "stable");
+
+export const checkStartupLayoutReadOnly = (
+  baseDir: string,
+  stateDir: string,
+  trialUpdateId?: string,
+) => checkLayoutReadOnly(baseDir, stateDir, "startup", trialUpdateId);
 
 export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLayoutAdmission")(
   function* (input: {
@@ -255,11 +307,13 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
     readonly trialUpdateId?: string | undefined;
     readonly purpose?: "stable" | "legacy" | "maintenance";
   }) {
-    const directories = yield* checkServiceUpdateAdmission(
+    const { directories } = yield* checkServiceUpdateAdmission(
       input.baseDir,
       input.stateDir,
       input.trialUpdateId,
     );
+    const purpose = input.purpose ?? "stable";
+    yield* checkLayoutClassification(input.baseDir, input.stateDir, purpose);
     const lease = yield* Effect.acquireRelease(
       Effect.try({
         try: () => acquireLayoutLocks(input.stateDir, directories, input),
@@ -267,7 +321,7 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
       }),
       (lease) => Effect.sync(lease.release),
     );
-    const checked = yield* checkServiceUpdateAdmission(
+    const { directories: checked } = yield* checkServiceUpdateAdmission(
       input.baseDir,
       input.stateDir,
       input.trialUpdateId,
@@ -295,9 +349,8 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
         stateDir: input.stateDir,
       });
     }
-    for (const directory of checked) {
-      yield* checkLayoutClassification(input.baseDir, directory, input.purpose ?? "stable");
-    }
+    yield* checkLayoutClassification(input.baseDir, input.stateDir, purpose);
+    yield* checkDatabaseAliasLayouts(input.baseDir, lease.stateDir, checked, purpose);
 
     return {
       baseDir: input.baseDir,
@@ -318,7 +371,7 @@ export const assertInheritedLayoutAdmission = Effect.fn(
     try: () => witness.assertHeld(input.stateDir),
     catch: (cause) => mapLockError(cause, input.baseDir, input.stateDir),
   });
-  yield* checkLayoutClassification(input.baseDir, witness.stateDir, "stable");
+  yield* checkLayoutClassification(input.baseDir, input.stateDir, "stable");
 });
 
 /**
@@ -363,7 +416,9 @@ export const withManagedHomeAdmission = Effect.fn("SecretStoreAdmission.withMana
     }
     if (stateStatus === "absent") {
       if (input.onAbsent !== undefined) {
-        return yield* input.onAbsent;
+        return yield* checkStableLayoutReadOnly(input.baseDir, input.stateDir).pipe(
+          Effect.andThen(input.onAbsent),
+        );
       }
       if (input.bootstrapRuntimeStatePath !== undefined) {
         const runtimePath = input.bootstrapRuntimeStatePath;
