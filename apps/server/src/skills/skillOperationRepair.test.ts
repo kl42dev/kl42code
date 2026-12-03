@@ -1671,12 +1671,30 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           });
           blockDiscard = false;
           const foreignOpId = remForeignRes.operation.opId;
-          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${foreignOpId}`), {
+          const foreignQuarantinePath = fx.path.join(
+            fx.repo,
+            `.t3-skill-quarantine-${foreignOpId}`,
+          );
+          const oldTreeIno = NodeFS.lstatSync(foreignQuarantinePath, { bigint: true }).ino;
+          // Create the foreign directory while the old tree's inode is still allocated so ext4
+          // cannot reuse the deleted quarantine's inode number for the new foreign leaf.
+          const leafForeignStaging = fx.path.join(
+            fx.repo,
+            ".agents",
+            "skills",
+            `${leafForeign}-staging`,
+          );
+          NodeFS.mkdirSync(leafForeignStaging, { recursive: true });
+          NodeFS.writeFileSync(fx.path.join(leafForeignStaging, "user.txt"), "unadopted-foreign\n");
+          NodeFS.rmSync(foreignQuarantinePath, {
             recursive: true,
             force: true,
           });
-          NodeFS.mkdirSync(leafForeignPath, { recursive: true });
-          NodeFS.writeFileSync(fx.path.join(leafForeignPath, "user.txt"), "unadopted-foreign\n");
+          NodeFS.renameSync(leafForeignStaging, leafForeignPath);
+          assert.notStrictEqual(
+            NodeFS.lstatSync(leafForeignPath, { bigint: true }).ino,
+            oldTreeIno,
+          );
 
           const ackForeignPrev = yield* placements.previewCopyRepair({
             session: SESSION,
