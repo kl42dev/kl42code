@@ -51,7 +51,7 @@ it.effect("converts and downgrades through the CLI with only read-only fake mana
         });
       },
     });
-    const run = (command: "status" | "upgrade" | "downgrade") =>
+    const run = (command: "status" | "upgrade" | "recover" | "downgrade") =>
       runSecretsStore(command, { baseDir: Option.some(fixture.baseDir) }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -80,6 +80,14 @@ it.effect("converts and downgrades through the CLI with only read-only fake mana
     yield* fs.makeDirectory(legacy, { mode: 0o700 });
     const record = path.join(legacy, "opaque.bin");
     yield* fs.writeFile(record, Uint8Array.of(0, 0xff), { mode: 0o600 });
+    const privateKeys = path.join(fixture.baseDir, "private-keys");
+    yield* fs.makeDirectory(privateKeys, { mode: 0o700 });
+    const unpublishedKey = path.join(privateKeys, ".server-secret-store-key.v1.next");
+    yield* fs.writeFileString(unpublishedKey, "T3SK", { mode: 0o600 });
+    yield* run("recover");
+    expect(yield* fs.readDirectory(privateKeys)).toEqual([]);
+    expect(yield* fs.exists(path.join(fixture.stateDir, "secret-store-layout.json"))).toBe(false);
+    expect(Array.from(yield* fs.readFile(record))).toEqual([0, 0xff]);
     yield* fs.link(record, `${record}.0e12fc08-6df3-4ccc-a4c1-10cd40322a2f.tmp`);
     yield* run("upgrade");
     expect(classifySecretStoreLayout(fixture.stateDir).status).toBe("v2");

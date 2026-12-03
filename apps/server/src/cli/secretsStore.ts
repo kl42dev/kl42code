@@ -14,6 +14,7 @@ import {
   statusSecretStore,
 } from "../auth/SecretStoreMigration.ts";
 import { openSecretStoreHome } from "../auth/secretStoreFiles.ts";
+import { probeStateDirectoryStatus } from "../auth/secretStoreLayout.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { proveSecretStoreRollback } from "../cloud/secretStoreRollback.ts";
 import { isExactServiceVersion } from "../cloud/serviceProtocol.ts";
@@ -94,7 +95,14 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
         : statusCommand,
     );
   }
-  if (operation === "recover" && observed.phase === "absent") return observed;
+  if (
+    operation === "recover" &&
+    observed.phase === "absent" &&
+    observed.action === "legacy" &&
+    probeStateDirectoryStatus(paths.stateDir) === "absent"
+  ) {
+    return observed;
+  }
   if (operation === "downgrade" && observed.action === "legacy") {
     return yield* fail("already_legacy", statusCommand);
   }
