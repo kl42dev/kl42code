@@ -411,6 +411,25 @@ function makeDiscardQuarantineStep(
     postimage: input.image.postimage,
     undo: null,
     run: Effect.fn("skillCopySteps.discardQuarantine")(function* (opId) {
+      // R-85 sharpened: resolve the operation's own adopted archive locator FIRST, then prove the
+      // checkout and run the fresh owned-Git exclude gate as the parent's last act immediately
+      // before dispatching discard (which verifies the archive off-loop before native deletion).
+      const locatedResult = yield* Effect.result(
+        deps.journal.locateUndo(opId, "filesystem", "continuation"),
+      );
+      if (Result.isFailure(locatedResult)) {
+        return { kind: "repair-required" as const, reason: "undo-unavailable" };
+      }
+      const locator = locatedResult.success.locators[input.quarantineOrdinal];
+      if (
+        locator === null ||
+        locator === undefined ||
+        locator.byteLength !== input.stagedArchive.byteLength ||
+        locator.sha256 !== input.stagedArchive.sha256
+      ) {
+        return { kind: "repair-required" as const, reason: "undo-unavailable" };
+      }
+
       const freshProofResult = yield* Effect.result(
         deps.targets.proveDestinationRecovery(input.witness, input.targetIdentity, input.leaf),
       );
@@ -433,33 +452,6 @@ function makeDiscardQuarantineStep(
         return excludeFailure;
       }
 
-      // R-85: resolve and verify the operation's own adopted archive off-loop immediately before
-      // discard so missing, unreadable, or unverifiable saved bytes leave quarantine intact.
-      const locatedResult = yield* Effect.result(
-        deps.journal.locateUndo(opId, "filesystem", "continuation"),
-      );
-      if (Result.isFailure(locatedResult)) {
-        return { kind: "repair-required" as const, reason: "undo-unavailable" };
-      }
-      const locator = locatedResult.success.locators[input.quarantineOrdinal];
-      if (
-        locator === null ||
-        locator === undefined ||
-        locator.byteLength !== input.stagedArchive.byteLength ||
-        locator.sha256 !== input.stagedArchive.sha256
-      ) {
-        return { kind: "repair-required" as const, reason: "undo-unavailable" };
-      }
-      const verifiedResult = yield* Effect.result(deps.worker.verifyArchive(locator));
-      if (
-        Result.isFailure(verifiedResult) ||
-        !verifiedResult.success.ok ||
-        verifiedResult.success.byteLength !== locator.byteLength ||
-        verifiedResult.success.sha256 !== locator.sha256
-      ) {
-        return { kind: "repair-required" as const, reason: "undo-unavailable" };
-      }
-
       const discarded = yield* deps.worker.dispatch({
         op: "discard",
         proof: freshProof,
@@ -468,6 +460,7 @@ function makeDiscardQuarantineStep(
           digest: input.beforeTree.digest,
         },
         operationId: opId,
+        archive: locator,
       });
       if (!("kind" in discarded) || discarded.kind !== "absent") {
         return { kind: "repair-required" as const, reason: "discard-mismatch" };

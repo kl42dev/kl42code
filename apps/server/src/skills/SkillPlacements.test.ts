@@ -4618,6 +4618,24 @@ await runSkillMutationWorker({
                     },
                   },
                 }),
+              dispatch: (job) =>
+                real.dispatch(
+                  job.op === "discard" && job.archive !== undefined
+                    ? {
+                        ...job,
+                        archive: {
+                          ...job.archive,
+                          directory: {
+                            ...job.archive.directory,
+                            identity: {
+                              ...job.archive.directory.identity,
+                              dev: realUndoRootDev,
+                            },
+                          },
+                        },
+                      }
+                    : job,
+                ),
             }),
           });
 
@@ -6560,6 +6578,24 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
                       identity: { ...archive.directory.identity, dev: realUndoRootDev },
                     },
                   }),
+                dispatch: (job) =>
+                  real.dispatch(
+                    job.op === "discard" && job.archive !== undefined
+                      ? {
+                          ...job,
+                          archive: {
+                            ...job.archive,
+                            directory: {
+                              ...job.archive.directory,
+                              identity: {
+                                ...job.archive.directory.identity,
+                                dev: realUndoRootDev,
+                              },
+                            },
+                          },
+                        }
+                      : job,
+                  ),
               }),
             });
 
@@ -6640,13 +6676,21 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
           if (!(yield* isPosixHost)) return;
           const cases = [
             { mode: "remove", fault: "unreadable" },
-            { mode: "update", fault: "corrupt" },
+            { mode: "update", fault: "wrong-digest" },
             { mode: "undo-install", fault: "missing" },
-            { mode: "undo-update", fault: "unreadable" },
+            { mode: "undo-update", fault: "truncated" },
+            { mode: "remove", fault: "worker-lost" },
           ] as const;
 
           for (const testCase of cases) {
+            const label = `${testCase.mode}:${testCase.fault}`;
             const fx = yield* createFixture();
+            const workerEntry = NodeURL.pathToFileURL(
+              fx.path.resolve(import.meta.dirname, "./skillMutationWorkerMain.ts"),
+            ).href;
+            const nativeEntry = NodeURL.pathToFileURL(
+              fx.path.resolve(import.meta.dirname, "./skillTreeNative.ts"),
+            ).href;
             let placementId!: SkillPlacementId;
             let installOpId!: SkillOperationId;
             let updateOpId!: SkillOperationId;
@@ -6665,12 +6709,12 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
               const executor = yield* Executor.SkillOperationExecutor;
               yield* executor.classifyOnStart();
               const refV1 = yield* fx.importPackage(library, {
-                packageId: `ws-r85-${testCase.mode}`,
+                packageId: `ws-r85-${testCase.mode}-${testCase.fault}`,
                 componentId: "r85",
                 skillMd: "---\nname: r85\ndescription: R85 v1\n---\nV1\n",
               });
               refV2 = yield* fx.importPackage(library, {
-                packageId: `ws-r85-${testCase.mode}`,
+                packageId: `ws-r85-${testCase.mode}-${testCase.fault}`,
                 componentId: "r85",
                 skillMd: "---\nname: r85\ndescription: R85 v2\n---\nV2\n",
               });
@@ -6681,13 +6725,13 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
                 leaf: "R85Skill",
                 ref: refV1,
               });
-              assert.strictEqual(p1.status, "ready", testCase.mode);
+              assert.strictEqual(p1.status, "ready", label);
               if (p1.status !== "ready") return;
               const installed = yield* placements.applyCopyInstall({
                 session: SESSION,
                 environmentId: ENV_ID,
                 reviewId: p1.reviewId,
-                requestId: SkillOperationRequestId.make(`r85-inst-${testCase.mode}`),
+                requestId: SkillOperationRequestId.make(`r85-inst-${label}`),
               });
               installOpId = installed.operation.opId;
               placementId = (yield* store.listPlacementsByProject(PROJECT_1))[0]!.placement
@@ -6700,38 +6744,96 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
                   placementId,
                   ref: refV2,
                 });
-                assert.strictEqual(p2.status, "ready", testCase.mode);
+                assert.strictEqual(p2.status, "ready", label);
                 if (p2.status !== "ready") return;
                 const updated = yield* placements.applyCopyUpdate({
                   session: SESSION,
                   environmentId: ENV_ID,
                   reviewId: p2.reviewId,
-                  requestId: SkillOperationRequestId.make(`r85-upd-src-${testCase.mode}`),
+                  requestId: SkillOperationRequestId.make(`r85-upd-src-${label}`),
                 });
                 updateOpId = updated.operation.opId;
               }
             }).pipe(Effect.provide(fx.defaultLayer));
 
             const leafDir = fx.path.join(fx.repo, ".agents", "skills", "R85Skill");
-            const editMarker = `local-edit-${testCase.mode}\n`;
+            const editMarker = `local-edit-${label}\n`;
             const hasLocalEdit = testCase.mode === "remove" || testCase.mode === "update";
             if (hasLocalEdit) {
               NodeFS.writeFileSync(fx.path.join(leafDir, "local-note.txt"), editMarker);
             }
             const expectedSkillMd = NodeFS.readFileSync(fx.path.join(leafDir, "SKILL.md"), "utf8");
+            const originalLeafIno = NodeFS.statSync(leafDir, { bigint: true }).ino;
 
             let targetOpId: SkillOperationId | null = null;
             let quarantineOrdinal: number | null = null;
             let faultInjected = false;
             let unreadableArchivePath: string | null = null;
+            let verifyArchiveCallsAfterQuarantine = 0;
             let discardDispatches = 0;
+            let discardCarriedArchive = false;
+            let sawWorkerLostExit = false;
 
             const faultLayer = fx.buildRuntimeLayer({
+              ...(testCase.fault === "worker-lost"
+                ? {
+                    workerConfig: {
+                      launch: () => ({
+                        command: process.execPath,
+                        args: [
+                          "--input-type=module",
+                          "-e",
+                          `import { runSkillMutationWorker } from ${JSON.stringify(workerEntry)};
+import { openSkillTreeNative } from ${JSON.stringify(nativeEntry)};
+await runSkillMutationWorker({
+  loadNative: (...args) => {
+    const library = openSkillTreeNative(...args);
+    let exitOnNextRead = false;
+    return {
+      ...library,
+      native: {
+        ...library.native,
+        openFile: (dirFd, name) => {
+          const fd = library.native.openFile(dirFd, name);
+          if (name.endsWith(".bin")) {
+            exitOnNextRead = true;
+          }
+          return fd;
+        },
+        read: (fd, buf) => {
+          if (exitOnNextRead) {
+            process.exit(1);
+          }
+          return library.native.read(fd, buf);
+        },
+      },
+    };
+  },
+});`,
+                        ],
+                        cwd: "/",
+                        env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                      }),
+                      onEvent: (event) => {
+                        if (event.type === "exit" && faultInjected) {
+                          sawWorkerLostExit = true;
+                        }
+                      },
+                    },
+                  }
+                : {}),
               wrapWorker: (real) => ({
                 ...real,
+                verifyArchive: (archive) => {
+                  if (faultInjected) {
+                    verifyArchiveCallsAfterQuarantine += 1;
+                  }
+                  return real.verifyArchive(archive);
+                },
                 dispatch: (job) => {
                   if (job.op === "discard") {
                     discardDispatches += 1;
+                    discardCarriedArchive = job.archive !== undefined;
                   }
                   return real.dispatch(job);
                 },
@@ -6767,11 +6869,14 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
                         if (testCase.fault === "unreadable") {
                           NodeFS.chmodSync(archivePath, 0o000);
                           unreadableArchivePath = archivePath;
-                        } else if (testCase.fault === "corrupt") {
+                        } else if (testCase.fault === "wrong-digest") {
                           const bytes = NodeFS.readFileSync(archivePath);
                           bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 0xff;
                           NodeFS.writeFileSync(archivePath, bytes);
-                        } else {
+                        } else if (testCase.fault === "truncated") {
+                          const bytes = NodeFS.readFileSync(archivePath);
+                          NodeFS.writeFileSync(archivePath, bytes.subarray(0, bytes.length - 4));
+                        } else if (testCase.fault === "missing") {
                           NodeFS.rmSync(archivePath);
                         }
                       }
@@ -6798,13 +6903,13 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
                     placementId,
                     overwriteEdited: true,
                   });
-                  assert.strictEqual(preview.status, "ready", testCase.mode);
+                  assert.strictEqual(preview.status, "ready", label);
                   if (preview.status !== "ready") return;
                   applyResult = yield* placements.applyCopyRemove({
                     session: SESSION,
                     environmentId: ENV_ID,
                     reviewId: preview.reviewId,
-                    requestId: SkillOperationRequestId.make("r85-apply-remove"),
+                    requestId: SkillOperationRequestId.make(`r85-apply-${label}`),
                   });
                 } else if (testCase.mode === "update") {
                   const preview = yield* placements.previewCopyUpdate({
@@ -6814,13 +6919,13 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
                     ref: refV2,
                     overwriteEdited: true,
                   });
-                  assert.strictEqual(preview.status, "ready", testCase.mode);
+                  assert.strictEqual(preview.status, "ready", label);
                   if (preview.status !== "ready") return;
                   applyResult = yield* placements.applyCopyUpdate({
                     session: SESSION,
                     environmentId: ENV_ID,
                     reviewId: preview.reviewId,
-                    requestId: SkillOperationRequestId.make("r85-apply-update"),
+                    requestId: SkillOperationRequestId.make(`r85-apply-${label}`),
                   });
                 } else {
                   const sourceOpId = testCase.mode === "undo-install" ? installOpId : updateOpId;
@@ -6829,36 +6934,46 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
                     environmentId: ENV_ID,
                     opId: sourceOpId,
                   });
-                  assert.strictEqual(preview.status, "ready", testCase.mode);
+                  assert.strictEqual(preview.status, "ready", label);
                   if (preview.status !== "ready") return;
                   applyResult = yield* placements.applyCopyUndo({
                     session: SESSION,
                     environmentId: ENV_ID,
                     reviewId: preview.reviewId,
-                    requestId: SkillOperationRequestId.make(`r85-apply-${testCase.mode}`),
+                    requestId: SkillOperationRequestId.make(`r85-apply-${label}`),
                   });
                 }
 
-                assert.isTrue(faultInjected, testCase.mode);
-                assert.isNotNull(quarantineOrdinal, testCase.mode);
-                assert.strictEqual(discardDispatches, 0, testCase.mode);
-                assert.strictEqual(applyResult.operation.status, "repair-required", testCase.mode);
+                assert.isTrue(faultInjected, label);
+                assert.isNotNull(quarantineOrdinal, label);
+                assert.strictEqual(verifyArchiveCallsAfterQuarantine, 0, label);
+                assert.strictEqual(discardDispatches, 1, label);
+                assert.isTrue(discardCarriedArchive, label);
+                if (testCase.fault === "worker-lost") {
+                  assert.isTrue(sawWorkerLostExit, label);
+                }
+                assert.strictEqual(applyResult.operation.status, "repair-required", label);
 
                 const quarantineDir = fx.path.join(
                   fx.repo,
                   `.t3-skill-quarantine-${applyResult.operation.opId}`,
                 );
-                assert.isTrue(NodeFS.existsSync(quarantineDir), testCase.mode);
+                assert.isTrue(NodeFS.existsSync(quarantineDir), label);
+                assert.strictEqual(
+                  NodeFS.statSync(quarantineDir, { bigint: true }).ino,
+                  originalLeafIno,
+                  label,
+                );
                 assert.strictEqual(
                   NodeFS.readFileSync(fx.path.join(quarantineDir, "SKILL.md"), "utf8"),
                   expectedSkillMd,
-                  testCase.mode,
+                  label,
                 );
                 if (hasLocalEdit) {
                   assert.strictEqual(
                     NodeFS.readFileSync(fx.path.join(quarantineDir, "local-note.txt"), "utf8"),
                     editMarker,
-                    testCase.mode,
+                    label,
                   );
                 }
 
@@ -6867,18 +6982,18 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
                 assert.strictEqual(
                   rowAfter.placement.rowVersion,
                   rowBefore.placement.rowVersion,
-                  testCase.mode,
+                  label,
                 );
                 assert.strictEqual(
                   rowAfter.placement.revisionId,
                   rowBefore.placement.revisionId,
-                  testCase.mode,
+                  label,
                 );
 
                 if (testCase.mode === "undo-install" || testCase.mode === "undo-update") {
                   const sourceOpId = testCase.mode === "undo-install" ? installOpId : updateOpId;
                   const sourceRow = yield* journal.findById(sourceOpId, { includePaths: false });
-                  assert.isNull(sourceRow?.undoneByOpId ?? null, testCase.mode);
+                  assert.isNull(sourceRow?.undoneByOpId ?? null, label);
                 }
               }).pipe(Effect.provide(faultLayer));
             } finally {
@@ -7345,6 +7460,315 @@ await runSkillMutationWorker({
                 assert.isNull(sourceRow?.undoneByOpId ?? null, mode);
               }
             }).pipe(Effect.provide(faultLayer));
+          }
+        }),
+      ),
+  );
+
+  it.live(
+    "keeps quarantine intact as repair-required when owned-Git exclude block is removed during pre-discard archive prep, and dispatches discard with archive immediately after final Git gate (R-85, R-86)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+
+          // Part 1 (QA P2-1 seam): reviewed removal in a registered checkout with existing effective
+          // exclude block (2-step plan: quarantine, discard). Removing the exclude block during
+          // archive-locator / archive-verification prep before discard MUST be caught by the final
+          // Git gate: zero discard dispatch, intact quarantine slot, repair-required.
+          {
+            const fx = yield* createFixture();
+            let placementId!: SkillPlacementId;
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const store = yield* SkillPlacementStore;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const refV1 = yield* fx.importPackage(library, {
+                packageId: "ws-r85-git-seam",
+                componentId: "r85-git-seam",
+                skillMd: "---\nname: r85-git-seam\ndescription: R85 Git seam\n---\nV1\n",
+              });
+              const p1 = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "R85GitSeam",
+                ref: refV1,
+              });
+              assert.strictEqual(p1.status, "ready");
+              if (p1.status !== "ready") return;
+              yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p1.reviewId,
+                requestId: SkillOperationRequestId.make("r85-git-seam-inst"),
+              });
+              placementId = (yield* store.listPlacementsByProject(PROJECT_1))[0]!.placement
+                .placementId;
+            }).pipe(Effect.provide(fx.defaultLayer));
+
+            const leafDir = fx.path.join(fx.repo, ".agents", "skills", "R85GitSeam");
+            const editNote = "git-seam-local-edit\n";
+            NodeFS.writeFileSync(fx.path.join(leafDir, "local-note.txt"), editNote);
+            const expectedSkillMd = NodeFS.readFileSync(fx.path.join(leafDir, "SKILL.md"), "utf8");
+            const originalLeafIno = NodeFS.statSync(leafDir, { bigint: true }).ino;
+            const excludePath = fx.path.join(fx.repo, ".git", "info", "exclude");
+
+            let targetOpId: SkillOperationId | null = null;
+            let quarantineDone = false;
+            let excludeRemovedAtSeam = false;
+            let verifyArchiveCallsDuringDiscard = 0;
+            let discardDispatches = 0;
+
+            const removeExcludeOnce = () => {
+              if (!excludeRemovedAtSeam) {
+                excludeRemovedAtSeam = true;
+                NodeFS.writeFileSync(excludePath, "# exclude block removed during archive prep\n");
+              }
+            };
+
+            const seamLayer = fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                verifyArchive: (archive) => {
+                  if (quarantineDone) {
+                    verifyArchiveCallsDuringDiscard += 1;
+                    removeExcludeOnce();
+                  }
+                  return real.verifyArchive(archive);
+                },
+                dispatch: (job) => {
+                  if (job.op === "discard") {
+                    discardDispatches += 1;
+                  }
+                  return real.dispatch(job);
+                },
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                reserve: (...args) =>
+                  Effect.tap(real.reserve(...args), (res) =>
+                    Effect.sync(() => {
+                      targetOpId = res.operation.opId;
+                    }),
+                  ),
+                markStepDone: (opId, ordinal, receipt) =>
+                  Effect.tap(real.markStepDone(opId, ordinal, receipt), () =>
+                    Effect.sync(() => {
+                      if (targetOpId !== null && opId === targetOpId && ordinal === 0) {
+                        quarantineDone = true;
+                      }
+                    }),
+                  ),
+                locateUndo: (opId, expectedClass, purpose) =>
+                  Effect.tap(real.locateUndo(opId, expectedClass, purpose), () =>
+                    Effect.sync(() => {
+                      if (
+                        quarantineDone &&
+                        targetOpId !== null &&
+                        opId === targetOpId &&
+                        purpose === "continuation"
+                      ) {
+                        removeExcludeOnce();
+                      }
+                    }),
+                  ),
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const store = yield* SkillPlacementStore;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+
+              const preview = yield* placements.previewCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                placementId,
+                overwriteEdited: true,
+              });
+              assert.strictEqual(preview.status, "ready");
+              if (preview.status !== "ready") return;
+              assert.deepStrictEqual(preview.steps, ["quarantine-copy", "discard-quarantine"]);
+
+              const applied = yield* placements.applyCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: SkillOperationRequestId.make("r85-git-seam-remove"),
+              });
+
+              const quarantineDir = fx.path.join(
+                fx.repo,
+                `.t3-skill-quarantine-${applied.operation.opId}`,
+              );
+              assert.isTrue(excludeRemovedAtSeam);
+              assert.deepStrictEqual(
+                {
+                  discarded: discardDispatches > 0,
+                  status: applied.operation.status,
+                  slotPreserved: NodeFS.existsSync(quarantineDir),
+                },
+                {
+                  discarded: false,
+                  status: "repair-required",
+                  slotPreserved: true,
+                },
+              );
+              assert.strictEqual(verifyArchiveCallsDuringDiscard, 0);
+              assert.strictEqual(discardDispatches, 0);
+              assert.strictEqual(
+                NodeFS.statSync(quarantineDir, { bigint: true }).ino,
+                originalLeafIno,
+              );
+              assert.strictEqual(
+                NodeFS.readFileSync(fx.path.join(quarantineDir, "SKILL.md"), "utf8"),
+                expectedSkillMd,
+              );
+              assert.strictEqual(
+                NodeFS.readFileSync(fx.path.join(quarantineDir, "local-note.txt"), "utf8"),
+                editNote,
+              );
+              const rowAfter = Option.getOrThrow(yield* store.findPlacementById(placementId));
+              assert.strictEqual(rowAfter.placement.rowVersion, 1);
+            }).pipe(Effect.provide(seamLayer));
+          }
+
+          // Part 2 (strict ordering proof): on an intact registered Git removal, the discard step
+          // resolves the archive locator first, runs the fresh Git gate last before dispatch,
+          // awaits zero separate verifyArchive calls, and passes the archive locator inside discard.
+          {
+            const fx = yield* createFixture();
+            let placementId!: SkillPlacementId;
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const store = yield* SkillPlacementStore;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+              const refV1 = yield* fx.importPackage(library, {
+                packageId: "ws-r85-git-order",
+                componentId: "r85-git-order",
+                skillMd: "---\nname: r85-git-order\ndescription: R85 Git order\n---\nV1\n",
+              });
+              const p1 = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "R85GitOrder",
+                ref: refV1,
+              });
+              assert.strictEqual(p1.status, "ready");
+              if (p1.status !== "ready") return;
+              yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: p1.reviewId,
+                requestId: SkillOperationRequestId.make("r85-git-order-inst"),
+              });
+              placementId = (yield* store.listPlacementsByProject(PROJECT_1))[0]!.placement
+                .placementId;
+            }).pipe(Effect.provide(fx.defaultLayer));
+
+            let targetOpId: SkillOperationId | null = null;
+            let quarantineDone = false;
+            let discardCompleted = false;
+            const discardEvents: Array<string> = [];
+            let discardCarriedArchive = false;
+
+            const orderLayer = fx.buildRuntimeLayer({
+              wrapExcludes: (real) => ({
+                ...real,
+                inspect: (input) => {
+                  if (quarantineDone && !discardCompleted) {
+                    discardEvents.push("excludes.inspect");
+                  }
+                  return real.inspect(input);
+                },
+              }),
+              wrapWorker: (real) => ({
+                ...real,
+                verifyArchive: (archive) => {
+                  if (quarantineDone && !discardCompleted) {
+                    discardEvents.push("worker.verifyArchive");
+                  }
+                  return real.verifyArchive(archive);
+                },
+                dispatch: (job) => {
+                  if (job.op === "discard") {
+                    discardEvents.push("worker.dispatch:discard");
+                    discardCarriedArchive = "archive" in job && job.archive !== undefined;
+                    return Effect.tap(real.dispatch(job), () =>
+                      Effect.sync(() => {
+                        discardCompleted = true;
+                      }),
+                    );
+                  }
+                  return real.dispatch(job);
+                },
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                reserve: (...args) =>
+                  Effect.tap(real.reserve(...args), (res) =>
+                    Effect.sync(() => {
+                      targetOpId = res.operation.opId;
+                    }),
+                  ),
+                markStepDone: (opId, ordinal, receipt) =>
+                  Effect.tap(real.markStepDone(opId, ordinal, receipt), () =>
+                    Effect.sync(() => {
+                      if (targetOpId !== null && opId === targetOpId && ordinal === 0) {
+                        quarantineDone = true;
+                      }
+                    }),
+                  ),
+                locateUndo: (opId, expectedClass, purpose) => {
+                  if (
+                    quarantineDone &&
+                    !discardCompleted &&
+                    targetOpId !== null &&
+                    opId === targetOpId &&
+                    purpose === "continuation"
+                  ) {
+                    discardEvents.push("journal.locateUndo");
+                  }
+                  return real.locateUndo(opId, expectedClass, purpose);
+                },
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+
+              const preview = yield* placements.previewCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                placementId,
+              });
+              assert.strictEqual(preview.status, "ready");
+              if (preview.status !== "ready") return;
+              assert.deepStrictEqual(preview.steps, ["quarantine-copy", "discard-quarantine"]);
+
+              const applied = yield* placements.applyCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: SkillOperationRequestId.make("r85-git-order-remove"),
+              });
+              assert.strictEqual(applied.operation.status, "applied");
+              assert.deepStrictEqual(discardEvents, [
+                "journal.locateUndo",
+                "excludes.inspect",
+                "worker.dispatch:discard",
+              ]);
+              assert.isTrue(discardCarriedArchive);
+            }).pipe(Effect.provide(orderLayer));
           }
         }),
       ),
