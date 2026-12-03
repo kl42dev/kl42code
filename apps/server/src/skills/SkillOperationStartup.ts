@@ -122,7 +122,9 @@ const make = Effect.gen(function* () {
   ) {
     const status: SkillOps.SkillOperationFinishedStatus =
       visibleSteps === operation.steps.length
-        ? "applied"
+        ? operation.repairsOpId !== null
+          ? "repair-required"
+          : "applied"
         : evaluateSafePartialPrefix(inspector, operation, visibleSteps, innerPlan) === "safe"
           ? "partial"
           : "repair-required";

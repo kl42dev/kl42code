@@ -86,6 +86,7 @@ export type SkillOperationSealedPlan = {
   readonly projectId: ProjectId | null;
   readonly claims: readonly Journal.SkillOperationClaim[];
   readonly related?: NonNullable<Parameters<JournalReserveMethod>[1]>["related"];
+  readonly repairFinishDisposition?: Journal.SkillRepairFinishDisposition;
   readonly plan: Schema.Json;
   readonly steps: readonly SkillOperationStep[];
   readonly checkLive?: Effect.Effect<boolean, SqlError.SqlError>;
@@ -273,6 +274,8 @@ function matchesReservedOperation(
 ): boolean {
   const expectedUndoOfOpId =
     sealedPlan.related?.purpose === "undo" ? sealedPlan.related.opId : null;
+  const expectedRepairsOpId =
+    sealedPlan.related?.purpose === "repair" ? sealedPlan.related.opId : null;
   return (
     operation.status === "pending" &&
     operation.issuerSessionId === context.request.session.sessionId &&
@@ -282,6 +285,7 @@ function matchesReservedOperation(
     operation.projectId === sealedPlan.projectId &&
     operation.preconditionDigest === sealedPlan.preconditionDigest &&
     operation.undoOfOpId === expectedUndoOfOpId &&
+    operation.repairsOpId === expectedRepairsOpId &&
     matchesReplayIdentity(operation, context.identity)
   );
 }
@@ -370,12 +374,17 @@ function isPlanValidForReview(
     direction === "forward"
       ? sealedPlan.related === undefined
       : sealedPlan.related?.purpose === direction;
+  const matchesRepairDisposition =
+    direction === "repair"
+      ? sealedPlan.repairFinishDisposition !== undefined
+      : sealedPlan.repairFinishDisposition === undefined;
   return (
     sealedPlan.operationClasses.includes("filesystem") &&
     SkillOps.skillOperationClass(sealedPlan.kind) === "filesystem" &&
     sealedPlan.targetIdentity === claimedReview.evidence.targetIdentity &&
     sealedPlan.steps.length > 0 &&
-    matchesDirection
+    matchesDirection &&
+    matchesRepairDisposition
   );
 }
 
@@ -587,9 +596,19 @@ const make = Effect.gen(function* () {
             if (sealedPlan.commitApplied !== undefined) {
               yield* sealedPlan.commitApplied(opId, candidateOperation);
             }
-            yield* journal.finish(opId, "applied", preparedDetails);
-            if (sealedPlan.related?.purpose === "undo") {
-              yield* journal.recordUndo(sealedPlan.related.opId, opId);
+            if (sealedPlan.related?.purpose === "repair") {
+              yield* journal.finishRepair(
+                opId,
+                sealedPlan.related.opId,
+                sealedPlan.repairFinishDisposition!,
+                sealedPlan.related.priorRepairId,
+                preparedDetails,
+              );
+            } else {
+              yield* journal.finish(opId, "applied", preparedDetails);
+              if (sealedPlan.related?.purpose === "undo") {
+                yield* journal.recordUndo(sealedPlan.related.opId, opId);
+              }
             }
           }),
         );

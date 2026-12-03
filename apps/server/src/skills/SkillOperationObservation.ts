@@ -30,6 +30,9 @@ export class SkillOperationExecutorError extends Schema.TaggedError<
     "generation-ended",
     "stale-grant",
     "changed",
+    "repair-manual-clear",
+    "checkout-gone",
+    "repair-required",
     "storage-error",
   ]),
   opId: Schema.optionalKey(SkillOps.SkillOperationId),
@@ -77,6 +80,7 @@ export type SkillOperationObserver = {
     operation: SkillJournalOperation,
     plan: Schema.Json,
   ) => readonly SkillOperationLiveSlotKind[];
+  readonly allowZeroTargets?: (operation: SkillJournalOperation, plan: Schema.Json) => boolean;
   readonly observeSteps: (
     operation: SkillJournalOperation,
     targets: readonly SkillOperationWorkerProof[],
@@ -232,8 +236,16 @@ export const observeOperationOutcome = Effect.fnUntraced(function* (
       decodedPlans?.set(operation.opId, innerPlan);
 
       const targets = yield* Effect.suspend(() => observer.proveTargets(operation, innerPlan));
-      if (targets === null || targets.length === 0) {
+      if (targets === null) {
         return { kind: "inconclusive" as const };
+      }
+      if (targets.length === 0) {
+        const allowZero =
+          observer.allowZeroTargets !== undefined &&
+          observer.allowZeroTargets(operation, innerPlan) === true;
+        if (!allowZero) {
+          return { kind: "inconclusive" as const };
+        }
       }
       const allowedLiveSlots: ReadonlySet<SkillOperationLiveSlotKind> =
         options?.allowExpectedLiveSlots === true && observer.expectedLiveSlots !== undefined

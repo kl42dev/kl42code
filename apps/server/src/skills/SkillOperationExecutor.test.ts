@@ -7479,4 +7479,252 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         }).pipe(Effect.provide(fullLayer));
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "executes repair plans via finishRepair atomically with commitApplied and supports allowZeroTargets for verified-gone acknowledge (C4 part 3)",
+    () =>
+      Effect.gen(function* () {
+        const events: Array<string> = [];
+        let failCommitAppliedOnce = false;
+        let step0Applied = false;
+        let leftoverCalls = 0;
+
+        const h = yield* makeHarness({
+          worker: {
+            dispatch: (job) => {
+              if (job.op === "listLeftovers") {
+                leftoverCalls += 1;
+                return Effect.succeed([]);
+              }
+              return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }));
+            },
+          },
+          wrapJournal: (real) => ({
+            ...real,
+            markStepDone: (opId, ord, r) => {
+              events.push(`markStepDone:${ord}`);
+              return real.markStepDone(opId, ord, r);
+            },
+            finish: (opId, status, details) => {
+              events.push(`finish:${status}`);
+              return real.finish(opId, status, details);
+            },
+            finishRepair: (repairId, originalId, disposition, priorRepairId, details) => {
+              events.push(`finishRepair:${disposition}:${priorRepairId ?? "none"}`);
+              return real.finishRepair(repairId, originalId, disposition, priorRepairId, details);
+            },
+          }),
+        });
+        yield* h.executor.classifyOnStart();
+
+        // Seed parent in repair-required.
+        const parentTarget = SkillOperationTargetIdentity.make("skill:v1:exec-repair-parent");
+        const parentClaim = defaultClaim("exec-repair-leaf");
+        const parentReserved = yield* h.journal.reserve(
+          {
+            issuerSessionId: SESSION_1,
+            requestId: SkillOperationRequestId.make("req-exec-repair-parent"),
+            targetIdentity: parentTarget,
+            kind: "update",
+            preconditionDigest: DIGEST_1,
+            plan: {
+              executorVersion: 1,
+              reviewIdDigest: `sha256:${"b".repeat(64)}`,
+              direction: "forward",
+              operationClass: "filesystem",
+              action: "update",
+              plan: { role: "parent" },
+            },
+            steps: [{ preimage: "p-pre", postimage: "p-post", undo: null }],
+          },
+          {
+            projectId: null,
+            claims: [parentClaim],
+            checkLive: Effect.succeed(true),
+          },
+        );
+        yield* h.journal.finish(parentReserved.operation.opId, "repair-required");
+
+        // 1. Missing repairFinishDisposition on direction="repair" refuses invalid-plan before reserve.
+        const repairTarget = SkillOperationTargetIdentity.make(
+          `skill:repair:v1:fs:${parentReserved.operation.opId}`,
+        );
+        const revMissingDisp = yield* issueReview(h.reviews, {
+          action: "repair-copy",
+          evidence: { targetIdentity: repairTarget, version: "v1" },
+        });
+        const errMissingDisp = yield* Effect.flip(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revMissingDisp.reviewId,
+            requestId: SkillOperationRequestId.make("req-exec-repair-missing-disp"),
+            operationClass: "filesystem",
+            direction: "repair",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  kind: "update",
+                  targetIdentity: repairTarget,
+                  claims: [parentClaim],
+                  related: { opId: parentReserved.operation.opId, purpose: "repair" },
+                }),
+              ),
+          }),
+        );
+        assert.strictEqual(errMissingDisp.reason, "invalid-plan");
+
+        // 2. commitApplied failure rolls back markStepDone and does not call finishRepair;
+        // repair settles repair-required because disk already changed to post-0.
+        events.length = 0;
+        failCommitAppliedOnce = true;
+        step0Applied = false;
+        const revFailCas = yield* issueReview(h.reviews, {
+          action: "repair-copy",
+          evidence: { targetIdentity: repairTarget, version: "v1" },
+        });
+        const resFailCas = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revFailCas.reviewId,
+          requestId: SkillOperationRequestId.make("req-exec-repair-fail-cas"),
+          operationClass: "filesystem",
+          direction: "repair",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                kind: "update",
+                targetIdentity: repairTarget,
+                claims: [parentClaim],
+                related: { opId: parentReserved.operation.opId, purpose: "repair" },
+                repairFinishDisposition: "restored",
+                observer: {
+                  proveTargets: () => Effect.succeed([fakeProof("exec-repair-leaf")]),
+                  observeSteps: () => Effect.succeed([step0Applied ? "post-0" : "pre-0"]),
+                },
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        step0Applied = true;
+                        return { kind: "done" as const, receipt: absentReceipt };
+                      }),
+                  },
+                ],
+                commitApplied: () => {
+                  events.push("commitApplied");
+                  if (failCommitAppliedOnce) {
+                    failCommitAppliedOnce = false;
+                    return Effect.fail(
+                      new Executor.SkillOperationSettlementError({
+                        reason: "placement-conflict",
+                      }),
+                    );
+                  }
+                  return Effect.void;
+                },
+              }),
+            ),
+        });
+        assert.strictEqual(resFailCas.operation.status, "repair-required");
+        assert.strictEqual(resFailCas.operation.steps[0]?.state, "pending");
+        assert.strictEqual(
+          (yield* h.journal.findById(parentReserved.operation.opId, { includePaths: false }))
+            ?.status,
+          "repair-required",
+        );
+        assert.deepStrictEqual(events, [
+          "markStepDone:0",
+          "commitApplied",
+          "finish:repair-required",
+        ]);
+
+        // 3. Verified-gone acknowledge with allowZeroTargets covers parent + priorRepairId without
+        // calling listLeftovers and finishes via finishRepair("checkout-gone", priorRepairId).
+        events.length = 0;
+        leftoverCalls = 0;
+        let ackMarked = false;
+        const ackTarget = SkillOperationTargetIdentity.make(
+          `skill:repair:v1:ack:${parentReserved.operation.opId}:${resFailCas.operation.opId}`,
+        );
+        const revAckGone = yield* issueReview(h.reviews, {
+          action: "repair-copy",
+          evidence: { targetIdentity: ackTarget, version: "v1" },
+        });
+        const resAckGone = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revAckGone.reviewId,
+          requestId: SkillOperationRequestId.make("req-exec-repair-ack-gone"),
+          operationClass: "filesystem",
+          direction: "repair",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                kind: "update",
+                targetIdentity: ackTarget,
+                claims: [parentClaim],
+                related: {
+                  opId: parentReserved.operation.opId,
+                  purpose: "repair",
+                  mode: "acknowledge",
+                  priorRepairId: resFailCas.operation.opId,
+                },
+                repairFinishDisposition: "checkout-gone",
+                observer: {
+                  allowZeroTargets: () => true,
+                  proveTargets: () => Effect.succeed([]),
+                  observeSteps: (_op, targets) => {
+                    assert.lengthOf(targets, 0);
+                    return Effect.succeed([ackMarked ? "ack-done" : "ack-pending"]);
+                  },
+                },
+                steps: [
+                  {
+                    preimage: "ack-pending",
+                    postimage: "ack-done",
+                    undo: null,
+                    run: () =>
+                      Effect.sync(() => {
+                        ackMarked = true;
+                        return {
+                          kind: "done" as const,
+                          receipt: {
+                            version: 1 as const,
+                            kind: "repair-ack" as const,
+                            disposition: "checkout-gone" as const,
+                            placementId: null,
+                          },
+                        };
+                      }),
+                  },
+                ],
+                commitApplied: () => {
+                  events.push("commitApplied");
+                  return Effect.void;
+                },
+              }),
+            ),
+        });
+        assert.strictEqual(resAckGone.operation.status, "applied");
+        assert.strictEqual(leftoverCalls, 0);
+        assert.deepStrictEqual(events, [
+          "markStepDone:0",
+          "commitApplied",
+          `finishRepair:checkout-gone:${resFailCas.operation.opId}`,
+        ]);
+        assert.strictEqual(
+          (yield* h.journal.findById(parentReserved.operation.opId, { includePaths: false }))
+            ?.status,
+          "retired",
+        );
+        assert.strictEqual(
+          (yield* h.journal.findById(resFailCas.operation.opId, { includePaths: false }))?.status,
+          "retired",
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
 });
