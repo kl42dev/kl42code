@@ -60,7 +60,7 @@ const STORE_NAME_PATTERN = /^(secret-request-[0-9a-f]{32})\.bin$/;
 const FILE_NAME_PATTERN = /^[0-9a-f]{32}(\.partial)?$/;
 const LEGACY_SECRET_RECORD_PATTERN = /^[^/\\]+\.bin$/;
 const LEGACY_UUID_TEMP_PATTERN =
-  /^[^/\\]+\.bin\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i;
+  /^([^/\\]+\.bin)\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i;
 const LEGACY_CODEX_LOCK_DIR_PATTERN = /^provider-auth-[0-9a-f]{64}\.bin\.lock$/;
 
 const StoredSecret = Schema.fromJsonString(
@@ -752,8 +752,18 @@ export const cleanLegacySecretsDirectory = Effect.fn("SecretRequests.cleanLegacy
             if (current.dev !== candidate.identity.dev || current.ino !== candidate.identity.ino) {
               throw new Error("The legacy artifact changed during preflight.");
             }
-            using opened = directory.file(name, current, "trusted");
+            const legacyBasename =
+              current.nlink === 2 ? LEGACY_UUID_TEMP_PATTERN.exec(name)?.[1] : undefined;
+            if (legacyBasename !== undefined && !directory.names().includes(legacyBasename)) {
+              throw new Error("The legacy temporary file has an unexplained hard link.");
+            }
+            using liveLink =
+              legacyBasename === undefined
+                ? undefined
+                : directory.file(legacyBasename, current, "trusted", 2);
+            using opened = directory.file(name, current, "trusted", liveLink === undefined ? 1 : 2);
             fault("legacy-artifact:before-unlink");
+            liveLink?.assertUnchanged();
             opened.assertUnchanged();
             directory.native.unlink(directory.fd, name, "file");
             fault("legacy-artifact:after-unlink");

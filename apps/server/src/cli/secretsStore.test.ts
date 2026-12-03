@@ -78,7 +78,9 @@ it.effect("converts and downgrades through the CLI with only read-only fake mana
 
     const legacy = path.join(fixture.stateDir, "secrets");
     yield* fs.makeDirectory(legacy, { mode: 0o700 });
-    yield* fs.writeFile(path.join(legacy, "opaque.bin"), Uint8Array.of(0, 0xff), { mode: 0o600 });
+    const record = path.join(legacy, "opaque.bin");
+    yield* fs.writeFile(record, Uint8Array.of(0, 0xff), { mode: 0o600 });
+    yield* fs.link(record, `${record}.0e12fc08-6df3-4ccc-a4c1-10cd40322a2f.tmp`);
     yield* run("upgrade");
     expect(classifySecretStoreLayout(fixture.stateDir).status).toBe("v2");
     const delivery = path.join(fixture.stateDir, "secret-request-files");
