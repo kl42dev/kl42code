@@ -30,6 +30,7 @@ import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import { encodeVaultRing } from "./vaultKeyFiles.ts";
+import * as VaultKeyring from "./VaultKeyring.ts";
 import * as VaultRecovery from "./VaultRecovery.ts";
 import * as VaultState from "./VaultState.ts";
 import { openVaultItem, sealVaultItem, sealVaultCanary } from "./vaultCrypto.ts";
@@ -1725,17 +1726,38 @@ Server.prototype.listen = function (options, callback) {
   );
 }
 
-it.effect("allows a ready first provision with no reconciliation receipt", () =>
+it.effect("enables Vault after a keyless recovery exit and first activation", () =>
   withRecovery(
     Effect.gen(function* () {
-      const fixture = yield* restore(true);
-      yield* fixture.sql`UPDATE ws_vault_state SET lifecycle = 'ready'`;
-      expect(yield* fixture.receipts).toEqual([]);
+      const fixture = yield* restore();
+      const { sql, incarnation, fs, path, directory, ringFile: liveFile } = fixture;
+      yield* fixture.recover("historical-admin");
+      yield* fixture.recover("verified-member");
+      yield* fixture.writePlan();
+      yield* fixture.apply();
+      yield* asQuarantine(fixture.exit());
+      expect(
+        yield* sql`SELECT kek_generation::int AS generation FROM ws_vault_recovery_receipts
+        WHERE restore_incarnation = ${incarnation}`,
+      ).toEqual([{ generation: 0 }]);
+      expect((yield* VaultKeyring.verify(undefined, undefined, "serve")).witness).toBeUndefined();
+
+      const staging = path.join(directory, "staging");
+      yield* fs.makeDirectory(staging, { mode: 0o700 });
+      const paths = {
+        liveFile,
+        signerFile: undefined,
+        ringFile: path.join(staging, "ring.json"),
+        canaryFile: path.join(staging, "canary.json"),
+      };
+      yield* VaultKeyring.prepare(paths);
+      const activated = yield* VaultKeyring.activate({ ...paths, operatorLabel });
+      expect((yield* VaultKeyring.verify(liveFile, undefined)).status).toEqual(activated);
       yield* asQuarantine(
         VaultRecovery.changeMode({
           ...recoveryOptions,
           command: "enable",
-          liveFile: fixture.ringFile,
+          liveFile,
           signerFile: undefined,
         }),
       );

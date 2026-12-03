@@ -99,7 +99,7 @@ export const activateFirstKey = Effect.fn("wsConnect.vaultState.activateFirstKey
     nonce: canary.nonce,
     ciphertext: canary.ciphertext,
   });
-  const activated = yield* db
+  const [activated] = yield* db
     .update(wsVaultState)
     .set({
       lifecycle: "ready",
@@ -109,10 +109,18 @@ export const activateFirstKey = Effect.fn("wsConnect.vaultState.activateFirstKey
       updatedAt: sql`statement_timestamp()`,
     })
     .where(and(eq(wsVaultState.singleton, 1), eq(wsVaultState.lifecycle, "unprovisioned")))
-    .returning({ singleton: wsVaultState.singleton });
-  if (activated.length !== 1) {
+    .returning({ restoreIncarnation: wsVaultState.restoreIncarnation });
+  if (!activated) {
     return yield* new VaultStateError({ message: "WS Connect Vault is no longer unprovisioned." });
   }
+  yield* db
+    .delete(wsVaultRecoveryReceipts)
+    .where(
+      and(
+        eq(wsVaultRecoveryReceipts.restoreIncarnation, activated.restoreIncarnation),
+        eq(wsVaultRecoveryReceipts.kekGeneration, 0n),
+      ),
+    );
 });
 
 export const enterRestoreRecovery = Effect.fn("wsConnect.vaultState.enterRestoreRecovery")(
