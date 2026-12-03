@@ -2037,13 +2037,15 @@ if (context.update?.status === "pending") {
         const databasePath = path.join(root, "userdata", "state.sqlite");
         const databaseFile =
           kind === "file" ? databasePath : path.join(root, "data", "original.sqlite");
-        const linkTarget =
-          kind === "dangling symlink"
-            ? path.relative(path.dirname(databasePath), databaseFile)
-            : databaseFile;
+        const linkTarget = kind === "dangling symlink" ? "../original.sqlite" : databaseFile;
         const original = "database before migration";
         yield* fs.makeDirectory(path.dirname(databaseFile), { recursive: true });
-        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        if (kind === "dangling symlink") {
+          yield* fs.makeDirectory(path.join(root, "data", "sub"));
+          yield* fs.symlink(path.join(root, "data", "sub"), path.dirname(databasePath));
+        } else {
+          yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        }
         yield* fs.writeFileString(databaseFile, original);
         if (kind !== "file") yield* fs.symlink(linkTarget, databasePath);
         const encodedDatabasePath = JSON.stringify(databasePath);
@@ -2173,14 +2175,9 @@ if (context.update?.status === "pending") {
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = " + paths.journalMode + ";");
   const insert = db.prepare("INSERT INTO events (payload) VALUES (?)");
-  insert.run("written while serving");
-  process.on("message", (message) => {
-    if (message.type !== "update-rejected") return;
-    console.error("The fixture update was rejected (" + message.reason + ").");
-    db.close();
-    process.exit(1);
-  });
+  const writer = setInterval(() => insert.run("written while serving"), 1);
   process.once("SIGTERM", () => {
+    clearInterval(writer);
     insert.run("last write before stopping");
     const backupRoot = paths.root + "/runtime/db-backup";
     writeFileSync(paths.observationsPath, JSON.stringify({
@@ -2227,14 +2224,9 @@ if (context.update?.status === "pending") {
             },
           },
         );
-        const running = launcher.run();
-        yield* Effect.addFinalizer(() =>
-          Effect.promise(async () => {
-            await launcher.stop("SIGTERM");
-            await running.catch(() => undefined);
-          }),
-        );
         if (stopDuringClone) {
+          const running = launcher.run();
+          yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
           assert.isDefined(
             yield* Effect.promise(() => Promise.race([cloneStarted.promise, running])),
           );
@@ -2248,7 +2240,7 @@ if (context.update?.status === "pending") {
           return;
         }
         yield* Effect.promise(() =>
-          running.then(
+          launcher.run().then(
             () => Promise.reject(new Error("launcher unexpectedly completed")),
             () => Promise.resolve(),
           ),
