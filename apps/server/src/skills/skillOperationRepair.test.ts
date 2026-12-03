@@ -3810,11 +3810,26 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
             "acknowledge",
           ]);
 
-          // 6. Apply restore-saved with the real worker: restores last copy and keeps ownership!
+          // 6. Also clear .git/info/exclude so Apply exercises BOTH repair steps
+          //    (ensure-git-exclude with forRepair + publish-saved-archive) and the repair observer
+          //    after the root thread was deleted.
+          NodeFS.writeFileSync(fx.path.join(fx.repo, ".git", "info", "exclude"), "", "utf8");
+          const prevWithExclude = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(prevWithExclude.status, "ready");
+          if (prevWithExclude.status !== "ready") return;
+          assert.deepStrictEqual(prevWithExclude.steps, [
+            "ensure-git-exclude",
+            "publish-saved-archive",
+          ]);
           const applied = yield* placements.applyCopyRepair({
             session: SESSION,
             environmentId: ENV_ID,
-            reviewId: prevAfterDelete.reviewId,
+            reviewId: prevWithExclude.reviewId,
             requestId: SkillOperationRequestId.make("req-r90-root-restore-saved"),
           });
           assert.strictEqual(applied.operation.status, "applied");

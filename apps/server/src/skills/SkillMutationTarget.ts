@@ -931,12 +931,19 @@ const make = Effect.gen(function* () {
   });
 
   const proveRecordedDestination = Effect.fn("SkillMutationTarget.proveRecordedDestination")(
-    function* (witness: SkillCheckoutWitness, leaf: string) {
+    function* (
+      witness: SkillCheckoutWitness,
+      leaf: string,
+      options?: { readonly resolveRegisteredRootByProject?: boolean },
+    ) {
       if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
-      // R-90 (A.29): for a project's registered root, the project is the registration regardless
-      // of what later happened to the thread that originally requested the operation.
+      // R-90 (A.29, narrowed to repair proofs): repair resolves a project's registered root through
+      // the project regardless of what later happened to the requesting thread; forward operations
+      // keep the strict requested-destination binding.
       const destination: SkillMutationDestination =
-        witness.scope === "registered" && witness.projectId !== null
+        options?.resolveRegisteredRootByProject === true &&
+        witness.scope === "registered" &&
+        witness.projectId !== null
           ? { kind: "registered", projectId: witness.projectId }
           : witness.requested;
       const owner = yield* locateOwner(destination);
@@ -1048,44 +1055,54 @@ const make = Effect.gen(function* () {
     } satisfies ProvedTarget;
   });
 
+  // Untraced: shared recovery builder already covered by the enclosing traced proveDestinationRecovery / proveDestinationRecoveryOrGone spans.
+  const buildRecoveredTarget = Effect.fnUntraced(function* (
+    witness: SkillCheckoutWitness,
+    expectedTargetIdentity: SkillOperationTargetIdentity,
+    leaf: string,
+    options?: { readonly resolveRegisteredRootByProject?: boolean },
+  ) {
+    const { destination, owner, observed, targetIdentity, checkoutWitness } =
+      yield* proveRecordedDestination(witness, leaf, options);
+    if (targetIdentity !== expectedTargetIdentity) {
+      return yield* refuse("changed");
+    }
+    return {
+      rootKind: NEUTRAL,
+      boundary: owner.root,
+      parents: observed.parents,
+      parent: observed.parent,
+      leaf: observed.leaf,
+      entry: observed.entry,
+      sourceDefinition: null,
+      projectId: owner.projectId,
+      checkoutKey: owner.checkoutKey,
+      scope: owner.scope,
+      workspaceRoot: owner.workspaceRoot,
+      ...(checkoutWitness === undefined ? {} : { checkoutWitness }),
+      git: owner.git,
+      projectWideLink: owner.projectWideLink,
+      operationClasses: observed.entry.kind === "absent" ? FILESYSTEM : [],
+      targetIdentity,
+      observedAt: digest([
+        "recovery:v1",
+        snapshotKey(destination),
+        owner.root,
+        owner.registered,
+        observed.parents,
+        observed.parent,
+        observed.leaf,
+        observed.entry,
+        owner.git,
+        owner.projectWideLink,
+      ]),
+    } satisfies ProvedTarget;
+  });
+
   const proveDestinationRecovery: SkillMutationTarget["Service"]["proveDestinationRecovery"] =
     Effect.fn("SkillMutationTarget.proveDestinationRecovery")(
       function* (witness, expectedTargetIdentity, leaf) {
-        const { destination, owner, observed, targetIdentity, checkoutWitness } =
-          yield* proveRecordedDestination(witness, leaf);
-        if (targetIdentity !== expectedTargetIdentity) {
-          return yield* refuse("changed");
-        }
-        return {
-          rootKind: NEUTRAL,
-          boundary: owner.root,
-          parents: observed.parents,
-          parent: observed.parent,
-          leaf: observed.leaf,
-          entry: observed.entry,
-          sourceDefinition: null,
-          projectId: owner.projectId,
-          checkoutKey: owner.checkoutKey,
-          scope: owner.scope,
-          workspaceRoot: owner.workspaceRoot,
-          ...(checkoutWitness === undefined ? {} : { checkoutWitness }),
-          git: owner.git,
-          projectWideLink: owner.projectWideLink,
-          operationClasses: observed.entry.kind === "absent" ? FILESYSTEM : [],
-          targetIdentity,
-          observedAt: digest([
-            "recovery:v1",
-            snapshotKey(destination),
-            owner.root,
-            owner.registered,
-            observed.parents,
-            observed.parent,
-            observed.leaf,
-            observed.entry,
-            owner.git,
-            owner.projectWideLink,
-          ]),
-        } satisfies ProvedTarget;
+        return yield* buildRecoveredTarget(witness, expectedTargetIdentity, leaf);
       },
     );
 
@@ -1417,7 +1434,9 @@ const make = Effect.gen(function* () {
     Effect.fn("SkillMutationTarget.proveDestinationRecoveryOrGone")(
       function* (witness, expectedTargetIdentity, leaf) {
         const presentResult = yield* Effect.result(
-          proveDestinationRecovery(witness, expectedTargetIdentity, leaf),
+          buildRecoveredTarget(witness, expectedTargetIdentity, leaf, {
+            resolveRegisteredRootByProject: true,
+          }),
         );
         if (Result.isSuccess(presentResult)) {
           return {

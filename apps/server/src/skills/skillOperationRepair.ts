@@ -1075,15 +1075,18 @@ function makeCopyRepairOperationObserver(deps: {
       }
       return [];
     }
-    const proved = yield* deps.targets.proveDestinationRecovery(
+    const proved = yield* deps.targets.proveDestinationRecoveryOrGone(
       plan.witness,
       plan.originalTargetIdentity,
       plan.leaf,
     );
-    if (!hasExactNeutralParentPath(proved.boundary.path, proved.parent.path)) {
+    if (
+      proved.kind !== "present" ||
+      !hasExactNeutralParentPath(proved.target.boundary.path, proved.target.parent.path)
+    ) {
       return null;
     }
-    return [proved];
+    return [proved.target];
   });
 
   const observeSteps: SkillOperationObserver["observeSteps"] = Effect.fn(
@@ -2973,7 +2976,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
               }
 
               const freshProofResult = yield* Effect.result(
-                deps.targets.proveDestinationRecovery(
+                deps.targets.proveDestinationRecoveryOrGone(
                   meta.witness,
                   meta.originalTargetIdentity,
                   meta.leaf,
@@ -2982,7 +2985,16 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
               if (Result.isFailure(freshProofResult)) {
                 return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
               }
-              const freshProof = freshProofResult.success;
+              if (freshProofResult.success.kind !== "present") {
+                return {
+                  kind: "conflict" as const,
+                  reason:
+                    freshProofResult.success.kind === "verified-gone"
+                      ? "checkout-gone"
+                      : "checkout-unregistered",
+                };
+              }
+              const freshProof = freshProofResult.success.target;
               if (!hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)) {
                 return { kind: "conflict" as const, reason: "alternate-parent" };
               }
@@ -3256,6 +3268,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
                 expectedLeaf: { kind: "absent" },
                 slotKinds: ["quarantine"],
                 verifyPathsForOp: () => [copySlotPathForOp("quarantine", meta.originalOpId)],
+                forRepair: true,
                 image,
               }),
             );
@@ -3268,7 +3281,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
             undo: null,
             run: Effect.fn("skillOperationRepair.restoreQuarantine")(function* () {
               const freshProofResult = yield* Effect.result(
-                deps.targets.proveDestinationRecovery(
+                deps.targets.proveDestinationRecoveryOrGone(
                   meta.witness,
                   meta.originalTargetIdentity,
                   meta.leaf,
@@ -3277,7 +3290,16 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
               if (Result.isFailure(freshProofResult)) {
                 return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
               }
-              const freshProof = freshProofResult.success;
+              if (freshProofResult.success.kind !== "present") {
+                return {
+                  kind: "conflict" as const,
+                  reason:
+                    freshProofResult.success.kind === "verified-gone"
+                      ? "checkout-gone"
+                      : "checkout-unregistered",
+                };
+              }
+              const freshProof = freshProofResult.success.target;
               if (
                 !hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path) ||
                 freshProof.entry.kind !== "absent"
@@ -3555,6 +3577,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
               expectedLeaf: { kind: "absent" },
               slotKinds: ["stage"],
               verifyPathsForOp: (opId) => [copySlotPathForOp("stage", opId)],
+              forRepair: true,
               image,
             }),
           );
@@ -3591,7 +3614,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
             }
 
             const freshProofResult = yield* Effect.result(
-              deps.targets.proveDestinationRecovery(
+              deps.targets.proveDestinationRecoveryOrGone(
                 meta.witness,
                 meta.originalTargetIdentity,
                 meta.leaf,
@@ -3600,7 +3623,16 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
             if (Result.isFailure(freshProofResult)) {
               return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
             }
-            const freshProof = freshProofResult.success;
+            if (freshProofResult.success.kind !== "present") {
+              return {
+                kind: "conflict" as const,
+                reason:
+                  freshProofResult.success.kind === "verified-gone"
+                    ? "checkout-gone"
+                    : "checkout-unregistered",
+              };
+            }
+            const freshProof = freshProofResult.success.target;
             if (
               !hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path) ||
               freshProof.entry.kind !== "absent"

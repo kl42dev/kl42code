@@ -280,6 +280,7 @@ export function makeEnsureGitExcludeStep(
     readonly expectedLeaf: ExpectedExcludeLeaf;
     readonly slotKinds: ReadonlyArray<"stage" | "quarantine">;
     readonly verifyPathsForOp?: (opId: SkillOps.SkillOperationId) => ReadonlyArray<string>;
+    readonly forRepair?: boolean;
     readonly image: CopyStepImagePair;
   },
 ): Executor.SkillOperationStep {
@@ -288,15 +289,40 @@ export function makeEnsureGitExcludeStep(
     postimage: input.image.postimage,
     undo: null,
     run: Effect.fn("skillCopySteps.ensureGitExclude")(function* (opId) {
-      // R-78: re-resolve the requested destination against the sealed witness at the exclude
-      // boundary before writing .git/info/exclude, matching every native step's fresh proof.
-      const freshProofResult = yield* Effect.result(
-        deps.targets.proveDestinationRecovery(input.witness, input.targetIdentity, input.leaf),
-      );
-      if (Result.isFailure(freshProofResult)) {
-        return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
+      // R-78: re-resolve the destination against the sealed witness at the exclude boundary
+      // before writing .git/info/exclude. Forward operations keep strict requested-destination
+      // binding; repair steps use proveDestinationRecoveryOrGone (project registers its root).
+      let freshProof: ProvedTarget;
+      if (input.forRepair === true) {
+        const repairProofResult = yield* Effect.result(
+          deps.targets.proveDestinationRecoveryOrGone(
+            input.witness,
+            input.targetIdentity,
+            input.leaf,
+          ),
+        );
+        if (Result.isFailure(repairProofResult)) {
+          return { kind: "conflict" as const, reason: repairProofResult.failure.reason };
+        }
+        if (repairProofResult.success.kind !== "present") {
+          return {
+            kind: "conflict" as const,
+            reason:
+              repairProofResult.success.kind === "verified-gone"
+                ? "checkout-gone"
+                : "checkout-unregistered",
+          };
+        }
+        freshProof = repairProofResult.success.target;
+      } else {
+        const freshProofResult = yield* Effect.result(
+          deps.targets.proveDestinationRecovery(input.witness, input.targetIdentity, input.leaf),
+        );
+        if (Result.isFailure(freshProofResult)) {
+          return { kind: "conflict" as const, reason: freshProofResult.failure.reason };
+        }
+        freshProof = freshProofResult.success;
       }
-      const freshProof = freshProofResult.success;
       if (!hasExactNeutralParentPath(freshProof.boundary.path, freshProof.parent.path)) {
         return { kind: "conflict" as const, reason: "alternate-parent" };
       }

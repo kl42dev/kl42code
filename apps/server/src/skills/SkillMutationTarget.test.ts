@@ -1582,9 +1582,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               "changed",
             );
 
-            // Thread without a worktree resolves to registered scope; per R-90 (A.29), the project
-            // is the registration so recovery still resolves through the project if the thread moves
-            // to a worktree or is deleted.
+            // Thread without a worktree resolves to registered scope while preserving thread binding in recovery.
             fx.rows.thread = { ...fx.rows.thread!, worktreePath: null };
             const noWtProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
             assert.strictEqual(noWtProved.scope, "registered");
@@ -1595,28 +1593,28 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               "demo",
             );
             assert.strictEqual(noWtRecovered.targetIdentity, noWtProved.targetIdentity);
+            // Switching the thread onto a worktree or deleting it invalidates recovery.
             fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd };
-            const recoveredAfterThreadMove = yield* proofs.proveDestinationRecovery(
-              noWtProved.checkoutWitness!,
-              noWtProved.targetIdentity,
-              "demo",
+            yield* expectRefusal(
+              proofs.proveDestinationRecovery(
+                noWtProved.checkoutWitness!,
+                noWtProved.targetIdentity,
+                "demo",
+              ),
+              "changed",
             );
-            assert.strictEqual(recoveredAfterThreadMove.scope, "registered");
-            assert.strictEqual(recoveredAfterThreadMove.targetIdentity, noWtProved.targetIdentity);
             fx.rows.thread = {
               ...fx.rows.thread!,
               worktreePath: null,
               deletedAt: DateTime.makeUnsafe(AT),
             };
-            const recoveredAfterThreadDelete = yield* proofs.proveDestinationRecovery(
-              noWtProved.checkoutWitness!,
-              noWtProved.targetIdentity,
-              "demo",
-            );
-            assert.strictEqual(recoveredAfterThreadDelete.scope, "registered");
-            assert.strictEqual(
-              recoveredAfterThreadDelete.targetIdentity,
-              noWtProved.targetIdentity,
+            yield* expectRefusal(
+              proofs.proveDestinationRecovery(
+                noWtProved.checkoutWitness!,
+                noWtProved.targetIdentity,
+                "demo",
+              ),
+              "wrong-checkout",
             );
             fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd, deletedAt: null };
 
