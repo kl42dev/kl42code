@@ -4,8 +4,13 @@ import * as NodeCrypto from "node:crypto";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 
-import { openSealedStoreRecord } from "./ServerSecretStore.ts";
+import {
+  openSealedStoreRecord,
+  openSealedRecordTemp,
+  sweepAdmittedRecordTemps,
+} from "./ServerSecretStore.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
+import { SecretStoreLockError } from "./SecretStoreLock.ts";
 import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
 import {
   createLocalKey,
@@ -58,6 +63,12 @@ import {
   type RecoveryDisk,
   type RecoveryRefusal,
 } from "./secretStoreRecovery.ts";
+import {
+  matchesFirstPrepareWrite,
+  matchesStoreWrite,
+  ownsSecretStoreTemp,
+  serializeStoreJournal,
+} from "./secretStoreTemp.ts";
 
 const V2_NEXT = "v2.next";
 const V1_NEXT = "v1.next";
@@ -138,7 +149,7 @@ function readJournal(parent: StoreDirectory, name: string, scope: DisposableStac
   parent.requireExactName(name);
   const file = scope.use(parent.file(name, stat));
   const bytes = file.readBounded(MAX_LAYOUT_MARKER_BYTES);
-  return { file, journal: decodeSecretStoreJournal(bytes) };
+  return { file, bytes, journal: decodeSecretStoreJournal(bytes) };
 }
 
 function publishJournal(
@@ -148,19 +159,12 @@ function publishJournal(
   fault: StoreBoundary,
   boundary: string = recoveryPhase(journal),
 ) {
-  const bytes = Buffer.from(`${JSON.stringify(journal)}\n`);
+  const bytes = serializeStoreJournal(journal);
   if (decodeSecretStoreJournal(bytes) === null || bytes.length > MAX_LAYOUT_MARKER_BYTES) {
     throw new SecretStoreTransitionError("invalid_journal");
   }
   using next = state.createFile(SECRET_STORE_LAYOUT_NEXT_FILENAME);
-  try {
-    next.writeSmall(bytes);
-  } catch (error) {
-    next.assertAttached();
-    state.native.unlink(state.fd, next.name, "file");
-    state.sync("failed-marker-write", fault);
-    throw error;
-  }
+  next.writeTemporaryBytes(bytes, `${boundary}-marker`, fault);
   next.sync(`${boundary}-marker`, fault);
   fault(`${boundary}:before-rename`);
   next.assertAttached();
@@ -195,9 +199,15 @@ function recordFile(directory: StoreDirectory, name: string, sealed: boolean) {
 async function scanRecords(
   directory: StoreDirectory,
   key?: LocalKey,
+  onOwnedTemp?: () => void,
 ): Promise<ReadonlyArray<RecordProof>> {
   const records = [];
   for (const name of directory.names().sort()) {
+    if (key !== undefined && onOwnedTemp !== undefined && !isRecordBasename(name)) {
+      using scratch = openSealedRecordTemp(directory, name, key.id);
+      if (scratch !== undefined) onOwnedTemp();
+      continue;
+    }
     using file = recordFile(directory, name, key !== undefined);
     const fingerprint =
       key === undefined
@@ -258,7 +268,11 @@ function observeFence(
   }
   const bytes = file.readBounded(FENCE_BYTES.length);
   const exact = bytes.equals(FENCE_BYTES);
-  const partial = allowPrefix && bytes.equals(FENCE_BYTES.subarray(0, bytes.length));
+  const partial =
+    allowPrefix &&
+    ownsSecretStoreTemp(file.name, FENCE_STAGE, file.stat, parent.stat.uid, () =>
+      matchesStoreWrite(bytes, FENCE_BYTES),
+    );
   const entry = exact
     ? ({ kind: "fence", identity: "verified", digest: "verified" } as const)
     : ({ kind: partial ? "file" : "other", identity: "verified" } as const);
@@ -410,44 +424,39 @@ function formRetirement(
 
 async function canDiscardMarkerTemp(
   journal: SecretStoreJournal | undefined,
-  next: SecretStoreJournal | null,
+  bytes: Buffer,
   action: RecoveryAction,
   proof: TempProof,
 ): Promise<boolean> {
   const { key, operation, fence, fenceStage, retiree } = proof;
-  if (next === null || typeof action !== "string" || key === undefined) return false;
-  const from = recoveryPhase(journal);
-  const to = recoveryPhase(next);
-  const equals = (expected: SecretStoreJournal) =>
-    JSON.stringify(next) === JSON.stringify(expected);
+  if (typeof action !== "string") return false;
+  if (bytes.length === 0) return true;
+  const matches = (expected: SecretStoreJournal) =>
+    matchesStoreWrite(bytes, serializeStoreJournal(expected));
+  const couldWritePhase = (phase: SecretStoreJournal["phase"]) => {
+    const header = Buffer.from(`{"version":1,"phase":"${phase}"`);
+    return matchesStoreWrite(bytes.subarray(0, header.length), header);
+  };
   if (action === "legacy" || action === "v2") {
-    return (
-      "operationId" in next &&
-      "keyId" in next &&
-      next.keyId === key.id &&
-      to === (action === "legacy" ? "upgrade_prepare" : "downgrade_prepare") &&
-      !("operationDir" in next) &&
-      !("retirement" in next)
+    return matchesFirstPrepareWrite(
+      bytes,
+      action === "legacy" ? "upgrade_prepare" : "downgrade_prepare",
+      key?.id,
     );
   }
+  if (key === undefined || journal === undefined) return false;
   if (
     (action === "abort-upgrade" || action === "finish-legacy-cleanup") &&
-    operation === undefined &&
-    to === "legacy"
+    operation === undefined
   ) {
-    return equals({ version: 1, phase: "legacy" });
+    return matches({ version: 1, phase: "legacy" });
   }
-  if (
-    (action === "abort-downgrade" || action === "finish-v2-cleanup") &&
-    operation === undefined &&
-    to === "v2"
-  ) {
-    return equals({ version: 1, phase: "v2", keyId: key.id });
+  if ((action === "abort-downgrade" || action === "finish-v2-cleanup") && operation === undefined) {
+    return matches({ version: 1, phase: "v2", keyId: key.id });
   }
-  if (journal === undefined || operationIdOf(journal) !== operationIdOf(next)) return false;
   if (action === "commit-v2" || action === "commit-legacy") {
     const isV2 = action === "commit-v2";
-    return equals(
+    return matches(
       formCleanup(journal as CommitSecretStoreJournal, isV2, (isV2 ? fence : fenceStage)!),
     );
   }
@@ -456,23 +465,23 @@ async function canDiscardMarkerTemp(
     if (operation === undefined) return false;
     const upgrading = action === "abort-upgrade";
     const candidate = (upgrading ? proof.v2Next : proof.v1Next).directory;
-    if (to === from && prepare.operationDir === undefined) {
-      return equals({ ...prepare, operationDir: operation.identity });
+    if (prepare.operationDir === undefined) {
+      return matches({ ...prepare, operationDir: operation.identity });
     }
-    if (to === from && prepare.candidateDir === undefined && candidate !== undefined) {
-      return equals({ ...prepare, candidateDir: candidate.identity });
-    }
-    if (to === from && candidate !== undefined && prepare.candidateDir !== undefined) {
-      return equals({
+    if (candidate === undefined) return false;
+    if (prepare.candidateDir === undefined)
+      return matches({ ...prepare, candidateDir: candidate.identity });
+    if (
+      couldWritePhase(prepare.phase) &&
+      matches({
         ...prepare,
         retirement: formRetirement(candidate, retirementDigests(await scanRecords(candidate)), 0),
-      });
-    }
+      })
+    )
+      return true;
     if (
-      to !== (upgrading ? "upgrade_commit" : "downgrade_commit") ||
-      prepare.retirement !== undefined ||
-      candidate === undefined ||
-      prepare.candidateDir === undefined
+      !couldWritePhase(upgrading ? "upgrade_commit" : "downgrade_commit") ||
+      prepare.retirement !== undefined
     )
       return false;
     const source = (upgrading ? proof.legacy : proof.sealed).directory!;
@@ -482,7 +491,7 @@ async function canDiscardMarkerTemp(
     return (
       digest === manifestDigest(copy) &&
       sameTimes(original, copy) &&
-      equals(formCommit(prepare, source, candidate, operation, key, digest, fence))
+      matches(formCommit(prepare, source, candidate, operation, key, digest, fence))
     );
   }
   if (
@@ -490,7 +499,7 @@ async function canDiscardMarkerTemp(
     "cleanupOperationId" in journal &&
     retiree !== undefined
   ) {
-    return equals({
+    return matches({
       ...journal,
       retirement: formRetirement(retiree, retirementDigests(await scanRecords(retiree)), 0),
     });
@@ -650,13 +659,22 @@ async function observe(home: OpenSecretStoreHome, scope: DisposableStack) {
   }
 
   let action = decideSecretStoreRecovery(phase, disk);
+  let recordTemp: "owned" | undefined;
   if (
     (action === "v2" || action === "abort-downgrade") &&
     key.key !== undefined &&
     sealed.directory !== undefined
   ) {
     try {
-      await scanRecords(sealed.directory, key.key);
+      await scanRecords(
+        sealed.directory,
+        key.key,
+        action === "v2"
+          ? () => {
+              recordTemp = "owned";
+            }
+          : undefined,
+      );
     } catch (cause) {
       if (!isSecretStoreFormatError(cause)) throw cause;
       disk = { ...disk, sealed: { ...sealed.entry, digest: "corrupt" } };
@@ -664,17 +682,26 @@ async function observe(home: OpenSecretStoreHome, scope: DisposableStack) {
     }
   }
   if (next !== undefined) {
-    const owned = await canDiscardMarkerTemp(journal, next.journal, action, {
-      legacy,
-      sealed,
-      v1Next,
-      v2Next,
-      fence: fence?.file,
-      fenceStage: fenceStage?.file,
-      operation,
-      retiree: action === "retire-v1" ? v1Previous.directory : v2Previous.directory,
-      key: key.key,
-    });
+    const metadata = ownsSecretStoreTemp(
+      next.file.name,
+      SECRET_STORE_LAYOUT_NEXT_FILENAME,
+      next.file.stat,
+      state.stat.uid,
+      () => true,
+    );
+    const owned =
+      metadata &&
+      (await canDiscardMarkerTemp(journal, next.bytes, action, {
+        legacy,
+        sealed,
+        v1Next,
+        v2Next,
+        fence: fence?.file,
+        fenceStage: fenceStage?.file,
+        operation,
+        retiree: action === "retire-v1" ? v1Previous.directory : v2Previous.directory,
+        key: key.key,
+      }));
     action = decideSecretStoreRecovery(phase, { ...disk, markerTemp: owned ? "owned" : "foreign" });
   }
   return {
@@ -682,6 +709,7 @@ async function observe(home: OpenSecretStoreHome, scope: DisposableStack) {
     action,
     key,
     keyId: keyId ?? key.key?.id,
+    recordTemp,
     journal,
     marker: marker?.file,
     next: next?.file,
@@ -706,10 +734,16 @@ export async function statusSecretStore(paths: MigrationPaths) {
   try {
     using home = withHome(paths);
     using scope = new DisposableStack();
-    const { phase, action, keyId, journal } = await observe(home, scope);
+    const { phase, action, keyId, journal, recordTemp } = await observe(home, scope);
     const previousBuild =
       journal !== undefined && "previousBuild" in journal ? journal.previousBuild : undefined;
-    return { phase, action, keyId, previousBuild };
+    return {
+      phase,
+      action,
+      keyId,
+      previousBuild,
+      ...(recordTemp === undefined ? {} : { recordTemp }),
+    };
   } catch (cause) {
     return { phase: "unavailable", action: { refuse: diskReason(cause) } } as const;
   }
@@ -1030,7 +1064,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
       );
     case "stage-fence": {
       using fence = operation!.createFile(FENCE_STAGE);
-      fence.writeSmall(FENCE_BYTES);
+      fence.writeTemporaryBytes(FENCE_BYTES, "upgrade-fence", fault);
       fence.sync("upgrade-fence", fault);
       operation!.sync("upgrade-fence-parent", fault);
       return;
@@ -1153,7 +1187,7 @@ export async function runSecretStoreTransition(
     if (typeof action !== "string") throw new SecretStoreTransitionError(action.refuse);
     if (
       input.command === "startup-cleanup" &&
-      !["legacy_cleanup", "v2_cleanup", "v2", "legacy"].includes(phase)
+      !["absent", "legacy_cleanup", "v2_cleanup", "v2", "legacy"].includes(phase)
     ) {
       throw new SecretStoreTransitionError("layout_recovery");
     }
@@ -1203,7 +1237,21 @@ const withMaintenanceTask = Effect.fn("SecretStoreMigration.withMaintenanceTask"
 
 export const runAdmittedSecretStoreTransition = Effect.fn(
   "SecretStoreMigration.runAdmittedTransition",
-)(function* (input: Parameters<typeof runSecretStoreTransition>[0]) {
+)(function* (
+  input: Parameters<typeof runSecretStoreTransition>[0] & {
+    readonly lease: SecretStoreAdmission.SecretStoreLayoutLeaseWitness;
+  },
+) {
+  const classification = classifySecretStoreLayout(input.stateDir);
+  if (
+    classification.status === "v2" &&
+    classification.recordTemp === "owned" &&
+    classification.keyId !== undefined
+  ) {
+    yield* sweepAdmittedRecordTemps(input.lease, classification.keyId).pipe(
+      Effect.mapError((cause) => new SecretStoreTransitionError(diskReason(cause))),
+    );
+  }
   return yield* withMaintenanceTask((signal) => runSecretStoreTransition({ ...input, signal }));
 });
 
@@ -1240,7 +1288,19 @@ export const finishOwnedSecretStoreCleanup = Effect.fn("SecretStoreMigration.fin
 export const verifyAdmittedSecretStoreAtStartup = Effect.fn(
   "SecretStoreMigration.verifyAdmittedStartup",
 )(function* (paths: MigrationPaths, lease: SecretStoreAdmission.SecretStoreLayoutLeaseWitness) {
-  if (classifySecretStoreLayout(paths.stateDir).status !== "v2") return;
+  const layout = classifySecretStoreLayout(paths.stateDir);
+  if (layout.status !== "v2" || layout.keyId === undefined) return;
+  yield* sweepAdmittedRecordTemps(lease, layout.keyId).pipe(
+    Effect.mapError(
+      (cause) =>
+        new SecretStoreAdmission.SecretStoreAdmissionError({
+          baseDir: paths.baseDir,
+          stateDir: paths.stateDir,
+          reason:
+            cause instanceof SecretStoreLockError ? cause.reason : startupReason(diskReason(cause)),
+        }),
+    ),
+  );
   const platform = yield* HostProcess.Platform;
   const status = yield* withMaintenanceTask(async (signal) => {
     lease.assertHeld(paths.stateDir);

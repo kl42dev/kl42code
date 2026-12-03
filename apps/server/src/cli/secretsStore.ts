@@ -41,12 +41,13 @@ export const renderSecretStoreStatus = Effect.fn("cli.secretsStore.renderStatus"
     readonly phase: string;
     readonly action: string | { readonly refuse: string };
     readonly keyId?: string | undefined;
+    readonly recordTemp?: "owned";
   },
   baseDir: string,
 ) {
   const platform = yield* HostProcess.Platform;
   const argument = hostShellWord(platform, baseDir);
-  const { keyId, phase, action } = result;
+  const { keyId, phase, action, recordTemp } = result;
   const layout = phase.startsWith("upgrade_")
     ? "legacy (V1) to sealed (V2)"
     : phase.startsWith("downgrade_")
@@ -58,9 +59,11 @@ export const renderSecretStoreStatus = Effect.fn("cli.secretsStore.renderStatus"
           : "legacy (V1)";
   const next =
     typeof action === "string"
-      ? action === "legacy" || action === "v2"
-        ? "No recovery is needed."
-        : `Run \`t3 secrets-store recover --base-dir ${argument}\` with the server stopped (${action}).`
+      ? action === "v2" && recordTemp === "owned"
+        ? `An unfinished secret-record write is waiting for cleanup. Start the server or run \`t3 secrets-store recover --base-dir ${argument}\`.`
+        : action === "legacy" || action === "v2"
+          ? "No recovery is needed."
+          : `Run \`t3 secrets-store recover --base-dir ${argument}\` with the server stopped (${action}).`
       : action.refuse === "restore_journal"
         ? `Run \`t3 backup recover --base-dir ${argument}\` with a compatible build.`
         : `Keep the server stopped. Use a matching disk and key backup to resolve ${action.refuse}, then run \`t3 secrets-store recover --base-dir ${argument}\`.`;

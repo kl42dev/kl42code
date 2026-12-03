@@ -5,7 +5,19 @@ import * as NodePath from "node:path";
 import { parseUnambiguousJson } from "@t3tools/contracts/unambiguousJson";
 
 import type { SecretStoreFileIdentity } from "./secretStoreFiles.ts";
-import type { RecoveryPhase } from "./secretStoreRecovery.ts";
+import type { RecoveryPhase, RecoveryRefusal } from "./secretStoreRecovery.ts";
+import {
+  isRecordBasename,
+  KEY_DIRECTORY,
+  KEY_FRAME_BYTES,
+  KEY_NAME,
+  keyIdFromFrame,
+  matchesFirstPrepareWrite,
+  matchesRecordWrite,
+  ownsSecretStoreTemp,
+  RECORD_HEADER_BYTES,
+  RECORD_TEMP_NAME,
+} from "./secretStoreTemp.ts";
 
 export const RESTORE_JOURNAL_FILENAME = "environment-restore-journal.json";
 export const SECRET_STORE_LAYOUT_FILENAME = "secret-store-layout.json";
@@ -39,6 +51,8 @@ export type SecretStoreLayoutStatus =
 export interface SecretStoreLayoutClassification {
   readonly status: SecretStoreLayoutStatus;
   readonly keyId?: string;
+  readonly reason?: RecoveryRefusal;
+  readonly recordTemp?: "owned";
 }
 
 export type StateDirectoryProbeStatus = "absent" | "directory" | "not_directory" | "error";
@@ -148,6 +162,7 @@ const readVerifiedMarkerBytes = (
   markerPath: string,
   expectedStat: NodeFS.BigIntStats,
   maximum = MAX_LAYOUT_MARKER_BYTES,
+  range: "whole" | "prefix" = "whole",
 ): Buffer | null => {
   const openFlags =
     NodeFS.constants.O_RDONLY |
@@ -165,11 +180,14 @@ const readVerifiedMarkerBytes = (
       !fdStat.isFile() ||
       fdStat.dev !== expectedStat.dev ||
       fdStat.ino !== expectedStat.ino ||
-      fdStat.size > BigInt(maximum)
+      fdStat.mode !== expectedStat.mode ||
+      fdStat.uid !== expectedStat.uid ||
+      fdStat.nlink !== expectedStat.nlink ||
+      (range === "whole" && fdStat.size > BigInt(maximum))
     ) {
       return null;
     }
-    const buffer = Buffer.alloc(maximum + 1);
+    const buffer = Buffer.alloc(range === "whole" ? maximum + 1 : maximum);
     let offset = 0;
     while (offset < buffer.length) {
       const read = NodeFS.readSync(fd, buffer, offset, buffer.length - offset, null);
@@ -363,6 +381,54 @@ function hasExactSpelling(path: string) {
   }
 }
 
+function keyIdForFirstMarker(stateDir: string, uid: bigint | undefined) {
+  const directory = NodePath.join(NodePath.dirname(stateDir), KEY_DIRECTORY);
+  const parent = probePath(directory);
+  if (
+    parent.kind !== "directory" ||
+    parent.stat.uid !== uid ||
+    (parent.stat.mode & 0o7777n) !== 0o700n ||
+    !hasExactSpelling(directory)
+  )
+    return undefined;
+  const keyPath = NodePath.join(directory, KEY_NAME);
+  const entry = probePath(keyPath);
+  let id: string | undefined;
+  if (entry.kind === "file" && hasExactSpelling(keyPath)) {
+    ownsSecretStoreTemp(KEY_NAME, KEY_NAME, entry.stat, uid, () => {
+      const bytes = readVerifiedMarkerBytes(keyPath, entry.stat, KEY_FRAME_BYTES);
+      if (bytes === null) return false;
+      try {
+        id = keyIdFromFrame(bytes);
+        return id !== undefined;
+      } finally {
+        bytes.fill(0);
+      }
+    });
+  }
+  return id;
+}
+
+function observeRecordTemps(directory: string, keyId: string, uid: bigint | undefined) {
+  let seen = false;
+  for (const name of NodeFS.readdirSync(directory)) {
+    if (isRecordBasename(name)) continue;
+    const path = NodePath.join(directory, name);
+    const entry = probePath(path);
+    if (entry.kind === "absent") continue;
+    if (
+      entry.kind !== "file" ||
+      !ownsSecretStoreTemp(name, RECORD_TEMP_NAME, entry.stat, uid, () => {
+        const bytes = readVerifiedMarkerBytes(path, entry.stat, RECORD_HEADER_BYTES, "prefix");
+        return bytes !== null && matchesRecordWrite(bytes, entry.stat.size, keyId);
+      })
+    )
+      return "foreign";
+    seen = true;
+  }
+  return seen ? "owned" : undefined;
+}
+
 export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutClassification {
   const resolvedDir = resolveStateDirectory(stateDir);
   if (resolvedDir.status !== "directory") return { status: "unsafe_layout" };
@@ -372,7 +438,8 @@ export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutCl
   if (restoreJournal.kind === "error") return { status: "unsafe_layout" };
   if (restoreJournal.kind !== "absent") return { status: "restore_journal" };
 
-  const layoutNext = probePath(NodePath.join(canonicalStateDir, SECRET_STORE_LAYOUT_NEXT_FILENAME));
+  const nextPath = NodePath.join(canonicalStateDir, SECRET_STORE_LAYOUT_NEXT_FILENAME);
+  const layoutNext = probePath(nextPath);
   const migrateDir = probePath(NodePath.join(canonicalStateDir, SECRET_STORE_TRANSITION_DIR));
   const transitionDir = probePath(
     NodePath.join(canonicalStateDir, SECRET_STORE_PLAN_TRANSITION_DIR),
@@ -389,11 +456,12 @@ export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutCl
   if ([marker, legacy, sealed].some((entry) => entry.kind === "error")) {
     return { status: "unsafe_layout" };
   }
-  const uid = process.geteuid?.();
+  const currentUid = process.geteuid?.();
+  const uid = currentUid === undefined ? undefined : BigInt(currentUid);
   const ownedMarker =
     marker.kind === "file" &&
     marker.stat.nlink === 1n &&
-    (uid === undefined || marker.stat.uid === BigInt(uid)) &&
+    (uid === undefined || marker.stat.uid === uid) &&
     (marker.stat.mode & 0o022n) === 0n;
   const raw = ownedMarker ? readVerifiedMarkerBytes(markerPath, marker.stat) : null;
   const journal = raw === null ? null : decodeSecretStoreJournal(raw);
@@ -403,12 +471,34 @@ export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutCl
     }
     return { status: journal.phase === "v2" ? "v2_cleanup" : "legacy_cleanup" };
   }
-  if (layoutNext.kind !== "absent" || transitionDir.kind !== "absent")
+  const isLegacy = marker.kind === "absent" || journal?.phase === "legacy";
+  const ownedNext =
+    layoutNext.kind === "file" &&
+    (isLegacy || journal?.phase === "v2") &&
+    hasExactSpelling(nextPath) &&
+    ownsSecretStoreTemp(
+      SECRET_STORE_LAYOUT_NEXT_FILENAME,
+      SECRET_STORE_LAYOUT_NEXT_FILENAME,
+      layoutNext.stat,
+      uid,
+      () => {
+        const bytes = readVerifiedMarkerBytes(nextPath, layoutNext.stat);
+        return (
+          bytes !== null &&
+          matchesFirstPrepareWrite(
+            bytes,
+            isLegacy ? "upgrade_prepare" : "downgrade_prepare",
+            isLegacy ? keyIdForFirstMarker(canonicalStateDir, uid) : journal?.keyId,
+          )
+        );
+      },
+    );
+  if ((layoutNext.kind !== "absent" && !ownedNext) || transitionDir.kind !== "absent")
     return { status: "layout_recovery" };
   const legacyShape =
     (legacy.kind === "absent" || legacy.kind === "directory") && sealed.kind === "absent";
-  if (marker.kind === "absent" || journal?.phase === "legacy") {
-    return { status: legacyShape ? "legacy" : "unsafe_layout" };
+  if (isLegacy) {
+    return { status: legacyShape ? (ownedNext ? "legacy_cleanup" : "legacy") : "unsafe_layout" };
   }
 
   const parsed = raw === null ? null : parseLayoutMarkerObject(raw);
@@ -426,22 +516,30 @@ export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutCl
     legacy.stat,
     expectedFence.length,
   );
-  return {
-    status:
-      uid !== undefined &&
-      ownedMarker &&
-      (marker.stat.mode & 0o7777n) === 0o600n &&
-      hasExactSpelling(markerPath) &&
-      hasExactSpelling(NodePath.join(canonicalStateDir, LEGACY_SECRETS_DIRNAME)) &&
-      hasExactSpelling(NodePath.join(canonicalStateDir, V2_SECRETS_DIRNAME)) &&
-      legacy.stat.uid === BigInt(uid) &&
-      (legacy.stat.mode & 0o7777n) === 0o600n &&
-      legacy.stat.nlink === 1n &&
-      sealed.stat.uid === BigInt(uid) &&
-      (sealed.stat.mode & 0o7777n) === 0o700n &&
-      fence?.equals(expectedFence)
-        ? "v2"
-        : "unsafe_layout",
-    keyId: journal.keyId,
-  };
+  const sealedPath = NodePath.join(canonicalStateDir, V2_SECRETS_DIRNAME);
+  const valid =
+    uid !== undefined &&
+    ownedMarker &&
+    (marker.stat.mode & 0o7777n) === 0o600n &&
+    hasExactSpelling(markerPath) &&
+    hasExactSpelling(NodePath.join(canonicalStateDir, LEGACY_SECRETS_DIRNAME)) &&
+    hasExactSpelling(sealedPath) &&
+    legacy.stat.uid === uid &&
+    (legacy.stat.mode & 0o7777n) === 0o600n &&
+    legacy.stat.nlink === 1n &&
+    sealed.stat.uid === uid &&
+    (sealed.stat.mode & 0o7777n) === 0o700n &&
+    fence?.equals(expectedFence);
+  if (!valid) return { status: "unsafe_layout", keyId: journal.keyId };
+  try {
+    const recordTemp = observeRecordTemps(sealedPath, journal.keyId, uid);
+    if (recordTemp === "foreign") return { status: "unsafe_layout", reason: "unexpected_artifact" };
+    return {
+      status: ownedNext ? "v2_cleanup" : "v2",
+      keyId: journal.keyId,
+      ...(recordTemp === undefined ? {} : { recordTemp }),
+    };
+  } catch {
+    return { status: "unsafe_layout", reason: "unreadable_image" };
+  }
 }

@@ -29,6 +29,7 @@ import {
   finishOwnedSecretStoreCleanup,
   runSecretStoreTransition,
   statusSecretStore,
+  verifyAdmittedSecretStoreAtStartup,
 } from "./SecretStoreMigration.ts";
 import {
   acquireIsolatedHomeFixture,
@@ -84,17 +85,24 @@ function run(
 }
 
 const upgradeCuts = [
+  ["U1", "key-file:after-create", "legacy"],
+  ["U1", "key-file:after-partial-write", "legacy"],
   ["U1", "key-file:before-sync", "legacy"],
   ["U1", "key-publish:after-link", "legacy"],
+  ["U2", "upgrade_prepare-marker:after-create", "legacy"],
+  ["U2", "upgrade_prepare-marker:after-partial-write", "legacy"],
   ["U2", "upgrade_prepare:before-rename", "legacy"],
   ["U2", "upgrade_prepare:after-rename", "legacy"],
   ["U2", "operation-directory:after-sync", "legacy"],
   ["U2", "upgrade-stage-record:before-sync", "legacy"],
   ["U3 old marker", "upgrade_commit:before-rename", "legacy"],
+  ["U3 old marker", "upgrade_commit-marker:after-partial-write", "legacy"],
   ["U3 new marker", "upgrade_commit:after-rename", "v2"],
   ["U4", "publish-v2:after-rename", "v2"],
   ["U5", "park-v1:after-rename", "v2"],
   ["U6", "upgrade-fence:before-sync", "v2"],
+  ["U6", "upgrade-fence:after-create", "v2"],
+  ["U6", "upgrade-fence:after-partial-write", "v2"],
   ["U6", "publish-fence:after-rename", "v2"],
   ["U7 old marker", "v2_cleanup:before-rename", "v2"],
   ["U7 new marker", "v2_cleanup:after-rename", "v2"],
@@ -129,6 +137,8 @@ it.effect.each(upgradeCuts)("recovers %s at %s", ([_row, cut, expected]) =>
 );
 
 const downgradeCuts = [
+  ["Down 1", "downgrade_prepare-marker:after-create", "v2"],
+  ["Down 1", "downgrade_prepare-marker:after-partial-write", "v2"],
   ["Down 1", "downgrade_prepare:after-rename", "v2"],
   ["Down 1 staged", "downgrade-stage-record:before-sync", "v2"],
   ["Down 2 old marker", "downgrade_commit:before-rename", "v2"],
@@ -163,6 +173,73 @@ it.effect.each(downgradeCuts)("recovers %s at %s", ([_row, cut, expected]) =>
       false,
     );
   }),
+);
+
+it.effect.each(["empty", "prefix", "complete", "foreign"] as const)(
+  "checks %s ordinary sealed scratch before startup and still reads the committed record",
+  (kind) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-record-cut-", { createStateDir: true });
+      const value = seed(fixture);
+      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      const directory = NodePath.join(fixture.stateDir, "secrets-v2");
+      const sealed = NodeFS.readFileSync(NodePath.join(directory, record));
+      const scratch = NodePath.join(directory, ".record.11111111-2222-4333-8444-555555555555.tmp");
+      const bytes =
+        kind === "foreign"
+          ? Buffer.from("T3SR\x02foreign")
+          : sealed.subarray(0, kind === "empty" ? 0 : kind === "prefix" ? 12 : sealed.length);
+      NodeFS.writeFileSync(scratch, bytes, { mode: 0o600 });
+      const status = yield* Effect.promise(() => statusSecretStore(fixture));
+      const startup = Effect.gen(function* () {
+        yield* holdServerOwnershipLock(NodePath.join(fixture.stateDir, "server-runtime.json"));
+        const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+          ...fixture,
+          mode: "shared",
+          busyTimeoutMs: 0,
+        });
+        yield* verifyAdmittedSecretStoreAtStartup(fixture, lease);
+        const config = yield* makeIsolatedServerConfig(fixture);
+        const store = yield* ServerSecretStore.make.pipe(
+          Effect.provideService(ServerConfig.ServerConfig, config),
+          Effect.provideService(SecretStoreAdmission.SecretStoreLayoutLease, lease),
+        );
+        return yield* store.get(record.slice(0, -4));
+      }).pipe(Effect.scoped);
+      if (kind === "foreign") {
+        expect(status).toMatchObject({ action: { refuse: "unexpected_artifact" } });
+        expect(yield* Effect.flip(startup)).toMatchObject({ reason: "unexpected_artifact" });
+        expect(NodeFS.readFileSync(scratch).equals(bytes)).toBe(true);
+      } else {
+        expect(status).toMatchObject({ action: "v2", recordTemp: "owned" });
+        expect(Buffer.from(Option.getOrThrow(yield* startup)).equals(value)).toBe(true);
+        expect(NodeFS.existsSync(scratch)).toBe(false);
+      }
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each(["after-create", "after-partial-write"] as const)(
+  "owned startup removes an unpublished first journal at %s and admits the original store",
+  (cut) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-initial-marker-cut-", {
+        createStateDir: true,
+      });
+      const value = seed(fixture);
+      expect(yield* run(fixture, "upgrade", `upgrade_prepare-marker:${cut}`)).toBe(interruption);
+      yield* holdServerOwnershipLock(NodePath.join(fixture.stateDir, "server-runtime.json"));
+      yield* finishOwnedSecretStoreCleanup(fixture);
+      const config = yield* makeIsolatedServerConfig(fixture);
+      const store = yield* ServerSecretStore.make.pipe(
+        Effect.provideService(ServerConfig.ServerConfig, config),
+      );
+      expect(
+        Buffer.from(Option.getOrThrow(yield* store.get(record.slice(0, -4)))).equals(value),
+      ).toBe(true);
+      expect(
+        NodeFS.existsSync(NodePath.join(fixture.stateDir, "secret-store-layout.json.next")),
+      ).toBe(false);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 
 it.effect.each([

@@ -3,10 +3,16 @@ import * as NodeCrypto from "node:crypto";
 
 import * as Schema from "effect/Schema";
 
-const MAGIC = Buffer.from("T3SR\x02");
+import {
+  isRecordBasename,
+  RECORD_MAGIC as MAGIC,
+  RECORD_HEADER_BYTES as HEADER_BYTES,
+  RECORD_TAG_BYTES as TAG_BYTES,
+} from "./secretStoreTemp.ts";
+
+export { isRecordBasename } from "./secretStoreTemp.ts";
+
 const DOMAIN = Buffer.from("t3/server-secret-store/host/v2\0");
-const HEADER_BYTES = 41;
-const TAG_BYTES = 16;
 const CHUNK_BYTES = 64 * 1024;
 
 export class SecretStoreFormatError extends Schema.TaggedError<SecretStoreFormatError>()(
@@ -37,9 +43,6 @@ export interface RecordFingerprint {
   readonly clearDigest: string;
   readonly clearSize: number;
 }
-
-export const isRecordBasename = (name: string): boolean =>
-  name.endsWith(".bin") && !/[/\\\0]/.test(name) && Buffer.from(name).toString() === name;
 
 export function bufferRecordSource(bytes: Uint8Array): RecordSource {
   return {

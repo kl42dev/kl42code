@@ -193,7 +193,7 @@ const checkLayoutClassification = Effect.fn("SecretStoreAdmission.checkLayoutCla
     if (status === "legacy") return;
     if (status === "legacy_cleanup" || status === "v2_cleanup")
       return yield* refusal("layout_recovery");
-    if (status !== "v2") return yield* refusal(status);
+    if (status !== "v2") return yield* refusal(classification.reason ?? status);
     if (purpose === "legacy") return yield* refusal("unsupported_layout");
 
     const reason = yield* Effect.try({

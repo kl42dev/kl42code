@@ -311,10 +311,10 @@ export class StoreFile implements Disposable {
     }
   }
 
-  readBounded(maximum: number): Buffer {
-    if (this.stat.size > BigInt(maximum))
+  readBounded(maximum: number, range: "whole" | "prefix" = "whole"): Buffer {
+    if (range === "whole" && this.stat.size > BigInt(maximum))
       throw new SecretStoreDiskError({ reason: "unsafe_image" });
-    const data = Buffer.alloc(Number(this.stat.size));
+    const data = Buffer.alloc(Math.min(Number(this.stat.size), maximum));
     try {
       let offset = 0;
       while (offset < data.length) {
@@ -337,6 +337,14 @@ export class StoreFile implements Disposable {
       if (written === 0) throw new SecretStoreDiskError({ reason: "unsafe_image" });
       offset += written;
     }
+  }
+
+  writeTemporaryBytes(bytes: Buffer, boundary: string, fault: StoreBoundary) {
+    fault(`${boundary}:after-create`);
+    const prefix = Math.floor(bytes.length / 2);
+    this.writeSmall(bytes.subarray(0, prefix));
+    fault(`${boundary}:after-partial-write`);
+    this.writeSmall(bytes.subarray(prefix));
   }
 
   sync(boundary: string, fault: StoreBoundary) {

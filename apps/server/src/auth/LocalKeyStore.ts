@@ -11,12 +11,16 @@ import {
 } from "./secretStoreFiles.ts";
 import type { HostRecordKey } from "./SecretStoreFormat.ts";
 import type { ObservedEntry } from "./secretStoreRecovery.ts";
-
-const DIRECTORY = "private-keys";
-const KEY_NAME = "server-secret-store-key.v1";
-const NEXT_NAME = ".server-secret-store-key.v1.next";
-const MAGIC = Buffer.from("T3SK\x01");
-const FRAME_SIZE = 53;
+import {
+  KEY_FRAME_BYTES as FRAME_SIZE,
+  KEY_MAGIC as MAGIC,
+  KEY_DIRECTORY as DIRECTORY,
+  KEY_NAME,
+  KEY_TEMP_NAME as NEXT_NAME,
+  keyIdFromFrame,
+  matchesKeyWrite,
+  ownsSecretStoreTemp,
+} from "./secretStoreTemp.ts";
 
 export interface LocalKey extends HostRecordKey, Disposable {
   readonly bytes: Buffer;
@@ -26,14 +30,11 @@ export interface LocalKey extends HostRecordKey, Disposable {
 
 function readKey(file: StoreFile): LocalKey {
   const frame = file.readBounded(FRAME_SIZE);
-  if (!isCompleteFrame(frame)) {
+  const id = keyIdFromFrame(frame);
+  if (id === undefined) {
     frame.fill(0);
     throw new SecretStoreDiskError({ reason: "unsafe_image" });
   }
-  const id = frame
-    .subarray(5, 21)
-    .toString("hex")
-    .replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5");
   return {
     id,
     bytes: frame.subarray(21),
@@ -41,15 +42,6 @@ function readKey(file: StoreFile): LocalKey {
     assertUnchanged: () => file.assertUnchanged(),
     [Symbol.dispose]: () => frame.fill(0),
   };
-}
-
-function isCompleteFrame(frame: Buffer) {
-  return (
-    frame.length === FRAME_SIZE &&
-    frame.subarray(0, 5).equals(MAGIC) &&
-    frame[11]! >> 4 === 4 &&
-    frame[13]! >> 6 === 2
-  );
 }
 
 export function observeLocalKey(
@@ -85,16 +77,16 @@ export function observeLocalKey(
         const frame = next.readBounded(FRAME_SIZE);
         try {
           if (key === undefined) {
-            const prefixSize = Math.min(frame.length, MAGIC.length);
             if (
-              frame.subarray(0, prefixSize).equals(MAGIC.subarray(0, prefixSize)) &&
-              (frame.length < FRAME_SIZE || isCompleteFrame(frame))
+              ownsSecretStoreTemp(next.name, NEXT_NAME, next.stat, directory.stat.uid, () =>
+                matchesKeyWrite(frame),
+              )
             )
               temp = "owned";
           } else if (
             next.stat.nlink === 2n &&
             sameIdentity(next.identity, key.identity) &&
-            isCompleteFrame(frame)
+            keyIdFromFrame(frame) !== undefined
           )
             temp = "owned";
         } finally {
@@ -139,7 +131,7 @@ export function createLocalKey(home: OpenSecretStoreHome, fault: StoreBoundary):
     MAGIC.copy(frame);
     Buffer.from(NodeCrypto.randomUUID().replaceAll("-", ""), "hex").copy(frame, 5);
     NodeCrypto.randomFillSync(frame, 21);
-    next.writeSmall(frame);
+    next.writeTemporaryBytes(frame, "key-file", fault);
     next.sync("key-file", fault);
   } finally {
     frame.fill(0);

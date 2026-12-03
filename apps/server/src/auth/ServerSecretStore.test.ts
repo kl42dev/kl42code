@@ -323,6 +323,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("sealed ServerSec
     ),
   );
 
+  it.effect("the next writer sweeps owned scratch before publishing its record", () =>
+    withSealedStore(({ stateDir }) =>
+      Effect.gen(function* () {
+        const store = yield* ServerSecretStore.make;
+        const scratch = NodePath.join(
+          stateDir,
+          "secrets-v2",
+          ".record.11111111-2222-4333-8444-555555555555.tmp",
+        );
+        NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+        yield* store.create("fixture", Uint8Array.of(7));
+        assert.isFalse(NodeFS.existsSync(scratch));
+        const created = Option.getOrThrow(yield* store.get("fixture"));
+        assert.deepEqual([...created], [7]);
+        assert.equal(
+          NodeFS.statSync(NodePath.join(stateDir, "secrets-v2", "fixture.bin")).nlink,
+          1,
+        );
+      }),
+    ),
+  );
+
   it.effect("preserves the filesystem spelling for aliases and distinct exact names", () =>
     withSealedStore(({ stateDir }) =>
       Effect.gen(function* () {
