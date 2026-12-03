@@ -109,7 +109,7 @@ export type SkillOperationExecuteRequest = {
   ) => Effect.Effect<void, SkillOperationExecutorError>;
   readonly seal: (
     claimedReview: Reviews.ClaimedSkillOperationReview,
-  ) => Effect.Effect<SkillOperationSealedPlan, SkillOperationExecutorError>;
+  ) => Effect.Effect<SkillOperationSealedPlan, SkillOperationExecutorError, Scope.Scope>;
 };
 
 export type SkillOperationExecuteResult = {
@@ -752,80 +752,105 @@ const make = Effect.gen(function* () {
         );
         const claimedReview = yield* claimReview(context);
 
-        const sealedPlan = yield* failUnavailableWhenStopping(
-          restore(context.request.seal(claimedReview)),
-        );
-        if (!isPlanValidForReview(context.request.direction, claimedReview, sealedPlan)) {
-          return yield* executorError("invalid-plan");
-        }
-        if (stopping) {
-          return yield* executorError("placement-unavailable");
-        }
-        yield* claimReview(context);
+        const reserveScope = yield* Scope.make();
+        const reservedPhase = yield* Effect.gen(function* () {
+          const sealedPlan = yield* failUnavailableWhenStopping(
+            restore(Scope.provide(context.request.seal(claimedReview), reserveScope)),
+          );
+          if (!isPlanValidForReview(context.request.direction, claimedReview, sealedPlan)) {
+            return yield* executorError("invalid-plan");
+          }
+          if (stopping) {
+            return yield* executorError("placement-unavailable");
+          }
+          yield* claimReview(context);
 
-        const liveAdmissionGuard = createLiveAdmissionGuard(context, sealedPlan);
-        const { targetIdentity, kind, preconditionDigest, projectId, claims, related, plan } =
-          sealedPlan;
-        const reservationInput = {
-          issuerSessionId: context.request.session.sessionId,
-          requestId: context.request.requestId,
-          targetIdentity,
-          kind,
-          preconditionDigest,
-          plan: {
-            executorVersion: 1,
-            ...context.identity,
-            action: claimedReview.action,
-            plan,
-          },
-          steps: sealedPlan.steps.map(({ preimage, postimage, undo }) => ({
-            preimage,
-            postimage,
-            undo,
-          })),
-        };
-        const admission = {
-          projectId,
-          claims,
-          ...(related ? { related } : {}),
-          checkLive: liveAdmissionGuard.checkLive,
-        };
+          const liveAdmissionGuard = createLiveAdmissionGuard(context, sealedPlan);
+          const { targetIdentity, kind, preconditionDigest, projectId, claims, related, plan } =
+            sealedPlan;
+          const reservationInput = {
+            issuerSessionId: context.request.session.sessionId,
+            requestId: context.request.requestId,
+            targetIdentity,
+            kind,
+            preconditionDigest,
+            plan: {
+              executorVersion: 1,
+              ...context.identity,
+              action: claimedReview.action,
+              plan,
+            },
+            steps: sealedPlan.steps.map(({ preimage, postimage, undo }) => ({
+              preimage,
+              postimage,
+              undo,
+            })),
+          };
+          const admission = {
+            projectId,
+            claims,
+            ...(related ? { related } : {}),
+            checkLive: liveAdmissionGuard.checkLive,
+          };
 
-        owner.phase = "reserving";
-        const reserveExit = yield* Effect.exit(
-          restore(journal.reserve(reservationInput, admission)),
-        );
-        if (Exit.isFailure(reserveExit)) {
-          const recoveredOperation = yield* settleCommitCut(context, sealedPlan);
-          const errorOption = Cause.findErrorOption(reserveExit.cause);
-          let initiatorCause: Cause.Cause<SkillOperationExecutorError>;
-          if (Option.isSome(errorOption)) {
-            initiatorCause = Cause.fail(
-              toJournalRefusal(errorOption.value, liveAdmissionGuard.refusal()),
+          owner.phase = "reserving";
+          const reserveExit = yield* Effect.exit(
+            restore(journal.reserve(reservationInput, admission)),
+          );
+          if (Exit.isFailure(reserveExit)) {
+            const recoveredOperation = yield* settleCommitCut(context, sealedPlan);
+            const errorOption = Cause.findErrorOption(reserveExit.cause);
+            let initiatorCause: Cause.Cause<SkillOperationExecutorError>;
+            if (Option.isSome(errorOption)) {
+              initiatorCause = Cause.fail(
+                toJournalRefusal(errorOption.value, liveAdmissionGuard.refusal()),
+              );
+            } else if (stopping) {
+              initiatorCause = Cause.fail(executorError("placement-unavailable"));
+            } else {
+              initiatorCause = reserveExit.cause as Cause.Cause<never>;
+            }
+
+            if (recoveredOperation !== undefined) {
+              return {
+                kind: "settled" as const,
+                settlement: {
+                  kind: "commit-cut-recovered",
+                  recoveredOperation,
+                  initiatorCause,
+                } satisfies OwnerSettlement,
+              };
+            }
+            return yield* Effect.failCause(initiatorCause);
+          }
+
+          const reserveResult = reserveExit.value;
+          if (reserveResult.kind === "existing") {
+            const replay = yield* replayExistingOperation(
+              reserveResult.operation,
+              context.identity,
             );
-          } else if (stopping) {
-            initiatorCause = Cause.fail(executorError("placement-unavailable"));
-          } else {
-            initiatorCause = reserveExit.cause as Cause.Cause<never>;
-          }
-
-          if (recoveredOperation !== undefined) {
             return {
-              kind: "commit-cut-recovered",
-              recoveredOperation,
-              initiatorCause,
-            } satisfies OwnerSettlement;
+              kind: "settled" as const,
+              settlement: { kind: "result", value: replay } satisfies OwnerSettlement,
+            };
           }
-          return yield* Effect.failCause(initiatorCause);
-        }
+          return {
+            kind: "execute" as const,
+            operation: reserveResult.operation,
+            sealedPlan,
+          };
+        }).pipe(Effect.ensuring(Scope.close(reserveScope, Exit.void)));
 
-        const reserveResult = reserveExit.value;
-        if (reserveResult.kind === "existing") {
-          const replay = yield* replayExistingOperation(reserveResult.operation, context.identity);
-          return { kind: "result", value: replay } satisfies OwnerSettlement;
+        if (reservedPhase.kind === "settled") {
+          return reservedPhase.settlement;
         }
         owner.phase = "executing";
-        const executed = yield* executeSteps(reserveResult.operation, sealedPlan, context);
+        const executed = yield* executeSteps(
+          reservedPhase.operation,
+          reservedPhase.sealedPlan,
+          context,
+        );
         return { kind: "result", value: executed } satisfies OwnerSettlement;
       }).pipe(
         // Store the typed settlement under the mask before exiting so a pending stop interrupt at

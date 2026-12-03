@@ -6874,4 +6874,118 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         }
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "closes the seal-to-reserve scope so unadopted capture slots abort on refusal and adopted slots survive",
+    () =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        const architecture = yield* HostProcess.Architecture;
+        if (
+          (platform !== "darwin" && platform !== "linux") ||
+          (architecture !== "arm64" && architecture !== "x64")
+        ) {
+          return;
+        }
+        const h = yield* makeHarness();
+        yield* h.executor.classifyOnStart();
+        const bytes = new TextEncoder().encode("executor-staged-slot");
+        const digest = `sha256:${"c".repeat(64)}` as const;
+
+        // 1. seal allocates a slot, writes a file, then fails -> finalizer removes the file.
+        let sealFailPath = "";
+        const rev1 = yield* issueReview(h.reviews);
+        const failSeal = yield* Effect.flip(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev1.reviewId,
+            requestId: SkillOperationRequestId.make("req-slot-seal-fail"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.gen(function* () {
+                const slot = yield* h.journal.allocateCaptureSlot();
+                sealFailPath = `${slot.locator.directory.path}/${slot.locator.fileName}`;
+                NodeFS.writeFileSync(sealFailPath, bytes, { mode: 0o600 });
+                return yield* new Executor.SkillOperationExecutorError({ reason: "changed" });
+              }),
+          }),
+        );
+        assert.strictEqual(failSeal.reason, "changed");
+        assert.isFalse(NodeFS.existsSync(sealFailPath));
+
+        // 2. seal returns an invalid plan after allocating a slot -> executor rejects invalid-plan and finalizer aborts slot.
+        let invalidPlanPath = "";
+        const rev2 = yield* issueReview(h.reviews);
+        const failInvalid = yield* Effect.flip(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev2.reviewId,
+            requestId: SkillOperationRequestId.make("req-slot-invalid-plan"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.gen(function* () {
+                const slot = yield* h.journal.allocateCaptureSlot();
+                invalidPlanPath = `${slot.locator.directory.path}/${slot.locator.fileName}`;
+                NodeFS.writeFileSync(invalidPlanPath, bytes, { mode: 0o600 });
+                const st = NodeFS.lstatSync(invalidPlanPath, { bigint: true });
+                yield* slot.recordCaptured({ dev: st.dev, ino: st.ino });
+                return makeSimplePlan({ steps: [] });
+              }),
+          }),
+        );
+        assert.strictEqual(failInvalid.reason, "invalid-plan");
+        assert.isFalse(NodeFS.existsSync(invalidPlanPath));
+
+        // 3. seal returns a valid plan carrying the staged slot -> reserve adopts it and scope close keeps adopted file intact.
+        let adoptedSlotRef: Journal.SkillOperationCaptureSlot | null = null;
+        const rev3 = yield* issueReview(h.reviews);
+        const adopted = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: rev3.reviewId,
+          requestId: SkillOperationRequestId.make("req-slot-adopted"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.gen(function* () {
+              const slot = yield* h.journal.allocateCaptureSlot();
+              adoptedSlotRef = slot;
+              const staged = `${slot.locator.directory.path}/${slot.locator.fileName}`;
+              NodeFS.writeFileSync(staged, bytes, { mode: 0o600 });
+              const st = NodeFS.lstatSync(staged, { bigint: true });
+              const fileIdentity = { dev: st.dev, ino: st.ino };
+              yield* slot.recordCaptured(fileIdentity);
+              return makeSimplePlan({
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: {
+                      kind: "staged-archive",
+                      slot,
+                      sha256: digest,
+                      byteLength: bytes.byteLength,
+                      fileIdentity,
+                    },
+                    run: () => Effect.succeed({ kind: "done" as const, receipt: absentReceipt }),
+                  },
+                ],
+              });
+            }),
+        });
+        assert.strictEqual(adopted.operation.status, "applied");
+        const finalFile = `${h.baseDir}/userdata/library/undo/v1/${adopted.operation.opId}/0.bin`;
+        assert.isTrue(NodeFS.existsSync(finalFile));
+        assert.isNotNull(adoptedSlotRef);
+        assert.propertyVal(
+          yield* Effect.flip(h.journal.abortCaptureSlot(adoptedSlotRef!)),
+          "reason",
+          "invalid-transition",
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

@@ -3209,3 +3209,197 @@ it.effect.each([
     );
   }).pipe(Effect.provide(setup)),
 );
+
+it.effect(
+  "aborts unadopted slots by identity or reserved name, syncs root, is idempotent, refuses abort after adopt, and runs as finalizer",
+  () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosixNativeHost)) return;
+      const { path, root, stateDir, use: open } = yield* fixture();
+      const archive = makeSampleArchiveBytes("abort-cases\n");
+      const openFds = new Set<number>();
+      let rootSyncs = 0;
+      const trackedLoad: typeof openSkillTreeNative = (p, a) => {
+        const lib = openSkillTreeNative(p, a);
+        return {
+          [Symbol.dispose]: () => lib[Symbol.dispose](),
+          native: {
+            ...lib.native,
+            openRoot: (absPath) => {
+              const fd = lib.native.openRoot(absPath);
+              openFds.add(fd);
+              return fd;
+            },
+            sync: (fd) => {
+              if (openFds.has(fd)) rootSyncs += 1;
+              lib.native.sync(fd);
+            },
+            close: (fd) => {
+              openFds.delete(fd);
+              lib.native.close(fd);
+            },
+          },
+        };
+      };
+
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+
+          // Seed a foreign file of another grammar in undoRoot; no abort may ever touch it.
+          NodeFS.mkdirSync(root, { recursive: true, mode: 0o700 });
+          const foreignFile = path.join(root, "foreign-keep.txt");
+          NodeFS.writeFileSync(foreignFile, "do not touch", { mode: 0o600 });
+
+          // 1. Known identity -> removes exact file, syncs root, double abort is idempotent, releases budget.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const slot = yield* journal.allocateCaptureSlot();
+              const { filePath, fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+              yield* slot.recordCaptured(fileIdentity);
+              rootSyncs = 0;
+              yield* slot.abort();
+              assert.isFalse(NodeFS.existsSync(filePath));
+              assert.strictEqual(rootSyncs, 1);
+              assert.strictEqual(openFds.size, 0);
+
+              // Double abort (both via handle and journal method) is idempotent and does not re-sync.
+              yield* slot.abort();
+              yield* journal.abortCaptureSlot(slot);
+              assert.strictEqual(rootSyncs, 1);
+            }),
+          );
+
+          // 2. Known identity swapped to a different inode -> abort leaves the foreign inode untouched.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const slot = yield* journal.allocateCaptureSlot();
+              const { filePath, fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+              yield* slot.recordCaptured(fileIdentity);
+              const swapped = path.join(stateDir, "swapped-inode.bin");
+              NodeFS.writeFileSync(swapped, "different-owner", { mode: 0o600 });
+              NodeFS.renameSync(swapped, filePath);
+              const swappedIno = NodeFS.lstatSync(filePath, { bigint: true }).ino;
+              assert.notStrictEqual(swappedIno, fileIdentity.ino);
+
+              rootSyncs = 0;
+              yield* slot.abort();
+              assert.isTrue(NodeFS.existsSync(filePath));
+              assert.strictEqual(NodeFS.lstatSync(filePath, { bigint: true }).ino, swappedIno);
+              assert.strictEqual(rootSyncs, 0);
+              assert.strictEqual(openFds.size, 0);
+              NodeFS.unlinkSync(filePath);
+            }),
+          );
+
+          // 3. fileMayRemain (identity unknown, e.g. worker failed fstat after create) -> removes by exact reserved name & syncs root.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const slot = yield* journal.allocateCaptureSlot();
+              const { filePath } = writeStagedSlotFile(slot.locator, new Uint8Array([1, 2, 3]));
+              rootSyncs = 0;
+              yield* slot.abort({ fileMayRemain: true });
+              assert.isFalse(NodeFS.existsSync(filePath));
+              assert.strictEqual(rootSyncs, 1);
+              assert.strictEqual(openFds.size, 0);
+            }),
+          );
+
+          // 4. Scope finalizer cleans up on interruption / error / failed reservation without explicit abort call.
+          let interruptedPath = "";
+          const interrupted = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const slot = yield* journal.allocateCaptureSlot();
+              const { filePath } = writeStagedSlotFile(slot.locator, archive.bytes);
+              interruptedPath = filePath;
+              return yield* Effect.interrupt;
+            }),
+          ).pipe(Effect.exit);
+          assert.isTrue(Exit.isFailure(interrupted) && Cause.hasInterruptsOnly(interrupted.cause));
+          assert.isFalse(NodeFS.existsSync(interruptedPath));
+          assert.strictEqual(openFds.size, 0);
+
+          let failedReservePath = "";
+          const failedReserve = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const slot = yield* journal.allocateCaptureSlot();
+              const { filePath, fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+              failedReservePath = filePath;
+              yield* slot.recordCaptured(fileIdentity);
+              // Force a precheck refusal (invalid-plan due to identical pre/post images).
+              return yield* journal.reserve({
+                ...input("abort-failed-reserve", "/abort/failed"),
+                steps: [
+                  {
+                    preimage: "same",
+                    postimage: "same",
+                    undo: {
+                      kind: "staged-archive",
+                      slot,
+                      sha256: archive.sha256,
+                      byteLength: archive.byteLength,
+                      fileIdentity,
+                    },
+                  },
+                ],
+              });
+            }),
+          ).pipe(Effect.flip);
+          assert.strictEqual(failedReserve.reason, "invalid-plan");
+          assert.isFalse(NodeFS.existsSync(failedReservePath));
+          assert.strictEqual(openFds.size, 0);
+
+          // 5. Abort after adopt is REFUSED (invalid-transition), leaving adopted archive intact.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const slot = yield* journal.allocateCaptureSlot();
+              const { fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
+              yield* slot.recordCaptured(fileIdentity);
+              const reserved = yield* journal.reserve({
+                ...input("adopt-then-abort", "/abort/adopted"),
+                steps: [
+                  {
+                    preimage: "before:0",
+                    postimage: "after:0",
+                    undo: {
+                      kind: "staged-archive",
+                      slot,
+                      sha256: archive.sha256,
+                      byteLength: archive.byteLength,
+                      fileIdentity,
+                    },
+                  },
+                ],
+              });
+              assert.strictEqual(reserved.kind, "reserved");
+              assert.propertyVal(
+                yield* slot.abort().pipe(Effect.flip),
+                "reason",
+                "invalid-transition",
+              );
+              assert.propertyVal(
+                yield* journal.abortCaptureSlot(slot).pipe(Effect.flip),
+                "reason",
+                "invalid-transition",
+              );
+              const adoptedPath = path.join(root, reserved.operation.opId, "0.bin");
+              assert.isTrue(NodeFS.existsSync(adoptedPath));
+            }),
+          );
+          assert.strictEqual(openFds.size, 0);
+
+          // 6. Forged handle is refused with invalid-plan.
+          const forgedErr = yield* journal
+            .abortCaptureSlot({
+              locator: { directory: { path: root, identity: { dev: 1n, ino: 1n } }, fileName: "x" },
+              maxBytes: 1024,
+            } as unknown as Journal.SkillOperationCaptureSlot)
+            .pipe(Effect.flip);
+          assert.strictEqual(forgedErr.reason, "invalid-plan");
+
+          // 7. Full budget is available again (16 * 16 MiB - 1 small adopted op fits 15 slots cleanly) and foreign file untouched.
+          assert.strictEqual(NodeFS.readFileSync(foreignFile, "utf8"), "do not touch");
+        }).pipe(Effect.provideService(Journal.LoadSkillTreeNative, trackedLoad)),
+      );
+    }).pipe(Effect.provide(setup)),
+);

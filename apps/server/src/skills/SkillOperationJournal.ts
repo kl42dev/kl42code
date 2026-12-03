@@ -148,6 +148,9 @@ export interface SkillOperationCaptureSlot {
   readonly recordCaptured: (
     identity: SkillOperationDirectoryIdentity,
   ) => Effect.Effect<void, SkillOperationJournalRefused>;
+  readonly abort: (options?: {
+    readonly fileMayRemain?: boolean;
+  }) => Effect.Effect<void, SkillOperationJournalRefused>;
 }
 
 export type SkillOperationStagedArchive = {
@@ -485,6 +488,75 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const abortCaptureSlotState = Effect.fn("SkillOperationJournal.abortCaptureSlot")(function* (
+    slotState: CaptureSlotState,
+    options?: { readonly fileMayRemain?: boolean },
+  ): Effect.fn.Return<void, SkillOperationJournalRefused> {
+    if (slotState.status === "adopted" || slotState.status === "adopting") {
+      return yield* refuse("invalid-transition");
+    }
+    if (slotState.status === "aborted") {
+      return;
+    }
+    yield* Effect.uninterruptible(
+      Effect.suspend(() => {
+        if (slotState.status === "adopted" || slotState.status === "adopting") {
+          return Effect.fail(refuse("invalid-transition"));
+        }
+        if (slotState.status === "aborted") {
+          return Effect.void;
+        }
+        let ioError: unknown = undefined;
+        const held = slotState.held;
+        try {
+          if (held !== null) {
+            const native = held.library.native;
+            const rootStat = native.stat(held.rootFd);
+            if (rootStat.kind === "directory" && sameIdentity(rootStat, slotState.rootIdentity)) {
+              const current = native.statAt(held.rootFd, slotState.fileName);
+              if (current !== null) {
+                const shouldUnlink =
+                  slotState.knownIdentity !== null
+                    ? current.kind === "file" && sameIdentity(current, slotState.knownIdentity)
+                    : options?.fileMayRemain !== false &&
+                      current.kind === "file" &&
+                      current.dev === slotState.rootIdentity.dev;
+                if (shouldUnlink) {
+                  native.unlink(held.rootFd, slotState.fileName, "file");
+                  native.sync(held.rootFd);
+                }
+              }
+            }
+          }
+        } catch (caught) {
+          ioError = caught;
+        } finally {
+          closeHeldUndoRoot(slotState);
+          releaseCaptureSlotBudget(slotState);
+          slotState.status = "aborted";
+        }
+        return ioError === undefined
+          ? Effect.void
+          : Effect.fail(refuse("undo-unavailable", ioError));
+      }),
+    );
+  });
+
+  const abortCaptureSlot = Effect.fn("SkillOperationJournal.abortCaptureSlotHandle")(function* (
+    slot: SkillOperationCaptureSlot,
+    options?: { readonly fileMayRemain?: boolean },
+  ) {
+    const rawSlot = slot as unknown;
+    if (typeof rawSlot !== "object" || rawSlot === null || !(captureSlotTag in rawSlot)) {
+      return yield* refuse("invalid-plan");
+    }
+    const slotState = slotStatesByHandle.get(rawSlot as SkillOperationCaptureSlot);
+    if (slotState === undefined) {
+      return yield* refuse("invalid-plan");
+    }
+    yield* abortCaptureSlotState(slotState, options);
+  });
+
   const makeCaptureSlotHandle = (slotState: CaptureSlotState): SkillOperationCaptureSlot => {
     const handle: SkillOperationCaptureSlot = Object.freeze({
       [captureSlotTag]: slotState.id,
@@ -512,6 +584,7 @@ const make = Effect.gen(function* () {
         slotState.knownIdentity = Object.freeze({ dev: identity.dev, ino: identity.ino });
         slotState.fileMayRemain = false;
       }),
+      abort: (options) => abortCaptureSlotState(slotState, options),
     });
     slotStatesByHandle.set(handle, slotState);
     return handle;
@@ -604,14 +677,14 @@ const make = Effect.gen(function* () {
       });
 
       const slotState = yield* Effect.acquireRelease(acquireSlot, (state) =>
-        Effect.sync(() => {
-          if (state.status !== "allocated") {
-            return;
-          }
-          closeHeldUndoRoot(state);
-          releaseCaptureSlotBudget(state);
-          state.status = "aborted";
-        }),
+        state.status !== "allocated"
+          ? Effect.void
+          : abortCaptureSlotState(state).pipe(
+              Effect.catchTags({
+                SkillOperationJournalRefused: () =>
+                  Effect.logWarning("Could not abort unadopted skill capture slot."),
+              }),
+            ),
       );
       return makeCaptureSlotHandle(slotState);
     },
@@ -1719,6 +1792,7 @@ const make = Effect.gen(function* () {
 
   return {
     allocateCaptureSlot,
+    abortCaptureSlot,
     reserve,
     findByRequest,
     findById,
