@@ -14,8 +14,10 @@ import packageJson from "../../package.json" with { type: "json" };
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { upsertServiceEnv } from "../cloud/serviceEnv.ts";
+import { SERVICE_PENDING_LAYOUT_MESSAGE } from "../cloud/serviceLayoutAdmission.ts";
 import * as ServiceProtection from "../cloud/serviceProtection.ts";
 import { compareExactServiceVersions, SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
+import { describeServiceUpdateFenceRemoval } from "../cloud/serviceUpdateFence.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { Launcher } from "../serviceLauncher.ts";
@@ -233,6 +235,15 @@ function formatServiceMaintenance(
 ): ReadonlyArray<string> {
   if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
     return [];
+  if (status.maintenanceReason === "secret-store-maintenance") {
+    return [
+      `  ${SERVICE_PENDING_LAYOUT_MESSAGE}`,
+      ...(status.maintenancePath === undefined
+        ? []
+        : [`  ${describeServiceUpdateFenceRemoval(status.maintenancePath)}`]),
+      `  Logs: ${status.logPath}`,
+    ];
+  }
   const managed =
     status.maintenanceManaged ?? (status.installed && status.otherBaseDir === undefined);
   const next = managed ? commands.restart : commands.launcher;

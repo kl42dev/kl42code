@@ -10,6 +10,8 @@ import { readSmallServiceFile, syncDirectory } from "./serviceFiles.ts";
 
 export const serviceUpdateFencePath = (directory: string) =>
   NodePath.join(directory, ".service-update-pending");
+export const describeServiceUpdateFenceRemoval = (path: string) =>
+  `The update fence path is ${path}. Removing it by hand releases the database for use and accepts that the unfinished update cannot safely roll back.`;
 export const SERVICE_PREFLIGHT_UPDATE_ID_ENV = "T3CODE_SERVICE_PREFLIGHT_UPDATE_ID";
 
 export interface ServiceUpdateFence {
@@ -126,6 +128,14 @@ export function resolveDatabasePath(logicalPath: string): string {
     }
   }
   throw new Error("Could not resolve the database target.");
+}
+
+export function expectedServiceUpdateFencePath(stateDir: string, databasePath: string): string {
+  try {
+    return serviceUpdateFencePath(NodePath.dirname(resolveDatabasePath(databasePath)));
+  } catch {
+    return serviceUpdateFencePath(stateDir);
+  }
 }
 
 export function resolveServiceDatabaseDirectories(stateDir: string) {

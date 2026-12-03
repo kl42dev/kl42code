@@ -37,6 +37,7 @@ import {
   readServiceLayout,
   serviceHomePathBlocker,
   serviceLayoutMessage,
+  SERVICE_PENDING_LAYOUT_MESSAGE,
 } from "./cloud/serviceLayoutAdmission.ts";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import {
@@ -63,6 +64,8 @@ import {
 } from "./cloud/serviceUpdateDatabase.ts";
 import {
   clearServiceUpdateFence,
+  describeServiceUpdateFenceRemoval,
+  expectedServiceUpdateFencePath,
   publishServiceUpdateFence,
   readServiceUpdateFence,
   sameServiceUpdateFence,
@@ -1081,6 +1084,7 @@ async function admitServiceDatabase(
   baseDir: string,
   target: ServiceDatabaseTarget,
   mode: "shared" | "exclusive",
+  purpose: "update" | "terminal-fence" = "update",
 ): Promise<ServiceDatabaseAdmission> {
   const statePath = NodePath.join(baseDir, "userdata");
   const databaseDir = NodePath.dirname(target.location.databasePath);
@@ -1101,21 +1105,28 @@ async function admitServiceDatabase(
   try {
     const blockage = serviceHomePathBlocker(baseDir, statePath);
     if (blockage !== undefined) return refuse(blockage);
-    for (const directory of directories) {
-      const status = readServiceLayout(directory);
-      if (status !== "legacy") return refuse("secret-store-maintenance");
+    if (
+      purpose === "update" &&
+      directories.some((directory) => readServiceLayout(directory) !== "legacy")
+    ) {
+      return refuse("secret-store-maintenance");
     }
     if (mode === "exclusive") {
       for (const directory of directories) {
         const ownerPath = NodePath.join(directory, "server-owner.sqlite");
-        inspectRegularServiceFile(ownerPath);
-        const owner = await tryAcquireSqliteLock(ownerPath);
-        if (owner === undefined) return refuse("home-owned");
-        owners.push(owner);
+        const ownerFile = inspectRegularServiceFile(ownerPath);
+        if (ownerFile !== undefined || purpose === "update") {
+          const owner = await tryAcquireSqliteLock(ownerPath);
+          if (owner === undefined) return refuse("home-owned");
+          owners.push(owner);
+        }
         if (await hasLiveLegacyRuntimeOwner(directory)) return refuse("home-owned");
       }
     }
-    const lease = acquireServiceLayout(statePath, directories, mode);
+    const lease =
+      purpose === "terminal-fence"
+        ? acquireServiceLayout(statePath, directories, mode, () => undefined, false)
+        : acquireServiceLayout(statePath, directories, mode);
     if (!lease.ok) return refuse(lease.reason);
     releaseLayout = lease.release;
     const assertHeld = (imageIdentity = target.imageIdentity, restored = false) => {
@@ -1880,7 +1891,8 @@ export class Launcher {
     baseDir: string,
     options: { readonly acceptUnprovedSnapshot?: boolean } = {},
   ): Promise<"abandoned" | "none"> {
-    const blocker = serviceHomePathBlocker(baseDir, NodePath.join(baseDir, "userdata"));
+    const stateDir = NodePath.join(baseDir, "userdata");
+    const blocker = serviceHomePathBlocker(baseDir, stateDir);
     if (blocker !== undefined) throw new Error(serviceLayoutMessage(blocker));
     const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     const acceptUnprovedSnapshot = options.acceptUnprovedSnapshot ?? false;
@@ -1889,7 +1901,7 @@ export class Launcher {
       return "none" as const;
     };
     const findFenceDirectory = () =>
-      serviceDatabaseDirectories(NodePath.join(baseDir, "userdata"))
+      serviceDatabaseDirectories(stateDir)
         .map((directory) =>
           readServiceUpdateFence(directory) === undefined ? undefined : directory,
         )
@@ -1900,7 +1912,7 @@ export class Launcher {
       const directory = findFenceDirectory();
       if (directory !== undefined) {
         throw new Error(
-          `Recover the service selection at ${statePath} before abandoning the update. The update fence is at ${serviceUpdateFencePath(directory)}. Removing it by hand releases the database for use and accepts that the unfinished update cannot safely roll back.`,
+          `Recover the service selection at ${statePath} before abandoning the update. ${describeServiceUpdateFenceRemoval(serviceUpdateFencePath(directory))}`,
           { cause },
         );
       }
@@ -1942,7 +1954,7 @@ export class Launcher {
           if (!sameServiceSelection(await readServiceState(statePath), state)) {
             throw new Error("The service selection changed. Check service status, then retry.");
           }
-          await launcher.#clearFinishedUpdateFences(NodePath.join(baseDir, "userdata"));
+          await launcher.#clearFinishedUpdateFences(stateDir, "operator");
         } finally {
           release();
         }
@@ -1954,6 +1966,16 @@ export class Launcher {
       });
       if (outcome?.action !== "fallback") {
         const reason = outcome?.action === "park" ? outcome.reason : "database-admission-changed";
+        if (reason === "secret-store-maintenance") {
+          const directory = findFenceDirectory();
+          const fencePath =
+            directory === undefined
+              ? expectedServiceUpdateFencePath(stateDir, pending.dbPath)
+              : serviceUpdateFencePath(directory);
+          throw new Error(
+            `${SERVICE_PENDING_LAYOUT_MESSAGE} ${describeServiceUpdateFenceRemoval(fencePath)}`,
+          );
+        }
         const recovery =
           outcome?.action === "park" && outcome.acceptUnprovedSnapshot
             ? "The previous runtime can read the snapshot. If you have checked that the snapshot belongs to this database, retry with --accept-unproved-snapshot to finish recovery."
@@ -2388,12 +2410,24 @@ export class Launcher {
     }
   }
 
-  async #clearFinishedUpdateFences(stateDir: string): Promise<void> {
+  async #clearFinishedUpdateFences(
+    stateDir: string,
+    source: "startup" | "operator" = "startup",
+  ): Promise<void> {
     if (this.#state.update?.status === "pending") return;
     const baseDir = NodeFS.realpathSync(this.#baseDir);
     for (const directory of serviceDatabaseDirectories(stateDir)) {
       const fence = readServiceUpdateFence(directory);
       if (fence?.launcherBaseDir !== baseDir) continue;
+      const touched =
+        readServiceLayout(stateDir) !== "legacy" || readServiceLayout(directory) !== "legacy";
+      const clearTerminalFence = touched && source === "operator";
+      const fencePath = serviceUpdateFencePath(directory);
+      if (clearTerminalFence && fence.updateId !== this.#state.update?.id) {
+        throw new Error(
+          `The update fence at ${fencePath} does not match the settled service update.`,
+        );
+      }
       const databasePath = ["statev2.sqlite", "state.sqlite"]
         .map((file) => NodePath.join(stateDir, file))
         .find(
@@ -2406,8 +2440,15 @@ export class Launcher {
         baseDir,
         inspectServiceDatabase(baseDir, databasePath),
         "exclusive",
+        clearTerminalFence ? "terminal-fence" : "update",
       );
-      if (!admission.ok) throw new Error(admission.reason);
+      if (!admission.ok) {
+        throw new Error(
+          clearTerminalFence
+            ? `Could not clear the settled update fence at ${fencePath}. Stop T3 Code for this home and verify its layout before retrying.`
+            : admission.reason,
+        );
+      }
       try {
         admission.assertHeld();
         await clearServiceUpdateFence(directory, fence);

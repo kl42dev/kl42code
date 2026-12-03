@@ -22,6 +22,7 @@ import { hostShellWord } from "../cli/invocation.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import {
   acquireLiveServiceLayout,
+  readServiceLayout,
   serviceHomePathBlocker,
   serviceLayoutMessage,
 } from "./serviceLayoutAdmission.ts";
@@ -38,8 +39,10 @@ import {
 import { replaceFileDurably } from "./serviceFiles.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 import {
+  expectedServiceUpdateFencePath,
   readServiceUpdateFence,
   serviceDatabaseDirectories,
+  serviceUpdateFencePath,
   ServiceUpdateFenceReadError,
 } from "./serviceUpdateFence.ts";
 import { inspectServiceDatabase, sameServiceDatabase } from "./serviceUpdateDatabase.ts";
@@ -2250,15 +2253,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const fence = yield* Effect.try({
       try: () =>
         serviceDatabaseDirectories(stateDir)
-          .map(readServiceUpdateFence)
-          .find((record) => record !== undefined),
+          .map((directory) => ({ directory, record: readServiceUpdateFence(directory) }))
+          .find(({ record }) => record !== undefined),
       catch: (cause) =>
         cause instanceof ServiceUpdateFenceReadError
           ? cause
           : admissionFailure("Could not verify the physical database for service status."),
     }).pipe(Effect.result);
-    const fenceRecord = fence._tag === "Success" ? fence.success : undefined;
+    const foundFence = fence._tag === "Success" ? fence.success : undefined;
+    const fenceRecord = foundFence?.record;
     const maintenanceBaseDir = fenceRecord?.launcherBaseDir ?? input.baseDir;
+    const maintenanceStateDir = path.join(maintenanceBaseDir, "userdata");
     const parkReason =
       fence._tag === "Failure"
         ? undefined
@@ -2270,6 +2275,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       readPendingServiceUpdateState(maintenanceBaseDir, fenceRecord?.updateId),
     );
     const restorePending = pending?.kind === "rollback_pending";
+    const pendingLayoutBlocked =
+      pending !== undefined &&
+      pending.kind !== "unreadable_state" &&
+      readServiceLayout(maintenanceStateDir) === "unproved";
     const acceptUnprovedSnapshot =
       fenceRecord !== undefined &&
       pending?.kind !== "unreadable_state" &&
@@ -2282,17 +2291,36 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       fence._tag === "Failure"
         ? (unreadableFence?.reason ?? "database-target-unproved")
         : (parkReason ??
-          (acceptUnprovedSnapshot
-            ? "snapshot-unproved"
-            : restorePending
-              ? "rollback-interrupted"
-              : undefined));
+          (pendingLayoutBlocked
+            ? "secret-store-maintenance"
+            : acceptUnprovedSnapshot
+              ? "snapshot-unproved"
+              : restorePending
+                ? "rollback-interrupted"
+                : undefined));
     const pendingUpdateBaseDir =
       fenceRecord?.launcherBaseDir ??
       (pending !== undefined && pending.kind !== "unreadable_state" ? input.baseDir : undefined);
+    let maintenancePath = unreadableFence?.path;
+    if (maintenanceReason === "secret-store-maintenance") {
+      if (foundFence !== undefined) {
+        maintenancePath = serviceUpdateFencePath(foundFence.directory);
+      } else {
+        const update = yield* Effect.promise(() =>
+          readServiceState(statePath).then(
+            (selection) => selection.update,
+            () => undefined,
+          ),
+        );
+        maintenancePath = expectedServiceUpdateFencePath(
+          stateDir,
+          update?.status === "pending" ? update.dbPath : databasePath,
+        );
+      }
+    }
     const maintenance = {
       ...(maintenanceReason === undefined ? {} : { maintenanceReason }),
-      ...(unreadableFence === undefined ? {} : { maintenancePath: unreadableFence.path }),
+      ...(maintenancePath === undefined ? {} : { maintenancePath }),
       ...(pendingUpdateBaseDir === undefined ? {} : { pendingUpdateBaseDir }),
       ...(restorePending ? { restorePending: true as const } : {}),
       ...(acceptUnprovedSnapshot ? { acceptUnprovedSnapshot: true as const } : {}),

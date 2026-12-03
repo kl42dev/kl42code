@@ -3926,7 +3926,8 @@ process.exit(79);`;
           const lines = yield* serviceMaintenanceLines(status, baseDir).pipe(
             Effect.provide(fixture.hostLayer),
           );
-          expect(lines[0]).toContain("parked for maintenance (secret-store-maintenance)");
+          expect(status.maintenanceReason).toBe("secret-store-maintenance");
+          expect(lines[0]).toContain("cannot finish the pending update");
         }
       }),
   );

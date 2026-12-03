@@ -93,6 +93,7 @@ export function acquireServiceLayout(
   directories: ReadonlyArray<string>,
   mode: "shared" | "exclusive",
   use: ServiceLayoutUse = "legacy",
+  createIfMissing = true,
 ) {
   const initial = inspectServiceLayout(stateDir, directories, use);
   if (!initial.ok) return initial;
@@ -110,7 +111,7 @@ export function acquireServiceLayout(
     const lease = acquireLayoutLocks(stateDir, directories, {
       mode,
       busyTimeoutMs: 0,
-      createIfMissing: true,
+      createIfMissing,
     });
     try {
       assertLayout();
@@ -133,6 +134,9 @@ export function acquireServiceLayout(
     } as const;
   }
 }
+
+export const SERVICE_PENDING_LAYOUT_MESSAGE =
+  "This launcher cannot finish the pending update with the current secret-store layout.";
 
 export function serviceLayoutMessage(
   reason: string,
