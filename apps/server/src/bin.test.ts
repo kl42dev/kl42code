@@ -371,7 +371,7 @@ export function runCliCommand() {
 );
 
 it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
-  "starts untouched legacy homes and passes staged preflight with the real packed runtime",
+  "starts legacy homes and installs and starts a sealed home with the real packed runtime",
   (context) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -437,13 +437,13 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
         }),
       );
 
-      for (const shape of ["plain", "linked"] as const) {
+      for (const shape of ["plain", "linked", "sealed"] as const) {
         yield* Effect.gen(function* () {
           const fixture = yield* acquireIsolatedHomeFixture(`t3-packed-legacy-${shape}-`, {
             createBaseDir: true,
           });
           const { baseDir, stateDir, fixtureRoot } = fixture;
-          const physicalStateDir = shape === "plain" ? stateDir : path.join(fixtureRoot, "state");
+          const physicalStateDir = shape === "linked" ? path.join(fixtureRoot, "state") : stateDir;
           yield* fs.makeDirectory(physicalStateDir);
           if (shape === "linked") yield* fs.symlink(physicalStateDir, stateDir);
 
@@ -495,6 +495,43 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
             T3CODE_TAILSCALE_SERVE: "false",
             T3CODE_TELEMETRY_ENABLED: "false",
           };
+          if (shape === "sealed") {
+            const legacy = path.join(stateDir, "secrets");
+            yield* fs.makeDirectory(legacy, { mode: 0o700 });
+            yield* fs.writeFileString(path.join(legacy, "test.bin"), "packed fixture", {
+              mode: 0o600,
+            });
+            yield* Effect.promise(async () => {
+              const lease = acquireLayoutLocks(stateDir, [], {
+                mode: "exclusive",
+                busyTimeoutMs: 0,
+                createIfMissing: true,
+              });
+              try {
+                await runSecretStoreTransition({ baseDir, stateDir, command: "upgrade", lease });
+              } finally {
+                lease.release();
+              }
+            });
+            const managerLog = path.join(fixtureRoot, "manager-log");
+            yield* fs.writeFileString(
+              path.join(fixtureRoot, "launchctl"),
+              '#!/bin/sh\nprintf "%s\\n" "$1" >> "$T3_FIXTURE_MANAGER_LOG"\n',
+              { mode: 0o700 },
+            );
+            const installed = yield* runner.run({
+              command: runtime.entryPath,
+              args: ["service", "install", "--base-dir", baseDir],
+              env: { ...env, T3_FIXTURE_MANAGER_LOG: managerLog },
+              extendEnv: false,
+              cwd: fixtureRoot,
+            });
+            expect(installed.code).toBe(0);
+            expect(yield* fs.readFileString(managerLog)).toContain("bootstrap\n");
+            expect(yield* fs.readFileString(path.join(baseDir, "service.env"))).toContain(
+              "T3CODE_LAN=false",
+            );
+          }
           const preflight = yield* runStagedServicePreflight({
             runner: { run: (input) => runner.run({ ...input, env, extendEnv: false }) },
             runtime,

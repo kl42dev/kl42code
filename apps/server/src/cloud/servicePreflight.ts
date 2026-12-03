@@ -37,6 +37,7 @@ import {
   acquireLiveServiceLayout,
   findBlockingServiceUpdateFence,
   physicalServiceDatabaseDirectory,
+  readServiceLayout,
   serviceHomePathBlocker,
   serviceLayoutMessage,
 } from "./serviceLayoutAdmission.ts";
@@ -62,9 +63,17 @@ export function servicePreflightLayoutBlocker(
   stateDir: string,
   allowOwnedCleanup: boolean,
   baseDir?: string,
+  sealedKeyId?: string,
 ) {
-  const { status, reason } = classifySecretStoreLayout(stateDir, baseDir);
-  if (status === "legacy" || status === "v2") return undefined;
+  const { status, reason, keyId } = classifySecretStoreLayout(stateDir, baseDir);
+  if (status === "legacy") {
+    return allowOwnedCleanup || readServiceLayout(stateDir) === "legacy"
+      ? undefined
+      : "layout_unproved";
+  }
+  if (status === "v2") {
+    return sealedKeyId === undefined || keyId === sealedKeyId ? undefined : "layout-changed";
+  }
   if (allowOwnedCleanup && (status === "legacy_cleanup" || status === "v2_cleanup"))
     return undefined;
   return reason ?? status;
@@ -201,34 +210,49 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     readonly launcherProtocol: SupportedLauncherProtocol;
     readonly legacyLauncherProtocol?: SupportedLauncherProtocol;
     readonly allowOwnedCleanup?: boolean;
+    readonly sealedKeyId?: string;
   }) {
     const step = "running the staged service preflight";
     const platform = yield* HostProcess.Platform;
     const blocked = (reason: string) =>
       new PinnedRuntimePreflightBlockedError({ version: input.targetVersion, reason });
-    const admission = yield* Effect.acquireRelease(
-      Effect.sync(() =>
-        acquireLiveServiceLayout(input.stateDir, input.databasePath, undefined, (directory) =>
-          servicePreflightLayoutBlocker(
-            directory,
-            input.allowOwnedCleanup === true,
-            directory === input.stateDir ? input.baseDir : undefined,
-          ),
-        ),
-      ),
-      (admission) =>
-        Effect.sync(() => {
-          if (admission.ok) admission.release();
-        }),
-    );
-    if (!admission.ok)
-      return yield* blocked(
-        layoutRefusal(admission, platform, input.baseDir ?? NodePath.dirname(input.stateDir)),
+    const checkLayout = (directory: string) =>
+      servicePreflightLayoutBlocker(
+        directory,
+        input.allowOwnedCleanup === true,
+        directory === input.stateDir ? input.baseDir : undefined,
+        input.sealedKeyId,
       );
-    const stateDir = yield* Effect.try({
+    const acquire = (use: "launcher" | typeof checkLayout) =>
+      Effect.acquireRelease(
+        Effect.sync(() =>
+          acquireLiveServiceLayout(input.stateDir, input.databasePath, undefined, use),
+        ),
+        (admission) =>
+          Effect.sync(() => {
+            if (admission.ok) admission.release();
+          }),
+      );
+    const baseDir = input.baseDir ?? NodePath.dirname(input.stateDir);
+    const initial = yield* acquire("launcher");
+    if (!initial.ok) return yield* blocked(layoutRefusal(initial, platform, baseDir));
+    if (input.sealedKeyId !== undefined && initial.version !== 2) {
+      return yield* blocked(
+        serviceLayoutMessage("layout-changed", undefined, hostShellWord(platform, baseDir)),
+      );
+    }
+    const physical = yield* Effect.try({
       try: () => physicalServiceDatabaseDirectory(input.stateDir, input.databasePath),
       catch: () => blocked(serviceLayoutMessage("database-target-unproved")),
     });
+    if (initial.version === 2) {
+      const blocker = checkLayout(input.stateDir) ?? checkLayout(physical);
+      if (blocker !== undefined) {
+        return yield* blocked(
+          serviceLayoutMessage(blocker, undefined, hostShellWord(platform, baseDir)),
+        );
+      }
+    }
 
     const command = pinnedRuntimeCommand(input.runtime);
     const executable = yield* Effect.tryPromise({
@@ -248,21 +272,30 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     const capabilities = readRuntimeCapabilities(
       yield* run(RUNTIME_CAPABILITIES_ARGS, SERVICE_CAPABILITIES_TIMEOUT_MS),
     );
-    if (!runtimeCanReadSecretStore(capabilities, admission.version)) {
+    if (!runtimeCanReadSecretStore(capabilities, initial.version)) {
       return yield* blocked(
-        "The target runtime could not confirm it supports this T3 home's secret-store layout.",
+        initial.version === 2
+          ? "The target runtime could not prove it reads this T3 home's sealed secret store. Choose a runtime that supports the sealed format."
+          : "The target runtime could not confirm it supports this T3 home's secret-store layout.",
       );
     }
     let guardVersion: number | undefined;
     if (capabilities.status === "ready") {
       const guard = yield* run(LAUNCHER_GUARD_ARGS, SERVICE_CAPABILITIES_TIMEOUT_MS);
       const witness = readLauncherGuard(guard);
-      if (witness?.path !== executable.path || (admission.version === 2 && witness.version !== 2)) {
+      if (witness?.path !== executable.path || (initial.version === 2 && witness.version !== 2)) {
         return yield* blocked(
           "The target runtime did not answer the capability probe from its own executable.",
         );
       }
       guardVersion = witness.version;
+    }
+    const admission = initial.version === 2 ? yield* acquire(checkLayout) : initial;
+    if (!admission.ok) return yield* blocked(layoutRefusal(admission, platform, baseDir));
+    if (admission.version !== initial.version) {
+      return yield* blocked(
+        serviceLayoutMessage("layout-changed", undefined, hostShellWord(platform, baseDir)),
+      );
     }
     const launcherProtocol =
       capabilities.status === "missing"
@@ -271,7 +304,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     const result = yield* run(
       servicePreflightArgs({
         ...input,
-        stateDir,
+        stateDir: initial.version === 2 ? input.stateDir : physical,
         launcherProtocol,
         supportsStateDir: capabilities.status === "ready",
         allowOwnedCleanup: input.allowOwnedCleanup === true && guardVersion === 2,

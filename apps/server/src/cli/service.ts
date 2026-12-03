@@ -13,7 +13,8 @@ import { FetchHttpClient } from "effect/http";
 import packageJson from "../../package.json" with { type: "json" };
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as BootService from "../cloud/bootService.ts";
-import { upsertServiceEnv } from "../cloud/serviceEnv.ts";
+import { localServiceDefaults, upsertServiceEnv } from "../cloud/serviceEnv.ts";
+import { probeUntouchedSecretStore } from "../auth/secretStoreQuickProbe.ts";
 import {
   SERVICE_PENDING_LAYOUT_MESSAGE,
   serviceLayoutMessage,
@@ -30,7 +31,7 @@ import { Launcher } from "../serviceLauncher.ts";
 import { projectLocationFlags, resolveCliAuthConfig, resolveCliLocationConfig } from "./config.ts";
 import { hostShellWord, resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
 
-export const reportServiceAdmission = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+const reportServiceAdmission = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
   operation.pipe(
     Effect.catchIf(SecretStoreAdmission.isSecretStoreAdmissionError, (error) =>
       Effect.gen(function* () {
@@ -139,7 +140,7 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
   readonly allowDowngrade?: boolean;
   readonly start?: boolean;
 }) {
-  const { baseDir } = yield* ServerConfig.ServerConfig;
+  const { baseDir, stateDir } = yield* ServerConfig.ServerConfig;
   const service = yield* BootService.BootService;
   const status = yield* service.status;
   // Before the downgrade check, which reads this home's state, not the service's.
@@ -152,13 +153,13 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
   if (status.installed && status.current) {
     return { changed: false, status } satisfies ServiceReconcileResult;
   }
-  if (status.supported && !status.installed) {
+  if (
+    status.supported &&
+    !status.installed &&
+    probeUntouchedSecretStore(stateDir, baseDir) !== undefined
+  ) {
     // A new service listens on this machine only, until `t3 up` opens the local network.
-    yield* updateServiceEnv(baseDir, (entries) =>
-      entries.T3CODE_LAN === undefined && entries.T3CODE_HOST === undefined
-        ? { T3CODE_LAN: "false" }
-        : undefined,
-    );
+    yield* updateServiceEnv(baseDir, localServiceDefaults);
   }
   if (
     status.installedVersion !== undefined &&
@@ -397,6 +398,7 @@ const serviceInstallCommand = Command.make("install", serviceReconcileFlags).pip
           yield* Console.log(`Run \`${upCommand}\` to choose how your other devices reach it.`);
         }
       }),
+      { locationOnly: true },
     ),
   ),
 );
@@ -422,6 +424,7 @@ const serviceUpdateCommand = Command.make("update", serviceReconcileFlags).pipe(
         }
         yield* Console.log(formatServiceChange(result));
       }),
+      { locationOnly: true },
     ),
   ),
 );

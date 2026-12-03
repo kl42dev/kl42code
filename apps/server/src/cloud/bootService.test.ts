@@ -15,7 +15,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Exit from "effect/Exit";
-import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
 import * as Path from "effect/Path";
 import * as TestConsole from "effect/testing/TestConsole";
 import { CliError } from "effect/cli";
@@ -34,6 +34,7 @@ import * as ServerOwnership from "../serverOwnership.ts";
 import { serviceLauncherLockPath } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
+import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
 import { serviceLauncherPaths } from "./wsServiceLauncher.ts";
 import {
   decodeServiceUnit,
@@ -231,6 +232,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     duringPreflight?: Effect.Effect<void>;
     duringHandoff?: Effect.Effect<void>;
     invalidPreflightUtf8?: boolean;
+    runtimeReadVersions?: ReadonlyArray<number>;
     launcherProbe?: ProcessRunner.ProcessRunner["Service"]["run"];
     maintenanceActivity?: { readonly code: number; readonly stdout: string };
     /** `undefined` makes `loginctl show-user` fail, as when logind does not know the user. */
@@ -266,6 +268,28 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         control.launcherProbe !== undefined
       ) {
         return yield* control.launcherProbe(input).pipe(Effect.orDie);
+      }
+      if (
+        control.runtimeReadVersions !== undefined &&
+        (input.args[0] === "secrets-store" || input.args.includes("--secret-store-capabilities"))
+      ) {
+        return {
+          stdout: JSON.stringify(
+            input.args[0] === "secrets-store"
+              ? { secretStoreReadVersions: control.runtimeReadVersions }
+              : {
+                  secretStoreGuard: control.runtimeReadVersions.includes(2) ? 2 : 1,
+                  executablePath: yield* fs.realPath(input.command),
+                },
+          ),
+          stderr: "",
+          code: ChildProcessSpawner.ExitCode(0),
+          timedOut: false,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          stdoutInvalidUtf8: false,
+          stderrInvalidUtf8: false,
+        };
       }
       if (["secrets-store", "__service-preflight"].includes(input.args[0] ?? "")) {
         if (input.args[0] === "__service-preflight") yield* control.duringPreflight ?? Effect.void;
@@ -715,6 +739,74 @@ process.exit(child.status ?? 1);
       }
     }),
   );
+  it.effect.each(["V2", "V1", "key replaced during proof"] as const)(
+    "checks sealed service installation with %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const { baseDir, fs, service, control, commands } = yield* makeHarness();
+        const path = yield* Path.Path;
+        const stateDir = path.join(baseDir, "userdata");
+        const seal = (root: string) =>
+          Effect.gen(function* () {
+            const directory = path.join(root, "userdata");
+            yield* fs.makeDirectory(directory, { recursive: true });
+            yield* Effect.promise(async () => {
+              const lease = acquireLayoutLock(directory, {
+                mode: "exclusive",
+                busyTimeoutMs: 0,
+                createIfMissing: true,
+              });
+              try {
+                await runSecretStoreTransition({
+                  baseDir: root,
+                  stateDir: directory,
+                  command: "upgrade",
+                  lease,
+                });
+              } finally {
+                lease.release();
+              }
+            });
+          });
+        yield* seal(baseDir);
+        if (scenario === "key replaced during proof") {
+          const replacement = path.join(path.dirname(baseDir), "replacement");
+          yield* seal(replacement);
+          control.duringPreflight = Effect.gen(function* () {
+            for (const file of [
+              "private-keys/server-secret-store-key.v1",
+              "userdata/secret-store-layout.json",
+            ]) {
+              yield* fs.copyFile(path.join(replacement, file), path.join(baseDir, file));
+            }
+          }).pipe(Effect.orDie);
+        }
+        yield* fs.remove(secretStoreLockPath(stateDir));
+        const before = (yield* fs.readDirectory(baseDir, { recursive: true })).toSorted();
+        control.runtimeReadVersions = scenario === "V1" ? [1] : [1, 2];
+        commands.length = 0;
+        const result = yield* service.install({ start: false }).pipe(Effect.result);
+        if (scenario === "V2") {
+          expect(result._tag).toBe("Success");
+          if (result._tag === "Success")
+            expect(yield* fs.exists(result.success.unitPath)).toBe(true);
+          expect(yield* fs.exists(secretStoreLockPath(stateDir))).toBe(true);
+        } else if (scenario === "V1") {
+          expect(result._tag).toBe("Failure");
+          if (result._tag === "Failure")
+            expect(result.failure.message).toContain("sealed secret store");
+          expect((yield* fs.readDirectory(baseDir, { recursive: true })).toSorted()).toEqual(
+            before,
+          );
+          expect(commands.some((line) => /--user (stop|restart|enable)\b/.test(line))).toBe(false);
+        } else {
+          expect(result._tag).toBe("Failure");
+          expect(yield* fs.exists(path.join(stateDir, "logs"))).toBe(false);
+          expect(yield* fs.exists(path.join(baseDir, "runtime", "service-state.json"))).toBe(false);
+        }
+      }),
+  );
+
   it.effect.each(["restore journal", "invalid marker", "linked state", "linked base"] as const)(
     "refuses restart before locking a home with a %s",
     (blocker) =>
