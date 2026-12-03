@@ -5116,3 +5116,177 @@ it.effect(
       );
     }).pipe(Effect.provide(setup)),
 );
+
+it.effect(
+  "findActiveClaimForRoots probes logical and physical claim indexes for pending, repair-required, repair-child, remounted, and aliased claims (C4 part 4)",
+  () =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.make("project-maint-claims");
+          const otherProjectId = ProjectId.make("project-maint-claims-other");
+          const logicalNeutral = "logical:v1:neutral:maint-wt-1";
+          const logicalClaude = "logical:v1:claude:maint-wt-1";
+          const physicalNeutral = "physical:v1:neutral:dev:101:ino:202";
+          const physicalClaude = "physical:v1:claude:dev:101:ino:202";
+          const remountedPhysicalNeutral = "physical:v1:neutral:dev:999:ino:202";
+          const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
+
+          // 0. Rejects empty or malformed root key inputs.
+          assert.propertyVal(
+            yield* journal
+              .findActiveClaimForRoots({ logicalRootKeys: [], physicalRootKeys: [] })
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-plan",
+          );
+          assert.propertyVal(
+            yield* journal
+              .findActiveClaimForRoots({
+                logicalRootKeys: ["invalid key with spaces"],
+                physicalRootKeys: [],
+              })
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-plan",
+          );
+
+          // 1. Clean checkout with no claims returns null.
+          assert.isNull(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalNeutral, logicalClaude],
+              physicalRootKeys: [physicalNeutral, physicalClaude],
+            }),
+          );
+
+          // 2. Verify SQLite uses covering indexes on both logical_root_key and physical_root_key.
+          const explainRows = yield* sql<{ detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
+            FROM (
+              SELECT op_id FROM skill_operation_claims WHERE logical_root_key IN (${logicalNeutral}, ${logicalClaude})
+              UNION
+              SELECT op_id FROM skill_operation_claims WHERE physical_root_key IN (${physicalNeutral}, ${physicalClaude})
+            ) c
+            LEFT JOIN skill_operations op ON op.op_id = c.op_id
+            ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
+            LIMIT 1
+          `;
+          const planText = explainRows.map((row) => row.detail).join("\n");
+          assert.include(planText, "skill_operation_claims_logical_idx");
+          assert.include(planText, "skill_operation_claims_physical_idx");
+          assert.notInclude(planText, "SCAN skill_operation_claims");
+
+          // 3. Pending operation matches by logical or physical root; remounted physical key matches via logical; gone checkout matches via logical-only.
+          const pendingOp = yield* journal.reserve(
+            { ...input("maint-pending", "/maint/wt1/leaf-a"), kind: "update", steps: noUndoStep },
+            admissionOf([claim(logicalNeutral, physicalNeutral, "leaf-a")], { projectId }),
+          );
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalNeutral, logicalClaude],
+              physicalRootKeys: [physicalNeutral, physicalClaude],
+            }),
+            { opId: pendingOp.operation.opId, status: "pending", repairsOpId: null },
+          );
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalNeutral],
+              physicalRootKeys: [remountedPhysicalNeutral],
+            }),
+            { opId: pendingOp.operation.opId, status: "pending", repairsOpId: null },
+          );
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalNeutral],
+              physicalRootKeys: [],
+            }),
+            { opId: pendingOp.operation.opId, status: "pending", repairsOpId: null },
+          );
+
+          // 4. Transition to repair-required keeps the claim and reports status = repair-required.
+          yield* journal.finish(pendingOp.operation.opId, "repair-required");
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalNeutral],
+              physicalRootKeys: [physicalNeutral],
+            }),
+            { opId: pendingOp.operation.opId, status: "repair-required", repairsOpId: null },
+          );
+
+          // 5. Pending repair child takes precedence over repair-required parent and reports repairsOpId.
+          const repairChild = yield* journal.reserve(
+            { ...input("maint-repair", "/maint/wt1/repair"), kind: "update", steps: noUndoStep },
+            admissionOf([claim(logicalNeutral, physicalNeutral, "leaf-a")], {
+              projectId,
+              related: { opId: pendingOp.operation.opId, purpose: "repair" },
+            }),
+          );
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalNeutral],
+              physicalRootKeys: [physicalNeutral],
+            }),
+            {
+              opId: repairChild.operation.opId,
+              status: "pending",
+              repairsOpId: pendingOp.operation.opId,
+            },
+          );
+
+          // 6. Cross-project alias matches via physicalRootKey alone even with unrelated logical key.
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: ["logical:v1:neutral:unrelated-project"],
+              physicalRootKeys: [physicalNeutral],
+            }),
+            {
+              opId: repairChild.operation.opId,
+              status: "pending",
+              repairsOpId: pendingOp.operation.opId,
+            },
+          );
+
+          // 7. After finishRepair commits, all claims for both parent and child are gone -> null.
+          yield* journal.markStepDone(repairChild.operation.opId, 0);
+          yield* journal.finishRepair(
+            repairChild.operation.opId,
+            pendingOp.operation.opId,
+            "restored",
+          );
+          assert.isNull(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalNeutral, logicalClaude],
+              physicalRootKeys: [physicalNeutral, physicalClaude],
+            }),
+          );
+
+          // 8. Claude-family Setup (null leaf) claim is matched and cleared on applied finish.
+          const setupOp = yield* journal.reserve(
+            { ...input("maint-setup", "/maint/wt1/setup"), kind: "setup", steps: noUndoStep },
+            admissionOf([claim(logicalClaude, physicalClaude, null)], {
+              projectId: otherProjectId,
+            }),
+          );
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalNeutral, logicalClaude],
+              physicalRootKeys: [physicalNeutral, physicalClaude],
+            }),
+            { opId: setupOp.operation.opId, status: "pending", repairsOpId: null },
+          );
+          yield* journal.markStepDone(setupOp.operation.opId, 0);
+          yield* journal.finish(setupOp.operation.opId, "applied");
+          assert.isNull(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalNeutral, logicalClaude],
+              physicalRootKeys: [physicalNeutral, physicalClaude],
+            }),
+          );
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);

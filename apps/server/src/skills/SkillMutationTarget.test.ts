@@ -1084,6 +1084,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         "skillCopySteps.ts",
         "skillOperationRepairDecisions.ts",
         "skillOperationRepair.ts",
+        "skillMaintenanceDecisions.ts",
       ] as const) {
         const reachable = yield* transitiveImports(path.join(skillsDir, lowerEntry));
         for (const blocked of forbidden) {

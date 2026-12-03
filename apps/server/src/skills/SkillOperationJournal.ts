@@ -258,6 +258,12 @@ export type SkillOperationClaim = {
   readonly physicalRootKey: string;
   readonly leafKey: string | null;
 };
+/** @public Consumed by automated maintenance gating (S2-C4 part 4). */
+export type ActiveRootClaimMatch = {
+  readonly opId: SkillOperationId;
+  readonly status: SkillOperationStatus | null;
+  readonly repairsOpId: SkillOperationId | null;
+};
 /** @public Consumed by S2-C repair admission. */
 export type SkillOperationRepairMode = "filesystem" | "acknowledge";
 /** @public Consumed by S2-C undo and repair admission. */
@@ -2538,6 +2544,66 @@ const make = Effect.gen(function* () {
     return yield* Effect.forEach(rows, (row) => toHistory(row, includePaths));
   });
 
+  const findActiveClaimForRoots = Effect.fn("SkillOperationJournal.findActiveClaimForRoots")(
+    function* ({
+      logicalRootKeys,
+      physicalRootKeys,
+    }: {
+      readonly logicalRootKeys: ReadonlyArray<string>;
+      readonly physicalRootKeys: ReadonlyArray<string>;
+    }): Effect.fn.Return<ActiveRootClaimMatch | null, Failure> {
+      if (
+        !Array.isArray(logicalRootKeys) ||
+        !Array.isArray(physicalRootKeys) ||
+        logicalRootKeys.length > claimLimit ||
+        physicalRootKeys.length > claimLimit ||
+        !logicalRootKeys.every(validRootKey) ||
+        !physicalRootKeys.every(validRootKey)
+      ) {
+        return yield* refuse("invalid-plan");
+      }
+      const logical = [...new Set(logicalRootKeys)];
+      const physical = [...new Set(physicalRootKeys)];
+      if (logical.length === 0 && physical.length === 0) {
+        return yield* refuse("invalid-plan");
+      }
+      const query =
+        logical.length > 0 && physical.length > 0
+          ? sql<ActiveRootClaimMatch>`
+              SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
+              FROM (
+                SELECT op_id FROM skill_operation_claims WHERE ${sql.in("logical_root_key", logical)}
+                UNION
+                SELECT op_id FROM skill_operation_claims WHERE ${sql.in("physical_root_key", physical)}
+              ) c
+              LEFT JOIN skill_operations op ON op.op_id = c.op_id
+              ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
+              LIMIT 1
+            `
+          : logical.length > 0
+            ? sql<ActiveRootClaimMatch>`
+                SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
+                FROM (
+                  SELECT DISTINCT op_id FROM skill_operation_claims WHERE ${sql.in("logical_root_key", logical)}
+                ) c
+                LEFT JOIN skill_operations op ON op.op_id = c.op_id
+                ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
+                LIMIT 1
+              `
+            : sql<ActiveRootClaimMatch>`
+                SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
+                FROM (
+                  SELECT DISTINCT op_id FROM skill_operation_claims WHERE ${sql.in("physical_root_key", physical)}
+                ) c
+                LEFT JOIN skill_operations op ON op.op_id = c.op_id
+                ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
+                LIMIT 1
+              `;
+      const [row] = yield* NodeSqlite.readOnly(query);
+      return row ?? null;
+    },
+  );
+
   const lookupUndo = Effect.fn("SkillOperationJournal.lookupUndo")(function* (
     opId: SkillOperationId,
     expectedClass: SkillOperationClass,
@@ -2745,6 +2811,7 @@ const make = Effect.gen(function* () {
     finish,
     recordUndo,
     listHistory,
+    findActiveClaimForRoots,
     readUndo,
     locateUndo,
     locateOperationUndo,

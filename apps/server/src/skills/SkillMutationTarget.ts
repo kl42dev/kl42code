@@ -51,7 +51,7 @@ import {
   makeReadSkillGitHead,
   makeReadSkillGitIndex,
 } from "./skillGitIndex.ts";
-import { skillLeafKey } from "./skillOperationClaims.ts";
+import { skillLeafKey, skillWorktreeCheckoutKey } from "./skillOperationClaims.ts";
 
 export class SkillMutationTargetError extends Schema.TaggedError<
   SkillMutationTargetError,
@@ -538,7 +538,8 @@ const make = Effect.gen(function* () {
     return {
       scope: checkout.kind,
       projectId: intent.projectId,
-      checkoutKey: checkout.kind === "registered" ? "registered" : digest(checkout.cwd),
+      checkoutKey:
+        checkout.kind === "registered" ? "registered" : skillWorktreeCheckoutKey(checkout.cwd),
       workspaceRoot,
       namedRoot: namedCheckout ?? workspaceRoot,
       root,
