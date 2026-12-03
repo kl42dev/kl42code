@@ -3420,6 +3420,154 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
   );
 
   it.live(
+    "keeps registered-root repair restorable when the thread that asked is moved to a worktree or deleted (R-90 / A.29)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture({ separateStateBase: true });
+        const rootThreadId = ThreadId.make("thread-r90-root");
+        const movedWt = fx.createWorktree("r90-moved-wt", ThreadId.make("thread-r90-other"));
+        fx.rows.threads.set(rootThreadId, {
+          id: rootThreadId,
+          projectId: PROJECT_1,
+          worktreePath: null,
+          deletedAt: null,
+        } as OrchestrationV2AppThread);
+
+        let blockDiscard = false;
+        const leaf = "r90-root-via-thread";
+        const leafPath = fx.path.join(fx.repo, ".agents", "skills", leaf);
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const journal = yield* Journal.SkillOperationJournal;
+          const store = yield* SkillPlacementStore;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-r90-root",
+            componentId: "r90-root-skill",
+            skillMd: "---\nname: r90-root-skill\ndescription: r90 root\n---\n# r90 root\n",
+            supportFiles: [{ path: "payload.txt", bytes: "last-copy-root-bytes\n" }],
+          });
+
+          // 1. Thread with no worktree installs a Copy onto the project's registered root.
+          const installed = yield* fx.installSkillCopy({
+            destination: { kind: "checkout", projectId: PROJECT_1, threadId: rootThreadId },
+            leaf,
+            ref,
+            requestId: "req-r90-root-inst",
+          });
+
+          // 2. Remove fails at discard -> repair-required; clear quarantine so archive is last copy.
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: installed.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r90-root-rem"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(remRes.operation.status, "repair-required");
+          const opId = remRes.operation.opId;
+
+          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${opId}`), {
+            recursive: true,
+            force: true,
+          });
+
+          // 3. Before thread change: Preview offers ["restore-saved", "acknowledge"].
+          const prevBefore = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(prevBefore.status, "ready");
+          if (prevBefore.status !== "ready") return;
+          assert.deepStrictEqual(prevBefore.offeredDispositions, ["restore-saved", "acknowledge"]);
+
+          // 4. Thread moves to a worktree: project still registers root -> still offers ["restore-saved", "acknowledge"].
+          fx.rows.threads.set(rootThreadId, {
+            id: rootThreadId,
+            projectId: PROJECT_1,
+            worktreePath: movedWt.worktreePath,
+            deletedAt: null,
+          } as OrchestrationV2AppThread);
+          const prevAfterMove = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(prevAfterMove.status, "ready");
+          if (prevAfterMove.status !== "ready") return;
+          assert.deepStrictEqual(prevAfterMove.offeredDispositions, [
+            "restore-saved",
+            "acknowledge",
+          ]);
+
+          // 5. Thread is deleted completely: project still registers root -> still offers ["restore-saved", "acknowledge"].
+          fx.rows.threads.delete(rootThreadId);
+          const prevAfterDelete = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(prevAfterDelete.status, "ready");
+          if (prevAfterDelete.status !== "ready") return;
+          assert.deepStrictEqual(prevAfterDelete.offeredDispositions, [
+            "restore-saved",
+            "acknowledge",
+          ]);
+
+          // 6. Apply restore-saved with the real worker: restores last copy and keeps ownership!
+          const applied = yield* placements.applyCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: prevAfterDelete.reviewId,
+            requestId: SkillOperationRequestId.make("req-r90-root-restore-saved"),
+          });
+          assert.strictEqual(applied.operation.status, "applied");
+          assert.strictEqual(
+            (yield* journal.findById(opId, { includePaths: false }))?.status,
+            "retired",
+          );
+          assert.isTrue(Option.isSome(yield* store.findPlacementById(installed.placementId)));
+          assert.strictEqual(
+            NodeFS.readFileSync(fx.path.join(leafPath, "payload.txt"), "utf8"),
+            "last-copy-root-bytes\n",
+          );
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
     "walks row 2 (failed repair child + intact quarantine) -> move back to leaf -> reviewed-before-tree row -> acknowledge keeps ownership (R-92)",
     () =>
       Effect.gen(function* () {

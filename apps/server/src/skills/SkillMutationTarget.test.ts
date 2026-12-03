@@ -1582,7 +1582,9 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               "changed",
             );
 
-            // Thread without a worktree resolves to registered scope while preserving thread binding in recovery.
+            // Thread without a worktree resolves to registered scope; per R-90 (A.29), the project
+            // is the registration so recovery still resolves through the project if the thread moves
+            // to a worktree or is deleted.
             fx.rows.thread = { ...fx.rows.thread!, worktreePath: null };
             const noWtProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
             assert.strictEqual(noWtProved.scope, "registered");
@@ -1593,28 +1595,28 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               "demo",
             );
             assert.strictEqual(noWtRecovered.targetIdentity, noWtProved.targetIdentity);
-            // Switching the thread onto a worktree or deleting it invalidates recovery.
             fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd };
-            yield* expectRefusal(
-              proofs.proveDestinationRecovery(
-                noWtProved.checkoutWitness!,
-                noWtProved.targetIdentity,
-                "demo",
-              ),
-              "changed",
+            const recoveredAfterThreadMove = yield* proofs.proveDestinationRecovery(
+              noWtProved.checkoutWitness!,
+              noWtProved.targetIdentity,
+              "demo",
             );
+            assert.strictEqual(recoveredAfterThreadMove.scope, "registered");
+            assert.strictEqual(recoveredAfterThreadMove.targetIdentity, noWtProved.targetIdentity);
             fx.rows.thread = {
               ...fx.rows.thread!,
               worktreePath: null,
               deletedAt: DateTime.makeUnsafe(AT),
             };
-            yield* expectRefusal(
-              proofs.proveDestinationRecovery(
-                noWtProved.checkoutWitness!,
-                noWtProved.targetIdentity,
-                "demo",
-              ),
-              "wrong-checkout",
+            const recoveredAfterThreadDelete = yield* proofs.proveDestinationRecovery(
+              noWtProved.checkoutWitness!,
+              noWtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(recoveredAfterThreadDelete.scope, "registered");
+            assert.strictEqual(
+              recoveredAfterThreadDelete.targetIdentity,
+              noWtProved.targetIdentity,
             );
             fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd, deletedAt: null };
 
@@ -2018,76 +2020,223 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             const wtWitness = wtProved.checkoutWitness!;
             const regProved = yield* proofs.proveDestination(SESSION, REGISTERED, "demo");
             const regWitness = regProved.checkoutWitness!;
+            const envProved = yield* proofs.proveDestination(SESSION, ENVIRONMENT, "demo");
+            const envWitness = envProved.checkoutWitness!;
 
             const savedProject = fx.rows.project!;
             const savedThread = fx.rows.thread!;
 
-            // Case 1: thread deleted (soft-deleted and missing), worktree present -> present-unregistered.
-            fx.rows.thread = { ...savedThread, deletedAt: DateTime.makeUnsafe(AT) };
-            const threadSoftDel = yield* proofs.proveDestinationRecoveryOrGone(
-              wtWitness,
-              wtProved.targetIdentity,
-              "demo",
-            );
-            assert.strictEqual(threadSoftDel.kind, "present-unregistered");
-            fx.rows.thread = null;
-            const threadHardDel = yield* proofs.proveDestinationRecoveryOrGone(
-              wtWitness,
-              wtProved.targetIdentity,
-              "demo",
-            );
-            assert.strictEqual(threadHardDel.kind, "present-unregistered");
-            fx.rows.thread = savedThread;
-
-            // Case 2: thread repointed (to another worktree and to null), worktree present -> present-unregistered.
-            fx.rows.thread = { ...savedThread, worktreePath: wtOther.cwd };
-            const threadRepointedWt = yield* proofs.proveDestinationRecoveryOrGone(
-              wtWitness,
-              wtProved.targetIdentity,
-              "demo",
-            );
-            assert.strictEqual(threadRepointedWt.kind, "present-unregistered");
+            // Prove a registered-scope witness requested through a thread (worktreePath: null).
             fx.rows.thread = { ...savedThread, worktreePath: null };
-            const threadRepointedNull = yield* proofs.proveDestinationRecoveryOrGone(
-              wtWitness,
-              wtProved.targetIdentity,
-              "demo",
-            );
-            assert.strictEqual(threadRepointedNull.kind, "present-unregistered");
+            const threadRootProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
+            assert.strictEqual(threadRootProved.scope, "registered");
+            assert.strictEqual(threadRootProved.targetIdentity, regProved.targetIdentity);
+            const threadRootWitness = threadRootProved.checkoutWitness!;
             fx.rows.thread = savedThread;
 
-            // Case 3: project soft-deleted, registered checkout present -> present-unregistered.
-            fx.rows.project = { ...savedProject, deletedAt: AT };
-            const projSoftDelReg = yield* proofs.proveDestinationRecoveryOrGone(
-              regWitness,
-              regProved.targetIdentity,
-              "demo",
-            );
-            assert.strictEqual(projSoftDelReg.kind, "present-unregistered");
+            // Table of who registers the directory x what happened to it -> proof kind (R-90 / A.29).
+            const matrix: ReadonlyArray<{
+              readonly label: string;
+              readonly witness: NonNullable<Target.ProvedTarget["checkoutWitness"]>;
+              readonly targetIdentity: Target.ProvedTarget["targetIdentity"];
+              readonly project: typeof fx.rows.project | null;
+              readonly thread: typeof fx.rows.thread | null;
+              readonly expected: Target.RepairDestinationProof["kind"];
+            }> = [
+              // Project registered root (requested directly via registered)
+              {
+                label: "registered-direct / active",
+                witness: regWitness,
+                targetIdentity: regProved.targetIdentity,
+                project: savedProject,
+                thread: savedThread,
+                expected: "present",
+              },
+              {
+                label: "registered-direct / project soft-deleted",
+                witness: regWitness,
+                targetIdentity: regProved.targetIdentity,
+                project: { ...savedProject, deletedAt: AT },
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              {
+                label: "registered-direct / project hard-deleted",
+                witness: regWitness,
+                targetIdentity: regProved.targetIdentity,
+                project: null,
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              {
+                label: "registered-direct / project repointed",
+                witness: regWitness,
+                targetIdentity: regProved.targetIdentity,
+                project: { ...savedProject, workspaceRoot: otherRepo },
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              // Project registered root (requested through a root thread: project is the registration)
+              {
+                label: "registered-via-thread / thread active on root",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, worktreePath: null },
+                expected: "present",
+              },
+              {
+                label: "registered-via-thread / thread soft-deleted",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, worktreePath: null, deletedAt: DateTime.makeUnsafe(AT) },
+                expected: "present",
+              },
+              {
+                label: "registered-via-thread / thread hard-deleted",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: savedProject,
+                thread: null,
+                expected: "present",
+              },
+              {
+                label: "registered-via-thread / thread moved to worktree",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, worktreePath: wt.cwd },
+                expected: "present",
+              },
+              {
+                label: "registered-via-thread / thread moved to other project",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, projectId: ProjectId.make("other-project") },
+                expected: "present",
+              },
+              {
+                label: "registered-via-thread / project soft-deleted",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: { ...savedProject, deletedAt: AT },
+                thread: { ...savedThread, worktreePath: null },
+                expected: "present-unregistered",
+              },
+              {
+                label: "registered-via-thread / project hard-deleted",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: null,
+                thread: { ...savedThread, worktreePath: null },
+                expected: "present-unregistered",
+              },
+              {
+                label: "registered-via-thread / project repointed",
+                witness: threadRootWitness,
+                targetIdentity: threadRootProved.targetIdentity,
+                project: { ...savedProject, workspaceRoot: otherRepo },
+                thread: { ...savedThread, worktreePath: null },
+                expected: "present-unregistered",
+              },
+              // Thread worktree (thread is the registration, anchored in project)
+              {
+                label: "worktree / thread and project active",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: savedThread,
+                expected: "present",
+              },
+              {
+                label: "worktree / thread soft-deleted",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, deletedAt: DateTime.makeUnsafe(AT) },
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / thread hard-deleted",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: null,
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / thread repointed to other worktree",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, worktreePath: wtOther.cwd },
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / thread repointed to null (root)",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, worktreePath: null },
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / thread moved to other project",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: savedProject,
+                thread: { ...savedThread, projectId: ProjectId.make("other-project") },
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / project soft-deleted",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: { ...savedProject, deletedAt: AT },
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / project hard-deleted",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: null,
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              {
+                label: "worktree / project repointed",
+                witness: wtWitness,
+                targetIdentity: wtProved.targetIdentity,
+                project: { ...savedProject, workspaceRoot: otherRepo },
+                thread: savedThread,
+                expected: "present-unregistered",
+              },
+              // Environment (never present-unregistered while home exists)
+              {
+                label: "environment / home present",
+                witness: envWitness,
+                targetIdentity: envProved.targetIdentity,
+                project: null,
+                thread: null,
+                expected: "present",
+              },
+            ];
 
-            // Case 4: project deleted (row missing), worktree present -> present-unregistered.
-            fx.rows.project = null;
-            const projHardDelWt = yield* proofs.proveDestinationRecoveryOrGone(
-              wtWitness,
-              wtProved.targetIdentity,
-              "demo",
-            );
-            assert.strictEqual(projHardDelWt.kind, "present-unregistered");
-
-            // Case 5: project repointed to another repo, both registered and worktree checkouts present -> present-unregistered.
-            fx.rows.project = { ...savedProject, workspaceRoot: otherRepo };
-            const projRepointedReg = yield* proofs.proveDestinationRecoveryOrGone(
-              regWitness,
-              regProved.targetIdentity,
-              "demo",
-            );
-            assert.strictEqual(projRepointedReg.kind, "present-unregistered");
-            const projRepointedWt = yield* proofs.proveDestinationRecoveryOrGone(
-              wtWitness,
-              wtProved.targetIdentity,
-              "demo",
-            );
-            assert.strictEqual(projRepointedWt.kind, "present-unregistered");
+            for (const row of matrix) {
+              fx.rows.project = row.project;
+              fx.rows.thread = row.thread;
+              const proof = yield* proofs.proveDestinationRecoveryOrGone(
+                row.witness,
+                row.targetIdentity,
+                "demo",
+              );
+              assert.strictEqual(proof.kind, row.expected, row.label);
+            }
+            fx.rows.project = savedProject;
+            fx.rows.thread = savedThread;
 
             // Negative: boundary replaced by a different directory inode stays changed even while thread/project is deleted.
             fx.rows.project = null;

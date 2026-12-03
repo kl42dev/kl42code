@@ -898,8 +898,17 @@ describe("SkillPlacements (C3 Copy install)", () => {
         Effect.gen(function* () {
           if (!(yield* isPosixHost)) return;
           const fx = yield* createFixture();
-          const threadNoWt = ThreadId.make("thread-c3-r78-exclude-cut");
-          fx.rows.threads.set(threadNoWt, fx.makeThread(null, PROJECT_1, threadNoWt));
+          // R-90 (A.29): a thread's worktree is registered by the thread (project root is registered
+          // by the project), so use a worktree thread to test thread-binding removal before step 0.
+          const wtPath = fx.path.join(fx.root, "wt-r78-exclude-cut");
+          runGit(fx.repo, "worktree", "add", "-q", "-b", "wt-r78-exclude-cut", wtPath);
+          const wtGitDir = runGit(wtPath, "rev-parse", "--path-format=absolute", "--git-dir");
+          NodeFS.writeFileSync(fx.path.join(wtGitDir, T3_WORKTREE_MARKER), "t3\n");
+          yield* fx.fs.makeDirectory(fx.path.join(wtPath, ".agents", "skills"), {
+            recursive: true,
+          });
+          const threadWt = ThreadId.make("thread-c3-r78-exclude-cut");
+          fx.rows.threads.set(threadWt, fx.makeThread(wtPath, PROJECT_1, threadWt));
           const excludePath = fx.path.join(fx.repo, ".git", "info", "exclude");
           const excludeBefore = NodeFS.existsSync(excludePath)
             ? NodeFS.readFileSync(excludePath, "utf8")
@@ -914,7 +923,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
                   Effect.sync(() => {
                     if (reserved.kind === "reserved") {
                       // Remove the thread binding after reservation commits and before step 0 runs.
-                      fx.rows.threads.delete(threadNoWt);
+                      fx.rows.threads.delete(threadWt);
                     }
                   }),
                 ),
@@ -942,7 +951,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
             const preview = yield* placements.previewCopyInstall({
               session: SESSION,
               environmentId: ENV_ID,
-              destination: { kind: "checkout", projectId: PROJECT_1, threadId: threadNoWt },
+              destination: { kind: "checkout", projectId: PROJECT_1, threadId: threadWt },
               leaf: "R78-Exclude-Cut",
               ref,
             });
@@ -964,7 +973,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
               excludeBefore,
             );
             assert.isFalse(
-              NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "R78-Exclude-Cut")),
+              NodeFS.existsSync(fx.path.join(wtPath, ".agents", "skills", "R78-Exclude-Cut")),
             );
           }).pipe(Effect.provide(cutLayer));
         }),

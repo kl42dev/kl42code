@@ -931,7 +931,12 @@ const make = Effect.gen(function* () {
   const proveRecordedDestination = Effect.fn("SkillMutationTarget.proveRecordedDestination")(
     function* (witness: SkillCheckoutWitness, leaf: string) {
       if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
-      const destination: SkillMutationDestination = witness.requested;
+      // R-90 (A.29): for a project's registered root, the project is the registration regardless
+      // of what later happened to the thread that originally requested the operation.
+      const destination: SkillMutationDestination =
+        witness.scope === "registered" && witness.projectId !== null
+          ? { kind: "registered", projectId: witness.projectId }
+          : witness.requested;
       const owner = yield* locateOwner(destination);
       if (
         owner.scope !== witness.scope ||
@@ -984,7 +989,12 @@ const make = Effect.gen(function* () {
       const targetIdentity = SkillOperationTargetIdentity.make(
         `skill:v1:${digest([owner.scope, owner.projectId, owner.checkoutKey, NEUTRAL, observed.leaf.normalize("NFC").toLowerCase()])}`,
       );
-      const checkoutWitness = buildCheckoutWitness(destination, owner, NEUTRAL, observed.parents);
+      const checkoutWitness = buildCheckoutWitness(
+        witness.requested,
+        owner,
+        NEUTRAL,
+        observed.parents,
+      );
       return { destination, owner, observed, targetIdentity, checkoutWitness };
     },
   );
@@ -1144,7 +1154,11 @@ const make = Effect.gen(function* () {
     if (project.value.workspaceRoot !== witness.workspaceRoot) {
       return "project-repointed";
     }
-    if (witness.requested.kind === "checkout") {
+    // R-90 (A.29): for registered-root checkouts, the project is the registration; only worktrees depend on the thread.
+    if (witness.scope === "worktree") {
+      if (witness.requested.kind !== "checkout") {
+        return yield* refuse("changed");
+      }
       const thread = yield* threads
         .findThread(witness.requested.threadId)
         .pipe(Effect.mapError(() => refuse("unreadable")));
@@ -1156,19 +1170,13 @@ const make = Effect.gen(function* () {
       ) {
         return "unregistered";
       }
-      if (witness.scope === "registered") {
-        if (thread.worktreePath !== null) {
+      if (thread.worktreePath === null) {
+        return "unregistered";
+      }
+      if (thread.worktreePath !== witness.boundaryPath) {
+        const resolvedWt = yield* bounded(thread.worktreePath);
+        if (resolvedWt.status !== "found" || resolvedWt.canonicalPath !== witness.boundaryPath) {
           return "unregistered";
-        }
-      } else {
-        if (thread.worktreePath === null) {
-          return "unregistered";
-        }
-        if (thread.worktreePath !== witness.boundaryPath) {
-          const resolvedWt = yield* bounded(thread.worktreePath);
-          if (resolvedWt.status !== "found" || resolvedWt.canonicalPath !== witness.boundaryPath) {
-            return "unregistered";
-          }
         }
       }
     }
