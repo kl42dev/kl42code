@@ -14,7 +14,18 @@ import {
   SKILL_MATERIALIZATION_LIMITS as limits,
 } from "../library/librarySkillMaterializationPlan.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
-import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
+import {
+  holdParkChain,
+  isSkillParkLeaf,
+  isSkillParkOriginalRoot,
+  SkillMutationTargetError,
+  uniqueParkName,
+  type ProvedParkEndpoints,
+  type ProvedParkMove,
+  type ProvedParkParent,
+  type ProvedSetupParents,
+  type ProvedTarget,
+} from "./SkillMutationTarget.ts";
 import { skillLeafKey } from "./skillOperationClaims.ts";
 import {
   decodeSkillTreeArchive,
@@ -54,6 +65,7 @@ class SkillMutationTreeError extends Schema.TaggedError<
 }
 const isObservationError = Schema.is(SkillTreeObservationError);
 const isMutationError = Schema.is(SkillMutationTreeError);
+const isTargetError = Schema.is(SkillMutationTargetError);
 
 const absent = { kind: "absent" } as const;
 type Absent = typeof absent;
@@ -70,6 +82,7 @@ type Entry =
       readonly identity: SkillTreeIdentity;
     };
 export type SetupImage = readonly [SkillTreeIdentity | null, SkillTreeIdentity | null];
+export type ParkParentImage = readonly [SkillTreeIdentity | null, SkillTreeIdentity | null];
 export type SetupDirectoryTarget = "agents" | "agents-skills" | "claude";
 export type SetupDirectoryObservation =
   | { readonly kind: "absent" }
@@ -115,6 +128,14 @@ type Mutation<A> = Effect.Effect<A, SkillMutationTreeError>;
 export class SkillMutationTree extends Context.Service<
   SkillMutationTree,
   {
+    readonly createParkParent: (
+      proof: ProvedParkParent,
+      expected: ParkParentImage,
+    ) => Mutation<ParkParentImage>;
+    readonly moveParkTree: (
+      move: ProvedParkMove,
+      expected: TreePreimage,
+    ) => Mutation<SkillTreeImage>;
     readonly createSetupParent: (
       proof: ProvedSetupParents,
       expected: SetupImage,
@@ -219,6 +240,14 @@ function failure(caught: unknown, changed = false): SkillMutationTreeError {
   const cause = isSkillTreeNativeError(error) || isObservationError(error) ? error : undefined;
   if (changed) return new SkillMutationTreeError({ reason: "repair-required", cause });
   if (isMutationError(error)) return error;
+  if (isTargetError(error)) {
+    return error.parkReason === "cross-device"
+      ? new SkillMutationTreeError({
+          reason: "conflict",
+          cause: new SkillTreeObservationError({ reason: "cross-device" }),
+        })
+      : new SkillMutationTreeError({ reason: "conflict" });
+  }
   const reason =
     isSkillTreeNativeError(error) && (error.reason === "unsupported" || error.reason === "io")
       ? error.reason
@@ -339,8 +368,8 @@ function newSetupDirectory(
   return { fd, identity: identity(observed) };
 }
 
-function verifySetupParentsMatch(proof: ProvedSetupParents, expected: SetupImage) {
-  for (const [index, proved] of proof.parents.entries()) {
+function verifyParentImage(parents: ProvedSetupParents["parents"], expected: SetupImage) {
+  for (const [index, proved] of parents.entries()) {
     const before = expected[index] ?? null;
     if (
       proved === null ? before !== null : before === null || !sameIdentity(proved.identity, before)
@@ -482,6 +511,16 @@ function readTarget(native: SkillTreeNative, parent: number, proof: ProvedTarget
 
 function expectAbsent(native: SkillTreeNative, parent: number, name: string) {
   if (native.statAt(parent, name) !== null) conflict();
+}
+
+function expectParkAbsent(native: SkillTreeNative, parent: number, name: string) {
+  if (uniqueParkName(native, parent, name) !== null) conflict();
+  expectAbsent(native, parent, name);
+}
+
+function checkParkChain(native: SkillTreeNative, chain: ReturnType<typeof holdParkChain>) {
+  for (const fd of chain.descriptors) rejectRepository(native, fd);
+  if (chain.missing !== null) expectParkAbsent(native, chain.parent, chain.missing);
 }
 
 function readLink(native: SkillTreeNative, parent: number, name: string, target: string) {
@@ -865,13 +904,158 @@ const make = Effect.gen(function* () {
       };
     });
 
+  const atParkEndpoints = <A>(
+    proof: ProvedParkEndpoints,
+    act: (
+      held: Held,
+      original: ReturnType<typeof holdParkChain>,
+      parked: ReturnType<typeof holdParkChain>,
+    ) => A,
+  ) =>
+    run((held) => {
+      if (
+        !isSkillParkLeaf(proof.leaf) ||
+        proof.parkedRoot !== ".agents/skills-off" ||
+        !isSkillParkOriginalRoot(proof.destination.kind, proof.originalRoot)
+      )
+        conflict();
+      const root = holdBoundary(held, proof.boundary);
+      const original = holdParkChain(
+        held.native,
+        held.scope,
+        root,
+        proof.boundary,
+        proof.originalRoot,
+        proof.originalParents,
+      );
+      const parked = holdParkChain(
+        held.native,
+        held.scope,
+        root,
+        proof.boundary,
+        proof.parkedRoot,
+        proof.parkedParents,
+      );
+      return () => {
+        checkParkChain(held.native, original);
+        checkParkChain(held.native, parked);
+        return act(held, original, parked);
+      };
+    });
+
+  const createParkParent = Effect.fn("SkillMutationTree.createParkParent")(function* (
+    proof: ProvedParkParent,
+    expected: ParkParentImage,
+  ) {
+    return yield* run((held) => {
+      if (proof.parkedRoot !== ".agents/skills-off") conflict();
+      verifyParentImage(proof.parkedParents, expected);
+      const root = holdBoundary(held, proof.boundary);
+      const chain = holdParkChain(
+        held.native,
+        held.scope,
+        root,
+        proof.boundary,
+        proof.parkedRoot,
+        proof.parkedParents,
+      );
+      return () => {
+        checkParkChain(held.native, chain);
+        if (chain.missing === null) conflict();
+        const mask = resolveCopyMask(configuredMask ?? readCopyMask());
+        const created = newSetupDirectory(
+          held,
+          chain.parent,
+          chain.missing,
+          proof.boundary.identity.dev,
+          mask,
+          true,
+        );
+        if (uniqueParkName(held.native, chain.parent, chain.missing) !== chain.missing) conflict();
+        if (chain.missing === ".agents") {
+          expectParkAbsent(held.native, created.fd, "skills-off");
+          return [created.identity, null] as const;
+        }
+        return [expected[0], created.identity] as const;
+      };
+    });
+  });
+
+  const moveParkTree = Effect.fn("SkillMutationTree.moveParkTree")(function* (
+    move: ProvedParkMove,
+    expected: TreePreimage,
+  ) {
+    return yield* atParkEndpoints(move, (held, original, parked) => {
+      const { native } = held;
+      if (
+        original.missing !== null ||
+        parked.missing !== null ||
+        !sameIdentity(move.sourceIdentity, expected.identity)
+      )
+        conflict();
+      const [from, to] =
+        move.direction === "park"
+          ? [original.parent, parked.parent]
+          : [parked.parent, original.parent];
+      const device = move.boundary.identity.dev;
+      const { leaf, sourceDefinition } = move;
+      if (uniqueParkName(native, from, leaf) !== leaf) conflict();
+      const skill = holdDirectory(held, from, leaf, move.sourceIdentity, device);
+      const checkDefinition = () => {
+        if (
+          sourceDefinition.name.toLowerCase() !== "skill.md" ||
+          uniqueParkName(native, skill, "SKILL.md") !== sourceDefinition.name
+        )
+          conflict();
+        const named = native.statAt(skill, sourceDefinition.name);
+        if (
+          named?.kind !== "file" ||
+          named.nlink !== 1 ||
+          named.dev !== device ||
+          !sameIdentity(named, sourceDefinition.identity)
+        )
+          conflict();
+      };
+      checkDefinition();
+      const before = expectTree(
+        observeSkillTree(native, from, leaf, device, native.sync, expected.identity),
+        expected,
+      );
+      if (
+        !before.entries.some(
+          (entry) =>
+            entry.kind === "file" &&
+            entry.path === sourceDefinition.name &&
+            sameIdentity(entry, sourceDefinition.identity),
+        )
+      )
+        conflict();
+      expectParkAbsent(native, to, leaf);
+      checkParkChain(native, original);
+      checkParkChain(native, parked);
+      checkDefinition();
+      const named = native.statAt(from, leaf);
+      if (named?.kind !== "directory" || !sameIdentity(named, expected.identity)) conflict();
+      native.rename(from, leaf, to, leaf, "exclusive");
+      held.changed = true;
+      native.sync(to);
+      native.sync(from);
+      expectParkAbsent(native, from, leaf);
+      if (uniqueParkName(native, to, leaf) !== leaf) conflict();
+      return expectTree(
+        observeSkillTree(native, to, leaf, device, undefined, expected.identity),
+        expected,
+      );
+    });
+  });
+
   const createSetupParent = Effect.fn("SkillMutationTree.createSetupParent")(function* (
     proof: ProvedSetupParents,
     expected: SetupImage,
   ) {
     return yield* atRoot(proof, (held, _root, parent) => {
       const { native } = held;
-      verifySetupParentsMatch(proof, expected);
+      verifyParentImage(proof.parents, expected);
       const index = expected[0] === null ? 0 : 1;
       if (expected[1] !== null) conflict();
       const mask = resolveCopyMask(configuredMask ?? readCopyMask());
@@ -898,7 +1082,7 @@ const make = Effect.gen(function* () {
   ) {
     return yield* atRoot(proof, (held, root) => {
       const { native } = held;
-      verifySetupParentsMatch(proof, expected);
+      verifyParentImage(proof.parents, expected);
       if (expected[0] === null || expected[1] === null) {
         conflict();
       }
@@ -925,7 +1109,7 @@ const make = Effect.gen(function* () {
     return yield* run((held) => {
       const root = holdBoundary(held, proof.boundary);
       const device = proof.boundary.identity.dev;
-      verifySetupParentsMatch(proof, expected);
+      verifyParentImage(proof.parents, expected);
       if (
         expected[0] === null ||
         expected[1] === null ||
@@ -1477,6 +1661,8 @@ const make = Effect.gen(function* () {
   });
 
   return SkillMutationTree.of({
+    createParkParent,
+    moveParkTree,
     createSetupParent,
     createSetupClaudeParent,
     createSetupClaudeAlias,

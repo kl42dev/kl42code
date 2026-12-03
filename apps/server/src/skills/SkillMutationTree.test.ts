@@ -24,7 +24,13 @@ import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
 import * as Tree from "./SkillMutationTree.ts";
-import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
+import type {
+  ProvedParkEndpoints,
+  ProvedParkMove,
+  ProvedParkParent,
+  ProvedSetupParents,
+  ProvedTarget,
+} from "./SkillMutationTarget.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
 import { SKILL_MATERIALIZATION_LIMITS as limits } from "../library/librarySkillMaterializationPlan.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
@@ -123,6 +129,7 @@ const fixture = Effect.fn("SkillMutationTree.testFixture")(function* (
     location,
     proof,
     setupProof,
+    directory,
     swap,
   };
 });
@@ -176,6 +183,57 @@ const treeImage = Effect.fn("SkillMutationTree.testTreeImage")(function* (proof:
   const image = yield* onTree((tree) => tree.observe(proof));
   if (image.kind !== "tree") throw new Error("Expected a tree in the fixture");
   return image;
+});
+
+const parkParentProof = (fx: Fixture): ProvedParkParent => {
+  const off = fx.path.join(fx.agents, "skills-off");
+  return {
+    boundary: fx.directory(fx.root),
+    parkedRoot: ".agents/skills-off",
+    parkedParents: [
+      NodeFS.existsSync(fx.agents) ? fx.directory(fx.agents) : null,
+      NodeFS.existsSync(off) ? fx.directory(off) : null,
+    ],
+    observedAt: "parent",
+    targetIdentity: SkillOperationTargetIdentity.make("park-parent"),
+  };
+};
+
+const parkFixture = Effect.fn("SkillMutationTree.testPark")(function* () {
+  const fx = yield* fixture();
+  makeTree(fx);
+  NodeFS.renameSync(fx.path.join(fx.location, "SKILL.md"), fx.path.join(fx.location, "Skill.Md"));
+  NodeFS.mkdirSync(fx.path.join(fx.location, "examples"));
+  NodeFS.writeFileSync(fx.path.join(fx.location, "examples/example.txt"), "preserve");
+  const expected = yield* treeImage(fx.proof()).pipe(Effect.provide(Tree.layer));
+  const originalParent = fx.path.join(fx.root, ".config/opencode/skills");
+  const parkedParent = fx.path.join(fx.root, ".agents/skills-off");
+  const original = fx.path.join(originalParent, fx.leaf);
+  const parked = fx.path.join(parkedParent, fx.leaf);
+  NodeFS.mkdirSync(originalParent, { recursive: true });
+  NodeFS.mkdirSync(parkedParent);
+  NodeFS.renameSync(fx.location, original);
+  const endpoints: ProvedParkEndpoints = {
+    ...parkParentProof(fx),
+    originalRoot: ".config/opencode/skills",
+    destination: { kind: "environment" },
+    leaf: fx.leaf,
+    checkoutSeal: "test",
+    originalParents: [".config", ".config/opencode", ".config/opencode/skills"].map((relative) =>
+      fx.directory(fx.path.join(fx.root, relative)),
+    ),
+  };
+  const move: ProvedParkMove = {
+    ...endpoints,
+    direction: "park",
+    observedAt: "move",
+    sourceIdentity: expected.identity,
+    sourceDefinition: {
+      name: "Skill.Md",
+      identity: fx.directory(fx.path.join(original, "Skill.Md")).identity,
+    },
+  };
+  return { fx, expected, endpoints, move, original, parked, originalParent, parkedParent };
 });
 
 const actions = [
@@ -494,6 +552,184 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       );
       expect(yield* fx.fs.exists(fx.parent)).toBe(true);
     }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect(
+    "creates only the next missing Park parent from its exact preimage with checkout modes",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture("missing");
+        const first = parkParentProof(fx);
+        const create = (proof: ProvedParkParent, expected: Tree.SetupImage) =>
+          onTree((tree) => tree.createParkParent(proof, expected)).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.SkillCopyMask, 0o027),
+          );
+        const agents = yield* create(first, [null, null]);
+        expect(agents).toEqual([fx.directory(fx.agents).identity, null]);
+        expect(NodeFS.readdirSync(fx.agents)).toEqual([]);
+        expect((yield* Effect.flip(create(first, [null, null]))).reason).toBe("conflict");
+        const second = parkParentProof(fx);
+        expect((yield* Effect.flip(create(second, [null, null]))).reason).toBe("conflict");
+        const complete = yield* create(second, agents);
+        expect(complete).toEqual([
+          agents[0],
+          fx.directory(fx.path.join(fx.agents, "skills-off")).identity,
+        ]);
+        expect(NodeFS.readdirSync(fx.agents)).toEqual(["skills-off"]);
+        for (const dir of [fx.agents, fx.path.join(fx.agents, "skills-off")]) {
+          expect(NodeFS.statSync(dir).mode & 0o777).toBe(0o750);
+        }
+        expect((yield* Effect.flip(create(parkParentProof(fx), complete))).reason).toBe("conflict");
+      }),
+  );
+
+  it.effect(
+    "moves the same skill directory, definition, contents and modes in both directions",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, expected, move, original, parked } = yield* parkFixture();
+        const before = diskImage(original);
+        const tree = yield* Tree.SkillMutationTree;
+        for (const direction of ["park", "restore"] as const) {
+          const [from, to] = direction === "park" ? [original, parked] : [parked, original];
+          const image = yield* tree.moveParkTree({ ...move, direction }, expected);
+          expect(image.digest).toBe(expected.digest);
+          expect(image.identity).toEqual(expected.identity);
+          expect(fx.directory(fx.path.join(to, "Skill.Md")).identity).toEqual(
+            move.sourceDefinition.identity,
+          );
+          expect(diskImage(to)).toEqual(before);
+          expect(diskImage(from)).toBeNull();
+        }
+      }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect.each([
+    "",
+    ".config",
+    ".config/opencode",
+    ".config/opencode/skills",
+    ".agents",
+    ".agents/skills-off",
+  ])("keeps the Park operation in held directories when %s is replaced", (relative) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const { fx, expected, move, original, parked } = yield* parkFixture();
+      const component = fx.path.join(fx.root, relative);
+      const held = fx.path.join(fx.temp, "held-component");
+      const saved = (name: string) =>
+        name.startsWith(component + "/")
+          ? fx.path.join(held, fx.path.relative(component, name))
+          : name;
+      const relocated = Effect.sync(() => {
+        NodeFS.renameSync(component, held);
+        NodeFS.mkdirSync(component);
+        NodeFS.writeFileSync(fx.path.join(component, "sentinel"), "keep");
+      });
+      const image = yield* onTree((tree) => tree.moveParkTree(move, expected)).pipe(
+        Effect.provide(Tree.layer),
+        Effect.provideService(Tree.BeforeSkillTreeAction, relocated),
+      );
+      expect(image.identity).toEqual(expected.identity);
+      expect(fx.directory(saved(parked)).identity).toEqual(expected.identity);
+      expect(NodeFS.existsSync(saved(original))).toBe(false);
+      expect(NodeFS.readdirSync(component)).toEqual(["sentinel"]);
+    }),
+  );
+
+  it.effect.each([
+    "source parent",
+    "destination parent",
+    "definition",
+    "extra definition",
+    "variant",
+    "occupied",
+    "nested",
+    "foreign digest",
+  ] as const)("refuses a changed Park %s before rename", (change) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const { fx, expected, move, original, parked, originalParent, parkedParent } =
+        yield* parkFixture();
+      const before = fx.directory(original).identity;
+      let source = original;
+      let current = expected;
+      if (change === "source parent" || change === "destination parent") {
+        const parent = change === "source parent" ? originalParent : parkedParent;
+        NodeFS.renameSync(parent, parent + "-saved");
+        NodeFS.mkdirSync(parent);
+        if (change === "source parent") source = fx.path.join(parent + "-saved", fx.leaf);
+      } else if (change === "definition") {
+        const file = fx.path.join(original, "Skill.Md");
+        NodeFS.writeFileSync(file + ".new", "skill");
+        NodeFS.renameSync(file + ".new", file);
+      } else if (change === "extra definition") {
+        if (NodeFS.existsSync(fx.path.join(original, "SKILL.md"))) return;
+        NodeFS.writeFileSync(fx.path.join(original, "SKILL.md"), "other");
+      } else if (change === "variant" || change === "occupied") {
+        NodeFS.mkdirSync(
+          change === "variant" ? fx.path.join(parkedParent, fx.leaf.toUpperCase()) : parked,
+        );
+      } else if (change === "nested") {
+        NodeFS.mkdirSync(fx.path.join(original, "examples/.git"));
+      } else {
+        current = { ...expected, digest: sha256Digest("different") };
+      }
+      const originalBefore = diskImage(source);
+      const destinationBefore = diskImage(parkedParent);
+      const error = yield* Effect.flip(onTree((tree) => tree.moveParkTree(move, current)));
+      expect(error.reason).toBe("conflict");
+      expect(fx.directory(source).identity).toEqual(before);
+      expect(diskImage(source)).toEqual(originalBefore);
+      expect(diskImage(parkedParent)).toEqual(destinationBefore);
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect.each(["EXDEV", "ENOSYS", "EEXIST", "post-rename sync"] as const)(
+    "preserves the filesystem image at a Park %s cut",
+    (cut) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, expected, move, original, parked } = yield* parkFixture();
+        let calls = 0;
+        const probe = nativeProbe((call, invoke) => {
+          if (call.funcName === "renameatx_np" || call.funcName === "renameat2") {
+            calls++;
+            expect(call.paramsValue[4]).toBe(call.funcName === "renameatx_np" ? 4 : 1);
+            if (cut === "EEXIST") NodeFS.mkdirSync(parked);
+            if (cut === "EXDEV" || cut === "ENOSYS")
+              return { value: -1, errnoCode: NodeOS.constants.errno[cut], errnoMessage: cut };
+          }
+          if (calls > 0 && cut === "post-rename sync" && call.funcName === "fsync")
+            return injectedIo;
+          return invoke();
+        });
+        const error = yield* Effect.flip(
+          onTree((tree) => tree.moveParkTree(move, expected)).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, probe),
+          ),
+        );
+        expect(calls).toBe(1);
+        expect(error.reason).toBe(
+          cut === "post-rename sync"
+            ? "repair-required"
+            : cut === "ENOSYS"
+              ? "unsupported"
+              : "conflict",
+        );
+        if (cut === "post-rename sync") {
+          expect(NodeFS.existsSync(original)).toBe(false);
+          expect(fx.directory(parked).identity).toEqual(expected.identity);
+        } else {
+          expect(fx.directory(original).identity).toEqual(expected.identity);
+          if (cut === "EEXIST") expect(NodeFS.readdirSync(parked)).toEqual([]);
+          else expect(NodeFS.existsSync(parked)).toBe(false);
+        }
+      }),
   );
 
   it.effect.each(actions)(

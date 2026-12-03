@@ -434,12 +434,12 @@ function refusePark(parkReason: NonNullable<SkillMutationTargetError["parkReason
   });
 }
 
-function isSkillParkLeaf(leaf: string) {
+export function isSkillParkLeaf(leaf: string) {
   const key = foldSkillTreeEntryName(leaf);
   return portableLeaf(leaf) && key !== ".git" && !key.startsWith(".t3-skill-");
 }
 
-function isSkillParkOriginalRoot(
+export function isSkillParkOriginalRoot(
   destination: SkillMutationDestination["kind"],
   root: string,
 ): root is RootKind {
@@ -447,7 +447,7 @@ function isSkillParkOriginalRoot(
   return roots.some((allowed) => root === allowed);
 }
 
-function uniqueParkName(native: SkillTreeNative, fd: number, requested: string) {
+export function uniqueParkName(native: SkillTreeNative, fd: number, requested: string) {
   const key = foldSkillTreeEntryName(requested);
   let found: string | null = null;
   for (const name of native.names(fd)) {
@@ -477,7 +477,7 @@ function holdParkDirectory(
   return { fd, identity: { dev: stat.dev, ino: stat.ino } };
 }
 
-function holdParkChain(
+export function holdParkChain(
   native: SkillTreeNative,
   scope: DisposableStack,
   root: number,
