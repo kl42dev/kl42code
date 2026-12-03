@@ -29,7 +29,7 @@ import {
   observeOperationOutcome,
   type SkillJournalOperation,
 } from "./SkillOperationObservation.ts";
-import type { SkillTreeImage } from "./skillTreeObservation.ts";
+import type { SkillTreeSummary } from "./skillTreeObservation.ts";
 import { applyCopyInstall, previewCopyInstall, type CopyInstallDependencies } from "./skillCopy.ts";
 import {
   copyInstallStepImages,
@@ -166,13 +166,16 @@ const makeOperation = (
   };
 };
 
-const sampleTreeImage: SkillTreeImage = {
-  kind: "tree",
+const sampleTreeSummary: SkillTreeSummary = {
+  kind: "tree-summary",
   identity: { dev: 1n, ino: 99n },
   digest: TREE_DIGEST,
   descriptorDigest: DESC_DIGEST,
   rawFingerprint: `sha256:${"a".repeat(64)}` as LibraryContentDigest,
-  entries: [],
+  entryCount: 1,
+  fileCount: 0,
+  directoryCount: 1,
+  totalBytes: 0,
 };
 
 const excludeReceipt: Journal.SkillStepReceipt = {
@@ -213,7 +216,7 @@ describe("skillCopyRecovery", () => {
           readonly operationId: SkillOperationId;
           readonly kind: "stage" | "quarantine" | "swap";
         }> = [];
-        let currentObserveResult: { readonly kind: "absent" } | SkillTreeImage = {
+        let currentObserveResult: { readonly kind: "absent" } | SkillTreeSummary = {
           kind: "absent",
         };
         let observeCalls = 0;
@@ -314,7 +317,7 @@ describe("skillCopyRecovery", () => {
           leaf: "Demo-Skill",
           entry: { kind: "present", type: "Directory", identity: { dev: 1n, ino: 99n } },
         });
-        currentObserveResult = sampleTreeImage;
+        currentObserveResult = sampleTreeSummary;
         const obsDone = yield* observeOperationOutcome(worker, doneOp, observer);
         assert.strictEqual(obsDone.kind, "proved");
         if (obsDone.kind === "proved") {
@@ -324,7 +327,7 @@ describe("skillCopyRecovery", () => {
 
         // 8. Tampered tree digest inside leaf -> inconclusive (repair-required).
         currentObserveResult = {
-          ...sampleTreeImage,
+          ...sampleTreeSummary,
           digest: `sha256:${"9".repeat(64)}` as LibraryContentDigest,
         };
         assert.deepStrictEqual(yield* observeOperationOutcome(worker, doneOp, observer), {
@@ -333,7 +336,7 @@ describe("skillCopyRecovery", () => {
 
         // 9. Startup observer classifies a pending op whose final step is marked done as repair-required without reading the tree.
         observeCalls = 0;
-        currentObserveResult = sampleTreeImage;
+        currentObserveResult = sampleTreeSummary;
         const startupObserver = yield* makeCopyStartupObserver.pipe(
           Effect.provideService(Target.SkillMutationTarget, targets),
           Effect.provideService(Excludes.GitSkillExcludes, excludes),
