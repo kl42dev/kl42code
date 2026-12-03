@@ -156,21 +156,26 @@ export function runCliCommand() {
       assert.deepEqual(yield* run(launcher, ["--version"]), runtimeFailure);
       const capableRuntime = NodePath.join(root, "runtime/versions/1.1.0/t3");
       const guard = ["__service-launcher", "--secret-store-capabilities"];
+      const capabilities = ["secrets-store", "capabilities", "--json"];
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      const hasSealedStore =
+        ["darwin", "linux"].includes(platform) && ["arm64", "x64"].includes(architecture);
       for (const [command, realPath] of [
         [link, launcher],
         [capableRuntime, capableRuntime],
       ] as const) {
         assert.deepEqual(yield* run(command, guard), {
-          stdout: `${JSON.stringify({ secretStoreGuard: 1, executablePath: realPath })}\n`,
+          stdout: `${JSON.stringify({ secretStoreGuard: 2, executablePath: realPath })}\n`,
+          stderr: "",
+          exitCode: 0,
+        });
+        assert.deepEqual(yield* run(command, capabilities), {
+          stdout: `${JSON.stringify({ secretStoreReadVersions: hasSealedStore ? [1, 2] : [1] })}\n`,
           stderr: "",
           exitCode: 0,
         });
       }
-      assert.deepEqual(yield* run(capableRuntime, ["secrets-store", "capabilities", "--json"]), {
-        stdout: '{"secretStoreReadVersions":[1]}\n',
-        stderr: "",
-        exitCode: 0,
-      });
       assert.isFalse(yield* fs.exists(NodePath.join(root, "other home")));
       const statePath = NodePath.join(root, "runtime/service-state.json");
       yield* fs.writeFileString(statePath, "{broken");

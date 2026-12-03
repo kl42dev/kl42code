@@ -100,12 +100,11 @@ async function runEntry(args: ReadonlyArray<string>): Promise<void> {
     args[1] === "capabilities" &&
     args[2] === "--json"
   ) {
-    const HostProcess = await import("@t3tools/shared/HostProcess");
-    const platform = HostProcess.Platform.defaultValue();
-    const architecture = HostProcess.Architecture.defaultValue();
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- The SEA bootstrap runs before the Effect runtime.
+    const host = { platform: process.platform, architecture: process.arch };
     const sealedStoreSupported =
-      (platform === "darwin" || platform === "linux") &&
-      (architecture === "arm64" || architecture === "x64");
+      (host.platform === "darwin" || host.platform === "linux") &&
+      (host.architecture === "arm64" || host.architecture === "x64");
     const secretStoreReadVersions = sealedStoreSupported ? [1, 2] : [1];
     process.stdout.write(`${JSON.stringify({ secretStoreReadVersions })}\n`);
     return;
