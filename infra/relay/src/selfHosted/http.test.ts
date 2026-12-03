@@ -57,11 +57,12 @@ import { makeSelfHostedRoutes, startSelfHostedServer } from "./http.ts";
 import { withSelfHostedPrincipal } from "./httpAuth.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import { activateTestUser } from "./testAccounts.ts";
-import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
+import { layerNativeTeamDatabase, layerTestDatabase, migrateThrough } from "./testDatabase.ts";
 import * as Teams from "./Teams.ts";
 import { generateVaultKey, sealVaultCanary } from "./vaultCrypto.ts";
 import * as VaultState from "./VaultState.ts";
 import { makeVaultApi, readVaultBody } from "./VaultApi.ts";
+import * as VaultKeyring from "./VaultKeyring.ts";
 
 const credentials = { username: "test-admin", password: "test admin passphrase" };
 
@@ -1640,6 +1641,43 @@ const vaultHeader = { "x-forwarded-proto": "https", origin: vaultOrigin };
 const bodyHeaders = { ...vaultHeader, "content-type": "application/json" };
 
 describe("WS Connect Vault loopback HTTP", () => {
+  it.live("serves ordinary traffic after an explicit upgrade without Vault provisioning", () =>
+    Effect.gen(function* () {
+      yield* migrateThrough("20261124133716_ws_connect_display_name");
+      const preflight = VaultKeyring.verify(undefined, undefined, "serve");
+      expect(yield* Effect.result(preflight)).toMatchObject({
+        _tag: "Failure",
+        failure: { message: expect.stringContaining("Run the relay migration") },
+      });
+      yield* Database.migrate;
+      const { witness } = yield* preflight;
+      expect(witness).toBeUndefined();
+      const port = yield* startLoopback({ trustedProxy });
+      const expectDormant = Effect.gen(function* () {
+        const health = yield* sendLoopback(port, "/health");
+        expect([health.status, health.body, health.headers["cache-control"]]).toEqual([
+          200,
+          '{"ok":true,"service":"relay"}',
+          "no-store",
+        ]);
+        const capabilities = yield* sendLoopback(port, WS_CONNECT_CAPABILITIES_PATH, {
+          headers: vaultHeader,
+        });
+        expect([capabilities.status, capabilities.body]).toEqual([200, legacyCapabilities]);
+        const status = yield* sendLoopback(port, vaultPaths.status, { headers: vaultHeader });
+        expect([status.status, status.body, status.headers["cache-control"]]).toEqual([
+          404,
+          "",
+          "no-store",
+        ]);
+      });
+      yield* expectDormant;
+      const { db } = yield* makeVaultHttpFixture();
+      yield* db.$client`UPDATE ws_vault_state SET authority_mode = 'exception'`;
+      yield* expectDormant;
+    }).pipe(Effect.scoped, withDatabase),
+  );
+
   it.live(
     "advertises only the live stored mode and matching key on approved capability requests",
     () =>

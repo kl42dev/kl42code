@@ -12,7 +12,7 @@ Team Host enrollments, grants, approval challenges, audit events, and the migrat
 ledger. It also contains the Ed25519 Team Host signing key,
 the configured issuer, listener, and trusted proxy settings, and a manifest
 with table counts and checksums. Vault-era archives record the key IDs needed by
-the database. Store the matching Vault keyring under separate escrow. Provision
+the database. For a provisioned Vault, store the matching keyring under separate escrow. Provision
 database roles and credentials, TLS and proxy configuration, DNS, and filesystem
 paths separately. Back up each T3 environment separately.
 
@@ -23,7 +23,10 @@ enrollments, unenroll the hosts locally, enroll them again, and recreate grants.
 
 ### Provision the first Vault key
 
-Prepare the staged pair and verify its escrow before the maintenance window. Set `WS_CONNECT_VAULT_KEY_FILE` to a new absolute file path in a directory owned by the relay
+Ordinary traffic can resume after the explicit relay migration while Vault stays
+unprovisioned. When you are ready to provision Vault, prepare the staged pair and
+verify its escrow before the maintenance window. Set `WS_CONNECT_VAULT_KEY_FILE`
+to a new absolute file path in a directory owned by the relay
 OS user with mode `0700`. Keep it separate from the Team Host signer. Set `staged_ring` and
 `staged_canary` to two unused absolute paths in a separate directory with the same ownership
 and mode. Use their real paths so that a directory symlink cannot redirect a write.
@@ -56,11 +59,16 @@ with mode `0600` on the file.
   --expected-generation "$vault_generation" --expected-active-key-id "$vault_key_id"
 ```
 
-After the custodian confirms the match, stop the relay and hold ingress. Apply the
-migration as the maintenance owner and switch to the
+After the custodian confirms the match, stop the relay and hold ingress. If the
+relay is still on the previous build, switch to the new build and follow the
+[upgrade procedure](../../infra/relay/README.md#upgrading-an-existing-installation)
+for any ownership transfer and explicit migration as the maintenance owner.
+Apply the serving grants and switch the relay service to the
 [restricted serving login](../../infra/relay/README.md#database-roles-and-startup).
-Activate the exact staged pair using a nonsecret operator label, then verify the
-database and live keyring together.
+Update any separate scheduled backup configuration to use the serving login and
+save the live keyring path in the service configuration. With the restricted
+login, activate the exact staged pair using a nonsecret operator label, then
+verify the database and live keyring together.
 
 ```sh
 vp run self-hosted:vault-provision -- activate --ring-file "$staged_ring" \
@@ -72,6 +80,8 @@ If activation is interrupted, keep the relay stopped and retry with the same sta
 If prepare itself leaves only one staged file, choose two new unused staged paths. After
 successful activation and verification, retire the clear staged copies and preserve the
 verified archive with the generation, key ID and its associated database backups.
+Start the relay in `ready/disabled`, check `GET /health`, and verify a regular backup
+under the updated backup configuration.
 
 To replace a missing or damaged Vault keyring for an existing database, hold ingress and verify the matching
 archive with the custodian first. Use `restore` with that archive, its identity file and the
@@ -295,20 +305,22 @@ Drop an abandoned quarantine database after inspecting it.
    ```
 
    A verified keyed target exits to `ready/disabled`. A generation-zero target
-   with no active key, canaries, or items exits to `unprovisioned/disabled`. Keep
-   it offline through [first-key provisioning](#provision-the-first-vault-key)
-   before starting it. If the receipt, escrow, or any retained item fails
+   with no active key, canaries, or items exits to `unprovisioned/disabled` and
+   can serve ordinary traffic after publication. If the receipt, escrow, or any retained item fails
    verification, keep the target quarantined and correct the evidence and plan.
 
 5. Treat database publication as a separate cutover. After a successful exit,
    replace the old serving credential, configure the restricted serving login
-   and verified signer and ring, verify the key and relay health, and reopen
-   ingress with a Vault-aware relay. Keep the old relay and its credential
+   and verified signer. For a keyed target, configure the matching ring and run
+   `self-hosted:vault-verify`. For an unprovisioned target, leave
+   `WS_CONNECT_VAULT_KEY_FILE` unset. Start the Vault-aware relay, verify health,
+   and reopen ingress. Keep the old relay and its credential
    disconnected. Review Team Host enrollments and grant access again only from
    current evidence.
 
    To enable Vault after this restore, keep ingress held and follow the
    [offline enable procedure](../../infra/relay/README.md#enable-or-withdraw-vault).
+   First [provision a key](#provision-the-first-vault-key) for an unprovisioned target.
    Verify each Vault account owner again after the enable cut. Password
    recovery during reconciliation establishes ordinary access after exit.
 

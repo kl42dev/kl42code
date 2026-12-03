@@ -10,12 +10,16 @@ import * as NodeURL from "node:url";
 
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { describe, expect, it } from "@effect/vitest";
+import { WS_CONNECT_CAPABILITIES_PATH } from "@t3tools/contracts/wsConnectAuth";
+import { WS_CONNECT_VAULT_PATHS } from "@t3tools/contracts/wsConnectVault";
 import type * as PgClient from "@effect/sql-pg/PgClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
 
 import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
@@ -906,7 +910,7 @@ if (nativePostgresPort !== undefined) {
         const quotedRole = role + suffix;
         administer(`ALTER ROLE ${role} RENAME TO "${quotedRole}";`);
         try {
-          expectRefused(run(["serve"], quotedRole), "Vault is unprovisioned");
+          expectRefused(run(["vault-verify"], quotedRole), "Vault is unprovisioned");
         } finally {
           administer(`ALTER ROLE "${quotedRole}" RENAME TO ${role};`);
         }
@@ -955,6 +959,7 @@ if (nativePostgresPort !== undefined) {
           ...ownerEnv,
           WS_CONNECT_DATABASE_URL: ownerUrl.href,
           WS_CONNECT_VAULT_KEY_FILE: undefined,
+          WS_CONNECT_TRUSTED_PROXY_IP: "127.0.0.1",
         });
       const sql = (command: string) => fixture.administer(command, quarantine).trim();
       const success = (args: ReadonlyArray<string>) => {
@@ -1044,7 +1049,7 @@ if (nativePostgresPort !== undefined) {
       ).toBe("4");
 
       success(offlineAdmin);
-      success([
+      const recoverTeam = [
         "vault-team-recover",
         teamId,
         "fixture-member",
@@ -1052,7 +1057,8 @@ if (nativePostgresPort !== undefined) {
         "member",
         "--operator",
         "fixture",
-      ]);
+      ];
+      success(recoverTeam);
       const restoreIncarnation = sql("SELECT restore_incarnation FROM ws_vault_state");
       const accounts = [
         { userId: adminId, role: "admin" },
@@ -1089,6 +1095,11 @@ if (nativePostgresPort !== undefined) {
         ),
       ).toBe("f");
       expectRefused(run(exit), "requires a quarantine database in Vault recovery");
+      expectRefused(run(reconcile), "requires a quarantine database in Vault recovery");
+      expectRefused(run(recoverTeam), "requires Vault recovery or ready/exception mode");
+      for (const action of ["vault-enable-exception", "vault-disable"]) {
+        expectRefused(run([action, "--operator", "fixture"]), "require a ready database");
+      }
       success(offlineAdmin);
       expectRecoveryWithoutAdmission();
 
@@ -1209,32 +1220,51 @@ if (nativePostgresPort !== undefined) {
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
-  it.live("rejects owner, inherited DDL and membership even when the ledger matches", () =>
-    Effect.gen(function* () {
-      const { sql, run, owner, database, group, role, administer } = yield* nativeRelay();
-      yield* migrateThrough(vaultMigration);
-      yield* grantRuntime(sql, group);
-      expectRefused(run(["serve"], owner), "restricted PostgreSQL serving role");
-      expectRefused(run(["serve"], clusterOwner), "restricted PostgreSQL serving role");
-      yield* sql`GRANT CREATE ON DATABASE ${sql(database)} TO ${sql(group)}`;
-      expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
-      yield* sql`REVOKE CREATE ON DATABASE ${sql(database)} FROM ${sql(group)}`;
-      for (const schema of ["public", "drizzle"]) {
-        yield* sql`GRANT CREATE ON SCHEMA ${sql(schema)} TO ${sql(group)}`;
+  const seedReadyMode = Effect.fn("VaultNativeFixture.seedReadyMode")(function* (
+    sql: PgClient.PgClient,
+    mode: "disabled" | "exception",
+  ) {
+    yield* sql`
+      INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+      VALUES (${admin}, decode(repeat('00', 12), 'hex'), decode(repeat('00', 48), 'hex'))
+    `;
+    yield* sql`
+      UPDATE ws_vault_state SET lifecycle = 'ready', authority_mode = ${mode},
+        active_kek_id = ${admin}, kek_generation = 1
+    `;
+  });
+
+  it.live.each(["disabled", "exception"] as const)(
+    "rejects owner, inherited DDL and membership on an exact ledger in ready/%s",
+    (mode) =>
+      Effect.gen(function* () {
+        const { sql, run, owner, database, group, role, administer } = yield* nativeRelay();
+        yield* migrateThrough(vaultMigration);
+        yield* grantRuntime(sql, group);
+        yield* seedReadyMode(sql, mode);
+        expectRefused(run(["serve"], owner), "restricted PostgreSQL serving role");
+        expectRefused(run(["serve"], clusterOwner), "restricted PostgreSQL serving role");
+        yield* sql`GRANT CREATE ON DATABASE ${sql(database)} TO ${sql(group)}`;
         expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
-        yield* sql`REVOKE CREATE ON SCHEMA ${sql(schema)} FROM ${sql(group)}`;
-      }
-      yield* sql`GRANT UPDATE (hash) ON drizzle.__drizzle_migrations TO ${sql(group)}`;
-      expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
-      yield* sql`REVOKE UPDATE (hash) ON drizzle.__drizzle_migrations FROM ${sql(group)}`;
-      yield* sql`REVOKE SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq FROM ${sql(group)}`;
-      expectRefused(run(["serve"]), "required PostgreSQL serving grants");
-      yield* sql`GRANT SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq TO ${sql(group)}`;
-      administer(`CREATE SCHEMA relay_fixture_owned AUTHORIZATION ${role};`);
-      expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
-      administer(`DROP SCHEMA relay_fixture_owned; GRANT ${owner} TO ${role} WITH INHERIT FALSE;`);
-      expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
-    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+        yield* sql`REVOKE CREATE ON DATABASE ${sql(database)} FROM ${sql(group)}`;
+        for (const schema of ["public", "drizzle"]) {
+          yield* sql`GRANT CREATE ON SCHEMA ${sql(schema)} TO ${sql(group)}`;
+          expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+          yield* sql`REVOKE CREATE ON SCHEMA ${sql(schema)} FROM ${sql(group)}`;
+        }
+        yield* sql`GRANT UPDATE (hash) ON drizzle.__drizzle_migrations TO ${sql(group)}`;
+        expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+        yield* sql`REVOKE UPDATE (hash) ON drizzle.__drizzle_migrations FROM ${sql(group)}`;
+        yield* sql`REVOKE SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq FROM ${sql(group)}`;
+        expectRefused(run(["serve"]), "required PostgreSQL serving grants");
+        yield* sql`GRANT SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq TO ${sql(group)}`;
+        administer(`CREATE SCHEMA relay_fixture_owned AUTHORIZATION ${role};`);
+        expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+        administer(
+          `DROP SCHEMA relay_fixture_owned; GRANT ${owner} TO ${role} WITH INHERIT FALSE;`,
+        );
+        expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+      }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
   it.live("reports missing ledger grants separately from ledger incompatibility", () =>
@@ -1257,6 +1287,7 @@ if (nativePostgresPort !== undefined) {
         const { sql, run, group, administer } = yield* nativeRelay();
         yield* migrateThrough(vaultMigration);
         yield* grantRuntime(sql, group);
+        yield* seedReadyMode(sql, "disabled");
         for (const grant of [
           "MAINTAIN ON drizzle.__drizzle_migrations",
           "MAINTAIN ON public.ws_vault_state",
@@ -1387,29 +1418,96 @@ if (nativePostgresPort !== undefined) {
       const { sql, run, group } = yield* nativeRelay();
       yield* migrateThrough(vaultMigration);
       yield* grantRuntime(sql, group);
-      expectRefused(run(["serve"]), "Vault is unprovisioned");
+      expectRefused(run(["vault-verify"]), "Vault is unprovisioned");
       yield* sql`UPDATE ws_vault_state SET lifecycle = 'recovery'`;
       expectRefused(run(["serve"]), "Vault is in recovery");
-      yield* sql`
-        INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
-        VALUES (${admin}, decode(repeat('00', 12), 'hex'), decode(repeat('00', 48), 'hex'))
-      `;
-      yield* sql`
-        UPDATE ws_vault_state SET lifecycle = 'ready', authority_mode = 'exception',
-          active_kek_id = ${admin}, kek_generation = 1
-      `;
+      yield* seedReadyMode(sql, "exception");
       expectRefused(run(["serve"]), "A required Vault file is missing, empty or too large.");
       yield* sql`DELETE FROM ws_vault_state`;
       expectRefused(run(["serve"]), "Vault state is missing");
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
-  it.live("the serving login provisions and reaches the listener only with its matching key", () =>
+  it.live("serves after explicit migration and latches Vault absence until restart", () =>
     Effect.gen(function* () {
-      const { sql, directory, liveFile, run, group } = yield* nativeRelay();
+      const { sql, directory, liveFile, run, runInEnvironment, environment, owner, role, group } =
+        yield* nativeRelay();
       yield* migrateThrough(previousVaultMigration);
-      yield* Database.migrate;
+      const before = yield* journal(sql);
+      expectRefused(run(["serve"], owner), "Run the relay migration");
+      expect(yield* journal(sql)).toEqual(before);
+      expect(run(["migrate"], owner).status).toBe(0);
       yield* grantRuntime(sql, group);
+      expectRefused(run(["vault-verify"]), "Vault is unprovisioned");
+
+      const reportListener = NodePath.join(directory, "report-listener.mjs");
+      NodeFS.writeFileSync(
+        reportListener,
+        `
+          import { Server } from "node:net";
+          const listen = Server.prototype.listen;
+          Server.prototype.listen = function (options, callback) {
+            this.on("newListener", (event) => {
+              if (event === "request") process.send(this.address().port);
+            });
+            return listen.call(this, { ...options, port: 0 }, callback);
+          };
+        `,
+      );
+      const origin = "https://vault.example.test";
+      const transport = {
+        WS_CONNECT_TRUSTED_PROXY_IP: "127.0.0.1",
+        WS_CONNECT_VAULT_ALLOWED_ORIGINS: origin,
+      };
+      const { listening } = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const child = NodeChildProcess.fork(relayEntryPoint, ["serve"], {
+            cwd: directory,
+            env: { ...environment(owner), ...transport },
+            execArgv: ["--import", reportListener],
+            silent: true,
+          });
+          let output = "";
+          child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+          child.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+          const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+          const listening = new Promise<number>((resolve, reject) => {
+            child.once("error", reject);
+            child.once("close", () => reject(new Error(output)));
+            child.once("message", (port) => {
+              if (typeof port === "number") resolve(port);
+              else reject(new Error("Missing the relay's loopback listener port"));
+            });
+          });
+          return { child, closed, listening };
+        }),
+        ({ child, closed }) =>
+          Effect.promise(async () => {
+            child.kill();
+            await closed;
+          }),
+      );
+      const port = yield* Effect.promise(() => listening);
+      const request = Effect.fn("VaultNativeFixture.request")(function* (path: string) {
+        const response = yield* HttpClient.get(`http://127.0.0.1:${port}${path}`, {
+          headers: { origin, "x-forwarded-proto": "https", connection: "close" },
+        });
+        return [response.status, yield* response.text, response.headers["cache-control"]];
+      }, Effect.provide(FetchHttpClient.layer));
+      const ordinary = [
+        ["/health", [200, '{"ok":true,"service":"relay"}', "no-store"]],
+        [
+          WS_CONNECT_CAPABILITIES_PATH,
+          [
+            200,
+            '{"teamsV1":true,"teamAccountsV1":true,"teamMemberAddOnlyV1":true,"accountAdminV2":true,"accountDisplayNameV1":true,"auditV1":true}',
+            "no-store",
+          ],
+        ],
+        [WS_CONNECT_VAULT_PATHS.status, [404, "", "no-store"]],
+      ] as const;
+      for (const [path, expected] of ordinary) expect(yield* request(path)).toEqual(expected);
+
       const ring = NodePath.join(directory, "staged", "ring.json");
       const canary = NodePath.join(directory, "staged", "canary.json");
       expect(
@@ -1428,10 +1526,20 @@ if (nativePostgresPort !== undefined) {
         ]).status,
       ).toBe(0);
       expect(run(["vault-verify"]).status).toBe(0);
+      expectRefused(run(["serve"], owner), "restricted PostgreSQL serving role");
       expect(run(["serve"]).output).toContain("Unexpected HTTP listen attempt");
+
+      yield* sql`UPDATE ws_vault_state SET authority_mode = 'exception'`;
+      for (const [path, expected] of ordinary) expect(yield* request(path)).toEqual(expected);
+      expectRefused(run(["serve"], owner), "restricted PostgreSQL serving role");
+      expectRefused(run(["serve"]), "approved Vault TLS proxy");
+      expect(runInEnvironment(["serve"], { ...environment(role), ...transport }).output).toContain(
+        "Unexpected HTTP listen attempt",
+      );
 
       NodeFS.renameSync(liveFile, NodePath.join(directory, "live", "parked.json"));
       expectRefused(run(["serve"]), "required Vault file is missing");
+      yield* sql`UPDATE ws_vault_state SET authority_mode = 'disabled'`;
       NodeFS.copyFileSync(canary, liveFile);
       expectRefused(run(["serve"]), "not a supported canonical keyring");
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
@@ -1445,7 +1553,7 @@ if (nativePostgresPort !== undefined) {
       yield* sql`
         UPDATE drizzle.__drizzle_migrations SET id = id + 2 WHERE name = ${vaultMigration}
       `;
-      expectRefused(run(["serve"]), "Vault is unprovisioned");
+      expect(run(["serve"]).output).toContain("Unexpected HTTP listen attempt");
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 

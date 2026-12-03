@@ -281,6 +281,8 @@ describe("first Vault key", () => {
         _tag: "Failure",
         failure: { message: expect.stringContaining("Vault is unprovisioned") },
       });
+      const serve = VaultKeyring.verify(fixture.live, undefined, "serve");
+      expect((yield* serve).witness).toBeUndefined();
 
       yield* sql`
         CREATE FUNCTION refuse_vault_audit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -299,6 +301,10 @@ describe("first Vault key", () => {
         { count: 0 },
       ]);
       expect(NodeFS.existsSync(fixture.live)).toBe(true);
+      expect(yield* Effect.result(serve)).toMatchObject({
+        _tag: "Failure",
+        failure: { message: expect.stringContaining("Resume the interrupted Vault activation") },
+      });
       const installed = NodeFS.readFileSync(fixture.live);
       const staged = NodeFS.readFileSync(fixture.ring);
       try {
@@ -352,7 +358,7 @@ describe("first Vault key", () => {
         activate.pipe(Effect.andThen(Effect.fail("reply lost"))),
       );
       expect(lostReply).toMatchObject({ _tag: "Failure", failure: "reply lost" });
-      expect(yield* ready).toEqual(prepared);
+      expect((yield* ready).status).toEqual(prepared);
       expect(yield* activate).toEqual(prepared);
       expect(yield* sql`SELECT action, operator_label FROM ws_vault_audit_events`).toEqual([
         { action: "key_activate", operator_label: "fixture-operator" },
@@ -377,12 +383,119 @@ describe("first Vault key", () => {
       `;
       expect((yield* Effect.result(ready))._tag).toBe("Failure");
       yield* sql`DELETE FROM ws_vault_kek_canaries WHERE kek_id = ${extra}`;
-      expect(yield* ready).toEqual(prepared);
+      expect((yield* ready).status).toEqual(prepared);
 
       NodeFS.renameSync(fixture.live, NodePath.join(fixture.root, "live", "parked.json"));
       expect((yield* Effect.result(ready))._tag).toBe("Failure");
       expect((yield* Effect.result(activate))._tag).toBe("Failure");
       expect(NodeFS.existsSync(fixture.live)).toBe(false);
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
+  it.effect.each(["state SELECT", "public USAGE"] as const)(
+    "reports missing serving grants for %s",
+    (missing) =>
+      Effect.gen(function* () {
+        yield* Database.migrate;
+        const { $client: sql } = yield* RelayDb.RelayDb;
+        yield* sql`CREATE ROLE partial_runtime`;
+        yield* sql`GRANT USAGE ON SCHEMA drizzle TO partial_runtime`;
+        yield* sql`GRANT SELECT ON drizzle.__drizzle_migrations TO partial_runtime`;
+        if (missing === "public USAGE") {
+          yield* sql`REVOKE USAGE ON SCHEMA public FROM PUBLIC`;
+          yield* sql`GRANT SELECT, UPDATE ON ws_vault_state TO partial_runtime`;
+        }
+        const preflight = sql.withTransaction(
+          sql`SET LOCAL ROLE partial_runtime`.pipe(
+            Effect.andThen(VaultKeyring.verify(undefined, undefined, "serve")),
+          ),
+        );
+        expect(yield* Effect.result(preflight)).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            message: "The WS Connect role is missing required PostgreSQL serving grants.",
+          },
+        });
+      }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
+  it.effect("refuses an unprovisioned Vault with invalid state or key path", () =>
+    Effect.gen(function* () {
+      yield* Database.migrate;
+      const fixture = yield* fixturePaths();
+      const { $client: sql } = yield* RelayDb.RelayDb;
+      const serve = VaultKeyring.verify(undefined, undefined, "serve");
+      const expectRefusal = (message: string) => ({
+        _tag: "Failure",
+        failure: { message: expect.stringContaining(message) },
+      });
+      for (const liveFile of ["relative-key.json", NodePath.join(fixture.live, "key.json")]) {
+        expect(
+          yield* Effect.result(VaultKeyring.verify(liveFile, undefined, "serve")),
+        ).toMatchObject(expectRefusal("private, owned 0700 directory"));
+      }
+      expect(
+        yield* Effect.result(VaultKeyring.verify(fixture.live, fixture.live, "serve")),
+      ).toMatchObject(expectRefusal("at separate paths"));
+      NodeFS.mkdirSync(fixture.live, { mode: 0o700 });
+      expect(
+        yield* Effect.result(VaultKeyring.verify(fixture.live, undefined, "serve")),
+      ).toMatchObject(expectRefusal("owned regular file"));
+      NodeFS.rmdirSync(fixture.live);
+      const liveDirectory = NodePath.dirname(fixture.live);
+      NodeFS.chmodSync(liveDirectory, 0o000);
+      try {
+        expect(
+          yield* Effect.result(VaultKeyring.verify(fixture.live, undefined, "serve")),
+        ).toMatchObject(expectRefusal("private, owned 0700 directory"));
+      } finally {
+        NodeFS.chmodSync(liveDirectory, 0o700);
+      }
+      NodeFS.symlinkSync(fixture.ring, fixture.live);
+      expect(
+        yield* Effect.result(VaultKeyring.verify(fixture.live, undefined, "serve")),
+      ).toMatchObject(expectRefusal("owned regular file"));
+
+      yield* sql`
+        INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+        VALUES ('00000000-0000-4000-8000-000000000001', decode(repeat('00', 12), 'hex'),
+          decode(repeat('00', 48), 'hex'))
+      `;
+      expect(yield* Effect.result(serve)).toMatchObject(expectRefusal("state is inconsistent"));
+      yield* sql`DELETE FROM ws_vault_kek_canaries`;
+      yield* sql`ALTER TABLE ws_vault_state DROP CONSTRAINT ws_vault_state_unprovisioned`;
+      yield* sql`UPDATE ws_vault_state SET authority_mode = 'exception'`;
+      expect(yield* Effect.result(serve)).toMatchObject(expectRefusal("state is inconsistent"));
+      yield* sql`ALTER TABLE ws_vault_state
+        DROP CONSTRAINT ws_vault_state_active_generation,
+        DROP CONSTRAINT ws_vault_active_canary_fk`;
+      yield* sql`UPDATE ws_vault_state SET authority_mode = 'disabled', kek_generation = 1`;
+      expect(yield* Effect.result(serve)).toMatchObject(expectRefusal("state is inconsistent"));
+      yield* sql`UPDATE ws_vault_state SET kek_generation = 0,
+        active_kek_id = '00000000-0000-4000-8000-000000000001'`;
+      expect(yield* Effect.result(serve)).toMatchObject(expectRefusal("state is inconsistent"));
+      yield* sql`DELETE FROM ws_vault_state`;
+      expect(yield* Effect.result(serve)).toMatchObject(expectRefusal("Vault state is missing"));
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
+  it.effect("binds the verified exception key to the startup restore incarnation", () =>
+    Effect.gen(function* () {
+      yield* Database.migrate;
+      const fixture = yield* fixturePaths();
+      const paths = { ...fixture, ringFile: fixture.ring, canaryFile: fixture.canary };
+      yield* VaultKeyring.prepare(paths);
+      const activated = yield* VaultKeyring.activate({
+        ...paths,
+        operatorLabel: "fixture-operator",
+      });
+      const { $client: sql } = yield* RelayDb.RelayDb;
+      const incarnation = "00000000-0000-4000-8000-000000000002";
+      yield* sql`UPDATE ws_vault_state
+        SET authority_mode = 'exception', restore_incarnation = ${incarnation}`;
+      const { status, witness } = yield* VaultKeyring.verify(fixture.live, undefined);
+      expect(status).toEqual(activated);
+      expect(witness?.expectedIncarnation).toBe(incarnation);
     }).pipe(Effect.provide(layerTestDatabase)),
   );
 

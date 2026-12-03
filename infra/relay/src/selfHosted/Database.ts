@@ -84,7 +84,7 @@ const migrationRequired = new DatabasePreflightError({
 const servingRoleError = new DatabasePreflightError({
   message: "Use a restricted PostgreSQL serving role for WS Connect.",
 });
-const servingGrantsError = new DatabasePreflightError({
+export const servingGrantsError = new DatabasePreflightError({
   message: "The WS Connect role is missing required PostgreSQL serving grants.",
 });
 const migrationOwnershipError = new DatabasePreflightError({
@@ -394,7 +394,7 @@ export const assertQuarantineDatabase = Effect.fn("wsConnect.database.assertQuar
   },
 );
 
-const assertServingRole = Effect.fn("wsConnect.database.assertServingRole")(function* () {
+export const assertServingRole = Effect.fn("wsConnect.database.assertServingRole")(function* () {
   const { $client: sql } = yield* RelayDb.RelayDb;
   const [role] = yield* sql<{ restricted: boolean; has_grants: boolean }>`
     WITH reachable_roles AS (
