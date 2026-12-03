@@ -67,9 +67,15 @@ export type RecoveryDisk = {
   readonly v2Previous?: ObservedEntry;
   readonly fenceStage?: ObservedEntry;
   readonly operation?: boolean;
+  readonly operationProof?: "changed" | "unbound_nonempty";
+  readonly candidateProof?: "changed" | "unbound_nonempty";
+  readonly namespace?: "obsolete" | "stray" | "unexpected_members" | "unsafe";
+  readonly marker?: "invalid";
+  readonly restoreJournal?: "present";
+  readonly times?: "mismatch";
+  readonly retirement?: "pending" | "complete";
   readonly keyTemp?: "owned" | "foreign";
   readonly markerTemp?: "owned" | "foreign";
-  readonly blocker?: RecoveryRefusal;
 };
 
 type EntryName =
@@ -142,13 +148,24 @@ export function decideSecretStoreRecovery(
   phase: RecoveryPhase,
   disk: RecoveryDisk,
 ): RecoveryAction {
-  if (disk.blocker !== undefined) return { refuse: disk.blocker };
   const entryKind = (name: EntryName) => disk[name]?.kind ?? "absent";
   const present = (name: EntryName) => entryKind(name) !== "absent";
   const settled = phase === "legacy" || phase === "absent" || phase === "v2";
   const legacyPhase = phase === "legacy" || phase === "absent";
   const committed = phase.endsWith("_commit") || phase.endsWith("_cleanup");
+  if (disk.restoreJournal === "present") return { refuse: "restore_journal" };
+  if (disk.marker === "invalid") return { refuse: "invalid_journal" };
+  if (disk.namespace !== undefined || disk.fenceStage?.kind === "other") {
+    return { refuse: "unexpected_artifact" };
+  }
   if (disk.markerTemp === "foreign") return { refuse: "unexpected_marker_temp" };
+  if (disk.operationProof === "changed" || disk.candidateProof === "changed") {
+    return { refuse: "identity_mismatch" };
+  }
+  if (disk.operationProof === "unbound_nonempty" || disk.candidateProof === "unbound_nonempty") {
+    return { refuse: "proof_missing" };
+  }
+  if (disk.times === "mismatch") return { refuse: "manifest_mismatch" };
   if (disk.keyTemp !== undefined && (!legacyPhase || disk.keyTemp === "foreign")) {
     return { refuse: "unexpected_key_temp" };
   }
@@ -189,8 +206,27 @@ export function decideSecretStoreRecovery(
     }
   }
   const hasPrivateEntries = entryNames.slice(2).some(present);
+  if (phase.endsWith("_commit") && !disk.operation) return { refuse: "missing_image" };
   if ((settled && disk.operation) || (hasPrivateEntries && !disk.operation)) {
     return { refuse: "unexpected_layout" };
+  }
+  const retiring =
+    phase === "v2_cleanup"
+      ? "v1Previous"
+      : phase === "legacy_cleanup"
+        ? "v2Previous"
+        : phase === "upgrade_prepare"
+          ? "v2Next"
+          : phase === "downgrade_prepare"
+            ? "v1Next"
+            : undefined;
+  if (
+    retiring !== undefined &&
+    !present(retiring) &&
+    (phase.endsWith("_cleanup") || disk.retirement === "pending") &&
+    disk.retirement !== "complete"
+  ) {
+    return { refuse: "missing_image" };
   }
   if (matched === undefined) {
     const missingImage = table[phase].some(([shape]) =>

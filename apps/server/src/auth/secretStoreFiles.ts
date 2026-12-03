@@ -368,27 +368,29 @@ function syncStoreDescriptor(
   fault(`${boundary}:after-sync`);
 }
 
-export function openSecretStoreHome(
+export function openSecretStoreBase(
   baseDir: string,
   stateDir: string,
   platform = HostProcess.Platform.defaultValue(),
   architecture = HostProcess.Architecture.defaultValue(),
-  createStateIfMissing = false,
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
   if (
     !NodePath.isAbsolute(baseDir) ||
     NodePath.normalize(baseDir) !== baseDir ||
-    stateDir !== NodePath.join(baseDir, "userdata") ||
-    NodeFS.realpathSync.native(baseDir) !== baseDir
+    stateDir !== NodePath.join(baseDir, "userdata")
   ) {
+    throw new SecretStoreDiskError({ reason: "unsafe_home" });
+  }
+  const stat = NodeFS.lstatSync(baseDir, { bigint: true, throwIfNoEntry: false });
+  if (stat === undefined) return undefined;
+  if (!stat.isDirectory() || NodeFS.realpathSync.native(baseDir) !== baseDir) {
     throw new SecretStoreDiskError({ reason: "unsafe_home" });
   }
   const scope = new DisposableStack();
   try {
     const { native } = scope.use(openSkillTreeNative(platform, architecture));
-    const stat = NodeFS.lstatSync(baseDir, { bigint: true });
     const base = scope.use(
       new StoreDirectory(
         native,
@@ -401,17 +403,33 @@ export function openSecretStoreHome(
     if (!native.isLocalStoreVolume(base.fd)) {
       throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
     }
-    const state = scope.use(base.directory("userdata", "trusted", createStateIfMissing));
-    if (state === undefined) throw new SecretStoreDiskError({ reason: "unsafe_home" });
-    if (!native.isLocalStoreVolume(state.fd)) {
-      throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
-    }
-    if (createStateIfMissing) base.sync("state-parent", () => {});
     const lifetime = scope.move();
-    return { base, state, [Symbol.dispose]: () => lifetime.dispose() };
+    return { base, [Symbol.dispose]: () => lifetime.dispose() };
   } finally {
     scope.dispose();
   }
+}
+
+export function openSecretStoreHome(
+  baseDir: string,
+  stateDir: string,
+  platform?: NodeJS.Platform,
+  architecture?: NodeJS.Architecture,
+  createStateIfMissing = false,
+  signal?: AbortSignal,
+) {
+  using scope = new DisposableStack();
+  const home = scope.use(openSecretStoreBase(baseDir, stateDir, platform, architecture, signal));
+  if (home === undefined) throw new SecretStoreDiskError({ reason: "unsafe_home" });
+  const { base } = home;
+  const state = scope.use(base.directory("userdata", "trusted", createStateIfMissing));
+  if (state === undefined) throw new SecretStoreDiskError({ reason: "unsafe_home" });
+  if (!base.native.isLocalStoreVolume(state.fd)) {
+    throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
+  }
+  if (createStateIfMissing) base.sync("state-parent", () => {});
+  const lifetime = scope.move();
+  return { base, state, [Symbol.dispose]: () => lifetime.dispose() };
 }
 
 export type OpenSecretStoreHome = ReturnType<typeof openSecretStoreHome>;

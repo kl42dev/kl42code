@@ -45,7 +45,7 @@ function readKey(file: StoreFile): LocalKey {
 }
 
 export function observeLocalKey(
-  home: OpenSecretStoreHome,
+  home: Pick<OpenSecretStoreHome, "base">,
   expectedId?: string,
   expectedFile?: SecretStoreFileIdentity,
 ) {

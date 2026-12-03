@@ -80,6 +80,18 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
   ],
   ["U3 candidate synced and intent published", "upgrade_commit", committedUpgrade, "publish-v2"],
   ["U4 verified V2 published", "upgrade_commit", publishedUpgrade, "park-v1"],
+  [
+    "U4 lost operation directory",
+    "upgrade_commit",
+    { ...publishedUpgrade, operation: false },
+    { refuse: "missing_image" },
+  ],
+  [
+    "Down 3 lost operation directory",
+    "downgrade_commit",
+    { ...parkedFence, operation: false },
+    { refuse: "missing_image" },
+  ],
   ["U5 parked source and no fence", "upgrade_commit", parkedUpgrade, "stage-fence"],
   [
     "U6 empty or partial owned fence stage",
@@ -96,6 +108,12 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
   ["U6 exact published fence", "upgrade_commit", fencedUpgrade, "commit-v2"],
   ["U7 stable with original pending", "v2_cleanup", fencedUpgrade, "retire-v1"],
   [
+    "U7 park disappeared before retirement",
+    "v2_cleanup",
+    { ...sealed, operation: true },
+    { refuse: "missing_image" },
+  ],
+  [
     "U7 cleanup requires live digest",
     "v2_cleanup",
     { ...fencedUpgrade, sealed: { ...directory, digest: "mismatch" } },
@@ -110,10 +128,15 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
   [
     "U8 park removed before operation directory",
     "v2_cleanup",
-    { ...sealed, operation: true },
+    { ...sealed, operation: true, retirement: "complete" },
     "finish-v2-cleanup",
   ],
-  ["U8 operation already removed", "v2_cleanup", sealed, "finish-v2-cleanup"],
+  [
+    "U8 operation already removed",
+    "v2_cleanup",
+    { ...sealed, retirement: "complete" },
+    "finish-v2-cleanup",
+  ],
   ["U8 clean V2", "v2", sealed, "v2"],
   [
     "Ux old writer alongside park",
@@ -154,7 +177,7 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
   [
     "Ux unknown name in operation",
     "upgrade_commit",
-    { ...fencedUpgrade, blocker: "unexpected_artifact" },
+    { ...fencedUpgrade, namespace: "unexpected_members" },
     { refuse: "unexpected_artifact" },
   ],
   [
@@ -222,16 +245,21 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
   [
     "Down 6 sealed park removed",
     "legacy_cleanup",
-    { ...legacy, key, fenceStage: fence, operation: true },
+    { ...legacy, key, fenceStage: fence, operation: true, retirement: "complete" },
     "remove-parked-fence",
   ],
   [
     "Down 6 operation directory empty",
     "legacy_cleanup",
-    { ...legacy, key, operation: true },
+    { ...legacy, key, operation: true, retirement: "complete" },
     "finish-legacy-cleanup",
   ],
-  ["Down 6 operation gone", "legacy_cleanup", { ...legacy, key }, "finish-legacy-cleanup"],
+  [
+    "Down 6 operation gone",
+    "legacy_cleanup",
+    { ...legacy, key, retirement: "complete" },
+    "finish-legacy-cleanup",
+  ],
   ["Down 6 clean legacy", "legacy", { ...legacy, key }, "legacy"],
   [
     "Down conflict legacy already exists beside candidate",
@@ -296,8 +324,27 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
   [
     "restore journal takes precedence",
     "upgrade_commit",
-    { ...committedUpgrade, blocker: "restore_journal" },
+    { ...committedUpgrade, restoreJournal: "present" },
     { refuse: "restore_journal" },
+  ],
+  ["malformed published marker", "absent", { marker: "invalid" }, { refuse: "invalid_journal" }],
+  [
+    "U4 operation identity changed",
+    "upgrade_commit",
+    { ...publishedUpgrade, operationProof: "changed" },
+    { refuse: "identity_mismatch" },
+  ],
+  [
+    "U2 unbound candidate contains bytes",
+    "upgrade_prepare",
+    { ...committedUpgrade, candidateProof: "unbound_nonempty" },
+    { refuse: "proof_missing" },
+  ],
+  [
+    "U3 matched manifests with different times",
+    "upgrade_commit",
+    { ...committedUpgrade, times: "mismatch" },
+    { refuse: "manifest_mismatch" },
   ],
 ];
 

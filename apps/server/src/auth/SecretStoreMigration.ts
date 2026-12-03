@@ -29,6 +29,7 @@ import {
 } from "./SecretStoreFormat.ts";
 import {
   openSecretStoreHome,
+  openSecretStoreBase,
   sameIdentity,
   isSecretStoreDiskError,
   type OpenSecretStoreHome,
@@ -61,6 +62,7 @@ import {
   type ObservedEntry,
   type RecoveryAction,
   type RecoveryDisk,
+  type RecoveryPhase,
   type RecoveryRefusal,
 } from "./secretStoreRecovery.ts";
 import {
@@ -150,6 +152,20 @@ function readJournal(parent: StoreDirectory, name: string, scope: DisposableStac
   const file = scope.use(parent.file(name, stat));
   const bytes = file.readBounded(MAX_LAYOUT_MARKER_BYTES);
   return { file, bytes, journal: decodeSecretStoreJournal(bytes) };
+}
+
+function observeStoreEntry<A>(read: () => A) {
+  try {
+    return { entry: read(), invalid: false };
+  } catch (cause) {
+    if (
+      isSecretStoreDiskError(cause) &&
+      (cause.reason === "unsafe_image" || cause.reason === "unexpected_artifact")
+    ) {
+      return { entry: undefined, invalid: true };
+    }
+    throw cause;
+  }
 }
 
 function publishJournal(
@@ -507,44 +523,80 @@ async function canDiscardMarkerTemp(
   return false;
 }
 
-async function observe(home: OpenSecretStoreHome, scope: DisposableStack) {
+type Observed = {
+  readonly phase: RecoveryPhase | "unavailable";
+  readonly action: RecoveryAction;
+  readonly key?: ReturnType<typeof observeLocalKey> | undefined;
+  readonly keyId?: string | undefined;
+  readonly recordTemp?: "owned" | undefined;
+  readonly journal?: SecretStoreJournal | undefined;
+  readonly marker?: StoreFile | undefined;
+  readonly next?: StoreFile | undefined;
+  readonly root?: StoreDirectory | undefined;
+  readonly operation?: StoreDirectory | undefined;
+  readonly fence?: StoreFile | undefined;
+  readonly fenceStage?: StoreFile | undefined;
+  readonly legacy?: StoreDirectory | undefined;
+  readonly sealed?: StoreDirectory | undefined;
+  readonly v1Next?: StoreDirectory | undefined;
+  readonly v2Next?: StoreDirectory | undefined;
+  readonly v1Previous?: StoreDirectory | undefined;
+  readonly v2Previous?: StoreDirectory | undefined;
+};
+
+async function observe(home: OpenSecretStoreHome, scope: DisposableStack): Promise<Observed> {
   const { state } = home;
-  const blocked = (reason: RecoveryRefusal) => new SecretStoreTransitionError(reason);
-  if (state.statAt(RESTORE_JOURNAL_FILENAME) !== null) throw blocked("restore_journal");
-  if (state.statAt(SECRET_STORE_TRANSITION_DIR) !== null) throw blocked("unexpected_artifact");
-  const marker = readJournal(state, SECRET_STORE_LAYOUT_FILENAME, scope);
-  if (marker?.journal === null) throw blocked("invalid_journal");
-  const journal = marker?.journal;
+  if (state.statAt(RESTORE_JOURNAL_FILENAME) !== null) {
+    return {
+      phase: "unavailable",
+      action: decideSecretStoreRecovery("absent", { restoreJournal: "present" }),
+    };
+  }
+  const { entry: marker, invalid: markerInvalid } = observeStoreEntry(() =>
+    readJournal(state, SECRET_STORE_LAYOUT_FILENAME, scope),
+  );
+  if (markerInvalid || marker?.journal === null) {
+    return {
+      phase: "unavailable",
+      action: decideSecretStoreRecovery("absent", { marker: "invalid" }),
+    };
+  }
+  const journal = marker?.journal ?? undefined;
   const phase = recoveryPhase(journal);
-  const next = readJournal(state, SECRET_STORE_LAYOUT_NEXT_FILENAME, scope);
+  const { entry: next, invalid: nextInvalid } = observeStoreEntry(() =>
+    readJournal(state, SECRET_STORE_LAYOUT_NEXT_FILENAME, scope),
+  );
   const keyId = journal !== undefined && "keyId" in journal ? journal.keyId : undefined;
   const keyFile = journal !== undefined && "keyFile" in journal ? journal.keyFile : undefined;
   const key = scope.use(observeLocalKey(home, keyId, keyFile));
-  const root = scope.use(state.directory(SECRET_STORE_PLAN_TRANSITION_DIR));
   const operationId = operationIdOf(journal);
-  if (root !== undefined && root.names().some((name) => name !== operationId)) {
-    throw blocked("unexpected_artifact");
-  }
-  const operation =
+  const { entry: root, invalid: rootInvalid } = observeStoreEntry(() =>
+    scope.use(state.directory(SECRET_STORE_PLAN_TRANSITION_DIR)),
+  );
+  const { entry: operation, invalid: operationInvalid } = observeStoreEntry(() =>
     root === undefined || operationId === undefined
       ? undefined
-      : scope.use(root.directory(operationId));
+      : scope.use(root.directory(operationId)),
+  );
   const operationProof =
     journal !== undefined && "operationDir" in journal ? journal.operationDir : undefined;
-  if (operation !== undefined) {
-    if (operationProof !== undefined && !sameIdentity(operation.identity, operationProof)) {
-      throw blocked("identity_mismatch");
-    }
-    const names = operation.names();
-    if (
-      names.some(
-        (name) => ![V1_NEXT, V2_NEXT, V1_PREVIOUS, V2_PREVIOUS, FENCE_STAGE].includes(name),
-      )
-    ) {
-      throw blocked("unexpected_artifact");
-    }
-    if (operationProof === undefined && names.length !== 0) throw blocked("proof_missing");
-  }
+  const operationNames = operation?.names() ?? [];
+  const namespace =
+    state.statAt(SECRET_STORE_TRANSITION_DIR) !== null
+      ? "obsolete"
+      : rootInvalid || operationInvalid
+        ? "unsafe"
+        : root === undefined
+          ? undefined
+          : operationId === undefined
+            ? "stray"
+            : root.names().some((name) => name !== operationId) ||
+                operationNames.some(
+                  (name) =>
+                    ![V1_NEXT, V2_NEXT, V1_PREVIOUS, V2_PREVIOUS, FENCE_STAGE].includes(name),
+                )
+              ? "unexpected_members"
+              : undefined;
   const fence = observeFence(state, LEGACY_SECRETS_DIRNAME, scope, false);
   const legacy = observeDirectory(state, LEGACY_SECRETS_DIRNAME, scope, true);
   const sealed = observeDirectory(state, V2_SECRETS_DIRNAME, scope);
@@ -552,12 +604,13 @@ async function observe(home: OpenSecretStoreHome, scope: DisposableStack) {
   const v1Next = observeDirectory(operation, V1_NEXT, scope);
   const v1Previous = observeDirectory(operation, V1_PREVIOUS, scope, true);
   const v2Previous = observeDirectory(operation, V2_PREVIOUS, scope);
-  const fenceStage =
+  const { entry: fenceStage, invalid: fenceStageInvalid } = observeStoreEntry(() =>
     operation === undefined
       ? undefined
-      : observeFence(operation, FENCE_STAGE, scope, phase === "upgrade_commit");
-  if (operation?.statAt(FENCE_STAGE) && fenceStage === undefined)
-    throw blocked("unexpected_artifact");
+      : observeFence(operation, FENCE_STAGE, scope, phase === "upgrade_commit"),
+  );
+  const retirement =
+    journal !== undefined && "retirement" in journal ? journal.retirement : undefined;
 
   let disk: RecoveryDisk = {
     legacy: fence?.entry ?? legacy.entry,
@@ -568,11 +621,30 @@ async function observe(home: OpenSecretStoreHome, scope: DisposableStack) {
     v2Previous: v2Previous.entry,
     operation: operation !== undefined,
     key: key.entry,
+    ...(namespace === undefined ? {} : { namespace }),
+    ...(operation !== undefined &&
+    operationProof !== undefined &&
+    !sameIdentity(operation.identity, operationProof)
+      ? { operationProof: "changed" as const }
+      : operationProof === undefined && operationNames.length !== 0
+        ? { operationProof: "unbound_nonempty" as const }
+        : {}),
+    ...(retirement === undefined
+      ? {}
+      : {
+          retirement:
+            retirement.digest === retirementEmpty || retirement.nextDigest === retirementEmpty
+              ? ("complete" as const)
+              : ("pending" as const),
+        }),
+    ...(nextInvalid ? { markerTemp: "foreign" as const } : {}),
     ...(key.temp === undefined ? {} : { keyTemp: key.temp }),
-    ...(fenceStage === undefined ? {} : { fenceStage: fenceStage.entry }),
+    ...(fenceStageInvalid || (fenceStage === undefined && operationNames.includes(FENCE_STAGE))
+      ? { fenceStage: { kind: "other" as const } }
+      : fenceStage === undefined
+        ? {}
+        : { fenceStage: fenceStage.entry }),
   };
-  if (root !== undefined && operationId === undefined)
-    disk = { ...disk, blocker: "unexpected_artifact" };
   if (
     journal !== undefined &&
     "sourceDir" in journal &&
@@ -582,7 +654,6 @@ async function observe(home: OpenSecretStoreHome, scope: DisposableStack) {
     const upgrade = phase === "upgrade_commit" || phase === "v2_cleanup";
     const cleanup = "cleanupOperationId" in journal;
     const digest = cleanup ? journal.cleanupManifestDigest : journal.manifestDigest;
-    const retirement = cleanup ? journal.retirement : undefined;
     const clearIdentity = upgrade ? journal.sourceDir : journal.candidateDir;
     const sealedIdentity = upgrade ? journal.candidateDir : journal.sourceDir;
     const checkedLegacy = await verifyImage(legacy, clearIdentity, digest);
@@ -633,27 +704,30 @@ async function observe(home: OpenSecretStoreHome, scope: DisposableStack) {
       manifestDigest(clear) === digest &&
       manifestDigest(encrypted) === digest
     ) {
-      disk = { ...disk, blocker: "manifest_mismatch" };
-    }
-    if (
-      cleanup &&
-      (upgrade ? v1Previous.directory : v2Previous.directory) === undefined &&
-      (retirement === undefined ||
-        (retirement.digest !== retirementEmpty && retirement.nextDigest !== retirementEmpty))
-    ) {
-      disk = { ...disk, blocker: "missing_image" };
+      disk = { ...disk, times: "mismatch" };
     }
   } else if (journal !== undefined && "operationId" in journal && !("sourceDir" in journal)) {
-    const candidate = phase === "upgrade_prepare" ? v2Next : v1Next;
+    const candidateName = phase === "upgrade_prepare" ? "v2Next" : "v1Next";
+    const candidate = candidateName === "v2Next" ? v2Next : v1Next;
     if (candidate.directory !== undefined) {
       if (journal.candidateDir === undefined && candidate.directory.names().length !== 0) {
-        disk = { ...disk, blocker: "proof_missing" };
+        disk = { ...disk, candidateProof: "unbound_nonempty" };
       }
       if (
         journal.candidateDir !== undefined &&
         !sameIdentity(candidate.directory.identity, journal.candidateDir)
       ) {
-        disk = { ...disk, blocker: "identity_mismatch" };
+        disk = { ...disk, candidateProof: "changed" };
+      }
+      if (journal.candidateDir !== undefined && retirement !== undefined) {
+        const checked = await verifyImage(
+          candidate,
+          journal.candidateDir,
+          retirement.digest,
+          undefined,
+          retirement,
+        );
+        disk = { ...disk, [candidateName]: checked.entry };
       }
     }
   }
@@ -689,19 +763,24 @@ async function observe(home: OpenSecretStoreHome, scope: DisposableStack) {
       state.stat.uid,
       () => true,
     );
-    const owned =
-      metadata &&
-      (await canDiscardMarkerTemp(journal, next.bytes, action, {
-        legacy,
-        sealed,
-        v1Next,
-        v2Next,
-        fence: fence?.file,
-        fenceStage: fenceStage?.file,
-        operation,
-        retiree: action === "retire-v1" ? v1Previous.directory : v2Previous.directory,
-        key: key.key,
-      }));
+    let owned = false;
+    try {
+      owned =
+        metadata &&
+        (await canDiscardMarkerTemp(journal, next.bytes, action, {
+          legacy,
+          sealed,
+          v1Next,
+          v2Next,
+          fence: fence?.file,
+          fenceStage: fenceStage?.file,
+          operation,
+          retiree: action === "retire-v1" ? v1Previous.directory : v2Previous.directory,
+          key: key.key,
+        }));
+    } catch (cause) {
+      if (!isSecretStoreFormatError(cause)) throw cause;
+    }
     action = decideSecretStoreRecovery(phase, { ...disk, markerTemp: owned ? "owned" : "foreign" });
   }
   return {
@@ -727,11 +806,25 @@ async function observe(home: OpenSecretStoreHome, scope: DisposableStack) {
 }
 
 export async function statusSecretStore(paths: MigrationPaths) {
-  if (resolveStateDirectory(paths.stateDir).status === "absent") {
-    const action = decideSecretStoreRecovery("absent", {});
-    return { phase: "absent", action };
-  }
   try {
+    if (resolveStateDirectory(paths.stateDir).status === "absent") {
+      using base = openSecretStoreBase(
+        paths.baseDir,
+        paths.stateDir,
+        paths.platform,
+        paths.architecture,
+        paths.signal,
+      );
+      using local = base === undefined ? undefined : observeLocalKey(base);
+      const disk: RecoveryDisk =
+        local === undefined
+          ? {}
+          : {
+              key: local.entry,
+              ...(local.temp === undefined ? {} : { keyTemp: local.temp }),
+            };
+      return { phase: "absent", action: decideSecretStoreRecovery("absent", disk) };
+    }
     using home = withHome(paths);
     using scope = new DisposableStack();
     const { phase, action, keyId, journal, recordTemp } = await observe(home, scope);
@@ -867,7 +960,6 @@ async function retireDirectory(
   removeEmpty(directory, name, operation, "retirement-park", fault);
 }
 
-type Observed = Awaited<ReturnType<typeof observe>>;
 type Transition = "upgrade" | "downgrade";
 
 async function beginTransition(
@@ -880,7 +972,7 @@ async function beginTransition(
   const { state } = home;
   using scope = new DisposableStack();
   const upgrading = direction === "upgrade";
-  const key = observed.key.key ?? scope.use(createLocalKey(home, fault));
+  const key = observed.key?.key ?? scope.use(createLocalKey(home, fault));
   const source = upgrading
     ? (observed.legacy ?? scope.use(state.directory(LEGACY_SECRETS_DIRNAME, "trusted", true))!)
     : observed.sealed!;
@@ -981,12 +1073,12 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
   const { action, journal, operation, marker } = observed;
   const { state } = home;
   if (typeof action !== "string") throw new SecretStoreTransitionError(action.refuse);
-  if (action === "discard-key-temp") return discardLocalKeyTemp(observed.key, fault);
+  if (action === "discard-key-temp") return discardLocalKeyTemp(observed.key!, fault);
   if (action === "discard-marker-temp") {
     marker?.assertUnchanged();
     return unlink(observed.next!, "marker-temp", fault);
   }
-  const key = observed.key.key;
+  const key = observed.key?.key;
   key?.assertUnchanged();
   // Sync the observed namespace before advancing a rename that may have survived without its syncs.
   for (const directory of [

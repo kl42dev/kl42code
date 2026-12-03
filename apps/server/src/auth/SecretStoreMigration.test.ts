@@ -42,6 +42,61 @@ const alternate = "empty.bin";
 const mtime = 1691051445;
 const interruption = new Error("fixture interruption");
 
+it.effect.each([
+  ["missing operation", "publish-v2:after-rename", "missing_image"],
+  ["unproved commit temp", "upgrade_commit:before-rename", "unexpected_marker_temp"],
+  ["altered retirement remainder", "upgrade_commit:before-rename", "manifest_mismatch"],
+] as const)("status and recovery agree on %s", ([kind, cut, reason]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-observed-refusal-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    expect(yield* run(fixture, "upgrade", cut)).toBe(interruption);
+    const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+    const { operationId } = JSON.parse(NodeFS.readFileSync(marker, "utf8")) as {
+      operationId: string;
+    };
+    const operation = NodePath.join(fixture.stateDir, ".secret-store-transition", operationId);
+    if (kind === "missing operation") {
+      NodeFS.rmdirSync(operation);
+    } else {
+      if (kind === "altered retirement remainder") {
+        NodeFS.unlinkSync(`${marker}.next`);
+        expect(yield* run(fixture, "recover", "retirement-record:after-unlink")).toBe(interruption);
+      }
+      NodeFS.writeFileSync(NodePath.join(operation, "v2.next", record), "changed fixture");
+    }
+    const originalMarker = NodeFS.readFileSync(marker, "utf8");
+    expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
+      action: { refuse: reason },
+    });
+    expect(yield* run(fixture, "recover")).toMatchObject({ reason });
+    expect(NodeFS.readFileSync(marker, "utf8")).toBe(originalMarker);
+  }),
+);
+
+it.effect.each([
+  ["T3S", "discard-key-temp"],
+  ["foreign", { refuse: "unexpected_key_temp" }],
+] as const)("status inspects key scratch on an absent state directory (%s)", ([bytes, action]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-key-without-state-", {
+      createBaseDir: true,
+    });
+    const keys = NodePath.join(fixture.baseDir, "private-keys");
+    NodeFS.mkdirSync(keys, { mode: 0o700 });
+    const scratch = NodePath.join(keys, ".server-secret-store-key.v1.next");
+    NodeFS.writeFileSync(scratch, bytes, { mode: 0o600 });
+    expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
+      phase: "absent",
+      action,
+    });
+    expect(NodeFS.existsSync(fixture.stateDir)).toBe(false);
+    expect(NodeFS.readFileSync(scratch, "utf8")).toBe(bytes);
+  }),
+);
+
 function seed(fixture: IsolatedHomeFixture) {
   const legacy = NodePath.join(fixture.stateDir, "secrets");
   NodeFS.mkdirSync(legacy, { mode: 0o700 });
