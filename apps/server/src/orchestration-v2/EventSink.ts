@@ -751,6 +751,7 @@ export interface EventSinkV2Shape {
     readonly commandType: string;
     readonly acceptedAt: DateTime.Utc;
     readonly event: UnsequencedProjectEvent;
+    readonly retireProjectSkills?: Effect.Effect<void, unknown>;
   }) => Effect.Effect<
     { readonly receipt: CommandReceiptStore.ProjectCommandReceiptV2; readonly committed: boolean },
     EventSinkV2Error
@@ -1097,6 +1098,7 @@ const layerBase: Layer.Layer<
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
       threadPolicyOwners?: () => ReadonlySet<ThreadId> | undefined,
+      durable?: boolean,
     ) =>
       Effect.uninterruptibleMask((restore) => {
         let holdsLane = false;
@@ -1112,7 +1114,9 @@ const layerBase: Layer.Layer<
         // Cancellation may roll back the transaction's work. Once it commits,
         // every subscriber must hear about it before this writer can exit.
         // Otherwise a failed child run can leave its parent's task running.
-        return sql.withTransaction(Effect.tap(restore(transaction), () => takeLane)).pipe(
+        const transact =
+          durable === true ? NodeSqliteClient.withDurableTransaction(sql) : sql.withTransaction;
+        return transact(Effect.tap(restore(transaction), () => takeLane)).pipe(
           Effect.tap(publish),
           Effect.ensuring(
             Effect.suspend(() => {
@@ -3197,6 +3201,14 @@ const layerBase: Layer.Layer<
 
     const commitProjectCommandEffect = Effect.fn("orchestrationV2.EventSink.commitProjectCommand")(
       function* (input: Parameters<EventSinkV2Shape["commitProjectCommand"]>[0]) {
+        const retirement =
+          input.event.type === "project.deleted" ? input.retireProjectSkills : undefined;
+        if (
+          retirement !== undefined &&
+          ((yield* CurrentProviderBatch) !== undefined || (yield* currentTransaction) !== undefined)
+        ) {
+          return yield* Effect.fail("Project retirement requires its own EventSink transaction.");
+        }
         const result = yield* commitThenPublish(
           [],
           Effect.gen(function* () {
@@ -3214,6 +3226,7 @@ const layerBase: Layer.Layer<
             }
             const event = yield* eventStore.appendProjectEvent(input.event);
             yield* projectStore.apply(event);
+            if (retirement !== undefined) yield* retirement;
             const receipt = { ...reserved, resultSequence: event.sequence };
             yield* commandReceipts.upsert(receipt);
             return { receipt, event };
@@ -3224,6 +3237,8 @@ const layerBase: Layer.Layer<
               : {
                   orchestration: eventStore.publishCommitted([result.event]),
                 },
+          undefined,
+          retirement !== undefined,
         );
         return { receipt: result.receipt, committed: result.event !== undefined };
       },
@@ -3337,6 +3352,7 @@ const layerBase: Layer.Layer<
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => CommitPublication,
       threadPolicyOwners?: ReadonlySet<ThreadId>,
+      durable?: boolean,
     ) =>
       Effect.flatMap(Effect.andThen(requireOwnedTransaction, CurrentProviderBatch), (batch) =>
         batch === undefined
@@ -3345,6 +3361,7 @@ const layerBase: Layer.Layer<
                 transaction,
                 (committed) => publishCommit([publish(committed)]),
                 threadPolicyOwners === undefined ? undefined : () => threadPolicyOwners,
+                durable,
               ),
               threadIds,
             )

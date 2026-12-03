@@ -204,6 +204,7 @@ it.effect("resolves only the requested active project page in creation order", (
 
 const layerProjectServiceDependencies = Layer.mergeAll(
   RuntimeLayer.layerEventSink,
+  RuntimeLayer.layerSkillRetirementStores,
   ProjectStore.layer,
   ProjectionStore.layer,
   IdAllocator.layer,

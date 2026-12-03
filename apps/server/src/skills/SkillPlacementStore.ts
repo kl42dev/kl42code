@@ -417,6 +417,9 @@ export interface SkillPlacementStoreShape {
   readonly deleteCopyPlacementCas: (
     draft: ValidatedCopyPlacementDeleteDraft,
   ) => Effect.Effect<void, SkillPlacementStoreError | SqlError.SqlError>;
+  readonly retireProjectPlacements: (
+    projectId: ProjectId,
+  ) => Effect.Effect<void, SkillPlacementStoreError | SqlError.SqlError>;
   readonly findPlacementById: (
     placementId: SkillPlacementId,
   ) => Effect.Effect<
@@ -879,6 +882,15 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const retireProjectPlacements = Effect.fn("SkillPlacementStore.retireProjectPlacements")(
+    function* (projectId: ProjectId) {
+      if (Option.isNone(yield* Effect.serviceOption(sql.transactionService))) {
+        return yield* storeError("invalid-input", "Project retirement requires a transaction.");
+      }
+      yield* sql`DELETE FROM skill_placements WHERE project_id = ${projectId}`;
+    },
+  );
+
   const hydratePlacements = Effect.fn("SkillPlacementStore.hydratePlacements")(function* (
     placementRows: ReadonlyArray<PlacementRow>,
   ): Effect.fn.Return<
@@ -965,6 +977,7 @@ const make = Effect.gen(function* () {
     updateCopyPlacementCas,
     validateCopyPlacementDeleteDraft,
     deleteCopyPlacementCas,
+    retireProjectPlacements,
     findPlacementById,
     findPlacementByLastOperationId,
     listPlacementsByProject,

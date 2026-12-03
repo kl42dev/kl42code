@@ -245,10 +245,8 @@ import * as SkillMutationSource from "./skills/SkillMutationSource.ts";
 import * as SkillMutationTarget from "./skills/SkillMutationTarget.ts";
 import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
 import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
-import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
 import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
-import * as SkillPlacementStore from "./skills/SkillPlacementStore.ts";
 import * as SkillPlacements from "./skills/SkillPlacements.ts";
 import * as SkillOperationRepair from "./skills/skillOperationRepair.ts";
 import * as SkillSetup from "./skills/skillSetup.ts";
@@ -458,12 +456,11 @@ const layerPlatformServices = DocumentText.layer.pipe(
 const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.layerConfig));
 
 const layerLowerSkillsCore = Layer.mergeAll(
-  SkillOperationJournal.layer,
+  RuntimeLayer.layerSkillRetirementStores,
   SkillOperationReviews.layer,
   SkillMutationWorker.layer,
   SkillMutationTarget.layer,
   GitSkillExcludes.layer,
-  SkillPlacementStore.SkillPlacementStore.layer,
 ).pipe(
   Layer.provide(Layer.mergeAll(ProjectStore.layer, ProjectionStoreV2.layer, TaskFolderStore.layer)),
 );

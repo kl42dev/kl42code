@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  AuthSessionId,
   CommandId,
   type ContextRescueOrder,
   EventId,
@@ -10,13 +11,26 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import {
+  SkillOperationRequestId,
+  SkillOperationTargetIdentity,
+  type SkillOperationId,
+} from "@t3tools/contracts/skillOperations";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
+import * as Tracer from "effect/Tracer";
 
 import * as ServerConfig from "../config.ts";
 import { OrchestrationEffectRequestV2 } from "../orchestration-v2/EffectOutbox.ts";
@@ -30,8 +44,11 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectSettingsOverrideSweep from "../provider/ProjectSettingsOverrideSweep.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as Journal from "../skills/SkillOperationJournal.ts";
+import * as Placements from "../skills/SkillPlacementStore.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
@@ -44,9 +61,12 @@ const layerEventPersistence = EventSink.layer.pipe(
 const layerServices = Layer.mergeAll(
   LegacyV1ThreadImporter.layer.pipe(Layer.provideMerge(layerEventPersistence)),
   ProjectionReplay.layer.pipe(Layer.provide(layerEventPersistence)),
+  OrchestrationEventStore.layer,
   ProjectStore.layer,
   IdAllocator.layer,
   ThreadCommandExecutor.layer,
+  Journal.layer,
+  Placements.SkillPlacementStore.layer,
   Layer.succeed(WorkspacePaths.WorkspacePaths, {
     normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot),
     resolveRelativePathWithinRoot: ({ workspaceRoot, relativePath }) =>
@@ -126,6 +146,403 @@ function nativeThreadCreated(projectId: ProjectId, threadId: ThreadId) {
     payload,
   };
 }
+
+const inverseBytes = new TextEncoder().encode("saved skill");
+const skillReservation = (
+  requestId: string,
+  sessionId: string,
+  undo: Uint8Array | null = null,
+) => ({
+  issuerSessionId: AuthSessionId.make(sessionId),
+  requestId: SkillOperationRequestId.make(requestId),
+  targetIdentity: SkillOperationTargetIdentity.make(`target:${requestId}`),
+  kind: "update" as const,
+  preconditionDigest: "a".repeat(64),
+  plan: {},
+  steps: [{ preimage: "before", postimage: "after", undo }],
+});
+
+const skillAdmission = (
+  projectId: ProjectId | null,
+  root: string,
+): Journal.SkillOperationAdmission => ({
+  projectId,
+  claims: [
+    { logicalRootKey: `project:${root}`, physicalRootKey: `physical:${root}`, leafKey: "skill" },
+  ],
+  checkLive: Effect.succeed(true),
+});
+
+it.effect.each(["pending", "repair-required"] as const)(
+  "refuses project deletion with %s Skills work before deleting children or settings",
+  (status) =>
+    Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const service = yield* ProjectService.make;
+      const serverSettings = yield* ServerSettings.ServerSettingsService;
+      const journal = yield* Journal.SkillOperationJournal;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("project:skills-blocked");
+      const threadId = ThreadId.make("thread:skills-blocked");
+      yield* seedProject(projectId);
+      yield* serverSettings.updateSettings({
+        projectSettingsOverrides: { [projectId]: { defaultAutoPull: true } },
+      });
+      yield* eventSink.write({ events: [nativeThreadCreated(projectId, threadId)] });
+      const reservation = skillReservation("first", "skills-client");
+      const { operation } = yield* journal.reserve(
+        reservation,
+        skillAdmission(projectId, "blocked"),
+      );
+      if (status === "repair-required") yield* journal.finish(operation.opId, status);
+      const commandId = CommandId.make("keep-children-on-refusal");
+      for (const force of [false, true]) {
+        const failure = yield* service.delete({ commandId, projectId, force }).pipe(Effect.flip);
+        assert.equal(failure._tag, "ProjectSkillsRetirementBlockedError");
+        assert.propertyVal(failure, "reason", status);
+        assert.propertyVal(failure, "projectId", projectId);
+        assert.match(
+          failure.message,
+          status === "pending" ? /finish.*retry/i : /repair.*acknowledge.*retry/i,
+        );
+      }
+      assert.isNull((yield* projections.getThreadProjection(threadId)).thread.deletedAt);
+      assert.isTrue(Option.isSome(yield* service.getById(projectId)));
+      assert.isTrue(
+        (yield* serverSettings.getSettings).projectSettingsOverrides[projectId]?.defaultAutoPull,
+      );
+      assert.deepEqual(
+        yield* sql`SELECT 1 FROM orchestration_events WHERE event_type IN ('thread.deleted', 'project.deleted')`,
+        [],
+      );
+      assert.deepEqual(
+        yield* sql`SELECT 1 FROM orchestration_command_receipts WHERE command_id = ${commandId}`,
+        [],
+      );
+      assert.deepEqual(
+        yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ${threadId}`,
+        [],
+      );
+
+      if (status === "pending") yield* journal.finish(operation.opId, "conflict");
+      else yield* journal.retireRepair(operation.opId);
+      assert.isNotNull((yield* service.delete({ commandId, projectId, force: true })).deletedAt);
+      assert.isNotNull((yield* projections.getThreadProjection(threadId)).thread.deletedAt);
+    }).pipe(Effect.provide(layerServices), Effect.provide(layerDatabase)),
+);
+
+it.effect("keeps Skills admission closed while a force-delete awaits a child commit", () =>
+  Effect.gen(function* () {
+    const eventSink = yield* EventSink.EventSinkV2;
+    const journal = yield* Journal.SkillOperationJournal;
+    const projectId = ProjectId.make("fenced-project");
+    const threadId = ThreadId.make("fenced-child");
+    yield* seedProject(projectId);
+    yield* eventSink.write({ events: [nativeThreadCreated(projectId, threadId)] });
+    const childEntered = yield* Deferred.make<void>();
+    const releaseChild = yield* Deferred.make<void>();
+    const service = yield* ProjectService.make.pipe(
+      Effect.provideService(EventSink.EventSinkV2, {
+        ...eventSink,
+        commitCommand: (input) =>
+          Deferred.succeed(childEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseChild)),
+            Effect.andThen(eventSink.commitCommand(input)),
+          ),
+      }),
+    );
+    const deleting = yield* service
+      .delete({ commandId: CommandId.make("force-delete"), projectId, force: true })
+      .pipe(Effect.forkChild);
+    yield* Deferred.await(childEntered);
+    const result = yield* journal
+      .reserve(skillReservation("late", "another-client"), skillAdmission(projectId, "fenced"))
+      .pipe(Effect.result);
+    yield* Deferred.succeed(releaseChild, undefined);
+    assert.equal(result._tag, "Failure");
+    if (result._tag === "Failure") assert.propertyVal(result.failure, "reason", "target-conflict");
+    assert.isNotNull((yield* Fiber.join(deleting)).deletedAt);
+  }).pipe(Effect.provide(layerServices), Effect.provide(layerDatabase)),
+);
+
+const seedOwnedSkill = Effect.fn("ProjectDeletionTest.seedOwnedSkill")(function* (
+  projectId: ProjectId | null,
+  operationId: SkillOperationId,
+  index: number,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const placementId = String(index).repeat(32);
+  const digest = `sha256:${"a".repeat(64)}`;
+  const scope = projectId === null ? "environment" : "project";
+  const checkout = projectId === null ? "environment" : "registered";
+  yield* sql`
+    INSERT INTO skill_placements (placement_id, scope_kind, project_id, checkout_key, root_kind,
+      leaf, leaf_key, mode, package_id, revision_id, component_id, intent, installed_fingerprint,
+      row_version, created_at, updated_at, last_operation_id)
+    VALUES (${placementId}, ${scope}, ${projectId}, ${projectId === null ? null : checkout},
+      '.agents/skills', 'skill', 'skill', 'copy', 'pkg', ${digest}, 'skill', 'active', ${digest},
+      1, 0, 0, ${operationId})
+  `;
+  yield* sql`
+    INSERT INTO skill_realizations (placement_id, checkout_key, alias_kind, checkout_locator_json,
+      owned_root_id, leaf, leaf_key, entry_identity, tree_fingerprint, revision_id, observed_state)
+    VALUES (${placementId}, ${checkout}, 'neutral', '{}', ${`physical:${index}`}, 'skill', 'skill',
+      'dev:1:ino:41', ${digest}, ${digest}, 'present')
+  `;
+});
+
+it.effect(
+  "rolls back project event, receipt, and Skills retirement together and replays without retirement",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const service = yield* ProjectService.make;
+      const projectStore = yield* ProjectStore.ProjectStoreV2;
+      const events = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const journal = yield* Journal.SkillOperationJournal;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("retire-skills");
+      const otherProject = ProjectId.make("keep-skills");
+      const commandId = CommandId.make("delete-skills-project");
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped();
+      const skillFolder = path.join(workspaceRoot, ".agents", "skills", "skill");
+      const skillFile = path.join(skillFolder, "SKILL.md");
+      const linkPath = path.join(path.dirname(skillFolder), "another-skill");
+      const excludes = path.join(workspaceRoot, ".git", "info", "exclude");
+      yield* fs.makeDirectory(skillFolder, { recursive: true });
+      yield* fs.makeDirectory(path.dirname(excludes), { recursive: true });
+      yield* fs.writeFileString(skillFile, "keep the working copy");
+      yield* fs.writeFileString(excludes, "keep the exclude block");
+      yield* fs.symlink(skillFolder, linkPath);
+      yield* service.create({
+        commandId: CommandId.make("register-skills-project"),
+        projectId,
+        title: "Skills",
+        workspaceRoot,
+      });
+      yield* seedProject(otherProject);
+      const operationIds = yield* Effect.forEach([projectId, otherProject, null], (owner, index) =>
+        Effect.gen(function* () {
+          const request = skillReservation(`existing-${index}`, "skills-client", inverseBytes);
+          const { operation } = yield* journal.reserve(
+            request,
+            skillAdmission(owner, String(index)),
+          );
+          yield* journal.markStepDone(operation.opId, 0);
+          yield* journal.finish(operation.opId, "applied");
+          yield* seedOwnedSkill(owner, operation.opId, index + 1);
+          return operation.opId;
+        }),
+      );
+      const [retiredId] = operationIds;
+      const undoRoot = path.join(stateDir, "library", "undo", "v1");
+      const ownership = sql<{
+        placement_id: string;
+      }>`SELECT placement_id FROM skill_placements ORDER BY placement_id`;
+      const realizations = sql<{
+        placement_id: string;
+      }>`SELECT placement_id FROM skill_realizations ORDER BY placement_id`;
+      const projectEvent = sql`SELECT 1 FROM orchestration_events WHERE command_id = ${commandId}`;
+      const commandReceipt = sql`SELECT 1 FROM orchestration_command_receipts WHERE command_id = ${commandId}`;
+      yield* sql`
+      CREATE TRIGGER inject_retirement_debt AFTER UPDATE OF deleted_at ON projection_projects
+      WHEN NEW.deleted_at IS NOT NULL BEGIN
+        INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+          operation_kind, schema_version, precondition_digest, plan_json, reserved_bytes,
+          created_at, project_id, status)
+        VALUES ('ffffffffffffffffffffffffffffffff', 'fixture', 'late', 'target:late',
+          'update', 1, 'fixture', '{}', 0, 0, NEW.project_id, 'pending');
+      END
+    `;
+      const lateRefusal = yield* service.delete({ commandId, projectId }).pipe(Effect.flip);
+      assert.equal(lateRefusal._tag, "ProjectSkillsRetirementBlockedError");
+      assert.propertyVal(lateRefusal, "reason", "pending");
+      assert.deepEqual(yield* projectEvent, []);
+      assert.deepEqual(yield* commandReceipt, []);
+      assert.lengthOf(yield* ownership, 3);
+      assert.sameMembers(yield* fs.readDirectory(undoRoot), operationIds);
+      yield* sql`DROP TRIGGER inject_retirement_debt`;
+      yield* sql`
+      CREATE TRIGGER abort_final_project_receipt BEFORE UPDATE ON orchestration_command_receipts
+      WHEN NEW.command_type = 'project.delete' BEGIN SELECT RAISE(ABORT, 'cut before commit'); END
+    `;
+      const refused = yield* service.delete({ commandId, projectId }).pipe(Effect.flip);
+      assert.equal(refused._tag, "ProjectOperationError");
+      assert.deepEqual(yield* projectEvent, []);
+      assert.deepEqual(yield* commandReceipt, []);
+      assert.isTrue(Option.isSome(yield* service.getById(projectId)));
+      assert.lengthOf(yield* ownership, 3);
+      assert.lengthOf(yield* realizations, 3);
+      assert.sameMembers(yield* fs.readDirectory(undoRoot), operationIds);
+      assert.equal(
+        (yield* journal.findById(retiredId!, { includePaths: false }))?.status,
+        "applied",
+      );
+      assert.deepEqual((yield* journal.readUndo(retiredId!, "filesystem")).preimages, [
+        inverseBytes,
+      ]);
+
+      yield* sql`DROP TRIGGER abort_final_project_receipt`;
+      const deleted = yield* service.delete({ commandId, projectId });
+      const expectedSurvivors = [
+        { placement_id: "2".repeat(32) },
+        { placement_id: "3".repeat(32) },
+      ];
+      assert.isNotNull(deleted.deletedAt);
+      assert.deepEqual(yield* ownership, expectedSurvivors);
+      assert.deepEqual(yield* realizations, expectedSurvivors);
+      assert.sameMembers(yield* fs.readDirectory(undoRoot), operationIds.slice(1));
+      const receipt = yield* journal.findById(retiredId!, { includePaths: false });
+      assert.equal(receipt?.status, "retired");
+      for (const keptId of operationIds.slice(1)) {
+        assert.deepEqual((yield* journal.readUndo(keptId, "filesystem")).preimages, [inverseBytes]);
+      }
+      assert.equal(yield* fs.readFileString(skillFile), "keep the working copy");
+      assert.equal(yield* fs.readLink(linkPath), skillFolder);
+      assert.equal(yield* fs.readFileString(excludes), "keep the exclude block");
+
+      yield* events
+        .readApplicationEvents({
+          afterSequence: 0,
+          throughSequence: yield* events.latestApplicationSequence,
+        })
+        .pipe(
+          Stream.runForEach((event) =>
+            "aggregateKind" in event ? projectStore.apply(event) : Effect.void,
+          ),
+        );
+      assert.deepEqual(yield* service.delete({ commandId, projectId }), deleted);
+      assert.lengthOf(yield* projectEvent, 1);
+      assert.lengthOf(yield* commandReceipt, 1);
+      assert.deepEqual(yield* ownership, expectedSurvivors);
+      assert.deepEqual(yield* realizations, expectedSurvivors);
+      assert.deepEqual(yield* journal.findById(retiredId!, { includePaths: false }), receipt);
+    }).pipe(Effect.provide(layerServices), Effect.provide(layerDatabase)),
+);
+
+it.effect(
+  "leaves retirement durable when archive cleanup is lost and startup reclaims the private bytes",
+  () =>
+    Effect.gen(function* () {
+      const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const projectId = ProjectId.make("lost-cleanup-project");
+      const commandId = CommandId.make("delete-before-cleanup");
+      const request = skillReservation("lost-cleanup", "skills-client", inverseBytes);
+      const undoRoot = path.join(stateDir, "library", "undo", "v1");
+      const cleanupFault = FileSystem.make({
+        ...fs,
+        remove: (target, options) =>
+          path.dirname(target) === undoRoot
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "remove",
+                  pathOrDescriptor: target,
+                }),
+              )
+            : fs.remove(target, options),
+      });
+      const database = SqlitePersistence.layerFromPath(dbPath);
+      const opId = yield* Effect.gen(function* () {
+        const service = yield* ProjectService.make;
+        const journal = yield* Journal.SkillOperationJournal;
+        yield* seedProject(projectId);
+        const { operation } = yield* journal.reserve(
+          request,
+          skillAdmission(projectId, "lost-cleanup"),
+        );
+        yield* journal.markStepDone(operation.opId, 0);
+        yield* journal.finish(operation.opId, "applied");
+        yield* seedOwnedSkill(projectId, operation.opId, 1);
+        assert.isNotNull((yield* service.delete({ commandId, projectId })).deletedAt);
+        return operation.opId;
+      }).pipe(
+        Effect.provide(layerServices),
+        Effect.provide(database),
+        Effect.provideService(FileSystem.FileSystem, cleanupFault),
+      );
+      assert.deepEqual(yield* fs.readFile(path.join(undoRoot, opId, "0.bin")), inverseBytes);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const service = yield* ProjectService.make;
+        const journal = yield* Journal.SkillOperationJournal;
+        assert.isTrue(Option.isNone(yield* service.getById(projectId)));
+        assert.equal(
+          (yield* journal.findByRequest(request.issuerSessionId, request.requestId))?.status,
+          "retired",
+        );
+        assert.deepEqual(yield* sql`SELECT 1 FROM skill_realizations`, []);
+        assert.deepEqual(
+          yield* journal.classifyOnStart(() => Effect.die("Unexpected observation")),
+          [],
+        );
+        assert.deepEqual(yield* fs.readDirectory(undoRoot), []);
+        assert.isNotNull((yield* service.delete({ commandId, projectId })).deletedAt);
+        assert.lengthOf(
+          yield* sql`SELECT 1 FROM orchestration_events WHERE command_id = ${commandId}`,
+          1,
+        );
+      }).pipe(Effect.provide(Layer.fresh(layerServices)), Effect.provide(Layer.fresh(database)));
+    }).pipe(
+      Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "project-retirement-cut-" })),
+      Effect.provide(NodeServices.layer),
+    ),
+);
+
+it.effect("counts indexed retirement probes on an ordinary project deletion", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const service = yield* ProjectService.make;
+    const projectId = ProjectId.make("ordinary-delete");
+    yield* seedProject(projectId);
+    const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+    const controls: Array<string> = [];
+    const tracer = Tracer.make({
+      span(options) {
+        if (options.name === "BEGIN" || options.name === "COMMIT") controls.push(options.name);
+        return new Tracer.NativeSpan(options);
+      },
+    });
+    yield* service.delete({ commandId: CommandId.make("ordinary-delete-command"), projectId }).pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement) =>
+        Effect.sync(() => {
+          statements.push(statement.compile());
+          return statement;
+        }),
+      ),
+      Effect.withTracer(tracer),
+    );
+    const skillStatements = statements.filter(([statement]) => /\bskill_\w+/u.test(statement));
+    assert.deepEqual(
+      {
+        unchangedStatements: statements.length - skillStatements.length,
+        skillStatements: skillStatements.map(([statement]) => statement.trim().split(" ")[0]),
+        controls,
+      },
+      {
+        unchangedStatements: 10,
+        skillStatements: ["SELECT", "SELECT", "DELETE", "SELECT"],
+        controls: ["BEGIN", "COMMIT", "BEGIN", "COMMIT"],
+      },
+    );
+    for (const [statement, parameters] of skillStatements) {
+      const plan = yield* sql.unsafe<{ detail: string }>(
+        `EXPLAIN QUERY PLAN ${statement}`,
+        parameters,
+      );
+      assert.match(
+        plan[0]?.detail ?? "",
+        /skill_(operations_project_status|placements_project)_idx/u,
+      );
+    }
+  }).pipe(Effect.provide(layerServices), Effect.provide(layerDatabase)),
+);
 
 it.effect("retries a partial project deletion without repeating child events or cleanup", () =>
   Effect.gen(function* () {

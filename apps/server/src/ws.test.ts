@@ -253,6 +253,8 @@ import * as TeamHostEnrollments from "./persistence/TeamHostEnrollments.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
+import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
+import * as SkillPlacementStore from "./skills/SkillPlacementStore.ts";
 import {
   layerWsRpc,
   resolveOpenDiscoveryForConfig,
@@ -3036,6 +3038,8 @@ it.effect("a missing thread worktree gets its project's skills in the cwd snapsh
             IdAllocator.layer,
             Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({}),
             Layer.mock(ThreadCommandExecutor.ThreadCommandExecutor)({}),
+            Layer.mock(SkillOperationJournal.SkillOperationJournal)({}),
+            Layer.mock(SkillPlacementStore.SkillPlacementStore)({}),
           ),
         ),
       ),

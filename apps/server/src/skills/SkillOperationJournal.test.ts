@@ -1151,7 +1151,7 @@ it.effect(
             .reserve(prepared, admission)
             .pipe(Effect.result, Effect.forkChild);
           yield* Deferred.await(staging);
-          assert.equal(
+          assert.equal<unknown>(
             yield* journal
               .withProjectRetirementFence(
                 projectId,

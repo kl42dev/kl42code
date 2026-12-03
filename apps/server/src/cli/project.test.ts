@@ -189,6 +189,43 @@ it.effect(
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
+it.effect("the owning local CLI refuses forced removal of a project with Skills repair debt", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-project-cli-skills-" });
+    const workspaceRoot = NodePath.join(baseDir, "workspace");
+    yield* fs.makeDirectory(workspaceRoot);
+    yield* runCli(["project", "add", workspaceRoot, "--base-dir", baseDir]);
+    const [project] = (yield* readProjects(baseDir)).projects;
+    const projectId = project?.id ?? assert.fail("Project was not created");
+    const { dbPath } = yield* makeConfig(baseDir);
+    const changeStatus = (status: "repair-required" | "retired") =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+        INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+          operation_kind, schema_version, precondition_digest, plan_json, reserved_bytes,
+          created_at, finished_at, project_id, status)
+        VALUES (${"c".repeat(32)}, 'session', 'req', 'target', 'install-copy', 1,
+          ${"a".repeat(64)}, '{}', 0, 0, 0, ${projectId}, ${status})
+        ON CONFLICT(op_id) DO UPDATE SET status = excluded.status
+      `;
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+    yield* changeStatus("repair-required");
+    const remove = runCli(["project", "remove", projectId, "--force", "--base-dir", baseDir]);
+    const refusal = yield* remove.pipe(Effect.result);
+    assert.equal(refusal._tag, "Failure");
+    if (refusal._tag === "Failure") {
+      assert.propertyVal(refusal.failure, "_tag", "ProjectSkillsRetirementBlockedError");
+      assert.propertyVal(refusal.failure, "reason", "repair-required");
+    }
+    assert.equal((yield* readProjects(baseDir)).projects[0]?.id, projectId);
+    yield* changeStatus("retired");
+    yield* remove;
+    assert.deepEqual((yield* readProjects(baseDir)).projects, []);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
 it.effect.each(["snapshot", "mutation"] as const)(
   "waits for a busy live server's %s response",
   (slowRequest) =>
