@@ -52,6 +52,7 @@ describe("the host record envelope", () => {
 
   it.each([
     "wrong-key",
+    "wrong-key-id",
     "aliased-name",
     "header-size",
     "tag",
@@ -68,8 +69,10 @@ describe("the host record envelope", () => {
     if (change === "ciphertext") record[41]! ^= 1;
     if (change === "trailing") input = Buffer.concat([record, Buffer.alloc(1)]);
     if (change === "truncated") input = record.subarray(0, -1);
-    const effectiveKey =
-      change === "wrong-key" ? { ...key, bytes: NodeCrypto.randomBytes(32) } : key;
+    let effectiveKey = key;
+    if (change === "wrong-key") effectiveKey = { ...key, bytes: NodeCrypto.randomBytes(32) };
+    if (change === "wrong-key-id")
+      effectiveKey = { ...key, id: "fedcba98-7654-4cde-8123-456789abcdef" };
     await expect(
       authenticateRecord(
         effectiveKey,

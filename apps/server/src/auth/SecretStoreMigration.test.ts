@@ -126,6 +126,30 @@ it.effect("read-only admission falls back on a sealed home without a lock", () =
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("startup admission refuses a key temp on a stable sealed home", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-sealed-unexpected-key-temp-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    const scratch = NodePath.join(
+      fixture.baseDir,
+      "private-keys",
+      ".server-secret-store-key.v1.next",
+    );
+    NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+    const result = yield* SecretStoreAdmission.acquireLayoutAdmission({
+      ...fixture,
+      mode: "shared",
+      createIfMissing: false,
+      busyTimeoutMs: 0,
+    }).pipe(Effect.flip);
+    expect(result.reason).toBe("unexpected_key_temp");
+    expect(NodeFS.existsSync(scratch)).toBe(true);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each([
   ["missing operation", "publish-v2:after-rename", "missing_image"],
   ["unproved commit temp", "upgrade_commit:before-rename", "unexpected_marker_temp"],
@@ -385,8 +409,10 @@ it.effect.each([
   ["remove-key", "key_missing"],
   ["corrupt-target", "record_corrupt"],
   ["remove-target-record", "manifest_mismatch"],
+  ["change-target-mtime", "manifest_mismatch"],
   ["old-writer", "conflicting_paths"],
   ["replace-park", "identity_mismatch"],
+  ["remove-park-before-retirement", "missing_image"],
 ])("keeps the original and the published marker when %s", ([damage, reason]) =>
   Effect.gen(function* () {
     const fixture = yield* acquireIsolatedHomeFixture("t3-convert-conflict-", {
@@ -411,17 +437,24 @@ it.effect.each([
       );
     if (damage === "corrupt-target") NodeFS.writeFileSync(live, Buffer.alloc(60));
     if (damage === "remove-target-record") NodeFS.unlinkSync(live);
+    if (damage === "change-target-mtime") NodeFS.utimesSync(live, mtime + 60, mtime + 60);
     if (damage === "old-writer")
       NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), { mode: 0o700 });
     if (damage === "replace-park") {
       NodeFS.renameSync(park, NodePath.join(fixture.stateDir, "other-park"));
       NodeFS.mkdirSync(park, { mode: 0o700 });
     }
+    if (damage === "remove-park-before-retirement") {
+      NodeFS.unlinkSync(NodePath.join(park, record));
+      NodeFS.unlinkSync(NodePath.join(park, alternate));
+      NodeFS.rmdirSync(park);
+    }
     expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
       action: { refuse: reason },
     });
     expect(yield* run(fixture, "recover")).toMatchObject({ reason });
-    expect(NodeFS.existsSync(park)).toBe(true);
+    expect(NodeFS.existsSync(park)).toBe(damage !== "remove-park-before-retirement");
+    expect(NodeFS.existsSync(live)).toBe(damage !== "remove-target-record");
     expect(NodeFS.readFileSync(markerPath, "utf8") === marker).toBe(true);
   }),
 );

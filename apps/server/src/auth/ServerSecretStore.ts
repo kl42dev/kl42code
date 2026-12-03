@@ -367,7 +367,7 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
             (cause) =>
               new SecretStorePersistError({
                 resource: "a secret record",
-                cause,
+                cause: privateRecordIoError(cause),
               }),
           ),
         );
@@ -663,7 +663,7 @@ export const sweepAdmittedRecordTemps = Effect.fn("ServerSecretStore.sweepAdmitt
             throw new SecretStoreDiskError({ reason: "identity_mismatch" });
           sweepSealedRecordTemps(directory, keyId);
         },
-        catch: (cause) => cause,
+        catch: (cause) => new SecretStoreSecureError({ resource: "sealed record scratch", cause }),
       }),
     );
   },

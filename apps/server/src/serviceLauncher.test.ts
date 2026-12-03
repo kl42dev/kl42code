@@ -206,6 +206,7 @@ const writeFakeRuntime = (
   childSource: string,
   preflightSource = "",
   readVersions?: ReadonlyArray<number>,
+  secretStoreGuard = readVersions?.includes(2) ? 2 : 1,
 ) =>
   Effect.gen(function* () {
     const entryPath = path.join(versionDir, "t3");
@@ -221,7 +222,7 @@ if (serviceProbeCommand === "secrets-store") {
   process.exit(0);
 }
 if (serviceProbeCommand === "__service-launcher") {
-  console.log(JSON.stringify({ secretStoreGuard: readVersions?.includes(2) ? 2 : 1, executablePath: __filename }));
+  console.log(JSON.stringify({ secretStoreGuard: ${secretStoreGuard}, executablePath: __filename }));
   process.exit(0);
 }
 if (serviceProbeCommand === "__service-preflight") {
@@ -3495,13 +3496,14 @@ setInterval(() => {}, 1_000);
 
 it.layer(NodeServices.layer)("managed secret-store cleanup admission", (it) => {
   it.effect.each([
-    { direction: "upgrade", versions: [1, 2], starts: true },
-    { direction: "downgrade", versions: [1, 2], starts: true },
-    { direction: "upgrade", versions: [1], starts: false },
-    { direction: "downgrade", versions: [1], starts: false },
+    { direction: "upgrade", versions: [1, 2], guard: 2, starts: true },
+    { direction: "downgrade", versions: [1, 2], guard: 2, starts: true },
+    { direction: "upgrade", versions: [1], guard: 1, starts: false },
+    { direction: "downgrade", versions: [1], guard: 1, starts: false },
+    { direction: "upgrade", versions: [1, 2], guard: 1, starts: false },
   ] as const)(
-    "only starts a capable current executable after $direction",
-    ({ direction, versions, starts }) =>
+    "activates $versions with guard $guard after $direction ($starts)",
+    ({ direction, versions, guard, starts }) =>
       Effect.gen(function* () {
         const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-store-cleanup-", {
           createStateDir: true,
@@ -3565,6 +3567,7 @@ it.layer(NodeServices.layer)("managed secret-store cleanup admission", (it) => {
         })().catch(() => process.exit(79));`,
           "if (!process.argv.includes('--allow-owned-cleanup')) process.exit(2);",
           versions,
+          guard,
         );
         yield* Effect.promise(() =>
           writeServiceState(path.join(baseDir, "runtime", "service-state.json"), state),

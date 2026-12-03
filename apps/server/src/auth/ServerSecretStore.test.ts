@@ -184,6 +184,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStor
     }).pipe(Effect.provide(layerServerSecretStore())),
   );
 
+  it.effect("legacy create preserves AlreadyExists without disclosing the record name", () =>
+    Effect.gen(function* () {
+      const store = yield* ServerSecretStore.ServerSecretStore;
+      const name = "private-fixture-record-name";
+      yield* store.create(name, Uint8Array.of(1));
+      const error = yield* Effect.flip(store.create(name, Uint8Array.of(2)));
+      assert.isTrue(ServerSecretStore.isSecretAlreadyExistsError(error));
+      assert(error._tag === "SecretStorePersistError");
+      assert.isFalse(JSON.stringify(error.cause).includes(name), "The cause names the record.");
+    }).pipe(Effect.provide(layerServerSecretStore())),
+  );
+
   it.effect("refuses a name that would leave the secrets directory", () =>
     Effect.gen(function* () {
       const secretStore = yield* ServerSecretStore.ServerSecretStore;

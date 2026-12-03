@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - A rollback probe reads the exact installed executable and writes a migration-ledger-only SQLite fixture.
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeUtil from "node:util";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -69,11 +70,15 @@ const probeArtifact = Effect.fn("SecretStoreRollback.probeArtifact")(function* (
     expectedVersion === undefined
       ? yield* run(["--version"], SERVICE_CAPABILITIES_TIMEOUT_MS)
       : undefined;
-  const version = expectedVersion ?? supplied?.stdout.trim();
+  const version =
+    supplied === undefined
+      ? expectedVersion
+      : NodeUtil.stripVTControlCharacters(supplied.stdout).trim().replace(/^t3 v/, "");
   if (
     version === undefined ||
     !isExactServiceVersion(version) ||
-    (supplied !== undefined && supplied.code !== 0)
+    (supplied !== undefined &&
+      (supplied.code !== 0 || supplied.stdoutInvalidUtf8 || supplied.stdoutTruncated))
   )
     return yield* fail;
   const capabilities = readRuntimeCapabilities(

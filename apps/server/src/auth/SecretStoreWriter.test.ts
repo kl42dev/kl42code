@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - A disposable child holds the real cross-process SQLite writer inode.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { expect, it } from "@effect/vitest";
@@ -10,6 +11,8 @@ import * as Fiber from "effect/Fiber";
 import {
   acquireLayoutLocks,
   getLayoutLockRegistryStatsForTest,
+  reserveStoreWriter,
+  SECRET_STORE_LOCK_FILENAME,
   SECRET_STORE_WRITE_LOCK_FILENAME,
 } from "./SecretStoreLock.ts";
 import { acquireIsolatedHomeFixture } from "./secretStoreIsolation.testkit.ts";
@@ -29,6 +32,22 @@ const withLayout = Effect.fn("test.withWriterLayout")(function* () {
   );
   return { fixture, layout: { ...lease, baseDir: fixture.baseDir } };
 });
+
+it.effect("rejects a writer lock that aliases the held layout inode", () =>
+  Effect.gen(function* () {
+    const { fixture } = yield* withLayout();
+    NodeFS.linkSync(
+      NodePath.join(fixture.stateDir, SECRET_STORE_LOCK_FILENAME),
+      NodePath.join(fixture.stateDir, SECRET_STORE_WRITE_LOCK_FILENAME),
+    );
+    expect(() => reserveStoreWriter(fixture.stateDir, () => ({}))).toThrow(
+      expect.objectContaining({
+        reason: "unsafe_lock",
+        message: expect.stringContaining("The writer lock aliases another coordination inode."),
+      }),
+    );
+  }),
+);
 
 it.effect("only one local writer handle opens while ordered waiters queue and cancel", () =>
   Effect.gen(function* () {

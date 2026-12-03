@@ -109,10 +109,11 @@ export function discardLocalKeyTemp(
   if (observed.temp !== "owned" || next === undefined) {
     throw new SecretStoreDiskError({ reason: "unexpected_artifact" });
   }
-  next.assertUnchanged();
   const { parent } = next;
   if (observed.key !== undefined) parent.sync("key-temp-observed", fault);
   fault("key-temp:before-unlink");
+  observed.key?.assertUnchanged();
+  next.assertUnchanged();
   parent.native.unlink(parent.fd, NEXT_NAME, "file");
   fault("key-temp:after-unlink");
   parent.sync("key-temp-parent", fault);

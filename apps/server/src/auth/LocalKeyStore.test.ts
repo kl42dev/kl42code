@@ -64,6 +64,34 @@ it.effect.each([
   }),
 );
 
+it.effect("preserves a replacement key temp at the last unlink boundary", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-vault-key-replaced-", {
+      createStateDir: true,
+    });
+    using home = openSecretStoreHome(fixture.baseDir, fixture.stateDir);
+    expect(() =>
+      createLocalKey(home, (boundary) => {
+        if (boundary === "key-publish:after-link") throw new Error("interrupted");
+      }),
+    ).toThrow("interrupted");
+    using observed = observeLocalKey(home);
+    expect(observed.temp).toBe("owned");
+    const keys = NodePath.join(fixture.baseDir, "private-keys");
+    const temp = NodePath.join(keys, tempName);
+    expect(() =>
+      discardLocalKeyTemp(observed, (boundary) => {
+        if (boundary === "key-temp-observed:after-sync") {
+          NodeFS.renameSync(temp, NodePath.join(keys, "fixture-moved-key"));
+          NodeFS.writeFileSync(temp, "replacement fixture", { mode: 0o600 });
+        }
+      }),
+    ).toThrow(expect.objectContaining({ reason: "identity_mismatch" }));
+    expect(NodeFS.readFileSync(temp, "utf8")).toBe("replacement fixture");
+    expect(NodeFS.lstatSync(NodePath.join(keys, keyName)).nlink).toBe(2);
+  }),
+);
+
 it.effect.each(["symlink", "empty", "wrong-mode", "alien-temp"])(
   "does not regenerate or remove an unexplained %s",
   (change) =>

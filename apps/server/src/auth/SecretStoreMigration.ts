@@ -1342,7 +1342,12 @@ export const runAdmittedSecretStoreTransition = Effect.fn(
     classification.keyId !== undefined
   ) {
     yield* sweepAdmittedRecordTemps(input.lease, classification.keyId).pipe(
-      Effect.mapError((cause) => new SecretStoreTransitionError(diskReason(cause))),
+      Effect.mapError(
+        (cause) =>
+          new SecretStoreTransitionError(
+            diskReason(cause instanceof SecretStoreLockError ? cause : cause.cause),
+          ),
+      ),
     );
   }
   return yield* withMaintenanceTask((signal) => runSecretStoreTransition({ ...input, signal }));
@@ -1390,7 +1395,9 @@ export const verifyAdmittedSecretStoreAtStartup = Effect.fn(
           baseDir: paths.baseDir,
           stateDir: paths.stateDir,
           reason:
-            cause instanceof SecretStoreLockError ? cause.reason : startupReason(diskReason(cause)),
+            cause instanceof SecretStoreLockError
+              ? cause.reason
+              : startupReason(diskReason(cause.cause)),
         }),
     ),
   );
