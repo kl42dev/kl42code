@@ -207,6 +207,16 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
           Worker.SkillMutationWorkerError
         >;
       },
+      observeEntries: () =>
+        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+      quarantine: (proof, expected, operationId) =>
+        dispatchFake({ op: "quarantine", proof, expected, operationId }) as ReturnType<
+          Worker.SkillMutationWorker["Service"]["quarantine"]
+        >,
+      restore: (proof, expected, operationId, quarantined) =>
+        dispatchFake({ op: "restore", proof, expected, operationId, quarantined }) as ReturnType<
+          Worker.SkillMutationWorker["Service"]["restore"]
+        >,
       createSetupParent: (proof, expected) =>
         dispatchFake({ op: "createSetupParent", proof, expected }) as ReturnType<
           Worker.SkillMutationWorker["Service"]["createSetupParent"]

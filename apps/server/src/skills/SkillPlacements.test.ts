@@ -2706,12 +2706,8 @@ await runSkillMutationWorker({
                 return real.observe(...args).pipe(
                   Effect.tap((result) =>
                     Effect.sync(() => {
-                      if (result.kind === "tree") {
-                        for (const entry of result.entries) {
-                          if (entry.kind === "file") {
-                            observedTreeBytes += Number(entry.size);
-                          }
-                        }
+                      if (result.kind === "tree-summary") {
+                        observedTreeBytes += result.totalBytes;
                       }
                     }),
                   ),

@@ -42,6 +42,7 @@ import * as Reviews from "./SkillOperationReviews.ts";
 import * as Startup from "./SkillOperationStartup.ts";
 import * as Setup from "./skillSetup.ts";
 import * as SetupRecovery from "./skillSetupRecovery.ts";
+import { summarizeSkillTreeImage } from "./skillTreeObservation.ts";
 
 export const TEST_ENVIRONMENT_ID = EnvironmentId.make("env-setup-test");
 export const PRIMARY_PROJECT_ID = ProjectId.make("project-setup-1");
@@ -215,7 +216,21 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
           Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
         verifyArchive: () =>
           Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
-        observe: (...args) => ensureHost(tree.observe(...args)),
+        observe: (...args) =>
+          Effect.map(ensureHost(tree.observe(...args)), (result) =>
+            result.kind === "tree" ? summarizeSkillTreeImage(result) : result,
+          ),
+        observeEntries: (...args) => ensureHost(tree.observe(...args)),
+        quarantine: (proof, expected, operationId) =>
+          Effect.map(
+            ensureHost(tree.quarantine(proof, expected, operationId)),
+            summarizeSkillTreeImage,
+          ),
+        restore: (proof, expected, operationId, quarantined) =>
+          Effect.map(
+            ensureHost(tree.restore(proof, expected, operationId, quarantined)),
+            summarizeSkillTreeImage,
+          ),
         createSetupParent: (proof, expected) => ensureHost(tree.createSetupParent(proof, expected)),
         createSetupClaudeParent: (proof, expected) =>
           ensureHost(tree.createSetupClaudeParent(proof, expected)),
@@ -260,18 +275,20 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
               return service.verifyArchive(validJob.archive);
             case "observe":
               return service.observe(validJob.proof as never, validJob.slot as never);
+            case "observeEntries":
+              return service.observeEntries(validJob.proof as never, validJob.slot as never);
             case "quarantine":
-              return ensureHost(
-                tree.quarantine(validJob.proof as never, validJob.expected, validJob.operationId),
+              return service.quarantine(
+                validJob.proof as never,
+                validJob.expected,
+                validJob.operationId,
               );
             case "restore":
-              return ensureHost(
-                tree.restore(
-                  validJob.proof as never,
-                  validJob.expected,
-                  validJob.operationId,
-                  validJob.quarantined,
-                ),
+              return service.restore(
+                validJob.proof as never,
+                validJob.expected,
+                validJob.operationId,
+                validJob.quarantined,
               );
             case "discard":
               return ensureHost(

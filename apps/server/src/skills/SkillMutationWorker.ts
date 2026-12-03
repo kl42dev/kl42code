@@ -17,10 +17,13 @@ import * as Semaphore from "effect/Semaphore";
 import type { SkillMutationTree, TreePreimage } from "./SkillMutationTree.ts";
 import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import { SkillTreeNativeError } from "./skillTreeNative.ts";
-import { SkillTreeObservationError, type SkillTreeImage } from "./skillTreeObservation.ts";
+import {
+  SkillTreeObservationError,
+  type SkillTreeImage,
+  type SkillTreeSummary,
+} from "./skillTreeObservation.ts";
 
 type TreeSvc = SkillMutationTree["Service"];
-type Obs = Effect.Success<ReturnType<TreeSvc["observe"]>>;
 type SetupImageResult = Effect.Success<ReturnType<TreeSvc["createSetupParent"]>>;
 type SetupIdentityResult = Effect.Success<ReturnType<TreeSvc["createSetupClaudeParent"]>>;
 type SetupAliasResult = Effect.Success<ReturnType<TreeSvc["createSetupClaudeAlias"]>>;
@@ -118,7 +121,14 @@ export class SkillMutationWorker extends Context.Service<
     readonly verifyArchive: (
       archive: WorkerMain.ArchiveFileSource,
     ) => WorkerOp<WorkerMain.VerifyArchiveWorkerResult>;
-    readonly observe: (...args: Parameters<TreeSvc["observe"]>) => WorkerOp<Obs>;
+    readonly observe: (
+      ...args: Parameters<TreeSvc["observe"]>
+    ) => WorkerOp<WorkerMain.ObserveSummaryWorkerResult>;
+    readonly observeEntries: (
+      ...args: Parameters<TreeSvc["observe"]>
+    ) => WorkerOp<WorkerMain.ObserveEntriesWorkerResult>;
+    readonly quarantine: (...args: Parameters<TreeSvc["quarantine"]>) => WorkerOp<SkillTreeSummary>;
+    readonly restore: (...args: Parameters<TreeSvc["restore"]>) => WorkerOp<SkillTreeSummary>;
     readonly createSetupParent: (
       ...args: Parameters<TreeSvc["createSetupParent"]>
     ) => WorkerOp<SetupImageResult>;
@@ -326,12 +336,15 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const observeJob = (...[proof, slot]: Parameters<TreeSvc["observe"]>): Job =>
+  const observeJob = (
+    op: "observe" | "observeEntries",
+    ...[proof, slot]: Parameters<TreeSvc["observe"]>
+  ): Job =>
     "rootKind" in proof
       ? slot
-        ? { op: "observe", proof, slot }
-        : { op: "observe", proof }
-      : { op: "observe", proof, slot: slot as WorkerMain.WorkerRootSlot };
+        ? { op, proof, slot }
+        : { op, proof }
+      : { op, proof, slot: slot as WorkerMain.WorkerRootSlot };
 
   return SkillMutationWorker.of({
     prepareCopy: Effect.fn("SkillMutationWorker.prepareCopy")((input) =>
@@ -369,7 +382,17 @@ const make = Effect.gen(function* () {
       }),
     ),
     observe: Effect.fn("SkillMutationWorker.observe")((...args: Parameters<TreeSvc["observe"]>) =>
-      runJob<Obs>(observeJob(...args)),
+      runJob<WorkerMain.ObserveSummaryWorkerResult>(observeJob("observe", ...args)),
+    ),
+    observeEntries: Effect.fn("SkillMutationWorker.observeEntries")(
+      (...args: Parameters<TreeSvc["observe"]>) =>
+        runJob<WorkerMain.ObserveEntriesWorkerResult>(observeJob("observeEntries", ...args)),
+    ),
+    quarantine: Effect.fn("SkillMutationWorker.quarantine")((proof, expected, operationId) =>
+      runJob<SkillTreeSummary>({ op: "quarantine", proof, expected, operationId }),
+    ),
+    restore: Effect.fn("SkillMutationWorker.restore")((proof, expected, operationId, quarantined) =>
+      runJob<SkillTreeSummary>({ op: "restore", proof, expected, operationId, quarantined }),
     ),
     createSetupParent: Effect.fn("SkillMutationWorker.createSetupParent")((proof, expected) =>
       runJob<SetupImageResult>({ op: "createSetupParent", proof, expected }),

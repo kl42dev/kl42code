@@ -301,7 +301,7 @@ export function makeCopyInstallObserver(deps: {
       const observedTree = yield* Effect.result(deps.worker.observe(target));
       if (
         Result.isFailure(observedTree) ||
-        observedTree.success.kind !== "tree" ||
+        observedTree.success.kind !== "tree-summary" ||
         !matchesSerializedSkillIdentity(observedTree.success.identity, receipt.identity) ||
         observedTree.success.digest !== receipt.contentModeDigest ||
         observedTree.success.descriptorDigest !== plan.descriptorDigest

@@ -238,6 +238,8 @@ const JobS = Union([
   }),
   Struct({ op: Lit("observe"), proof: TargetProofS, slot: opt(SlotS) }),
   Struct({ op: Lit("observe"), proof: SetupProofS, slot: RootSlotS }),
+  Struct({ op: Lit("observeEntries"), proof: TargetProofS, slot: opt(SlotS) }),
+  Struct({ op: Lit("observeEntries"), proof: SetupProofS, slot: RootSlotS }),
   Struct({ op: Lit("quarantine"), ...TargetOp, expected: PreS }),
   Struct({ op: Lit("restore"), ...TargetOp, expected: AbsentS, quarantined: PreS }),
   Struct({ op: Lit("discard"), proof: AnyProofS, expected: PreS, operationId: OpId }),
@@ -395,6 +397,12 @@ const ObserveResultS = Union([
   Struct({ kind: Lits(["file", "directory", "special"]), identity: IdS }),
   TreeImageS,
 ]);
+const ObserveSummaryResultS = Union([
+  AbsentS,
+  LinkS,
+  Struct({ kind: Lits(["file", "directory", "special"]), identity: IdS }),
+  TreeSummaryS,
+]);
 const ResHead = { type: Lit("result"), id: Pos, copyMaskProbes: NonNeg };
 const WorkerMessageS = Union([
   Struct({ type: Lit("ready"), copyMaskProbes: NonNeg }),
@@ -416,6 +424,8 @@ export type ArchiveFileSource = typeof ArchiveFileSourceS.Type;
 export type CapturedArchiveSummary = typeof CapturedArchiveSummaryS.Type;
 export type PublishArchiveWorkerResult = typeof TreeSummaryS.Type;
 export type VerifyArchiveWorkerResult = typeof VerifyArchiveResultS.Type;
+export type ObserveSummaryWorkerResult = typeof ObserveSummaryResultS.Type;
+export type ObserveEntriesWorkerResult = typeof ObserveResultS.Type;
 export type CaptureTreeWorkerResult = typeof CaptureTreeResultS.Type;
 export type PrepareCopyWorkerResult = typeof PrepareCopyResultS.Type;
 export type WorkerRootSlot = typeof RootSlotS.Type;
@@ -423,7 +433,8 @@ export type SkillMutationWorkerJob = Job;
 export type SkillMutationWorkerSerializedError = SerErr;
 export type SkillMutationWorkerMessage = typeof WorkerMessageS.Type;
 export type SkillMutationWorkerResult =
-  | typeof ObserveResultS.Type
+  | ObserveSummaryWorkerResult
+  | ObserveEntriesWorkerResult
   | PublishArchiveWorkerResult
   | VerifyArchiveWorkerResult
   | ReadonlyArray<typeof SlotS.Type>
@@ -443,9 +454,10 @@ const RESULT_DECODERS = {
   captureTree: dec(CaptureTreeResultS),
   publishArchive: decodeTreeSummary,
   verifyArchive: dec(VerifyArchiveResultS),
-  quarantine: decodeTree,
-  restore: decodeTree,
-  observe: dec(ObserveResultS),
+  quarantine: decodeTreeSummary,
+  restore: decodeTreeSummary,
+  observe: dec(ObserveSummaryResultS),
+  observeEntries: dec(ObserveResultS),
   discard: dec(AbsentS),
   listLeftovers: dec(Arr(SlotS)),
   createSetupParent: dec(SetupImageS),
@@ -827,7 +839,7 @@ type ChildJobError = {
 };
 
 const ZERO_SUMMARY_DIGEST = sha256Digest("");
-const PUBLISH_ARCHIVE_SUMMARY_REPLY_BYTES = measureBytes(
+const TREE_SUMMARY_REPLY_BYTES = measureBytes(
   {
     kind: "tree-summary",
     identity: { dev: 0n, ino: 0n },
@@ -1192,7 +1204,7 @@ const runJobInChild = (
   }
   if (j.op === "publishArchive") {
     // R-80: prove the constant-size summary reply fits before reading or staging anything.
-    if (PUBLISH_ARCHIVE_SUMMARY_REPLY_BYTES > maxReplyBytes) {
+    if (TREE_SUMMARY_REPLY_BYTES > maxReplyBytes) {
       return Effect.fail({ reason: "result-undeliverable" as const });
     }
     const loaded = readVerifiedArchiveFile(loadNative, j.archive);
@@ -1212,8 +1224,26 @@ const runJobInChild = (
     const verified = verifyArchiveFile(loadNative, j.archive);
     return verified.ok ? Effect.succeed(verified.result) : Effect.fail(verified.error);
   }
-  if (j.op === "quarantine") return t.quarantine(toT(j.proof), j.expected, j.operationId);
-  if (j.op === "restore") return t.restore(toT(j.proof), j.expected, j.operationId, j.quarantined);
+  if (j.op === "quarantine") {
+    // R-80: prove the constant-size summary reply fits before moving the leaf into quarantine.
+    if (TREE_SUMMARY_REPLY_BYTES > maxReplyBytes) {
+      return Effect.fail({ reason: "result-undeliverable" as const });
+    }
+    return Effect.map(
+      t.quarantine(toT(j.proof), j.expected, j.operationId),
+      summarizeSkillTreeImage,
+    );
+  }
+  if (j.op === "restore") {
+    // R-80: prove the constant-size summary reply fits before restoring from quarantine.
+    if (TREE_SUMMARY_REPLY_BYTES > maxReplyBytes) {
+      return Effect.fail({ reason: "result-undeliverable" as const });
+    }
+    return Effect.map(
+      t.restore(toT(j.proof), j.expected, j.operationId, j.quarantined),
+      summarizeSkillTreeImage,
+    );
+  }
   if (j.op === "discard") return t.discard(toP(j.proof), j.expected, j.operationId);
   if (j.op === "listLeftovers") return t.listLeftovers(toP(j.proof));
   if (j.op === "createSetupParent") return t.createSetupParent(toS(j.proof), j.expected);
@@ -1230,11 +1260,17 @@ const runJobInChild = (
       toS(j.proof),
       j.includeClaude === undefined ? undefined : { includeClaude: j.includeClaude },
     );
-  return isTarget(j.proof)
+  const observed = isTarget(j.proof)
     ? j.slot === undefined
       ? t.observe(toT(j.proof))
       : t.observe(toT(j.proof), j.slot)
     : t.observe(toS(j.proof), j.slot as WorkerRootSlot);
+  if (j.op === "observeEntries") {
+    return observed;
+  }
+  return Effect.map(observed, (result) =>
+    result.kind === "tree" ? summarizeSkillTreeImage(result) : result,
+  );
 };
 
 export async function runSkillMutationWorker(options?: {

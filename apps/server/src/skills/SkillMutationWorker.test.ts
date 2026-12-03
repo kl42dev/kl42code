@@ -502,8 +502,8 @@ describe("SkillMutationWorker", () => {
 
           // Job 2: observe the published max Copy on the same child.
           const observed = yield* worker.observe(fxWorker.proof("max-copy"));
-          assert.strictEqual(observed.kind, "tree");
-          if (observed.kind === "tree") {
+          assert.strictEqual(observed.kind, "tree-summary");
+          if (observed.kind === "tree-summary") {
             assert.strictEqual(observed.descriptorDigest, plan.descriptorDigest);
           }
 
@@ -536,46 +536,38 @@ describe("SkillMutationWorker", () => {
             identity: secondImage.identity,
             digest: secondImage.digest,
           };
-          const quarantined = yield* worker.dispatch({
-            op: "quarantine",
-            proof: fxWorker.proof("second-copy"),
-            expected: secondPreimage,
-            operationId: OP_3,
-          });
-          assert.strictEqual((quarantined as { kind: string }).kind, "tree");
+          const quarantined = yield* worker.quarantine(
+            fxWorker.proof("second-copy"),
+            secondPreimage,
+            OP_3,
+          );
+          assert.strictEqual(quarantined.kind, "tree-summary");
           const slotsAfterQuarantine = yield* worker.dispatch({
             op: "listLeftovers",
             proof: fxWorker.setupProof(),
           });
           assert.deepStrictEqual(slotsAfterQuarantine, [{ kind: "quarantine", operationId: OP_3 }]);
 
-          const restored = yield* worker.dispatch({
-            op: "restore",
-            proof: fxWorker.proof("second-copy"),
-            expected: ABSENT,
-            operationId: OP_3,
-            quarantined: {
-              identity: (quarantined as { identity: typeof secondImage.identity }).identity,
-              digest: (quarantined as { digest: typeof secondImage.digest }).digest,
-            },
+          const restored = yield* worker.restore(fxWorker.proof("second-copy"), ABSENT, OP_3, {
+            identity: quarantined.identity,
+            digest: quarantined.digest,
           });
-          assert.strictEqual((restored as { kind: string }).kind, "tree");
+          assert.strictEqual(restored.kind, "tree-summary");
 
-          const reQuarantined = yield* worker.dispatch({
-            op: "quarantine",
-            proof: fxWorker.proof("second-copy"),
-            expected: {
-              identity: (restored as { identity: typeof secondImage.identity }).identity,
-              digest: (restored as { digest: typeof secondImage.digest }).digest,
+          const reQuarantined = yield* worker.quarantine(
+            fxWorker.proof("second-copy"),
+            {
+              identity: restored.identity,
+              digest: restored.digest,
             },
-            operationId: OP_4,
-          });
+            OP_4,
+          );
           const discarded = yield* worker.dispatch({
             op: "discard",
             proof: fxWorker.setupProof(),
             expected: {
-              identity: (reQuarantined as { identity: typeof secondImage.identity }).identity,
-              digest: (reQuarantined as { digest: typeof secondImage.digest }).digest,
+              identity: reQuarantined.identity,
+              digest: reQuarantined.digest,
             },
             operationId: OP_4,
           });
@@ -903,10 +895,10 @@ describe("SkillMutationWorker", () => {
               LIMITS.maxFiles * (LIMITS.maxDepth + 1) + 1,
             );
             const observed = yield* worker.observe(fx.proof("deep-copy"));
-            assert.strictEqual(observed.kind, "tree");
-            if (observed.kind === "tree") {
+            assert.strictEqual(observed.kind, "tree-summary");
+            if (observed.kind === "tree-summary") {
               assert.strictEqual(observed.descriptorDigest, plan.descriptorDigest);
-              assert.strictEqual(observed.entries.length, published.entries.length);
+              assert.strictEqual(observed.entryCount, published.entries.length);
             }
           }).pipe(Effect.provide(Layer.fresh(Worker.layer)));
 
@@ -1787,9 +1779,9 @@ describe("SkillMutationWorker", () => {
             assert.strictEqual(maxPublished.totalBytes, maxCaptured.image.totalBytes);
             assert.isAbove(publishTurns, 0);
 
-            // Entry-level check via read-only observe confirms every mode, size, and digest round-tripped.
-            const sourceObserved = yield* worker.observe(fx.proof("rich-source"));
-            const restoredObserved = yield* worker.observe(fx.proof("rich-restored"));
+            // Entry-level check via read-only observeEntries (changes nothing) confirms every mode, size, and digest round-tripped.
+            const sourceObserved = yield* worker.observeEntries(fx.proof("rich-source"));
+            const restoredObserved = yield* worker.observeEntries(fx.proof("rich-restored"));
             assert.strictEqual(sourceObserved.kind, "tree");
             assert.strictEqual(restoredObserved.kind, "tree");
             if (sourceObserved.kind === "tree" && restoredObserved.kind === "tree") {
@@ -2340,13 +2332,14 @@ describe("SkillMutationWorker", () => {
   );
 
   it.live(
-    "captureTree and publishArchive deliver bounded summary replies for a valid long-path archive whose path strings alone exceed the reply cap (R-80)",
+    "publishArchive, observe, quarantine, restore, captureTree and verifyArchive deliver bounded summary replies for the long-path tree whose paths exceed the reply cap, while observeEntries and tight reply budgets refuse without mutating disk (R-80)",
     () =>
       withNode(
         Effect.gen(function* () {
           if (!(yield* isPosixHost)) return;
           const platform = yield* HostProcess.Platform;
           const architecture = yield* HostProcess.Architecture;
+          const executable = yield* HostProcess.ExecutablePath;
           const fx = yield* makeFixture();
           const archiveDir = fx.path.join(fx.root, "..", "long-path-archives");
           NodeFS.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
@@ -2424,6 +2417,38 @@ describe("SkillMutationWorker", () => {
             assert.strictEqual(published.directoryCount, 7_201);
             assert.strictEqual(published.totalBytes, 0);
 
+            const observedLeaf = yield* worker.observe(fx.proof("long-paths"));
+            assert.strictEqual(observedLeaf.kind, "tree-summary");
+            assert.isFalse("entries" in observedLeaf);
+            assert.deepStrictEqual(observedLeaf, published);
+
+            const quarantined = yield* worker.quarantine(
+              fx.proof("long-paths"),
+              { identity: published.identity, digest: published.digest },
+              OP_2,
+            );
+            assert.strictEqual(quarantined.kind, "tree-summary");
+            assert.isFalse("entries" in quarantined);
+            assert.deepStrictEqual(quarantined, published);
+
+            const observedQuarantine = yield* worker.observe(fx.setupProof(), {
+              kind: "quarantine",
+              operationId: OP_2,
+            });
+            assert.strictEqual(observedQuarantine.kind, "tree-summary");
+            assert.deepStrictEqual(observedQuarantine, quarantined);
+
+            const restored = yield* worker.restore(fx.proof("long-paths"), ABSENT, OP_2, {
+              identity: quarantined.identity,
+              digest: quarantined.digest,
+            });
+            assert.strictEqual(restored.kind, "tree-summary");
+            assert.isFalse("entries" in restored);
+            assert.deepStrictEqual(restored, published);
+
+            const observedRestored = yield* worker.observe(fx.proof("long-paths"));
+            assert.deepStrictEqual(observedRestored, restored);
+
             const captured = yield* worker.captureTree(fx.proof("long-paths"), {
               directory: archiveDirLoc,
               fileName: "long-paths-recaptured.t3sa",
@@ -2435,11 +2460,115 @@ describe("SkillMutationWorker", () => {
             assert.strictEqual(captured.image.kind, "tree-summary");
             assert.isFalse("entries" in captured.image);
             assert.deepStrictEqual(captured.image, published);
+
+            const verified = yield* worker.verifyArchive({
+              directory: archiveDirLoc,
+              fileName: "long-paths-recaptured.t3sa",
+              sha256: captured.archive.sha256,
+              byteLength: captured.archive.byteLength,
+            });
+            assert.deepStrictEqual(verified, {
+              ok: true,
+              version: 1,
+              sha256: encoded.archive.sha256,
+              byteLength: encoded.archive.byteLength,
+              entryCount: 7_201,
+              fileCount: 0,
+              directoryCount: 7_201,
+              totalBytes: 0,
+            });
+
+            // Read-only observeEntries refuses undeliverable oversized entry lists without mutating disk.
+            const entriesErr = yield* Effect.flip(worker.observeEntries(fx.proof("long-paths")));
+            assert.strictEqual(entriesErr.reason, "result-undeliverable");
+            assert.deepStrictEqual(yield* worker.observe(fx.proof("long-paths")), published);
+
+            // R-80 pre-mutation reply-fit gate on quarantine & restore: tight maxReplyBytes refuses before moving anything.
+            const smallTree = yield* worker.publishCopy(
+              fx.proof("tight-reply-skill"),
+              ABSENT,
+              OP_3,
+              smallCopyPlan(),
+            );
+            const workerMainUrl = NodeURL.pathToFileURL(
+              NodeURL.fileURLToPath(new URL("./skillMutationWorkerMain.ts", import.meta.url)),
+            ).href;
+            yield* Effect.gen(function* () {
+              const tightWorker = yield* Worker.SkillMutationWorker;
+              const tightQuarantineErr = yield* Effect.flip(
+                tightWorker.quarantine(
+                  fx.proof("tight-reply-skill"),
+                  { identity: smallTree.identity, digest: smallTree.digest },
+                  OP_4,
+                ),
+              );
+              assert.strictEqual(tightQuarantineErr.reason, "result-undeliverable");
+            }).pipe(
+              Effect.provide(Layer.fresh(Worker.layer)),
+              Effect.provideService(Worker.SkillMutationWorkerConfig, {
+                launch: () => ({
+                  command: executable,
+                  args: [
+                    "--input-type=module",
+                    "-e",
+                    `import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)}; await runSkillMutationWorker({ maxReplyBytes: 128 });`,
+                  ],
+                  cwd: "/",
+                  env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                }),
+              }),
+            );
+            // Leaf was never moved into quarantine.
+            assert.strictEqual(
+              (yield* worker.observe(fx.proof("tight-reply-skill"))).kind,
+              "tree-summary",
+            );
+            assert.deepStrictEqual(
+              yield* worker.dispatch({ op: "listLeftovers", proof: fx.setupProof() }),
+              [],
+            );
+
+            // Now quarantine with normal worker, then prove tight-reply restore refuses before moving quarantine back.
+            const smallQuarantined = yield* worker.quarantine(
+              fx.proof("tight-reply-skill"),
+              { identity: smallTree.identity, digest: smallTree.digest },
+              OP_4,
+            );
+            yield* Effect.gen(function* () {
+              const tightWorker = yield* Worker.SkillMutationWorker;
+              const tightRestoreErr = yield* Effect.flip(
+                tightWorker.restore(fx.proof("tight-reply-skill"), ABSENT, OP_4, {
+                  identity: smallQuarantined.identity,
+                  digest: smallQuarantined.digest,
+                }),
+              );
+              assert.strictEqual(tightRestoreErr.reason, "result-undeliverable");
+            }).pipe(
+              Effect.provide(Layer.fresh(Worker.layer)),
+              Effect.provideService(Worker.SkillMutationWorkerConfig, {
+                launch: () => ({
+                  command: executable,
+                  args: [
+                    "--input-type=module",
+                    "-e",
+                    `import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)}; await runSkillMutationWorker({ maxReplyBytes: 128 });`,
+                  ],
+                  cwd: "/",
+                  env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                }),
+              }),
+            );
+            assert.deepStrictEqual(yield* worker.observe(fx.proof("tight-reply-skill")), ABSENT);
+            assert.deepStrictEqual(
+              yield* worker.dispatch({ op: "listLeftovers", proof: fx.setupProof() }),
+              [{ kind: "quarantine", operationId: OP_4 }],
+            );
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {
                 removeDeepTree(fx.parent, "long-paths");
                 removeDeepTree(fx.root, `.t3-skill-stage-${OP_1}`);
+                removeDeepTree(fx.root, `.t3-skill-quarantine-${OP_2}`);
               }).pipe(Effect.andThen(Scope.close(workerScope, Exit.void))),
             ),
           );
