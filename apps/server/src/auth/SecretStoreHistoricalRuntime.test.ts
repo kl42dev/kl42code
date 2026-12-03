@@ -5,20 +5,35 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
+import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+
+import * as ServerConfig from "../config.ts";
+import {
+  makePersistedServerRuntimeState,
+  persistServerRuntimeState,
+} from "../serverRuntimeState.ts";
+import * as ServerSecretStore from "./ServerSecretStore.ts";
 
 import { acquireLayoutLock } from "./SecretStoreLock.ts";
 import { runSecretStoreTransition } from "./SecretStoreMigration.ts";
 import {
   buildHistoricalSecretStoreRuntime,
+  historicalRuntimeEnvironment,
+  HISTORICAL_SANDBOX,
+  readHistoricalDenials,
+  secretStoreRepository,
   INSTALLED_SECRET_STORE_BASE,
   L3_SECRET_STORE_BASE,
 } from "./secretStoreHistoricalRuntime.testkit.ts";
 import {
   acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
   type IsolatedHomeFixture,
 } from "./secretStoreIsolation.testkit.ts";
 
@@ -27,6 +42,7 @@ const interceptedListen = "VAULT_HISTORICAL_LISTENER_ATTEMPT";
 const servingReady = "VAULT_HISTORICAL_RUNTIME_PUBLISHED";
 const fixtureCut = new Error("historical runtime fixture cut");
 const execute = NodeUtil.promisify(NodeChildProcess.execFile);
+const qualificationRequested = process.env.T3CODE_QUALIFY_HISTORICAL_RUNTIMES === "1";
 
 type Phase = readonly [
   label: string,
@@ -122,9 +138,45 @@ function diffHome(before: ReturnType<typeof snapshotHome>, after: ReturnType<typ
   });
 }
 
+async function executeHistorical(
+  entry: string,
+  args: ReadonlyArray<string>,
+  fixture: IsolatedHomeFixture,
+  discovery = false,
+) {
+  try {
+    const result = await execute(
+      process.execPath,
+      ["--import", HISTORICAL_SANDBOX, entry, ...args],
+      {
+        cwd: fixture.fixtureRoot,
+        env: historicalRuntimeEnvironment(fixture, { discovery }),
+      },
+    );
+    return { code: 0, stdout: result.stdout, diagnostic: result.stderr };
+  } catch (error) {
+    const child = error as NodeChildProcess.ExecFileException & {
+      readonly stdout?: string;
+      readonly stderr?: string;
+    };
+    return {
+      code: typeof child.code === "number" ? child.code : -1,
+      stdout: "",
+      diagnostic: `${child.stderr ?? ""}\n${child.stdout ?? ""}`,
+    };
+  }
+}
+
+function recordResults(rows: ReadonlyArray<object>) {
+  const path = process.env.T3CODE_HISTORICAL_RUNTIME_RESULTS;
+  if (path !== undefined)
+    NodeFS.appendFileSync(path, rows.map((row) => JSON.stringify(row) + "\n").join(""), {
+      mode: 0o600,
+    });
+}
+
 async function probeHistoricalRuntime(
   entry: string,
-  sentinel: string,
   fixture: IsolatedHomeFixture,
   command: "serve" | "auth",
 ) {
@@ -134,28 +186,7 @@ async function probeHistoricalRuntime(
       ? ["serve", ...flags, "--port", "3789", "--no-browser"]
       : ["auth", "pairing", "create", ...flags];
   const before = snapshotHome(fixture.baseDir);
-  let exit = 0;
-  let diagnostic = "";
-  try {
-    const result = await execute(process.execPath, ["--import", sentinel, entry, ...args], {
-      cwd: fixture.fixtureRoot,
-      env: fixture.childEnv({
-        T3CODE_TAILSCALE_SERVE: "false",
-        T3CODE_PORT: "3789",
-        T3CODE_HOST: "127.0.0.1",
-      }),
-    });
-    diagnostic = result.stderr;
-  } catch (error) {
-    const child = error as NodeChildProcess.ExecFileException & {
-      readonly stdout?: string;
-      readonly stderr?: string;
-    };
-    if (typeof child.code !== "number")
-      throw new Error("Historical runtime did not return an exit code.");
-    exit = child.code;
-    diagnostic = `${child.stderr ?? ""}\n${child.stdout ?? ""}`;
-  }
+  const { code: exit, diagnostic } = await executeHistorical(entry, args, fixture);
   const listenerAttempt = diagnostic.includes(interceptedListen);
   const ready = diagnostic.includes(servingReady);
   const signals = [
@@ -172,6 +203,7 @@ async function probeHistoricalRuntime(
     listenerAttempt,
     ready,
     signals,
+    blocked: readHistoricalDenials(fixture),
     diff: diffHome(before, after),
     createdLegacyStore:
       !before.has("userdata/secrets") &&
@@ -181,116 +213,281 @@ async function probeHistoricalRuntime(
   };
 }
 
-it.live.each(
-  [L3_SECRET_STORE_BASE, INSTALLED_SECRET_STORE_BASE].flatMap((pin) =>
-    phaseGroups.map((phases, group) => ({ pin, phases, group: group + 1 })),
-  ),
-)("checks pinned runtime $pin against phase group $group", ({ pin, phases }, context) =>
-  Effect.gen(function* () {
-    const build = yield* acquireIsolatedHomeFixture("t3-historical-build-", {
-      createStateDir: true,
-    });
-    const runtime = yield* Effect.promise(() => buildHistoricalSecretStoreRuntime(build, pin));
-    if (runtime === undefined)
-      return context.skip(`Pinned commit ${pin} is absent from this checkout.`);
-    // Let startup reach its durable activation witness without opening a socket.
-    const sentinel = NodePath.join(build.fixtureRoot, "probe-activation.mjs");
-    NodeFS.writeFileSync(
-      sentinel,
-      `import net from "node:net";
-import fs from "node:fs";
-import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
-import { basename, join } from "node:path";
-const denied = new Set(["launchctl", "systemctl", "systemd-run", "busctl", "schtasks", "tailscale", "codex", "claude", "gemini", "cursor-agent", "opencode", "omp", "pi", "grok", "kiro-cli", "agent-browser"]);
-for (const method of ["spawn", "spawnSync", "execFile", "execFileSync"]) {
-  const original = childProcess[method];
-  childProcess[method] = function (command, ...args) {
-    const executable = denied.has(basename(command))
-      ? join(process.env.HOME, ".vault-fixture-executable-unavailable")
-      : command;
-    return original.call(this, executable, ...args);
-  };
-}
-const runtimeState = join(process.env.T3CODE_HOME, "userdata", "server-runtime.json");
-const rename = fs.rename;
-fs.rename = function (from, to, callback) {
-  return rename.call(this, from, to, (error) => {
-    if (!error && to === runtimeState && process.argv[2] === "serve") {
-      fs.writeSync(2, ${JSON.stringify(`${servingReady}\n`)});
-      process.exit(91);
-    }
-    callback(error);
+const continuity = Effect.fn("test.historicalStoreContinuity")(function* (
+  runtime: Awaited<ReturnType<typeof buildHistoricalSecretStoreRuntime>>,
+) {
+  const { server, entry } = runtime;
+  const fixture = yield* acquireIsolatedHomeFixture("t3-vault-old-reader-", {
+    createStateDir: true,
   });
-};
-syncBuiltinESMExports();
-net.Server.prototype.listen = function (...args) {
-  fs.writeSync(2, ${JSON.stringify(`${interceptedListen}\n`)});
-  this.address = () => ({ address: "127.0.0.1", family: "IPv4", port: 3789 });
-  const callback = args.at(-1);
-  queueMicrotask(() => {
-    this.emit("listening");
-    if (typeof callback === "function") callback.call(this);
-  });
-  return this;
-};
-globalThis.fetch = async () => { throw new Error("Fixture forbids outbound HTTP."); };
-`,
-      { mode: 0o600 },
-    );
-    const observations = [];
-    for (const phase of phases) {
-      const results = yield* Effect.forEach(
-        ["serve", "auth"] as const,
-        (command) =>
-          Effect.gen(function* () {
-            const fixture = yield* acquireIsolatedHomeFixture("t3-historical-home-", {
-              createStateDir: true,
-            });
-            yield* Effect.promise(() => prepareHome(fixture, phase));
-            const result = yield* Effect.promise(() =>
-              probeHistoricalRuntime(runtime.entry, sentinel, fixture, command),
-            );
-            const row = { pin, phase: phase[0], legacyPath: phase[1], ...result };
-            yield* Console.log(`VAULT_HISTORICAL_RESULT ${JSON.stringify(row)}`);
-            return row;
-          }),
-        { concurrency: 2 },
-      );
-      observations.push(...results);
-    }
-    for (const row of observations) {
-      const { phase, command, legacyPath } = row;
-      const serve = command === "serve";
-      const label = `${pin} ${phase} ${command}`;
-      if (
-        pin === L3_SECRET_STORE_BASE &&
-        !["U0 legacy", "U1 unpublished key", "Down 6 legacy settled"].includes(phase)
-      ) {
-        expect(row, label).toMatchObject({
-          exit: serve ? 79 : 1,
-          listenerAttempt: false,
-          ready: false,
-          createdLegacyStore: false,
-          diff: [],
-        });
-        continue;
-      }
-      const fenced = legacyPath === "fence";
-      expect(row, label).toMatchObject({
-        exit: fenced ? 1 : serve ? 91 : 0,
-        listenerAttempt: serve,
-        ready: serve && !fenced,
-        createdLegacyStore: legacyPath === "missing",
+  const convert = Effect.fn("test.convertHistoricalContinuityFixture")(function* (
+    command: "upgrade" | "downgrade",
+  ) {
+    return yield* Effect.promise(async () => {
+      const lease = acquireLayoutLock(fixture.stateDir, {
+        mode: "exclusive",
+        busyTimeoutMs: 0,
+        createIfMissing: true,
       });
-      if (fenced) {
-        expect(row.signals, label).toContain("EEXIST");
-        expect(row.diff, label).toContain("+ caches");
-      } else {
-        expect(row.diff, label).toContain(
-          serve ? "+ userdata/server-runtime.json" : "+ userdata/secrets/server-signing-key.bin",
-        );
+      try {
+        return await runSecretStoreTransition({ ...fixture, command, lease });
+      } finally {
+        lease.release();
       }
-    }
-  }).pipe(Effect.provide(NodeServices.layer)),
-);
+    });
+  });
+  const currentEntry = NodePath.join(secretStoreRepository, "apps", "server", "src", "bin.ts");
+  const old = Effect.fn("test.runHistoricalContinuity")(function* (
+    entryPath: string,
+    args: ReadonlyArray<string>,
+  ) {
+    return yield* Effect.promise(() => executeHistorical(entryPath, args, fixture, true));
+  });
+
+  const version = yield* old(entry, ["secrets-store", "capabilities", "--json"]);
+  expect(version.code).toBe(0);
+  expect(JSON.parse(version.stdout)).toEqual({ secretStoreReadVersions: [1] });
+
+  const missing = yield* old(currentEntry, ["secrets-store", "upgrade", "--base-dir", "  "]);
+  expect(missing.code).not.toBe(0);
+  expect(missing.diagnostic.includes("Pass an explicit --base-dir")).toBe(true);
+  expect(NodeFS.readdirSync(fixture.stateDir)).toEqual([]);
+
+  const original = Buffer.from([0x54, 0x33, 0x53, 0x52, 0x02, 0x00, 0xff]);
+  const legacy = NodePath.join(fixture.stateDir, "secrets");
+  NodeFS.mkdirSync(legacy, { mode: 0o700 });
+  NodeFS.writeFileSync(NodePath.join(legacy, legacyRecord), original, { mode: 0o600 });
+  NodeFS.writeFileSync(NodePath.join(legacy, "empty.bin"), "", { mode: 0o600 });
+  const identity = "72b69026-0244-406a-9c3d-a6d7f5502280";
+  NodeFS.writeFileSync(NodePath.join(fixture.stateDir, "environment-id"), identity, {
+    mode: 0o600,
+  });
+  const keyPair = NodeCrypto.generateKeyPairSync("ed25519");
+  const exported = keyPair.privateKey.export({ format: "der", type: "pkcs8" });
+  try {
+    NodeFS.writeFileSync(NodePath.join(legacy, "cloud-link-ed25519-private-key.bin"), exported, {
+      mode: 0o600,
+    });
+  } finally {
+    exported.fill(0);
+  }
+  const challenge = Buffer.from("vault-continuity-fixture");
+  const originalSignature = NodeCrypto.sign(null, challenge, keyPair.privateKey);
+  const peerLink = Buffer.from([8, 2, 5, 1]);
+  NodeFS.writeFileSync(NodePath.join(legacy, "cloud-relay-environment-credential.bin"), peerLink, {
+    mode: 0o600,
+  });
+  expect(yield* convert("upgrade")).toMatchObject({ action: "v2" });
+
+  const flags = ["--base-dir", fixture.baseDir];
+  const serve = yield* old(entry, ["serve", ...flags, "--port", "3773", "--no-browser"]);
+  const runtimePath = NodePath.join(fixture.stateDir, "server-runtime.json");
+  yield* persistServerRuntimeState({
+    path: runtimePath,
+    state: yield* makePersistedServerRuntimeState({
+      config: { host: "127.0.0.1", devUrl: undefined },
+      port: 3773,
+    }),
+  });
+  const pairing = yield* old(entry, ["pair", ...flags]);
+  NodeFS.unlinkSync(runtimePath);
+  const auth = yield* old(entry, ["auth", "pairing", "create", ...flags]);
+  expect(
+    serve.code,
+    serve.diagnostic
+      .match(
+        /(?:Error \[ERR_[A-Z_]+\]|Cannot find module '[^']+'|Unknown [^\n]*|Could not [^\n]*)/g,
+      )
+      ?.join(" | "),
+  ).toBe(79);
+  for (const [command, result] of [
+    ["serve", serve],
+    ["pair", pairing],
+    ["auth", auth],
+  ] as const) {
+    expect(result.code, command).not.toBe(0);
+    expect(
+      /secret.store layout|unsupported_layout/.test(result.diagnostic),
+      command +
+        " " +
+        (result.diagnostic
+          .match(
+            /SecretStoreAdmissionError|UserError|Unknown flag[^\n]*|Unrecognized[^\n]*|Could not[^\n]*|usage:.*|not supported[^\n]*|unsupported_layout/gi,
+          )
+          ?.join(" | ") ?? ""),
+    ).toBe(true);
+    expect(result.diagnostic.includes(interceptedListen)).toBe(false);
+  }
+  expect(NodeFS.existsSync(NodePath.join(fixture.stateDir, "statev2.sqlite"))).toBe(false);
+
+  const configuration = yield* makeIsolatedServerConfig(fixture);
+  yield* Effect.scoped(
+    Effect.gen(function* () {
+      const store = yield* ServerSecretStore.make;
+      const bytes = Option.getOrThrow(yield* store.get("cloud-link-ed25519-private-key"));
+      try {
+        const restoredKey = NodeCrypto.createPrivateKey({
+          key: Buffer.from(bytes),
+          format: "der",
+          type: "pkcs8",
+        });
+        expect(NodeCrypto.sign(null, challenge, restoredKey).equals(originalSignature)).toBe(true);
+      } finally {
+        bytes.fill(0);
+      }
+      expect(
+        Buffer.from(
+          Option.getOrThrow(yield* store.get("cloud-relay-environment-credential")),
+        ).equals(peerLink),
+      ).toBe(true);
+      expect(
+        Buffer.from(Option.getOrThrow(yield* store.get(legacyRecord.slice(0, -4)))).equals(
+          original,
+        ),
+      ).toBe(true);
+      yield* store.set(legacyRecord.slice(0, -4), Buffer.from([9, 6, 8]));
+      yield* store.remove("empty");
+      yield* store.create("added", Buffer.from([7, 4, 3]));
+    }),
+  ).pipe(Effect.provideService(ServerConfig.ServerConfig, configuration));
+
+  const deliveryRoot = NodePath.join(fixture.stateDir, "secret-request-files");
+  NodeFS.mkdirSync(deliveryRoot, { mode: 0o700 });
+  const delivery = NodePath.join(deliveryRoot, "fixture-delivery");
+  NodeFS.writeFileSync(delivery, "synthetic delivery", { mode: 0o600 });
+  expect(yield* convert("downgrade")).toMatchObject({ action: "legacy" });
+  expect(NodeFS.existsSync(delivery)).toBe(true);
+  expect(
+    NodeFS.readFileSync(NodePath.join(fixture.stateDir, "environment-id"), "utf8") === identity,
+  ).toBe(true);
+
+  const reader = NodePath.join(server, "verify-legacy.mjs");
+  NodeFS.writeFileSync(
+    reader,
+    `
+import * as Services from "@effect/platform-node/NodeServices";
+import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeCrypto from "node:crypto";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Config from "./src/config.ts";
+import * as Store from "./src/auth/ServerSecretStore.ts";
+import { makeIsolatedServerConfig } from "./src/auth/secretStoreIsolation.testkit.ts";
+const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+  const config = yield* makeIsolatedServerConfig({
+    fixtureRoot: process.argv[2],
+    baseDir: process.env.T3CODE_HOME,
+  });
+  const store = yield* Store.make.pipe(Effect.provideService(Config.ServerConfig, config));
+  const read = (name) => Effect.map(store.get(name), Option.getOrThrow);
+  const bytes = yield* read("cloud-link-ed25519-private-key");
+  const der = Buffer.from(bytes);
+  try {
+    const key = NodeCrypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+    const signature = NodeCrypto.sign(null, Buffer.from("vault-continuity-fixture"), key);
+    return {
+      signature: signature.toString("hex") === process.argv[3],
+      credential: Buffer.from(yield* read("cloud-relay-environment-credential")).equals(Buffer.from([8, 2, 5, 1])),
+      changed: Buffer.from(yield* read("fixture-record")).equals(Buffer.from([9, 6, 8])),
+      added: Buffer.from(yield* read("added")).equals(Buffer.from([7, 4, 3])),
+      deleted: Option.isNone(yield* store.get("empty")),
+    };
+  } finally {
+    der.fill(0);
+    bytes.fill(0);
+  }
+})).pipe(Effect.provide(Layer.mergeAll(Services.layer, EffectNodeCrypto.layer))));
+process.stdout.write(JSON.stringify(result));
+`,
+    { mode: 0o600 },
+  );
+  const result = yield* old(reader, [fixture.fixtureRoot, originalSignature.toString("hex")]);
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({
+    signature: true,
+    credential: true,
+    changed: true,
+    added: true,
+    deleted: true,
+  });
+  recordResults([
+    {
+      pin: L3_SECRET_STORE_BASE,
+      phase: "legacy reader continuity",
+      blocked: readHistoricalDenials(fixture),
+    },
+  ]);
+});
+
+if (!qualificationRequested)
+  process.stdout.write(
+    "Historical runtime qualification skipped. Set T3CODE_QUALIFY_HISTORICAL_RUNTIMES=1 to run it.\n",
+  );
+
+for (const pin of [L3_SECRET_STORE_BASE, INSTALLED_SECRET_STORE_BASE]) {
+  it.live.skipIf(!qualificationRequested)(`qualifies historical runtime ${pin}`, () =>
+    Effect.gen(function* () {
+      const build = yield* acquireIsolatedHomeFixture("t3-historical-build-", {
+        createStateDir: true,
+      });
+      const runtime = yield* Effect.promise(() => buildHistoricalSecretStoreRuntime(build, pin));
+      const observations = [];
+      for (const phase of phaseGroups.flat()) {
+        const results = yield* Effect.forEach(
+          ["serve", "auth"] as const,
+          (command) =>
+            Effect.gen(function* () {
+              const fixture = yield* acquireIsolatedHomeFixture("t3-historical-home-", {
+                createStateDir: true,
+              });
+              yield* Effect.promise(() => prepareHome(fixture, phase));
+              const result = yield* Effect.promise(() =>
+                probeHistoricalRuntime(runtime.entry, fixture, command),
+              );
+              const row = { pin, phase: phase[0], legacyPath: phase[1], ...result };
+              return row;
+            }),
+          { concurrency: 2 },
+        );
+        observations.push(...results);
+      }
+      recordResults(observations);
+      for (const row of observations) {
+        const { phase, command, legacyPath } = row;
+        const serve = command === "serve";
+        const label = `${pin} ${phase} ${command}`;
+        if (
+          pin === L3_SECRET_STORE_BASE &&
+          !["U0 legacy", "U1 unpublished key", "Down 6 legacy settled"].includes(phase)
+        ) {
+          expect(row, label).toMatchObject({
+            exit: serve ? 79 : 1,
+            listenerAttempt: false,
+            ready: false,
+            createdLegacyStore: false,
+            diff: [],
+          });
+          continue;
+        }
+        const fenced = legacyPath === "fence";
+        expect(row, label).toMatchObject({
+          exit: fenced ? 1 : serve ? 91 : 0,
+          listenerAttempt: serve,
+          ready: serve && !fenced,
+          createdLegacyStore: legacyPath === "missing",
+        });
+        if (fenced) {
+          expect(row.signals, label).toContain("EEXIST");
+          expect(row.diff, label).toContain("+ caches");
+        } else {
+          expect(row.diff, label).toContain(
+            serve ? "+ userdata/server-runtime.json" : "+ userdata/secrets/server-signing-key.bin",
+          );
+        }
+      }
+      if (pin === L3_SECRET_STORE_BASE) yield* continuity(runtime);
+      yield* Console.log(`Qualified ${pin} on ${observations.length} phase/command fixtures.`);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+  );
+}

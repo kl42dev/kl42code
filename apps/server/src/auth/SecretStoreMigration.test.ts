@@ -1,28 +1,19 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fault fixtures inspect disposable filesystem images directly.
-import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
-import * as NodeUtil from "node:util";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { vi } from "vitest";
 
 import { fixtureCli } from "../cli/secretsStore.testkit.ts";
 import * as ServerConfig from "../config.ts";
 import { holdServerOwnershipLock } from "../serverOwnership.ts";
-import {
-  makePersistedServerRuntimeState,
-  persistServerRuntimeState,
-} from "../serverRuntimeState.ts";
-
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks } from "./SecretStoreLock.ts";
@@ -32,11 +23,6 @@ import {
   statusSecretStore,
   verifyAdmittedSecretStoreAtStartup,
 } from "./SecretStoreMigration.ts";
-import {
-  buildHistoricalSecretStoreRuntime,
-  L3_SECRET_STORE_BASE,
-  secretStoreRepository,
-} from "./secretStoreHistoricalRuntime.testkit.ts";
 import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
@@ -896,241 +882,6 @@ it.effect.each(["upgrade", "downgrade", "corrupt"] as const)(
         );
       }
     }).pipe(Effect.provide(NodeServices.layer)),
-);
-
-it.live(
-  "the runtime from the base commit refuses V2 and reads current records after downgrade",
-  (context) =>
-    Effect.gen(function* () {
-      const fixture = yield* acquireIsolatedHomeFixture("t3-vault-old-reader-", {
-        createStateDir: true,
-      });
-      const build = yield* Effect.promise(() =>
-        buildHistoricalSecretStoreRuntime(fixture, L3_SECRET_STORE_BASE),
-      );
-      if (build === undefined)
-        return context.skip(`Pinned commit ${L3_SECRET_STORE_BASE} is absent from this checkout.`);
-      const { server, entry } = build;
-      const execute = NodeUtil.promisify(NodeChildProcess.execFile);
-      const env = fixture.childEnv({ T3CODE_PORT: "3773" });
-      const sentinel = NodePath.join(fixture.fixtureRoot, "forbid-listener.mjs");
-      NodeFS.writeFileSync(
-        sentinel,
-        `import net from "node:net";
-net.Server.prototype.listen = () => { throw new Error("fixture attempted to listen"); };
-globalThis.fetch = async (input) => {
-  if (String(input) !== "http://127.0.0.1:3773/.well-known/t3/environment") {
-    throw new Error("fixture attempted an unexpected fetch");
-  }
-  return Response.json({
-    environmentId: "vault-fixture",
-    label: "Vault fixture",
-    platform: { os: "linux", arch: "x64" },
-    serverVersion: "0.1.11",
-    orchestrationProtocolVersion: 2,
-    capabilities: { repositoryIdentity: true },
-  });
-};
-`,
-        { mode: 0o600 },
-      );
-
-      const currentEntry = NodePath.join(secretStoreRepository, "apps", "server", "src", "bin.ts");
-      const old = (entryPath: string, args: ReadonlyArray<string>) =>
-        Effect.promise(async () => {
-          try {
-            const result = await execute(
-              process.execPath,
-              ["--import", sentinel, entryPath, ...args],
-              { env, cwd: fixture.fixtureRoot },
-            );
-            return { code: 0, stdout: result.stdout, diagnostic: "" };
-          } catch (error) {
-            const child = error as NodeChildProcess.ExecFileException & {
-              readonly stderr?: string;
-            };
-            return {
-              code: typeof child.code === "number" ? child.code : -1,
-              stdout: "",
-              diagnostic: `${typeof child.stderr === "string" ? child.stderr : ""}
-${"stdout" in child && typeof child.stdout === "string" ? child.stdout : ""}`,
-            };
-          }
-        });
-
-      const version = yield* old(entry, ["secrets-store", "capabilities", "--json"]);
-      expect(version.code).toBe(0);
-      expect(JSON.parse(version.stdout)).toEqual({ secretStoreReadVersions: [1] });
-
-      const missing = yield* old(currentEntry, ["secrets-store", "upgrade", "--base-dir", "  "]);
-      expect(missing.code).not.toBe(0);
-      expect(missing.diagnostic.includes("Pass an explicit --base-dir")).toBe(true);
-      expect(NodeFS.readdirSync(fixture.stateDir)).toEqual([]);
-
-      const original = seed(fixture);
-      const identity = "72b69026-0244-406a-9c3d-a6d7f5502280";
-      NodeFS.writeFileSync(NodePath.join(fixture.stateDir, "environment-id"), identity, {
-        mode: 0o600,
-      });
-      const keyPair = NodeCrypto.generateKeyPairSync("ed25519");
-      const exported = keyPair.privateKey.export({ format: "der", type: "pkcs8" });
-      const legacy = NodePath.join(fixture.stateDir, "secrets");
-      try {
-        NodeFS.writeFileSync(
-          NodePath.join(legacy, "cloud-link-ed25519-private-key.bin"),
-          exported,
-          {
-            mode: 0o600,
-          },
-        );
-      } finally {
-        exported.fill(0);
-      }
-      const challenge = Buffer.from("vault-continuity-fixture");
-      const originalSignature = NodeCrypto.sign(null, challenge, keyPair.privateKey);
-      const peerLink = Buffer.from([8, 2, 5, 1]);
-      NodeFS.writeFileSync(
-        NodePath.join(legacy, "cloud-relay-environment-credential.bin"),
-        peerLink,
-        {
-          mode: 0o600,
-        },
-      );
-      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
-
-      const flags = ["--base-dir", fixture.baseDir];
-      const serve = yield* old(entry, ["serve", ...flags, "--port", "3773", "--no-browser"]);
-      const runtimePath = NodePath.join(fixture.stateDir, "server-runtime.json");
-      yield* persistServerRuntimeState({
-        path: runtimePath,
-        state: yield* makePersistedServerRuntimeState({
-          config: { host: "127.0.0.1", devUrl: undefined },
-          port: 3773,
-        }),
-      });
-      const pairing = yield* old(entry, ["pair", ...flags]);
-      NodeFS.unlinkSync(runtimePath);
-      const auth = yield* old(entry, ["auth", "pairing", "create", ...flags]);
-      expect(
-        serve.code,
-        serve.diagnostic
-          .match(
-            /(?:Error \[ERR_[A-Z_]+\]|Cannot find module '[^']+'|Unknown [^\n]*|Could not [^\n]*)/g,
-          )
-          ?.join(" | "),
-      ).toBe(79);
-      for (const [command, result] of [
-        ["serve", serve],
-        ["pair", pairing],
-        ["auth", auth],
-      ] as const) {
-        expect(result.code, command).not.toBe(0);
-        expect(
-          /secret.store layout|unsupported_layout/.test(result.diagnostic),
-          command +
-            " " +
-            (result.diagnostic
-              .match(
-                /SecretStoreAdmissionError|UserError|Unknown flag[^\n]*|Unrecognized[^\n]*|Could not[^\n]*|usage:.*|not supported[^\n]*|unsupported_layout/gi,
-              )
-              ?.join(" | ") ?? ""),
-        ).toBe(true);
-        expect(result.diagnostic.includes("fixture attempted to listen")).toBe(false);
-      }
-      expect(NodeFS.existsSync(NodePath.join(fixture.stateDir, "statev2.sqlite"))).toBe(false);
-
-      const configuration = yield* makeIsolatedServerConfig(fixture);
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const store = yield* ServerSecretStore.make;
-          const bytes = Option.getOrThrow(yield* store.get("cloud-link-ed25519-private-key"));
-          try {
-            const restoredKey = NodeCrypto.createPrivateKey({
-              key: Buffer.from(bytes),
-              format: "der",
-              type: "pkcs8",
-            });
-            expect(NodeCrypto.sign(null, challenge, restoredKey).equals(originalSignature)).toBe(
-              true,
-            );
-          } finally {
-            bytes.fill(0);
-          }
-          expect(
-            Buffer.from(
-              Option.getOrThrow(yield* store.get("cloud-relay-environment-credential")),
-            ).equals(peerLink),
-          ).toBe(true);
-          expect(
-            Buffer.from(Option.getOrThrow(yield* store.get(record.slice(0, -4)))).equals(original),
-          ).toBe(true);
-          yield* store.set(record.slice(0, -4), Buffer.from([9, 6, 8]));
-          yield* store.remove(alternate.slice(0, -4));
-          yield* store.create("added", Buffer.from([7, 4, 3]));
-        }),
-      ).pipe(Effect.provideService(ServerConfig.ServerConfig, configuration));
-
-      const deliveryRoot = NodePath.join(fixture.stateDir, "secret-request-files");
-      NodeFS.mkdirSync(deliveryRoot, { mode: 0o700 });
-      const delivery = NodePath.join(deliveryRoot, "fixture-delivery");
-      NodeFS.writeFileSync(delivery, "synthetic delivery", { mode: 0o600 });
-      expect(yield* run(fixture, "downgrade")).toMatchObject({ action: "legacy" });
-      expect(NodeFS.existsSync(delivery)).toBe(true);
-      expect(
-        NodeFS.readFileSync(NodePath.join(fixture.stateDir, "environment-id"), "utf8") === identity,
-      ).toBe(true);
-
-      const reader = NodePath.join(server, "verify-legacy.mjs");
-      NodeFS.writeFileSync(
-        reader,
-        `
-import * as Services from "@effect/platform-node/NodeServices";
-import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeCrypto from "node:crypto";
-import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
-import * as Config from "./src/config.ts";
-import * as Store from "./src/auth/ServerSecretStore.ts";
-import { makeIsolatedServerConfig } from "./src/auth/secretStoreIsolation.testkit.ts";
-const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-  const config = yield* makeIsolatedServerConfig({
-    fixtureRoot: process.argv[2],
-    baseDir: process.env.T3CODE_HOME,
-  });
-  const store = yield* Store.make.pipe(Effect.provideService(Config.ServerConfig, config));
-  const read = (name) => Effect.map(store.get(name), Option.getOrThrow);
-  const bytes = yield* read("cloud-link-ed25519-private-key");
-  const der = Buffer.from(bytes);
-  try {
-    const key = NodeCrypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
-    const signature = NodeCrypto.sign(null, Buffer.from("vault-continuity-fixture"), key);
-    return {
-      signature: signature.toString("hex") === process.argv[3],
-      credential: Buffer.from(yield* read("cloud-relay-environment-credential")).equals(Buffer.from([8,2,5,1])),
-      changed: Buffer.from(yield* read("fixture-record")).equals(Buffer.from([9,6,8])),
-      added: Buffer.from(yield* read("added")).equals(Buffer.from([7,4,3])),
-      deleted: Option.isNone(yield* store.get("empty")),
-    };
-  } finally { der.fill(0); bytes.fill(0); }
-})).pipe(Effect.provide(Layer.mergeAll(Services.layer, EffectNodeCrypto.layer))));
-process.stdout.write(JSON.stringify(result));
-`,
-        { mode: 0o600 },
-      );
-      const result = yield* old(reader, [fixture.fixtureRoot, originalSignature.toString("hex")]);
-      expect(result.code).toBe(0);
-      expect(JSON.parse(result.stdout)).toEqual({
-        signature: true,
-        credential: true,
-        changed: true,
-        added: true,
-        deleted: true,
-      });
-      yield* Console.log(
-        "Pinned base: serve exited 79 before listen; pair and auth refused before SQLite; legacy reader verified signature, peer credential and current records after downgrade.",
-      );
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 
 it.effect("retains a syntactically valid marker temp with a foreign commit identity", () =>
