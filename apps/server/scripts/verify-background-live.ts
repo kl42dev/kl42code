@@ -109,7 +109,9 @@ const evidence = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-backgroun
 const home = NodePath.join(evidence, "home");
 const project = NodePath.join(evidence, "project");
 NodeFS.mkdirSync(project);
+// oxlint-disable-next-line t3code/no-raw-git-process -- Standalone live verification script outside T3 runtime.
 NodeChildProcess.execFileSync("git", ["init", "-q", project]);
+// oxlint-disable-next-line t3code/no-raw-git-process -- Standalone live verification script outside T3 runtime.
 NodeChildProcess.execFileSync("git", [
   "-C",
   project,
@@ -126,6 +128,7 @@ console.log(`Evidence: ${evidence}`);
 NodeFS.copyFileSync(import.meta.filename, NodePath.join(evidence, "verifier.ts"));
 NodeFS.writeFileSync(
   NodePath.join(evidence, "working-tree.patch"),
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Standalone live verification script outside T3 runtime.
   NodeChildProcess.execFileSync("git", ["diff", "--binary", "HEAD"], {
     cwd: root,
     maxBuffer: 32 * 1024 * 1024,
@@ -135,10 +138,12 @@ NodeFS.writeFileSync(
   NodePath.join(evidence, "manifest.json"),
   JSON.stringify(
     {
+      // oxlint-disable-next-line t3code/no-raw-git-process -- Standalone live verification script outside T3 runtime.
       revision: NodeChildProcess.execFileSync("git", ["rev-parse", "HEAD"], {
         cwd: root,
         encoding: "utf8",
       }).trim(),
+      // oxlint-disable-next-line t3code/no-raw-git-process -- Standalone live verification script outside T3 runtime.
       dirty: NodeChildProcess.execFileSync("git", ["status", "--porcelain"], {
         cwd: root,
         encoding: "utf8",

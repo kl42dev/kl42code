@@ -42,7 +42,8 @@ const candidates = values.shard
   ? (await shardedTestFiles(NodePath.resolve(positionals[0]!), values.shard)).map((file) =>
       NodePath.relative(root, file),
     )
-  : NodeChildProcess.execFileSync(
+  : // oxlint-disable-next-line t3code/no-raw-git-process -- Maintainer cached test runner outside T3 runtime.
+    NodeChildProcess.execFileSync(
       "git",
       ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
       { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },

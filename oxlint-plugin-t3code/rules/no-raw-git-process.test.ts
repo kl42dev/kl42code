@@ -129,6 +129,182 @@ describe("t3code/no-raw-git-process", () => {
     `,
   );
 
+  rule.valid(
+    "allows local helper invoked with a non-git executable",
+    `
+      import { execFile } from "node:child_process";
+
+      const runTool = (bin: string, args: string[]) => execFile(bin, args);
+      export const out = runTool("gh", ["pr", "list"]);
+    `,
+  );
+
+  rule.valid(
+    "documents non-coverage: allows later command in a shell list (not parsed beyond leading-git pattern)",
+    `
+      import { spawn } from "node:child_process";
+
+      export const child = spawn("sh", ["-c", "true && git status"]);
+    `,
+  );
+
+  rule.valid(
+    "documents non-coverage: allows external shell script invoked by path",
+    `
+      import { execFile } from "node:child_process";
+
+      export const out = execFile("./scripts/run-git.sh", []);
+    `,
+  );
+
+  rule.invalid(
+    "reports direct aliased execFile import with git",
+    `
+      import { execFile as ef } from "node:child_process";
+
+      export const out = ef("git", ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports literal sh -c git command via node:child_process spawn",
+    `
+      import { spawn } from "node:child_process";
+
+      export const child = spawn("sh", ["-c", "git status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports computed executable built from same-file string literals",
+    `
+      import { execFile } from "node:child_process";
+
+      const prefix = "g";
+      const cmd = prefix + "it";
+      export const out = execFile(cmd, ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports computed executable built from array join or path.join of literals",
+    `
+      import { execFile } from "node:child_process";
+      import * as path from "node:path";
+
+      const parts = ["g", "it"];
+      const joined = parts.join("");
+      const byPath = path.join("/usr/bin", joined);
+      export const out = execFile(byPath, ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports const-bound interpolated path ending in /git",
+    `
+      import { execFile } from "node:child_process";
+
+      const binDir = "/usr/bin";
+      const gitBin = \`\${binDir}/git\`;
+      export const out = execFile(gitBin, ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports const-bound interpolated path with dynamic prefix ending in /git",
+    `
+      import { execFile } from "node:child_process";
+
+      export const run = (dir: string) => {
+        const gitBin = \`\${dir}/git\`;
+        return execFile(gitBin, ["status"]);
+      };
+    `,
+  );
+
+  rule.invalid(
+    "reports local arrow helper taking the executable as an argument",
+    `
+      import { execFile } from "node:child_process";
+
+      const runCmd = (bin: string, args: string[]) => execFile(bin, args);
+      export const out = runCmd("git", ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports hoisted and chained local helpers forwarding the executable argument",
+    `
+      import * as ChildProcess from "effect/process/ChildProcess";
+
+      export const out = invoke("git", ["status"]);
+
+      function invoke(exe: string, args: string[]) {
+        return makeRaw(exe, args);
+      }
+
+      const makeRaw = (bin: string, args: string[]) => ChildProcess.make(bin, args);
+    `,
+  );
+
+  rule.invalid(
+    "reports local helper taking the executable via an object property parameter",
+    `
+      import { spawn } from "node:child_process";
+
+      const runSpec = ({ command, args }: { command: string; args: string[] }) =>
+        spawn(command, args);
+      export const out = runSpec({ command: "git", args: ["status"] });
+    `,
+  );
+
+  rule.invalid(
+    "reports promisified execFile alias with git",
+    `
+      import { execFile } from "node:child_process";
+      import { promisify } from "node:util";
+
+      const execFileAsync = promisify(execFile);
+      export const out = execFileAsync("git", ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports namespace util.promisify and multi-hop spawn function binding chains",
+    `
+      import * as cp from "node:child_process";
+      import * as util from "node:util";
+
+      const cpAlias = cp;
+      const ef = cpAlias.execFile;
+      const runFile = util.promisify(ef);
+      const runFile2 = runFile;
+      export const out = runFile2("git", ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports binding chain to Effect ChildProcess.make",
+    `
+      import * as ChildProcess from "effect/process/ChildProcess";
+
+      const mk = ChildProcess.make;
+      const mk2 = mk;
+      export const cmd = mk2("git", ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports local helper forwarding executable inside a nested Promise callback",
+    `
+      import { execFile } from "node:child_process";
+
+      const runAsync = (bin: string, args: string[]) =>
+        new Promise((resolve) => execFile(bin, args, () => resolve(undefined)));
+      export const out = runAsync("git", ["status"]);
+    `,
+  );
+
   rule.invalid(
     "reports resolveSpawnCommand('git', ...) outside GitProcess",
     `

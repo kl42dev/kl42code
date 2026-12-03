@@ -404,15 +404,14 @@ export default defineConfig({
         rules: { "t3code/no-raw-mcp-registration": "off" },
       },
       {
-        // GitProcess is the sole owner of production Git process starts; tests and build/dev scripts are excluded by path.
+        // GitProcess is the sole owner of production Git process starts; only real test paths are excluded here.
         files: [
           "apps/server/src/vcs/GitProcess.ts",
-          "**/*.{test,spec,testkit,fixture}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
-          "**/{test,tests,testkit,testing,fixtures,integration}/**",
+          "**/*.{test,spec,e2e,testkit}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
+          "**/{test,tests,testkit,testing,integration}/**",
           "packages/*-testing/**",
-          "scripts/**",
-          "apps/*/scripts/**",
-          "packages/*/scripts/**",
+          "scripts/scenarios/**",
+          "scripts/mobile-behavior/**",
           "evals/**",
         ],
         rules: { "t3code/no-raw-git-process": "off" },
