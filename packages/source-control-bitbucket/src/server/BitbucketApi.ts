@@ -1227,7 +1227,7 @@ export const make = Effect.gen(function* () {
             localBranch,
           });
         } else {
-          yield* git.fetchRemoteTrackingBranch({
+          yield* git.fetchRemoteTrackingBranchExplicit({
             cwd: input.cwd,
             remoteName,
             remoteBranch,

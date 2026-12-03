@@ -3226,6 +3226,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       readonly diffExcludes: ReadonlyArray<string>;
       readonly addExcludes: ReadonlyArray<string>;
     },
+    executionClass: GitProcess.GitExecutionClass = "explicit",
   ) {
     const config = env
       ? ["-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never"]
@@ -3258,7 +3259,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "GitVcsDriver.prepareCommitContext.readTree",
           cwd,
           [...config, "read-tree", ...(head.exitCode === 0 ? ["HEAD"] : ["--empty"])],
-          { env },
+          { env, executionClass },
         );
       } else {
         const inProgressHeads = [
@@ -3352,7 +3353,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ? [...config, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]
           : [...config, "add", "-A", "--", ...addPathspecs],
         {
-          ...(env ? { env } : { executionClass: "explicit" }),
+          ...(env ? { env } : {}),
+          executionClass,
           ...(fromStdin ? { stdin: addPathspecs.map((pathspec) => `${pathspec}\0`).join("") } : {}),
         },
       );
@@ -3455,7 +3457,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         protectedExcludes.addExcludes.length === 0
           ? [...config, "add", "-A"]
           : [...config, "add", "-A", "--", ":(top)", ...protectedExcludes.addExcludes],
-        env ? { env } : { executionClass: "explicit" },
+        { ...(env ? { env } : {}), executionClass },
       );
     }
     return preserveUnselectedConflicts && effectiveFilePaths
@@ -3466,137 +3468,145 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       : undefined;
   });
 
-  const prepareCommitContext: GitVcsDriver.GitVcsDriver["Service"]["prepareCommitContext"] =
-    Effect.fn("prepareCommitContext")(function* (cwd, filePaths, options) {
-      return yield* Effect.scoped(
-        Effect.gen(function* () {
-          const [indexValue = "", objectsValue = "", topLevelValue = ""] = (yield* runGitStdout(
-            "GitVcsDriver.prepareCommitContext.gitPaths",
+  const prepareCommitContextCore = Effect.fn("prepareCommitContext")(function* (
+    cwd: string,
+    filePaths: readonly string[] | undefined,
+    options: { readonly includePatch?: boolean } | undefined,
+    executionClass: GitProcess.GitExecutionClass,
+  ) {
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const [indexValue = "", objectsValue = "", topLevelValue = ""] = (yield* runGitStdout(
+          "GitVcsDriver.prepareCommitContext.gitPaths",
+          cwd,
+          ["rev-parse", "--git-path", "index", "--git-path", "objects", "--show-toplevel"],
+        )).split("\n");
+        // Git's relative paths use the physical cwd, even when the project uses a symlink.
+        const physicalCwd = yield* nativeRealPath(cwd);
+        const indexPath = path.resolve(physicalCwd, indexValue.trim());
+        const protectedExcludes = yield* protectedCommitExcludesForWorkTree(
+          cwd,
+          topLevelValue.trim() || undefined,
+        );
+        const directory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3code-commit-index-",
+        });
+        const tempIndexPath = path.join(directory, "index");
+        // Staging writes blobs; put them in the temp directory so a draft leaves nothing behind.
+        const objectDirectories = yield* runGitStdout(
+          "GitVcsDriver.prepareCommitContext.alternates",
+          cwd,
+          ["count-objects", "-v"],
+        );
+        const tempObjectsPath = path.join(directory, "objects");
+        yield* fileSystem.makeDirectory(tempObjectsPath);
+        const env = {
+          GIT_INDEX_FILE: tempIndexPath,
+          ...privateObjectDirectoryEnv(
+            tempObjectsPath,
+            path.resolve(physicalCwd, objectsValue.trim()),
+            objectDirectories,
+          ),
+        } satisfies NodeJS.ProcessEnv;
+        const config = ["-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never"];
+        if (yield* fileSystem.exists(indexPath)) {
+          const { mtime } = yield* fileSystem.stat(indexPath);
+          yield* fileSystem.copyFile(indexPath, tempIndexPath);
+          const indexTime = Option.isSome(mtime)
+            ? Math.max(0, Math.floor(mtime.value.getTime() / 1000))
+            : 0;
+          yield* fileSystem.utimes(tempIndexPath, indexTime, indexTime);
+          yield* runGit(
+            "GitVcsDriver.prepareCommitContext.expandSplitIndex",
             cwd,
-            ["rev-parse", "--git-path", "index", "--git-path", "objects", "--show-toplevel"],
-          )).split("\n");
-          // Git's relative paths use the physical cwd, even when the project uses a symlink.
-          const physicalCwd = yield* nativeRealPath(cwd);
-          const indexPath = path.resolve(physicalCwd, indexValue.trim());
-          const protectedExcludes = yield* protectedCommitExcludesForWorkTree(
-            cwd,
-            topLevelValue.trim() || undefined,
+            [...config, "update-index", "--no-split-index"],
+            { env, executionClass },
           );
-          const directory = yield* fileSystem.makeTempDirectoryScoped({
-            prefix: "t3code-commit-index-",
-          });
-          const tempIndexPath = path.join(directory, "index");
-          // Staging writes blobs; put them in the temp directory so a draft leaves nothing behind.
-          const objectDirectories = yield* runGitStdout(
-            "GitVcsDriver.prepareCommitContext.alternates",
+        } else {
+          yield* runGit(
+            "GitVcsDriver.prepareCommitContext.emptyIndex",
             cwd,
-            ["count-objects", "-v"],
+            [...config, "read-tree", "--empty"],
+            { env, executionClass },
           );
-          const tempObjectsPath = path.join(directory, "objects");
-          yield* fileSystem.makeDirectory(tempObjectsPath);
-          const env = {
-            GIT_INDEX_FILE: tempIndexPath,
-            ...privateObjectDirectoryEnv(
-              tempObjectsPath,
-              path.resolve(physicalCwd, objectsValue.trim()),
-              objectDirectories,
-            ),
-          } satisfies NodeJS.ProcessEnv;
-          const config = [
-            "-c",
-            "core.splitIndex=false",
-            "-c",
-            "splitIndex.sharedIndexExpire=never",
-          ];
-          if (yield* fileSystem.exists(indexPath)) {
-            const { mtime } = yield* fileSystem.stat(indexPath);
-            yield* fileSystem.copyFile(indexPath, tempIndexPath);
-            const indexTime = Option.isSome(mtime)
-              ? Math.max(0, Math.floor(mtime.value.getTime() / 1000))
-              : 0;
-            yield* fileSystem.utimes(tempIndexPath, indexTime, indexTime);
-            yield* runGit(
-              "GitVcsDriver.prepareCommitContext.expandSplitIndex",
-              cwd,
-              [...config, "update-index", "--no-split-index"],
-              { env },
-            );
-          } else {
-            yield* runGit(
-              "GitVcsDriver.prepareCommitContext.emptyIndex",
-              cwd,
-              [...config, "read-tree", "--empty"],
-              { env },
-            );
+        }
+        yield* stageCommitChanges(cwd, filePaths, env, protectedExcludes, executionClass);
+        const diffExcludeArgs =
+          protectedExcludes.diffExcludes.length === 0
+            ? []
+            : ["--", ":(top)", ...protectedExcludes.diffExcludes];
+
+        const stagedSummary = yield* runGitStdoutWithOptions(
+          "GitVcsDriver.prepareCommitContext.stagedSummary",
+          cwd,
+          // cwd can be a subdirectory; diff.relative would hide changes outside it.
+          ["-c", "diff.relative=false", "diff", "--cached", "--name-status", ...diffExcludeArgs],
+          { env, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
+        ).pipe(Effect.map((stdout) => stdout.trim()));
+        if (stagedSummary.length === 0) {
+          // Like git commit, a merge resolved to HEAD's tree still records its merge commit.
+          const mergeHeadPath = yield* runGitStdout(
+            "GitVcsDriver.prepareCommitContext.mergeHead",
+            cwd,
+            ["rev-parse", "--git-path", "MERGE_HEAD"],
+          );
+          if (!(yield* fileSystem.exists(path.resolve(physicalCwd, mergeHeadPath.trim())))) {
+            return null;
           }
-          yield* stageCommitChanges(cwd, filePaths, env, protectedExcludes);
-          const diffExcludeArgs =
-            protectedExcludes.diffExcludes.length === 0
-              ? []
-              : ["--", ":(top)", ...protectedExcludes.diffExcludes];
+        }
 
-          const stagedSummary = yield* runGitStdoutWithOptions(
-            "GitVcsDriver.prepareCommitContext.stagedSummary",
+        // A user-supplied message needs change detection, but no patch for generation.
+        if (options?.includePatch === false) return { stagedSummary, stagedPatch: "" };
+
+        const stagedPatch = yield* runGitStdoutWithOptions(
+          "GitVcsDriver.prepareCommitContext.stagedPatch",
+          cwd,
+          [
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--cached",
+            "--patch",
+            "--minimal",
+            ...diffExcludeArgs,
+          ],
+          {
+            env,
+            maxOutputBytes: PREPARED_COMMIT_PATCH_MAX_OUTPUT_BYTES,
+            appendTruncationMarker: true,
+          },
+        );
+
+        return {
+          stagedSummary,
+          stagedPatch,
+        };
+      }),
+    ).pipe(
+      Effect.catchTags({
+        PlatformError: (cause) =>
+          new GitCommandError({
+            operation: "GitVcsDriver.prepareCommitContext",
+            command: "git",
             cwd,
-            // cwd can be a subdirectory; diff.relative would hide changes outside it.
-            ["-c", "diff.relative=false", "diff", "--cached", "--name-status", ...diffExcludeArgs],
-            { env, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
-          ).pipe(Effect.map((stdout) => stdout.trim()));
-          if (stagedSummary.length === 0) {
-            // Like git commit, a merge resolved to HEAD's tree still records its merge commit.
-            const mergeHeadPath = yield* runGitStdout(
-              "GitVcsDriver.prepareCommitContext.mergeHead",
-              cwd,
-              ["rev-parse", "--git-path", "MERGE_HEAD"],
-            );
-            if (!(yield* fileSystem.exists(path.resolve(physicalCwd, mergeHeadPath.trim())))) {
-              return null;
-            }
-          }
+            detail: "Failed to prepare the temporary commit index.",
+            cause,
+          }),
+      }),
+    );
+  });
 
-          // A user-supplied message needs change detection, but no patch for generation.
-          if (options?.includePatch === false) return { stagedSummary, stagedPatch: "" };
+  const prepareCommitContext: GitVcsDriver.GitVcsDriver["Service"]["prepareCommitContext"] = (
+    cwd,
+    filePaths,
+    options,
+  ) => prepareCommitContextCore(cwd, filePaths, options, "automatic");
 
-          const stagedPatch = yield* runGitStdoutWithOptions(
-            "GitVcsDriver.prepareCommitContext.stagedPatch",
-            cwd,
-            [
-              "-c",
-              "diff.relative=false",
-              "diff",
-              "--no-color",
-              "--no-ext-diff",
-              "--no-textconv",
-              "--cached",
-              "--patch",
-              "--minimal",
-              ...diffExcludeArgs,
-            ],
-            {
-              env,
-              maxOutputBytes: PREPARED_COMMIT_PATCH_MAX_OUTPUT_BYTES,
-              appendTruncationMarker: true,
-            },
-          );
-
-          return {
-            stagedSummary,
-            stagedPatch,
-          };
-        }),
-      ).pipe(
-        Effect.catchTags({
-          PlatformError: (cause) =>
-            new GitCommandError({
-              operation: "GitVcsDriver.prepareCommitContext",
-              command: "git",
-              cwd,
-              detail: "Failed to prepare the temporary commit index.",
-              cause,
-            }),
-        }),
-      );
-    });
+  const prepareCommitContextExplicit: GitVcsDriver.GitVcsDriver["Service"]["prepareCommitContextExplicit"] =
+    (cwd, filePaths, options) => prepareCommitContextCore(cwd, filePaths, options, "explicit");
 
   const commit: GitVcsDriver.GitVcsDriver["Service"]["commit"] = Effect.fn("commit")(function* (
     cwd,
@@ -3620,8 +3630,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // Staging an empty result would overwrite what is already staged, so check a scratch index.
       if (
         !indexMatchesHead &&
-        (yield* prepareCommitContext(cwd, options.stage.filePaths, { includePatch: false })) ===
-          null
+        (yield* prepareCommitContextCore(
+          cwd,
+          options.stage.filePaths,
+          { includePatch: false },
+          "explicit",
+        )) === null
       ) {
         return yield* new GitVcsDriver.GitNothingToCommitError({
           operation: "GitVcsDriver.commit",
@@ -7336,6 +7350,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     statusDetailsRemote,
     readRefSnapshot,
     prepareCommitContext,
+    prepareCommitContextExplicit,
     commit: Effect.fnUntraced(function* (cwd, subject, body, options) {
       return yield* withListRefsInvalidation(cwd, commit(cwd, subject, body, options));
     }),

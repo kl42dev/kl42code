@@ -75,6 +75,7 @@ interface RecordedGitStart {
   readonly checkout: string | undefined;
   readonly args: ReadonlyArray<string>;
   readonly cwd: string | undefined;
+  readonly hasScratchIndex: boolean;
 }
 
 interface RecordedSpanClass {
@@ -93,6 +94,7 @@ const makeRecorder = () => {
       checkout: input.checkout,
       args: input.args,
       cwd: input.cwd,
+      hasScratchIndex: input.env?.GIT_INDEX_FILE !== undefined,
     });
   };
   const gitProcessLayer = Layer.effect(
@@ -274,7 +276,15 @@ const makeGitStackLayer = (
     Layer.provide(
       Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
     ),
-    Layer.provide(Layer.mock(TextGeneration.TextGeneration)({})),
+    Layer.provide(
+      Layer.mock(TextGeneration.TextGeneration)({
+        generateCommitMessage: () =>
+          Effect.succeed({
+            subject: "feat: generated commit message",
+            body: "",
+          }),
+      }),
+    ),
     Layer.provide(
       Layer.mock(ProjectService.ProjectService)({ getShell: () => Effect.succeedNone }),
     ),
@@ -1111,6 +1121,70 @@ describe("GitProcess execution classification", () => {
                 ),
               );
             }).pipe(Effect.provide(repoServiceLayer));
+          }).pipe(Effect.provide(stackLayer), Effect.withTracer(recorder.tracer));
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+
+    it.effect(
+      "classifies scratch-index preflight as explicit for live commits while keeping standalone prepareCommitContext automatic",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const recorder = makeRecorder();
+          const root = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "t3-git-class-commit-" }),
+          );
+          const stackLayer = makeGitStackLayer(root, recorder.gitProcessLayer);
+
+          yield* Effect.gen(function* () {
+            const { clone } = yield* makeRemoteAndClone;
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            const gitManager = yield* GitManager.GitManager;
+
+            // 1) Standalone prepareCommitContext (draft/review) stays automatic.
+            yield* fs.writeFileString(path.join(clone, "draft.txt"), "draft\n");
+            recorder.clear();
+            const draftContext = yield* driver.prepareCommitContext(clone);
+            expect(draftContext).not.toBeNull();
+            const draftScratchAdd = recorder.events.filter(
+              (event) => event.args.includes("add") && event.hasScratchIndex,
+            );
+            expect(draftScratchAdd.length).toBeGreaterThan(0);
+            expect(recorder.events.every((event) => event.executionClass === "automatic")).toBe(
+              true,
+            );
+
+            // 2) Live commit with stage.unverified scratch-index preflight classifies scratch add as explicit.
+            yield* runFixtureGit(clone, ["add", "draft.txt"]);
+            yield* fs.writeFileString(path.join(clone, "second.txt"), "second\n");
+            recorder.clear();
+            yield* driver.commit(clone, "feat: live unverified commit", "", {
+              stage: { unverified: true },
+            });
+            const unverifiedScratchAdd = recorder.events.filter(
+              (event) => event.args.includes("add") && event.hasScratchIndex,
+            );
+            expect(unverifiedScratchAdd.length).toBeGreaterThan(0);
+            expect(unverifiedScratchAdd.every((event) => event.executionClass === "explicit")).toBe(
+              true,
+            );
+
+            // 3) Live runStackedAction with generated commit message classifies scratch preflight add as explicit.
+            yield* fs.writeFileString(path.join(clone, "third.txt"), "third\n");
+            recorder.clear();
+            yield* gitManager.runStackedAction({
+              actionId: "commit-preflight-test",
+              cwd: clone,
+              action: "commit",
+            });
+            const generatedScratchAdd = recorder.events.filter(
+              (event) => event.args.includes("add") && event.hasScratchIndex,
+            );
+            expect(generatedScratchAdd.length).toBeGreaterThan(0);
+            expect(generatedScratchAdd.every((event) => event.executionClass === "explicit")).toBe(
+              true,
+            );
           }).pipe(Effect.provide(stackLayer), Effect.withTracer(recorder.tracer));
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     );

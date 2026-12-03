@@ -2453,7 +2453,7 @@ export const make = Effect.gen(function* () {
       settings: SourceControlTextGenerationSettings;
     }) {
       const customCommit = parseCustomCommitMessage(input.commitMessage ?? "");
-      const context = yield* gitCore.prepareCommitContext(input.cwd, input.filePaths, {
+      const context = yield* gitCore.prepareCommitContextExplicit(input.cwd, input.filePaths, {
         includePatch: customCommit === null,
       });
       if (!context) {
