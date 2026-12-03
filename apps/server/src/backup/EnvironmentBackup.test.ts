@@ -25,7 +25,7 @@ import {
   secretStoreLockPath,
 } from "../auth/SecretStoreLock.ts";
 import { SECRET_STORE_FENCE, SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
-import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
+import { acquireIsolatedHomeFixture, seedLayoutKey } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -1168,6 +1168,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         const v2Target = yield* acquireIsolatedHomeFixture("t3-backup-restore-v2-", {
           createStateDir: true,
         });
+        seedLayoutKey(v2Target.baseDir);
         yield* writeFixture(v2Target.baseDir, "userdata/settings.json", "v2-keep");
         yield* fs.writeFileString(path.join(v2Target.stateDir, "secrets"), SECRET_STORE_FENCE, {
           mode: 0o600,

@@ -11,6 +11,10 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { build } from "vite-plus/pack";
 
+import {
+  isExternalCliDependency,
+  shouldBundleCliDependency,
+} from "../../../scripts/lib/cli-external-packages.ts";
 import { buildSanitizedChildEnv } from "./auth/secretStoreIsolation.testkit.ts";
 
 const collect = <E>(stream: Stream.Stream<Uint8Array, E>) =>
@@ -82,7 +86,11 @@ export function runCliCommand() {
           entry: [NodePath.join(import.meta.dirname, "bin.ts")],
           outDir: NodePath.join(root, "pack"),
           logLevel: "error",
-          deps: { neverBundle: ["./binMain.ts"] },
+          deps: {
+            alwaysBundle: shouldBundleCliDependency,
+            neverBundle: (id) => id === "./binMain.ts" || isExternalCliDependency(id),
+            onlyBundle: false,
+          },
           outputOptions: { codeSplitting: false },
           exe: {
             fileName: "t3",

@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fault fixtures inspect disposable filesystem images directly.
 import * as NodeFS from "node:fs";
-import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -12,11 +11,14 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import { fixtureCli } from "../cli/secretsStore.testkit.ts";
+import { readServiceLayout } from "../cloud/serviceLayoutAdmission.ts";
 import * as ServerConfig from "../config.ts";
 import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks } from "./SecretStoreLock.ts";
+import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
+import { StoreDirectory } from "./secretStoreFiles.ts";
 import {
   finishOwnedSecretStoreCleanup,
   runSecretStoreTransition,
@@ -33,6 +35,61 @@ const record = "fixture-record.bin";
 const alternate = "empty.bin";
 const mtime = 1691051445;
 const interruption = new Error("fixture interruption");
+
+it.effect.each([
+  ["L13 case-variant legacy ancestor", "myhome", "MyHome", true, false],
+  ["L14 Unicode-variant legacy ancestor", "cafe\u0301", "caf\u00e9", true, false],
+  ["L0b absent state through a symlink ancestor", "home-fixture", "alias", false, false],
+  ["C22 foreign key temp through a symlink ancestor", "home-fixture", "alias", false, true],
+] as const)("%s uses the physical home", ([_label, physical, spelling, state, foreign]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-layout-spelling-");
+    const ancestor = NodePath.join(fixture.fixtureRoot, physical);
+    const alias = NodePath.join(fixture.fixtureRoot, spelling);
+    const base = state ? ancestor : NodePath.join(ancestor, "base");
+    const baseDir = state ? alias : NodePath.join(alias, "base");
+    const stateDir = NodePath.join(baseDir, "userdata");
+    NodeFS.mkdirSync(base, { recursive: true, mode: 0o700 });
+    if (state) {
+      NodeFS.mkdirSync(NodePath.join(base, "userdata", "secrets"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      if (!NodeFS.existsSync(baseDir)) return;
+    } else {
+      NodeFS.symlinkSync(ancestor, alias);
+    }
+    if (foreign) {
+      const directory = NodePath.join(base, "private-keys");
+      NodeFS.mkdirSync(directory, { mode: 0o700 });
+      NodeFS.writeFileSync(
+        NodePath.join(directory, ".server-secret-store-key.v1.next"),
+        "foreign",
+        {
+          mode: 0o600,
+        },
+      );
+    }
+    const layout = foreign
+      ? { status: "unsafe_layout", reason: "unexpected_key_temp" }
+      : { status: "legacy" };
+    const admitted = yield* SecretStoreAdmission.checkStableLayoutReadOnly(baseDir, stateDir).pipe(
+      Effect.result,
+    );
+    expect.soft(classifySecretStoreLayout(stateDir)).toEqual(layout);
+    expect.soft(readServiceLayout(stateDir)).toBe(layout.status);
+    expect
+      .soft(admitted)
+      .toMatchObject(
+        foreign
+          ? { _tag: "Failure", failure: { reason: "unexpected_key_temp" } }
+          : { _tag: "Success" },
+      );
+    expect((yield* Effect.promise(() => statusSecretStore({ baseDir, stateDir }))).action).toEqual(
+      foreign ? { refuse: "unexpected_key_temp" } : "legacy",
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 const layoutImages = [
   // Image, read-only admission, startup, status, recovery.
@@ -70,20 +127,8 @@ const layoutImages = [
   ],
   ["E: wide key directory on legacy", "admitted", "admitted", "legacy", "legacy"],
   ["E2: corrupt key on legacy", "admitted", "admitted", "legacy", "legacy"],
-  [
-    "F: group-writable legacy store",
-    "unexpected_layout",
-    "unexpected_layout",
-    "unexpected_layout",
-    "unexpected_layout",
-  ],
-  [
-    "G: look-alike legacy store",
-    "unexpected_layout",
-    "unexpected_layout",
-    "unexpected_layout",
-    "unexpected_layout",
-  ],
+  ["F: group-writable legacy store", "admitted", "admitted", "legacy", "legacy"],
+  ["G: look-alike legacy store", "admitted", "admitted", "legacy", "legacy"],
   [
     "H: wide sealed store",
     "unexpected_layout",
@@ -318,12 +363,7 @@ it.effect.each(layoutImages)("agrees across store entry points for %s", ([scenar
       after,
     ];
     yield* Console.log("VAULT_LAYOUT_AGREEMENT", JSON.stringify({ scenario, answers }));
-    const caseSensitive =
-      scenario === "G: look-alike legacy store" &&
-      !NodeFS.existsSync(NodePath.join(fixture.stateDir, "secrets"));
-    expect(answers).toEqual(
-      caseSensitive ? ["admitted", "admitted", "legacy", "legacy"] : expected,
-    );
+    expect(answers).toEqual(expected);
     if (
       scenario === "J: foreign sealed entry" ||
       scenario === "K: corrupt record and foreign sealed entry"
@@ -336,7 +376,7 @@ it.effect.each(layoutImages)("agrees across store entry points for %s", ([scenar
 
 it.effect.each([
   ["the scratch is published before open", "admitted"],
-  ["opening the scratch is denied", "unexpected_artifact"],
+  ["opening the scratch is denied", "unreadable_image"],
 ] as const)("read-only admission when %s", ([scenario, expected]) =>
   Effect.gen(function* () {
     const fixture = yield* acquireIsolatedHomeFixture("t3-scratch-open-race-", {
@@ -348,31 +388,27 @@ it.effect.each([
     const destination = NodePath.join(sealed, record);
     const scratch = NodePath.join(sealed, ".record.11111111-2222-4333-8444-555555555555.tmp");
     NodeFS.copyFileSync(destination, scratch, NodeFS.constants.COPYFILE_EXCL);
-    const fs = NodeModule.createRequire(import.meta.url)("node:fs") as typeof NodeFS;
-    const open = fs.openSync;
+    const open = StoreDirectory.prototype.file;
     let sawScratch = false;
-    const seam = vi.spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
-      if (target === scratch) {
+    using _seam = vi.spyOn(StoreDirectory.prototype, "file").mockImplementation(function (
+      this: StoreDirectory,
+      ...args
+    ) {
+      if (args[0] === NodePath.basename(scratch)) {
         sawScratch = true;
         if (scenario === "opening the scratch is denied") {
           throw Object.assign(new Error("Fixture open refused."), { code: "EACCES" });
         }
         NodeFS.renameSync(scratch, destination);
       }
-      return open(target, flags, mode);
+      return open.apply(this, args);
     });
-    NodeModule.syncBuiltinESMExports();
-    try {
-      const admission = yield* SecretStoreAdmission.checkStableLayoutReadOnly(
-        fixture.baseDir,
-        fixture.stateDir,
-      ).pipe(Effect.result);
-      expect(sawScratch).toBe(true);
-      expect(admission._tag === "Success" ? "admitted" : admission.failure.reason).toBe(expected);
-    } finally {
-      seam.mockRestore();
-      NodeModule.syncBuiltinESMExports();
-    }
+    const admission = yield* SecretStoreAdmission.checkStableLayoutReadOnly(
+      fixture.baseDir,
+      fixture.stateDir,
+    ).pipe(Effect.result);
+    expect(sawScratch).toBe(true);
+    expect(admission._tag === "Success" ? "admitted" : admission.failure.reason).toBe(expected);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -974,28 +1010,53 @@ it.effect("refuses a concurrent layout borrower before writing conversion state"
   }),
 );
 
-it.effect("refuses an aliased state directory and unsupported platform", () =>
-  Effect.gen(function* () {
-    const fixture = yield* acquireIsolatedHomeFixture("t3-convert-aliased-", {
-      createBaseDir: true,
-    });
-    const target = NodePath.join(fixture.fixtureRoot, "independent-state");
-    NodeFS.mkdirSync(target, { mode: 0o700 });
-    NodeFS.symlinkSync(target, fixture.stateDir);
-    expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
-      action: { refuse: "unsafe_home" },
-    });
-    expect(NodeFS.readdirSync(target)).toEqual([]);
-    const supportedPath = yield* acquireIsolatedHomeFixture("t3-convert-unqualified-", {
-      createStateDir: true,
-    });
-    expect(
-      yield* Effect.promise(() => statusSecretStore({ ...supportedPath, platform: "win32" })),
-    ).toMatchObject({
-      action: { refuse: "unsupported_filesystem" },
-    });
-    expect(NodeFS.readdirSync(supportedPath.stateDir)).toEqual([]);
-  }),
+it.effect(
+  "uses legacy compatibility for untouched homes and the native observer for marked homes",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-convert-aliased-", {
+        createBaseDir: true,
+      });
+      const target = NodePath.join(fixture.fixtureRoot, "independent-state");
+      NodeFS.mkdirSync(target, { mode: 0o700 });
+      NodeFS.symlinkSync(target, fixture.stateDir);
+      expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
+        action: "legacy",
+      });
+      expect(NodeFS.readdirSync(target)).toEqual([]);
+      NodeFS.writeFileSync(
+        NodePath.join(target, "secret-store-layout.json"),
+        '{"version":1,"phase":"legacy"}',
+        {
+          mode: 0o600,
+        },
+      );
+      expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
+        action: { refuse: "unsafe_home" },
+      });
+      const supportedPath = yield* acquireIsolatedHomeFixture("t3-convert-unqualified-", {
+        createStateDir: true,
+      });
+      expect(
+        yield* Effect.promise(() => statusSecretStore({ ...supportedPath, platform: "win32" })),
+      ).toMatchObject({
+        action: "legacy",
+      });
+      expect(NodeFS.readdirSync(supportedPath.stateDir)).toEqual([]);
+      NodeFS.writeFileSync(
+        NodePath.join(supportedPath.stateDir, "secret-store-layout.json"),
+        '{"version":1,"phase":"legacy"}',
+        {
+          mode: 0o600,
+        },
+      );
+      expect(
+        yield* Effect.promise(() => statusSecretStore({ ...supportedPath, platform: "win32" })),
+      ).toMatchObject({
+        action: { refuse: "unsupported_filesystem" },
+      });
+      expect(NodeFS.readdirSync(supportedPath.stateDir)).toEqual(["secret-store-layout.json"]);
+    }),
 );
 
 it.effect("a disk-full interruption leaves the original intact and permits an explicit retry", () =>

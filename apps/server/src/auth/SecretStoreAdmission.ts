@@ -20,9 +20,6 @@ import {
   type LayoutLockMode,
 } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout, probeStateDirectoryStatus } from "./secretStoreLayout.ts";
-import { decideSecretStoreRecovery } from "./secretStoreRecovery.ts";
-import { observeLocalKey } from "./LocalKeyStore.ts";
-import { isSecretStoreDiskError, openSecretStoreHome } from "./secretStoreFiles.ts";
 
 export { probeStateDirectoryStatus };
 
@@ -196,25 +193,6 @@ const checkLayoutClassification = Effect.fn("SecretStoreAdmission.checkLayoutCla
       return yield* refusal("layout_recovery");
     if (status !== "v2") return yield* refusal(classification.reason ?? status);
     if (purpose === "legacy") return yield* refusal("unsupported_layout");
-
-    const decision = yield* Effect.try({
-      try: () => {
-        using home = openSecretStoreHome(baseDir, canonicalStateDir);
-        using local = observeLocalKey(home, classification.keyId);
-        return decideSecretStoreRecovery("v2", {
-          depth: "layout",
-          key: local.entry,
-          ...(local.temp === undefined ? {} : { keyTemp: local.temp }),
-        });
-      },
-      catch: (cause) =>
-        refusal(
-          isSecretStoreDiskError(cause) && cause.reason === "unsupported_filesystem"
-            ? cause.reason
-            : "unsafe_home",
-        ),
-    });
-    if (typeof decision === "object") return yield* refusal(decision.refuse);
   },
 );
 

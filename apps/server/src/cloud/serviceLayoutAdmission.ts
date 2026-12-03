@@ -36,11 +36,7 @@ export function findBlockingServiceUpdateFence(
 }
 
 export function readServiceLayout(stateDir: string) {
-  const directory = resolveStateDirectory(stateDir);
-  if (directory.status === "absent") return "legacy";
-  return directory.status === "directory"
-    ? classifySecretStoreLayout(directory.canonicalStateDir).status
-    : "unsafe_layout";
+  return classifySecretStoreLayout(stateDir).status;
 }
 
 type ServiceLayoutUse = "legacy" | "stable" | "owned-start";
@@ -143,7 +139,7 @@ export function acquireLiveServiceLayout(
   };
   const resolveDatabaseDirectory = () => {
     try {
-      return NodePath.dirname(NodeFS.realpathSync(databasePath));
+      return NodePath.dirname(NodeFS.realpathSync.native(databasePath));
     } catch (cause) {
       if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
       if (NodeFS.lstatSync(databasePath, { throwIfNoEntry: false }) !== undefined) throw cause;
@@ -162,13 +158,21 @@ export function acquireLiveServiceLayout(
     const resolved = resolveStateDirectory(stateDir);
     const databaseDirectory = resolveDatabaseDirectory();
     if (resolved.status === "absent" && databaseDirectory === undefined) {
+      const status = readServiceLayout(stateDir);
+      const cleanup = status === "legacy_cleanup" && use === "owned-start";
+      if (status !== "legacy" && !cleanup) return { ok: false, reason: status } as const;
       return {
         ok: true,
-        version: 1,
-        cleanup: false,
+        version: cleanup ? 2 : 1,
+        cleanup,
         assertHeld: () => {
-          if (resolveStateDirectory(stateDir).status !== "absent") {
-            throw new Error("The T3 state directory appeared during preflight.");
+          if (
+            resolveStateDirectory(stateDir).status !== "absent" ||
+            readServiceLayout(stateDir) !== status
+          ) {
+            throw new Error(
+              "The T3 state directory or secret-store layout changed during preflight.",
+            );
           }
           assertFenceAbsent();
         },

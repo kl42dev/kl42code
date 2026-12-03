@@ -112,11 +112,11 @@ export function resolveDatabasePath(logicalPath: string): string {
   let current = logicalPath;
   for (let hops = 0; hops < 40; hops++) {
     try {
-      return NodeFS.realpathSync(current);
+      return NodeFS.realpathSync.native(current);
     } catch (cause) {
       if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
     }
-    const parent = NodeFS.realpathSync(NodePath.dirname(current));
+    const parent = NodeFS.realpathSync.native(NodePath.dirname(current));
     try {
       const link = NodeFS.readlinkSync(current);
       current = NodePath.isAbsolute(link) ? link : `${parent}${NodePath.sep}${link}`;
@@ -130,7 +130,7 @@ export function resolveDatabasePath(logicalPath: string): string {
 
 export function serviceDatabaseDirectories(stateDir: string): ReadonlyArray<string> {
   try {
-    const canonical = NodeFS.realpathSync(stateDir);
+    const canonical = NodeFS.realpathSync.native(stateDir);
     const paths = ["statev2.sqlite", "state.sqlite"].map((file) =>
       NodePath.dirname(resolveDatabasePath(NodePath.join(canonical, file))),
     );

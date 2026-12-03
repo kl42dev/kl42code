@@ -20,7 +20,8 @@ import {
   openSecretStoreHome,
   SecretStoreDiskError,
 } from "../auth/secretStoreFiles.ts";
-import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
+import { classifySecretStoreLayout, probeUntouchedSecretStore } from "../auth/secretStoreLayout.ts";
+import { observeSecretStoreStatus } from "../auth/secretStoreObserver.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { proveSecretStoreRollback } from "../cloud/secretStoreRollback.ts";
 import { isExactServiceVersion } from "../cloud/serviceProtocol.ts";
@@ -102,20 +103,24 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
         : diskReason(cause),
       statusCommand,
     );
-  const stateExists = yield* Effect.try({
-    try: () => {
-      using home = openSecretStoreBase(paths.baseDir, paths.stateDir, platform, architecture);
-      if (home === undefined && operation !== "recover") {
-        throw new SecretStoreDiskError({ reason: "unsafe_home" });
-      }
-      using state = home?.base.directory("userdata", "home");
-      if (state !== undefined && !state.native.isLocalStoreVolume(state.fd)) {
-        throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
-      }
-      return state !== undefined;
-    },
-    catch: explainHomeError,
-  });
+  const untouched =
+    operation === "recover" && probeUntouchedSecretStore(paths.stateDir) === "legacy";
+  const stateExists =
+    untouched ||
+    (yield* Effect.try({
+      try: () => {
+        using home = openSecretStoreBase(paths.baseDir, paths.stateDir, platform, architecture);
+        if (home === undefined && operation !== "recover") {
+          throw new SecretStoreDiskError({ reason: "unsafe_home" });
+        }
+        using state = home?.base.directory("userdata", "home");
+        if (state !== undefined && !state.native.isLocalStoreVolume(state.fd)) {
+          throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
+        }
+        return state !== undefined;
+      },
+      catch: explainHomeError,
+    }));
   if (!stateExists && operation === "downgrade")
     return yield* fail("already_legacy", statusCommand);
   if (!stateExists && operation === "recover") {
@@ -218,8 +223,12 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
   ) {
     return yield* fail("service_selection_changed", retryCommand);
   }
-  if (operation === "upgrade") {
+  if (operation === "recover" && probeUntouchedSecretStore(paths.stateDir) === "legacy") {
     const current = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
+    if (current.action === "legacy") return current;
+  }
+  if (operation === "upgrade") {
+    const current = yield* Effect.promise(() => observeSecretStoreStatus(pathsOnHost));
     if (current.upgradeRefusal !== undefined)
       return yield* fail(current.upgradeRefusal, statusCommand);
     if (current.action === "legacy") {

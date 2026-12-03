@@ -34,6 +34,7 @@ import {
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import {
   acquireIsolatedHomeFixture,
+  seedLayoutKey,
   type IsolatedHomeFixture,
 } from "./secretStoreIsolation.testkit.ts";
 
@@ -108,6 +109,7 @@ it.effect.each(["unsupported_layout", "restore_journal"] as const)(
       NodeFS.writeFileSync(database, "");
       NodeFS.symlinkSync(database, NodePath.join(fixture.stateDir, "statev2.sqlite"));
       if (reason === "unsupported_layout") {
+        seedLayoutKey(fixture.fixtureRoot);
         NodeFS.writeFileSync(NodePath.join(physical, "secret-store-layout.json"), sealedMarker, {
           mode: 0o600,
         });
@@ -705,7 +707,8 @@ it.effect(
         { status: "unsafe_layout", reason: "unexpected_artifact" },
       );
       assert.equal(
-        (yield* withState((stateDir) => {
+        (yield* withState((stateDir, baseDir) => {
+          seedLayoutKey(baseDir);
           NodeFS.mkdirSync(NodePath.join(stateDir, "secrets"), { mode: 0o700 });
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
@@ -722,7 +725,8 @@ it.effect(
       );
 
       assert.equal(
-        (yield* withState((stateDir) => {
+        (yield* withState((stateDir, baseDir) => {
+          seedLayoutKey(baseDir);
           NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json"), sealedMarker, {
             mode: 0o600,
           });
