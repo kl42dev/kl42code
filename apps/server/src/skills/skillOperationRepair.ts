@@ -41,6 +41,7 @@ import {
   parseSkillIdentity,
   sameSkillCheckoutWitness,
   serializeSkillIdentity,
+  type SkillCheckoutWitness,
   type SkillSerializedIdentity,
 } from "./skillCheckoutWitness.ts";
 import {
@@ -645,6 +646,93 @@ function composeCheckoutGoneLiveCheck(
   });
 }
 
+// A.29: SQL-only check inside a durable transaction verifying that a present-unregistered checkout's
+// registration (project for registered root; project + thread for worktree) still does not resolve.
+const isCheckoutStillUnregisteredSql = Effect.fn(
+  "skillOperationRepair.isCheckoutStillUnregisteredSql",
+)(function* (
+  sql: SqlClient.SqlClient,
+  witness: SkillCheckoutWitness,
+  observedRepointedWorktreePath: string | null,
+): Effect.fn.Return<boolean, SqlError.SqlError> {
+  if (
+    witness.scope === "environment" ||
+    witness.projectId === null ||
+    witness.workspaceRoot === null
+  ) {
+    return false;
+  }
+  const [projectRow] = yield* sql<{ readonly workspaceRoot: string }>`
+    SELECT workspace_root AS workspaceRoot
+    FROM projection_projects
+    WHERE project_id = ${witness.projectId} AND deleted_at IS NULL
+  `;
+  if (projectRow === undefined || projectRow.workspaceRoot !== witness.workspaceRoot) {
+    return true;
+  }
+  // For registered-root checkouts, the project IS the registration (R-90 / A.29): active project
+  // at the recorded workspaceRoot means the registration came back.
+  if (witness.scope === "registered") {
+    return false;
+  }
+  if (witness.requested.kind !== "checkout") {
+    return false;
+  }
+  const [threadRow] = yield* sql<{
+    readonly projectId: string;
+    readonly worktreePath: string | null;
+  }>`
+    SELECT
+      project_id AS projectId,
+      json_extract(payload_json, '$.worktreePath') AS worktreePath
+    FROM orchestration_v2_projection_threads
+    WHERE thread_id = ${witness.requested.threadId} AND deleted_at IS NULL
+  `;
+  if (
+    threadRow === undefined ||
+    threadRow.projectId !== witness.projectId ||
+    typeof threadRow.worktreePath !== "string"
+  ) {
+    return true;
+  }
+  if (threadRow.worktreePath === witness.boundaryPath) {
+    return false;
+  }
+  // Thread is still active on a worktree path: allow only if it stayed on the exact repointed
+  // path already proved outside SQLite not to resolve to boundaryPath.
+  return (
+    observedRepointedWorktreePath !== null &&
+    threadRow.worktreePath === observedRepointedWorktreePath
+  );
+});
+
+const composeCheckoutUnregisteredLiveCheck = Effect.fn(
+  "skillOperationRepair.composeCheckoutUnregisteredLiveCheck",
+)(function* (
+  sql: SqlClient.SqlClient,
+  witness: SkillCheckoutWitness,
+  observedRepointedWorktreePath: string | null,
+  callerCheckLive: Effect.Effect<boolean, SqlError.SqlError> | undefined,
+  onRegistrationReturned: () => void,
+): Effect.fn.Return<boolean, SqlError.SqlError> {
+  if (callerCheckLive !== undefined) {
+    const callerLive = yield* callerCheckLive;
+    if (!callerLive) {
+      return false;
+    }
+  }
+  const stillUnregistered = yield* isCheckoutStillUnregisteredSql(
+    sql,
+    witness,
+    observedRepointedWorktreePath,
+  );
+  if (!stillUnregistered) {
+    onRegistrationReturned();
+    return false;
+  }
+  return true;
+});
+
 function serializeObservedLeafSummary(
   summary: SkillTreeSummary | null,
 ): CopyRepairObservedLeafSummary | null {
@@ -974,7 +1062,15 @@ function makeCopyRepairOperationObserver(deps: {
           plan.leaf,
         ),
       );
-      if (Result.isFailure(proofResult) || proofResult.success.kind !== expectedProofKind) {
+      if (
+        Result.isFailure(proofResult) ||
+        (proofResult.success.kind !== expectedProofKind &&
+          !(
+            plan.finishDisposition === "checkout-unregistered" &&
+            operation.steps[0]?.state === "pending" &&
+            proofResult.success.kind === "present"
+          ))
+      ) {
         return null;
       }
       return [];
@@ -2614,7 +2710,8 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
   deps: CopyRepairDependencies,
   input: CopyRepairApplyInput,
 ): Effect.fn.Return<Executor.SkillOperationExecuteResult, SkillOperationExecutorError> {
-  return yield* deps.executor.execute({
+  let unregisteredRegistrationReturned = false;
+  const executed = deps.executor.execute({
     session: input.session,
     environmentId: input.environmentId,
     reviewId: input.reviewId,
@@ -2622,6 +2719,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
     operationClass: "filesystem",
     direction: "repair",
     seal: Effect.fn("skillOperationRepair.applyCopyRepair.seal")(function* (claimedReview) {
+      unregisteredRegistrationReturned = false;
       if (claimedReview.action !== "repair-copy") {
         return yield* toRepairExecutorError("review-invalid");
       }
@@ -2918,10 +3016,23 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
           leafKey,
         });
 
-        // checkout-unregistered explicitly resolves deleted or repointed project registrations.
+        // A.29: checkout-unregistered re-checks in its live check (both reserve and final commit)
+        // that the registration still does not resolve; if it came back, refuse changed / roll back.
+        const observedRepointedWorktreePath =
+          inspected.destinationProof?.kind === "present-unregistered"
+            ? (inspected.destinationProof.repointedWorktreePath ?? null)
+            : null;
         const checkLive =
           meta.finishDisposition === "checkout-unregistered"
-            ? input.checkLive
+            ? composeCheckoutUnregisteredLiveCheck(
+                deps.sql,
+                meta.witness,
+                observedRepointedWorktreePath,
+                input.checkLive,
+                () => {
+                  unregisteredRegistrationReturned = true;
+                },
+              )
             : meta.finishDisposition === "checkout-gone"
               ? composeCheckoutGoneLiveCheck(
                   deps.sql,
@@ -2954,98 +3065,112 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
           steps,
           ...(checkLive === undefined ? {} : { checkLive }),
           observer: makeCopyRepairOperationObserver(deps),
-          commitApplied: (opId) => {
-            if (meta.placementEffect === "delete-before-placement") {
-              if (validatedDeleteDraft === null) {
-                return Effect.fail(
-                  new SkillOperationSettlementError({ reason: "invalid-settlement" }),
+          commitApplied: Effect.fn("skillOperationRepair.applyCopyRepair.commitAcknowledge")(
+            function* (opId) {
+              if (meta.finishDisposition === "checkout-unregistered") {
+                const stillUnregistered = yield* isCheckoutStillUnregisteredSql(
+                  deps.sql,
+                  meta.witness,
+                  observedRepointedWorktreePath,
                 );
+                if (!stillUnregistered) {
+                  return yield* new SkillOperationSettlementError({
+                    reason: "placement-conflict",
+                  });
+                }
               }
-              return deps.placementStore.deleteCopyPlacementCas(validatedDeleteDraft).pipe(
-                Effect.asVoid,
-                Effect.catchTags({
-                  SkillPlacementStoreError: (error) =>
-                    Effect.fail(mapPlacementSettlementFailure(error)),
-                }),
-              );
-            }
-            if (meta.placementEffect === "reconcile-before-placement") {
-              if (
-                validatedUpdateDraft === null ||
-                meta.beforePlacement === null ||
-                meta.observedLeafSummary === null
-              ) {
-                return Effect.fail(
-                  new SkillOperationSettlementError({ reason: "invalid-settlement" }),
-                );
-              }
-              return deps.placementStore
-                .updateCopyPlacementCas(validatedUpdateDraft, {
-                  installedFingerprint: meta.beforePlacement.installedFingerprint,
-                  treeFingerprint: meta.observedLeafSummary.digest,
-                  entryIdentity: parseSkillIdentity(meta.observedLeafSummary.identity),
-                  lastOperationId: opId,
-                })
-                .pipe(
+              if (meta.placementEffect === "delete-before-placement") {
+                if (validatedDeleteDraft === null) {
+                  return yield* new SkillOperationSettlementError({
+                    reason: "invalid-settlement",
+                  });
+                }
+                return yield* deps.placementStore.deleteCopyPlacementCas(validatedDeleteDraft).pipe(
                   Effect.asVoid,
                   Effect.catchTags({
                     SkillPlacementStoreError: (error) =>
                       Effect.fail(mapPlacementSettlementFailure(error)),
                   }),
                 );
-            }
-            if (meta.placementEffect === "reconcile-published-placement") {
-              if (
-                validatedUpdateDraft === null ||
-                meta.publishedTarget === null ||
-                meta.observedLeafSummary === null
-              ) {
-                return Effect.fail(
-                  new SkillOperationSettlementError({ reason: "invalid-settlement" }),
-                );
               }
-              return deps.placementStore
-                .updateCopyPlacementCas(validatedUpdateDraft, {
-                  installedFingerprint: meta.publishedTarget.installedFingerprint,
-                  treeFingerprint: meta.observedLeafSummary.digest,
-                  entryIdentity: parseSkillIdentity(meta.observedLeafSummary.identity),
-                  lastOperationId: opId,
+              if (meta.placementEffect === "reconcile-before-placement") {
+                if (
+                  validatedUpdateDraft === null ||
+                  meta.beforePlacement === null ||
+                  meta.observedLeafSummary === null
+                ) {
+                  return yield* new SkillOperationSettlementError({
+                    reason: "invalid-settlement",
+                  });
+                }
+                return yield* deps.placementStore
+                  .updateCopyPlacementCas(validatedUpdateDraft, {
+                    installedFingerprint: meta.beforePlacement.installedFingerprint,
+                    treeFingerprint: meta.observedLeafSummary.digest,
+                    entryIdentity: parseSkillIdentity(meta.observedLeafSummary.identity),
+                    lastOperationId: opId,
+                  })
+                  .pipe(
+                    Effect.asVoid,
+                    Effect.catchTags({
+                      SkillPlacementStoreError: (error) =>
+                        Effect.fail(mapPlacementSettlementFailure(error)),
+                    }),
+                  );
+              }
+              if (meta.placementEffect === "reconcile-published-placement") {
+                if (
+                  validatedUpdateDraft === null ||
+                  meta.publishedTarget === null ||
+                  meta.observedLeafSummary === null
+                ) {
+                  return yield* new SkillOperationSettlementError({
+                    reason: "invalid-settlement",
+                  });
+                }
+                return yield* deps.placementStore
+                  .updateCopyPlacementCas(validatedUpdateDraft, {
+                    installedFingerprint: meta.publishedTarget.installedFingerprint,
+                    treeFingerprint: meta.observedLeafSummary.digest,
+                    entryIdentity: parseSkillIdentity(meta.observedLeafSummary.identity),
+                    lastOperationId: opId,
+                  })
+                  .pipe(
+                    Effect.asVoid,
+                    Effect.catchTags({
+                      SkillPlacementStoreError: (error) =>
+                        Effect.fail(mapPlacementSettlementFailure(error)),
+                    }),
+                  );
+              }
+              // placementEffect === "none": ensure no concurrent placement row appeared in the slot.
+              return yield* deps.placementStore
+                .checkFreshCopySlotVacant({
+                  scopeKind,
+                  projectId: meta.witness.projectId,
+                  checkoutKey: meta.witness.checkoutKey,
+                  rootKind: ".agents/skills",
+                  ownedRootId,
+                  leafKey,
+                  ...(inspected.originalPlan.mode === "undo-remove-copy"
+                    ? { placementId: inspected.originalPlan.restorePlacement.placementId }
+                    : {}),
                 })
                 .pipe(
-                  Effect.asVoid,
+                  Effect.flatMap((vacancy) =>
+                    vacancy.kind === "vacant"
+                      ? Effect.void
+                      : Effect.fail(
+                          new SkillOperationSettlementError({ reason: "placement-conflict" }),
+                        ),
+                  ),
                   Effect.catchTags({
                     SkillPlacementStoreError: (error) =>
                       Effect.fail(mapPlacementSettlementFailure(error)),
                   }),
                 );
-            }
-            // placementEffect === "none": ensure no concurrent placement row appeared in the slot.
-            return deps.placementStore
-              .checkFreshCopySlotVacant({
-                scopeKind,
-                projectId: meta.witness.projectId,
-                checkoutKey: meta.witness.checkoutKey,
-                rootKind: ".agents/skills",
-                ownedRootId,
-                leafKey,
-                ...(inspected.originalPlan.mode === "undo-remove-copy"
-                  ? { placementId: inspected.originalPlan.restorePlacement.placementId }
-                  : {}),
-              })
-              .pipe(
-                Effect.flatMap((vacancy) =>
-                  vacancy.kind === "vacant"
-                    ? Effect.void
-                    : Effect.fail(
-                        new SkillOperationSettlementError({ reason: "placement-conflict" }),
-                      ),
-                ),
-                Effect.catchTags({
-                  SkillPlacementStoreError: (error) =>
-                    Effect.fail(mapPlacementSettlementFailure(error)),
-                }),
-              );
-          },
+            },
+          ),
         } satisfies Executor.SkillOperationSealedPlan;
       }
 
@@ -3599,4 +3724,11 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
       } satisfies Executor.SkillOperationSealedPlan;
     }),
   });
+  return yield* executed.pipe(
+    Effect.mapError((error) =>
+      unregisteredRegistrationReturned && error.reason === "stale-grant"
+        ? toRepairExecutorError("changed", error.cause, COPY_REPAIR_REFUSAL_GUIDANCE.changed)
+        : error,
+    ),
+  );
 });

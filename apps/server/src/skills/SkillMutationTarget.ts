@@ -244,6 +244,8 @@ export type PresentUnregisteredCheckoutProof = {
   readonly boundaryPath: string;
   readonly boundary: Directory;
   readonly observedAt: string;
+  /** When unregistered because an active worktree thread now points elsewhere, that raw thread path. */
+  readonly repointedWorktreePath?: string;
 };
 
 export type RepairDestinationProof =
@@ -1129,14 +1131,18 @@ const make = Effect.gen(function* () {
     return "matched";
   });
 
+  // Untraced: internal helper already covered by the enclosing traced proveDestinationRecoveryOrGone / verifyCheckoutGone spans.
   const checkRegistrationStatus = Effect.fnUntraced(function* (
     witness: SkillCheckoutWitness,
   ): Effect.fn.Return<
-    "registered" | "unregistered" | "project-repointed",
+    {
+      readonly status: "registered" | "unregistered" | "project-repointed";
+      readonly repointedWorktreePath?: string;
+    },
     SkillMutationTargetError
   > {
     if (witness.scope === "environment") {
-      return "registered";
+      return { status: "registered" };
     }
     if (witness.projectId === null || witness.workspaceRoot === null) {
       return yield* refuse("target-unavailable");
@@ -1149,10 +1155,10 @@ const make = Effect.gen(function* () {
       project.value.deletedAt !== null ||
       project.value.projectId !== witness.projectId
     ) {
-      return "unregistered";
+      return { status: "unregistered" };
     }
     if (project.value.workspaceRoot !== witness.workspaceRoot) {
-      return "project-repointed";
+      return { status: "project-repointed" };
     }
     // R-90 (A.29): for registered-root checkouts, the project is the registration; only worktrees depend on the thread.
     if (witness.scope === "worktree") {
@@ -1168,10 +1174,10 @@ const make = Effect.gen(function* () {
         thread.deletedAt !== null ||
         thread.projectId !== witness.projectId
       ) {
-        return "unregistered";
+        return { status: "unregistered" };
       }
       if (thread.worktreePath === null) {
-        return "unregistered";
+        return { status: "unregistered" };
       }
       if (thread.worktreePath !== witness.boundaryPath) {
         // R-89 (A.29): a failed bounded lookup of the thread's worktree path refuses unreadable
@@ -1183,14 +1189,14 @@ const make = Effect.gen(function* () {
         const resolvedPath =
           resolvedWt.status === "found" ? resolvedWt.canonicalPath : resolvedWt.canonicalLocation;
         if (resolvedPath !== witness.boundaryPath) {
-          return "unregistered";
+          return { status: "unregistered", repointedWorktreePath: thread.worktreePath };
         }
       }
     }
-    return "registered";
+    return { status: "registered" };
   });
 
-  // R-91: bounded readability probe (open directory and read at most one entry; never reads full directory).
+  // Untraced: single-caller bounded readability probe (opendir + at most one read) inside the traced verifyCheckoutGone span.
   const verifyDirectoryReadableBounded = Effect.fnUntraced(function* (
     dirPath: string,
   ): Effect.fn.Return<void, SkillMutationTargetError> {
@@ -1251,7 +1257,8 @@ const make = Effect.gen(function* () {
       return yield* refuse("protected");
     }
 
-    const registrationStatus = yield* checkRegistrationStatus(witness);
+    const registration = yield* checkRegistrationStatus(witness);
+    const registrationStatus = registration.status;
 
     // Strict no-follow component-by-component walk from root to witness.boundaryPath.
     const parsed = path.parse(witness.boundaryPath);
@@ -1320,6 +1327,9 @@ const make = Effect.gen(function* () {
             witness.boundaryPath,
             lastExistingDir,
           ]),
+          ...(registration.repointedWorktreePath === undefined
+            ? {}
+            : { repointedWorktreePath: registration.repointedWorktreePath }),
         } satisfies PresentUnregisteredCheckoutProof;
       }
       // Boundary path still exists with a different inode (replacement) or active registration failed -> never gone.
@@ -1425,7 +1435,8 @@ const make = Effect.gen(function* () {
           const regStatus = yield* Effect.result(checkRegistrationStatus(witness));
           if (
             Result.isFailure(regStatus) ||
-            (regStatus.success !== "unregistered" && regStatus.success !== "project-repointed")
+            (regStatus.success.status !== "unregistered" &&
+              regStatus.success.status !== "project-repointed")
           ) {
             return yield* presentResult.failure;
           }

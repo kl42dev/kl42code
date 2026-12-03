@@ -3844,6 +3844,336 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
   );
 
   it.live(
+    "re-checks checkout-unregistered live state in reserve and final commit when a project or worktree thread returns (A.29)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture({ separateStateBase: true });
+        const wt = fx.createWorktree("unreg-live-wt", ThreadId.make("thread-unreg-live-wt"));
+        const wtOther = fx.createWorktree(
+          "unreg-live-wt-other",
+          ThreadId.make("thread-unreg-live-wt-other"),
+        );
+        const otherRepo = fx.path.join(fx.root, "other-live-repointed-repo");
+        initGitRepo(otherRepo);
+
+        let blockDiscard = false;
+        let onReserveHook: (() => Effect.Effect<void, SqlError.SqlError>) | null = null;
+        let onPrepareAppliedFinishHook: (() => Effect.Effect<void, SqlError.SqlError>) | null =
+          null;
+
+        const upsertThreadRow = (
+          sql: SqlClient.SqlClient,
+          threadId: ThreadId,
+          projectId: ProjectId,
+          worktreePath: string | null,
+          deletedAt: string | null,
+        ) =>
+          sql`
+            INSERT INTO orchestration_v2_projection_threads (
+              thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+              active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json
+            ) VALUES (
+              ${threadId}, ${projectId}, 'wt-thread', 'codex', 'full-access', 'default',
+              NULL, ${AT}, ${AT}, NULL, ${deletedAt}, ${JSON.stringify({ worktreePath })}
+            )
+            ON CONFLICT(thread_id) DO UPDATE SET
+              project_id = excluded.project_id,
+              deleted_at = excluded.deleted_at,
+              payload_json = excluded.payload_json
+          `;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const journal = yield* Journal.SkillOperationJournal;
+          const store = yield* SkillPlacementStore;
+          const sql = yield* SqlClient.SqlClient;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const savedProject = fx.rows.projects.get(PROJECT_1)!;
+          const savedWtThread = fx.rows.threads.get(wt.threadId)!;
+          yield* upsertThreadRow(sql, wt.threadId, PROJECT_1, wt.worktreePath, null);
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-unreg-live",
+            componentId: "unreg-live-skill",
+            skillMd: "---\nname: unreg-live-skill\ndescription: unreg live\n---\n# live\n",
+            supportFiles: [{ path: "payload.txt", bytes: "live-check-bytes\n" }],
+          });
+
+          // Create one repair-required op on the registered root and one on the worktree.
+          const regInst = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "unreg-live-reg",
+            ref,
+            requestId: "req-unreg-live-reg-inst",
+          });
+          blockDiscard = true;
+          const regRemPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: regInst.placementId,
+          });
+          assert.strictEqual(regRemPrev.status, "ready");
+          if (regRemPrev.status !== "ready") return;
+          const regRemRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: regRemPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-unreg-live-reg-rem"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(regRemRes.operation.status, "repair-required");
+          const regOpId = regRemRes.operation.opId;
+
+          const wtInst = yield* fx.installSkillCopy({
+            destination: { kind: "checkout", projectId: PROJECT_1, threadId: wt.threadId },
+            leaf: "unreg-live-wt",
+            ref,
+            requestId: "req-unreg-live-wt-inst",
+          });
+          blockDiscard = true;
+          const wtRemPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: wtInst.placementId,
+          });
+          assert.strictEqual(wtRemPrev.status, "ready");
+          if (wtRemPrev.status !== "ready") return;
+          const wtRemRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: wtRemPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-unreg-live-wt-rem"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(wtRemRes.operation.status, "repair-required");
+          const wtOpId = wtRemRes.operation.opId;
+
+          const setProjectRoot = (workspaceRoot: string) =>
+            Effect.gen(function* () {
+              fx.rows.projects.set(PROJECT_1, { ...savedProject, workspaceRoot });
+              yield* sql`
+                UPDATE projection_projects SET workspace_root = ${workspaceRoot}
+                WHERE project_id = ${PROJECT_1}
+              `;
+            });
+
+          const setWtThreadState = (worktreePath: string | null, deleted: boolean) =>
+            Effect.gen(function* () {
+              if (deleted) {
+                fx.rows.threads.delete(wt.threadId);
+                yield* upsertThreadRow(sql, wt.threadId, PROJECT_1, worktreePath, AT);
+              } else {
+                fx.rows.threads.set(wt.threadId, {
+                  ...savedWtThread,
+                  worktreePath,
+                  deletedAt: null,
+                } as OrchestrationV2AppThread);
+                yield* upsertThreadRow(sql, wt.threadId, PROJECT_1, worktreePath, null);
+              }
+            });
+
+          // 1a. Reserve live check: project repointed -> restored between Apply's proof and journal.reserve -> refuses changed!
+          yield* setProjectRoot(otherRepo);
+          const regAckPrev1 = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: regOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(regAckPrev1.status, "ready");
+          if (regAckPrev1.status !== "ready") return;
+          assert.strictEqual(regAckPrev1.finishDisposition, "checkout-unregistered");
+
+          onReserveHook = () => setProjectRoot(fx.repo);
+          const regReserveRefused = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: regAckPrev1.reviewId,
+              requestId: SkillOperationRequestId.make("req-unreg-live-reg-reserve"),
+            }),
+          );
+          onReserveHook = null;
+          assert.isTrue(Result.isFailure(regReserveRefused));
+          if (Result.isFailure(regReserveRefused)) {
+            assert.strictEqual(regReserveRefused.failure.reason, "changed");
+          }
+          assert.strictEqual(
+            (yield* journal.findById(regOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.isTrue(Option.isSome(yield* store.findPlacementById(regInst.placementId)));
+          assert.isTrue(NodeFS.existsSync(fx.path.join(fx.undoRoot, regOpId)));
+
+          // 1b. Reserve live check: worktree thread deleted -> restored between Apply's proof and journal.reserve -> refuses changed!
+          yield* setWtThreadState(wt.worktreePath, true);
+          const wtAckPrev1 = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: wtOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(wtAckPrev1.status, "ready");
+          if (wtAckPrev1.status !== "ready") return;
+          assert.strictEqual(wtAckPrev1.finishDisposition, "checkout-unregistered");
+
+          onReserveHook = () => setWtThreadState(wt.worktreePath, false);
+          const wtReserveRefused = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: wtAckPrev1.reviewId,
+              requestId: SkillOperationRequestId.make("req-unreg-live-wt-reserve"),
+            }),
+          );
+          onReserveHook = null;
+          assert.isTrue(Result.isFailure(wtReserveRefused));
+          if (Result.isFailure(wtReserveRefused)) {
+            assert.strictEqual(wtReserveRefused.failure.reason, "changed");
+          }
+          assert.strictEqual(
+            (yield* journal.findById(wtOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.isTrue(Option.isSome(yield* store.findPlacementById(wtInst.placementId)));
+          assert.isTrue(NodeFS.existsSync(fx.path.join(fx.undoRoot, wtOpId)));
+
+          // 2a. Final commit window: project repointed -> restored after record-repair-ack + observer, before durable commit ->
+          //     commit rolls back, child settles conflict (not applied, not repair-required), and restore is offered again!
+          yield* setProjectRoot(otherRepo);
+          const regAckPrev2 = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: regOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(regAckPrev2.status, "ready");
+          if (regAckPrev2.status !== "ready") return;
+          onPrepareAppliedFinishHook = () => setProjectRoot(fx.repo);
+          const regCommitConflict = yield* placements.applyCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: regAckPrev2.reviewId,
+            requestId: SkillOperationRequestId.make("req-unreg-live-reg-commit"),
+          });
+          onPrepareAppliedFinishHook = null;
+          assert.strictEqual(regCommitConflict.operation.status, "conflict");
+          assert.strictEqual(
+            (yield* journal.findById(regOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.isTrue(Option.isSome(yield* store.findPlacementById(regInst.placementId)));
+          assert.isTrue(NodeFS.existsSync(fx.path.join(fx.undoRoot, regOpId)));
+          const regRestoreAfterReturn = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: regOpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(regRestoreAfterReturn.status, "ready");
+
+          // 2b. Final commit window: worktree thread deleted -> restored right before final durable commit ->
+          //     commit rolls back, child settles conflict, placement & archive stay intact, and restore is offered again!
+          yield* setWtThreadState(wt.worktreePath, true);
+          const wtAckPrev2 = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: wtOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(wtAckPrev2.status, "ready");
+          if (wtAckPrev2.status !== "ready") return;
+          onPrepareAppliedFinishHook = () => setWtThreadState(wt.worktreePath, false);
+          const wtCommitConflict = yield* placements.applyCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: wtAckPrev2.reviewId,
+            requestId: SkillOperationRequestId.make("req-unreg-live-wt-commit"),
+          });
+          onPrepareAppliedFinishHook = null;
+          assert.strictEqual(wtCommitConflict.operation.status, "conflict");
+          assert.strictEqual(
+            (yield* journal.findById(wtOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.isTrue(Option.isSome(yield* store.findPlacementById(wtInst.placementId)));
+          assert.isTrue(NodeFS.existsSync(fx.path.join(fx.undoRoot, wtOpId)));
+          const wtRestoreAfterReturn = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: wtOpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(wtRestoreAfterReturn.status, "ready");
+
+          // 3. Positive control: worktree thread actively repointed to wtOther in SQLite stays allowed through reserve & commit.
+          yield* setWtThreadState(wtOther.worktreePath, false);
+          const wtRepointedPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: wtOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(wtRepointedPrev.status, "ready");
+          if (wtRepointedPrev.status !== "ready") return;
+          assert.strictEqual(wtRepointedPrev.finishDisposition, "checkout-unregistered");
+          const wtRepointedApplied = yield* placements.applyCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: wtRepointedPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-unreg-live-wt-repointed-ok"),
+          });
+          assert.strictEqual(wtRepointedApplied.operation.status, "applied");
+          assert.strictEqual(
+            (yield* journal.findById(wtOpId, { includePaths: false }))?.status,
+            "retired",
+          );
+          assert.isTrue(Option.isNone(yield* store.findPlacementById(wtInst.placementId)));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                reserve: (reservation, admission) =>
+                  Effect.gen(function* () {
+                    const hook = onReserveHook;
+                    if (hook !== null) {
+                      onReserveHook = null;
+                      yield* hook();
+                    }
+                    return yield* real.reserve(reservation, admission);
+                  }),
+                prepareFinishDetails: (details) =>
+                  Effect.gen(function* () {
+                    const hook = onPrepareAppliedFinishHook;
+                    if (hook !== null) {
+                      onPrepareAppliedFinishHook = null;
+                      yield* hook().pipe(Effect.orDie);
+                    }
+                    return yield* real.prepareFinishDetails(details);
+                  }),
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
     "walks row 2 (failed repair child + intact quarantine) -> move back to leaf -> reviewed-before-tree row -> acknowledge keeps ownership (R-92)",
     () =>
       Effect.gen(function* () {
