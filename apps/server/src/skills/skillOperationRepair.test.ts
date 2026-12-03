@@ -25,7 +25,9 @@ import { SkillOperationRequestId, type SkillOperationId } from "@t3tools/contrac
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -3621,6 +3623,1386 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
                     );
                   }
                   return real.markStepDone(opId, ordinal, receipt);
+                },
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
+});
+
+describe("skillOperationRepair — Repair cuts with real worker and journal restart", () => {
+  const simulatedCrashSqlError = (label: string) =>
+    new SqlError.SqlError({
+      reason: new SqlError.UnknownError({ cause: new Error(label) }),
+    });
+
+  it.live(
+    "restore: cut before native restore effect + journal restart settles conflict and next Preview offers restore",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture();
+        let blockDiscard = false;
+        let cutBeforeRestore = false;
+        let blockFinish = false;
+        let parentOpId!: SkillOperationId;
+        let repairOpId!: SkillOperationId;
+        const reachedCut = yield* Deferred.make<void>();
+        const releaseCut = yield* Deferred.make<void>();
+
+        // Phase 1: create intact-quarantine repair-required parent, then pause & crash repair before worker.restore.
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const sql = yield* SqlClient.SqlClient;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-cut-r1",
+            componentId: "cut-r1",
+            skillMd: "---\nname: cut-r1\ndescription: cut\n---\n# cut\n",
+            supportFiles: [{ path: "f.txt", bytes: "cut-r1\n" }],
+          });
+          const inst = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "cut-restore-before",
+            ref,
+            requestId: "req-cut-r1-inst",
+          });
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: inst.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-cut-r1-rem"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(remRes.operation.status, "repair-required");
+          parentOpId = remRes.operation.opId;
+
+          const restorePrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(restorePrev.status, "ready");
+          if (restorePrev.status !== "ready") return;
+
+          cutBeforeRestore = true;
+          const fiber = yield* Effect.forkChild(
+            Effect.result(
+              placements.applyCopyRepair({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: restorePrev.reviewId,
+                requestId: SkillOperationRequestId.make("req-cut-r1-apply"),
+              }),
+            ),
+          );
+          yield* Deferred.await(reachedCut);
+
+          // While paused at the worker barrier before native restore: child is pending, quarantine still intact.
+          const pendingChildren = yield* sql<{ readonly opId: SkillOperationId }>`
+            SELECT op_id AS opId FROM skill_operations
+            WHERE repairs_op_id = ${parentOpId} AND status = 'pending'
+          `;
+          assert.lengthOf(pendingChildren, 1);
+          repairOpId = pendingChildren[0]!.opId;
+          assert.isTrue(
+            NodeFS.existsSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${parentOpId}`)),
+          );
+          assert.isFalse(
+            NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "cut-restore-before")),
+          );
+
+          yield* Deferred.succeed(releaseCut, undefined);
+          const applyRes = yield* Fiber.join(fiber);
+          assert.isTrue(Result.isFailure(applyRes));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+                restore: (...args) => {
+                  if (cutBeforeRestore) {
+                    cutBeforeRestore = false;
+                    return Deferred.succeed(reachedCut, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseCut)),
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          blockFinish = true;
+                        }),
+                      ),
+                      Effect.andThen(
+                        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" })),
+                      ),
+                    );
+                  }
+                  return real.restore(...args);
+                },
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finish: (...args) =>
+                  blockFinish
+                    ? Effect.fail(simulatedCrashSqlError("simulated crash before settlement"))
+                    : real.finish(...args),
+              }),
+            }),
+          ),
+        );
+
+        // Phase 2: fresh journal + worker restart -> startup settles conflict; next Preview offers restore.
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const journal = yield* Journal.SkillOperationJournal;
+          const placements = yield* SkillPlacements;
+
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "pending",
+          );
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "conflict",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(parentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+
+          const nextPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(nextPrev.status, "ready");
+          if (nextPrev.status === "ready") {
+            assert.deepStrictEqual(nextPrev.offeredDispositions, ["restore"]);
+          }
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
+    "restore: cut after native restore effect before marker + journal restart settles repair-required and next Preview offers single acknowledge keeping ownership",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture();
+        let blockDiscard = false;
+        let cutAfterRestore = false;
+        let blockFinish = false;
+        let parentOpId!: SkillOperationId;
+        let repairOpId!: SkillOperationId;
+        const reachedCut = yield* Deferred.make<void>();
+        const releaseCut = yield* Deferred.make<void>();
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const sql = yield* SqlClient.SqlClient;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-cut-r2",
+            componentId: "cut-r2",
+            skillMd: "---\nname: cut-r2\ndescription: cut\n---\n# cut\n",
+            supportFiles: [{ path: "f.txt", bytes: "cut-r2\n" }],
+          });
+          const inst = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "cut-restore-after",
+            ref,
+            requestId: "req-cut-r2-inst",
+          });
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: inst.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-cut-r2-rem"),
+          });
+          blockDiscard = false;
+          parentOpId = remRes.operation.opId;
+
+          const restorePrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(restorePrev.status, "ready");
+          if (restorePrev.status !== "ready") return;
+
+          cutAfterRestore = true;
+          const fiber = yield* Effect.forkChild(
+            Effect.result(
+              placements.applyCopyRepair({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: restorePrev.reviewId,
+                requestId: SkillOperationRequestId.make("req-cut-r2-apply"),
+              }),
+            ),
+          );
+          yield* Deferred.await(reachedCut);
+
+          // Native restore already moved quarantine back to leaf, while step 0 is still unmarked (pending).
+          const pendingChildren = yield* sql<{ readonly opId: SkillOperationId }>`
+            SELECT op_id AS opId FROM skill_operations
+            WHERE repairs_op_id = ${parentOpId} AND status = 'pending'
+          `;
+          assert.lengthOf(pendingChildren, 1);
+          repairOpId = pendingChildren[0]!.opId;
+          assert.isTrue(
+            NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "cut-restore-after")),
+          );
+          assert.isFalse(
+            NodeFS.existsSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${parentOpId}`)),
+          );
+
+          yield* Deferred.succeed(releaseCut, undefined);
+          const applyRes = yield* Fiber.join(fiber);
+          assert.isTrue(Result.isFailure(applyRes));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+                restore: (...args) => {
+                  if (cutAfterRestore) {
+                    cutAfterRestore = false;
+                    return real.restore(...args).pipe(
+                      Effect.andThen(Deferred.succeed(reachedCut, undefined)),
+                      Effect.andThen(Deferred.await(releaseCut)),
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          blockFinish = true;
+                        }),
+                      ),
+                      Effect.andThen(
+                        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" })),
+                      ),
+                    );
+                  }
+                  return real.restore(...args);
+                },
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finish: (...args) =>
+                  blockFinish
+                    ? Effect.fail(simulatedCrashSqlError("simulated crash before settlement"))
+                    : real.finish(...args),
+              }),
+            }),
+          ),
+        );
+
+        // Phase 2: fresh journal restart -> startup settles repair-required (never applied);
+        // next Preview offers single acknowledge (reviewed-before-tree row, keeping ownership).
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const journal = yield* Journal.SkillOperationJournal;
+          const placements = yield* SkillPlacements;
+
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "pending",
+          );
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(parentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+
+          const nextPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(nextPrev.status, "ready");
+          if (nextPrev.status === "ready") {
+            assert.deepStrictEqual(nextPrev.offeredDispositions, ["acknowledge"]);
+            assert.strictEqual(nextPrev.priorRepairId, repairOpId);
+            assert.strictEqual(nextPrev.disclosures.reconciledLeafState, "before-tree");
+            assert.isFalse(nextPrev.disclosures.releasesOwnership);
+          }
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
+    "restore: cut across final commit + journal restart settles repair-required and next Preview offers single acknowledge keeping ownership",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture();
+        let blockDiscard = false;
+        let cutFinalCommit = false;
+        let blockFinish = false;
+        let parentOpId!: SkillOperationId;
+        let repairOpId!: SkillOperationId;
+        const reachedCut = yield* Deferred.make<void>();
+        const releaseCut = yield* Deferred.make<void>();
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-cut-r3",
+            componentId: "cut-r3",
+            skillMd: "---\nname: cut-r3\ndescription: cut\n---\n# cut\n",
+            supportFiles: [{ path: "f.txt", bytes: "cut-r3\n" }],
+          });
+          const inst = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "cut-restore-commit",
+            ref,
+            requestId: "req-cut-r3-inst",
+          });
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: inst.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-cut-r3-rem"),
+          });
+          blockDiscard = false;
+          parentOpId = remRes.operation.opId;
+
+          const restorePrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(restorePrev.status, "ready");
+          if (restorePrev.status !== "ready") return;
+
+          cutFinalCommit = true;
+          const fiber = yield* Effect.forkChild(
+            Effect.result(
+              placements.applyCopyRepair({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: restorePrev.reviewId,
+                requestId: SkillOperationRequestId.make("req-cut-r3-apply"),
+              }),
+            ),
+          );
+          yield* Deferred.await(reachedCut);
+          yield* Deferred.succeed(releaseCut, undefined);
+          const applyRes = yield* Fiber.join(fiber);
+          assert.isTrue(Result.isFailure(applyRes));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finishRepair: (...args) => {
+                  if (cutFinalCommit) {
+                    cutFinalCommit = false;
+                    repairOpId = args[0];
+                    return Deferred.succeed(reachedCut, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseCut)),
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          blockFinish = true;
+                        }),
+                      ),
+                      Effect.andThen(
+                        Effect.fail(simulatedCrashSqlError("simulated crash across final commit")),
+                      ),
+                    );
+                  }
+                  return real.finishRepair(...args);
+                },
+                finish: (...args) =>
+                  blockFinish
+                    ? Effect.fail(simulatedCrashSqlError("simulated crash before settlement"))
+                    : real.finish(...args),
+              }),
+            }),
+          ),
+        );
+
+        // Phase 2: fresh journal restart -> startup settles repair-required; next Preview offers single acknowledge.
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const journal = yield* Journal.SkillOperationJournal;
+          const placements = yield* SkillPlacements;
+
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "pending",
+          );
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(parentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+
+          const nextPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(nextPrev.status, "ready");
+          if (nextPrev.status === "ready") {
+            assert.deepStrictEqual(nextPrev.offeredDispositions, ["acknowledge"]);
+            assert.strictEqual(nextPrev.priorRepairId, repairOpId);
+            assert.strictEqual(nextPrev.disclosures.reconciledLeafState, "before-tree");
+            assert.isFalse(nextPrev.disclosures.releasesOwnership);
+          }
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
+    "restore-saved: cut before native publishArchive effect + journal restart settles conflict and next Preview offers restore-saved and acknowledge",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture();
+        let blockDiscard = false;
+        let cutBeforePublish = false;
+        let blockFinish = false;
+        let parentOpId!: SkillOperationId;
+        let repairOpId!: SkillOperationId;
+        const reachedCut = yield* Deferred.make<void>();
+        const releaseCut = yield* Deferred.make<void>();
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const sql = yield* SqlClient.SqlClient;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-cut-s1",
+            componentId: "cut-s1",
+            skillMd: "---\nname: cut-s1\ndescription: cut\n---\n# cut\n",
+            supportFiles: [{ path: "f.txt", bytes: "cut-s1\n" }],
+          });
+          const inst = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "cut-saved-before",
+            ref,
+            requestId: "req-cut-s1-inst",
+          });
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: inst.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-cut-s1-rem"),
+          });
+          blockDiscard = false;
+          parentOpId = remRes.operation.opId;
+          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${parentOpId}`), {
+            recursive: true,
+            force: true,
+          });
+
+          const savedPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(savedPrev.status, "ready");
+          if (savedPrev.status !== "ready") return;
+
+          cutBeforePublish = true;
+          const fiber = yield* Effect.forkChild(
+            Effect.result(
+              placements.applyCopyRepair({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: savedPrev.reviewId,
+                requestId: SkillOperationRequestId.make("req-cut-s1-apply"),
+              }),
+            ),
+          );
+          yield* Deferred.await(reachedCut);
+
+          const pendingChildren = yield* sql<{ readonly opId: SkillOperationId }>`
+            SELECT op_id AS opId FROM skill_operations
+            WHERE repairs_op_id = ${parentOpId} AND status = 'pending'
+          `;
+          assert.lengthOf(pendingChildren, 1);
+          repairOpId = pendingChildren[0]!.opId;
+          assert.isFalse(
+            NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "cut-saved-before")),
+          );
+
+          yield* Deferred.succeed(releaseCut, undefined);
+          const applyRes = yield* Fiber.join(fiber);
+          assert.isTrue(Result.isFailure(applyRes));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+                publishArchive: (...args) => {
+                  if (cutBeforePublish) {
+                    cutBeforePublish = false;
+                    return Deferred.succeed(reachedCut, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseCut)),
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          blockFinish = true;
+                        }),
+                      ),
+                      Effect.andThen(
+                        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" })),
+                      ),
+                    );
+                  }
+                  return real.publishArchive(...args);
+                },
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finish: (...args) =>
+                  blockFinish
+                    ? Effect.fail(simulatedCrashSqlError("simulated crash before settlement"))
+                    : real.finish(...args),
+              }),
+            }),
+          ),
+        );
+
+        // Phase 2: fresh journal restart -> startup settles conflict; next Preview offers restore-saved + acknowledge.
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const journal = yield* Journal.SkillOperationJournal;
+          const placements = yield* SkillPlacements;
+
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "pending",
+          );
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "conflict",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(parentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+
+          const nextPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(nextPrev.status, "ready");
+          if (nextPrev.status === "ready") {
+            assert.deepStrictEqual(nextPrev.offeredDispositions, ["restore-saved", "acknowledge"]);
+          }
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
+    "restore-saved: real child process exit after native publishArchive before marker + journal restart settles repair-required and next Preview offers single acknowledge preserving published occupant",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const executable = yield* HostProcess.ExecutablePath;
+        const workerMainUrl = NodeURL.pathToFileURL(
+          new URL("./skillMutationWorkerMain.ts", import.meta.url).pathname,
+        ).href;
+        const treeNativeUrl = NodeURL.pathToFileURL(
+          new URL("./skillTreeNative.ts", import.meta.url).pathname,
+        ).href;
+        const fx = yield* createRepairFixture();
+        const markerFlag = fx.path.join(fx.root, "exit-after-publish-archive.flag");
+
+        let blockDiscard = false;
+        let sawPublishExit = false;
+        let parentOpId!: SkillOperationId;
+        let repairOpId!: SkillOperationId;
+        const leafPath = fx.path.join(fx.repo, ".agents", "skills", "cut-saved-exit");
+
+        // Phase 1: real child worker exits with code 42 right after native rename publishes archive to leaf.
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const sql = yield* SqlClient.SqlClient;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-cut-s2",
+            componentId: "cut-s2",
+            skillMd: "---\nname: cut-s2\ndescription: cut\n---\n# cut\n",
+            supportFiles: [{ path: "published.txt", bytes: "real-published-bytes\n" }],
+          });
+          const inst = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "cut-saved-exit",
+            ref,
+            requestId: "req-cut-s2-inst",
+          });
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: inst.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-cut-s2-rem"),
+          });
+          blockDiscard = false;
+          parentOpId = remRes.operation.opId;
+          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${parentOpId}`), {
+            recursive: true,
+            force: true,
+          });
+
+          const savedPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(savedPrev.status, "ready");
+          if (savedPrev.status !== "ready") return;
+
+          NodeFS.writeFileSync(markerFlag, "armed");
+          const applyRes = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: savedPrev.reviewId,
+              requestId: SkillOperationRequestId.make("req-cut-s2-apply"),
+            }),
+          );
+          NodeFS.rmSync(markerFlag, { force: true });
+          assert.isTrue(sawPublishExit);
+          assert.isTrue(Result.isFailure(applyRes));
+
+          const pendingChildren = yield* sql<{ readonly opId: SkillOperationId }>`
+            SELECT op_id AS opId FROM skill_operations
+            WHERE repairs_op_id = ${parentOpId} AND status = 'pending'
+          `;
+          assert.lengthOf(pendingChildren, 1);
+          repairOpId = pendingChildren[0]!.opId;
+          // The real child process published the archive into leafPath BEFORE exiting!
+          assert.strictEqual(
+            NodeFS.readFileSync(fx.path.join(leafPath, "published.txt"), "utf8"),
+            "real-published-bytes\n",
+          );
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              workerConfig: {
+                onEvent: (event) => {
+                  if (event.type === "exit" && event.code === 42) {
+                    sawPublishExit = true;
+                  }
+                },
+                launch: () => ({
+                  command: executable,
+                  args: [
+                    "--input-type=module",
+                    "-e",
+                    `import * as fs from "node:fs";
+import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)};
+import { openSkillTreeNative } from ${JSON.stringify(treeNativeUrl)};
+await runSkillMutationWorker({
+  loadNative: (...args) => {
+    const library = openSkillTreeNative(...args);
+    return {
+      ...library,
+      native: {
+        ...library.native,
+        rename: (fromFd, fromName, toFd, toName, mode) => {
+          library.native.rename(fromFd, fromName, toFd, toName, mode);
+          if (fs.existsSync(${JSON.stringify(markerFlag)}) && fromName.startsWith(".t3-skill-stage-")) {
+            fs.rmSync(${JSON.stringify(markerFlag)}, { force: true });
+            process.exit(42);
+          }
+        },
+      },
+    };
+  },
+});`,
+                  ],
+                  cwd: "/",
+                  env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                }),
+              },
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finish: (...args) =>
+                  sawPublishExit
+                    ? Effect.fail(simulatedCrashSqlError("simulated crash before settlement"))
+                    : real.finish(...args),
+              }),
+            }),
+          ),
+        );
+
+        // Phase 2: fresh journal + worker restart -> startup settles repair-required;
+        // next Preview offers single acknowledge (row 6, preserving published occupant unadopted).
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const journal = yield* Journal.SkillOperationJournal;
+          const placements = yield* SkillPlacements;
+
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "pending",
+          );
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(parentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+
+          const nextPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(nextPrev.status, "ready");
+          if (nextPrev.status === "ready") {
+            assert.deepStrictEqual(nextPrev.offeredDispositions, ["acknowledge"]);
+            assert.strictEqual(nextPrev.priorRepairId, repairOpId);
+            assert.isTrue(nextPrev.disclosures.unadoptedLeafPreserved);
+            assert.strictEqual(nextPrev.disclosures.reconciledLeafState, "unadopted-occupant");
+          }
+          assert.strictEqual(
+            NodeFS.readFileSync(fx.path.join(leafPath, "published.txt"), "utf8"),
+            "real-published-bytes\n",
+          );
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
+    "restore-saved: cut across final commit + journal restart settles repair-required and next Preview offers single acknowledge preserving published occupant",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture();
+        let blockDiscard = false;
+        let cutFinalCommit = false;
+        let blockFinish = false;
+        let parentOpId!: SkillOperationId;
+        let repairOpId!: SkillOperationId;
+        const reachedCut = yield* Deferred.make<void>();
+        const releaseCut = yield* Deferred.make<void>();
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-cut-s3",
+            componentId: "cut-s3",
+            skillMd: "---\nname: cut-s3\ndescription: cut\n---\n# cut\n",
+            supportFiles: [{ path: "f.txt", bytes: "cut-s3\n" }],
+          });
+          const inst = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "cut-saved-commit",
+            ref,
+            requestId: "req-cut-s3-inst",
+          });
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: inst.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-cut-s3-rem"),
+          });
+          blockDiscard = false;
+          parentOpId = remRes.operation.opId;
+          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${parentOpId}`), {
+            recursive: true,
+            force: true,
+          });
+
+          const savedPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(savedPrev.status, "ready");
+          if (savedPrev.status !== "ready") return;
+
+          cutFinalCommit = true;
+          const fiber = yield* Effect.forkChild(
+            Effect.result(
+              placements.applyCopyRepair({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: savedPrev.reviewId,
+                requestId: SkillOperationRequestId.make("req-cut-s3-apply"),
+              }),
+            ),
+          );
+          yield* Deferred.await(reachedCut);
+          yield* Deferred.succeed(releaseCut, undefined);
+          const applyRes = yield* Fiber.join(fiber);
+          assert.isTrue(Result.isFailure(applyRes));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finishRepair: (...args) => {
+                  if (cutFinalCommit) {
+                    cutFinalCommit = false;
+                    repairOpId = args[0];
+                    return Deferred.succeed(reachedCut, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseCut)),
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          blockFinish = true;
+                        }),
+                      ),
+                      Effect.andThen(
+                        Effect.fail(simulatedCrashSqlError("simulated crash across final commit")),
+                      ),
+                    );
+                  }
+                  return real.finishRepair(...args);
+                },
+                finish: (...args) =>
+                  blockFinish
+                    ? Effect.fail(simulatedCrashSqlError("simulated crash before settlement"))
+                    : real.finish(...args),
+              }),
+            }),
+          ),
+        );
+
+        // Phase 2: fresh journal restart -> startup settles repair-required; next Preview offers single acknowledge.
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const journal = yield* Journal.SkillOperationJournal;
+          const placements = yield* SkillPlacements;
+
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "pending",
+          );
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(parentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+
+          const nextPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(nextPrev.status, "ready");
+          if (nextPrev.status === "ready") {
+            assert.deepStrictEqual(nextPrev.offeredDispositions, ["acknowledge"]);
+            assert.strictEqual(nextPrev.priorRepairId, repairOpId);
+            assert.isTrue(nextPrev.disclosures.unadoptedLeafPreserved);
+          }
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
+    "acknowledge (present): cut across final commit + journal restart settles conflict and next Preview still offers restore-saved and acknowledge",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture();
+        let blockDiscard = false;
+        let cutFinalCommit = false;
+        let blockFinish = false;
+        let parentOpId!: SkillOperationId;
+        let repairOpId!: SkillOperationId;
+        let placementId!: SkillPlacementId;
+        const reachedCut = yield* Deferred.make<void>();
+        const releaseCut = yield* Deferred.make<void>();
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-cut-a1",
+            componentId: "cut-a1",
+            skillMd: "---\nname: cut-a1\ndescription: cut\n---\n# cut\n",
+            supportFiles: [{ path: "f.txt", bytes: "cut-a1\n" }],
+          });
+          const inst = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "cut-ack-present",
+            ref,
+            requestId: "req-cut-a1-inst",
+          });
+          placementId = inst.placementId;
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: inst.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-cut-a1-rem"),
+          });
+          blockDiscard = false;
+          parentOpId = remRes.operation.opId;
+          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${parentOpId}`), {
+            recursive: true,
+            force: true,
+          });
+
+          const ackPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(ackPrev.status, "ready");
+          if (ackPrev.status !== "ready") return;
+
+          cutFinalCommit = true;
+          const fiber = yield* Effect.forkChild(
+            Effect.result(
+              placements.applyCopyRepair({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: ackPrev.reviewId,
+                requestId: SkillOperationRequestId.make("req-cut-a1-apply"),
+              }),
+            ),
+          );
+          yield* Deferred.await(reachedCut);
+          yield* Deferred.succeed(releaseCut, undefined);
+          const applyRes = yield* Fiber.join(fiber);
+          assert.isTrue(Result.isFailure(applyRes));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finishRepair: (...args) => {
+                  if (cutFinalCommit) {
+                    cutFinalCommit = false;
+                    repairOpId = args[0];
+                    return Deferred.succeed(reachedCut, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseCut)),
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          blockFinish = true;
+                        }),
+                      ),
+                      Effect.andThen(
+                        Effect.fail(simulatedCrashSqlError("simulated crash across final commit")),
+                      ),
+                    );
+                  }
+                  return real.finishRepair(...args);
+                },
+                finish: (...args) =>
+                  blockFinish
+                    ? Effect.fail(simulatedCrashSqlError("simulated crash before settlement"))
+                    : real.finish(...args),
+              }),
+            }),
+          ),
+        );
+
+        // Phase 2: fresh journal restart -> commit rolled back cleanly, zero disk writes,
+        // startup settles conflict; placement & archive stay intact; next Preview offers row 13.
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const journal = yield* Journal.SkillOperationJournal;
+          const store = yield* SkillPlacementStore;
+          const placements = yield* SkillPlacements;
+
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "pending",
+          );
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "conflict",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(parentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.isTrue(Option.isSome(yield* store.findPlacementById(placementId)));
+          assert.isTrue(NodeFS.existsSync(fx.path.join(fx.undoRoot, parentOpId, "0.bin")));
+
+          const nextPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(nextPrev.status, "ready");
+          if (nextPrev.status === "ready") {
+            assert.deepStrictEqual(nextPrev.offeredDispositions, ["restore-saved", "acknowledge"]);
+          }
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
+    "acknowledge (verified-gone): cut across final commit + journal restart settles conflict with zero worker calls and next Preview offers checkout-gone acknowledge",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture({ separateStateBase: true });
+        const wt = fx.createWorktree("cut-gone-ack", ThreadId.make("thread-cut-gone-ack"));
+        let blockDiscard = false;
+        let cutFinalCommit = false;
+        let blockFinish = false;
+        let parentOpId!: SkillOperationId;
+        let repairOpId!: SkillOperationId;
+        let placementId!: SkillPlacementId;
+        const reachedCut = yield* Deferred.make<void>();
+        const releaseCut = yield* Deferred.make<void>();
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-cut-a2",
+            componentId: "cut-a2",
+            skillMd: "---\nname: cut-a2\ndescription: cut\n---\n# cut\n",
+            supportFiles: [{ path: "f.txt", bytes: "cut-a2\n" }],
+          });
+          const inst = yield* fx.installSkillCopy({
+            destination: { kind: "checkout", projectId: PROJECT_1, threadId: wt.threadId },
+            leaf: "cut-ack-gone",
+            ref,
+            requestId: "req-cut-a2-inst",
+          });
+          placementId = inst.placementId;
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: inst.placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-cut-a2-rem"),
+          });
+          blockDiscard = false;
+          parentOpId = remRes.operation.opId;
+
+          // Delete worktree so checkout is verified-gone.
+          NodeFS.rmSync(wt.worktreePath, { recursive: true, force: true });
+
+          const ackPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(ackPrev.status, "ready");
+          if (ackPrev.status !== "ready") return;
+          assert.strictEqual(ackPrev.finishDisposition, "checkout-gone");
+
+          cutFinalCommit = true;
+          const fiber = yield* Effect.forkChild(
+            Effect.result(
+              placements.applyCopyRepair({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: ackPrev.reviewId,
+                requestId: SkillOperationRequestId.make("req-cut-a2-apply"),
+              }),
+            ),
+          );
+          yield* Deferred.await(reachedCut);
+          yield* Deferred.succeed(releaseCut, undefined);
+          const applyRes = yield* Fiber.join(fiber);
+          assert.isTrue(Result.isFailure(applyRes));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finishRepair: (...args) => {
+                  if (cutFinalCommit) {
+                    cutFinalCommit = false;
+                    repairOpId = args[0];
+                    return Deferred.succeed(reachedCut, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseCut)),
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          blockFinish = true;
+                        }),
+                      ),
+                      Effect.andThen(
+                        Effect.fail(simulatedCrashSqlError("simulated crash across final commit")),
+                      ),
+                    );
+                  }
+                  return real.finishRepair(...args);
+                },
+                finish: (...args) =>
+                  blockFinish
+                    ? Effect.fail(simulatedCrashSqlError("simulated crash before settlement"))
+                    : real.finish(...args),
+              }),
+            }),
+          ),
+        );
+
+        // Phase 2: fresh journal restart with counting worker -> ZERO worker calls on startup recovery + next Preview!
+        let workerCalls = 0;
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const journal = yield* Journal.SkillOperationJournal;
+          const store = yield* SkillPlacementStore;
+          const placements = yield* SkillPlacements;
+
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "pending",
+          );
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          assert.strictEqual(
+            (yield* journal.findById(repairOpId, { includePaths: false }))?.status,
+            "conflict",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(parentOpId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.isTrue(Option.isSome(yield* store.findPlacementById(placementId)));
+          assert.isTrue(NodeFS.existsSync(fx.path.join(fx.undoRoot, parentOpId, "0.bin")));
+
+          const nextPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: parentOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(nextPrev.status, "ready");
+          if (nextPrev.status === "ready") {
+            assert.strictEqual(nextPrev.finishDisposition, "checkout-gone");
+            assert.deepStrictEqual(nextPrev.offeredDispositions, ["acknowledge"]);
+          }
+          assert.strictEqual(workerCalls, 0);
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                prepareCopy: (...args) => {
+                  workerCalls += 1;
+                  return real.prepareCopy(...args);
+                },
+                captureTree: (...args) => {
+                  workerCalls += 1;
+                  return real.captureTree(...args);
+                },
+                publishCopy: (...args) => {
+                  workerCalls += 1;
+                  return real.publishCopy(...args);
+                },
+                publishArchive: (...args) => {
+                  workerCalls += 1;
+                  return real.publishArchive(...args);
+                },
+                verifyArchive: (...args) => {
+                  workerCalls += 1;
+                  return real.verifyArchive(...args);
+                },
+                observe: (...args) => {
+                  workerCalls += 1;
+                  return real.observe(...args);
+                },
+                observeEntries: (...args) => {
+                  workerCalls += 1;
+                  return real.observeEntries(...args);
+                },
+                quarantine: (...args) => {
+                  workerCalls += 1;
+                  return real.quarantine(...args);
+                },
+                restore: (...args) => {
+                  workerCalls += 1;
+                  return real.restore(...args);
+                },
+                dispatch: (...args) => {
+                  workerCalls += 1;
+                  return real.dispatch(...args);
                 },
               }),
             }),
