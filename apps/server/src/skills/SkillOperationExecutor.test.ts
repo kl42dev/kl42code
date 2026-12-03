@@ -7727,4 +7727,291 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         );
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "enforces nonwaiting maintenance permit mutual exclusion, preserves reviews on busy, and releases on failure, defect, and interrupt (C4 part 4)",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+
+        // 1. Before startup settles ready, maintenance permit is unavailable without running callback.
+        let ranBeforeReady = false;
+        const beforeReady = yield* h.executor.withMaintenancePermit(
+          Effect.sync(() => {
+            ranBeforeReady = true;
+            return "never";
+          }),
+        );
+        assert.deepStrictEqual(beforeReady, { kind: "unavailable" });
+        assert.isFalse(ranBeforeReady);
+
+        yield* h.executor.classifyOnStart();
+
+        // 2. Idle & ready: acquires without taking any review and returns callback value.
+        const idleAcquired = yield* h.executor.withMaintenancePermit(Effect.succeed("cleaned"));
+        assert.deepStrictEqual(idleAcquired, { kind: "acquired", value: "cleaned" });
+
+        // 3. While an operation executes, maintenance permit returns busy immediately without waiting.
+        const stepEntered = yield* Deferred.make<void>();
+        const allowStepFinish = yield* Deferred.make<void>();
+        const opTarget = SkillOperationTargetIdentity.make("skill:v1:maint-permit-op-1");
+        const opReview = yield* issueReview(h.reviews, {
+          action: "install-copy",
+          evidence: { targetIdentity: opTarget, version: "v1" },
+        });
+        const runningOpFiber = yield* Effect.forkChild(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: opReview.reviewId,
+            requestId: SkillOperationRequestId.make("req-maint-op-running"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  targetIdentity: opTarget,
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () =>
+                        Effect.gen(function* () {
+                          yield* Deferred.succeed(stepEntered, undefined);
+                          yield* Deferred.await(allowStepFinish);
+                          return { kind: "done" as const, receipt: absentReceipt };
+                        }),
+                    },
+                  ],
+                }),
+              ),
+          }),
+        );
+
+        yield* Deferred.await(stepEntered);
+        let ranWhileOpActive = false;
+        const whileOpActive = yield* h.executor.withMaintenancePermit(
+          Effect.sync(() => {
+            ranWhileOpActive = true;
+            return "nope";
+          }),
+        );
+        assert.deepStrictEqual(whileOpActive, { kind: "busy" });
+        assert.isFalse(ranWhileOpActive);
+
+        yield* Deferred.succeed(allowStepFinish, undefined);
+        const completedOp = yield* Fiber.join(runningOpFiber);
+        assert.strictEqual(completedOp.operation.status, "applied");
+
+        // 4. While maintenance holds the permit:
+        //    - incoming operation fails immediately with typed busy, leaving its review valid;
+        //    - second maintenance permit fails immediately with busy;
+        //    - read-only replay of an already-persisted operation still succeeds.
+        const maintEntered = yield* Deferred.make<void>();
+        const releaseMaint = yield* Deferred.make<void>();
+        const maintFiber = yield* Effect.forkChild(
+          h.executor.withMaintenancePermit(
+            Effect.gen(function* () {
+              yield* Deferred.succeed(maintEntered, undefined);
+              yield* Deferred.await(releaseMaint);
+              return "removed";
+            }),
+          ),
+        );
+        yield* Deferred.await(maintEntered);
+
+        const secondTarget = SkillOperationTargetIdentity.make("skill:v1:maint-permit-op-2");
+        const secondReview = yield* issueReview(h.reviews, {
+          action: "install-copy",
+          evidence: { targetIdentity: secondTarget, version: "v1" },
+        });
+        let secondSealCalled = false;
+        const busyDuringMaint = yield* Effect.flip(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: secondReview.reviewId,
+            requestId: SkillOperationRequestId.make("req-maint-blocked-op"),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => {
+              secondSealCalled = true;
+              return Effect.succeed(makeSimplePlan({ targetIdentity: secondTarget }));
+            },
+          }),
+        );
+        assert.strictEqual(busyDuringMaint.reason, "busy");
+        assert.isFalse(secondSealCalled);
+
+        const concurrentMaint = yield* h.executor.withMaintenancePermit(Effect.succeed("nested"));
+        assert.deepStrictEqual(concurrentMaint, { kind: "busy" });
+
+        const replayDuringMaint = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: opReview.reviewId,
+          requestId: SkillOperationRequestId.make("req-maint-op-running"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () => Effect.die("replay must not call seal"),
+        });
+        assert.strictEqual(replayDuringMaint.receipt, "existing");
+        assert.strictEqual(replayDuringMaint.operation.opId, completedOp.operation.opId);
+
+        yield* Deferred.succeed(releaseMaint, undefined);
+        const maintResult = yield* Fiber.join(maintFiber);
+        assert.deepStrictEqual(maintResult, { kind: "acquired", value: "removed" });
+
+        // The review preserved from the busy refusal succeeds once maintenance returns.
+        const afterMaintOp = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: secondReview.reviewId,
+          requestId: SkillOperationRequestId.make("req-maint-blocked-op"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () => Effect.succeed(makeSimplePlan({ targetIdentity: secondTarget })),
+        });
+        assert.strictEqual(afterMaintOp.receipt, "reserved");
+        assert.strictEqual(afterMaintOp.operation.status, "applied");
+
+        // 5. Permit is released unconditionally on typed failure, thrown defect, and interruption.
+        const typedFailure = yield* Effect.flip(
+          h.executor.withMaintenancePermit(Effect.fail("removal-failed" as const)),
+        );
+        assert.strictEqual(typedFailure, "removal-failed");
+        assert.deepStrictEqual(
+          yield* h.executor.withMaintenancePermit(Effect.succeed("after-typed-failure")),
+          { kind: "acquired", value: "after-typed-failure" },
+        );
+
+        const defectExit = yield* Effect.exit(
+          h.executor.withMaintenancePermit(
+            Effect.sync(() => {
+              throw new Error("removal-threw");
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(defectExit));
+        assert.deepStrictEqual(
+          yield* h.executor.withMaintenancePermit(Effect.succeed("after-defect")),
+          { kind: "acquired", value: "after-defect" },
+        );
+
+        const interruptEntered = yield* Deferred.make<void>();
+        const interruptFiber = yield* Effect.forkChild(
+          h.executor.withMaintenancePermit(
+            Effect.gen(function* () {
+              yield* Deferred.succeed(interruptEntered, undefined);
+              return yield* Effect.never;
+            }),
+          ),
+        );
+        yield* Deferred.await(interruptEntered);
+        yield* Fiber.interrupt(interruptFiber);
+        assert.deepStrictEqual(
+          yield* h.executor.withMaintenancePermit(Effect.succeed("after-interrupt")),
+          { kind: "acquired", value: "after-interrupt" },
+        );
+
+        // 6. Operation paused in prepare (after peek, before admit) gets busy when maintenance
+        //    takes the permit in the middle, and its review remains valid.
+        const prepEntered = yield* Deferred.make<void>();
+        const releasePrep = yield* Deferred.make<void>();
+        const prepTarget = SkillOperationTargetIdentity.make("skill:v1:maint-permit-op-prepare");
+        const prepReview = yield* issueReview(h.reviews, {
+          action: "install-copy",
+          evidence: { targetIdentity: prepTarget, version: "v1" },
+        });
+        const prepFiber = yield* Effect.forkChild(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: prepReview.reviewId,
+            requestId: SkillOperationRequestId.make("req-maint-prepare-race"),
+            operationClass: "filesystem",
+            direction: "forward",
+            prepare: () =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(prepEntered, undefined);
+                yield* Deferred.await(releasePrep);
+              }),
+            seal: () => Effect.succeed(makeSimplePlan({ targetIdentity: prepTarget })),
+          }),
+        );
+        yield* Deferred.await(prepEntered);
+
+        const maintDuringPrepEntered = yield* Deferred.make<void>();
+        const releaseMaintDuringPrep = yield* Deferred.make<void>();
+        const maintDuringPrepFiber = yield* Effect.forkChild(
+          h.executor.withMaintenancePermit(
+            Effect.gen(function* () {
+              yield* Deferred.succeed(maintDuringPrepEntered, undefined);
+              yield* Deferred.await(releaseMaintDuringPrep);
+              return "held-across-prepare";
+            }),
+          ),
+        );
+        yield* Deferred.await(maintDuringPrepEntered);
+        yield* Deferred.succeed(releasePrep, undefined);
+        const prepRaceError = yield* Effect.flip(Fiber.join(prepFiber));
+        assert.strictEqual(prepRaceError.reason, "busy");
+        yield* Deferred.succeed(releaseMaintDuringPrep, undefined);
+        assert.deepStrictEqual(yield* Fiber.join(maintDuringPrepFiber), {
+          kind: "acquired",
+          value: "held-across-prepare",
+        });
+
+        const retryAfterPrepRace = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: prepReview.reviewId,
+          requestId: SkillOperationRequestId.make("req-maint-prepare-race"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () => Effect.succeed(makeSimplePlan({ targetIdentity: prepTarget })),
+        });
+        assert.strictEqual(retryAfterPrepRace.operation.status, "applied");
+
+        // 7. After stop(), maintenance permit returns unavailable without running callback.
+        yield* h.executor.stop();
+        let ranAfterStop = false;
+        const afterStop = yield* h.executor.withMaintenancePermit(
+          Effect.sync(() => {
+            ranAfterStop = true;
+            return "stopped";
+          }),
+        );
+        assert.deepStrictEqual(afterStop, { kind: "unavailable" });
+        assert.isFalse(ranAfterStop);
+
+        // 8. When startup settles unavailable (storage prevented classification), permit is unavailable.
+        const unavailableHarness = yield* makeHarness({
+          wrapJournal: (base) => ({
+            ...base,
+            classifyOnStart: () =>
+              Effect.fail(
+                new SqlError.SqlError({
+                  reason: new SqlError.UnknownError({
+                    cause: new Error("startup sql error"),
+                    message: "startup sql error",
+                  }),
+                }),
+              ),
+          }),
+        });
+        const unavailableReport = yield* unavailableHarness.executor.classifyOnStart();
+        assert.strictEqual(unavailableReport.readiness, "unavailable");
+        let ranWhenUnavailable = false;
+        const whenUnavailable = yield* unavailableHarness.executor.withMaintenancePermit(
+          Effect.sync(() => {
+            ranWhenUnavailable = true;
+            return "never";
+          }),
+        );
+        assert.deepStrictEqual(whenUnavailable, { kind: "unavailable" });
+        assert.isFalse(ranWhenUnavailable);
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

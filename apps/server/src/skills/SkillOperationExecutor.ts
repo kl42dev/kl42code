@@ -118,6 +118,11 @@ export type SkillOperationExecuteResult = {
   readonly operation: SkillJournalOperation;
 };
 
+export type SkillMaintenancePermitResult<A> =
+  | { readonly kind: "acquired"; readonly value: A }
+  | { readonly kind: "busy" }
+  | { readonly kind: "unavailable" };
+
 type ReplayIdentity = {
   readonly reviewIdDigest: string;
   readonly direction: SkillOperationDirection;
@@ -401,6 +406,7 @@ const make = Effect.gen(function* () {
 
   let stopping = false;
   let activeOwner: ActiveOperationOwner | null = null;
+  let activeMaintenance: object | null = null;
 
   const isOpen = (): boolean => !stopping && startup.currentSync() === "ready";
 
@@ -410,6 +416,9 @@ const make = Effect.gen(function* () {
     );
 
   const matchActiveOwner = (context: ExecutionRequestContext): ActiveOwnerMatch => {
+    if (activeMaintenance !== null) {
+      return { kind: "occupied" };
+    }
     const owner = activeOwner;
     if (owner === null) {
       return { kind: "empty" };
@@ -1026,6 +1035,37 @@ const make = Effect.gen(function* () {
     return yield* resolveOccupiedSlot(context);
   });
 
+  // Nonwaiting maintenance permit sharing the executor's single mutation slot without consuming a
+  // review or waiting behind live operations; released unconditionally when the callback returns.
+  const withMaintenancePermit = <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<SkillMaintenancePermitResult<A>, E, R> =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.suspend((): Effect.Effect<SkillMaintenancePermitResult<A>, E, R> => {
+        if (stopping) {
+          return Effect.succeed({ kind: "unavailable" } as const);
+        }
+        if (activeOwner !== null || activeMaintenance !== null) {
+          return Effect.succeed({ kind: "busy" } as const);
+        }
+        if (startup.currentSync() !== "ready") {
+          return Effect.succeed({ kind: "unavailable" } as const);
+        }
+        const token = {};
+        activeMaintenance = token;
+        return restore(effect).pipe(
+          Effect.map((value) => ({ kind: "acquired", value }) as const),
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (activeMaintenance === token) {
+                activeMaintenance = null;
+              }
+            }),
+          ),
+        );
+      }),
+    );
+
   const stop = Effect.fn("SkillOperationExecutor.stop")(function* () {
     // Close both admission gates in one synchronous transition before either service waits (R-50).
     stopping = true;
@@ -1048,6 +1088,7 @@ const make = Effect.gen(function* () {
 
   return {
     execute,
+    withMaintenancePermit,
     classifyOnStart: startup.classifyOnStart,
     readiness: startup.current,
     awaitReady: startup.awaitReady,
