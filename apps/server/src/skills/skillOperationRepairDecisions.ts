@@ -62,6 +62,7 @@ export type CopyRepairCheckoutState =
       readonly slots: CopyRepairObservedSlots;
     }
   | { readonly kind: "verified-gone" }
+  | { readonly kind: "present-unregistered" }
   | {
       readonly kind: "unavailable";
       readonly reason: CopyRepairCheckoutUnavailableReason;
@@ -112,6 +113,7 @@ export type CopyRepairRefusalReason =
   | "undo-unavailable"
   | "repair-manual-clear"
   | "checkout-gone"
+  | "checkout-unregistered"
   | CopyRepairCheckoutUnavailableReason;
 
 export type CopyRepairRefusalDetail =
@@ -126,6 +128,7 @@ export type CopyRepairRefusalDetail =
   | "placement-occupied"
   | "checkout-unavailable"
   | "checkout-gone"
+  | "checkout-unregistered"
   | "slots-remaining"
   | "partial-quarantine-remaining"
   | "intact-quarantine-remaining"
@@ -142,6 +145,7 @@ export interface CopyRepairRefusal {
 
 export interface CopyRepairDisclosures {
   readonly checkoutGone: boolean;
+  readonly checkoutUnregistered: boolean;
   readonly releasesOwnership: boolean;
   readonly dropsSavedUndo: boolean;
   readonly unpinsSourceUndo: boolean;
@@ -153,7 +157,9 @@ export interface CopyRepairDisclosures {
     | "edited-before-tree"
     | "published-tree"
     | "unadopted-occupant"
-    | "checkout-gone";
+    | "checkout-gone"
+    | "checkout-unregistered";
+  readonly reviewSummary?: string;
 }
 
 export interface CopyRepairDispositionPlan {
@@ -201,6 +207,9 @@ export interface CopyRepairDecisionSnapshot {
   readonly selected: CopyRepairDispositionPlan;
 }
 
+const COPY_REPAIR_CHECKOUT_UNREGISTERED_DISCLOSURE =
+  "The checkout folder is still there. T3 no longer manages this checkout, so it cannot restore into it or look inside it; ownership is released and the saved Undo copy is deleted. Anything in the skill folder and any .t3-skill-* folder beside it stays as it is and is yours to keep or delete.";
+
 export const COPY_REPAIR_REFUSAL_GUIDANCE: Readonly<Record<CopyRepairRefusalReason, string>> = {
   "invalid-transition":
     "This operation is not eligible for Copy repair in its current recorded state.",
@@ -216,6 +225,8 @@ export const COPY_REPAIR_REFUSAL_GUIDANCE: Readonly<Record<CopyRepairRefusalReas
     "Temporary operation slot directories still remain in the checkout. Move the remaining slot aside in the checkout, then request a fresh repair preview to continue or acknowledge.",
   "checkout-gone":
     "The recorded checkout location was positively verified absent on disk. Filesystem restore is unavailable; acknowledge the repair to release ownership and drop saved Undo data.",
+  "checkout-unregistered":
+    "The checkout folder is still there, but T3 no longer manages this checkout, so it cannot restore into it or look inside it. Acknowledge the repair (checkout-unregistered row) to release ownership and delete the saved Undo copy; anything in the skill folder and any .t3-skill-* folder beside it stays as it is and is yours to keep or delete.",
   "target-unavailable":
     "The recorded checkout or project registration is unavailable and could not be verified.",
   "wrong-checkout":
@@ -328,6 +339,7 @@ function buildPresentAcknowledgePlan(input: {
       preservesPartialQuarantineSlot: false,
       disclosures: {
         checkoutGone: false,
+        checkoutUnregistered: false,
         releasesOwnership: input.hasBeforePlacement,
         dropsSavedUndo,
         unpinsSourceUndo,
@@ -350,6 +362,7 @@ function buildPresentAcknowledgePlan(input: {
       preservesPartialQuarantineSlot: false,
       disclosures: {
         checkoutGone: false,
+        checkoutUnregistered: false,
         releasesOwnership: false,
         dropsSavedUndo,
         unpinsSourceUndo,
@@ -371,6 +384,7 @@ function buildPresentAcknowledgePlan(input: {
       preservesPartialQuarantineSlot: false,
       disclosures: {
         checkoutGone: false,
+        checkoutUnregistered: false,
         releasesOwnership: false,
         dropsSavedUndo,
         unpinsSourceUndo,
@@ -392,6 +406,7 @@ function buildPresentAcknowledgePlan(input: {
     preservesPartialQuarantineSlot: false,
     disclosures: {
       checkoutGone: false,
+      checkoutUnregistered: false,
       releasesOwnership: input.hasBeforePlacement,
       dropsSavedUndo,
       unpinsSourceUndo,
@@ -431,6 +446,7 @@ function buildRestoreSavedPlan(input: {
       : {}),
     disclosures: {
       checkoutGone: false,
+      checkoutUnregistered: false,
       releasesOwnership: false,
       dropsSavedUndo: false,
       unpinsSourceUndo: input.originalMode === "undo-remove-copy",
@@ -535,6 +551,7 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
       preservesPartialQuarantineSlot: false,
       disclosures: {
         checkoutGone: true,
+        checkoutUnregistered: false,
         releasesOwnership: hasBeforePlacement,
         dropsSavedUndo: hasOwnSavedUndoData(input.originalMode, input.savedArchive),
         unpinsSourceUndo: input.originalMode === "undo-remove-copy",
@@ -549,6 +566,38 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
       unavailable: {
         restore: goneRefusal,
         "restore-saved": goneRefusal,
+      },
+    };
+  }
+
+  if (input.checkout.kind === "present-unregistered") {
+    const unregRefusal = makeRefusal("checkout-unregistered", "checkout-unregistered");
+    const ackPlan: CopyRepairDispositionPlan = {
+      disposition: "acknowledge",
+      finishDisposition: "checkout-unregistered",
+      effects: ["record-repair-ack"],
+      placementEffect: hasBeforePlacement ? "delete-before-placement" : "none",
+      priorRepairId,
+      requiresSavedArchive: false,
+      preservesPartialQuarantineSlot: false,
+      disclosures: {
+        checkoutGone: false,
+        checkoutUnregistered: true,
+        releasesOwnership: hasBeforePlacement,
+        dropsSavedUndo: hasOwnSavedUndoData(input.originalMode, input.savedArchive),
+        unpinsSourceUndo: input.originalMode === "undo-remove-copy",
+        preservesNewerOwnedEdits: false,
+        unadoptedLeafPreserved: false,
+        reconciledLeafState: "checkout-unregistered",
+        reviewSummary: COPY_REPAIR_CHECKOUT_UNREGISTERED_DISCLOSURE,
+      },
+    };
+    return {
+      kind: "offer",
+      offered: [ackPlan],
+      unavailable: {
+        restore: unregRefusal,
+        "restore-saved": unregRefusal,
       },
     };
   }
@@ -650,6 +699,7 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
             preservesPartialQuarantineSlot: false,
             disclosures: {
               checkoutGone: false,
+              checkoutUnregistered: false,
               releasesOwnership: false,
               dropsSavedUndo: false,
               unpinsSourceUndo: false,
@@ -768,7 +818,7 @@ function sameCheckoutState(left: CopyRepairCheckoutState, right: CopyRepairCheck
   if (left.kind !== right.kind) {
     return false;
   }
-  if (left.kind === "verified-gone") {
+  if (left.kind === "verified-gone" || left.kind === "present-unregistered") {
     return true;
   }
   if (left.kind === "unavailable" && right.kind === "unavailable") {
@@ -852,12 +902,14 @@ function sameStringList(left: ReadonlyArray<string>, right: ReadonlyArray<string
 function sameDisclosures(left: CopyRepairDisclosures, right: CopyRepairDisclosures): boolean {
   return (
     left.checkoutGone === right.checkoutGone &&
+    left.checkoutUnregistered === right.checkoutUnregistered &&
     left.releasesOwnership === right.releasesOwnership &&
     left.dropsSavedUndo === right.dropsSavedUndo &&
     left.unpinsSourceUndo === right.unpinsSourceUndo &&
     left.preservesNewerOwnedEdits === right.preservesNewerOwnedEdits &&
     left.unadoptedLeafPreserved === right.unadoptedLeafPreserved &&
-    left.reconciledLeafState === right.reconciledLeafState
+    left.reconciledLeafState === right.reconciledLeafState &&
+    (left.reviewSummary ?? null) === (right.reviewSummary ?? null)
   );
 }
 

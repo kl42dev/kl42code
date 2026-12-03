@@ -99,7 +99,7 @@ const SkillStepReceiptSchema = Schema.Union([
     realizationId: optionalKey(OpaqueId),
   }),
   receipt("repair-ack", {
-    disposition: Literals(["resolved", "checkout-gone"]),
+    disposition: Literals(["resolved", "checkout-gone", "checkout-unregistered"]),
     placementId: NullOr(OpaqueId),
   }),
 ]);
@@ -267,7 +267,11 @@ export type SkillOperationAdmissionRelated =
       readonly priorRepairId?: SkillOperationId;
     };
 /** @public Consumed by S2-C repair settlement. */
-export type SkillRepairFinishDisposition = "restored" | "resolved" | "checkout-gone";
+export type SkillRepairFinishDisposition =
+  | "restored"
+  | "resolved"
+  | "checkout-gone"
+  | "checkout-unregistered";
 /** @public Consumed by S2-C repair archive locator reads. */
 export type LocateUndoOptions = {
   readonly forRepairOfOpId?: SkillOperationId;
@@ -2297,7 +2301,10 @@ const make = Effect.gen(function* () {
   const retireRepair = (opId: SkillOperationId) => transition(opId, "retired");
 
   const validRepairDisposition = (value: unknown): value is SkillRepairFinishDisposition =>
-    value === "restored" || value === "resolved" || value === "checkout-gone";
+    value === "restored" ||
+    value === "resolved" ||
+    value === "checkout-gone" ||
+    value === "checkout-unregistered";
 
   const finishRepair = Effect.fn("SkillOperationJournal.finishRepair")(function* (
     repairId: SkillOperationId,
@@ -2414,7 +2421,7 @@ const make = Effect.gen(function* () {
           SELECT receipt_json AS receiptJson FROM skill_operation_steps
           WHERE op_id = ${repairId} ORDER BY ordinal
         `;
-        const ackDispositions: Array<"resolved" | "checkout-gone"> = [];
+        const ackDispositions: Array<"resolved" | "checkout-gone" | "checkout-unregistered"> = [];
         for (const stepRow of stepReceipts) {
           const decoded = yield* receiptCodec.decodeOrNull(stepRow.receiptJson);
           if (decoded?.kind === "repair-ack") {

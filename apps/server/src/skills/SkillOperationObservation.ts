@@ -32,6 +32,7 @@ export class SkillOperationExecutorError extends Schema.TaggedError<
     "changed",
     "repair-manual-clear",
     "checkout-gone",
+    "checkout-unregistered",
     "repair-required",
     "storage-error",
   ]),

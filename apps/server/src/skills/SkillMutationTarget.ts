@@ -237,9 +237,17 @@ export type VerifiedGoneCheckoutProof = {
   readonly observedAt: string;
 };
 
+export type PresentUnregisteredCheckoutProof = {
+  readonly kind: "present-unregistered";
+  readonly boundaryPath: string;
+  readonly boundary: Directory;
+  readonly observedAt: string;
+};
+
 export type RepairDestinationProof =
   | { readonly kind: "present"; readonly target: ProvedTarget }
-  | VerifiedGoneCheckoutProof;
+  | VerifiedGoneCheckoutProof
+  | PresentUnregisteredCheckoutProof;
 
 /** @public Consumed by S2-C when the operation handlers land. */
 export class SkillMutationTarget extends Context.Service<
@@ -1109,12 +1117,71 @@ const make = Effect.gen(function* () {
     return "matched";
   });
 
+  const checkRegistrationStatus = Effect.fnUntraced(function* (
+    witness: SkillCheckoutWitness,
+  ): Effect.fn.Return<
+    "registered" | "unregistered" | "project-repointed",
+    SkillMutationTargetError
+  > {
+    if (witness.scope === "environment") {
+      return "registered";
+    }
+    if (witness.projectId === null || witness.workspaceRoot === null) {
+      return yield* refuse("target-unavailable");
+    }
+    const project = yield* projects
+      .get(witness.projectId)
+      .pipe(Effect.mapError(() => refuse("unreadable")));
+    if (
+      Option.isNone(project) ||
+      project.value.deletedAt !== null ||
+      project.value.projectId !== witness.projectId
+    ) {
+      return "unregistered";
+    }
+    if (project.value.workspaceRoot !== witness.workspaceRoot) {
+      return "project-repointed";
+    }
+    if (witness.requested.kind === "checkout") {
+      const thread = yield* threads
+        .findThread(witness.requested.threadId)
+        .pipe(Effect.mapError(() => refuse("unreadable")));
+      if (
+        thread === null ||
+        thread.id !== witness.requested.threadId ||
+        thread.deletedAt !== null ||
+        thread.projectId !== witness.projectId
+      ) {
+        return "unregistered";
+      }
+      if (witness.scope === "registered") {
+        if (thread.worktreePath !== null) {
+          return "unregistered";
+        }
+      } else {
+        if (thread.worktreePath === null) {
+          return "unregistered";
+        }
+        if (thread.worktreePath !== witness.boundaryPath) {
+          const resolvedWt = yield* bounded(thread.worktreePath);
+          if (resolvedWt.status !== "found" || resolvedWt.canonicalPath !== witness.boundaryPath) {
+            return "unregistered";
+          }
+        }
+      }
+    }
+    return "registered";
+  });
+
   const verifyCheckoutGone = Effect.fn("SkillMutationTarget.verifyCheckoutGone")(function* (
     witness: SkillCheckoutWitness,
     expectedTargetIdentity: SkillOperationTargetIdentity,
     leaf: string,
     originalFailureReason: SkillMutationTargetError["reason"],
-  ): Effect.fn.Return<VerifiedGoneCheckoutProof, SkillMutationTargetError> {
+  ): Effect.fn.Return<
+    VerifiedGoneCheckoutProof | PresentUnregisteredCheckoutProof,
+    SkillMutationTargetError
+  > {
     if (!portableLeaf(leaf.normalize("NFC"))) {
       return yield* refuse("invalid-leaf");
     }
@@ -1149,39 +1216,7 @@ const make = Effect.gen(function* () {
       return yield* refuse("protected");
     }
 
-    // Verify recorded registration or environment context without falling back to registered checkout.
-    if (witness.scope === "environment") {
-      const resolvedHome = yield* bounded(home);
-      if (resolvedHome.status === "found") {
-        return yield* refuse("changed");
-      }
-      if (resolvedHome.status !== "not-found") {
-        return yield* refuse("unreadable");
-      }
-      if (resolvedHome.canonicalLocation !== witness.boundaryPath) {
-        return yield* refuse("target-unavailable");
-      }
-    } else {
-      if (witness.projectId === null || witness.workspaceRoot === null) {
-        return yield* refuse("target-unavailable");
-      }
-      const project = yield* projects
-        .get(witness.projectId)
-        .pipe(Effect.mapError(() => refuse("unreadable")));
-      if (
-        Option.isSome(project) &&
-        project.value.deletedAt === null &&
-        project.value.workspaceRoot !== witness.workspaceRoot
-      ) {
-        return yield* refuse("target-unavailable");
-      }
-      if (witness.scope === "worktree" && witness.git.kind === "owned") {
-        yield* verifyNoFollowDirectoryOrMissing(
-          witness.git.commonDirPath,
-          parseSkillIdentity(witness.git.commonDirIdentity),
-        );
-      }
-    }
+    const registrationStatus = yield* checkRegistrationStatus(witness);
 
     // Strict no-follow component-by-component walk from root to witness.boundaryPath.
     const parsed = path.parse(witness.boundaryPath);
@@ -1224,11 +1259,59 @@ const make = Effect.gen(function* () {
       current = nextPath;
     }
 
+    const recordedBoundaryIdentity = parseSkillIdentity(witness.boundaryIdentity);
+
     if (missingPath === null || missingName === null) {
-      // Boundary path still exists on disk (replacement inode or live directory) -> never gone.
-      // Preserve "unreadable" if the initial recovery probe failed unreadable below a still-present boundary.
+      // R-90: recorded boundary is still present with its recorded identity, but the recorded
+      // registration (thread or project) no longer resolves to it. Never looks inside the checkout.
+      if (
+        lastExistingDir !== null &&
+        witness.scope !== "environment" &&
+        (registrationStatus === "unregistered" || registrationStatus === "project-repointed") &&
+        sameIdentity(lastExistingDir.identity, recordedBoundaryIdentity)
+      ) {
+        return {
+          kind: "present-unregistered",
+          boundaryPath: witness.boundaryPath,
+          boundary: lastExistingDir,
+          observedAt: digest([
+            "present-unregistered:v1",
+            witness.scope,
+            witness.projectId,
+            witness.checkoutKey,
+            witness.boundaryPath,
+            lastExistingDir,
+          ]),
+        } satisfies PresentUnregisteredCheckoutProof;
+      }
+      // Boundary path still exists with a different inode (replacement) or active registration failed -> never gone.
       return yield* refuse(originalFailureReason === "unreadable" ? "unreadable" : "changed");
     }
+
+    // Verify recorded registration or environment context for the gone branch.
+    if (witness.scope === "environment") {
+      const resolvedHome = yield* bounded(home);
+      if (resolvedHome.status === "found") {
+        return yield* refuse("changed");
+      }
+      if (resolvedHome.status !== "not-found") {
+        return yield* refuse("unreadable");
+      }
+      if (resolvedHome.canonicalLocation !== witness.boundaryPath) {
+        return yield* refuse("target-unavailable");
+      }
+    } else {
+      if (registrationStatus === "project-repointed") {
+        return yield* refuse("target-unavailable");
+      }
+      if (witness.scope === "worktree" && witness.git.kind === "owned") {
+        yield* verifyNoFollowDirectoryOrMissing(
+          witness.git.commonDirPath,
+          parseSkillIdentity(witness.git.commonDirIdentity),
+        );
+      }
+    }
+
     if (lastExistingDir === null) {
       // Absence directly under filesystem root cannot distinguish a detached mount from deletion.
       return yield* refuse("target-unavailable");
@@ -1236,7 +1319,6 @@ const make = Effect.gen(function* () {
 
     // Same-device check ensures the containing boundary is on the same mounted filesystem as the
     // recorded checkout rather than an empty mountpoint parent after detaching an external volume.
-    const recordedBoundaryIdentity = parseSkillIdentity(witness.boundaryIdentity);
     if (lastExistingDir.identity.dev !== recordedBoundaryIdentity.dev) {
       return yield* refuse("target-unavailable");
     }
@@ -1296,8 +1378,20 @@ const make = Effect.gen(function* () {
             target: presentResult.success,
           } satisfies RepairDestinationProof;
         }
-        if (!GONE_CANDIDATE_REASONS.has(presentResult.failure.reason)) {
+        if (
+          presentResult.failure.reason === "invalid-leaf" ||
+          presentResult.failure.reason === "protected"
+        ) {
           return yield* presentResult.failure;
+        }
+        if (!GONE_CANDIDATE_REASONS.has(presentResult.failure.reason)) {
+          const regStatus = yield* Effect.result(checkRegistrationStatus(witness));
+          if (
+            Result.isFailure(regStatus) ||
+            (regStatus.success !== "unregistered" && regStatus.success !== "project-repointed")
+          ) {
+            return yield* presentResult.failure;
+          }
         }
         return yield* verifyCheckoutGone(
           witness,

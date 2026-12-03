@@ -787,4 +787,64 @@ describe("decideCopyRepair", () => {
     );
     assert.isFalse(sameCopyRepairDecisionSnapshot(baseAck, excludeNeeded));
   });
+
+  it("offers single metadata-only acknowledge with checkout-unregistered disclosure for present-unregistered checkouts (R-90)", () => {
+    const priorId = "c".repeat(32);
+
+    // Row-bearing mode with saved undo data.
+    const unregRowBearing = decideCopyRepair(
+      baseUpdateInput({
+        originalMode: "remove-copy",
+        steps: removeSteps(1),
+        checkout: { kind: "present-unregistered" },
+        savedArchive: "unverifiable",
+      }),
+    );
+    assert.strictEqual(unregRowBearing.kind, "offer");
+    if (unregRowBearing.kind === "offer") {
+      assert.deepStrictEqual(offeredKinds(unregRowBearing), ["acknowledge"]);
+      const ack = unregRowBearing.offered[0]!;
+      assert.strictEqual(ack.finishDisposition, "checkout-unregistered");
+      assert.deepStrictEqual(ack.effects, ["record-repair-ack"]);
+      assert.strictEqual(ack.placementEffect, "delete-before-placement");
+      assert.isNull(ack.priorRepairId);
+      assert.isFalse(ack.disclosures.checkoutGone);
+      assert.isTrue(ack.disclosures.checkoutUnregistered);
+      assert.isTrue(ack.disclosures.releasesOwnership);
+      assert.isTrue(ack.disclosures.dropsSavedUndo);
+      assert.strictEqual(ack.disclosures.reconciledLeafState, "checkout-unregistered");
+      const summary = ack.disclosures.reviewSummary ?? "";
+      assert.include(summary, "still there");
+      assert.include(summary, "no longer manages");
+      assert.include(summary, "cannot restore into it or look inside it");
+      assert.include(summary, ".t3-skill-*");
+      assert.strictEqual(unregRowBearing.unavailable.restore?.reason, "checkout-unregistered");
+      assert.strictEqual(
+        unregRowBearing.unavailable["restore-saved"]?.reason,
+        "checkout-unregistered",
+      );
+    }
+
+    // Row-less undo-remove-copy with a prior failed repair child -> retires both, unpins source, placementEffect none.
+    const unregWithPrior = decideCopyRepair(
+      baseUpdateInput({
+        originalMode: "undo-remove-copy",
+        steps: publishOnlySteps("publish-archive"),
+        activeRepairChild: { kind: "repair-required", opId: priorId },
+        placement: "vacant",
+        checkout: { kind: "present-unregistered" },
+        savedArchive: "not-applicable",
+      }),
+    );
+    assert.strictEqual(unregWithPrior.kind, "offer");
+    if (unregWithPrior.kind === "offer") {
+      assert.deepStrictEqual(offeredKinds(unregWithPrior), ["acknowledge"]);
+      const ack = unregWithPrior.offered[0]!;
+      assert.strictEqual(ack.finishDisposition, "checkout-unregistered");
+      assert.strictEqual(ack.placementEffect, "none");
+      assert.strictEqual(ack.priorRepairId, priorId);
+      assert.isTrue(ack.disclosures.unpinsSourceUndo);
+      assert.isFalse(ack.disclosures.releasesOwnership);
+    }
+  });
 });

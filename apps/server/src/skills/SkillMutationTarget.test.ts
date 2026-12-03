@@ -1986,4 +1986,115 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         );
       }),
   );
+
+  it.effect(
+    "proves present-unregistered when recorded boundary identity still exists on disk but registration no longer resolves, while replacement inodes stay changed (R-90)",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.init(fx.repo);
+        yield* fx.fs.makeDirectory(fx.path.join(fx.root, "worktrees"), { recursive: true });
+        const wt = yield* fx.worktree("worktrees/wt-unreg", fx.repo);
+        const wtOther = yield* fx.worktree("worktrees/wt-other", fx.repo);
+        const otherRepo = fx.path.join(fx.root, "other-repo");
+        yield* fx.init(otherRepo);
+        yield* fx.fs.makeDirectory(fx.neutral(wt.cwd), { recursive: true });
+        yield* fx.fs.makeDirectory(fx.neutral(wtOther.cwd), { recursive: true });
+        yield* fx.fs.makeDirectory(fx.neutral(fx.repo), { recursive: true });
+        yield* fx.fs.makeDirectory(fx.neutral(otherRepo), { recursive: true });
+        fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd, deletedAt: null };
+
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            const wtProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
+            const wtWitness = wtProved.checkoutWitness!;
+            const regProved = yield* proofs.proveDestination(SESSION, REGISTERED, "demo");
+            const regWitness = regProved.checkoutWitness!;
+
+            const savedProject = fx.rows.project!;
+            const savedThread = fx.rows.thread!;
+
+            // Case 1: thread deleted (soft-deleted and missing), worktree present -> present-unregistered.
+            fx.rows.thread = { ...savedThread, deletedAt: DateTime.makeUnsafe(AT) };
+            const threadSoftDel = yield* proofs.proveDestinationRecoveryOrGone(
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(threadSoftDel.kind, "present-unregistered");
+            fx.rows.thread = null;
+            const threadHardDel = yield* proofs.proveDestinationRecoveryOrGone(
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(threadHardDel.kind, "present-unregistered");
+            fx.rows.thread = savedThread;
+
+            // Case 2: thread repointed (to another worktree and to null), worktree present -> present-unregistered.
+            fx.rows.thread = { ...savedThread, worktreePath: wtOther.cwd };
+            const threadRepointedWt = yield* proofs.proveDestinationRecoveryOrGone(
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(threadRepointedWt.kind, "present-unregistered");
+            fx.rows.thread = { ...savedThread, worktreePath: null };
+            const threadRepointedNull = yield* proofs.proveDestinationRecoveryOrGone(
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(threadRepointedNull.kind, "present-unregistered");
+            fx.rows.thread = savedThread;
+
+            // Case 3: project soft-deleted, registered checkout present -> present-unregistered.
+            fx.rows.project = { ...savedProject, deletedAt: AT };
+            const projSoftDelReg = yield* proofs.proveDestinationRecoveryOrGone(
+              regWitness,
+              regProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(projSoftDelReg.kind, "present-unregistered");
+
+            // Case 4: project deleted (row missing), worktree present -> present-unregistered.
+            fx.rows.project = null;
+            const projHardDelWt = yield* proofs.proveDestinationRecoveryOrGone(
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(projHardDelWt.kind, "present-unregistered");
+
+            // Case 5: project repointed to another repo, both registered and worktree checkouts present -> present-unregistered.
+            fx.rows.project = { ...savedProject, workspaceRoot: otherRepo };
+            const projRepointedReg = yield* proofs.proveDestinationRecoveryOrGone(
+              regWitness,
+              regProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(projRepointedReg.kind, "present-unregistered");
+            const projRepointedWt = yield* proofs.proveDestinationRecoveryOrGone(
+              wtWitness,
+              wtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(projRepointedWt.kind, "present-unregistered");
+
+            // Negative: boundary replaced by a different directory inode stays changed even while thread/project is deleted.
+            fx.rows.project = null;
+            fx.rows.thread = null;
+            const wtReplacedStaging = fx.path.join(fx.root, "worktrees", "wt-unreg-replacement");
+            yield* fx.fs.makeDirectory(wtReplacedStaging, { recursive: true });
+            yield* fx.fs.remove(wt.cwd, { recursive: true });
+            yield* fx.fs.rename(wtReplacedStaging, wt.cwd);
+            yield* expectRefusal(
+              proofs.proveDestinationRecoveryOrGone(wtWitness, wtProved.targetIdentity, "demo"),
+              "changed",
+            );
+          }),
+        );
+      }),
+  );
 });

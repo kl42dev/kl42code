@@ -137,6 +137,7 @@ type CopyRepairAcknowledgePublishedTarget = typeof CopyRepairAcknowledgePublishe
 
 const CopyRepairAcknowledgeObservedLeafKindSchema = Schema.Literals([
   "checkout-gone",
+  "checkout-unregistered",
   "absent",
   "reviewed-before-tree",
   "edited-owned-before-tree",
@@ -201,7 +202,7 @@ const CopyRepairAcknowledgePersistedPlanSchema = Schema.Struct({
   originalOpId: SkillOps.SkillOperationId,
   priorRepairId: Schema.NullOr(SkillOps.SkillOperationId),
   originalTargetIdentity: SkillOps.SkillOperationTargetIdentity,
-  finishDisposition: Schema.Literals(["resolved", "checkout-gone"]),
+  finishDisposition: Schema.Literals(["resolved", "checkout-gone", "checkout-unregistered"]),
   placementEffect: Schema.Literals([
     "delete-before-placement",
     "reconcile-before-placement",
@@ -323,6 +324,7 @@ const CopyRepairDecisionInputSchema = Schema.Struct({
       }),
     }),
     Schema.Struct({ kind: Schema.Literal("verified-gone") }),
+    Schema.Struct({ kind: Schema.Literal("present-unregistered") }),
     Schema.Struct({
       kind: Schema.Literal("unavailable"),
       reason: CopyRepairCheckoutUnavailableReasonSchema,
@@ -345,7 +347,12 @@ const CopyRepairDecisionSnapshotSchema = Schema.Struct({
   offeredDispositions: Schema.Array(CopyRepairDispositionKindSchema),
   selected: Schema.Struct({
     disposition: CopyRepairDispositionKindSchema,
-    finishDisposition: Schema.Literals(["restored", "resolved", "checkout-gone"]),
+    finishDisposition: Schema.Literals([
+      "restored",
+      "resolved",
+      "checkout-gone",
+      "checkout-unregistered",
+    ]),
     effects: Schema.Array(CopyRepairEffectKindSchema),
     placementEffect: CopyRepairPlacementEffectSchema,
     priorRepairId: Schema.NullOr(Schema.String),
@@ -359,6 +366,7 @@ const CopyRepairDecisionSnapshotSchema = Schema.Struct({
     ),
     disclosures: Schema.Struct({
       checkoutGone: Schema.Boolean,
+      checkoutUnregistered: Schema.Boolean,
       releasesOwnership: Schema.Boolean,
       dropsSavedUndo: Schema.Boolean,
       unpinsSourceUndo: Schema.Boolean,
@@ -371,7 +379,9 @@ const CopyRepairDecisionSnapshotSchema = Schema.Struct({
         "published-tree",
         "unadopted-occupant",
         "checkout-gone",
+        "checkout-unregistered",
       ]),
+      reviewSummary: Schema.optionalKey(Schema.String),
     }),
   }),
 });
@@ -431,7 +441,7 @@ const CopyRepairAcknowledgeReviewMetadataSchema = Schema.Struct({
   originalOpId: SkillOps.SkillOperationId,
   priorRepairId: Schema.NullOr(SkillOps.SkillOperationId),
   originalTargetIdentity: SkillOps.SkillOperationTargetIdentity,
-  finishDisposition: Schema.Literals(["resolved", "checkout-gone"]),
+  finishDisposition: Schema.Literals(["resolved", "checkout-gone", "checkout-unregistered"]),
   placementEffect: Schema.Literals([
     "delete-before-placement",
     "reconcile-before-placement",
@@ -930,7 +940,8 @@ function makeCopyRepairOperationObserver(deps: {
     return (
       Option.isSome(decoded) &&
       decoded.value.mode === "repair-acknowledge" &&
-      decoded.value.finishDisposition === "checkout-gone"
+      (decoded.value.finishDisposition === "checkout-gone" ||
+        decoded.value.finishDisposition === "checkout-unregistered")
     );
   };
 
@@ -949,15 +960,21 @@ function makeCopyRepairOperationObserver(deps: {
     ) {
       return null;
     }
-    if (plan.mode === "repair-acknowledge" && plan.finishDisposition === "checkout-gone") {
-      const goneResult = yield* Effect.result(
+    if (
+      plan.mode === "repair-acknowledge" &&
+      (plan.finishDisposition === "checkout-gone" ||
+        plan.finishDisposition === "checkout-unregistered")
+    ) {
+      const expectedProofKind =
+        plan.finishDisposition === "checkout-gone" ? "verified-gone" : "present-unregistered";
+      const proofResult = yield* Effect.result(
         deps.targets.proveDestinationRecoveryOrGone(
           plan.witness,
           plan.originalTargetIdentity,
           plan.leaf,
         ),
       );
-      if (Result.isFailure(goneResult) || goneResult.success.kind !== "verified-gone") {
+      if (Result.isFailure(proofResult) || proofResult.success.kind !== expectedProofKind) {
         return null;
       }
       return [];
@@ -999,7 +1016,10 @@ function makeCopyRepairOperationObserver(deps: {
     if (plan.mode === "repair-acknowledge") {
       const ackStep = operation.steps[0]!;
       const ackImage = expectedImages[0]!;
-      if (plan.finishDisposition === "checkout-gone") {
+      if (
+        plan.finishDisposition === "checkout-gone" ||
+        plan.finishDisposition === "checkout-unregistered"
+      ) {
         if (targets.length !== 0) {
           return null;
         }
@@ -1010,7 +1030,7 @@ function makeCopyRepairOperationObserver(deps: {
         if (
           receipt === null ||
           receipt.kind !== "repair-ack" ||
-          receipt.disposition !== "checkout-gone" ||
+          receipt.disposition !== plan.finishDisposition ||
           receipt.placementId !== plan.placementId
         ) {
           return null;
@@ -1610,6 +1630,9 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
   } else if (destResult.success.kind === "verified-gone") {
     destinationProof = destResult.success;
     checkoutState = { kind: "verified-gone" };
+  } else if (destResult.success.kind === "present-unregistered") {
+    destinationProof = destResult.success;
+    checkoutState = { kind: "present-unregistered" };
   } else {
     const target = destResult.success.target;
     if (!hasExactNeutralParentPath(target.boundary.path, target.parent.path)) {
@@ -1776,10 +1799,11 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
     }
   }
 
-  // Locate and independently verify saved archive only when checkout is present; verified-gone makes zero worker calls.
+  // Locate and independently verify saved archive only when checkout is present;
+  // verified-gone and present-unregistered make zero worker calls.
   let savedArchiveState: CopyRepairSavedArchiveState = "not-applicable";
   let verifiedArchive: VerifiedSavedArchiveInfo | null = null;
-  if (checkoutState.kind === "verified-gone") {
+  if (checkoutState.kind === "verified-gone" || checkoutState.kind === "present-unregistered") {
     if (
       originalPlan.mode !== "install-copy" &&
       originalPlan.mode !== "undo-remove-copy" &&
@@ -2356,7 +2380,9 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
 
   // chosen.disposition === "acknowledge"
   if (
-    (chosen.finishDisposition !== "resolved" && chosen.finishDisposition !== "checkout-gone") ||
+    (chosen.finishDisposition !== "resolved" &&
+      chosen.finishDisposition !== "checkout-gone" &&
+      chosen.finishDisposition !== "checkout-unregistered") ||
     chosen.placementEffect === "insert-restore-placement"
   ) {
     return {
@@ -2375,9 +2401,11 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
   const observedLeafKind: CopyRepairAcknowledgeObservedLeafKind =
     inspected.checkoutState.kind === "verified-gone"
       ? "checkout-gone"
-      : inspected.checkoutState.kind === "present"
-        ? inspected.checkoutState.leaf
-        : "absent";
+      : inspected.checkoutState.kind === "present-unregistered"
+        ? "checkout-unregistered"
+        : inspected.checkoutState.kind === "present"
+          ? inspected.checkoutState.leaf
+          : "absent";
   const observedLeafSummary =
     inspected.checkoutState.kind === "present"
       ? serializeObservedLeafSummary(inspected.observedLeafSummary)
@@ -2670,6 +2698,17 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
               COPY_REPAIR_REFUSAL_GUIDANCE.changed,
             );
           }
+        } else if (meta.finishDisposition === "checkout-unregistered") {
+          if (
+            inspected.checkoutState.kind !== "present-unregistered" ||
+            inspected.destinationProof?.kind !== "present-unregistered"
+          ) {
+            return yield* toRepairExecutorError(
+              "changed",
+              undefined,
+              COPY_REPAIR_REFUSAL_GUIDANCE.changed,
+            );
+          }
         } else {
           if (
             inspected.checkoutState.kind !== "present" ||
@@ -2801,15 +2840,25 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
             postimage: ackImage.postimage,
             undo: null,
             run: Effect.fn("skillOperationRepair.recordRepairAck")(function* () {
-              if (meta.finishDisposition === "checkout-gone") {
-                const goneResult = yield* Effect.result(
+              if (
+                meta.finishDisposition === "checkout-gone" ||
+                meta.finishDisposition === "checkout-unregistered"
+              ) {
+                const expectedProofKind =
+                  meta.finishDisposition === "checkout-gone"
+                    ? "verified-gone"
+                    : "present-unregistered";
+                const proofResult = yield* Effect.result(
                   deps.targets.proveDestinationRecoveryOrGone(
                     meta.witness,
                     meta.originalTargetIdentity,
                     meta.leaf,
                   ),
                 );
-                if (Result.isFailure(goneResult) || goneResult.success.kind !== "verified-gone") {
+                if (
+                  Result.isFailure(proofResult) ||
+                  proofResult.success.kind !== expectedProofKind
+                ) {
                   return { kind: "conflict" as const, reason: "changed" };
                 }
                 return {
@@ -2817,7 +2866,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
                   receipt: {
                     version: 1 as const,
                     kind: "repair-ack" as const,
-                    disposition: "checkout-gone" as const,
+                    disposition: meta.finishDisposition,
                     placementId: meta.placementId,
                   },
                 };
@@ -2867,20 +2916,23 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
           leafKey,
         });
 
+        // checkout-unregistered explicitly resolves deleted or repointed project registrations.
         const checkLive =
-          meta.finishDisposition === "checkout-gone"
-            ? composeCheckoutGoneLiveCheck(
-                deps.sql,
-                meta.witness.projectId,
-                meta.witness.workspaceRoot,
-                input.checkLive,
-              )
-            : composeProjectLiveCheck(
-                deps.sql,
-                meta.witness.projectId,
-                meta.witness.workspaceRoot,
-                input.checkLive,
-              );
+          meta.finishDisposition === "checkout-unregistered"
+            ? input.checkLive
+            : meta.finishDisposition === "checkout-gone"
+              ? composeCheckoutGoneLiveCheck(
+                  deps.sql,
+                  meta.witness.projectId,
+                  meta.witness.workspaceRoot,
+                  input.checkLive,
+                )
+              : composeProjectLiveCheck(
+                  deps.sql,
+                  meta.witness.projectId,
+                  meta.witness.workspaceRoot,
+                  input.checkLive,
+                );
 
         return {
           kind: inspected.originalOp.kind,

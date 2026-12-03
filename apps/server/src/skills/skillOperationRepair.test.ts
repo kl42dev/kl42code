@@ -3108,4 +3108,290 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
         );
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.live(
+    "acknowledges present-unregistered checkouts (deleted thread and repointed project) with ZERO worker calls while leaving leaf and slots untouched on disk (R-90)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture({ separateStateBase: true });
+        const wt = fx.createWorktree("unreg-wt", ThreadId.make("thread-unreg-wt"));
+        const otherRepo = fx.path.join(fx.root, "other-repointed-repo");
+        initGitRepo(otherRepo);
+
+        let blockDiscard = false;
+        let wtOpId!: SkillOperationId;
+        let wtPlacementId!: SkillPlacementId;
+        let regOpId!: SkillOperationId;
+        let regPlacementId!: SkillPlacementId;
+        let wtLeafFile!: string;
+        let wtSlotDir!: string;
+        let regSlotDir!: string;
+
+        // Phase 1: create repair-required operations in both a worktree and the registered checkout.
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-r90",
+            componentId: "r90-skill",
+            skillMd: "---\nname: r90-skill\ndescription: r90\n---\n# r90\n",
+            supportFiles: [{ path: "payload.txt", bytes: "keep-on-disk\n" }],
+          });
+
+          // Worktree remove-copy fails at discard -> quarantine slot remains on disk; also place a user file at leaf.
+          const wtInst = yield* fx.installSkillCopy({
+            destination: { kind: "checkout", projectId: PROJECT_1, threadId: wt.threadId },
+            leaf: "r90-wt-leaf",
+            ref,
+            requestId: "req-r90-wt-inst",
+          });
+          wtPlacementId = wtInst.placementId;
+          blockDiscard = true;
+          const wtRemPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: wtInst.placementId,
+          });
+          assert.strictEqual(wtRemPrev.status, "ready");
+          if (wtRemPrev.status !== "ready") return;
+          const wtRemRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: wtRemPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r90-wt-rem"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(wtRemRes.operation.status, "repair-required");
+          wtOpId = wtRemRes.operation.opId;
+          wtSlotDir = fx.path.join(wt.worktreePath, `.t3-skill-quarantine-${wtOpId}`);
+          const wtLeafDir = fx.path.join(wt.worktreePath, ".agents", "skills", "r90-wt-leaf");
+          NodeFS.mkdirSync(wtLeafDir, { recursive: true });
+          wtLeafFile = fx.path.join(wtLeafDir, "user-file.txt");
+          NodeFS.writeFileSync(wtLeafFile, "untouched-user-content\n");
+
+          // Registered checkout remove-copy fails at discard -> quarantine slot remains on disk.
+          const regInst = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "r90-reg-leaf",
+            ref,
+            requestId: "req-r90-reg-inst",
+          });
+          regPlacementId = regInst.placementId;
+          blockDiscard = true;
+          const regRemPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId: regInst.placementId,
+          });
+          assert.strictEqual(regRemPrev.status, "ready");
+          if (regRemPrev.status !== "ready") return;
+          const regRemRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: regRemPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r90-reg-rem"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(regRemRes.operation.status, "repair-required");
+          regOpId = regRemRes.operation.opId;
+          regSlotDir = fx.path.join(fx.repo, `.t3-skill-quarantine-${regOpId}`);
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+            }),
+          ),
+        );
+
+        // Phase 2: delete the thread (worktree still present on disk) and repoint the project (repo still present),
+        // then Preview and Apply through a counting worker proving ZERO worker calls and zero disk changes.
+        fx.rows.threads.delete(wt.threadId);
+        let workerCalls = 0;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const journal = yield* Journal.SkillOperationJournal;
+          const store = yield* SkillPlacementStore;
+          const sql = yield* SqlClient.SqlClient;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          workerCalls = 0;
+
+          // (A) Deleted thread, worktree still present with leaf + quarantine slot.
+          const restoreRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: wtOpId,
+            disposition: "restore",
+          });
+          assert.strictEqual(restoreRefused.status, "refused");
+          if (restoreRefused.status === "refused") {
+            assert.strictEqual(restoreRefused.reason, "checkout-unregistered");
+            assert.deepStrictEqual(restoreRefused.offeredDispositions, ["acknowledge"]);
+          }
+
+          const savedRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: wtOpId,
+            disposition: "restore-saved",
+          });
+          assert.strictEqual(savedRefused.status, "refused");
+          if (savedRefused.status === "refused") {
+            assert.strictEqual(savedRefused.reason, "checkout-unregistered");
+            assert.deepStrictEqual(savedRefused.offeredDispositions, ["acknowledge"]);
+          }
+
+          const ackPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: wtOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(ackPrev.status, "ready");
+          if (ackPrev.status !== "ready") return;
+          assert.strictEqual(ackPrev.finishDisposition, "checkout-unregistered");
+          assert.deepStrictEqual(ackPrev.offeredDispositions, ["acknowledge"]);
+          assert.isTrue(ackPrev.disclosures.checkoutUnregistered);
+          assert.isFalse(ackPrev.disclosures.checkoutGone);
+          assert.isTrue(ackPrev.disclosures.releasesOwnership);
+          assert.isTrue(ackPrev.disclosures.dropsSavedUndo);
+          const summary = ackPrev.disclosures.reviewSummary ?? "";
+          assert.include(summary, "still there");
+          assert.include(summary, "no longer manages");
+          assert.include(summary, "cannot restore into it or look inside it");
+          assert.include(summary, ".t3-skill-*");
+
+          const ackApplied = yield* placements.applyCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: ackPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r90-wt-ack"),
+          });
+          assert.strictEqual(ackApplied.operation.status, "applied");
+          assert.strictEqual(ackApplied.operation.finishDetails?.reason, "checkout-unregistered");
+
+          // Parent retired, claims released, placement deleted, saved archive removed, ZERO worker calls, disk untouched!
+          assert.strictEqual(
+            (yield* journal.findById(wtOpId, { includePaths: false }))?.status,
+            "retired",
+          );
+          assert.isTrue(Option.isNone(yield* store.findPlacementById(wtPlacementId)));
+          const wtClaims = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims
+            WHERE op_id IN (${wtOpId}, ${ackApplied.operation.opId})
+          `;
+          assert.strictEqual(wtClaims[0]?.count, 0);
+          assert.isFalse(NodeFS.existsSync(fx.path.join(fx.undoRoot, wtOpId)));
+          assert.strictEqual(workerCalls, 0);
+          assert.strictEqual(NodeFS.readFileSync(wtLeafFile, "utf8"), "untouched-user-content\n");
+          assert.isTrue(NodeFS.existsSync(wtSlotDir));
+          assert.strictEqual(
+            NodeFS.readFileSync(fx.path.join(wtSlotDir, "payload.txt"), "utf8"),
+            "keep-on-disk\n",
+          );
+
+          // (B) Repointed project (also updated in projection_projects so live-check sees the repoint!),
+          // registered checkout still present -> metadata-only acknowledge succeeds with ZERO worker calls.
+          fx.rows.projects.set(PROJECT_1, {
+            ...fx.rows.projects.get(PROJECT_1)!,
+            workspaceRoot: otherRepo,
+          });
+          yield* sql`
+            UPDATE projection_projects SET workspace_root = ${otherRepo}
+            WHERE project_id = ${PROJECT_1}
+          `;
+
+          const regAckPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: regOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(regAckPrev.status, "ready");
+          if (regAckPrev.status !== "ready") return;
+          assert.strictEqual(regAckPrev.finishDisposition, "checkout-unregistered");
+          const regAckApplied = yield* placements.applyCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: regAckPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r90-reg-ack"),
+          });
+          assert.strictEqual(regAckApplied.operation.status, "applied");
+          assert.strictEqual(
+            regAckApplied.operation.finishDetails?.reason,
+            "checkout-unregistered",
+          );
+          assert.strictEqual(
+            (yield* journal.findById(regOpId, { includePaths: false }))?.status,
+            "retired",
+          );
+          assert.isTrue(Option.isNone(yield* store.findPlacementById(regPlacementId)));
+          assert.isFalse(NodeFS.existsSync(fx.path.join(fx.undoRoot, regOpId)));
+          assert.strictEqual(workerCalls, 0);
+          assert.isTrue(NodeFS.existsSync(regSlotDir));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                prepareCopy: (...args) => {
+                  workerCalls += 1;
+                  return real.prepareCopy(...args);
+                },
+                captureTree: (...args) => {
+                  workerCalls += 1;
+                  return real.captureTree(...args);
+                },
+                publishCopy: (...args) => {
+                  workerCalls += 1;
+                  return real.publishCopy(...args);
+                },
+                publishArchive: (...args) => {
+                  workerCalls += 1;
+                  return real.publishArchive(...args);
+                },
+                verifyArchive: (...args) => {
+                  workerCalls += 1;
+                  return real.verifyArchive(...args);
+                },
+                observe: (...args) => {
+                  workerCalls += 1;
+                  return real.observe(...args);
+                },
+                observeEntries: (...args) => {
+                  workerCalls += 1;
+                  return real.observeEntries(...args);
+                },
+                quarantine: (...args) => {
+                  workerCalls += 1;
+                  return real.quarantine(...args);
+                },
+                restore: (...args) => {
+                  workerCalls += 1;
+                  return real.restore(...args);
+                },
+                dispatch: (...args) => {
+                  workerCalls += 1;
+                  return real.dispatch(...args);
+                },
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
 });
