@@ -10,7 +10,7 @@ import {
   sameIdentity,
 } from "./secretStoreFiles.ts";
 import type { HostRecordKey } from "./SecretStoreFormat.ts";
-import type { ObservedEntry } from "./secretStoreRecovery.ts";
+import { hostKeyMeaning, type EntryFacts } from "./secretStoreEntries.ts";
 import {
   KEY_FRAME_BYTES as FRAME_SIZE,
   KEY_MAGIC as MAGIC,
@@ -18,8 +18,6 @@ import {
   KEY_NAME,
   KEY_TEMP_NAME as NEXT_NAME,
   keyIdFromFrame,
-  matchesKeyWrite,
-  ownsSecretStoreTemp,
 } from "./secretStoreTemp.ts";
 
 export interface LocalKey extends HostRecordKey, Disposable {
@@ -28,13 +26,7 @@ export interface LocalKey extends HostRecordKey, Disposable {
   assertUnchanged(): void;
 }
 
-function readKey(file: StoreFile): LocalKey {
-  const frame = file.readBounded(FRAME_SIZE);
-  const id = keyIdFromFrame(frame);
-  if (id === undefined) {
-    frame.fill(0);
-    throw new SecretStoreDiskError({ reason: "unsafe_image" });
-  }
+function attachedKey(file: StoreFile, frame: Buffer, id: string): LocalKey {
   return {
     id,
     bytes: frame.subarray(21),
@@ -44,61 +36,70 @@ function readKey(file: StoreFile): LocalKey {
   };
 }
 
+function readKey(file: StoreFile): LocalKey {
+  const frame = file.readBounded(FRAME_SIZE);
+  const id = keyIdFromFrame(frame);
+  if (id !== undefined) return attachedKey(file, frame, id);
+  frame.fill(0);
+  throw new SecretStoreDiskError({ reason: "unsafe_image" });
+}
+
 export function observeLocalKey(
   home: Pick<OpenSecretStoreHome, "base">,
   expectedId?: string,
   expectedFile?: SecretStoreFileIdentity,
 ) {
-  const scope = new DisposableStack();
-  let key: LocalKey | undefined;
-  let next: StoreFile | undefined;
-  let entry: ObservedEntry = { kind: "absent" };
-  let temp: "owned" | "foreign" | undefined;
+  using scope = new DisposableStack();
+  const unavailable = { facts: { kind: "unreadable" } as const, bytes: null };
+  const absent = { facts: { kind: "absent" } as const, bytes: null };
+  let directory;
+  let live: { facts: EntryFacts; bytes: Buffer | null; file?: StoreFile } = unavailable;
+  let next: typeof live = absent;
   try {
-    const directory = scope.use(home.base.directory(DIRECTORY));
-    if (directory !== undefined) {
-      const keyStat = directory.statAt(KEY_NAME);
-      const nextStat = directory.statAt(NEXT_NAME);
-      if (keyStat !== null) {
-        directory.requireExactName(KEY_NAME);
-        const file = scope.use(
-          directory.file(KEY_NAME, keyStat, "private", nextStat === null ? 1 : 2),
-        );
-        key = scope.use(readKey(file));
-        const matched =
-          (expectedId === undefined || expectedId === key.id) &&
-          (expectedFile === undefined || sameIdentity(expectedFile, file.identity));
-        entry = { kind: "file", digest: "verified", identity: matched ? "verified" : "changed" };
-      }
-      if (nextStat !== null) {
-        temp = "foreign";
-        directory.requireExactName(NEXT_NAME);
-        next = scope.use(directory.file(NEXT_NAME, nextStat, "private", key === undefined ? 1 : 2));
-        const frame = next.readBounded(FRAME_SIZE);
-        try {
-          if (key === undefined) {
-            if (
-              ownsSecretStoreTemp(next.name, NEXT_NAME, next.stat, directory.stat.uid, () =>
-                matchesKeyWrite(frame),
-              )
-            )
-              temp = "owned";
-          } else if (
-            next.stat.nlink === 2n &&
-            sameIdentity(next.identity, key.identity) &&
-            keyIdFromFrame(frame) !== undefined
-          )
-            temp = "owned";
-        } finally {
-          frame.fill(0);
-        }
-      }
-    }
+    directory = scope.use(home.base.directory(DIRECTORY));
+    if (directory === undefined) live = absent;
   } catch {
-    if (temp === undefined) entry = { kind: "unreadable" };
+    // The key entry could not be observed within its private directory.
   }
+  if (directory !== undefined) {
+    const parent = directory;
+    const observeFile = (name: string): typeof live => {
+      try {
+        const stat = parent.statAt(name);
+        if (stat === null) return absent;
+        parent.requireExactName(name);
+        const file = scope.use(parent.file(name, stat, "private", 2));
+        const bytes = file.readBounded(FRAME_SIZE);
+        scope.defer(() => bytes.fill(0));
+        return { facts: { kind: "file", exactName: true, stat: file.stat }, bytes, file };
+      } catch {
+        return unavailable;
+      }
+    };
+    live = observeFile(KEY_NAME);
+    next = observeFile(NEXT_NAME);
+  }
+  const meaning = hostKeyMeaning({
+    live: live.facts,
+    liveBytes: live.bytes,
+    next: next.facts,
+    nextBytes: next.bytes,
+    uid: home.base.stat.uid,
+    expectedId,
+    expectedFile,
+  });
+  const key =
+    meaning.id === undefined || live.file === undefined || live.bytes === null
+      ? undefined
+      : attachedKey(live.file, live.bytes, meaning.id);
   const lifetime = scope.move();
-  return { key, entry, temp, next, [Symbol.dispose]: () => lifetime.dispose() };
+  return {
+    key,
+    entry: meaning.entry,
+    temp: meaning.temp,
+    next: next.file,
+    [Symbol.dispose]: () => lifetime.dispose(),
+  };
 }
 
 export function discardLocalKeyTemp(

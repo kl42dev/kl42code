@@ -699,48 +699,22 @@ it.effect(
         })).status,
         "legacy_cleanup",
       );
-      assert.equal(
-        (yield* withState((stateDir) => {
+      assert.deepEqual(
+        yield* withState((stateDir) => {
           NodeFS.mkdirSync(NodePath.join(stateDir, SECRET_STORE_TRANSITION_DIR));
-        })).status,
-        "layout_recovery",
-      );
-      for (const phase of [
-        "upgrade_prepare",
-        "upgrade_commit",
-        "downgrade_prepare",
-        "downgrade_commit",
-      ] as const) {
-        assert.equal(
-          (yield* withState((stateDir) => {
-            NodeFS.writeFileSync(
-              NodePath.join(stateDir, "secret-store-layout.json"),
-              JSON.stringify({ version: 1, phase }) + "\n",
-              { mode: 0o600 },
-            );
-          })).status,
-          "layout_recovery",
-        );
-      }
-      assert.equal(
-        (yield* withState((stateDir) => {
-          NodeFS.writeFileSync(
-            NodePath.join(stateDir, "secret-store-layout.json"),
-            JSON.stringify({ version: 1, phase: "legacy", cleanupOperationId: "op-1" }) + "\n",
-            { mode: 0o600 },
-          );
-        })).status,
-        "layout_recovery",
+        }),
+        { status: "unsafe_layout", reason: "unexpected_artifact" },
       );
       assert.equal(
         (yield* withState((stateDir) => {
+          NodeFS.mkdirSync(NodePath.join(stateDir, "secrets"), { mode: 0o700 });
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             JSON.stringify({
               version: 1,
-              phase: "v2",
-              keyId: "key-1",
-              cleanupOperationId: "op-2",
+              phase: "upgrade_prepare",
+              operationId: "11111111-2222-4333-8444-555555555555",
+              keyId: "01234567-89ab-4cde-8123-456789abcdef",
             }) + "\n",
             { mode: 0o600 },
           );
@@ -1449,64 +1423,21 @@ it.live(
     }).pipe(Effect.scoped),
 );
 
-it.effect(
-  "rejects leading UTF-8 BOM, applies symmetric cleanupOperationId precedence across legacy and V2, and shares the 32-level unambiguous JSON decoder",
-  () =>
-    Effect.gen(function* () {
-      const classifyMarker = (bytes: Buffer | string) =>
-        Effect.scoped(
-          Effect.gen(function* () {
-            const fixture = yield* acquireIsolatedHomeFixture("t3-layout-json-", {
-              createStateDir: true,
-            });
-            NodeFS.writeFileSync(
-              NodePath.join(fixture.stateDir, "secret-store-layout.json"),
-              bytes,
-              { mode: 0o600 },
-            );
-            return classifySecretStoreLayout(fixture.stateDir).status;
-          }),
-        );
-
-      // Leading UTF-8 BOM (EF BB BF) is NOT valid RFC 8259 JSON whitespace and must be rejected.
-      const bomMarker = Buffer.concat([
-        Buffer.from([0xef, 0xbb, 0xbf]),
-        Buffer.from('{"version":1,"phase":"legacy"}\n', "utf8"),
-      ]);
-      assert.equal(yield* classifyMarker(bomMarker), "unsafe_layout");
-
-      // Stable legacy and V2 markers carrying cleanupOperationId both take layout_recovery precedence,
-      // even when future transition metadata fields are present.
-      const legacyCleanupWithMeta = JSON.stringify({
-        version: 1,
-        phase: "legacy",
-        cleanupOperationId: "op-legacy-1",
-        updatedAt: "2026-12-01T00:00:00Z",
-      });
-      const v2CleanupWithMeta = JSON.stringify({
-        version: 1,
-        phase: "v2",
-        cleanupOperationId: "op-v2-1",
-        updatedAt: "2026-12-01T00:00:00Z",
-      });
-      assert.equal(yield* classifyMarker(legacyCleanupWithMeta), "layout_recovery");
-      assert.equal(yield* classifyMarker(v2CleanupWithMeta), "layout_recovery");
-
-      // Valid JSON nested beyond 16 levels (up to the shared 32-level cap) within 4 KiB is accepted,
-      // while nesting past 32 levels fails as unsafe_layout.
-      const nested20 = `${"[".repeat(20)}1${"]".repeat(20)}`;
-      const nested35 = `${"[".repeat(35)}1${"]".repeat(35)}`;
-      assert.equal(
-        yield* classifyMarker(
-          `{"version":1,"phase":"v2","cleanupOperationId":"op-deep","meta":${nested20}}`,
-        ),
-        "layout_recovery",
-      );
-      assert.equal(
-        yield* classifyMarker(
-          `{"version":1,"phase":"v2","cleanupOperationId":"op-too-deep","meta":${nested35}}`,
-        ),
-        "unsafe_layout",
-      );
-    }),
+it.effect.each([
+  ["leading BOM", '\ufeff{"version":1,"phase":"legacy"}\n'],
+  ["incomplete prepare", '{"version":1,"phase":"upgrade_prepare"}\n'],
+  ["incomplete commit", '{"version":1,"phase":"downgrade_commit"}\n'],
+  ["incomplete legacy cleanup", '{"version":1,"phase":"legacy","cleanupOperationId":"op-1"}\n'],
+  ["incomplete V2 cleanup", '{"version":1,"phase":"v2","cleanupOperationId":"op-2"}\n'],
+] as const)("classifies a marker with %s as invalid", ([_case, bytes]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-layout-json-", { createStateDir: true });
+    NodeFS.writeFileSync(NodePath.join(fixture.stateDir, "secret-store-layout.json"), bytes, {
+      mode: 0o600,
+    });
+    assert.deepEqual(classifySecretStoreLayout(fixture.stateDir), {
+      status: "unsafe_layout",
+      reason: "invalid_journal",
+    });
+  }),
 );

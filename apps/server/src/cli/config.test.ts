@@ -1162,7 +1162,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   );
 
   it.effect(
-    "refuses restore journal, layout recovery, incoherent layout, and busy exclusive lock during preload without creating dirs",
+    "refuses restore journal, obsolete migration, incoherent layout, and busy exclusive lock during preload without creating dirs",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -1179,7 +1179,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           },
           {
             name: "layout-migrate-dir",
-            expectedReason: "layout_recovery",
+            expectedReason: "unexpected_artifact",
             setup: (stateDir: string) =>
               fs.makeDirectory(path.join(stateDir, SECRET_STORE_TRANSITION_DIR), {
                 recursive: true,

@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
+import { fixtureCli } from "../cli/secretsStore.testkit.ts";
 import * as ServerConfig from "../config.ts";
 import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import {
@@ -23,7 +24,6 @@ import {
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks } from "./SecretStoreLock.ts";
-import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
 import {
   finishOwnedSecretStoreCleanup,
   runSecretStoreTransition,
@@ -46,62 +46,304 @@ const alternate = "empty.bin";
 const mtime = 1691051445;
 const interruption = new Error("fixture interruption");
 
-it.effect.each([
-  ["legacy", "legacy", "legacy", undefined],
-  ["wide marker", "unsafe_layout", { refuse: "invalid_journal" }, "invalid_journal"],
-  ["owned first marker", "legacy_cleanup", "discard-marker-temp", undefined],
-  ["owned key temp", "legacy_cleanup", "discard-key-temp", undefined],
+const layoutImages = [
+  // Image, read-only admission, startup, status, recovery.
+  ["legacy", "admitted", "admitted", "legacy", "legacy"],
+  ["sealed", "admitted", "admitted", "v2", "v2"],
+  ["corrupt sealed record", "admitted", "record_corrupt", "record_corrupt", "record_corrupt"],
+  ["owned first marker", "layout_recovery", "admitted", "discard-marker-temp", "legacy"],
   [
-    "foreign cleanup temp",
-    "unsafe_layout",
-    { refuse: "unexpected_marker_temp" },
+    "A: wrong-phase cleanup temp",
+    "unexpected_marker_temp",
+    "unexpected_marker_temp",
+    "unexpected_marker_temp",
     "unexpected_marker_temp",
   ],
-  ["v2", "v2", "v2", undefined],
-  ["corrupt record", "v2", { refuse: "record_corrupt" }, undefined],
-] as const)(
-  "cheap and deep decisions over the same %s image",
-  ([scenario, status, action, reason]) =>
-    Effect.gen(function* () {
-      const fixture = yield* acquireIsolatedHomeFixture("t3-layout-image-", {
-        createStateDir: true,
-      });
-      seed(fixture);
-      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
-      switch (scenario) {
-        case "wide marker":
-          NodeFS.writeFileSync(marker, '{"version":1,"phase":"legacy"}\n', { mode: 0o644 });
-          break;
-        case "owned first marker":
-          expect(yield* run(fixture, "upgrade", "upgrade_prepare-marker:after-partial-write")).toBe(
-            interruption,
-          );
-          break;
-        case "owned key temp":
-          expect(yield* run(fixture, "upgrade", "key-file:after-partial-write")).toBe(interruption);
-          break;
-        case "foreign cleanup temp":
-          expect(yield* run(fixture, "upgrade", "v2_cleanup:after-rename")).toBe(interruption);
-          NodeFS.writeFileSync(`${marker}.next`, "foreign", { mode: 0o600 });
-          break;
-        case "v2":
-        case "corrupt record":
-          expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
-          if (scenario === "corrupt record") {
-            NodeFS.writeFileSync(
-              NodePath.join(fixture.stateDir, "secrets-v2", record),
-              "changed fixture",
-            );
-          }
-          break;
-        case "legacy":
-          break;
+  [
+    "B: transition root is a file",
+    "unexpected_artifact",
+    "unexpected_artifact",
+    "unexpected_artifact",
+    "unexpected_artifact",
+  ],
+  [
+    "C: missing transition root before retirement",
+    "missing_image",
+    "missing_image",
+    "missing_image",
+    "missing_image",
+  ],
+  [
+    "D: one-link temp beside a live key",
+    "unexpected_key_temp",
+    "unexpected_key_temp",
+    "unexpected_key_temp",
+    "unexpected_key_temp",
+  ],
+  ["E: wide key directory on legacy", "admitted", "admitted", "key_unavailable", "key_unavailable"],
+  ["E2: corrupt key on legacy", "admitted", "admitted", "key_unavailable", "key_unavailable"],
+  [
+    "F: group-writable legacy store",
+    "unexpected_layout",
+    "unexpected_layout",
+    "unexpected_layout",
+    "unexpected_layout",
+  ],
+  [
+    "G: look-alike legacy store",
+    "unexpected_layout",
+    "unexpected_layout",
+    "unexpected_layout",
+    "unexpected_layout",
+  ],
+  [
+    "H: wide sealed store",
+    "unexpected_layout",
+    "unexpected_layout",
+    "unexpected_layout",
+    "unexpected_layout",
+  ],
+  [
+    "I: wide live fence",
+    "unexpected_layout",
+    "unexpected_layout",
+    "unexpected_layout",
+    "unexpected_layout",
+  ],
+  [
+    "J: foreign sealed entry",
+    "unexpected_artifact",
+    "unexpected_artifact",
+    "unexpected_artifact",
+    "unexpected_artifact",
+  ],
+  [
+    "K: corrupt record and foreign sealed entry",
+    "unexpected_artifact",
+    "unexpected_artifact",
+    "unexpected_artifact",
+    "unexpected_artifact",
+  ],
+  [
+    "L: obsolete transition root",
+    "unexpected_artifact",
+    "unexpected_artifact",
+    "unexpected_artifact",
+    "unexpected_artifact",
+  ],
+  [
+    "P2-5a: candidate corrupted before commit publication",
+    "layout_recovery",
+    "layout_recovery",
+    "unexpected_marker_temp",
+    "unexpected_marker_temp",
+  ],
+  [
+    "P2-5b: prepare retirement remainder changed",
+    "layout_recovery",
+    "layout_recovery",
+    "manifest_mismatch",
+    "manifest_mismatch",
+  ],
+  [
+    "P2-5c: wide marker",
+    "invalid_journal",
+    "invalid_journal",
+    "invalid_journal",
+    "invalid_journal",
+  ],
+  [
+    "P2-5c: foreign cleanup temp",
+    "unexpected_marker_temp",
+    "unexpected_marker_temp",
+    "unexpected_marker_temp",
+    "unexpected_marker_temp",
+  ],
+  [
+    "P2-5d: absent state with owned key temp",
+    "layout_recovery",
+    "admitted",
+    "discard-key-temp",
+    "legacy",
+  ],
+  [
+    "P2-5d: absent state with foreign key temp",
+    "unexpected_key_temp",
+    "unexpected_key_temp",
+    "unexpected_key_temp",
+    "unexpected_key_temp",
+  ],
+] as const;
+
+type LayoutImage = (typeof layoutImages)[number][0];
+
+const createLayoutImage = Effect.fn("test.createLayoutImage")(function* (scenario: LayoutImage) {
+  const absentState = scenario.startsWith("P2-5d");
+  const fixture = yield* acquireIsolatedHomeFixture("t3-layout-agreement-", {
+    createBaseDir: true,
+    createStateDir: !absentState,
+  });
+  const legacy = NodePath.join(fixture.stateDir, "secrets");
+  const sealed = NodePath.join(fixture.stateDir, "secrets-v2");
+  const keys = NodePath.join(fixture.baseDir, "private-keys");
+  const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+  const transition = NodePath.join(fixture.stateDir, ".secret-store-transition");
+  const write = (target: string, value: string) =>
+    NodeFS.writeFileSync(target, value, { mode: 0o600 });
+  if (!absentState && scenario !== "G: look-alike legacy store") seed(fixture);
+
+  switch (scenario) {
+    case "legacy":
+      break;
+    case "owned first marker":
+      expect(yield* run(fixture, "upgrade", "upgrade_prepare-marker:after-partial-write")).toBe(
+        interruption,
+      );
+      break;
+    case "A: wrong-phase cleanup temp":
+    case "B: transition root is a file":
+    case "C: missing transition root before retirement":
+    case "P2-5c: foreign cleanup temp":
+      expect(yield* run(fixture, "upgrade", "v2_cleanup:after-rename")).toBe(interruption);
+      if (scenario === "A: wrong-phase cleanup temp") {
+        write(
+          `${marker}.next`,
+          '{"version":1,"phase":"downgrade_prepare"}ARBITRARY_GARBAGE_PAYLOAD',
+        );
+      } else if (scenario === "P2-5c: foreign cleanup temp") {
+        write(`${marker}.next`, "foreign");
+      } else {
+        NodeFS.renameSync(transition, NodePath.join(fixture.fixtureRoot, "moved-transition"));
+        if (scenario === "B: transition root is a file") write(transition, "foreign");
       }
-      expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({ action });
-      const layout = classifySecretStoreLayout(fixture.stateDir);
-      expect(layout.status).toBe(status);
-      expect(layout.reason).toBe(reason);
-    }),
+      break;
+    case "D: one-link temp beside a live key":
+      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      expect(yield* run(fixture, "downgrade")).toMatchObject({ action: "legacy" });
+      write(NodePath.join(keys, ".server-secret-store-key.v1.next"), "T3SK");
+      break;
+    case "E: wide key directory on legacy":
+      NodeFS.mkdirSync(keys, { mode: 0o755 });
+      break;
+    case "E2: corrupt key on legacy":
+      NodeFS.mkdirSync(keys, { mode: 0o700 });
+      write(NodePath.join(keys, "server-secret-store-key.v1"), "invalid");
+      break;
+    case "F: group-writable legacy store":
+      NodeFS.chmodSync(legacy, 0o775);
+      break;
+    case "G: look-alike legacy store":
+      NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "SECRETS"), { mode: 0o700 });
+      break;
+    case "sealed":
+    case "corrupt sealed record":
+    case "H: wide sealed store":
+    case "I: wide live fence":
+    case "J: foreign sealed entry":
+    case "K: corrupt record and foreign sealed entry":
+      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      if (scenario === "H: wide sealed store") NodeFS.chmodSync(sealed, 0o755);
+      if (scenario === "I: wide live fence") NodeFS.chmodSync(legacy, 0o644);
+      if (
+        scenario === "J: foreign sealed entry" ||
+        scenario === "K: corrupt record and foreign sealed entry"
+      )
+        write(NodePath.join(sealed, "zzz.txt"), "foreign");
+      if (
+        scenario === "corrupt sealed record" ||
+        scenario === "K: corrupt record and foreign sealed entry"
+      )
+        write(NodePath.join(sealed, record), "corrupt");
+      break;
+    case "L: obsolete transition root":
+      NodeFS.mkdirSync(NodePath.join(fixture.stateDir, ".secret-migrate"), { mode: 0o700 });
+      break;
+    case "P2-5a: candidate corrupted before commit publication":
+    case "P2-5b: prepare retirement remainder changed": {
+      expect(yield* run(fixture, "upgrade", "upgrade_commit:before-rename")).toBe(interruption);
+      const { operationId } = JSON.parse(NodeFS.readFileSync(marker, "utf8")) as {
+        operationId: string;
+      };
+      if (scenario === "P2-5b: prepare retirement remainder changed") {
+        NodeFS.unlinkSync(`${marker}.next`);
+        expect(yield* run(fixture, "recover", "retirement-record:after-unlink")).toBe(interruption);
+      }
+      write(NodePath.join(transition, operationId, "v2.next", record), "changed fixture");
+      break;
+    }
+    case "P2-5c: wide marker":
+      NodeFS.writeFileSync(marker, '{"version":1,"phase":"legacy"}\n', { mode: 0o644 });
+      break;
+    case "P2-5d: absent state with owned key temp":
+    case "P2-5d: absent state with foreign key temp":
+      NodeFS.mkdirSync(keys, { mode: 0o700 });
+      write(
+        NodePath.join(keys, ".server-secret-store-key.v1.next"),
+        scenario.includes("owned") ? "T3S" : "alien",
+      );
+      break;
+  }
+  return fixture;
+});
+
+const actionName = (action: Awaited<ReturnType<typeof statusSecretStore>>["action"]) =>
+  typeof action === "string" ? action : action.refuse;
+
+it.effect.each(layoutImages)("agrees across store entry points for %s", ([scenario, ...expected]) =>
+  Effect.gen(function* () {
+    const fixture = yield* createLayoutImage(scenario);
+    const admission = yield* SecretStoreAdmission.checkStableLayoutReadOnly(
+      fixture.baseDir,
+      fixture.stateDir,
+    ).pipe(Effect.result);
+    const status = yield* Effect.promise(() => statusSecretStore(fixture));
+    const recovered = yield* fixtureCli(fixture).run("recover").pipe(Effect.result);
+    const after =
+      recovered._tag === "Success"
+        ? actionName((yield* Effect.promise(() => statusSecretStore(fixture))).action)
+        : /refused \(([^)]+)\)/i.exec(recovered.failure.message)?.[1];
+    const beforeStartup = yield* createLayoutImage(scenario);
+    const startup = yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* ServerConfig.ensureMinimalStateDirectory(beforeStartup.stateDir);
+        yield* holdServerOwnershipLock(
+          NodePath.join(beforeStartup.stateDir, "server-runtime.json"),
+        );
+        yield* finishOwnedSecretStoreCleanup(beforeStartup);
+        const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+          ...beforeStartup,
+          mode: "shared",
+          createIfMissing: true,
+          busyTimeoutMs: 0,
+        });
+        yield* verifyAdmittedSecretStoreAtStartup(beforeStartup, lease);
+      }),
+    ).pipe(Effect.result);
+    const answers = [
+      admission._tag === "Success" ? "admitted" : admission.failure.reason,
+      startup._tag === "Success"
+        ? "admitted"
+        : "reason" in startup.failure
+          ? startup.failure.reason
+          : startup.failure._tag,
+      actionName(status.action),
+      after,
+    ];
+    yield* Console.log("VAULT_LAYOUT_AGREEMENT", JSON.stringify({ scenario, answers }));
+    const caseSensitive =
+      scenario === "G: look-alike legacy store" &&
+      !NodeFS.existsSync(NodePath.join(fixture.stateDir, "secrets"));
+    expect(answers).toEqual(
+      caseSensitive ? ["admitted", "admitted", "legacy", "legacy"] : expected,
+    );
+    if (
+      scenario === "J: foreign sealed entry" ||
+      scenario === "K: corrupt record and foreign sealed entry"
+    ) {
+      expect(status.phase).toBe("v2");
+      expect(status).toHaveProperty("keyId", expect.any(String));
+    }
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 
 it.effect("read-only admission falls back on a sealed home without a lock", () =>

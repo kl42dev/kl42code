@@ -1,28 +1,48 @@
 import { expect, it } from "@effect/vitest";
 
-import { matchesStoreWrite, ownsSecretStoreTemp, RECORD_TEMP_NAME } from "./secretStoreTemp.ts";
+import { isPrivateFile, markerTempMeaning, recordTempMeaning } from "./secretStoreEntries.ts";
 
-const marker = "secret-store-layout.json.next";
 const record = ".record.11111111-2222-4333-8444-555555555555.tmp";
-const correct = { isFile: () => true, mode: 0o100600n, uid: 501n, nlink: 1n };
+const keyId = "01234567-89ab-4cde-8123-456789abcdef";
+const stat = { mode: 0o100600n, uid: 501n, nlink: 1n, size: 9n, dev: 1n, ino: 2n };
+const file = { kind: "file", exactName: true, stat } as const;
 
 it.each([
-  ["empty marker", marker, marker, {}, "", "{fixture}\n", true],
-  ["partial marker", marker, marker, {}, "{fixt", "{fixture}\n", true],
-  ["complete unpublished marker", marker, marker, {}, "{fixture}\n", "{fixture}\n", true],
-  ["partial record", record, RECORD_TEMP_NAME, {}, "T3SR", "T3SR\x02", true],
-  ["foreign bytes", record, RECORD_TEMP_NAME, {}, "T3SX", "T3SR\x02", false],
-  ["extra bytes", marker, marker, {}, "{fixture}\n!", "{fixture}\n", false],
-  ["wrong mode", marker, marker, { mode: 0o100644n }, "", "{fixture}\n", false],
-  ["wrong owner", marker, marker, { uid: 502n }, "", "{fixture}\n", false],
-  ["two links", record, RECORD_TEMP_NAME, { nlink: 2n }, "", "T3SR\x02", false],
-  ["non-file", marker, marker, { isFile: () => false }, "", "{fixture}\n", false],
-  ["wrong spelling", marker.toUpperCase(), marker, {}, "", "{fixture}\n", false],
-  ["non-v4 name", record.replace("4333", "1333"), RECORD_TEMP_NAME, {}, "", "T3SR\x02", false],
-] as const)("proves or preserves %s", (_case, name, grammar, stat, bytes, writer, owned) => {
+  ["partial record", record, file, "T3SR", "owned"],
+  ["foreign bytes", record, file, "T3SX", "foreign"],
+  ["wrong mode", record, { ...file, stat: { ...stat, mode: 0o100644n } }, "", "foreign"],
+  ["wrong owner", record, { ...file, stat: { ...stat, uid: 502n } }, "", "foreign"],
+  ["two links", record, { ...file, stat: { ...stat, nlink: 2n } }, "", "foreign"],
+  ["non-file", record, { ...file, kind: "other" }, "", "foreign"],
+  ["wrong spelling", record, { ...file, exactName: false }, "", "foreign"],
+  ["non-v4 name", record.replace("4333", "1333"), file, "", "foreign"],
+] as const)("proves or preserves %s", (_case, name, entry, bytes, expected) => {
+  expect(recordTempMeaning(name, entry, Buffer.from(bytes), 501n, keyId)).toBe(expected);
+});
+
+const firstPrepare = `{"version":1,"phase":"upgrade_prepare","operationId":"11111111-2222-4333-8444-555555555555","keyId":"${keyId}"}\n`;
+
+it.each([
+  ["empty marker", "", "owned"],
+  ["partial marker", firstPrepare.slice(0, -4), "owned"],
+  ["complete unpublished marker", firstPrepare, "owned"],
+  ["extra bytes", firstPrepare + "!", "foreign"],
+] as const)("proves or preserves %s", (_case, bytes, expected) => {
+  expect(isPrivateFile(file, 501n)).toBe(true);
   expect(
-    ownsSecretStoreTemp(name, grammar, { ...correct, ...stat }, 501n, () =>
-      matchesStoreWrite(Buffer.from(bytes), Buffer.from(writer)),
-    ),
-  ).toBe(owned);
+    markerTempMeaning(Buffer.from(bytes), {
+      action: "legacy",
+      journal: undefined,
+      keyId,
+      keyFile: undefined,
+      operation: undefined,
+      legacy: undefined,
+      sealed: undefined,
+      v1Next: undefined,
+      v2Next: undefined,
+      fence: undefined,
+      fenceStage: undefined,
+      retiree: undefined,
+    }).kind,
+  ).toBe(expected);
 });

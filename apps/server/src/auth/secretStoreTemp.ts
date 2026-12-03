@@ -9,30 +9,6 @@ export const RECORD_TAG_BYTES = 16;
 export const RECORD_TEMP_NAME =
   /^\.record\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
 
-type TempStat = {
-  readonly isFile: () => boolean;
-  readonly mode: bigint;
-  readonly uid: bigint;
-  readonly nlink: bigint;
-};
-
-export function ownsSecretStoreTemp(
-  name: string,
-  grammar: string | RegExp,
-  stat: TempStat,
-  uid: bigint | undefined,
-  matchesBytes: () => boolean,
-) {
-  return (
-    (typeof grammar === "string" ? name === grammar : grammar.test(name)) &&
-    stat.isFile() &&
-    stat.uid === uid &&
-    (stat.mode & 0o7777n) === 0o600n &&
-    stat.nlink === 1n &&
-    matchesBytes()
-  );
-}
-
 export function matchesStoreWrite(bytes: Buffer, writer: Buffer) {
   return bytes.length <= writer.length && bytes.equals(writer.subarray(0, bytes.length));
 }

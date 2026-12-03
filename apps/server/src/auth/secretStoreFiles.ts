@@ -13,6 +13,7 @@ import {
 } from "../skills/skillTreeNative.ts";
 import { ensureProtectedDirectoryAt, isProtectedDirectoryError } from "./protectedDirectory.ts";
 import type { RecordSource } from "./SecretStoreFormat.ts";
+import { directoryModeMatches } from "./secretStoreEntries.ts";
 
 export const SecretStoreFileIdentity = Schema.Struct({
   device: Schema.String,
@@ -91,9 +92,7 @@ export class StoreDirectory implements Disposable {
         !this.stat.isDirectory() ||
         !owned(this.stat) ||
         !sameInode(this.stat, expected) ||
-        (mode === "private"
-          ? (this.stat.mode & 0o7777n) !== 0o700n
-          : mode === "trusted" && (this.stat.mode & 0o022n) !== 0n)
+        !directoryModeMatches(this.stat.mode, mode)
       ) {
         throw new SecretStoreDiskError({ reason: "unsafe_image" });
       }

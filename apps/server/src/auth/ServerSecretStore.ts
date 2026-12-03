@@ -35,12 +35,8 @@ import {
   isSecretStoreFormatError,
 } from "./SecretStoreFormat.ts";
 import { withStoreWriter } from "./SecretStoreWriter.ts";
-import {
-  matchesRecordWrite,
-  ownsSecretStoreTemp,
-  RECORD_HEADER_BYTES,
-  RECORD_TEMP_NAME,
-} from "./secretStoreTemp.ts";
+import { recordTempMeaning } from "./secretStoreEntries.ts";
+import { RECORD_HEADER_BYTES, RECORD_TEMP_NAME } from "./secretStoreTemp.ts";
 import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
 import { SecretStoreLockError } from "./SecretStoreLock.ts";
 
@@ -613,12 +609,17 @@ export function openSealedRecordTemp(directory: StoreDirectory, name: string, ke
     throw new SecretStoreDiskError({ reason: "unexpected_artifact" });
   const stat = directory.statAt(name);
   if (stat === null) return undefined;
+  directory.requireExactName(name);
   const file = directory.file(name, stat);
   try {
-    const proved = ownsSecretStoreTemp(name, RECORD_TEMP_NAME, file.stat, directory.stat.uid, () =>
-      matchesRecordWrite(file.readBounded(RECORD_HEADER_BYTES, "prefix"), file.stat.size, keyId),
+    const meaning = recordTempMeaning(
+      name,
+      { kind: "file", exactName: true, stat: file.stat },
+      file.readBounded(RECORD_HEADER_BYTES, "prefix"),
+      directory.stat.uid,
+      keyId,
     );
-    if (!proved) throw new SecretStoreDiskError({ reason: "unexpected_artifact" });
+    if (meaning !== "owned") throw new SecretStoreDiskError({ reason: "unexpected_artifact" });
     return file;
   } catch (cause) {
     file[Symbol.dispose]();

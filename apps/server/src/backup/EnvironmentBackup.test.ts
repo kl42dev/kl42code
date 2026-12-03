@@ -1122,7 +1122,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           })
           .pipe(Effect.flip);
         assert.equal(migrateErr._tag, "SecretStoreAdmissionError");
-        assert.propertyVal(migrateErr, "reason", "layout_recovery");
+        assert.propertyVal(migrateErr, "reason", "unexpected_artifact");
         yield* fs.remove(migratePath);
       }),
   );
