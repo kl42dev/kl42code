@@ -1,7 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Persisted identifiers and file checksums use Node crypto.
 import * as NodeCrypto from "node:crypto";
 import { AuthSessionId, type ProjectId } from "@t3tools/contracts";
-import type { LibraryContentDigest } from "@t3tools/contracts/library";
+import { LibraryContentDigest } from "@t3tools/contracts/library";
 import {
   SkillOperationFinishedStatus,
   SkillOperationId,
@@ -20,6 +20,7 @@ import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -161,6 +162,20 @@ export type SkillOperationStagedArchive = {
   readonly fileIdentity: SkillOperationDirectoryIdentity;
 };
 
+export type SkillOperationUndoLocator = {
+  readonly directory: {
+    readonly path: string;
+    readonly identity: SkillOperationDirectoryIdentity;
+  };
+  readonly fileName: string;
+  readonly sha256: LibraryContentDigest;
+  readonly byteLength: number;
+};
+
+export type SkillOperationTreeArchiveVerifier = (
+  locator: SkillOperationUndoLocator,
+) => Effect.Effect<boolean>;
+
 export type SkillOperationStepUndo = Uint8Array | SkillOperationStagedArchive | null;
 
 const TREE_ARCHIVE_UNDO_FORMAT = "tree-archive-v1" as const;
@@ -172,6 +187,10 @@ function toStoredArchiveDigest(digest: unknown): string | null {
   }
   const matched = ARCHIVE_DIGEST_BOUNDARY_PATTERN.exec(digest);
   return matched?.[1] ?? null;
+}
+
+function fromStoredArchiveDigest(storedSha256: string): LibraryContentDigest {
+  return LibraryContentDigest.make(`sha256:${storedSha256}`);
 }
 
 function isStagedArchiveInput(value: unknown): value is SkillOperationStagedArchive {
@@ -970,29 +989,162 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const validateUndoAccounting = (operation: Operation): boolean => {
+    const bytes = operation.steps.reduce((sum, step) => sum + (step.undo?.size ?? 0), 0);
+    const reference = operation.steps.some((step) => step.undo !== null) ? operation.opId : null;
+    return operation.preimageRef === reference && bytes === operation.reservedBytes;
+  };
+
+  const verifyInlineStep = Effect.fnUntraced(function* (
+    opId: SkillOperationId,
+    ordinal: number,
+    undo: UndoRef,
+  ) {
+    const file = fileFor(opId, ordinal);
+    const info = yield* fs.stat(file).pipe(Effect.mapError(undoError));
+    if (info.type !== "File" || info.size !== BigInt(undo.size)) {
+      return yield* refuse("undo-unavailable");
+    }
+    const bytes = yield* fs.readFile(file).pipe(Effect.mapError(undoError));
+    if (bytes.byteLength !== undo.size || sha256(bytes) !== undo.sha256) {
+      return yield* refuse("undo-unavailable");
+    }
+    return bytes;
+  });
+
+  const proveOperationUndoDirectory = Effect.fn(
+    "SkillOperationJournal.proveOperationUndoDirectory",
+  )(function* (opId: SkillOperationId) {
+    const opened = yield* openHeldUndoRoot().pipe(
+      Effect.mapError((cause) => refuse("undo-unavailable", cause)),
+    );
+    const { held, rootIdentity } = opened;
+    return yield* Effect.try({
+      try: () => {
+        const native = held.library.native;
+        const opDirFd = native.openDirectory(held.rootFd, opId);
+        try {
+          const opDirStat = native.stat(opDirFd);
+          if (opDirStat.kind !== "directory" || opDirStat.dev !== rootIdentity.dev) {
+            throw new SkillTreeNativeError({ call: "fstat", reason: "changed" });
+          }
+          return {
+            path: directoryFor(opId),
+            identity: { dev: opDirStat.dev, ino: opDirStat.ino },
+          };
+        } finally {
+          native.close(opDirFd);
+        }
+      },
+      catch: (cause) => refuse("undo-unavailable", cause),
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          try {
+            held.library.native.close(held.rootFd);
+          } catch {
+            // Ignore secondary close failure.
+          }
+          try {
+            held.library[Symbol.dispose]();
+          } catch {
+            // Ignore secondary dispose failure.
+          }
+        }),
+      ),
+    );
+  });
+
   const verifyUndo = Effect.fn("SkillOperationJournal.verifyUndo")(function* (
     operation: Operation,
   ) {
-    const bytes = operation.steps.reduce((sum, step) => sum + (step.undo?.size ?? 0), 0);
-    const reference = operation.steps.some((step) => step.undo !== null) ? operation.opId : null;
-    if (operation.preimageRef !== reference || bytes !== operation.reservedBytes)
+    if (!validateUndoAccounting(operation)) {
       return yield* refuse("undo-unavailable");
+    }
+    // R-21 / R-73: tree archive bytes are never read or hashed on the server event loop.
+    if (operation.steps.some((step) => step.undo?.format === TREE_ARCHIVE_UNDO_FORMAT)) {
+      return yield* refuse("undo-unavailable");
+    }
     const preimages: Array<Uint8Array | null> = [];
     for (const step of operation.steps) {
       if (step.undo === null) {
         preimages.push(null);
         continue;
       }
-      const file = fileFor(operation.opId, step.ordinal);
-      const info = yield* fs.stat(file).pipe(Effect.mapError(undoError));
-      if (info.type !== "File" || info.size !== BigInt(step.undo.size))
-        return yield* refuse("undo-unavailable");
-      const bytes = yield* fs.readFile(file).pipe(Effect.mapError(undoError));
-      if (bytes.byteLength !== step.undo.size || sha256(bytes) !== step.undo.sha256)
-        return yield* refuse("undo-unavailable");
-      preimages.push(bytes);
+      preimages.push(yield* verifyInlineStep(operation.opId, step.ordinal, step.undo));
     }
     return preimages;
+  });
+
+  const locateOperationUndo = Effect.fn("SkillOperationJournal.locateOperationUndo")(function* (
+    operation: Operation,
+  ) {
+    if (!validateUndoAccounting(operation)) {
+      return yield* refuse("undo-unavailable");
+    }
+    if (
+      operation.steps.some(
+        (step) => step.undo !== null && step.undo.format !== TREE_ARCHIVE_UNDO_FORMAT,
+      )
+    ) {
+      return yield* refuse("undo-unavailable");
+    }
+    if (!operation.steps.some((step) => step.undo !== null)) {
+      return operation.steps.map(() => null);
+    }
+    const directory = yield* proveOperationUndoDirectory(operation.opId);
+    return operation.steps.map((step): SkillOperationUndoLocator | null =>
+      step.undo === null
+        ? null
+        : {
+            directory,
+            fileName: `${step.ordinal}.bin`,
+            sha256: fromStoredArchiveDigest(step.undo.sha256),
+            byteLength: step.undo.size,
+          },
+    );
+  });
+
+  const verifyOperationUndo = Effect.fn("SkillOperationJournal.verifyOperationUndo")(function* (
+    operation: Operation,
+    verifyTreeArchive?: SkillOperationTreeArchiveVerifier,
+  ) {
+    if (!validateUndoAccounting(operation)) {
+      return yield* refuse("undo-unavailable");
+    }
+    if (!operation.steps.some((step) => step.undo !== null)) {
+      return;
+    }
+    const hasTreeArchive = operation.steps.some(
+      (step) => step.undo?.format === TREE_ARCHIVE_UNDO_FORMAT,
+    );
+    if (!hasTreeArchive) {
+      yield* verifyUndo(operation);
+      return;
+    }
+    if (verifyTreeArchive === undefined) {
+      return yield* refuse("undo-unavailable");
+    }
+    const directory = yield* proveOperationUndoDirectory(operation.opId);
+    for (const step of operation.steps) {
+      if (step.undo === null) {
+        continue;
+      }
+      if (step.undo.format === TREE_ARCHIVE_UNDO_FORMAT) {
+        const locator: SkillOperationUndoLocator = {
+          directory,
+          fileName: `${step.ordinal}.bin`,
+          sha256: fromStoredArchiveDigest(step.undo.sha256),
+          byteLength: step.undo.size,
+        };
+        const exit = yield* Effect.exit(Effect.suspend(() => verifyTreeArchive(locator)));
+        if (!Exit.isSuccess(exit) || !exit.value) {
+          return yield* refuse("undo-unavailable");
+        }
+      } else {
+        yield* verifyInlineStep(operation.opId, step.ordinal, step.undo);
+      }
+    }
   });
 
   const requireStandalone = Effect.fn("SkillOperationJournal.requireStandalone")(function* () {
@@ -1845,9 +1997,20 @@ const make = Effect.gen(function* () {
     return { operation, preimages: yield* verifyUndo(operation) };
   });
 
+  const locateUndo = Effect.fn("SkillOperationJournal.locateUndo")(function* (
+    opId: SkillOperationId,
+    expectedClass: SkillOperationClass,
+    purpose: UndoPurpose = "undo",
+  ) {
+    yield* requireStandalone();
+    const operation = yield* lookupUndo(opId, expectedClass, purpose);
+    return { operation, locators: yield* locateOperationUndo(operation) };
+  });
+
   const classify = Effect.fn("SkillOperationJournal.classify")(function* (
     row: OperationRow,
     observe: Observe,
+    verifyTreeArchive?: SkillOperationTreeArchiveVerifier,
   ): Effect.fn.Return<StartClassification, Failure> {
     const rawSteps = yield* NodeSqlite.readOnly(readStepsRaw(row.opId));
     const operation = yield* decodeOperation(row, rawSteps).pipe(
@@ -1862,7 +2025,7 @@ const make = Effect.gen(function* () {
       }
       if (
         visibleSteps !== undefined &&
-        (yield* Effect.option(verifyUndo(operation)))._tag === "Some"
+        (yield* Effect.option(verifyOperationUndo(operation, verifyTreeArchive)))._tag === "Some"
       ) {
         return { kind: "continuable", operation, visibleSteps };
       }
@@ -1874,6 +2037,9 @@ const make = Effect.gen(function* () {
   // The server owner calls this before admitting mutations.
   const classifyOnStart = Effect.fn("SkillOperationJournal.classifyOnStart")(function* (
     observe: Observe,
+    options?: {
+      readonly verifyTreeArchive?: SkillOperationTreeArchiveVerifier;
+    },
   ) {
     yield* requireStandalone();
     const now = yield* Clock.currentTimeMillis;
@@ -1881,7 +2047,9 @@ const make = Effect.gen(function* () {
     const pending = yield* sql<OperationRow>`
       SELECT ${operationColumns} FROM skill_operations WHERE status = 'pending' ORDER BY created_at, op_id
     `;
-    const reports = yield* Effect.forEach(pending, (row) => classify(row, observe));
+    const reports = yield* Effect.forEach(pending, (row) =>
+      classify(row, observe, options?.verifyTreeArchive),
+    );
     yield* reclaimUndo().pipe(
       Effect.catchTags({
         PlatformError: () => Effect.logWarning("Could not reclaim orphaned skill undo data."),
@@ -1904,7 +2072,10 @@ const make = Effect.gen(function* () {
     recordUndo,
     listHistory,
     readUndo,
+    locateUndo,
+    locateOperationUndo,
     verifyUndo,
+    verifyOperationUndo,
     classifyOnStart,
   };
 });

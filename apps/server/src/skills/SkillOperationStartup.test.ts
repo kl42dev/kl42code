@@ -27,6 +27,7 @@ import * as SqlError from "effect/sql/SqlError";
 import * as Tracer from "effect/Tracer";
 
 import * as ServerConfig from "../config.ts";
+import { sha256Digest } from "../library/libraryRevision.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import type { ProvedTarget } from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
@@ -34,6 +35,7 @@ import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import type { SkillOperationObserver } from "./SkillOperationObservation.ts";
 import * as Startup from "./SkillOperationStartup.ts";
+import { encodeSkillTreeArchive } from "./skillTreeArchive.ts";
 
 const SESSION_1 = AuthSessionId.make("session-exec-1");
 const TARGET_1 = SkillOperationTargetIdentity.make("environment:.agents/skills:demo");
@@ -187,6 +189,10 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
         Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       publishArchive: () =>
         Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+      verifyArchive: (archive) =>
+        dispatchFake({ op: "verifyArchive", archive }) as ReturnType<
+          Worker.SkillMutationWorker["Service"]["verifyArchive"]
+        >,
       observe: (...args) => {
         if (options.worker?.observe) return options.worker.observe(...args);
         const [proof, slot] = args;
@@ -1183,6 +1189,185 @@ describe("SkillOperationStartup", () => {
           if (cut === "build-details-getter") {
             assert.isNull(settled?.finishDetails);
           }
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
+    "verifies adopted tree archives off-loop via worker.verifyArchive at startup without reading archive bytes on the server loop",
+    () =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        const architecture = yield* HostProcess.Architecture;
+        if (!WorkerMain.isSupportedWorkerHost(platform, architecture)) {
+          return;
+        }
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const encoded = encodeSkillTreeArchive([
+          { kind: "directory", path: "", mode: 0o755 },
+          {
+            kind: "file",
+            path: "SKILL.md",
+            mode: 0o644,
+            bytes: new TextEncoder().encode("---\nname: startup-tree\n---\nhello\n"),
+          },
+        ]);
+        assert.isTrue(encoded.ok);
+        if (!encoded.ok) return;
+
+        for (const variant of ["intact", "truncated", "foreign", "wrong-digest"] as const) {
+          const root = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: `t3-startup-tree-${variant}-` }),
+          );
+          const baseDir = path.join(root, "t3");
+          const dbPath = path.join(root, "statev2.sqlite");
+          const undoRoot = path.join(baseDir, "userdata", "library", "undo", "v1");
+          const archiveReads: Array<string> = [];
+          const verifyCalls: Array<WorkerMain.ArchiveFileSource> = [];
+
+          const trackingFsLayer = Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.make({
+              ...fs,
+              readFile: (filePath) => {
+                if (filePath.startsWith(undoRoot)) {
+                  archiveReads.push(filePath);
+                }
+                return fs.readFile(filePath);
+              },
+            }),
+          );
+          const realWorkerWrapped = Layer.effect(
+            Worker.SkillMutationWorker,
+            Effect.map(Worker.SkillMutationWorker, (realWorker) =>
+              Worker.SkillMutationWorker.of({
+                ...realWorker,
+                verifyArchive: (archive) => {
+                  verifyCalls.push(archive);
+                  return realWorker.verifyArchive(archive);
+                },
+                dispatch: (job) =>
+                  job.op === "listLeftovers" ? Effect.succeed([]) : realWorker.dispatch(job),
+              }),
+            ),
+          ).pipe(Layer.provide(Layer.fresh(Worker.layer)));
+
+          const observer: SkillOperationObserver = {
+            proveTargets: () => Effect.succeed([fakeProof()]),
+            observeSteps: () => Effect.succeed(["post-0", "pre-1"]),
+            isSafePartialPrefix: () => true,
+          };
+
+          const sqlLayer = Layer.effectDiscard(runMigrations()).pipe(
+            Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })),
+          );
+          const baseDeps = Layer.mergeAll(
+            sqlLayer,
+            ServerConfig.layerTest(root, baseDir),
+            PlatformNodeCrypto.layer,
+          ).pipe(Layer.provideMerge(trackingFsLayer), Layer.provideMerge(NodeServices.layer));
+          const fullLayer = Startup.layer.pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                Journal.layer,
+                realWorkerWrapped,
+                Layer.succeed(Startup.SkillOperationExecutorConfig, {
+                  startupInspectors: { update: observer },
+                }),
+              ),
+            ),
+            Layer.provideMerge(baseDeps),
+          );
+
+          const scope = yield* Scope.make();
+          const ctx = yield* Layer.buildWithScope(fullLayer, scope);
+          const journal = ctx.mapUnsafe.get(
+            Journal.SkillOperationJournal.key,
+          ) as Journal.SkillOperationJournal["Service"];
+          const startup = ctx.mapUnsafe.get(
+            Startup.SkillOperationStartup.key,
+          ) as Startup.SkillOperationStartup["Service"];
+
+          yield* Effect.gen(function* () {
+            const seeded = yield* Effect.scoped(
+              Effect.gen(function* () {
+                const slot = yield* journal.allocateCaptureSlot();
+                const stagedPath = path.join(slot.locator.directory.path, slot.locator.fileName);
+                const stageBytes =
+                  variant === "foreign"
+                    ? new TextEncoder().encode("NOT-A-T3SKARC-ARCHIVE")
+                    : encoded.archive.bytes;
+                const stageDigest =
+                  variant === "foreign" ? sha256Digest(stageBytes) : encoded.archive.sha256;
+                NodeFS.writeFileSync(stagedPath, stageBytes, { mode: 0o600 });
+                const st = NodeFS.lstatSync(stagedPath, { bigint: true });
+                const fileIdentity = { dev: st.dev, ino: st.ino };
+                yield* slot.recordCaptured(fileIdentity);
+                return yield* journal.reserve(
+                  {
+                    issuerSessionId: SESSION_1,
+                    requestId: SkillOperationRequestId.make(`req-startup-tree-${variant}`),
+                    targetIdentity: TARGET_1,
+                    kind: "update",
+                    preconditionDigest: DIGEST_1,
+                    plan: {
+                      executorVersion: 1,
+                      reviewIdDigest: `sha256:${"a".repeat(64)}`,
+                      direction: "forward",
+                      operationClass: "filesystem",
+                      action: "update",
+                      plan: { variant },
+                    },
+                    steps: [
+                      {
+                        preimage: "pre-0",
+                        postimage: "post-0",
+                        undo: {
+                          kind: "staged-archive",
+                          slot,
+                          sha256: stageDigest,
+                          byteLength: stageBytes.byteLength,
+                          fileIdentity,
+                        },
+                      },
+                      { preimage: "pre-1", postimage: "post-1", undo: null },
+                    ],
+                  },
+                  {
+                    projectId: null,
+                    claims: [defaultClaim(`startup-tree-${variant}`)],
+                    checkLive: Effect.succeed(true),
+                  },
+                );
+              }),
+            );
+            yield* journal.markStepDone(seeded.operation.opId, 0, absentReceipt);
+
+            const adoptedPath = path.join(undoRoot, seeded.operation.opId, "0.bin");
+            if (variant === "truncated") {
+              NodeFS.truncateSync(adoptedPath, Math.max(1, encoded.archive.byteLength - 4));
+            } else if (variant === "wrong-digest") {
+              const tampered = Buffer.from(encoded.archive.bytes);
+              tampered[tampered.byteLength - 1] = tampered[tampered.byteLength - 1]! ^ 0xff;
+              NodeFS.writeFileSync(adoptedPath, tampered, { mode: 0o600 });
+            }
+
+            const report = yield* startup.classifyOnStart();
+            assert.strictEqual(report.readiness, "ready", variant);
+            const expectedStatus = variant === "intact" ? "partial" : "repair-required";
+            assert.deepStrictEqual(
+              report.outcomes,
+              [{ opId: seeded.operation.opId, status: expectedStatus }],
+              variant,
+            );
+            assert.lengthOf(verifyCalls, 1, `verifyArchive called once for ${variant}`);
+            assert.deepStrictEqual(
+              archiveReads,
+              [],
+              `zero server-loop archive reads for ${variant}`,
+            );
+          }).pipe(Effect.ensuring(Scope.close(scope, Exit.void)));
         }
       }).pipe(Effect.provide(runLayer)),
   );

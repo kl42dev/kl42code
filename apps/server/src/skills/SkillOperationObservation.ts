@@ -256,6 +256,15 @@ export function proveOperationUnchanged(
   );
 }
 
+export function verifyTreeArchiveOffLoop(
+  worker: Worker.SkillMutationWorker["Service"],
+): Journal.SkillOperationTreeArchiveVerifier {
+  return (locator) =>
+    Effect.exit(Effect.suspend(() => worker.verifyArchive(locator))).pipe(
+      Effect.map((exit) => Exit.isSuccess(exit) && exit.value.ok),
+    );
+}
+
 export const classifyObservedLivePrefix = Effect.fnUntraced(function* (
   worker: Worker.SkillMutationWorker["Service"],
   journal: Journal.SkillOperationJournal["Service"],
@@ -275,6 +284,8 @@ export const classifyObservedLivePrefix = Effect.fnUntraced(function* (
   ) {
     return "repair-required";
   }
-  const undoExit = yield* Effect.exit(Effect.suspend(() => journal.verifyUndo(operation)));
+  const undoExit = yield* Effect.exit(
+    Effect.suspend(() => journal.verifyOperationUndo(operation, verifyTreeArchiveOffLoop(worker))),
+  );
   return Exit.isSuccess(undoExit) ? "partial" : "repair-required";
 });

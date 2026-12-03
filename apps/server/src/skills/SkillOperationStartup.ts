@@ -18,6 +18,7 @@ import {
   logSettlementWarning,
   observeOperationOutcome,
   prepareFinishDetails,
+  verifyTreeArchiveOffLoop,
   type SkillJournalOperation,
   type SkillOperationJournalFailure,
   type SkillOperationObserver,
@@ -167,16 +168,18 @@ const make = Effect.gen(function* () {
   ) {
     const decodedPlans = new Map<SkillOps.SkillOperationId, Schema.Json>();
     const outcomes: Array<SkillOperationStartupOutcome> = [];
-    const classifications = yield* journal.classifyOnStart((operation) =>
-      Effect.map(
-        observeOperationOutcome(
-          worker,
-          operation,
-          inspectorFor(startupInspectors, operation.kind),
-          decodedPlans,
+    const classifications = yield* journal.classifyOnStart(
+      (operation) =>
+        Effect.map(
+          observeOperationOutcome(
+            worker,
+            operation,
+            inspectorFor(startupInspectors, operation.kind),
+            decodedPlans,
+          ),
+          (observation) => (observation.kind === "proved" ? observation.images : null),
         ),
-        (observation) => (observation.kind === "proved" ? observation.images : null),
-      ),
+      { verifyTreeArchive: verifyTreeArchiveOffLoop(worker) },
     );
 
     for (const classification of classifications) {

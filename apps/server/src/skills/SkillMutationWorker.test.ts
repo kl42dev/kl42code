@@ -2446,4 +2446,236 @@ describe("SkillMutationWorker", () => {
         }),
       ),
   );
+
+  it.live(
+    "verifyArchive proves valid archives off-loop and rejects truncated, foreign, symlinked, hard-linked, wrong-digest and out-of-bounds files",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const executable = yield* HostProcess.ExecutablePath;
+          const fx = yield* makeFixture();
+          const archiveDir = fx.path.join(fx.root, "..", "verify-archives");
+          NodeFS.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+          const archiveDirLoc = dirLocator(archiveDir);
+
+          // Build one valid T3SKARC v1 archive containing a directory and two files.
+          const skillMd = new TextEncoder().encode("---\nname: demo\n---\nhello\n");
+          const scriptBytes = new TextEncoder().encode("#!/bin/sh\necho ok\n");
+          const encoded = encodeSkillTreeArchive([
+            { kind: "directory", path: "", mode: 0o755 },
+            { kind: "file", path: "SKILL.md", mode: 0o644, bytes: skillMd },
+            { kind: "directory", path: "bin", mode: 0o755 },
+            { kind: "file", path: "bin/run.sh", mode: 0o755, bytes: scriptBytes },
+          ]);
+          assert.isTrue(encoded.ok);
+          if (!encoded.ok) return;
+
+          const validPath = fx.path.join(archiveDir, "valid.bin");
+          NodeFS.writeFileSync(validPath, encoded.archive.bytes, { mode: 0o600 });
+
+          // Truncated file (physical file shorter than archive).
+          const truncatedBytes = encoded.archive.bytes.subarray(0, encoded.archive.byteLength - 5);
+          const truncatedPath = fx.path.join(archiveDir, "truncated.bin");
+          NodeFS.writeFileSync(truncatedPath, truncatedBytes, { mode: 0o600 });
+
+          // Foreign non-T3SKARC file with matching size and sha256.
+          const foreignBytes = Buffer.from("NOT-A-SKILL-TREE-ARCHIVE-PAYLOAD", "utf8");
+          const foreignPath = fx.path.join(archiveDir, "foreign.bin");
+          NodeFS.writeFileSync(foreignPath, foreignBytes, { mode: 0o600 });
+
+          // Symlink, hard-linked regular file, and directory entries.
+          const symlinkPath = fx.path.join(archiveDir, "symlink.bin");
+          NodeFS.symlinkSync(validPath, symlinkPath);
+          const hardLinkedPrimary = fx.path.join(archiveDir, "hardlinked.bin");
+          const hardLinkedAlias = fx.path.join(archiveDir, "hardlinked-alias.bin");
+          NodeFS.writeFileSync(hardLinkedPrimary, encoded.archive.bytes, { mode: 0o600 });
+          NodeFS.linkSync(hardLinkedPrimary, hardLinkedAlias);
+          const dirEntryPath = fx.path.join(archiveDir, "directory.bin");
+          NodeFS.mkdirSync(dirEntryPath, { mode: 0o700 });
+
+          // 1. Pre-dispatch bounds refuse before spawning any child.
+          let preSpawns = 0;
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const overCap = yield* Effect.flip(
+              worker.verifyArchive({
+                directory: archiveDirLoc,
+                fileName: "valid.bin",
+                sha256: encoded.archive.sha256,
+                byteLength: SKILL_TREE_ARCHIVE_MAX_BYTES + 1,
+              }),
+            );
+            assert.deepStrictEqual(
+              { reason: overCap.reason, unsent: overCap.unsent },
+              { reason: "message-too-large", unsent: true },
+            );
+
+            const badName = yield* Effect.flip(
+              worker.verifyArchive({
+                directory: archiveDirLoc,
+                fileName: "../escape.bin",
+                sha256: encoded.archive.sha256,
+                byteLength: encoded.archive.byteLength,
+              }),
+            );
+            assert.deepStrictEqual(
+              { reason: badName.reason, unsent: badName.unsent },
+              { reason: "invalid-job", unsent: true },
+            );
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              onEvent: (event) => {
+                if (event.type === "spawn") preSpawns += 1;
+              },
+            }),
+          );
+          assert.strictEqual(preSpawns, 0);
+
+          // 2. Real worker verifies valid archive and rejects every tampered/corrupt/foreign case.
+          const workerScope = yield* Scope.make();
+          const workerContext = yield* Layer.buildWithScope(Layer.fresh(Worker.layer), workerScope);
+          const worker = Context.get(workerContext, Worker.SkillMutationWorker);
+          yield* Effect.gen(function* () {
+            const ok = yield* worker.verifyArchive({
+              directory: archiveDirLoc,
+              fileName: "valid.bin",
+              sha256: encoded.archive.sha256,
+              byteLength: encoded.archive.byteLength,
+            });
+            assert.deepStrictEqual(ok, {
+              ok: true,
+              version: 1,
+              sha256: encoded.archive.sha256,
+              byteLength: encoded.archive.byteLength,
+              entryCount: 4,
+              fileCount: 2,
+              directoryCount: 2,
+              totalBytes: skillMd.byteLength + scriptBytes.byteLength,
+            });
+
+            // Physical truncation relative to declared byteLength -> size-mismatch.
+            const truncatedSize = yield* worker.verifyArchive({
+              directory: archiveDirLoc,
+              fileName: "truncated.bin",
+              sha256: encoded.archive.sha256,
+              byteLength: encoded.archive.byteLength,
+            });
+            assert.deepStrictEqual(truncatedSize, { ok: false, reason: "size-mismatch" });
+
+            // Truncated archive whose digest and length match the truncated bytes -> invalid-archive(truncated).
+            const truncatedFrame = yield* worker.verifyArchive({
+              directory: archiveDirLoc,
+              fileName: "truncated.bin",
+              sha256: sha256Digest(truncatedBytes),
+              byteLength: truncatedBytes.byteLength,
+            });
+            assert.deepStrictEqual(truncatedFrame, {
+              ok: false,
+              reason: "invalid-archive",
+              archiveReason: "truncated",
+            });
+
+            // Foreign non-T3SKARC file whose digest and length match -> invalid-archive(invalid-magic).
+            const foreign = yield* worker.verifyArchive({
+              directory: archiveDirLoc,
+              fileName: "foreign.bin",
+              sha256: sha256Digest(foreignBytes),
+              byteLength: foreignBytes.byteLength,
+            });
+            assert.deepStrictEqual(foreign, {
+              ok: false,
+              reason: "invalid-archive",
+              archiveReason: "invalid-magic",
+            });
+
+            // Wrong digest on a valid archive of exact declared size -> digest-mismatch.
+            const wrongDigest = yield* worker.verifyArchive({
+              directory: archiveDirLoc,
+              fileName: "valid.bin",
+              sha256: sha256Digest("wrong-digest"),
+              byteLength: encoded.archive.byteLength,
+            });
+            assert.deepStrictEqual(wrongDigest, { ok: false, reason: "digest-mismatch" });
+
+            // Symlink, hard-linked regular file, and directory -> invalid-file.
+            for (const invalidName of ["symlink.bin", "hardlinked.bin", "directory.bin"] as const) {
+              const invalid = yield* worker.verifyArchive({
+                directory: archiveDirLoc,
+                fileName: invalidName,
+                sha256: encoded.archive.sha256,
+                byteLength: encoded.archive.byteLength,
+              });
+              assert.deepStrictEqual(invalid, { ok: false, reason: "invalid-file" }, invalidName);
+            }
+
+            // Missing file -> missing.
+            const missing = yield* worker.verifyArchive({
+              directory: archiveDirLoc,
+              fileName: "missing.bin",
+              sha256: encoded.archive.sha256,
+              byteLength: encoded.archive.byteLength,
+            });
+            assert.deepStrictEqual(missing, { ok: false, reason: "missing" });
+
+            // Mismatched directory identity -> directory-mismatch.
+            const wrongDir = yield* worker.verifyArchive({
+              directory: {
+                path: archiveDir,
+                identity: { dev: archiveDirLoc.identity.dev, ino: archiveDirLoc.identity.ino + 1n },
+              },
+              fileName: "valid.bin",
+              sha256: encoded.archive.sha256,
+              byteLength: encoded.archive.byteLength,
+            });
+            assert.deepStrictEqual(wrongDir, { ok: false, reason: "directory-mismatch" });
+          }).pipe(Effect.ensuring(Scope.close(workerScope, Exit.void)));
+
+          // 3. R-80 reply-fit gate refuses before opening the file, and verifyArchive needs no copyMask.
+          const workerMainUrl = NodeURL.pathToFileURL(
+            NodeURL.fileURLToPath(new URL("./skillMutationWorkerMain.ts", import.meta.url)),
+          ).href;
+          const openedMarker = fx.path.join(archiveDir, "should-not-open.txt");
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const tightReply = yield* Effect.flip(
+              worker.verifyArchive({
+                directory: archiveDirLoc,
+                fileName: "valid.bin",
+                sha256: encoded.archive.sha256,
+                byteLength: encoded.archive.byteLength,
+              }),
+            );
+            assert.strictEqual(tightReply.reason, "result-undeliverable");
+            assert.isFalse(NodeFS.existsSync(openedMarker));
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () => ({
+                command: executable,
+                args: [
+                  "--input-type=module",
+                  "-e",
+                  `
+                    import * as NodeFS from "node:fs";
+                    import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)};
+                    await runSkillMutationWorker({
+                      maxReplyBytes: 64,
+                      readCopyMask: () => { throw new Error("umask unavailable"); },
+                      loadNative: () => {
+                        NodeFS.writeFileSync(${JSON.stringify(openedMarker)}, "opened");
+                        throw new Error("should not open");
+                      },
+                    });
+                  `,
+                ],
+                cwd: "/",
+                env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+              }),
+            }),
+          );
+        }),
+      ),
+  );
 });

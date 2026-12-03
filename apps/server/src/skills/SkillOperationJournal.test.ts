@@ -3527,3 +3527,343 @@ it.effect(
       );
     }).pipe(Effect.provide(setup)),
 );
+
+it.live(
+  "locateUndo enforces class, purpose, status and age without reading archive bytes, refuses tree archives from readUndo, and feeds worker verifyArchive and publishArchive",
+  () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (
+        (platform !== "darwin" && platform !== "linux") ||
+        (architecture !== "arm64" && architecture !== "x64")
+      ) {
+        return;
+      }
+
+      const { use: open, stateDir } = yield* fixture();
+      const path = yield* Path.Path;
+      const baseFs = yield* FileSystem.FileSystem;
+      const undoRoot = path.join(stateDir, "library", "undo", "v1");
+
+      const encoded = encodeSkillTreeArchive([
+        { kind: "directory", path: "", mode: 0o755 },
+        {
+          kind: "file",
+          path: "SKILL.md",
+          mode: 0o644,
+          bytes: new TextEncoder().encode("---\nname: located\n---\nbody\n"),
+        },
+      ]);
+      assert.isTrue(encoded.ok);
+      if (!encoded.ok) return;
+
+      const archiveReads: Array<string> = [];
+      const trackingFs = FileSystem.make({
+        ...baseFs,
+        readFile: (filePath) => {
+          if (filePath.startsWith(undoRoot)) {
+            archiveReads.push(filePath);
+          }
+          return baseFs.readFile(filePath);
+        },
+      });
+
+      const classCases = [
+        {
+          kind: "update" as const,
+          expectedClass: "filesystem" as const,
+          wrongClasses: ["library", "filesystem-and-library"] as const,
+        },
+        {
+          kind: "remove-local-revision" as const,
+          expectedClass: "library" as const,
+          wrongClasses: ["filesystem", "filesystem-and-library"] as const,
+        },
+        {
+          kind: "move-into-library" as const,
+          expectedClass: "filesystem-and-library" as const,
+          wrongClasses: ["filesystem", "library"] as const,
+        },
+      ] as const;
+
+      const purposeCases = [
+        {
+          purpose: "undo" as const,
+          status: "applied" as const,
+          wrongPurposes: ["continuation", "repair"] as const,
+        },
+        {
+          purpose: "undo" as const,
+          status: "partial" as const,
+          wrongPurposes: ["continuation", "repair"] as const,
+        },
+        {
+          purpose: "continuation" as const,
+          status: "pending" as const,
+          wrongPurposes: ["undo", "repair"] as const,
+        },
+        {
+          purpose: "repair" as const,
+          status: "repair-required" as const,
+          wrongPurposes: ["undo", "continuation"] as const,
+        },
+      ] as const;
+
+      let locateOpIdForWorker: SkillOperationId | null = null;
+      let missingDirOpId: SkillOperationId | null = null;
+
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+
+          const adoptTreeOp = (
+            reqName: string,
+            targetName: string,
+            kind: (typeof classCases)[number]["kind"],
+            status: "pending" | "applied" | "partial" | "repair-required",
+          ) =>
+            Effect.scoped(
+              Effect.gen(function* () {
+                const slot = yield* journal.allocateCaptureSlot();
+                const stagedPath = path.join(slot.locator.directory.path, slot.locator.fileName);
+                NodeFS.writeFileSync(stagedPath, encoded.archive.bytes, { mode: 0o600 });
+                const st = NodeFS.lstatSync(stagedPath, { bigint: true });
+                const fileIdentity = { dev: st.dev, ino: st.ino };
+                yield* slot.recordCaptured(fileIdentity);
+                const reserved = yield* journal.reserve({
+                  ...input(reqName, targetName),
+                  kind,
+                  steps: [
+                    {
+                      preimage: "tree:pre-0",
+                      postimage: "tree:post-0",
+                      undo: {
+                        kind: "staged-archive",
+                        slot,
+                        sha256: encoded.archive.sha256,
+                        byteLength: encoded.archive.byteLength,
+                        fileIdentity,
+                      },
+                    },
+                    {
+                      preimage: "tree:pre-1",
+                      postimage: "tree:post-1",
+                      undo: null,
+                    },
+                  ],
+                });
+                const opId = reserved.operation.opId;
+                if (status === "applied") {
+                  yield* journal.markStepDone(opId, 0);
+                  yield* journal.markStepDone(opId, 1);
+                  yield* journal.finish(opId, "applied");
+                } else if (status === "partial") {
+                  yield* journal.markStepDone(opId, 0);
+                  yield* journal.finish(opId, "partial");
+                } else if (status === "repair-required") {
+                  yield* journal.finish(opId, "repair-required");
+                }
+                return opId;
+              }),
+            );
+
+          // 1. Matrix: every class x every purpose/status.
+          for (const classCase of classCases) {
+            for (const purposeCase of purposeCases) {
+              const tag = `${classCase.expectedClass}-${purposeCase.purpose}-${purposeCase.status}`;
+              const opId = yield* adoptTreeOp(
+                `req-locate-${tag}`,
+                `/locate/${tag}`,
+                classCase.kind,
+                purposeCase.status,
+              );
+              if (
+                classCase.expectedClass === "filesystem" &&
+                purposeCase.status === "applied" &&
+                locateOpIdForWorker === null
+              ) {
+                locateOpIdForWorker = opId;
+              }
+              if (
+                classCase.expectedClass === "filesystem" &&
+                purposeCase.status === "partial" &&
+                missingDirOpId === null
+              ) {
+                missingDirOpId = opId;
+              }
+
+              // Wrong class refused without reading bytes.
+              for (const wrongClass of classCase.wrongClasses) {
+                assert.propertyVal(
+                  yield* Effect.flip(journal.locateUndo(opId, wrongClass, purposeCase.purpose)),
+                  "reason",
+                  "undo-unavailable",
+                  `wrong class ${wrongClass} for ${tag}`,
+                );
+              }
+
+              // Wrong purpose refused without reading bytes.
+              for (const wrongPurpose of purposeCase.wrongPurposes) {
+                assert.propertyVal(
+                  yield* Effect.flip(
+                    journal.locateUndo(opId, classCase.expectedClass, wrongPurpose),
+                  ),
+                  "reason",
+                  "undo-unavailable",
+                  `wrong purpose ${wrongPurpose} for ${tag}`,
+                );
+              }
+
+              // Matching class + purpose succeeds with exact directory identity and sha256:<hex>.
+              const located = yield* journal.locateUndo(
+                opId,
+                classCase.expectedClass,
+                purposeCase.purpose,
+              );
+              assert.strictEqual(located.operation.opId, opId);
+              assert.lengthOf(located.locators, 2);
+              const opDirPath = path.join(undoRoot, opId);
+              const opDirStat = NodeFS.lstatSync(opDirPath, { bigint: true });
+              assert.deepStrictEqual(located.locators[0], {
+                directory: {
+                  path: opDirPath,
+                  identity: { dev: opDirStat.dev, ino: opDirStat.ino },
+                },
+                fileName: "0.bin",
+                sha256: encoded.archive.sha256,
+                byteLength: encoded.archive.byteLength,
+              });
+              assert.isNull(located.locators[1]);
+
+              // readUndo and verifyUndo refuse tree-archive-v1 without reading archive bytes on the server loop.
+              assert.propertyVal(
+                yield* Effect.flip(
+                  journal.readUndo(opId, classCase.expectedClass, purposeCase.purpose),
+                ),
+                "reason",
+                "undo-unavailable",
+              );
+              assert.propertyVal(
+                yield* Effect.flip(journal.verifyUndo(located.operation)),
+                "reason",
+                "undo-unavailable",
+              );
+            }
+          }
+
+          assert.deepStrictEqual(archiveReads, []);
+
+          // 2. Expired (>30 days) finished operation is refused for purpose "undo".
+          const expiredOpId = yield* adoptTreeOp(
+            "req-locate-expired",
+            "/locate/expired",
+            "update",
+            "applied",
+          );
+          const expiredAgeMs = 31 * 24 * 60 * 60 * 1000;
+          yield* sql`
+            UPDATE skill_operations SET finished_at = finished_at - ${expiredAgeMs} WHERE op_id = ${expiredOpId}
+          `;
+          assert.propertyVal(
+            yield* Effect.flip(journal.locateUndo(expiredOpId, "filesystem", "undo")),
+            "reason",
+            "undo-unavailable",
+          );
+
+          // 3. Removed operation directory on disk refuses locateUndo with undo-unavailable.
+          assert.isNotNull(missingDirOpId);
+          NodeFS.rmSync(path.join(undoRoot, missingDirOpId!), { recursive: true, force: true });
+          assert.propertyVal(
+            yield* Effect.flip(journal.locateUndo(missingDirOpId!, "filesystem", "undo")),
+            "reason",
+            "undo-unavailable",
+          );
+
+          // 4. Existing inline Setup Undo path keeps working on readUndo and refuses locateUndo.
+          const setupBytes = new TextEncoder().encode('{"kind":"setup-undo"}');
+          const setupOp = yield* journal.reserve({
+            ...input("req-inline-setup", "/locate/inline-setup"),
+            kind: "setup",
+            steps: [{ preimage: "setup:pre", postimage: "setup:post", undo: setupBytes }],
+          });
+          yield* journal.markStepDone(setupOp.operation.opId, 0);
+          yield* journal.finish(setupOp.operation.opId, "applied");
+          const setupRead = yield* journal.readUndo(setupOp.operation.opId, "filesystem", "undo");
+          assert.deepStrictEqual(setupRead.preimages, [setupBytes]);
+          assert.propertyVal(
+            yield* Effect.flip(journal.locateUndo(setupOp.operation.opId, "filesystem", "undo")),
+            "reason",
+            "undo-unavailable",
+          );
+          assert.strictEqual(archiveReads.length, 1);
+
+          // 5. Real worker verifyArchive + publishArchive consume the locator from locateUndo directly.
+          assert.isNotNull(locateOpIdForWorker);
+          const forWorker = yield* journal.locateUndo(locateOpIdForWorker!, "filesystem", "undo");
+          const locator = forWorker.locators[0]!;
+          const workerScope = yield* Scope.make();
+          const workerCtx = yield* Layer.buildWithScope(Layer.fresh(Worker.layer), workerScope);
+          const worker = workerCtx.mapUnsafe.get(Worker.SkillMutationWorker.key) as
+            | Worker.SkillMutationWorker["Service"]
+            | undefined;
+          assert.isDefined(worker);
+          yield* Effect.gen(function* () {
+            const verified = yield* worker!.verifyArchive(locator);
+            assert.deepStrictEqual(verified, {
+              ok: true,
+              version: 1,
+              sha256: encoded.archive.sha256,
+              byteLength: encoded.archive.byteLength,
+              entryCount: 2,
+              fileCount: 1,
+              directoryCount: 1,
+              totalBytes: new TextEncoder().encode("---\nname: located\n---\nbody\n").byteLength,
+            });
+
+            const checkout = path.join(stateDir, "locate-publish-checkout");
+            const agentsDir = path.join(checkout, ".agents");
+            const skillsDir = path.join(agentsDir, "skills");
+            NodeFS.mkdirSync(skillsDir, { recursive: true, mode: 0o755 });
+            const dirId = (dirPath: string) => {
+              const st = NodeFS.lstatSync(dirPath, { bigint: true });
+              return { path: dirPath, identity: { dev: st.dev, ino: st.ino } };
+            };
+            const proof: ProvedTarget = {
+              rootKind: ".agents/skills",
+              boundary: dirId(checkout),
+              parents: [dirId(agentsDir), dirId(skillsDir)],
+              parent: dirId(skillsDir),
+              leaf: "restored-from-locator",
+              entry: { kind: "absent" },
+              sourceDefinition: null,
+              projectId: null,
+              checkoutKey: null,
+              git: { kind: "none", reason: "environment" },
+              projectWideLink: "unavailable",
+              operationClasses: ["filesystem"],
+              targetIdentity: SkillOperationTargetIdentity.make("locate-publish"),
+              observedAt: "2026-12-03T00:00:00.000Z",
+            };
+            const published = yield* worker!.publishArchive(
+              proof,
+              { kind: "absent" },
+              locateOpIdForWorker!,
+              locator,
+            );
+            assert.strictEqual(published.kind, "tree-summary");
+            assert.strictEqual(published.fileCount, 1);
+            assert.strictEqual(
+              NodeFS.readFileSync(
+                path.join(skillsDir, "restored-from-locator", "SKILL.md"),
+                "utf8",
+              ),
+              "---\nname: located\n---\nbody\n",
+            );
+          }).pipe(Effect.ensuring(Scope.close(workerScope, Exit.void)));
+        }),
+        trackingFs,
+      );
+    }).pipe(Effect.provide(setup)),
+);

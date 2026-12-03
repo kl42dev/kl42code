@@ -213,6 +213,8 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
           Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
         publishArchive: () =>
           Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+        verifyArchive: () =>
+          Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
         observe: (...args) => ensureHost(tree.observe(...args)),
         createSetupParent: (proof, expected) => ensureHost(tree.createSetupParent(proof, expected)),
         createSetupClaudeParent: (proof, expected) =>
@@ -254,6 +256,8 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
                 validJob.operationId,
                 validJob.archive,
               );
+            case "verifyArchive":
+              return service.verifyArchive(validJob.archive);
             case "observe":
               return service.observe(validJob.proof as never, validJob.slot as never);
             case "quarantine":
