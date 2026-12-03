@@ -2945,6 +2945,8 @@ it.effect.each([
 );
 
 it.effect.each([
+  "interrupt-proof",
+  "interrupt-sync-state",
   "mkdir",
   "rename",
   "sync-op",
@@ -2972,6 +2974,9 @@ it.effect.each([
     let opDirFd = -1;
     let rootFd = -1;
     let injectedSql = false;
+    const openRootFds = new Set<number>();
+    let reserveFiber: Fiber.Fiber<unknown, unknown> | null = null;
+    let interruptArmed = false;
     const evictedOpId = SkillOperationId.make("e".repeat(32));
     const existingRaceOpId = SkillOperationId.make("9".repeat(32));
     const afterCommitEntered = yield* Deferred.make<void>();
@@ -2989,6 +2994,17 @@ it.effect.each([
             ) {
               Object.defineProperty(file, "sync", {
                 value: file.sync.pipe(Effect.andThen(Effect.die("injected crash"))),
+              });
+            }
+            if (cut === "interrupt-sync-state" && options?.flag === "r" && target === stateDir) {
+              Object.defineProperty(file, "sync", {
+                value: file.sync.pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      reserveFiber?.interruptUnsafe();
+                    }),
+                  ),
+                ),
               });
             }
             return file;
@@ -3011,8 +3027,24 @@ it.effect.each([
           ...lib.native,
           openRoot: (absPath) => {
             const fd = lib.native.openRoot(absPath);
-            if (absPath === root && rootFd === -1) rootFd = fd;
+            if (absPath === root) {
+              openRootFds.add(fd);
+              if (rootFd === -1) rootFd = fd;
+            }
             return fd;
+          },
+          statAt: (dirFd, name) => {
+            const result = lib.native.statAt(dirFd, name);
+            if (
+              cut === "interrupt-proof" &&
+              interruptArmed &&
+              Journal.isCaptureSlotFileName(name) &&
+              reserveFiber !== null
+            ) {
+              interruptArmed = false;
+              reserveFiber.interruptUnsafe();
+            }
+            return result;
           },
           mkdir: (dirFd, name) => {
             lib.native.mkdir(dirFd, name);
@@ -3050,6 +3082,7 @@ it.effect.each([
             if (cut === "sync-root" && fd === rootFd) throw new Error("injected crash");
           },
           close: (fd) => {
+            openRootFds.delete(fd);
             if (fd === opDirFd) opDirFd = -1;
             if (fd === rootFd) rootFd = -1;
             lib.native.close(fd);
@@ -3076,7 +3109,8 @@ it.effect.each([
         }
         return yield* Effect.scoped(
           Effect.gen(function* () {
-            const slot = yield* journal.allocateCaptureSlot();
+            const slotScope = yield* Scope.make();
+            const slot = yield* journal.allocateCaptureSlot().pipe(Scope.provide(slotScope));
             const { fileIdentity } = writeStagedSlotFile(slot.locator, archive.bytes);
             stagedIno = fileIdentity.ino;
             yield* slot.recordCaptured(fileIdentity);
@@ -3127,6 +3161,32 @@ it.effect.each([
               )
               .pipe(Effect.provideService(Statement.CurrentTransformer, sqlTransformer));
 
+            if (cut === "interrupt-proof" || cut === "interrupt-sync-state") {
+              interruptArmed = cut === "interrupt-proof";
+              const fiber = yield* Effect.forkChild(reserveEffect);
+              reserveFiber = fiber as Fiber.Fiber<unknown, unknown>;
+              const fiberExit = yield* Fiber.await(fiber);
+              yield* Scope.close(slotScope, Exit.void);
+              assert.isTrue(Exit.isFailure(fiberExit) && Cause.hasInterruptsOnly(fiberExit.cause));
+              // Slot must be cleanly aborted (idempotent), root empty, fd closed, and all 16 permits free.
+              yield* slot.abort();
+              assert.deepStrictEqual(NodeFS.readdirSync(root), []);
+              assert.strictEqual(openRootFds.size, 0);
+              const permitScopes: Array<Scope.Closeable> = [];
+              for (let index = 0; index < 16; index += 1) {
+                const permitScope = yield* Scope.make();
+                permitScopes.push(permitScope);
+                yield* journal.allocateCaptureSlot().pipe(Scope.provide(permitScope));
+              }
+              for (const permitScope of permitScopes) {
+                yield* Scope.close(permitScope, Exit.void);
+              }
+              if (Exit.isFailure(fiberExit)) {
+                return yield* Effect.failCause(fiberExit.cause);
+              }
+              return fiberExit.value;
+            }
+
             if (cut === "lost-ack-after-commit") {
               // Interrupt the reserving fiber while SQLite's post-COMMIT afterCommit callback runs:
               // COMMIT already succeeded and committed=true, so the interrupt fires at mask exit
@@ -3139,6 +3199,7 @@ it.effect.each([
               yield* Deferred.succeed(afterCommitResume, undefined);
               yield* Fiber.join(interruption);
               const fiberExit = yield* Fiber.await(fiber);
+              yield* Scope.close(slotScope, Exit.void);
               assert.isTrue(Exit.isFailure(fiberExit) && Cause.hasInterruptsOnly(fiberExit.cause));
               if (Exit.isFailure(fiberExit)) {
                 return yield* Effect.failCause(fiberExit.cause);
@@ -3146,7 +3207,9 @@ it.effect.each([
               return fiberExit.value;
             }
 
-            const res = yield* reserveEffect;
+            const res = yield* reserveEffect.pipe(
+              Effect.ensuring(Scope.close(slotScope, Exit.void)),
+            );
             if (cut === "concurrent-existing") {
               assert.strictEqual(res.kind, "existing");
               assert.strictEqual(res.operation.opId, existingRaceOpId);
@@ -3170,7 +3233,11 @@ it.effect.each([
     } else if (cut === "rollback-sql") {
       assert.isTrue(injectedSql);
       assert.include(String(runResult), "injected sql rollback");
-    } else if (cut === "lost-ack-after-commit") {
+    } else if (
+      cut === "lost-ack-after-commit" ||
+      cut === "interrupt-proof" ||
+      cut === "interrupt-sync-state"
+    ) {
       assert.isTrue(Exit.isFailure(runResult) && Cause.hasInterruptsOnly(runResult.cause));
     } else {
       assert.include(String(runResult), "injected crash");
@@ -3196,8 +3263,13 @@ it.effect.each([
 
           // Every cut before COMMIT leaves zero SQLite row for this request.
           assert.isUndefined(found);
-          if (cut === "rollback-checkLive" || cut === "rollback-sql") {
-            // Live pre-COMMIT rollback cleans up the moved op directory immediately.
+          if (
+            cut === "rollback-checkLive" ||
+            cut === "rollback-sql" ||
+            cut === "interrupt-proof" ||
+            cut === "interrupt-sync-state"
+          ) {
+            // Live pre-COMMIT rollback / interruption cleans up immediately.
             assert.deepStrictEqual(NodeFS.readdirSync(root), []);
           } else {
             // Simulated hard crash during staging/sync: classifyOnStart reclaims uncommitted op dir.

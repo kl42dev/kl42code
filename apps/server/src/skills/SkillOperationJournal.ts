@@ -1303,9 +1303,6 @@ const make = Effect.gen(function* () {
       step !== null && step.kind === "staged" ? [{ ordinal, ...step }] : [],
     );
     const primarySlot = stagedSteps[0]!.slotState;
-    for (const slotState of participatingSlots) {
-      slotState.status = "adopting";
-    }
 
     const releaseHandlesOnCrash = () => {
       for (const slotState of participatingSlots) {
@@ -1323,84 +1320,90 @@ const make = Effect.gen(function* () {
         ? { kind: "refused", error: refuse("undo-unavailable", cause) }
         : { kind: "defect", defect: cause };
 
-    // Step 1: Prove every staged file under its held root descriptor before mutating disk.
-    const verified = yield* Effect.try({
-      try: () => {
-        const primaryHeld = primarySlot.held;
-        if (primaryHeld === null) {
-          return false;
-        }
-        const liveRootFd = primaryHeld.library.native.openRoot(undoRoot);
-        let liveRootStat;
-        try {
-          liveRootStat = primaryHeld.library.native.stat(liveRootFd);
-        } finally {
-          primaryHeld.library.native.close(liveRootFd);
-        }
-        if (
-          liveRootStat.kind !== "directory" ||
-          !sameIdentity(liveRootStat, primarySlot.rootIdentity)
-        ) {
-          return false;
+    // Proof (Step 1) and exclusive rename (Step 2) share one uninterruptible region so an
+    // interruption can never leave a slot stuck in "adopting".
+    yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        for (const slotState of participatingSlots) {
+          slotState.status = "adopting";
         }
 
-        for (const step of stagedSteps) {
-          const held = step.slotState.held;
-          if (
-            held === null ||
-            !sameIdentity(step.slotState.rootIdentity, primarySlot.rootIdentity)
-          ) {
-            return false;
-          }
-          const rootStat = held.library.native.stat(held.rootFd);
-          if (
-            rootStat.kind !== "directory" ||
-            !sameIdentity(rootStat, step.slotState.rootIdentity)
-          ) {
-            return false;
-          }
-          const fileStat = held.library.native.statAt(held.rootFd, step.slotState.fileName);
-          if (
-            fileStat === null ||
-            fileStat.kind !== "file" ||
-            fileStat.nlink !== 1 ||
-            fileStat.dev !== rootStat.dev ||
-            !sameIdentity(fileStat, step.fileIdentity) ||
-            fileStat.size !== BigInt(step.byteLength)
-          ) {
-            return false;
-          }
-        }
-        return true;
-      },
-      catch: catchNativeStage,
-    }).pipe(
-      Effect.catch((caught) => {
-        if (caught.kind === "refused") {
+        // Step 1: Prove every staged file under its held root descriptor before mutating disk.
+        const verified = yield* Effect.try({
+          try: () => {
+            const primaryHeld = primarySlot.held;
+            if (primaryHeld === null) {
+              return false;
+            }
+            const liveRootFd = primaryHeld.library.native.openRoot(undoRoot);
+            let liveRootStat;
+            try {
+              liveRootStat = primaryHeld.library.native.stat(liveRootFd);
+            } finally {
+              primaryHeld.library.native.close(liveRootFd);
+            }
+            if (
+              liveRootStat.kind !== "directory" ||
+              !sameIdentity(liveRootStat, primarySlot.rootIdentity)
+            ) {
+              return false;
+            }
+
+            for (const step of stagedSteps) {
+              const held = step.slotState.held;
+              if (
+                held === null ||
+                !sameIdentity(step.slotState.rootIdentity, primarySlot.rootIdentity)
+              ) {
+                return false;
+              }
+              const rootStat = held.library.native.stat(held.rootFd);
+              if (
+                rootStat.kind !== "directory" ||
+                !sameIdentity(rootStat, step.slotState.rootIdentity)
+              ) {
+                return false;
+              }
+              const fileStat = held.library.native.statAt(held.rootFd, step.slotState.fileName);
+              if (
+                fileStat === null ||
+                fileStat.kind !== "file" ||
+                fileStat.nlink !== 1 ||
+                fileStat.dev !== rootStat.dev ||
+                !sameIdentity(fileStat, step.fileIdentity) ||
+                fileStat.size !== BigInt(step.byteLength)
+              ) {
+                return false;
+              }
+            }
+            return true;
+          },
+          catch: catchNativeStage,
+        }).pipe(
+          Effect.catch((caught) => {
+            if (caught.kind === "refused") {
+              for (const slotState of participatingSlots) {
+                if (slotState.status === "adopting") {
+                  slotState.status = "allocated";
+                }
+              }
+              return Effect.fail(caught.error);
+            }
+            releaseHandlesOnCrash();
+            return Effect.die(caught.defect);
+          }),
+        );
+        if (!verified) {
           for (const slotState of participatingSlots) {
             if (slotState.status === "adopting") {
               slotState.status = "allocated";
             }
           }
-          return Effect.fail(caught.error);
+          return yield* refuse("undo-unavailable");
         }
-        releaseHandlesOnCrash();
-        return Effect.die(caught.defect);
-      }),
-    );
-    if (!verified) {
-      for (const slotState of participatingSlots) {
-        if (slotState.status === "adopting") {
-          slotState.status = "allocated";
-        }
-      }
-      return yield* refuse("undo-unavailable");
-    }
 
-    // Step 2: Create <opId>, rename staged files into <opId>/<ordinal>.bin, write any inline steps,
-    // and sync destination dir, undoRoot, and ancestors up to stateDir.
-    yield* Effect.uninterruptibleMask((restore) =>
-      Effect.gen(function* () {
+        // Step 2: Create <opId>, rename staged files into <opId>/<ordinal>.bin, write any inline steps,
+        // and sync destination dir, undoRoot, and ancestors up to stateDir.
         const primaryHeld = primarySlot.held!;
         const native = primaryHeld.library.native;
         let opDirCreated = false;
