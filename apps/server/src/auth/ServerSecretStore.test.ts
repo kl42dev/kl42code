@@ -7,16 +7,21 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as PlatformError from "effect/PlatformError";
+import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import * as SkillTreeNative from "../skills/skillTreeNative.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
+import * as SecretStoreLock from "./SecretStoreLock.ts";
 import { acquireLayoutLocks } from "./SecretStoreLock.ts";
-import { runSecretStoreTransition } from "./SecretStoreMigration.ts";
+import { runSecretStoreTransition, statusSecretStore } from "./SecretStoreMigration.ts";
+import { StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
 import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
@@ -362,6 +367,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("sealed ServerSec
       Effect.gen(function* () {
         const store = yield* ServerSecretStore.make;
         yield* store.set("Exact", Buffer.from([1]));
+        {
+          using names = vi.spyOn(StoreDirectory.prototype, "names");
+          assert.deepEqual([...Option.getOrThrow(yield* store.get("Exact"))], [1]);
+          assert.isTrue(yield* store.has!("Exact"));
+          assert.equal(names.mock.calls.length, 0);
+        }
         const alias = NodeFS.existsSync(NodePath.join(stateDir, "secrets-v2", "exact.bin"));
         yield* store.set("exact", Buffer.from([2]));
         assert.deepEqual(
@@ -377,6 +388,151 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("sealed ServerSec
         assert.deepEqual(Array.from(Option.getOrThrow(yield* store.get("Café"))), [folds ? 4 : 3]);
       }),
     ),
+  );
+
+  it.effect.each(["another writer", "status"] as const)(
+    "reads committed records while %s holds the writer lease",
+    (contender) =>
+      withSealedStore(({ stateDir }) =>
+        Effect.gen(function* () {
+          const store = yield* ServerSecretStore.make;
+          yield* store.set("reader", Uint8Array.of(1));
+          yield* store.set("other", Uint8Array.of(2));
+          const paused = Promise.withResolvers<void>();
+          const resume = Promise.withResolvers<void>();
+          const methods = StoreFile.prototype;
+          const write = methods.write;
+          const source = methods.source;
+          const writing = vi.spyOn(methods, "write").mockImplementation(async function (
+            this: StoreFile,
+            chunk,
+          ) {
+            if (contender === "another writer") {
+              paused.resolve();
+              await resume.promise;
+            }
+            return write.call(this, chunk);
+          });
+          const reading = vi.spyOn(methods, "source").mockImplementation(function (
+            this: StoreFile,
+          ) {
+            const record = source.call(this);
+            if (contender !== "status" || this.name !== "other.bin") return record;
+            return {
+              ...record,
+              read: async (bytes, position) => {
+                paused.resolve();
+                await resume.promise;
+                return record.read(bytes, position);
+              },
+            };
+          });
+          const work = yield* (
+            contender === "another writer"
+              ? store.set("other", Uint8Array.of(3))
+              : Effect.promise(() =>
+                  statusSecretStore({ stateDir, baseDir: NodePath.dirname(stateDir) }),
+                ).pipe(
+                  Effect.map((status) => {
+                    assert.equal(status.phase, "v2");
+                    assert.notProperty(status, "recordsUnchecked");
+                  }),
+                )
+          ).pipe(Effect.forkScoped);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => resume.resolve()).pipe(
+              Effect.andThen(Fiber.await(work)),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  reading.mockRestore();
+                  writing.mockRestore();
+                }),
+              ),
+            ),
+          );
+          yield* Effect.raceFirst(
+            Effect.promise(() => paused.promise),
+            Fiber.join(work).pipe(
+              Effect.andThen(Effect.die("The contender finished before the read seam.")),
+            ),
+          );
+          const reserve = vi.spyOn(SecretStoreLock, "reserveStoreWriter").mockImplementation(() => {
+            throw new Error("Committed readers must not request the writer lease.");
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(() => reserve.mockRestore()));
+          assert.deepEqual([...Option.getOrThrow(yield* store.get("reader"))], [1]);
+          assert.isTrue(yield* store.has!("reader"));
+          assert.sameMembers(
+            (yield* store.listRecords!()).map(({ name }) => name),
+            ["reader", "other"],
+          );
+          assert.equal(reserve.mock.calls.length, 0);
+          resume.resolve();
+          yield* Fiber.join(work);
+        }),
+      ),
+  );
+
+  it.effect.each(["replace during open", "remove during listing"] as const)(
+    "reads the committed namespace through %s",
+    (change) =>
+      withSealedStore(({ stateDir }) =>
+        Effect.gen(function* () {
+          const { openSkillTreeNative } = yield* Effect.promise(() =>
+            vi.importActual<typeof SkillTreeNative>("../skills/skillTreeNative.ts"),
+          );
+          let openRecord = (open: () => number) => open();
+          const nativeSpy = vi
+            .spyOn(SkillTreeNative, "openSkillTreeNative")
+            .mockImplementation((...args) => {
+              const resource = openSkillTreeNative(...args);
+              const native = resource.native;
+              return {
+                ...resource,
+                native: {
+                  ...native,
+                  openFile: (fd, name) => {
+                    const open = () => native.openFile(fd, name);
+                    assert.isFalse(name.startsWith(".record."));
+                    return name === "record.bin" ? openRecord(open) : open();
+                  },
+                },
+              };
+            });
+          yield* Effect.addFinalizer(() => Effect.sync(() => nativeSpy.mockRestore()));
+          const store = yield* ServerSecretStore.make;
+          const directory = NodePath.join(stateDir, "secrets-v2");
+          const record = NodePath.join(directory, "record.bin");
+          const replacement = NodePath.join(stateDir, "replacement");
+          yield* store.set("record", Uint8Array.of(2));
+          NodeFS.renameSync(record, replacement);
+          yield* store.set("record", Uint8Array.of(1));
+          let reached = false;
+          if (change === "replace during open") {
+            openRecord = (open) => {
+              const fd = open();
+              if (!reached) NodeFS.renameSync(replacement, record);
+              reached = true;
+              return fd;
+            };
+            const bytes = Option.getOrThrow(yield* store.get("record"));
+            assert.oneOf(bytes[0], [1, 2]);
+          } else {
+            NodeFS.writeFileSync(
+              NodePath.join(directory, ".record.11111111-2222-4333-8444-555555555555.tmp"),
+              "",
+              { mode: 0o600 },
+            );
+            openRecord = (open) => {
+              reached = true;
+              NodeFS.unlinkSync(record);
+              return open();
+            };
+            assert.deepEqual(yield* store.listRecords!(), []);
+          }
+          assert.isTrue(reached);
+        }),
+      ),
   );
 
   it.effect("never treats a forged empty frame or a bad tag as missing", () =>

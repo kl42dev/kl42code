@@ -25,6 +25,7 @@ import {
   SecretStoreDiskError,
   isSecretStoreDiskError,
   type StoreDirectory,
+  type StoreFile,
 } from "./secretStoreFiles.ts";
 import {
   authenticateRecord,
@@ -35,7 +36,11 @@ import {
   isSecretStoreFormatError,
 } from "./SecretStoreFormat.ts";
 import { withStoreWriter } from "./SecretStoreWriter.ts";
-import { openSealedStoreRecord, sweepSealedRecordTemps } from "./secretStoreRecords.ts";
+import {
+  openCommittedStoreRecord,
+  openSealedStoreRecord,
+  sweepSealedRecordTemps,
+} from "./secretStoreRecords.ts";
 import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
 import { SecretStoreLockError } from "./SecretStoreLock.ts";
 
@@ -645,30 +650,40 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     });
   const read = <A, E>(
     basename: string,
-    inspect: (file: NonNullable<ReturnType<typeof openCanonicalRecord>>) => Promise<A>,
+    inspect: (file: StoreFile, exactName: string) => Promise<A>,
     absent: E,
   ) =>
     Effect.tryPromise({
       try: async () => {
         check();
-        using file = openCanonicalRecord(directory, basename);
-        if (file === undefined) return absent;
-        const result = await inspect(file);
-        file.assertDataUnchanged();
-        return result;
+        for (;;) {
+          using file = openCommittedStoreRecord(directory, basename);
+          if (file === undefined) return absent;
+          try {
+            return await inspect(file, basename);
+          } catch (cause) {
+            if (!isSecretStoreFormatError(cause) || cause.reason !== "record_corrupt") throw cause;
+            // The authenticated basename is the fast spelling check, including on folding volumes.
+            const names = directory.names();
+            if (names.includes(basename)) throw cause;
+            const exact = names.find((name) => {
+              if (!isRecordBasename(name)) return false;
+              const entry = directory.native.statAt(directory.fd, name);
+              return entry?.dev === file.stat.dev && entry.ino === file.stat.ino;
+            });
+            if (exact !== undefined) return await inspect(file, exact);
+            const current = directory.native.statAt(directory.fd, basename);
+            if (current?.dev === file.stat.dev && current.ino === file.stat.ino) throw cause;
+          }
+        }
       },
       catch: readError,
     }).pipe(Effect.uninterruptible);
 
-  const withRecordReadLease = <A>(use: Effect.Effect<A, SecretStoreReadError>) =>
-    withStoreWriter(layout, () => use).pipe(
-      Effect.catchTags({ SecretStoreLockError: (cause) => Effect.fail(readError(cause)) }),
-    );
-
-  const getUnderLease = (basename: string) =>
+  const getRecord = (basename: string) =>
     read(
       basename,
-      async (file) => {
+      async (file, exactName) => {
         const expectedSize = file.stat.size - 57n;
         if (expectedSize < 0n) throw new SecretStoreFormatError({ reason: "record_corrupt" });
         if (expectedSize > BigInt(MAX_MEMORY_RECORD_BYTES)) {
@@ -677,7 +692,7 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
         const clear = Buffer.alloc(Number(expectedSize));
         try {
           let offset = 0;
-          await authenticateRecord(key, file.name, file.source(), async (chunk) => {
+          await authenticateRecord(key, exactName, file.source(), async (chunk) => {
             chunk.copy(clear, offset);
             offset += chunk.length;
           });
@@ -693,17 +708,19 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
 
   const get = Effect.fn("ServerSecretStore.get")(function* (name: string) {
     const basename = yield* requireName(name);
-    return yield* withRecordReadLease(getUnderLease(basename));
+    return yield* getRecord(basename);
   });
 
   const has = Effect.fn("ServerSecretStore.has")(function* (name: string) {
     const basename = yield* requireName(name);
-    return yield* withRecordReadLease(
-      read(
-        basename,
-        async (file) => (await authenticateRecord(key, file.name, file.source())).clearSize > 0,
-        false,
-      ),
+    return yield* read(
+      basename,
+      async (file, exactName) => {
+        const { clearSize } = await authenticateRecord(key, exactName, file.source());
+        file.assertDataUnchanged();
+        return clearSize > 0;
+      },
+      false,
     );
   });
 
@@ -801,7 +818,7 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
               cause: safeRecordFailure(cause),
             }),
         });
-        const before = yield* getUnderLease(basename);
+        const before = yield* getRecord(basename);
         if (Option.isSome(before) && before.value.byteLength !== 0) return before.value;
         const random = yield* crypto.randomBytes(bytes).pipe(
           Effect.mapError(
@@ -844,7 +861,7 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     );
   });
 
-  const witnessOf = (file: NonNullable<ReturnType<typeof openCanonicalRecord>>) =>
+  const witnessOf = (file: StoreFile) =>
     [
       file.identity.device,
       file.identity.inode,
@@ -854,29 +871,26 @@ const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
     ].join(":");
 
   const listRecords = Effect.fn("ServerSecretStore.listSealedRecords")(function* () {
-    return yield* withRecordReadLease(
-      Effect.try({
-        try: () => {
-          check();
-          return directory
-            .names()
-            .filter(isRecordBasename)
-            .flatMap((basename) => {
-              const stat = directory.statAt(basename);
-              if (stat === null) return [];
-              using file = openSealedStoreRecord(directory, basename, stat);
-              return [
-                {
-                  name: basename.slice(0, -4),
-                  modifiedAtMs: Number(file.stat.mtimeNs / 1_000_000n),
-                  [observedRecord]: witnessOf(file),
-                },
-              ];
-            });
-        },
-        catch: readError,
-      }),
-    );
+    return yield* Effect.try({
+      try: () => {
+        check();
+        return directory
+          .names()
+          .filter(isRecordBasename)
+          .flatMap((basename) => {
+            using file = openCommittedStoreRecord(directory, basename);
+            if (file === undefined) return [];
+            return [
+              {
+                name: basename.slice(0, -4),
+                modifiedAtMs: Number(file.stat.mtimeNs / 1_000_000n),
+                [observedRecord]: witnessOf(file),
+              },
+            ];
+          });
+      },
+      catch: readError,
+    });
   });
 
   const remove = Effect.fn("ServerSecretStore.removeSealedRecord")(function* (

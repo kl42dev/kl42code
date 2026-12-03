@@ -1,6 +1,7 @@
+import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
 import { isRecordBasename, SecretStoreFormatError } from "./SecretStoreFormat.ts";
 import { recordTempMeaning } from "./secretStoreEntries.ts";
-import { SecretStoreDiskError, type StoreDirectory } from "./secretStoreFiles.ts";
+import { SecretStoreDiskError, type StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
 import { RECORD_HEADER_BYTES, RECORD_TEMP_NAME } from "./secretStoreTemp.ts";
 
 export function openSealedStoreRecord(
@@ -10,6 +11,22 @@ export function openSealedStoreRecord(
 ) {
   if (!isRecordBasename(basename)) throw new SecretStoreFormatError({ reason: "invalid_name" });
   return directory.file(basename, stat);
+}
+
+export function openCommittedStoreRecord(directory: StoreDirectory, basename: string) {
+  for (;;) {
+    let fd: number;
+    try {
+      fd = directory.native.openFile(directory.fd, basename);
+    } catch (cause) {
+      if (isSkillTreeNativeError(cause) && cause.code === "ENOENT") return undefined;
+      throw cause;
+    }
+    const file = new StoreFile(directory, basename, fd, undefined, "private", 1);
+    if (file.stat.nlink === 1n) return file;
+    // A rename or deletion between open and fstat may leave the descriptor unlinked.
+    file[Symbol.dispose]();
+  }
 }
 
 export function openSealedRecordTemp(directory: StoreDirectory, name: string, keyId: string) {

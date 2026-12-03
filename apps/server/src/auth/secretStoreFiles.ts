@@ -216,7 +216,7 @@ export class StoreFile implements Disposable {
     parent: StoreDirectory,
     name: string,
     fd: number,
-    expected: SkillTreeStat,
+    expected: SkillTreeStat | undefined,
     mode: PrivateMode,
     links: number,
   ) {
@@ -229,7 +229,7 @@ export class StoreFile implements Disposable {
         !this.stat.isFile() ||
         !owned(this.stat) ||
         this.stat.dev !== parent.stat.dev ||
-        !sameInode(this.stat, expected) ||
+        (expected !== undefined && !sameInode(this.stat, expected)) ||
         this.stat.nlink > links ||
         (mode === "private"
           ? (this.stat.mode & 0o7777n) !== 0o600n
@@ -237,7 +237,7 @@ export class StoreFile implements Disposable {
       ) {
         throw new SecretStoreDiskError({ reason: "unsafe_image" });
       }
-      this.assertAttached();
+      if (expected !== undefined) this.assertAttached();
     } catch (error) {
       parent.native.close(fd);
       throw error;
@@ -279,7 +279,9 @@ export class StoreFile implements Disposable {
     if (
       current.size !== this.stat.size ||
       current.mtimeNs !== this.stat.mtimeNs ||
-      current.mode !== this.stat.mode
+      current.mode !== this.stat.mode ||
+      current.uid !== this.stat.uid ||
+      current.nlink > 1n
     ) {
       throw new SecretStoreDiskError({ reason: "identity_mismatch" });
     }
