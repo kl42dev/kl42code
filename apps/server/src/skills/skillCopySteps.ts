@@ -116,80 +116,80 @@ export function copySlotPathForOp(
   return kind === "stage" ? `.t3-skill-stage-${opId}` : `.t3-skill-quarantine-${opId}`;
 }
 
-export const planOwnedGitExcludesForPreview = Effect.fn(
-  "skillCopySteps.planOwnedGitExcludesForPreview",
-)(function* (
-  deps: Pick<CopyStepDependencies, "excludes">,
-  input: {
-    readonly proved: ProvedTarget;
-    readonly environmentId: EnvironmentId;
-    readonly verifyPaths: ReadonlyArray<string>;
-  },
-): Effect.fn.Return<
-  | {
-      readonly ok: true;
-      readonly gitPlan: CopyInstallGitPlan;
-      readonly needsExcludeWrite: boolean;
-    }
-  | {
-      readonly ok: false;
-      readonly reason: "git-exclude-unavailable" | "git-exclude-ineffective";
+export const planOwnedGitExcludesForPreview = Effect.fn("skillCopy.planOwnedGitExcludesForPreview")(
+  function* (
+    deps: Pick<CopyStepDependencies, "excludes">,
+    input: {
+      readonly proved: ProvedTarget;
+      readonly environmentId: EnvironmentId;
+      readonly verifyPaths: ReadonlyArray<string>;
     },
-  never
-> {
-  if (input.proved.git.kind === "none") {
+  ): Effect.fn.Return<
+    | {
+        readonly ok: true;
+        readonly gitPlan: CopyInstallGitPlan;
+        readonly needsExcludeWrite: boolean;
+      }
+    | {
+        readonly ok: false;
+        readonly reason: "git-exclude-unavailable" | "git-exclude-ineffective";
+      },
+    never
+  > {
+    if (input.proved.git.kind === "none") {
+      return {
+        ok: true,
+        gitPlan: { kind: "none", reason: input.proved.git.reason },
+        needsExcludeWrite: false,
+      };
+    }
+    const inspectedResult = yield* Effect.result(
+      deps.excludes.inspect({
+        target: input.proved,
+        environmentId: input.environmentId,
+        verifyPaths: input.verifyPaths,
+      }),
+    );
+    if (Result.isFailure(inspectedResult) || inspectedResult.success.status !== "ok") {
+      return { ok: false, reason: "git-exclude-unavailable" };
+    }
+    const inspected = inspectedResult.success;
+    const expectedEdit = planSkillExcludeEdit({
+      existing: null,
+      environmentId: input.environmentId,
+      rules: { managedLinkLeaves: inspected.managedLeaves, slotsInUse: true },
+    });
+    if (!expectedEdit.ok || expectedEdit.blockDigest === null) {
+      return { ok: false, reason: "git-exclude-unavailable" };
+    }
+    const expectedBlockDigest = expectedEdit.blockDigest as LibraryContentDigest;
+    const needsExcludeWrite =
+      !inspected.blockPresent ||
+      !inspected.hasReservedSlotRules ||
+      inspected.blockDigest !== expectedBlockDigest;
+
+    if (inspected.verification?.status === "ineffective") {
+      const obstruction = inspected.verification.obstruction;
+      if (!needsExcludeWrite || obstruction === "tracked" || obstruction === "negated") {
+        return { ok: false, reason: "git-exclude-ineffective" };
+      }
+    }
     return {
       ok: true,
-      gitPlan: { kind: "none", reason: input.proved.git.reason },
-      needsExcludeWrite: false,
+      gitPlan: {
+        kind: "owned",
+        environmentId: input.environmentId,
+        initialBlockPresent: inspected.blockPresent,
+        initialBlockDigest: inspected.blockDigest as LibraryContentDigest | null,
+        expectedBlockDigest,
+        managedLinkLeaves: [...inspected.managedLeaves],
+      },
+      needsExcludeWrite,
     };
-  }
-  const inspectedResult = yield* Effect.result(
-    deps.excludes.inspect({
-      target: input.proved,
-      environmentId: input.environmentId,
-      verifyPaths: input.verifyPaths,
-    }),
-  );
-  if (Result.isFailure(inspectedResult) || inspectedResult.success.status !== "ok") {
-    return { ok: false, reason: "git-exclude-unavailable" };
-  }
-  const inspected = inspectedResult.success;
-  const expectedEdit = planSkillExcludeEdit({
-    existing: null,
-    environmentId: input.environmentId,
-    rules: { managedLinkLeaves: inspected.managedLeaves, slotsInUse: true },
-  });
-  if (!expectedEdit.ok || expectedEdit.blockDigest === null) {
-    return { ok: false, reason: "git-exclude-unavailable" };
-  }
-  const expectedBlockDigest = expectedEdit.blockDigest as LibraryContentDigest;
-  const needsExcludeWrite =
-    !inspected.blockPresent ||
-    !inspected.hasReservedSlotRules ||
-    inspected.blockDigest !== expectedBlockDigest;
+  },
+);
 
-  if (inspected.verification?.status === "ineffective") {
-    const obstruction = inspected.verification.obstruction;
-    if (!needsExcludeWrite || obstruction === "tracked" || obstruction === "negated") {
-      return { ok: false, reason: "git-exclude-ineffective" };
-    }
-  }
-  return {
-    ok: true,
-    gitPlan: {
-      kind: "owned",
-      environmentId: input.environmentId,
-      initialBlockPresent: inspected.blockPresent,
-      initialBlockDigest: inspected.blockDigest as LibraryContentDigest | null,
-      expectedBlockDigest,
-      managedLinkLeaves: [...inspected.managedLeaves],
-    },
-    needsExcludeWrite,
-  };
-});
-
-export const verifyGitStateForSeal = Effect.fn("skillCopySteps.verifyGitStateForSeal")(function* (
+export const verifyGitStateForSeal = Effect.fn("skillCopy.verifyGitStateForSeal")(function* (
   deps: Pick<CopyStepDependencies, "excludes">,
   input: {
     readonly proved: ProvedTarget;
