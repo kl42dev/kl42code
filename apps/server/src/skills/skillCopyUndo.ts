@@ -44,6 +44,7 @@ import {
 } from "./skillCopy.ts";
 import {
   COPY_REFUSAL_GUIDANCE,
+  classifyCopyTree,
   copyObservationLimitRefusal,
   decideCopyUndoPlan,
   isCopySummaryOverArchiveCap,
@@ -621,8 +622,21 @@ const proveAppliedAfterImageForPresentUndo = Effect.fn(
     observed.kind !== "tree-summary" ||
     !sameIdentity(observed.identity, expectedIdentity) ||
     observed.digest !== publishReceipt.contentModeDigest ||
-    observed.descriptorDigest !== publishReceipt.descriptorDigest ||
-    (requireRawMatchesInstalled && observed.rawFingerprint !== placement.installedFingerprint)
+    observed.descriptorDigest !== publishReceipt.descriptorDigest
+  ) {
+    return { ok: false, reason: "changed", guidance: COPY_REFUSAL_GUIDANCE.changed };
+  }
+
+  const classification = classifyCopyTree({
+    ownership: "owned",
+    disk: {
+      kind: "owned-directory",
+      rawFingerprintMatchesInstalled: observed.rawFingerprint === placement.installedFingerprint,
+    },
+  });
+  if (
+    (classification !== "unchanged" && classification !== "edited") ||
+    (requireRawMatchesInstalled && classification !== "unchanged")
   ) {
     return { ok: false, reason: "changed", guidance: COPY_REFUSAL_GUIDANCE.changed };
   }
@@ -650,8 +664,7 @@ const proveAppliedAfterImageForPresentUndo = Effect.fn(
     digest: observed.digest,
     descriptorDigest: observed.descriptorDigest,
     rawFingerprint: observed.rawFingerprint,
-    classification:
-      observed.rawFingerprint === placement.installedFingerprint ? "unchanged" : "edited",
+    classification,
   };
 
   return {
@@ -689,126 +702,127 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
   const { sourceOp, sourcePlan, decision, sourceArchiveLocator, expectedArchiveDescriptorDigest } =
     loaded.source;
 
-  if (decision.placementEffect === "delete") {
-    if (sourcePlan.mode !== "install-copy" && sourcePlan.mode !== "undo-remove-copy") {
-      return {
-        status: "refused",
-        reason: "undo-unavailable",
-        guidance: COPY_REFUSAL_GUIDANCE["undo-unavailable"],
-      };
-    }
-    const afterImage = yield* proveAppliedAfterImageForPresentUndo(deps, {
-      session: input.session,
-      sourceOp,
-      sourcePlan,
-    });
-    if (!afterImage.ok) {
-      return {
-        status: "refused",
-        reason: afterImage.reason,
-        ...(afterImage.guidance === undefined ? {} : { guidance: afterImage.guidance }),
-      };
-    }
+  if (decision.capturesOwnPreimage) {
+    if (decision.placementEffect === "delete") {
+      if (sourcePlan.mode !== "install-copy" && sourcePlan.mode !== "undo-remove-copy") {
+        return {
+          status: "refused",
+          reason: "undo-unavailable",
+          guidance: COPY_REFUSAL_GUIDANCE["undo-unavailable"],
+        };
+      }
+      const afterImage = yield* proveAppliedAfterImageForPresentUndo(deps, {
+        session: input.session,
+        sourceOp,
+        sourcePlan,
+      });
+      if (!afterImage.ok) {
+        return {
+          status: "refused",
+          reason: afterImage.reason,
+          ...(afterImage.guidance === undefined ? {} : { guidance: afterImage.guidance }),
+        };
+      }
 
-    const deleteDraftCheck = yield* Effect.result(
-      deps.placementStore.validateCopyPlacementDeleteDraft({
-        placementId: afterImage.placementId,
-        expectedRowVersion: afterImage.beforePlacement.rowVersion,
-        realizationCheckoutKey: afterImage.beforePlacement.realizationCheckoutKey,
-        expectedOwnedRootId: afterImage.beforePlacement.ownedRootId,
-        expectedEntryIdentity: parseSkillIdentity(afterImage.beforeTree.identity),
-      }),
-    );
-    if (Result.isFailure(deleteDraftCheck)) {
-      return {
-        status: "refused",
-        reason: deleteDraftCheck.failure.reason === "limit" ? "limit" : "invalid-input",
-      };
-    }
+      const deleteDraftCheck = yield* Effect.result(
+        deps.placementStore.validateCopyPlacementDeleteDraft({
+          placementId: afterImage.placementId,
+          expectedRowVersion: afterImage.beforePlacement.rowVersion,
+          realizationCheckoutKey: afterImage.beforePlacement.realizationCheckoutKey,
+          expectedOwnedRootId: afterImage.beforePlacement.ownedRootId,
+          expectedEntryIdentity: parseSkillIdentity(afterImage.beforeTree.identity),
+        }),
+      );
+      if (Result.isFailure(deleteDraftCheck)) {
+        return {
+          status: "refused",
+          reason: deleteDraftCheck.failure.reason === "limit" ? "limit" : "invalid-input",
+        };
+      }
 
-    const gitPreflight = yield* planOwnedGitExcludesForPreview(deps, {
-      proved: afterImage.proved,
-      environmentId: input.environmentId,
-      verifyPaths: [PREVIEW_SAMPLE_QUARANTINE_SLOT],
-    });
-    if (!gitPreflight.ok) {
-      return { status: "refused", reason: gitPreflight.reason };
-    }
-    const { gitPlan, needsExcludeWrite } = gitPreflight;
-    const steps: ReadonlyArray<CopyRemoveStepKind> = needsExcludeWrite
-      ? ["ensure-git-exclude", ...decision.treeSteps]
-      : [...decision.treeSteps];
-
-    const preconditionDigest = copyUndoPreconditionDigest({
-      mode: decision.undoMode,
-      undoOfOpId: sourceOp.opId,
-      placementId: afterImage.placementId,
-      witness: afterImage.witness,
-      targetIdentity: afterImage.proved.targetIdentity,
-      leaf: sourcePlan.leaf,
-      beforePlacement: afterImage.beforePlacement,
-      beforeTree: afterImage.beforeTree,
-      git: gitPlan,
-      steps,
-    });
-
-    const metadata: CopyUndoReviewMetadata = {
-      copyReviewVersion: 1,
-      mode: decision.undoMode,
-      undoOfOpId: sourceOp.opId,
-      placementId: afterImage.placementId,
-      witness: afterImage.witness,
-      leaf: sourcePlan.leaf,
-      beforePlacement: afterImage.beforePlacement,
-      beforeTree: afterImage.beforeTree,
-      git: gitPlan,
-      steps,
-      preconditionDigest,
-    };
-
-    const issued = yield* Effect.result(
-      deps.reviews.issue({
+      const gitPreflight = yield* planOwnedGitExcludesForPreview(deps, {
+        proved: afterImage.proved,
         environmentId: input.environmentId,
-        sessionId: input.session.sessionId,
-        authority: input.session.authority,
-        scopes: input.session.scopes,
-        operationClass: "filesystem",
-        action: decision.undoMode,
-        evidence: {
-          targetIdentity: afterImage.proved.targetIdentity,
-          version: preconditionDigest,
-          metadata,
-        },
-      }),
-    );
-    if (Result.isFailure(issued)) {
-      return { status: "refused", reason: issued.failure.reason };
+        verifyPaths: [PREVIEW_SAMPLE_QUARANTINE_SLOT],
+      });
+      if (!gitPreflight.ok) {
+        return { status: "refused", reason: gitPreflight.reason };
+      }
+      const { gitPlan, needsExcludeWrite } = gitPreflight;
+      const steps: ReadonlyArray<CopyRemoveStepKind> = needsExcludeWrite
+        ? ["ensure-git-exclude", ...decision.treeSteps]
+        : [...decision.treeSteps];
+
+      const preconditionDigest = copyUndoPreconditionDigest({
+        mode: decision.undoMode,
+        undoOfOpId: sourceOp.opId,
+        placementId: afterImage.placementId,
+        witness: afterImage.witness,
+        targetIdentity: afterImage.proved.targetIdentity,
+        leaf: sourcePlan.leaf,
+        beforePlacement: afterImage.beforePlacement,
+        beforeTree: afterImage.beforeTree,
+        git: gitPlan,
+        steps,
+      });
+
+      const metadata: CopyUndoReviewMetadata = {
+        copyReviewVersion: 1,
+        mode: decision.undoMode,
+        undoOfOpId: sourceOp.opId,
+        placementId: afterImage.placementId,
+        witness: afterImage.witness,
+        leaf: sourcePlan.leaf,
+        beforePlacement: afterImage.beforePlacement,
+        beforeTree: afterImage.beforeTree,
+        git: gitPlan,
+        steps,
+        preconditionDigest,
+      };
+
+      const issued = yield* Effect.result(
+        deps.reviews.issue({
+          environmentId: input.environmentId,
+          sessionId: input.session.sessionId,
+          authority: input.session.authority,
+          scopes: input.session.scopes,
+          operationClass: "filesystem",
+          action: decision.undoMode,
+          evidence: {
+            targetIdentity: afterImage.proved.targetIdentity,
+            version: preconditionDigest,
+            metadata,
+          },
+        }),
+      );
+      if (Result.isFailure(issued)) {
+        return { status: "refused", reason: issued.failure.reason };
+      }
+
+      return {
+        status: "ready",
+        reviewId: issued.success.reviewId,
+        expiresAt: issued.success.expiresAt,
+        undoOfOpId: sourceOp.opId,
+        undoMode: decision.undoMode,
+        targetIdentity: afterImage.proved.targetIdentity,
+        projectId: afterImage.proved.projectId,
+        checkoutKey: afterImage.proved.checkoutKey,
+        leaf: sourcePlan.leaf,
+        capturesOwnPreimage: decision.capturesOwnPreimage,
+        gitEffect:
+          gitPlan.kind === "none"
+            ? { kind: "none", reason: gitPlan.reason }
+            : {
+                kind: needsExcludeWrite ? "write-exclude-block" : "exclude-block-present",
+                expectedBlockDigest: gitPlan.expectedBlockDigest,
+              },
+        steps,
+        preconditionDigest,
+      };
     }
 
-    return {
-      status: "ready",
-      reviewId: issued.success.reviewId,
-      expiresAt: issued.success.expiresAt,
-      undoOfOpId: sourceOp.opId,
-      undoMode: decision.undoMode,
-      targetIdentity: afterImage.proved.targetIdentity,
-      projectId: afterImage.proved.projectId,
-      checkoutKey: afterImage.proved.checkoutKey,
-      leaf: sourcePlan.leaf,
-      capturesOwnPreimage: decision.capturesOwnPreimage,
-      gitEffect:
-        gitPlan.kind === "none"
-          ? { kind: "none", reason: gitPlan.reason }
-          : {
-              kind: needsExcludeWrite ? "write-exclude-block" : "exclude-block-present",
-              expectedBlockDigest: gitPlan.expectedBlockDigest,
-            },
-      steps,
-      preconditionDigest,
-    };
-  }
-
-  if (decision.placementEffect === "update") {
+    // decision.placementEffect === "update" (capturesOwnPreimage: true)
     if (
       (sourcePlan.mode !== "update-copy" && sourcePlan.mode !== "undo-update-copy") ||
       sourceArchiveLocator === null ||
@@ -946,7 +960,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
     };
   }
 
-  // decision.placementEffect === "insert" (reverses remove-copy or undo-install-copy)
+  // !decision.capturesOwnPreimage -> decision.placementEffect === "insert" (reverses remove-copy or undo-install-copy)
   if (
     (sourcePlan.mode !== "remove-copy" && sourcePlan.mode !== "undo-install-copy") ||
     sourceArchiveLocator === null ||
@@ -1176,99 +1190,80 @@ const sealCopyUndo = Effect.fn("skillCopyUndo.sealCopyUndo")(function* (
     return yield* toCopyExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
   }
 
-  if (decision.placementEffect === "delete" && meta.mode === "undo-install-copy") {
-    const persistedPlan: CopyUndoInstallPersistedPlan = {
-      copyVersion: 1,
-      mode: "undo-install-copy",
-      undoOfOpId: meta.undoOfOpId,
-      placementId: meta.placementId,
-      witness: meta.witness,
-      leaf: meta.leaf,
-      beforePlacement: meta.beforePlacement,
-      beforeTree: meta.beforeTree,
-      git: meta.git,
-      steps: meta.steps,
-    };
-    return yield* sealOwnedCopyQuarantinePlan(deps, {
-      session: input.session,
-      environmentId: input.environmentId,
-      targetIdentity: claimedReview.evidence.targetIdentity,
-      checkLive: input.checkLive,
-      observer,
-      kind: "remove-copy",
-      preconditionDigest: meta.preconditionDigest,
-      witness: meta.witness,
-      leaf: meta.leaf,
-      beforePlacement: meta.beforePlacement,
-      beforeTree: meta.beforeTree,
-      git: meta.git,
-      persistedPlan,
-      overCapReason: "undo-unavailable",
-      related: { opId: meta.undoOfOpId, purpose: "undo" },
-      publish: null,
-      placementWrite: { kind: "delete" },
-    });
-  }
-
-  if (decision.placementEffect === "update" && meta.mode === "undo-update-copy") {
-    if (
-      sourceArchiveLocator === null ||
-      decision.sourceArchiveStepOrdinal !== meta.sourceArchiveStepOrdinal ||
-      sourceArchiveLocator.sha256 !== meta.sourceArchiveSha256 ||
-      sourceArchiveLocator.byteLength !== meta.sourceArchiveByteLength ||
-      expectedArchiveDescriptorDigest !== meta.expectedArchiveDescriptorDigest
-    ) {
-      return yield* toCopyExecutorError(
-        "undo-unavailable",
-        undefined,
-        COPY_REFUSAL_GUIDANCE["undo-unavailable"],
-      );
+  if (decision.capturesOwnPreimage) {
+    if (meta.mode === "undo-remove-copy") {
+      return yield* toCopyExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
     }
+    let kind: "remove-copy" | "update";
+    let persistedPlan: CopyUndoInstallPersistedPlan | CopyUndoUpdatePersistedPlan;
+    let publish: Parameters<typeof sealOwnedCopyQuarantinePlan>[1]["publish"];
+    let placementWrite: Parameters<typeof sealOwnedCopyQuarantinePlan>[1]["placementWrite"];
 
-    const persistedPlan: CopyUndoUpdatePersistedPlan = {
-      copyVersion: 1,
-      mode: "undo-update-copy",
-      undoOfOpId: meta.undoOfOpId,
-      sourceArchiveStepOrdinal: meta.sourceArchiveStepOrdinal,
-      sourceArchiveSha256: meta.sourceArchiveSha256,
-      sourceArchiveByteLength: meta.sourceArchiveByteLength,
-      expectedArchiveDescriptorDigest: meta.expectedArchiveDescriptorDigest,
-      placementId: meta.placementId,
-      witness: meta.witness,
-      leaf: meta.leaf,
-      beforePlacement: meta.beforePlacement,
-      restorePlacement: meta.restorePlacement,
-      afterRowVersion: meta.beforePlacement.rowVersion + 1,
-      beforeTree: meta.beforeTree,
-      git: meta.git,
-      steps: meta.steps,
-    };
-    let publishedSummary: SkillTreeSummary | null = null;
-    return yield* sealOwnedCopyQuarantinePlan(deps, {
-      session: input.session,
-      environmentId: input.environmentId,
-      targetIdentity: claimedReview.evidence.targetIdentity,
-      checkLive: input.checkLive,
-      observer,
-      kind: "update",
-      preconditionDigest: meta.preconditionDigest,
-      witness: meta.witness,
-      leaf: meta.leaf,
-      beforePlacement: meta.beforePlacement,
-      beforeTree: meta.beforeTree,
-      git: meta.git,
-      persistedPlan,
-      overCapReason: "undo-unavailable",
-      related: { opId: meta.undoOfOpId, purpose: "undo" },
-      publish: {
+    if (decision.placementEffect === "delete") {
+      if (meta.mode !== "undo-install-copy") {
+        return yield* toCopyExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+      }
+      kind = "remove-copy";
+      persistedPlan = {
+        copyVersion: 1,
+        mode: "undo-install-copy",
+        undoOfOpId: meta.undoOfOpId,
+        placementId: meta.placementId,
+        witness: meta.witness,
+        leaf: meta.leaf,
+        beforePlacement: meta.beforePlacement,
+        beforeTree: meta.beforeTree,
+        git: meta.git,
+        steps: meta.steps,
+      };
+      publish = null;
+      placementWrite = { kind: "delete" };
+    } else {
+      if (meta.mode !== "undo-update-copy") {
+        return yield* toCopyExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
+      }
+      if (
+        sourceArchiveLocator === null ||
+        decision.sourceArchiveStepOrdinal !== meta.sourceArchiveStepOrdinal ||
+        sourceArchiveLocator.sha256 !== meta.sourceArchiveSha256 ||
+        sourceArchiveLocator.byteLength !== meta.sourceArchiveByteLength ||
+        expectedArchiveDescriptorDigest !== meta.expectedArchiveDescriptorDigest
+      ) {
+        return yield* toCopyExecutorError(
+          "undo-unavailable",
+          undefined,
+          COPY_REFUSAL_GUIDANCE["undo-unavailable"],
+        );
+      }
+      let publishedSummary: SkillTreeSummary | null = null;
+      kind = "update";
+      persistedPlan = {
+        copyVersion: 1,
+        mode: "undo-update-copy",
+        undoOfOpId: meta.undoOfOpId,
+        sourceArchiveStepOrdinal: meta.sourceArchiveStepOrdinal,
+        sourceArchiveSha256: meta.sourceArchiveSha256,
+        sourceArchiveByteLength: meta.sourceArchiveByteLength,
+        expectedArchiveDescriptorDigest: meta.expectedArchiveDescriptorDigest,
+        placementId: meta.placementId,
+        witness: meta.witness,
+        leaf: meta.leaf,
+        beforePlacement: meta.beforePlacement,
+        restorePlacement: meta.restorePlacement,
+        afterRowVersion: meta.beforePlacement.rowVersion + 1,
+        beforeTree: meta.beforeTree,
+        git: meta.git,
+        steps: meta.steps,
+      };
+      publish = {
         kind: "archive",
         archiveLocator: sourceArchiveLocator,
         expectedDescriptorDigest: meta.expectedArchiveDescriptorDigest,
         onPublished: (summary) => {
           publishedSummary = summary;
         },
-      },
-      placementWrite: {
+      };
+      placementWrite = {
         kind: "update",
         packageId: meta.restorePlacement.packageId,
         revisionId: meta.restorePlacement.revisionId,
@@ -1281,11 +1276,31 @@ const sealCopyUndo = Effect.fn("skillCopyUndo.sealCopyUndo")(function* (
                 treeFingerprint: publishedSummary.digest,
                 entryIdentity: publishedSummary.identity,
               },
-      },
+      };
+    }
+
+    return yield* sealOwnedCopyQuarantinePlan(deps, {
+      session: input.session,
+      environmentId: input.environmentId,
+      targetIdentity: claimedReview.evidence.targetIdentity,
+      checkLive: input.checkLive,
+      observer,
+      kind,
+      preconditionDigest: meta.preconditionDigest,
+      witness: meta.witness,
+      leaf: meta.leaf,
+      beforePlacement: meta.beforePlacement,
+      beforeTree: meta.beforeTree,
+      git: meta.git,
+      persistedPlan,
+      overCapReason: "undo-unavailable",
+      related: { opId: meta.undoOfOpId, purpose: "undo" },
+      publish,
+      placementWrite,
     });
   }
 
-  // decision.placementEffect === "insert" && meta.mode === "undo-remove-copy" (no own preimage capture!)
+  // !decision.capturesOwnPreimage -> publish-only inverse (undo-remove-copy; no own preimage capture).
   if (decision.placementEffect !== "insert" || meta.mode !== "undo-remove-copy") {
     return yield* toCopyExecutorError("changed", undefined, COPY_REFUSAL_GUIDANCE.changed);
   }

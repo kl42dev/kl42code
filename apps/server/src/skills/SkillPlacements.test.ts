@@ -54,12 +54,13 @@ import * as Target from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as Executor from "./SkillOperationExecutor.ts";
 import * as Journal from "./SkillOperationJournal.ts";
+import { decodeOperationEnvelope } from "./SkillOperationObservation.ts";
 import * as Reviews from "./SkillOperationReviews.ts";
 import * as Startup from "./SkillOperationStartup.ts";
 import { SkillPlacementId, SkillPlacementStore } from "./SkillPlacementStore.ts";
 import { SkillPlacements } from "./SkillPlacements.ts";
 import { verifyCopyProvenance, type CopyProvenanceFileInput } from "./skillCopyProvenance.ts";
-import { makeCopyStartupObserver } from "./skillCopyRecovery.ts";
+import { decodeCopyPersistedPlan, makeCopyStartupObserver } from "./skillCopyRecovery.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
 
@@ -7967,6 +7968,163 @@ await runSkillMutationWorker({
             );
           }).pipe(Effect.provide(captureInjectLayer));
           NodeFS.rmSync(hugeFile);
+        }),
+      ),
+  );
+
+  it.live(
+    "undoes an Undo Removal that restored a locally edited Copy using classifyCopyTree and decision-driven preimage capture (P3-2 / R-87)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          let placementId!: SkillPlacementId;
+          let undoRemoveOpId!: SkillOperationId;
+          const leafDir = fx.path.join(fx.repo, ".agents", "skills", "UndoEditedChain");
+          const localEditPath = fx.path.join(leafDir, "local-note.txt");
+          const localEditText = "restored-local-edit-p32\n";
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const store = yield* SkillPlacementStore;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const refV1 = yield* fx.importPackage(library, {
+              packageId: "ws-p32-chain",
+              componentId: "p32",
+              skillMd: "---\nname: p32\ndescription: P3-2 chain\n---\nV1\n",
+            });
+            const pInst = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "UndoEditedChain",
+              ref: refV1,
+            });
+            assert.strictEqual(pInst.status, "ready");
+            if (pInst.status !== "ready") return;
+            yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: pInst.reviewId,
+              requestId: SkillOperationRequestId.make("p32-inst"),
+            });
+            placementId = (yield* store.listPlacementsByProject(PROJECT_1))[0]!.placement
+              .placementId;
+
+            // Add a local edit, remove with overwriteEdited, then Undo Removal to restore the edited tree.
+            NodeFS.writeFileSync(localEditPath, localEditText);
+            const pRem = yield* placements.previewCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              overwriteEdited: true,
+            });
+            assert.strictEqual(pRem.status, "ready");
+            if (pRem.status !== "ready") return;
+            assert.strictEqual(pRem.classification, "edited");
+            const removed = yield* placements.applyCopyRemove({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: pRem.reviewId,
+              requestId: SkillOperationRequestId.make("p32-rem"),
+            });
+            assert.strictEqual(removed.operation.status, "applied");
+
+            const pUndoRem = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: removed.operation.opId,
+            });
+            assert.strictEqual(pUndoRem.status, "ready");
+            if (pUndoRem.status !== "ready") return;
+            assert.strictEqual(pUndoRem.undoMode, "undo-remove-copy");
+            assert.strictEqual(pUndoRem.capturesOwnPreimage, false);
+            const undoRemoved = yield* placements.applyCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: pUndoRem.reviewId,
+              requestId: SkillOperationRequestId.make("p32-undo-rem"),
+            });
+            assert.strictEqual(undoRemoved.operation.status, "applied");
+            assert.isNull(undoRemoved.operation.preimageRef);
+            assert.strictEqual(undoRemoved.operation.reservedBytes, 0);
+            assert.strictEqual(NodeFS.readFileSync(localEditPath, "utf8"), localEditText);
+            undoRemoveOpId = undoRemoved.operation.opId;
+          }).pipe(Effect.provide(fx.defaultLayer));
+
+          // Undo the Undo Removal: tree matches publishReceipt but rawFingerprint !== installedFingerprint,
+          // so classifyCopyTree classifies it as "edited", Preview & seal capture its own preimage,
+          // and reversing that Undo restores the edited Copy without own capture.
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const journal = yield* Journal.SkillOperationJournal;
+            const worker = yield* Worker.SkillMutationWorker;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const pUndoOfUndoRem = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: undoRemoveOpId,
+            });
+            assert.strictEqual(pUndoOfUndoRem.status, "ready");
+            if (pUndoOfUndoRem.status !== "ready") return;
+            assert.strictEqual(pUndoOfUndoRem.undoMode, "undo-install-copy");
+            assert.strictEqual(pUndoOfUndoRem.capturesOwnPreimage, true);
+            assert.deepStrictEqual(pUndoOfUndoRem.steps, ["quarantine-copy", "discard-quarantine"]);
+
+            const applied = yield* placements.applyCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: pUndoOfUndoRem.reviewId,
+              requestId: SkillOperationRequestId.make("p32-undo-of-undo-rem"),
+            });
+            assert.strictEqual(applied.operation.status, "applied");
+            assert.isNotNull(applied.operation.preimageRef);
+            assert.isAbove(applied.operation.reservedBytes, 0);
+            assert.isFalse(NodeFS.existsSync(leafDir));
+
+            const envelope = decodeOperationEnvelope(applied.operation.planJson);
+            assert.isTrue(Option.isSome(envelope));
+            if (Option.isSome(envelope)) {
+              const plan = decodeCopyPersistedPlan(envelope.value.plan);
+              assert.isTrue(Option.isSome(plan));
+              if (Option.isSome(plan) && plan.value.mode === "undo-install-copy") {
+                assert.strictEqual(plan.value.beforeTree.classification, "edited");
+              } else {
+                assert.fail("expected undo-install-copy persisted plan");
+              }
+            }
+
+            const located = yield* journal.locateUndo(applied.operation.opId, "filesystem", "undo");
+            const verified = yield* worker.verifyArchive(located.locators[0]!);
+            assert.strictEqual(verified.ok, true);
+
+            // Reverse one more time: restores the edited Copy via publish-only (capturesOwnPreimage: false).
+            const pRestoreAgain = yield* placements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: applied.operation.opId,
+            });
+            assert.strictEqual(pRestoreAgain.status, "ready");
+            if (pRestoreAgain.status !== "ready") return;
+            assert.strictEqual(pRestoreAgain.undoMode, "undo-remove-copy");
+            assert.strictEqual(pRestoreAgain.capturesOwnPreimage, false);
+            const restoredAgain = yield* placements.applyCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: pRestoreAgain.reviewId,
+              requestId: SkillOperationRequestId.make("p32-undo-third"),
+            });
+            assert.strictEqual(restoredAgain.operation.status, "applied");
+            assert.isNull(restoredAgain.operation.preimageRef);
+            assert.strictEqual(restoredAgain.operation.reservedBytes, 0);
+            assert.strictEqual(NodeFS.readFileSync(localEditPath, "utf8"), localEditText);
+          }).pipe(Effect.provide(fx.defaultLayer));
         }),
       ),
   );

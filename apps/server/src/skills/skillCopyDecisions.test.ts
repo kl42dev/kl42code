@@ -526,6 +526,10 @@ describe("skillCopyDecisions", () => {
       assert.strictEqual(decision.kind, "run-undo");
       if (decision.kind === "run-undo") {
         assert.deepStrictEqual(decision, { kind: "run-undo", ...expected });
+        assert.strictEqual(
+          decision.capturesOwnPreimage,
+          decision.treeSteps.some((step) => step === "quarantine-copy"),
+        );
       }
     });
 
