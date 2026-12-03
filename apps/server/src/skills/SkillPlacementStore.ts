@@ -9,7 +9,7 @@ import {
   LibraryRevisionId,
   isPortablePathSegment,
 } from "@t3tools/contracts/library";
-import { SkillOperationId } from "@t3tools/contracts/skillOperations";
+import { SkillOperationId, SkillPlacementId } from "@t3tools/contracts/skillOperations";
 import * as NodeSqlite from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -32,10 +32,7 @@ const OWNED_ROOT_ID_BYTES_LIMIT = 1024;
 const CHECKOUT_KEY_BYTES_LIMIT = 1024;
 const LIST_LIMIT = 4096;
 
-export const SkillPlacementId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u)).pipe(
-  Schema.brand("SkillPlacementId"),
-);
-export type SkillPlacementId = typeof SkillPlacementId.Type;
+export { SkillPlacementId };
 
 export const SkillPlacementStoreErrorReason = Schema.Literals([
   "target-conflict",

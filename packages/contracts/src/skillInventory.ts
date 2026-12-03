@@ -2,7 +2,9 @@ import * as Schema from "effect/Schema";
 
 import { ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES, ActivePromptSkillName } from "./activePrompts.ts";
 import { NonNegativeInt, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { LibraryComponentId, LibraryPackageId, LibraryRevisionId } from "./library.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { SkillPlacementId } from "./skillOperations.ts";
 
 export const SKILL_INVENTORY_ORIGINS = ["provider", "supplemental"] as const;
 export const SKILL_INVENTORY_STATES = ["active"] as const;
@@ -50,6 +52,7 @@ export const SkillInventoryInput = Schema.Struct({
   cursor: Schema.optionalKey(SkillCursor),
   limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 250 }))),
   refresh: Schema.optionalKey(Schema.Boolean),
+  includePlacements: Schema.optionalKey(Schema.Boolean),
 });
 export type SkillInventoryInput = typeof SkillInventoryInput.Type;
 export const SkillInventoryAlias = Schema.Struct({ aliasId: SkillRowId, rootId: SkillRowId });
@@ -72,6 +75,35 @@ export const SkillInventoryObservation = Schema.Struct({
   foreignRank: Schema.optionalKey(NonNegativeInt),
 });
 export type SkillInventoryObservation = typeof SkillInventoryObservation.Type;
+export const SkillInventoryPlacementSummary = Schema.Struct({
+  placementId: SkillPlacementId,
+  mode: Schema.Literals(["copy", "link"]),
+  intent: Schema.Literals(["active", "unlinked"]),
+  observation: Schema.Literals(["present", "missing", "conflict", "unverified"]),
+  desiredRevisionId: LibraryRevisionId,
+  realizedRevisionId: Schema.NullOr(LibraryRevisionId),
+});
+export type SkillInventoryPlacementSummary = typeof SkillInventoryPlacementSummary.Type;
+
+const SpaceHint = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(256),
+  Schema.makeFilter(
+    (value) =>
+      value.trim() === value &&
+      !/\p{Cc}/u.test(value) &&
+      new TextEncoder().encode(value).byteLength <= 256,
+  ),
+);
+export const SkillInventoryCopyLineage = Schema.Struct({
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  componentId: LibraryComponentId,
+  status: Schema.Literals(["hint", "changed"]),
+  spaceHint: Schema.optionalKey(SpaceHint),
+});
+export type SkillInventoryCopyLineage = typeof SkillInventoryCopyLineage.Type;
+
 export const SkillInventoryRow = Schema.Struct({
   copyId: SkillRowId,
   identityMode: Schema.Literals(["canonical", "lexical"]),
@@ -86,6 +118,8 @@ export const SkillInventoryRow = Schema.Struct({
   aliasesTruncated: Schema.Boolean,
   observations: Schema.Array(SkillInventoryObservation).check(Schema.isMaxLength(8)),
   observationsTruncated: Schema.Boolean,
+  placement: Schema.optionalKey(SkillInventoryPlacementSummary),
+  copyLineage: Schema.optionalKey(SkillInventoryCopyLineage),
 });
 export type SkillInventoryRow = typeof SkillInventoryRow.Type;
 export const SkillInventoryInstanceStatus = Schema.Struct({
@@ -102,6 +136,10 @@ export const SkillInventoryPage = Schema.Struct({
   instancesTruncated: Schema.Boolean,
   rows: Schema.Array(SkillInventoryRow).check(Schema.isMaxLength(250)),
   nextCursor: Schema.NullOr(SkillCursor),
+  placements: Schema.optionalKey(
+    Schema.Array(SkillInventoryPlacementSummary).check(Schema.isMaxLength(64)),
+  ),
+  placementsTruncated: Schema.optionalKey(Schema.Boolean),
 });
 export type SkillInventoryPage = typeof SkillInventoryPage.Type;
 export class SkillInventoryError extends Schema.TaggedError<SkillInventoryError>()(

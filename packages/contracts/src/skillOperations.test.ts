@@ -6,6 +6,7 @@ import {
   SkillOperationRequestId,
   SkillOperationReviewId,
   SkillOperationTargetOutcome,
+  SkillPlacementId,
   skillOperationClass,
   type SkillOperationClass,
   type SkillOperationKind,
@@ -33,7 +34,7 @@ it("assigns every reviewed operation to its write-scope class", () => {
 });
 
 it("bounds opaque IDs, request keys and target outcomes", () => {
-  for (const schema of [SkillOperationId, SkillOperationReviewId]) {
+  for (const schema of [SkillOperationId, SkillOperationReviewId, SkillPlacementId]) {
     const valid = Schema.is(schema);
     assert.isTrue(valid("a1".repeat(16)));
     assert.isFalse(valid("a".repeat(31)));

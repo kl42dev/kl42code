@@ -46,6 +46,89 @@ describe("Skills inventory wire format", () => {
     );
   });
 
+  it("round-trips optional placement data and keeps the S1 request and page compatible", () => {
+    const { includePlacements: _includePlacements, ...inputFields } = SkillInventoryInput.fields;
+    const {
+      placement: _placement,
+      copyLineage: _copyLineage,
+      ...rowFields
+    } = SkillInventoryRow.fields;
+    const {
+      placements: _placements,
+      placementsTruncated: _placementsTruncated,
+      ...pageFields
+    } = SkillInventoryPage.fields;
+    const decodeOldInput = Schema.decodeUnknownSync(Schema.Struct(inputFields));
+    const decodeOldPage = Schema.decodeUnknownSync(
+      Schema.Struct({ ...pageFields, rows: Schema.Array(Schema.Struct(rowFields)) }),
+    );
+    const decodeInput = Schema.decodeUnknownSync(SkillInventoryInput);
+    const decodePage = Schema.decodeUnknownSync(SkillInventoryPage);
+    const encodeInput = Schema.encodeSync(SkillInventoryInput);
+    const encodePage = Schema.encodeSync(SkillInventoryPage);
+    const enrichedInput = { ...inventory.first, includePlacements: true };
+    expect(encodeInput(decodeInput(enrichedInput))).toEqual(enrichedInput);
+    expect(decodeOldInput(enrichedInput)).toEqual(inventory.first);
+    expect(decodeInput(decodeOldInput(enrichedInput))).toEqual(inventory.first);
+    expect(() => decodeInput({ ...enrichedInput, includePlacements: "true" })).toThrow();
+
+    const revisionId = `sha256:${"c".repeat(64)}`;
+    const summary = {
+      placementId: "1".repeat(32),
+      mode: "copy",
+      intent: "active",
+      observation: "unverified",
+      desiredRevisionId: revisionId,
+      realizedRevisionId: revisionId,
+    };
+    const lineage = {
+      packageId: "tools",
+      revisionId,
+      componentId: "review",
+      status: "hint",
+      spaceHint: "team:core",
+    };
+    const nonRowPlacements = [
+      {
+        ...summary,
+        placementId: "2".repeat(32),
+        mode: "link",
+        observation: "missing",
+        realizedRevisionId: null,
+      },
+      {
+        ...summary,
+        placementId: "3".repeat(32),
+        mode: "link",
+        intent: "unlinked",
+        observation: "conflict",
+      },
+    ];
+    const enrichedPage = {
+      ...inventory.page,
+      rows: [{ ...inventory.page.rows[0], placement: summary, copyLineage: lineage }],
+      placements: nonRowPlacements,
+      placementsTruncated: false,
+    };
+    expect(encodePage(decodePage(enrichedPage))).toEqual(enrichedPage);
+    expect(decodeOldPage(enrichedPage)).toEqual(inventory.page);
+    expect(decodePage(decodeOldPage(enrichedPage))).toEqual(inventory.page);
+    expect(() =>
+      decodePage({
+        ...enrichedPage,
+        placements: Array.from({ length: 65 }, () => ({ ...summary })),
+      }),
+    ).toThrow();
+    for (const invalidRow of [
+      { ...enrichedPage.rows[0], placement: { ...summary, placementId: "bad" } },
+      { ...enrichedPage.rows[0], placement: { ...summary, observation: "found" } },
+      { ...enrichedPage.rows[0], copyLineage: { ...lineage, packageId: "../private" } },
+      { ...enrichedPage.rows[0], copyLineage: { ...lineage, spaceHint: "é".repeat(129) } },
+    ]) {
+      expect(() => decodePage({ ...enrichedPage, rows: [invalidRow] })).toThrow();
+    }
+  });
+
   it("keeps the canonical tags shared by consumers and accepts future tags", () => {
     expect(SKILL_INVENTORY_ORIGINS).toEqual(["provider", "supplemental"]);
     expect(SKILL_INVENTORY_STATES).toEqual(["active"]);
