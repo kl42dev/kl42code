@@ -1619,7 +1619,13 @@ export class Launcher {
       probe(pending.targetVersion, liveDatabase),
       probe(pending.fromVersion, fallbackDatabase),
     ]);
-    const layouts = [candidate.store, fallback.store];
+    const unprovedFallback =
+      snapshot.status === "unproved" &&
+      snapshot.legacy !== undefined &&
+      (fallback.status === "blocked" || snapshot.interrupted)
+        ? await probe(pending.fromVersion, databaseBackupFile(snapshot.legacy.directory))
+        : undefined;
+    const layouts = [candidate.store, fallback.store, unprovedFallback?.store];
     const transition = layouts.find(
       (store) =>
         store !== undefined && store.layout !== "unproved" && store.layout !== "stable-sealed",
@@ -1630,7 +1636,10 @@ export class Launcher {
     const keyId = keys.size === 1 && transition === undefined ? [...keys][0] : undefined;
     const layout = transition?.layout ?? (keyId === undefined ? "unproved" : "stable-sealed");
     const candidateStatus =
-      (phase === "rollback" || phase === "operator-abandon" || snapshot.interrupted) &&
+      (phase === "rollback" ||
+        phase === "operator-abandon" ||
+        snapshot.interrupted ||
+        snapshot.status === "unproved") &&
       candidate.store?.layout === "stable-sealed"
         ? "ready"
         : candidate.status;
@@ -1640,6 +1649,7 @@ export class Launcher {
       keyId,
       layout,
       candidateStatus,
+      unprovedFallback,
     } as const;
   }
 
@@ -1730,7 +1740,10 @@ export class Launcher {
               ? "unproved"
               : observation.layout,
           candidate: observation.candidateStatus,
-          fallback: observation.fallback.status,
+          fallback:
+            observation.unprovedFallback?.status === "ready"
+              ? "ready"
+              : observation.fallback.status,
         });
       if (before !== undefined) {
         const gate = layoutGate(before);
@@ -1830,7 +1843,7 @@ export class Launcher {
         let candidate: RuntimeProof = { status: "blocked" };
         let unprovedFallback: RuntimeProof | undefined;
         if (proved !== undefined) {
-          ({ candidate, fallback } = proved);
+          ({ candidate, fallback, unprovedFallback } = proved);
         } else if (phase === "accept") {
           fallback = {
             status: "ready",
@@ -2240,17 +2253,35 @@ export class Launcher {
         }
         const assertAdmitted = () => proof.assertAdmitted(imageIdentity);
         assertAdmitted();
-        const snapshot = inspectServiceSnapshot(this.#baseDir, pending, {
+        const target = {
           ...proof.target,
           imageIdentity,
-        });
+        };
+        const snapshot = inspectServiceSnapshot(this.#baseDir, pending, target);
+        const sealed = proof.facts.layout === "stable-sealed";
+        const verified = sealed
+          ? await this.#probeSealedUpdate(pending, target, "post-capture", this.#stopSignal.signal)
+          : undefined;
+        const layout =
+          verified === undefined
+            ? {}
+            : {
+                layout:
+                  verified.keyId === this.#sealedUpdate?.keyId
+                    ? verified.layout
+                    : ("unproved" as const),
+              };
         const facts: PendingUpdateFacts = {
           ...proof.facts,
+          ...layout,
           phase: "post-capture",
           stopped: this.#stopRequested,
           snapshot: snapshot.status,
           interrupted: snapshot.interrupted,
-          candidate: await this.#recheckRuntime(proof.candidate),
+          candidate: await this.#recheckRuntime(verified?.candidate ?? proof.candidate),
+          ...(verified === undefined
+            ? {}
+            : { fallback: await this.#recheckRuntime(verified.fallback) }),
           ...((await this.#serviceStartDiskSpaceBlocker()) === undefined
             ? {}
             : { operationFailure: "waiting-disk-space" }),
@@ -2457,7 +2488,7 @@ export class Launcher {
         if (pathBlocker !== undefined) return blocked(pathBlocker);
         const plan = decide({ layout: readServiceLayout(stateDir) });
         if (plan.action !== "probe") return plan;
-        if (plan.storeVersion === 1) {
+        if (plan.storeVersion === 1 || this.#state.update !== undefined) {
           try {
             await this.#clearFinishedUpdateFences(stateDir);
           } catch (cause) {
@@ -2554,9 +2585,8 @@ export class Launcher {
       if (fence?.launcherBaseDir !== baseDir) continue;
       const touched =
         readServiceLayout(stateDir) !== "legacy" || readServiceLayout(directory) !== "legacy";
-      const clearTerminalFence = touched && source === "operator";
       const fencePath = serviceUpdateFencePath(directory);
-      if (clearTerminalFence && fence.updateId !== this.#state.update?.id) {
+      if (touched && fence.updateId !== this.#state.update?.id) {
         throw new Error(
           `The update fence at ${fencePath} does not match the settled service update.`,
         );
@@ -2569,20 +2599,46 @@ export class Launcher {
             directory,
         );
       if (databasePath === undefined) throw new Error("The update fence has no database.");
+      const target = inspectServiceDatabase(baseDir, databasePath);
+      const probe = () =>
+        this.#probeRuntime(
+          this.#state.activeVersion,
+          target.location.databasePath,
+          stateDir,
+          fence.updateId,
+          2,
+          databasePath,
+        );
+      const ready = touched && source === "startup" ? await probe() : undefined;
+      if (
+        ready !== undefined &&
+        (ready.status !== "ready" || ready.store?.layout !== "stable-sealed")
+      )
+        throw new Error("The current runtime could not prove the live sealed layout.");
       const admission = await admitServiceDatabase(
         baseDir,
-        inspectServiceDatabase(baseDir, databasePath),
+        target,
         "exclusive",
-        clearTerminalFence ? "terminal-fence" : "update",
+        touched ? "terminal-fence" : "update",
       );
       if (!admission.ok) {
         throw new Error(
-          clearTerminalFence
+          touched
             ? `Could not clear the settled update fence at ${fencePath}. Stop T3 Code for this home and verify its layout before retrying.`
             : admission.reason,
         );
       }
       try {
+        if (ready?.store?.layout === "stable-sealed") {
+          const current = await probe();
+          if (
+            current.status !== "ready" ||
+            current.store?.layout !== "stable-sealed" ||
+            current.store.keyId !== ready.store.keyId ||
+            (await this.#recheckRuntime(ready)) !== "ready"
+          )
+            throw new Error("The sealed layout changed while checking the settled fence.");
+        }
         admission.assertHeld();
         await clearServiceUpdateFence(directory, fence);
       } finally {

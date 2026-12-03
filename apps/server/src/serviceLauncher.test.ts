@@ -26,7 +26,7 @@ import { runSecretStoreTransition } from "./auth/SecretStoreMigration.ts";
 import { acquireIsolatedHomeFixture } from "./auth/secretStoreIsolation.testkit.ts";
 import { serviceMaintenanceLines } from "./cli/service.ts";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
-import { publishServiceUpdateFence } from "./cloud/serviceUpdateFence.ts";
+import { publishServiceUpdateFence, serviceUpdateFencePath } from "./cloud/serviceUpdateFence.ts";
 import * as ProcessRunner from "./processRunner.ts";
 
 import {
@@ -52,6 +52,13 @@ import {
   stateDirOwned,
   writeServiceState,
 } from "./serviceLauncher.ts";
+import {
+  captureServiceSnapshot,
+  databaseBackupDir,
+  inspectServiceDatabase,
+  restoreMarkerPath,
+} from "./cloud/serviceUpdateDatabase.ts";
+import { writeDatabaseImageIdentity } from "./cloud/databaseImageIdentity.ts";
 import {
   compareExactServiceVersions,
   decodeServiceState,
@@ -1951,6 +1958,180 @@ if (context.update?.status === "pending") {
         renderBootServiceUnit(unitPlan(root, "1.1.0")),
       );
       expect(unit.reloads).toBe(1);
+    }),
+  );
+
+  it.effect.each([
+    "pending without fence",
+    "fence before capture",
+    "partial capture",
+    "bound snapshot before trial",
+    "trial wrote the database",
+    "restore started",
+    "restore removed the main file",
+    "restore truncated the main file",
+    "restore replaced the main file",
+    "committed selection with terminal fence",
+    "terminal fence with no matching selection",
+  ] as const)("restarts a sealed update at the %s cut", (cut) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const fixture = yield* acquireIsolatedHomeFixture("t3-sealed-service-cut-", {
+        createStateDir: true,
+      });
+      const { baseDir, stateDir } = fixture;
+      const databasePath = path.join(stateDir, "statev2.sqlite");
+      const statePath = path.join(baseDir, "runtime", "service-state.json");
+      const pending = {
+        id: "sealed-accepted",
+        fromVersion: "1.0.0",
+        targetVersion: "1.1.0",
+        dbPath: databasePath,
+        status: "pending",
+      } as const;
+      const terminal =
+        cut === "committed selection with terminal fence" ||
+        cut === "terminal fence with no matching selection";
+      const restoring = cut.startsWith("restore ");
+      const bound =
+        restoring || cut === "bound snapshot before trial" || cut === "trial wrote the database";
+      yield* fs.writeFileString(databasePath, "before trial");
+      if (cut === "restore replaced the main file")
+        yield* fs.writeFileString(databasePath + "-wal", "saved WAL");
+      yield* Effect.promise(async () => {
+        const lease = acquireLayoutLock(stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        try {
+          await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+        } finally {
+          lease.release();
+        }
+        await writeServiceState(statePath, {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: terminal ? pending.targetVersion : pending.fromVersion,
+          ...(cut === "terminal fence with no matching selection"
+            ? {}
+            : {
+                update: terminal
+                  ? {
+                      id: pending.id,
+                      fromVersion: pending.fromVersion,
+                      targetVersion: pending.targetVersion,
+                      status: "committed",
+                    }
+                  : pending,
+              }),
+        });
+        if (bound) {
+          await captureServiceSnapshot({
+            baseDir,
+            pending,
+            target: inspectServiceDatabase(baseDir, databasePath),
+            onlineFiles: undefined,
+            signal: new AbortController().signal,
+            copy: (source, destination) => NodeFSP.copyFile(source, destination),
+            assertAdmitted: () => undefined,
+          });
+        }
+        if (cut !== "pending without fence") {
+          await publishServiceUpdateFence(
+            stateDir,
+            { launcherBaseDir: baseDir, updateId: pending.id },
+            () => undefined,
+          );
+        }
+      });
+      if (cut === "partial capture") {
+        const stage = `${databaseBackupDir(baseDir, pending.id)}.staging`;
+        yield* fs.makeDirectory(stage, { recursive: true });
+        yield* fs.writeFileString(path.join(stage, "database"), "partial snapshot");
+      }
+      if (cut === "trial wrote the database" || cut === "restore started") {
+        yield* fs.writeFileString(databasePath, "trial writes");
+      }
+      if (restoring) {
+        yield* fs.writeFileString(
+          restoreMarkerPath(baseDir, pending.id),
+          "11111111-1111-4111-8111-111111111111\n",
+        );
+        if (cut === "restore removed the main file") yield* fs.remove(databasePath);
+        if (cut === "restore truncated the main file") yield* fs.writeFileString(databasePath, "");
+        if (cut === "restore replaced the main file") {
+          yield* fs.writeFileString(databasePath + ".replacement", "before trial");
+          yield* fs.rename(databasePath + ".replacement", databasePath);
+          yield* Effect.promise(() =>
+            writeDatabaseImageIdentity(databasePath, "11111111-1111-4111-8111-111111111111"),
+          );
+          yield* fs.writeFileString(databasePath + "-wal", "trial WAL");
+        }
+      }
+      for (const version of [pending.fromVersion, pending.targetVersion]) {
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(baseDir, "runtime", "versions", version),
+          `
+const ctx = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (ctx.update?.status === "pending") {
+  process.on("message", (message) => {
+    if (message.type === "committed") process.exit(0);
+  });
+  process.send({ type: "prepared", updateId: ctx.update.id });
+} else process.exit(0);
+`,
+          `if (process.argv.includes("--live-database-path")) {
+  console.log(JSON.stringify({
+    status: "ready",
+    version: ${JSON.stringify(version)},
+    launcherProtocol: ${SERVICE_LAUNCHER_PROTOCOL},
+    store: { layout: "stable-sealed", keyId: "11111111-1111-4111-8111-111111111111" },
+  }));
+  process.exit(0);
+}`,
+          [1, 2],
+        );
+      }
+      const parked = Promise.withResolvers<string>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+            if (String(chunk).includes("Parking without changing the database")) {
+              parked.resolve(String(chunk));
+            }
+            return true;
+          }),
+        ),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      );
+      const launcher = new Launcher(baseDir, undefined, { environment: fixture.childEnv() });
+      const running = launcher.run().catch((cause) => String(cause));
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          await launcher.stop("SIGTERM");
+          await running;
+        }),
+      );
+      const result = yield* Effect.promise(() => Promise.race([parked.promise, running]));
+      const selection = yield* Effect.promise(() => readServiceState(statePath));
+      if (cut === "terminal fence with no matching selection") {
+        expect(result).toContain("service_update_pending");
+        expect(yield* fs.exists(serviceUpdateFencePath(stateDir))).toBe(true);
+        expect(selection.update).toBeUndefined();
+        return;
+      }
+      expect(result).toContain("Active child exited unexpectedly (0)");
+      expect(yield* fs.exists(serviceUpdateFencePath(stateDir))).toBe(false);
+      expect(selection.activeVersion).toBe(restoring ? pending.fromVersion : pending.targetVersion);
+      expect(selection.update?.status).toBe(restoring ? "failed" : "committed");
+      expect(yield* fs.readFileString(databasePath)).toBe(
+        cut === "trial wrote the database" ? "trial writes" : "before trial",
+      );
+      if (cut === "restore replaced the main file")
+        expect(yield* fs.readFileString(databasePath + "-wal")).toBe("saved WAL");
     }),
   );
 

@@ -157,6 +157,8 @@ export function decidePendingServiceUpdate(
   if (facts.phase === "post-capture") {
     if (facts.snapshot !== "matches" || facts.interrupted)
       return { action: "park", reason: "snapshot-unproved" };
+    if (facts.layout === "stable-sealed" && facts.fallback !== "ready")
+      return { action: "park", reason: "sealed-fallback-unproved" };
     return facts.candidate === "ready"
       ? { action: "resume" }
       : { action: "park", reason: "candidate-runtime-changed" };
