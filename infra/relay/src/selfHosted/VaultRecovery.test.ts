@@ -1726,6 +1726,28 @@ Server.prototype.listen = function (options, callback) {
   );
 }
 
+it.effect("allows a ready first provision with no reconciliation receipt", () =>
+  withRecovery(
+    Effect.gen(function* () {
+      const fixture = yield* restore(true);
+      yield* fixture.sql`UPDATE ws_vault_state SET lifecycle = 'ready'`;
+      expect(yield* fixture.receipts).toEqual([]);
+      yield* asQuarantine(
+        VaultRecovery.changeMode({
+          ...recoveryOptions,
+          command: "enable",
+          liveFile: fixture.ringFile,
+          signerFile: undefined,
+        }),
+      );
+      expect(yield* fixture.lifecycle).toEqual([
+        { lifecycle: "ready", authority_mode: "exception" },
+      ]);
+      expect((yield* fixture.vaultActions).at(-1)?.action).toBe("authority_enable");
+    }),
+  ),
+);
+
 it.effect("enables Vault after a keyless recovery exit and first activation", () =>
   withRecovery(
     Effect.gen(function* () {
