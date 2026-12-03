@@ -1125,7 +1125,7 @@ async function admitServiceDatabase(
     }
     const lease =
       purpose === "terminal-fence"
-        ? acquireServiceLayout(statePath, directories, mode, () => undefined, false)
+        ? acquireServiceLayout(statePath, directories, mode, () => undefined)
         : acquireServiceLayout(statePath, directories, mode);
     if (!lease.ok) return refuse(lease.reason);
     releaseLayout = lease.release;

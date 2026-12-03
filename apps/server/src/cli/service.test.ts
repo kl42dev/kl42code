@@ -6,6 +6,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestConsole from "effect/testing/TestConsole";
@@ -13,7 +14,7 @@ import { Command } from "effect/cli";
 import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
-import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
 import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
@@ -140,48 +141,74 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       }),
   );
 
-  it.effect.each(["matching", "different update", "layout in use"] as const)(
-    "abandon-update on a sealed home with a terminal fence (%s)",
-    (scenario) =>
-      Effect.gen(function* () {
-        const fixture = yield* sealedUpdateFixture(
-          "committed",
-          scenario === "different update" ? "another-update" : "fixture-update",
+  it.effect.each([
+    "matching",
+    "missing layout lock",
+    "database alias without layout lock",
+    "different update",
+    "layout in use",
+  ] as const)("abandon-update on a sealed home with a terminal fence (%s)", (scenario) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedUpdateFixture(
+        "committed",
+        scenario === "different update" ? "another-update" : "fixture-update",
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      let fencePath = fixture.fence;
+      let newLock: string | undefined;
+      if (scenario === "missing layout lock") {
+        newLock = secretStoreLockPath(fixture.stateDir);
+        yield* fs.remove(newLock);
+      }
+      if (scenario === "database alias without layout lock") {
+        const target = path.join(fixture.fixtureRoot, "physical-database");
+        const physicalDatabase = path.join(target, "statev2.sqlite");
+        yield* fs.makeDirectory(target);
+        yield* fs.rename(fixture.database, physicalDatabase);
+        yield* fs.symlink(physicalDatabase, fixture.database);
+        fencePath = serviceUpdateFencePath(target);
+        yield* fs.rename(fixture.fence, fencePath);
+        newLock = secretStoreLockPath(target);
+      }
+      const database = yield* fs.readFileString(fixture.database);
+      const selection = yield* fs.readFileString(fixture.selection);
+      const stateFiles = (yield* fs.readDirectory(fixture.stateDir)).toSorted();
+      const fence = yield* fs.readFileString(fencePath);
+      if (scenario === "layout in use") {
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            acquireLayoutLock(fixture.stateDir, { mode: "shared", busyTimeoutMs: 0 }),
+          ),
+          (lease) => Effect.sync(lease.release),
         );
-        const fs = yield* FileSystem.FileSystem;
-        const database = yield* fs.readFileString(fixture.database);
-        const selection = yield* fs.readFileString(fixture.selection);
-        const stateFiles = (yield* fs.readDirectory(fixture.stateDir)).toSorted();
-        const fence = yield* fs.readFileString(fixture.fence);
-        if (scenario === "layout in use") {
-          yield* Effect.acquireRelease(
-            Effect.sync(() =>
-              acquireLayoutLock(fixture.stateDir, { mode: "shared", busyTimeoutMs: 0 }),
-            ),
-            (lease) => Effect.sync(lease.release),
-          );
+      }
+      const result = yield* Command.runWith(serviceCommand, { version: packageJson.version })([
+        "abandon-update",
+        "--base-dir",
+        fixture.baseDir,
+      ]).pipe(Effect.provide(fixture.hostLayer), Effect.result);
+      if (scenario === "matching" || newLock !== undefined) {
+        expect.soft(result._tag).toBe("Success");
+        expect.soft(yield* fs.exists(fencePath)).toBe(false);
+        if (newLock !== undefined) expect.soft(yield* fs.exists(newLock)).toBe(true);
+        expect((yield* fs.readDirectory(fixture.stateDir)).toSorted()).toEqual(
+          stateFiles
+            .filter((file) => file !== ".service-update-pending")
+            .concat(scenario === "missing layout lock" ? ["secret-store.lock"] : [])
+            .toSorted(),
+        );
+      } else {
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") {
+          expect(result.failure.message).toContain(fixture.fence);
+          expect(result.failure.message).not.toContain("secret-store-maintenance");
         }
-        const result = yield* Command.runWith(serviceCommand, { version: packageJson.version })([
-          "abandon-update",
-          "--base-dir",
-          fixture.baseDir,
-        ]).pipe(Effect.provide(fixture.hostLayer), Effect.result);
-        if (scenario === "matching") {
-          expect.soft(result._tag).toBe("Success");
-          expect((yield* fs.readDirectory(fixture.stateDir)).toSorted()).toEqual(
-            stateFiles.filter((file) => file !== ".service-update-pending"),
-          );
-        } else {
-          expect(result._tag).toBe("Failure");
-          if (result._tag === "Failure") {
-            expect(result.failure.message).toContain(fixture.fence);
-            expect(result.failure.message).not.toContain("secret-store-maintenance");
-          }
-          expect(yield* fs.readFileString(fixture.fence)).toBe(fence);
-        }
-        expect(yield* fs.readFileString(fixture.database)).toBe(database);
-        expect(yield* fs.readFileString(fixture.selection)).toBe(selection);
-      }),
+        expect(yield* fs.readFileString(fencePath)).toBe(fence);
+      }
+      expect(yield* fs.readFileString(fixture.database)).toBe(database);
+      expect(yield* fs.readFileString(fixture.selection)).toBe(selection);
+    }),
   );
 
   it.effect.each(["with a fence", "without a fence"] as const)(
