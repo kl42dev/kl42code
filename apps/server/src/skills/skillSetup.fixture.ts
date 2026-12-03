@@ -30,7 +30,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
-import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
 import * as Target from "./SkillMutationTarget.ts";
 import * as Tree from "./SkillMutationTree.ts";
@@ -131,7 +131,7 @@ export type SetupHarnessOptions = {
   readonly workerLaunchUmask027?: boolean;
   readonly platformOverride?: NodeJS.Platform;
   readonly initGit?: boolean;
-  readonly inspectGit?: (input: VcsProcess.VcsProcessInput) => void;
+  readonly inspectGit?: (input: GitProcess.GitProcessRunInput) => void;
   readonly wrapWorker?: (
     base: Worker.SkillMutationWorker["Service"],
   ) => Worker.SkillMutationWorker["Service"];
@@ -174,18 +174,19 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
 
   const vcsLayer =
     options.inspectGit === undefined
-      ? VcsProcess.layer
+      ? GitProcess.layerDefault
       : Layer.effect(
-          VcsProcess.VcsProcess,
-          Effect.map(VcsProcess.VcsProcess, (vcs) =>
-            VcsProcess.VcsProcess.of({
+          GitProcess.GitProcess,
+          Effect.map(GitProcess.GitProcess, (gitProcess) =>
+            GitProcess.GitProcess.of({
+              ...gitProcess,
               run: Effect.fn("skillSetup.fixture.inspectGit")(function* (input) {
                 options.inspectGit?.(input);
-                return yield* vcs.run(input);
+                return yield* gitProcess.run(input);
               }),
             }),
           ),
-        ).pipe(Layer.provide(VcsProcess.layer));
+        ).pipe(Layer.provide(GitProcess.layerDefault));
 
   const workerEvents: Array<Worker.SkillMutationWorkerEvent> = [];
   const executable = yield* HostProcess.ExecutablePath;

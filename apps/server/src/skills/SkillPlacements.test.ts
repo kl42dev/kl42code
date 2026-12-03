@@ -45,7 +45,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as SkillInventory from "../provider/SkillInventory.ts";
-import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import * as Excludes from "./GitSkillExcludes.ts";
@@ -335,7 +335,7 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
           ServerConfig.layerTest(repo, layerOptions?.baseDirOverride ?? baseDir),
           Layer.succeed(HostProcess.HomeDirectory, home),
           Layer.succeed(HostProcess.Environment, { HOME: home }),
-          VcsProcess.layer,
+          GitProcess.layerDefault,
           projectStoreLayer,
           projectionStoreLayer,
           taskFolderStoreLayer,
@@ -400,7 +400,7 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
           ServerConfig.layerTest(repo, baseDir),
           Layer.succeed(HostProcess.HomeDirectory, home),
           Layer.succeed(HostProcess.Environment, { HOME: home }),
-          VcsProcess.layer,
+          GitProcess.layerDefault,
           projectStoreLayer,
           projectionStoreLayer,
           taskFolderStoreLayer,

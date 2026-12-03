@@ -16,7 +16,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
-import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import * as Excludes from "./GitSkillExcludes.ts";
 import {
   SKILL_EXCLUDE_MAX_BYTES,
@@ -158,24 +158,27 @@ const repoFixture = Effect.fn("GitSkillExcludes.testFixture")(function* () {
 
 const baseLayer = Layer.mergeAll(
   NodeServices.layer,
-  VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+  GitProcess.layerDefault.pipe(Layer.provide(NodeServices.layer)),
 );
 
 const serviceLayer = Excludes.layer.pipe(Layer.provideMerge(baseLayer));
 
 const withVcsSpy = (
   spy: (
-    input: VcsProcess.VcsProcessInput,
-    run: (input: VcsProcess.VcsProcessInput) => ReturnType<VcsProcess.VcsProcess["Service"]["run"]>,
-  ) => ReturnType<VcsProcess.VcsProcess["Service"]["run"]>,
+    input: GitProcess.GitProcessRunInput,
+    run: (
+      input: GitProcess.GitProcessRunInput,
+    ) => ReturnType<GitProcess.GitProcess["Service"]["run"]>,
+  ) => ReturnType<GitProcess.GitProcess["Service"]["run"]>,
 ) =>
   Excludes.layer.pipe(
     Layer.provide(
       Layer.effect(
-        VcsProcess.VcsProcess,
+        GitProcess.GitProcess,
         Effect.gen(function* () {
-          const inner = yield* VcsProcess.VcsProcess;
-          return VcsProcess.VcsProcess.of({
+          const inner = yield* GitProcess.GitProcess;
+          return GitProcess.GitProcess.of({
+            ...inner,
             run: (input) => spy(input, inner.run),
           });
         }),
@@ -1383,7 +1386,7 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         Effect.fail(
           new VcsProcessOutputLimitError({
             operation: input.operation,
-            command: input.command,
+            command: "git",
             cwd: input.cwd,
             argumentCount: input.args.length,
             stream: "stdout",

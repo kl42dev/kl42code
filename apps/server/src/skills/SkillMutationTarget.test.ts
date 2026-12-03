@@ -27,7 +27,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
-import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
 import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import * as Journal from "./SkillOperationJournal.ts";
@@ -85,7 +85,7 @@ function overrideProcessEnv(overrides: Record<string, string>): () => void {
   };
 }
 
-const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessInput) => void) {
+const fixture = Effect.fn(function* (inspectGit?: (input: GitProcess.GitProcessRunInput) => void) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-b2-" }));
@@ -145,16 +145,17 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
         Effect.sync(() => (cwd.startsWith(rows.task?.root ?? "\0") ? rows.task : null)),
     }),
     inspectGit === undefined
-      ? VcsProcess.layer
+      ? GitProcess.layerDefault
       : Layer.effect(
-          VcsProcess.VcsProcess,
-          Effect.map(VcsProcess.VcsProcess, (vcs) =>
-            VcsProcess.VcsProcess.of({
+          GitProcess.GitProcess,
+          Effect.map(GitProcess.GitProcess, (gitProcess) =>
+            GitProcess.GitProcess.of({
+              ...gitProcess,
               run: (input) =>
-                Effect.sync(() => inspectGit(input)).pipe(Effect.andThen(vcs.run(input))),
+                Effect.sync(() => inspectGit(input)).pipe(Effect.andThen(gitProcess.run(input))),
             }),
           ),
-        ).pipe(Layer.provide(VcsProcess.layer)),
+        ).pipe(Layer.provide(GitProcess.layerDefault)),
   );
   const use = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(Effect.provide(Target.layer.pipe(Layer.provideMerge(deps))));
@@ -835,7 +836,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
     "plain project objects link",
   ] as const)("proves the registered root with %s", (layout) =>
     Effect.gen(function* () {
-      const reads: VcsProcess.VcsProcessInput[] = [];
+      const reads: GitProcess.GitProcessRunInput[] = [];
       const fx = yield* fixture((request) => reads.push(request));
       const parent = fx.path.join(fx.home, "vendor");
       const project = fx.path.join(parent, "app");
@@ -1102,7 +1103,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
       assert.isTrue(targetReachable.has("workspace/TaskFolderStore.ts"));
       assert.isTrue(targetReachable.has("orchestration-v2/ProjectStore.ts"));
       assert.isTrue(targetReachable.has("orchestration-v2/ProjectionStore.ts"));
-      assert.isTrue(targetReachable.has("vcs/VcsProcess.ts"));
+      assert.isTrue(targetReachable.has("vcs/GitProcess.ts"));
 
       // Control: the same walker sees the upper modules from SkillMutationSource.
       const sourceReachable = yield* transitiveImports(
@@ -1118,7 +1119,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
     "proveSetup inspects neutral parents, worktree exclusion, subdirectory no-Git, and Claude alias / Git state",
     () =>
       Effect.gen(function* () {
-        const gitCalls: VcsProcess.VcsProcessInput[] = [];
+        const gitCalls: GitProcess.GitProcessRunInput[] = [];
         const fx = yield* fixture((input) => gitCalls.push(input));
         yield* fx.init(fx.repo);
         yield* fx.fs.remove(fx.path.join(fx.repo, ".agents"), { recursive: true });
@@ -1331,7 +1332,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
     "isolates ownership Git reads from global config and includes while scrubbing ambient config and protocols",
     () =>
       Effect.gen(function* () {
-        const gitCalls: VcsProcess.VcsProcessInput[] = [];
+        const gitCalls: GitProcess.GitProcessRunInput[] = [];
         const fx = yield* fixture((input) => gitCalls.push(input));
         yield* fx.init(fx.repo);
         yield* fx.fs.remove(fx.path.join(fx.repo, ".agents"), { recursive: true });
@@ -1445,7 +1446,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
     "classifies mutation-only structural refusals strictly without consulting outer Git index and exposes link-requires-owned-git",
     () =>
       Effect.gen(function* () {
-        const reads: VcsProcess.VcsProcessInput[] = [];
+        const reads: GitProcess.GitProcessRunInput[] = [];
         const fx = yield* fixture((request) => reads.push(request));
         yield* fx.init(fx.repo);
         const wt = yield* fx.worktree("linked-sub");
