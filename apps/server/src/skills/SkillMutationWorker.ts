@@ -339,12 +339,18 @@ const make = Effect.gen(function* () {
   const observeJob = (
     op: "observe" | "observeEntries",
     ...[proof, slot]: Parameters<TreeSvc["observe"]>
-  ): Job =>
-    "rootKind" in proof
-      ? slot
-        ? { op, proof, slot }
-        : { op, proof }
-      : { op, proof, slot: slot as WorkerMain.WorkerRootSlot };
+  ): Job => {
+    if ("rootKind" in proof) {
+      if (op === "observe") {
+        return slot ? { op: "observe", proof, slot } : { op: "observe", proof };
+      }
+      return slot ? { op: "observeEntries", proof, slot } : { op: "observeEntries", proof };
+    }
+    const rootSlot = slot as WorkerMain.WorkerRootSlot;
+    return op === "observe"
+      ? { op: "observe", proof, slot: rootSlot }
+      : { op: "observeEntries", proof, slot: rootSlot };
+  };
 
   return SkillMutationWorker.of({
     prepareCopy: Effect.fn("SkillMutationWorker.prepareCopy")((input) =>

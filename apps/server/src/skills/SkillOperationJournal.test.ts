@@ -3140,7 +3140,10 @@ it.effect.each([
               yield* Fiber.join(interruption);
               const fiberExit = yield* Fiber.await(fiber);
               assert.isTrue(Exit.isFailure(fiberExit) && Cause.hasInterruptsOnly(fiberExit.cause));
-              return yield* Effect.failCause(fiberExit.cause);
+              if (Exit.isFailure(fiberExit)) {
+                return yield* Effect.failCause(fiberExit.cause);
+              }
+              return fiberExit.value;
             }
 
             const res = yield* reserveEffect;
@@ -3168,7 +3171,7 @@ it.effect.each([
       assert.isTrue(injectedSql);
       assert.include(String(runResult), "injected sql rollback");
     } else if (cut === "lost-ack-after-commit") {
-      assert.isTrue(Cause.hasInterruptsOnly(runResult.cause));
+      assert.isTrue(Exit.isFailure(runResult) && Cause.hasInterruptsOnly(runResult.cause));
     } else {
       assert.include(String(runResult), "injected crash");
     }

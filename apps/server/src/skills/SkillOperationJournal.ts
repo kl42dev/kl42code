@@ -603,7 +603,8 @@ const make = Effect.gen(function* () {
         slotState.knownIdentity = Object.freeze({ dev: identity.dev, ino: identity.ino });
         slotState.fileMayRemain = false;
       }),
-      abort: (options) => abortCaptureSlotState(slotState, options),
+      abort: (options?: { readonly fileMayRemain?: boolean }) =>
+        abortCaptureSlotState(slotState, options),
     });
     slotStatesByHandle.set(handle, slotState);
     return handle;
@@ -658,16 +659,18 @@ const make = Effect.gen(function* () {
               ),
             );
             if (occupied) {
-              try {
-                held.library.native.close(held.rootFd);
-              } catch {
-                // Ignore secondary close error.
-              }
-              try {
-                held.library[Symbol.dispose]();
-              } catch {
-                // Ignore secondary dispose error.
-              }
+              yield* Effect.sync(() => {
+                try {
+                  held.library.native.close(held.rootFd);
+                } catch {
+                  // Ignore secondary close error.
+                }
+                try {
+                  held.library[Symbol.dispose]();
+                } catch {
+                  // Ignore secondary dispose error.
+                }
+              });
               return yield* refuse("undo-unavailable");
             }
             const locator: SkillOperationCaptureSlotLocator = Object.freeze({
@@ -845,6 +848,10 @@ const make = Effect.gen(function* () {
         const { held, rootIdentity } = opened.success;
         const native = held.library.native;
         let unlinkedAny = false;
+        const catchSweepError = (cause: unknown): SkillTreeNativeError =>
+          isSkillTreeNativeError(cause)
+            ? cause
+            : new SkillTreeNativeError({ call: "sweep", reason: "io" });
         yield* Effect.forEach(
           slotEntries,
           (entry) =>
@@ -856,10 +863,10 @@ const make = Effect.gen(function* () {
                   unlinkedAny = true;
                 }
               },
-              catch: (cause) => cause,
+              catch: catchSweepError,
             }).pipe(
               Effect.catch((cause) => {
-                if (isSkillTreeNativeError(cause) && cause.reason === "missing") {
+                if (cause.reason === "missing") {
                   return Effect.void;
                 }
                 return Effect.logWarning("Could not reclaim orphaned skill capture slot.");
@@ -876,7 +883,7 @@ const make = Effect.gen(function* () {
                 try: () => {
                   native.sync(held.rootFd);
                 },
-                catch: (cause) => cause,
+                catch: catchSweepError,
               }).pipe(
                 Effect.catch(() =>
                   Effect.logWarning("Could not sync skill undo root after capture slot sweep."),
@@ -1265,11 +1272,13 @@ const make = Effect.gen(function* () {
     if (removeOperationDirectory) {
       yield* removeUndo(opId);
       if (primaryHeld !== null) {
-        try {
-          primaryHeld.library.native.sync(primaryHeld.rootFd);
-        } catch {
-          // Best-effort root sync after rollback cleanup; preserve the primary error.
-        }
+        yield* Effect.sync(() => {
+          try {
+            primaryHeld.library.native.sync(primaryHeld.rootFd);
+          } catch {
+            // Best-effort root sync after rollback cleanup; preserve the primary error.
+          }
+        });
       }
     }
     const movedSet = new Set(movedSlots);
@@ -1305,6 +1314,14 @@ const make = Effect.gen(function* () {
         slotState.status = "aborted";
       }
     };
+
+    type NativeStageCatch =
+      | { readonly kind: "refused"; readonly error: SkillOperationJournalRefused }
+      | { readonly kind: "defect"; readonly defect: unknown };
+    const catchNativeStage = (cause: unknown): NativeStageCatch =>
+      isSkillTreeNativeError(cause)
+        ? { kind: "refused", error: refuse("undo-unavailable", cause) }
+        : { kind: "defect", defect: cause };
 
     // Step 1: Prove every staged file under its held root descriptor before mutating disk.
     const verified = yield* Effect.try({
@@ -1356,19 +1373,19 @@ const make = Effect.gen(function* () {
         }
         return true;
       },
-      catch: (cause) => (isSkillTreeNativeError(cause) ? refuse("undo-unavailable", cause) : cause),
+      catch: catchNativeStage,
     }).pipe(
-      Effect.catch((error) => {
-        if (error instanceof SkillOperationJournalRefused) {
+      Effect.catch((caught) => {
+        if (caught.kind === "refused") {
           for (const slotState of participatingSlots) {
             if (slotState.status === "adopting") {
               slotState.status = "allocated";
             }
           }
-          return Effect.fail(error);
+          return Effect.fail(caught.error);
         }
         releaseHandlesOnCrash();
-        return Effect.die(error);
+        return Effect.die(caught.defect);
       }),
     );
     if (!verified) {
@@ -1424,18 +1441,17 @@ const make = Effect.gen(function* () {
             }
             return "staged" as const;
           },
-          catch: (cause) =>
-            isSkillTreeNativeError(cause) ? refuse("undo-unavailable", cause) : cause,
+          catch: catchNativeStage,
         }).pipe(Effect.result);
 
         if (nativeStageResult._tag === "Failure") {
           closeOpDir();
-          if (nativeStageResult.failure instanceof SkillOperationJournalRefused) {
+          if (nativeStageResult.failure.kind === "refused") {
             yield* settleMovedSlotsAborted(opId, participatingSlots, movedSlots, opDirCreated);
-            return yield* Effect.fail(nativeStageResult.failure);
+            return yield* nativeStageResult.failure.error;
           }
           releaseHandlesOnCrash();
-          return yield* Effect.die(nativeStageResult.failure);
+          return yield* Effect.die(nativeStageResult.failure.defect);
         }
 
         const writeInlineAndSync = Effect.gen(function* () {
@@ -1453,17 +1469,16 @@ const make = Effect.gen(function* () {
               closeOpDir();
               native.sync(primaryHeld.rootFd);
             },
-            catch: (cause) =>
-              isSkillTreeNativeError(cause) ? refuse("undo-unavailable", cause) : cause,
+            catch: catchNativeStage,
           }).pipe(Effect.result);
 
           if (syncDirsResult._tag === "Failure") {
             closeOpDir();
-            if (syncDirsResult.failure instanceof SkillOperationJournalRefused) {
-              return yield* Effect.fail(syncDirsResult.failure);
+            if (syncDirsResult.failure.kind === "refused") {
+              return yield* syncDirsResult.failure.error;
             }
             releaseHandlesOnCrash();
-            return yield* Effect.die(syncDirsResult.failure);
+            return yield* Effect.die(syncDirsResult.failure.defect);
           }
 
           yield* syncUndoAncestors();
@@ -1579,12 +1594,16 @@ const make = Effect.gen(function* () {
       ) {
         return yield* refuse("invalid-plan");
       }
-      if (fileIdentity.dev !== slotState.rootIdentity.dev) {
+      const verifiedIdentity: SkillOperationDirectoryIdentity = {
+        dev: fileIdentity.dev,
+        ino: fileIdentity.ino,
+      };
+      if (verifiedIdentity.dev !== slotState.rootIdentity.dev) {
         return yield* refuse("undo-unavailable");
       }
       if (
         slotState.knownIdentity !== null &&
-        !sameIdentity(slotState.knownIdentity, fileIdentity)
+        !sameIdentity(slotState.knownIdentity, verifiedIdentity)
       ) {
         return yield* refuse("invalid-plan");
       }
@@ -1596,7 +1615,7 @@ const make = Effect.gen(function* () {
         slotState,
         storedSha256,
         byteLength,
-        fileIdentity: { dev: fileIdentity.dev, ino: fileIdentity.ino },
+        fileIdentity: verifiedIdentity,
       });
     }
 

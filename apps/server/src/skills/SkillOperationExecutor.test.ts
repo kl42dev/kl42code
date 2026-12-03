@@ -6910,6 +6910,14 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
 
         // 1. seal allocates a slot, writes a file, then fails -> finalizer removes the file.
         let sealFailPath = "";
+        const mapJournalError = (
+          error: Effect.Error<
+            ReturnType<Journal.SkillOperationJournal["Service"]["allocateCaptureSlot"]>
+          >,
+        ) =>
+          new Executor.SkillOperationExecutorError({
+            reason: error._tag === "SqlError" ? "storage-error" : error.reason,
+          });
         const rev1 = yield* issueReview(h.reviews);
         const failSeal = yield* Effect.flip(
           h.executor.execute({
@@ -6921,7 +6929,9 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
             direction: "forward",
             seal: () =>
               Effect.gen(function* () {
-                const slot = yield* h.journal.allocateCaptureSlot();
+                const slot = yield* h.journal
+                  .allocateCaptureSlot()
+                  .pipe(Effect.mapError(mapJournalError));
                 sealFailPath = `${slot.locator.directory.path}/${slot.locator.fileName}`;
                 NodeFS.writeFileSync(sealFailPath, bytes, { mode: 0o600 });
                 return yield* new Executor.SkillOperationExecutorError({ reason: "changed" });
@@ -6950,7 +6960,7 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
                 const st = NodeFS.lstatSync(invalidPlanPath, { bigint: true });
                 yield* slot.recordCaptured({ dev: st.dev, ino: st.ino });
                 return makeSimplePlan({ steps: [] });
-              }),
+              }).pipe(Effect.mapError(mapJournalError)),
           }),
         );
         assert.strictEqual(failInvalid.reason, "invalid-plan");
@@ -6991,7 +7001,7 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
                   },
                 ],
               });
-            }),
+            }).pipe(Effect.mapError(mapJournalError)),
         });
         assert.strictEqual(adopted.operation.status, "applied");
         const finalFile = `${h.baseDir}/userdata/library/undo/v1/${adopted.operation.opId}/0.bin`;
@@ -7110,7 +7120,15 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
 
           yield* Effect.gen(function* () {
             yield* executor.classifyOnStart();
-            const rev = yield* issueReview(reviews, { operationKind: "update" });
+            const mapJournalError = (
+              error: Effect.Error<
+                ReturnType<Journal.SkillOperationJournal["Service"]["allocateCaptureSlot"]>
+              >,
+            ) =>
+              new Executor.SkillOperationExecutorError({
+                reason: error._tag === "SqlError" ? "storage-error" : error.reason,
+              });
+            const rev = yield* issueReview(reviews, { action: "update" });
             const res = yield* executor.execute({
               session: ordinarySession(),
               environmentId: ENV_ID,
@@ -7169,11 +7187,11 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
                         postimage: "post-1",
                         undo: null,
                         run: () =>
-                          Effect.succeed({ kind: "failed" as const, reason: "step-1-conflict" }),
+                          Effect.succeed({ kind: "conflict" as const, reason: "step-1-conflict" }),
                       },
                     ],
                   });
-                }),
+                }).pipe(Effect.mapError(mapJournalError)),
             });
 
             const expectedStatus = variant === "intact" ? "partial" : "repair-required";
