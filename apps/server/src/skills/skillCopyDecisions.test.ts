@@ -4,6 +4,7 @@ import type { SkillOperationStatus } from "@t3tools/contracts/skillOperations";
 import {
   COPY_REFUSAL_GUIDANCE,
   classifyCopyTree,
+  copyObservationLimitRefusal,
   decideCopyMutationAccess,
   decideCopyUndoPlan,
   isCopySummaryOverArchiveCap,
@@ -14,7 +15,15 @@ import {
   type CopyUndoPlanInput,
   type CopyUndoSourceStepSnapshot,
 } from "./skillCopyDecisions.ts";
-import { SKILL_TREE_ARCHIVE_MAX_BYTES } from "./skillTreeArchive.ts";
+import {
+  SKILL_TREE_ARCHIVE_MAX_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_DEPTH,
+  SKILL_TREE_ARCHIVE_MAX_ENTRIES,
+  SKILL_TREE_ARCHIVE_MAX_FILE_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_FILES,
+  SKILL_TREE_ARCHIVE_MAX_PATH_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_SEGMENT_BYTES,
+} from "./skillTreeArchive.ts";
 
 describe("skillCopyDecisions", () => {
   describe("Decision (a): Copy tree classification and mutation permissions", () => {
@@ -786,6 +795,62 @@ describe("skillCopyDecisions", () => {
       for (const message of Object.values(COPY_REFUSAL_GUIDANCE)) {
         assert.isAbove(message.trim().length, 0);
       }
+    });
+
+    it("renders Copy observation limit guidance from the archive codec constants (P3-1)", () => {
+      const pathRefusal = copyObservationLimitRefusal("path-length");
+      assert.strictEqual(pathRefusal.reason, "limit");
+      assert.include(
+        pathRefusal.guidance,
+        `${String(SKILL_TREE_ARCHIVE_MAX_PATH_BYTES).replace(/\B(?=(\d{3})+(?!\d))/gu, ",")}-byte full relative path`,
+      );
+      assert.include(pathRefusal.guidance, `${SKILL_TREE_ARCHIVE_MAX_SEGMENT_BYTES} bytes`);
+      assert.notInclude(pathRefusal.guidance, "255-byte archive path");
+
+      const segmentRefusal = copyObservationLimitRefusal("segment-length");
+      assert.strictEqual(segmentRefusal.reason, "limit");
+      assert.include(
+        segmentRefusal.guidance,
+        `${SKILL_TREE_ARCHIVE_MAX_SEGMENT_BYTES}-byte segment`,
+      );
+      assert.include(
+        segmentRefusal.guidance,
+        `${String(SKILL_TREE_ARCHIVE_MAX_PATH_BYTES).replace(/\B(?=(\d{3})+(?!\d))/gu, ",")} bytes`,
+      );
+
+      const fileRefusal = copyObservationLimitRefusal("file-bytes");
+      assert.strictEqual(fileRefusal.reason, "preimage-too-large");
+      assert.include(
+        fileRefusal.guidance,
+        `${SKILL_TREE_ARCHIVE_MAX_FILE_BYTES / (1024 * 1024)} MiB`,
+      );
+
+      const archiveRefusal = copyObservationLimitRefusal("archive-bytes");
+      assert.strictEqual(archiveRefusal.reason, "preimage-too-large");
+      assert.include(
+        archiveRefusal.guidance,
+        `${SKILL_TREE_ARCHIVE_MAX_BYTES / (1024 * 1024)} MiB`,
+      );
+
+      const totalRefusal = copyObservationLimitRefusal("total-bytes");
+      assert.strictEqual(totalRefusal.reason, "preimage-too-large");
+      assert.include(totalRefusal.guidance, "32 MiB");
+      assert.include(totalRefusal.guidance, `${SKILL_TREE_ARCHIVE_MAX_BYTES / (1024 * 1024)} MiB`);
+
+      const filesRefusal = copyObservationLimitRefusal("file-count");
+      assert.strictEqual(filesRefusal.reason, "limit");
+      assert.include(filesRefusal.guidance, `${SKILL_TREE_ARCHIVE_MAX_FILES}-file`);
+
+      const entriesRefusal = copyObservationLimitRefusal("entry-count");
+      assert.strictEqual(entriesRefusal.reason, "limit");
+      assert.include(
+        entriesRefusal.guidance,
+        `${String(SKILL_TREE_ARCHIVE_MAX_ENTRIES).replace(/\B(?=(\d{3})+(?!\d))/gu, ",")}-entry`,
+      );
+
+      const depthRefusal = copyObservationLimitRefusal("depth");
+      assert.strictEqual(depthRefusal.reason, "limit");
+      assert.include(depthRefusal.guidance, `${SKILL_TREE_ARCHIVE_MAX_DEPTH}-level`);
     });
   });
 });

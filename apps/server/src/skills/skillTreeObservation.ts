@@ -27,6 +27,7 @@ export const SkillTreeObservationLimitKindSchema = Schema.Literals([
   "entry-count",
   "depth",
   "path-length",
+  "segment-length",
   "archive-bytes",
 ]);
 export type SkillTreeObservationLimitKind = typeof SkillTreeObservationLimitKindSchema.Type;
@@ -255,8 +256,8 @@ function walkSkillTree(
       const validatedPath = validateSkillTreeArchivePath(path, observed.kind);
       if (!validatedPath.ok) {
         throw new SkillTreeObservationError(
-          validatedPath.reason === "limit-exceeded"
-            ? { reason: "limit", limitKind: "path-length" }
+          validatedPath.limitKind !== undefined
+            ? { reason: "limit", limitKind: validatedPath.limitKind }
             : { reason: "unsupported-entry" },
         );
       }

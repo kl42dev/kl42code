@@ -1,11 +1,28 @@
 import type { SkillOperationStatus } from "@t3tools/contracts/skillOperations";
 
+import { SKILL_MATERIALIZATION_LIMITS } from "../library/librarySkillMaterializationPlan.ts";
 import {
   SKILL_TREE_ARCHIVE_HEADER_BYTES,
   SKILL_TREE_ARCHIVE_MAX_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_DEPTH,
+  SKILL_TREE_ARCHIVE_MAX_ENTRIES,
+  SKILL_TREE_ARCHIVE_MAX_FILE_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_FILES,
+  SKILL_TREE_ARCHIVE_MAX_PATH_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_SEGMENT_BYTES,
   SKILL_TREE_ARCHIVE_RECORD_HEADER_BYTES,
 } from "./skillTreeArchive.ts";
 import type { SkillTreeObservationLimitKind } from "./skillTreeObservation.ts";
+
+const MIB_BYTES = 1024 * 1024;
+
+function formatMiB(bytes: number): string {
+  return `${bytes / MIB_BYTES} MiB`;
+}
+
+function formatBoundCount(value: number): string {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/gu, ",");
+}
 
 export type CopyTreeClassification = "unchanged" | "edited" | "replaced" | "absent" | "not-ours";
 
@@ -153,14 +170,12 @@ export const COPY_REFUSAL_GUIDANCE = {
   "target-unavailable":
     "The owned skill Copy directory is no longer present on disk at the recorded checkout path.",
   "placement-unavailable": "This placement is not an active owned Copy in the verified checkout.",
-  "preimage-too-large":
-    "The current skill directory exceeds the 16 MiB Undo archive limit and cannot be safely captured before replacement or removal. Move large files out or update the directory manually.",
+  "preimage-too-large": `The current skill directory exceeds the ${formatMiB(SKILL_TREE_ARCHIVE_MAX_BYTES)} Undo archive limit and cannot be safely captured before replacement or removal. Move large files out or update the directory manually.`,
   "not-reproducible":
     "The current skill directory contains two entries in the same folder whose names collide after case and Unicode folding. Rename one of the colliding entries before updating or removing.",
   "undo-capacity":
     "The journal Undo storage budget or in-flight capture limit is exhausted. Wait for active operations to settle or clear pending repair debt before retrying.",
-  "undo-unavailable":
-    "Saved Undo archive bytes for this operation are missing, invalid, expired, or over the 16 MiB Undo limit.",
+  "undo-unavailable": `Saved Undo archive bytes for this operation are missing, invalid, expired, or over the ${formatMiB(SKILL_TREE_ARCHIVE_MAX_BYTES)} Undo limit.`,
   "already-undone": "This operation has already been undone.",
   "active-inverse-child":
     "An Undo for this operation is already running or awaiting explicit repair.",
@@ -511,43 +526,43 @@ export function copyObservationLimitRefusal(limitKind?: SkillTreeObservationLimi
   if (limitKind === "file-bytes") {
     return {
       reason: "preimage-too-large",
-      guidance:
-        "A file in this skill directory exceeds the 8 MiB per-file limit and cannot be safely captured before replacement or removal. Move large files out or update the directory manually.",
+      guidance: `A file in this skill directory exceeds the ${formatMiB(SKILL_TREE_ARCHIVE_MAX_FILE_BYTES)} per-file limit and cannot be safely captured before replacement or removal. Move large files out or update the directory manually.`,
     };
   }
   if (limitKind === "total-bytes") {
     return {
       reason: "preimage-too-large",
-      guidance:
-        "The current skill directory exceeds the 32 MiB tree byte limit (and 16 MiB Undo archive limit) and cannot be safely captured before replacement or removal. Move large files out or update the directory manually.",
+      guidance: `The current skill directory exceeds the ${formatMiB(SKILL_MATERIALIZATION_LIMITS.maxTotalBytes)} tree byte limit (and ${formatMiB(SKILL_TREE_ARCHIVE_MAX_BYTES)} Undo archive limit) and cannot be safely captured before replacement or removal. Move large files out or update the directory manually.`,
     };
   }
   if (limitKind === "file-count") {
     return {
       reason: "limit",
-      guidance:
-        "The current skill directory exceeds the 512-file limit and cannot be safely captured before replacement or removal. Reduce the number of files or update the directory manually.",
+      guidance: `The current skill directory exceeds the ${formatBoundCount(SKILL_TREE_ARCHIVE_MAX_FILES)}-file limit and cannot be safely captured before replacement or removal. Reduce the number of files or update the directory manually.`,
     };
   }
   if (limitKind === "entry-count") {
     return {
       reason: "limit",
-      guidance:
-        "The current skill directory exceeds the tree entry count limit and cannot be safely captured before replacement or removal. Reduce the number of entries or update the directory manually.",
+      guidance: `The current skill directory exceeds the ${formatBoundCount(SKILL_TREE_ARCHIVE_MAX_ENTRIES)}-entry tree limit and cannot be safely captured before replacement or removal. Reduce the number of entries or update the directory manually.`,
     };
   }
   if (limitKind === "depth") {
     return {
       reason: "limit",
-      guidance:
-        "The current skill directory exceeds the 16-level directory depth limit and cannot be safely captured before replacement or removal. Flatten nested folders or update the directory manually.",
+      guidance: `The current skill directory exceeds the ${formatBoundCount(SKILL_TREE_ARCHIVE_MAX_DEPTH)}-level directory depth limit and cannot be safely captured before replacement or removal. Flatten nested folders or update the directory manually.`,
     };
   }
   if (limitKind === "path-length") {
     return {
       reason: "limit",
-      guidance:
-        "A member path in this skill directory exceeds the 255-byte archive path limit and cannot be safely captured before replacement or removal. Shorten long paths or update the directory manually.",
+      guidance: `A member path in this skill directory exceeds the ${formatBoundCount(SKILL_TREE_ARCHIVE_MAX_PATH_BYTES)}-byte full relative path limit (${formatBoundCount(SKILL_TREE_ARCHIVE_MAX_SEGMENT_BYTES)} bytes per path segment) and cannot be safely captured before replacement or removal. Shorten long paths or update the directory manually.`,
+    };
+  }
+  if (limitKind === "segment-length") {
+    return {
+      reason: "limit",
+      guidance: `A path segment in this skill directory exceeds the ${formatBoundCount(SKILL_TREE_ARCHIVE_MAX_SEGMENT_BYTES)}-byte segment limit (full relative path limit ${formatBoundCount(SKILL_TREE_ARCHIVE_MAX_PATH_BYTES)} bytes) and cannot be safely captured before replacement or removal. Shorten the long file or folder name or update the directory manually.`,
     };
   }
   return {

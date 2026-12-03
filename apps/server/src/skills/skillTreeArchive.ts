@@ -95,6 +95,7 @@ export type SkillTreeArchivePathValidation =
   | {
       readonly ok: false;
       readonly reason: "invalid-path" | "limit-exceeded";
+      readonly limitKind?: "path-length" | "segment-length" | "depth";
       readonly detail: string;
     };
 
@@ -155,6 +156,7 @@ export function validateSkillTreeArchivePath(
     return {
       ok: false,
       reason: "limit-exceeded",
+      limitKind: "path-length",
       detail: `Path exceeds ${SKILL_TREE_ARCHIVE_MAX_PATH_BYTES} UTF-8 bytes.`,
     };
   }
@@ -164,6 +166,7 @@ export function validateSkillTreeArchivePath(
     return {
       ok: false,
       reason: "limit-exceeded",
+      limitKind: "depth",
       detail: `Path depth ${depth} exceeds ${SKILL_TREE_ARCHIVE_MAX_DEPTH}.`,
     };
   }
@@ -186,6 +189,7 @@ export function validateSkillTreeArchivePath(
       return {
         ok: false,
         reason: "invalid-path",
+        limitKind: "segment-length",
         detail: `Path segment exceeds ${SKILL_TREE_ARCHIVE_MAX_SEGMENT_BYTES} UTF-8 bytes.`,
       };
     }
