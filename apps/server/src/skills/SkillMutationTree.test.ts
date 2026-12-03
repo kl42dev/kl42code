@@ -732,6 +732,74 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       }),
   );
 
+  it.effect("observes each Park parent ordinal and refuses linked or nested parents", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture("missing");
+      const proof = parkParentProof(fx);
+      const tree = yield* Tree.SkillMutationTree;
+      const observe = tree.observeParkParent(proof);
+      expect(yield* observe).toEqual([null, null]);
+      NodeFS.mkdirSync(fx.agents);
+      expect(yield* observe).toEqual([fx.directory(fx.agents).identity, null]);
+      const off = fx.path.join(fx.agents, "skills-off");
+      NodeFS.symlinkSync(fx.decoyParent, off);
+      expect((yield* Effect.flip(observe)).reason).toBe("conflict");
+      NodeFS.unlinkSync(off);
+      NodeFS.mkdirSync(off);
+      expect(yield* observe).toEqual([
+        fx.directory(fx.agents).identity,
+        fx.directory(off).identity,
+      ]);
+      NodeFS.mkdirSync(fx.path.join(off, ".git"));
+      expect((yield* Effect.flip(observe)).reason).toBe("conflict");
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect(
+    "observes both Park endpoints, including foreign entries and a missing legacy root",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, expected, endpoints, move, original, parked, originalParent } =
+          yield* parkFixture();
+        const tree = yield* Tree.SkillMutationTree;
+        const observe = tree.observeParkEndpoints(endpoints);
+        expect(yield* observe).toMatchObject({
+          original: { digest: expected.digest },
+          parked: absent,
+        });
+        yield* tree.moveParkTree(move, expected);
+        expect(yield* observe).toMatchObject({
+          original: absent,
+          parked: { digest: expected.digest, identity: expected.identity },
+        });
+        NodeFS.symlinkSync(fx.decoyParent, original);
+        expect((yield* observe).original).toEqual({
+          kind: "link",
+          target: fx.decoyParent,
+          identity: fx.directory(original).identity,
+        });
+        NodeFS.unlinkSync(original);
+        NodeFS.renameSync(originalParent, originalParent + "-moved");
+        expect((yield* Effect.flip(observe)).reason).toBe("conflict");
+        const missing = {
+          ...endpoints,
+          originalParents: [...endpoints.originalParents.slice(0, -1), null],
+        };
+        expect((yield* tree.observeParkEndpoints(missing)).original).toEqual(absent);
+        NodeFS.renameSync(parked, parked + "-moved");
+        NodeFS.writeFileSync(parked, "foreign");
+        expect((yield* tree.observeParkEndpoints(missing)).parked).toEqual({
+          kind: "file",
+          identity: fx.directory(parked).identity,
+        });
+        NodeFS.renameSync(parked, parked + "-saved");
+        NodeFS.mkdirSync(fx.path.join(fx.path.dirname(parked), fx.leaf.toUpperCase()));
+        expect((yield* Effect.flip(tree.observeParkEndpoints(missing))).reason).toBe("conflict");
+      }).pipe(Effect.provide(Tree.layer)),
+  );
+
   it.effect.each(actions)(
     "%s stays with the held directories and ignores a replacement path",
     (action) =>
