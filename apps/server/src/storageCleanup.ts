@@ -23,6 +23,7 @@ import type {
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { resolveWorktreeT3Home } from "@t3tools/shared/devHome";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Layer from "effect/Layer";
@@ -55,12 +56,26 @@ import { MAX_OVERDUE_ARM_MS } from "./orchestration-v2/UsageLimitRecoveryWorker.
 import * as WorktreeBranchSync from "./orchestration-v2/WorktreeBranchSync.ts";
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
+import { SkillMutationWorker } from "./skills/SkillMutationWorker.ts";
+import { SkillOperationExecutor } from "./skills/SkillOperationExecutor.ts";
+import { SkillOperationJournal } from "./skills/SkillOperationJournal.ts";
+import {
+  decideSkillsMaintenanceKeep,
+  SKILLS_MAINTENANCE_KEEP_MESSAGES,
+  type SkillsMaintenanceCheckoutState,
+  type SkillsMaintenanceClaimState,
+  type SkillsMaintenanceDecision,
+  type SkillsMaintenanceSlotState,
+} from "./skills/skillMaintenanceDecisions.ts";
+import { isSupportedWorkerHost } from "./skills/skillMutationWorkerMain.ts";
+import { buildMaintenanceRootKeys } from "./skills/skillOperationClaims.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { isFilesystemRoot, managedWorktreesDirectories } from "./worktreesDirectory.ts";
 import { makeIsT3CreatedWorktree } from "./worktreeOwnership.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
 import { isLinkedWorktree, removeLinkedWorktree } from "./vcs/worktreeRemoval.ts";
+import { resolvePathBounded } from "./workspace/SkillCheckoutTarget.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -336,6 +351,11 @@ const make = Effect.gen(function* () {
   const isT3CreatedWorktree = yield* makeIsT3CreatedWorktree;
   const path = yield* Path.Path;
   const taskFolders = yield* TaskFolders.TaskFolders;
+  const skillExecutor = yield* SkillOperationExecutor;
+  const skillJournal = yield* SkillOperationJournal;
+  const skillWorker = yield* SkillMutationWorker;
+  const hostPlatform = yield* HostProcess.Platform;
+  const hostArchitecture = yield* HostProcess.Architecture;
   const liveTerminals = new Map<string, Map<string, TerminalSummary>>();
   const orphanSizes = new Map<string, number | null>();
   const noteTerminal = (terminal: TerminalSummary) => {
@@ -1113,6 +1133,209 @@ const make = Effect.gen(function* () {
       });
   });
 
+  type MaintenanceDirectoryProof = {
+    readonly path: string;
+    readonly identity: { readonly dev: bigint; readonly ino: bigint };
+  };
+
+  const observeOptionalParentDir = Effect.fnUntraced(function* (
+    dirPath: string,
+    boundaryDev: bigint,
+  ): Effect.fn.Return<
+    | { readonly kind: "directory"; readonly proof: MaintenanceDirectoryProof }
+    | { readonly kind: "skip" }
+    | { readonly kind: "unobservable" },
+    never
+  > {
+    const exit = yield* Effect.exit(fs.lstat(dirPath));
+    if (Exit.isFailure(exit)) {
+      if (Cause.hasInterruptsOnly(exit.cause)) {
+        return yield* Effect.failCause(exit.cause as Cause.Cause<never>);
+      }
+      const failure = Cause.findErrorOption(exit.cause);
+      if (Option.isSome(failure) && failure.value.reason._tag === "NotFound") {
+        return { kind: "skip" };
+      }
+      return { kind: "unobservable" };
+    }
+    const info = exit.value;
+    if (info.type !== "Directory") {
+      // Skills writers reject non-directory or symlinked .agents / .agents/skills, so no swap slot can live here.
+      return { kind: "skip" };
+    }
+    if (info.dev !== boundaryDev || Option.isNone(info.ino)) {
+      return { kind: "unobservable" };
+    }
+    return {
+      kind: "directory",
+      proof: { path: dirPath, identity: { dev: info.dev, ino: info.ino.value } },
+    };
+  });
+
+  const observeMaintenanceSlots = Effect.fnUntraced(function* (
+    boundary: MaintenanceDirectoryProof,
+  ): Effect.fn.Return<SkillsMaintenanceSlotState, never> {
+    if (!isSupportedWorkerHost(hostPlatform, hostArchitecture)) {
+      return "none";
+    }
+    const agents = yield* observeOptionalParentDir(
+      path.join(boundary.path, ".agents"),
+      boundary.identity.dev,
+    );
+    if (agents.kind === "unobservable") return "unobservable";
+    let parents: readonly [MaintenanceDirectoryProof | null, MaintenanceDirectoryProof | null];
+    if (agents.kind === "skip") {
+      parents = [null, null];
+    } else {
+      const skills = yield* observeOptionalParentDir(
+        path.join(agents.proof.path, "skills"),
+        boundary.identity.dev,
+      );
+      if (skills.kind === "unobservable") return "unobservable";
+      parents = skills.kind === "directory" ? [agents.proof, skills.proof] : [agents.proof, null];
+    }
+    const exit = yield* Effect.exit(
+      skillWorker.dispatch({
+        op: "listLeftovers",
+        proof: { boundary, parents },
+      }),
+    );
+    if (Exit.isFailure(exit)) {
+      if (Cause.hasInterruptsOnly(exit.cause)) {
+        return yield* Effect.failCause(exit.cause as Cause.Cause<never>);
+      }
+      return "unobservable";
+    }
+    if (!Array.isArray(exit.value)) {
+      return "unobservable";
+    }
+    return exit.value.length > 0 ? "present" : "none";
+  });
+
+  const evaluateSkillsKeepForCheckout = Effect.fn("StorageCleanup.evaluateSkillsKeepForCheckout")(
+    function* ({
+      checkoutPath,
+      projectId,
+    }: {
+      readonly checkoutPath: string;
+      readonly projectId: ProjectId | null;
+    }): Effect.fn.Return<SkillsMaintenanceDecision, never> {
+      const resolvedExit = yield* Effect.exit(
+        resolvePathBounded(path.resolve(checkoutPath), { allowLink: (_, leaf) => !leaf }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        ),
+      );
+      if (Exit.isFailure(resolvedExit)) {
+        if (Cause.hasInterruptsOnly(resolvedExit.cause)) {
+          return yield* Effect.failCause(resolvedExit.cause);
+        }
+        return decideSkillsMaintenanceKeep({
+          permit: "obtained",
+          checkout: "unobservable",
+          claims: "not-checked",
+          slots: "not-checked",
+        });
+      }
+      const resolved = resolvedExit.value;
+      let checkoutState: SkillsMaintenanceCheckoutState;
+      let canonicalCheckoutPath: string | null = null;
+      let boundary: MaintenanceDirectoryProof | null = null;
+
+      if (resolved.status === "found") {
+        if (
+          resolved.traversedLeafSymlink ||
+          resolved.info.type !== "Directory" ||
+          Option.isNone(resolved.info.ino)
+        ) {
+          checkoutState = "unobservable";
+        } else {
+          checkoutState = "present";
+          canonicalCheckoutPath = resolved.canonicalPath;
+          boundary = {
+            path: resolved.canonicalPath,
+            identity: { dev: resolved.info.dev, ino: resolved.info.ino.value },
+          };
+        }
+      } else if (resolved.status === "not-found") {
+        if (resolved.traversedLeafSymlink) {
+          checkoutState = "unobservable";
+        } else {
+          checkoutState = "gone";
+          canonicalCheckoutPath = resolved.canonicalLocation;
+        }
+      } else {
+        checkoutState = "unobservable";
+      }
+
+      if (checkoutState === "unobservable") {
+        return decideSkillsMaintenanceKeep({
+          permit: "obtained",
+          checkout: "unobservable",
+          claims: "not-checked",
+          slots: "not-checked",
+        });
+      }
+
+      const rootKeys = buildMaintenanceRootKeys({
+        projectId,
+        canonicalCheckoutPath,
+        boundaryIdentity: boundary?.identity ?? null,
+      });
+      let claimsState: SkillsMaintenanceClaimState;
+      if (rootKeys.logicalRootKeys.length === 0 && rootKeys.physicalRootKeys.length === 0) {
+        claimsState = "unobservable";
+      } else {
+        const claimsExit = yield* Effect.exit(skillJournal.findActiveClaimForRoots(rootKeys));
+        if (Exit.isFailure(claimsExit)) {
+          if (Cause.hasInterruptsOnly(claimsExit.cause)) {
+            return yield* Effect.failCause(claimsExit.cause as Cause.Cause<never>);
+          }
+          claimsState = "unobservable";
+        } else if (claimsExit.value === null) {
+          claimsState = "none";
+        } else if (claimsExit.value.status === "repair-required") {
+          claimsState = "repair-required";
+        } else if (claimsExit.value.status === "pending") {
+          claimsState = "pending";
+        } else {
+          claimsState = "unobservable";
+        }
+      }
+
+      if (claimsState !== "none") {
+        return decideSkillsMaintenanceKeep({
+          permit: "obtained",
+          checkout: checkoutState,
+          claims: claimsState,
+          slots: "not-checked",
+        });
+      }
+
+      const slotsState: SkillsMaintenanceSlotState =
+        boundary === null ? "not-checked" : yield* observeMaintenanceSlots(boundary);
+
+      return decideSkillsMaintenanceKeep({
+        permit: "obtained",
+        checkout: checkoutState,
+        claims: claimsState,
+        slots: slotsState,
+      });
+    },
+  );
+
+  const permitRefusalReason = (permit: "busy" | "unavailable"): string => {
+    const decision = decideSkillsMaintenanceKeep({
+      permit,
+      checkout: "present",
+      claims: "not-checked",
+      slots: "not-checked",
+    });
+    return decision.kind === "keep"
+      ? SKILLS_MAINTENANCE_KEEP_MESSAGES[decision.reason]
+      : SKILLS_MAINTENANCE_KEEP_MESSAGES["cannot-establish-safety"];
+  };
+
   const cleanWorktrees = Effect.fn("StorageCleanup.cleanWorktrees")(function* (
     serverSettings: ServerSettings,
     now: number,
@@ -1192,9 +1415,21 @@ const make = Effect.gen(function* () {
       function* (
         checkoutPath: string,
         branch: string | null,
+        projectId: ProjectId | null,
         rules: WorktreeCleanupRules,
         settingsChanged: Effect.Effect<boolean, ServerSettingsError>,
       ) {
+        const skillsDecision = yield* evaluateSkillsKeepForCheckout({
+          checkoutPath,
+          projectId,
+        });
+        if (skillsDecision.kind === "keep") {
+          return {
+            keep: SKILLS_MAINTENANCE_KEEP_MESSAGES[skillsDecision.reason],
+            force: false,
+            bytes: null,
+          };
+        }
         const reason =
           (yield* worktreePathReason(checkoutPath)) ??
           ((yield* branchChanged(checkoutPath, branch)) ? "repository or branch changed" : null) ??
@@ -1575,25 +1810,69 @@ const make = Effect.gen(function* () {
               if (blockedSinceLease !== null) return keep(blockedSinceLease);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
               const checkoutBytes = new Map<string, number | null>();
-              // Each checkout passes the checks a single worktree does, or it stays.
-              const result = yield* taskFolders.remove({
-                root: taskFolder.root,
-                force: false,
-                forget: deleted,
-                inspect: (checkout) =>
-                  inspectCheckout(
-                    checkout.worktreePath,
-                    thread.branch,
-                    settings,
-                    settingsChangedSinceCheck,
-                  ).pipe(
-                    Effect.tap(({ bytes }) =>
-                      Effect.sync(() => checkoutBytes.set(checkout.worktreePath, bytes)),
-                    ),
-                    Effect.provideService(FileSystem.FileSystem, fs),
-                    Effect.provideService(Path.Path, path),
-                  ),
-              });
+              const permitResult = yield* skillExecutor.withMaintenancePermit(
+                Effect.gen(function* () {
+                  // Protect non-Git task-folder paths (removeLinks) and already-gone checkouts
+                  // (pruneWorktrees / store.remove) that TaskFolders.remove does not pass to inspect.
+                  const extraPaths: string[] = [];
+                  if (!taskFolder.projectIsWorktree) {
+                    extraPaths.push(taskFolder.projectPath);
+                  }
+                  const gitCheckouts = [
+                    ...taskFolder.repositories.map((repository) => repository.worktreePath),
+                    ...(taskFolder.projectIsWorktree ? [taskFolder.projectPath] : []),
+                  ];
+                  for (const checkoutPath of gitCheckouts) {
+                    const present = yield* fs
+                      .exists(checkoutPath)
+                      .pipe(Effect.orElseSucceed(() => true));
+                    if (!present) {
+                      extraPaths.push(checkoutPath);
+                    }
+                  }
+                  for (const targetPath of extraPaths) {
+                    const decision = yield* evaluateSkillsKeepForCheckout({
+                      checkoutPath: targetPath,
+                      projectId: thread.projectId,
+                    });
+                    if (decision.kind === "keep") {
+                      return {
+                        removed: [] as string[],
+                        kept: [
+                          {
+                            path: targetPath,
+                            reason: SKILLS_MAINTENANCE_KEEP_MESSAGES[decision.reason],
+                          },
+                        ],
+                      };
+                    }
+                  }
+                  // Each checkout passes the checks a single worktree does, or it stays.
+                  return yield* taskFolders.remove({
+                    root: taskFolder.root,
+                    force: false,
+                    forget: deleted,
+                    inspect: (checkout) =>
+                      inspectCheckout(
+                        checkout.worktreePath,
+                        thread.branch,
+                        thread.projectId,
+                        settings,
+                        settingsChangedSinceCheck,
+                      ).pipe(
+                        Effect.tap(({ bytes }) =>
+                          Effect.sync(() => checkoutBytes.set(checkout.worktreePath, bytes)),
+                        ),
+                        Effect.provideService(FileSystem.FileSystem, fs),
+                        Effect.provideService(Path.Path, path),
+                      ),
+                  });
+                }),
+              );
+              if (permitResult.kind !== "acquired") {
+                return keep(permitRefusalReason(permitResult.kind));
+              }
+              const result = permitResult.value;
               for (const removedPath of result.removed)
                 entries.push({
                   ...entry,
@@ -1748,39 +2027,56 @@ const make = Effect.gen(function* () {
         yield* withWorkspaceLease(
           worktreePath,
           Effect.gen(function* () {
-            const pathReason = yield* worktreePathReason(worktreePath);
-            if (pathReason !== null) return keep(pathReason);
-            const blockedWhileMeasuring = yield* blockedSinceCheck();
-            if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
-            if (yield* branchChanged(worktreePath, thread.branch))
-              return keep("repository or branch changed since check");
-            if (
-              (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" })).commitSha !==
-              head.commitSha
-            )
-              return keep("commit changed since check");
-            const finalChanges = yield* localChangesReason(worktreePath, settings);
-            if (finalChanges !== null) return keep(finalChanges);
-            if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
-            const submodules = yield* submoduleRemoval(worktreePath, settings);
-            if (submodules.reason !== null) return keep(submodules.reason);
-            if (submodules.force) {
-              const changes = yield* localChangesReason(worktreePath, settings);
-              if (changes !== null) return keep(changes);
+            let removed = false;
+            const permitResult = yield* skillExecutor.withMaintenancePermit(
+              Effect.gen(function* () {
+                const skillsDecision = yield* evaluateSkillsKeepForCheckout({
+                  checkoutPath: worktreePath,
+                  projectId: thread.projectId,
+                });
+                if (skillsDecision.kind === "keep") {
+                  return keep(SKILLS_MAINTENANCE_KEEP_MESSAGES[skillsDecision.reason]);
+                }
+                const pathReason = yield* worktreePathReason(worktreePath);
+                if (pathReason !== null) return keep(pathReason);
+                const blockedWhileMeasuring = yield* blockedSinceCheck();
+                if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
+                if (yield* branchChanged(worktreePath, thread.branch))
+                  return keep("repository or branch changed since check");
+                if (
+                  (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" })).commitSha !==
+                  head.commitSha
+                )
+                  return keep("commit changed since check");
+                const finalChanges = yield* localChangesReason(worktreePath, settings);
+                if (finalChanges !== null) return keep(finalChanges);
+                if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+                const submodules = yield* submoduleRemoval(worktreePath, settings);
+                if (submodules.reason !== null) return keep(submodules.reason);
+                if (submodules.force) {
+                  const changes = yield* localChangesReason(worktreePath, settings);
+                  if (changes !== null) return keep(changes);
+                }
+                const repository = yield* worktreeRepository(worktreePath);
+                // Forced removal already discards local files; do not widen its final-check window.
+                if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
+                  yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
+                yield* removeLinkedWorktree({
+                  operation: "StorageCleanup.cleanupGit",
+                  cwd: repository,
+                  worktreePath,
+                  // Git requires force for submodules; recursive checks above cannot make removal atomic.
+                  force: submodules.force,
+                  execute: git.execute,
+                  run: (args) => cleanupGit(repository, [...args], "git worktree remove"),
+                });
+                removed = true;
+              }),
+            );
+            if (permitResult.kind !== "acquired") {
+              return keep(permitRefusalReason(permitResult.kind));
             }
-            const repository = yield* worktreeRepository(worktreePath);
-            // Forced removal already discards local files; do not widen its final-check window.
-            if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
-              yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
-            yield* removeLinkedWorktree({
-              operation: "StorageCleanup.cleanupGit",
-              cwd: repository,
-              worktreePath,
-              // Git requires force for submodules; recursive checks above cannot make removal atomic.
-              force: submodules.force,
-              execute: git.execute,
-              run: (args) => cleanupGit(repository, [...args], "git worktree remove"),
-            });
+            if (!removed) return;
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
             yield* gitManager.invalidateStatus(project.workspaceRoot);
             // Preserve branch/path so ProviderTurnStartService can recreate the checkout on resume.

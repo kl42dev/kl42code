@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Real Git, native FFI, and SQLite fixtures for Skills maintenance gate tests.
+import * as NodeFS from "node:fs";
+import * as NodeURL from "node:url";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Clock from "effect/Clock";
@@ -6,32 +10,56 @@ import * as Context from "effect/Context";
 import type * as Digest from "effect/crypto/Digest";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Deferred from "effect/Deferred";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
-import type * as Path from "effect/Path";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SCAN_CACHE_FILE_NAME } from "./usage/usageScanCache.ts";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import * as Sqlite from "./persistence/Sqlite.ts";
+import { runMigrations } from "./persistence/Migrations.ts";
 import { checkpointRefForScopeOrdinal } from "./orchestration-v2/CheckpointService.ts";
 import {
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
   DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  TaskFolderError,
+  type OrchestrationV2AppThread,
   type WorktreeKeepWhen,
   type StorageCleanupSettings,
   type TerminalMetadataStreamEvent,
   type TerminalSummary,
 } from "@t3tools/contracts";
+import type {
+  LibraryComponentId,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
+import {
+  SkillOperationId,
+  SkillOperationRequestId,
+  SkillOperationTargetIdentity,
+} from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "./config.ts";
+import * as PackageLibrary from "./library/PackageLibrary.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import { T3_WORKTREE_MARKER } from "./worktreeOwnership.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import { TaskFolderStore } from "./workspace/TaskFolderStore.ts";
 import { layerTaskFoldersWithGit } from "./workspace/TaskFolders.testkit.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
@@ -42,6 +70,18 @@ import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
+import * as Excludes from "./skills/GitSkillExcludes.ts";
+import * as SkillTarget from "./skills/SkillMutationTarget.ts";
+import * as SkillWorker from "./skills/SkillMutationWorker.ts";
+import * as SkillExecutor from "./skills/SkillOperationExecutor.ts";
+import * as SkillJournal from "./skills/SkillOperationJournal.ts";
+import * as SkillReviews from "./skills/SkillOperationReviews.ts";
+import * as SkillStartup from "./skills/SkillOperationStartup.ts";
+import { SkillPlacementStore } from "./skills/SkillPlacementStore.ts";
+import { SkillPlacements } from "./skills/SkillPlacements.ts";
+import { isSupportedWorkerHost } from "./skills/skillMutationWorkerMain.ts";
+import { buildMaintenanceRootKeys } from "./skills/skillOperationClaims.ts";
+import { makeCombinedCopyStartupObserver } from "./skills/skillOperationRepair.ts";
 import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ServerActivation } from "./serverActivation.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
@@ -542,6 +582,19 @@ const cleanupFixture = (
         remove: (input: Parameters<TaskFolders.TaskFolders["Service"]["remove"]>[0]) =>
           taskFolders.remove(input),
       } as unknown as TaskFolders.TaskFolders["Service"]),
+      Effect.provideService(SkillExecutor.SkillOperationExecutor, {
+        withMaintenancePermit: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          Effect.map(effect, (value) => ({ kind: "acquired" as const, value })),
+      } as unknown as SkillExecutor.SkillOperationExecutor["Service"]),
+      Effect.provideService(SkillJournal.SkillOperationJournal, {
+        findActiveClaimForRoots: () => Effect.succeed(null),
+      } as unknown as SkillJournal.SkillOperationJournal["Service"]),
+      Effect.provideService(SkillWorker.SkillMutationWorker, {
+        dispatch: (job: { readonly op: string }) =>
+          job.op === "listLeftovers"
+            ? Effect.succeed([])
+            : Effect.die(new Error(`Unexpected worker op in cleanupFixture: ${job.op}`)),
+      } as unknown as SkillWorker.SkillMutationWorker["Service"]),
     );
     return {
       service: Context.get(context, StorageCleanup.StorageCleanup),
@@ -4369,3 +4422,1758 @@ it.effect("keeps saved usage data when removing a settled checkout", () =>
     }),
   ),
 );
+
+describe("Skills maintenance gate (S2-C4 part 4)", () => {
+  const SKILLS_ENV_ID = EnvironmentId.make("env-c4-maint-gate");
+  const SKILLS_PROJECT_ID = ProjectId.make("project-c4-maint-1");
+  const SKILLS_SESSION: SkillTarget.SkillMutationSession = {
+    sessionId: AuthSessionId.make("session-c4-maint"),
+    scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope],
+    authority: "ordinary",
+  };
+  const SKILLS_AT = "2026-06-01T12:00:00.000Z";
+
+  const createSkillsMaintenanceFixture = Effect.fn(
+    "StorageCleanupTest.createSkillsMaintenanceFixture",
+  )(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseGit = yield* GitVcsDriver.GitVcsDriver;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-c4-maint-gate-" }),
+    );
+    const home = path.join(root, "home");
+    const baseDir = path.join(root, "t3");
+    const worktreesDir = path.join(baseDir, "worktrees");
+    const repo = path.join(root, "repo");
+    const dbPath = path.join(root, "statev2.sqlite");
+
+    yield* fs.makeDirectory(path.join(home, ".agents", "skills"), { recursive: true });
+    yield* fs.makeDirectory(worktreesDir, { recursive: true });
+    yield* fs.makeDirectory(repo, { recursive: true });
+
+    const runGit = (cwd: string, args: ReadonlyArray<string>) =>
+      baseGit.execute({ operation: "skills-maint-test", cwd, args });
+
+    yield* runGit(repo, ["init", "-b", "main"]);
+    yield* runGit(repo, ["config", "user.email", "cleanup@example.test"]);
+    yield* runGit(repo, ["config", "user.name", "Cleanup test"]);
+    yield* fs.writeFileString(path.join(repo, "README.md"), "# maint fixture\n");
+    yield* runGit(repo, ["add", "."]);
+    yield* runGit(repo, ["commit", "-m", "initial"]);
+
+    const projects = new Map<ProjectId, ProjectStore.ProjectRow>([
+      [
+        SKILLS_PROJECT_ID,
+        {
+          projectId: SKILLS_PROJECT_ID,
+          title: "Skills Maintenance Project",
+          hasCustomTitle: false,
+          workspaceRoot: repo,
+          trackedFolders: [],
+          defaultModelSelection: null,
+          defaultThreadEnvMode: "local",
+          autoPull: false,
+          scripts: [],
+          projectIcon: null,
+          faviconPath: null,
+          createdAt: SKILLS_AT,
+          updatedAt: SKILLS_AT,
+          deletedAt: null,
+          pinnedAt: null,
+          archivedAt: null,
+        },
+      ],
+    ]);
+
+    let threads: OrchestrationV2ThreadShell[] = [];
+    let settings: import("@t3tools/contracts").ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      storageCleanup: {
+        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        worktreeAfterDays: null,
+        worktreeSettledAfterDays: 0,
+        worktreeOnDelete: true,
+        worktreeKeepWhen: "uncommitted-changes",
+      },
+    };
+    let taskFoldersService: Pick<TaskFolders.TaskFolders["Service"], "find" | "remove"> = {
+      find: () => Effect.succeed(null),
+      remove: () => Effect.succeed({ removed: [], kept: [] }),
+    };
+    let pkgCounter = 0;
+
+    const addWorktree = Effect.fnUntraced(function* (
+      name: string,
+      threadId: ThreadId,
+      options?: { readonly createAgentsDir?: boolean },
+    ) {
+      const wtPath = path.join(worktreesDir, name);
+      yield* runGit(repo, ["worktree", "add", "-b", `wt-${name}`, wtPath]);
+      if (options?.createAgentsDir) {
+        yield* fs.makeDirectory(path.join(wtPath, ".agents", "skills"), { recursive: true });
+      }
+      const threadShell = shell({
+        id: threadId,
+        projectId: SKILLS_PROJECT_ID,
+        title: `Thread ${name}`,
+        branch: `wt-${name}`,
+        worktreePath: wtPath,
+        settledAt: DateTime.makeUnsafe(Date.parse(SKILLS_AT)),
+      });
+      threads = [...threads.filter((t) => t.id !== threadId), threadShell];
+      return { wtPath, threadShell };
+    });
+
+    const toAppThread = (t: OrchestrationV2ThreadShell): OrchestrationV2AppThread =>
+      ({
+        id: t.id,
+        projectId: t.projectId,
+        worktreePath: t.worktreePath,
+        deletedAt: t.deletedAt === null ? null : DateTime.formatIso(t.deletedAt),
+        title: t.title,
+        branch: t.branch,
+      }) as unknown as OrchestrationV2AppThread;
+
+    const buildRuntimeLayer = (layerOptions?: {
+      readonly workerConfig?: Context.Service.Shape<typeof SkillWorker.SkillMutationWorkerConfig>;
+      readonly wrapWorker?: (
+        base: SkillWorker.SkillMutationWorker["Service"],
+      ) => SkillWorker.SkillMutationWorker["Service"];
+      readonly wrapJournal?: (
+        base: SkillJournal.SkillOperationJournal["Service"],
+      ) => SkillJournal.SkillOperationJournal["Service"];
+      readonly wrapExecutor?: (
+        base: SkillExecutor.SkillOperationExecutor["Service"],
+      ) => SkillExecutor.SkillOperationExecutor["Service"];
+      readonly wrapGit?: (
+        base: GitVcsDriver.GitVcsDriver["Service"],
+      ) => GitVcsDriver.GitVcsDriver["Service"];
+      readonly wrapFs?: (base: FileSystem.FileSystem) => FileSystem.FileSystem;
+      readonly platform?: NodeJS.Platform;
+      readonly architecture?: NodeJS.Architecture;
+    }) => {
+      const sqlite = NodeSqliteClient.layer({ filename: dbPath }).pipe(
+        Layer.tap((ctx) =>
+          Effect.gen(function* () {
+            const sql = Context.get(ctx, SqlClient.SqlClient);
+            yield* sql.unsafe("PRAGMA foreign_keys = ON").unprepared;
+            yield* runMigrations().pipe(Effect.provideService(SqlClient.SqlClient, sql));
+            yield* sql`
+              INSERT OR REPLACE INTO projection_projects (
+                project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at
+              ) VALUES (
+                ${SKILLS_PROJECT_ID}, 'Skills Maintenance Project', ${repo}, '[]',
+                ${SKILLS_AT}, ${SKILLS_AT}, ${projects.get(SKILLS_PROJECT_ID)?.deletedAt ?? null}
+              )
+            `;
+          }),
+        ),
+      );
+
+      const projectStoreLayer = Layer.succeed(ProjectStore.ProjectStoreV2, {
+        get: (id: ProjectId) =>
+          Effect.sync(() => {
+            const found = projects.get(id);
+            return found ? Option.some(found) : Option.none();
+          }),
+        list: (options?: { readonly includeDeleted?: boolean }) =>
+          Effect.sync(() =>
+            [...projects.values()].filter(
+              (project) => options?.includeDeleted === true || project.deletedAt === null,
+            ),
+          ),
+        listShells: () =>
+          Effect.sync(() =>
+            [...projects.values()]
+              .filter((project) => project.deletedAt === null)
+              .map((project) => ({ id: project.projectId, workspaceRoot: project.workspaceRoot })),
+          ),
+      } as unknown as ProjectStore.ProjectStoreV2["Service"]);
+
+      const projectionStoreLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+        findThread: (id: ThreadId) =>
+          Effect.sync(() => {
+            const found = threads.find((t) => t.id === id);
+            return found ? toAppThread(found) : null;
+          }),
+        getThreadShell: (id: ThreadId) =>
+          Effect.sync(() => threads.find((t) => t.id === id) ?? null),
+        getShellSnapshot: (input?: { location?: string }) =>
+          Effect.sync(() => {
+            const visible = threads.filter((t) => t.deletedAt === null);
+            return {
+              threads:
+                input?.location === "archive" ? [] : visible.filter((t) => t.archivedAt === null),
+              archivedThreads:
+                input?.location === "active" ? [] : visible.filter((t) => t.archivedAt !== null),
+            };
+          }),
+        getThreadWorktreePaths: (input?: { includeArchived?: boolean }) =>
+          Effect.sync(() =>
+            threads.flatMap((t) =>
+              t.deletedAt === null &&
+              (input?.includeArchived === true || t.archivedAt === null) &&
+              t.worktreePath !== null
+                ? [{ threadId: t.id, worktreePath: t.worktreePath }]
+                : [],
+            ),
+          ),
+      } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+
+      const taskFolderStoreLayer = Layer.succeed(TaskFolderStore, {
+        findContaining: () => Effect.succeed(null),
+      } as unknown as TaskFolderStore["Service"]);
+
+      const baseWorkerLayer = layerOptions?.workerConfig
+        ? SkillWorker.layer.pipe(
+            Layer.provide(
+              Layer.succeed(SkillWorker.SkillMutationWorkerConfig, layerOptions.workerConfig),
+            ),
+          )
+        : SkillWorker.layer;
+      const workerLayer = layerOptions?.wrapWorker
+        ? Layer.effect(
+            SkillWorker.SkillMutationWorker,
+            Effect.map(SkillWorker.SkillMutationWorker, layerOptions.wrapWorker),
+          ).pipe(Layer.provide(baseWorkerLayer))
+        : baseWorkerLayer;
+
+      const journalLayer = layerOptions?.wrapJournal
+        ? Layer.effect(
+            SkillJournal.SkillOperationJournal,
+            Effect.map(SkillJournal.SkillOperationJournal, layerOptions.wrapJournal),
+          ).pipe(Layer.provide(SkillJournal.layer))
+        : SkillJournal.layer;
+
+      const lowerCore = Layer.mergeAll(
+        journalLayer,
+        SkillReviews.layer,
+        workerLayer,
+        SkillTarget.layer,
+        Excludes.layer,
+        SkillPlacementStore.layer,
+      ).pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(projectStoreLayer, projectionStoreLayer, taskFolderStoreLayer),
+        ),
+      );
+
+      const startupConfig = Layer.effect(
+        SkillStartup.SkillOperationExecutorConfig,
+        Effect.gen(function* () {
+          const combinedObserver = yield* makeCombinedCopyStartupObserver;
+          return {
+            startupInspectors: {
+              "install-copy": combinedObserver,
+              update: combinedObserver,
+              "remove-copy": combinedObserver,
+            },
+          };
+        }),
+      );
+
+      const baseExecutorLayer = SkillExecutor.layer.pipe(
+        Layer.provideMerge(SkillStartup.layer),
+        Layer.provide(startupConfig),
+        Layer.provideMerge(lowerCore),
+      );
+      const executorLayer = layerOptions?.wrapExecutor
+        ? Layer.effect(
+            SkillExecutor.SkillOperationExecutor,
+            Effect.map(SkillExecutor.SkillOperationExecutor, layerOptions.wrapExecutor),
+          ).pipe(Layer.provideMerge(baseExecutorLayer))
+        : baseExecutorLayer;
+
+      const placementsLayer = SkillPlacements.layer.pipe(
+        Layer.provideMerge(Layer.mergeAll(executorLayer, PackageLibrary.layer)),
+      );
+
+      const gitLayer = layerOptions?.wrapGit
+        ? Layer.effect(
+            GitVcsDriver.GitVcsDriver,
+            Effect.map(GitVcsDriver.GitVcsDriver, layerOptions.wrapGit),
+          ).pipe(Layer.provide(GitVcsDriver.layer))
+        : GitVcsDriver.layer;
+
+      const cleanupDeps = Layer.mergeAll(
+        Layer.succeed(Settings.ServerSettingsService, {
+          getSettings: Effect.sync(() => settings),
+          subscribeChanges: Effect.succeed(Stream.empty),
+        } as unknown as Settings.ServerSettingsService["Service"]),
+        Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getShellSnapshot: () =>
+            Effect.sync(() => ({
+              threads: threads.filter((t) => t.deletedAt === null),
+              archivedThreads: [],
+            })),
+          dispatch: () => Effect.succeed({ sequence: 0, storedEvents: [] }),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        Layer.effect(
+          GitWorkflowService.GitWorkflowService,
+          Effect.map(
+            GitVcsDriver.GitVcsDriver,
+            (driver) =>
+              ({
+                currentBranch: (cwd: string) =>
+                  driver
+                    .execute({
+                      operation: "maint-test-branch",
+                      cwd,
+                      args: ["branch", "--show-current"],
+                    })
+                    .pipe(Effect.map((r) => r.stdout.trim() || null)),
+              }) as unknown as GitWorkflowService.GitWorkflowService["Service"],
+          ),
+        ),
+        Layer.succeed(ProviderSessionManager.ProviderSessionManagerV2, {
+          isLive: () => Effect.succeed(false),
+        } as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"]),
+        Layer.succeed(Orchestrator.OrchestratorV2, {
+          streamDomainEvents: Stream.empty,
+        } as unknown as Orchestrator.OrchestratorV2["Service"]),
+        Layer.succeed(GitManager.GitManager, {
+          invalidateStatus: () => Effect.void,
+        } as unknown as GitManager.GitManager["Service"]),
+        Layer.succeed(TerminalManager.TerminalManager, {
+          subscribeMetadata: () => Effect.succeed(() => {}),
+        } as unknown as TerminalManager.TerminalManager["Service"]),
+        Layer.succeed(ServerActivation, Effect.never),
+        Layer.succeed(TaskFolders.TaskFolders, {
+          find: (target: string) => taskFoldersService.find(target),
+          remove: (input: Parameters<TaskFolders.TaskFolders["Service"]["remove"]>[0]) =>
+            taskFoldersService.remove(input),
+        } as unknown as TaskFolders.TaskFolders["Service"]),
+      );
+
+      const storageCleanupLayer = StorageCleanup.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(placementsLayer, cleanupDeps).pipe(Layer.provideMerge(gitLayer)),
+        ),
+      );
+
+      const basePlatform = layerOptions?.wrapFs
+        ? Layer.effect(
+            FileSystem.FileSystem,
+            Effect.map(FileSystem.FileSystem, layerOptions.wrapFs),
+          ).pipe(Layer.provideMerge(NodeServices.layer))
+        : NodeServices.layer;
+
+      const platformLayer = Layer.mergeAll(
+        ServerConfig.layerTest(repo, baseDir),
+        Layer.succeed(HostProcess.HomeDirectory, home),
+        ...(layerOptions?.platform !== undefined
+          ? [Layer.succeed(HostProcess.Platform, layerOptions.platform)]
+          : []),
+        ...(layerOptions?.architecture !== undefined
+          ? [Layer.succeed(HostProcess.Architecture, layerOptions.architecture)]
+          : []),
+        VcsProcess.layer,
+        NodeCrypto.layer,
+      ).pipe(Layer.provideMerge(basePlatform));
+
+      return storageCleanupLayer.pipe(
+        Layer.provideMerge(sqlite),
+        Layer.provideMerge(platformLayer),
+      );
+    };
+
+    const importSkillPackage = (spec: {
+      readonly packageId: string;
+      readonly componentId: string;
+      readonly skillMd: string;
+      readonly supportFiles?: ReadonlyArray<{ readonly path: string; readonly bytes: string }>;
+    }) =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        pkgCounter += 1;
+        const srcDir = path.join(root, `pkg-src-${pkgCounter}`);
+        const skillDir = path.join(srcDir, "skills", spec.componentId);
+        NodeFS.mkdirSync(skillDir, { recursive: true });
+        NodeFS.writeFileSync(path.join(skillDir, "SKILL.md"), spec.skillMd);
+        for (const file of spec.supportFiles ?? []) {
+          const full = path.join(skillDir, file.path);
+          NodeFS.mkdirSync(path.dirname(full), { recursive: true });
+          NodeFS.writeFileSync(full, file.bytes);
+        }
+        NodeFS.writeFileSync(
+          path.join(srcDir, "t3-package.json"),
+          JSON.stringify({
+            schemaVersion: 1,
+            packageId: spec.packageId,
+            version: "1.0.0",
+            components: [
+              { id: spec.componentId, kind: "skill", path: `skills/${spec.componentId}` },
+            ],
+          }),
+        );
+        const imported = yield* library.importDirectory({ sourcePath: srcDir });
+        return {
+          packageId: imported.revision.packageId as LibraryPackageId,
+          revisionId: imported.revision.revisionId as LibraryRevisionId,
+          componentId: spec.componentId as LibraryComponentId,
+        };
+      });
+
+    const installSkillCopy = (input: {
+      readonly threadId: ThreadId;
+      readonly leaf: string;
+      readonly ref: {
+        readonly packageId: LibraryPackageId;
+        readonly revisionId: LibraryRevisionId;
+        readonly componentId: LibraryComponentId;
+      };
+      readonly requestId: string;
+    }) =>
+      Effect.gen(function* () {
+        const placements = yield* SkillPlacements;
+        const preview = yield* placements.previewCopyInstall({
+          session: SKILLS_SESSION,
+          environmentId: SKILLS_ENV_ID,
+          destination: {
+            kind: "checkout",
+            projectId: SKILLS_PROJECT_ID,
+            threadId: input.threadId,
+          },
+          leaf: input.leaf,
+          ref: input.ref,
+        });
+        expect(preview).toMatchObject({ status: "ready" });
+        if (preview.status !== "ready") throw new Error("install preview refused");
+        const applied = yield* placements.applyCopyInstall({
+          session: SKILLS_SESSION,
+          environmentId: SKILLS_ENV_ID,
+          reviewId: preview.reviewId,
+          requestId: SkillOperationRequestId.make(input.requestId),
+        });
+        expect(applied.operation.status).toBe("applied");
+        const store = yield* SkillPlacementStore;
+        const foundOpt = yield* store.findPlacementByLastOperationId(applied.operation.opId);
+        expect(Option.isSome(foundOpt)).toBe(true);
+        return {
+          opId: applied.operation.opId,
+          placementId: Option.getOrThrow(foundOpt).placement.placementId,
+        };
+      });
+
+    return {
+      fs,
+      path,
+      root,
+      repo,
+      worktreesDir,
+      dbPath,
+      projects,
+      addWorktree,
+      runGit,
+      setThreads: (next: OrchestrationV2ThreadShell[]) => {
+        threads = next;
+      },
+      getThreads: () => threads,
+      setPolicy: (worktreeKeepWhen: WorktreeKeepWhen) => {
+        settings = {
+          ...settings,
+          storageCleanup: { ...settings.storageCleanup, worktreeKeepWhen },
+        };
+      },
+      setTaskFolders: (svc: typeof taskFoldersService) => {
+        taskFoldersService = svc;
+      },
+      buildRuntimeLayer,
+      importSkillPackage,
+      installSkillCopy,
+    };
+  });
+
+  const skillsTestBaseLayer = cleanupTestLayer;
+
+  it.live(
+    "keeps while startup is pending or a Skills op is running, refuses incoming Skills ops with busy while cleanup holds the permit, and acquires workspace lease before permit",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) return;
+
+        const fx = yield* createSkillsMaintenanceFixture();
+        const threadA = ThreadId.make("thread-maint-busy-a");
+        const threadB = ThreadId.make("thread-maint-busy-b");
+        const { wtPath: wtA } = yield* fx.addWorktree("busy-a", threadA, { createAgentsDir: true });
+        const { wtPath: wtB } = yield* fx.addWorktree("busy-b", threadB, { createAgentsDir: true });
+
+        const publishEntered = yield* Deferred.make<void>();
+        const releasePublish = yield* Deferred.make<void>();
+        let pauseNextPublish = false;
+
+        const removeEntered = yield* Deferred.make<void>();
+        const releaseRemove = yield* Deferred.make<void>();
+        let pauseNextWorktreeRemove = false;
+
+        const orderLog: string[] = [];
+        let recordOrder = false;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const executor = yield* SkillExecutor.SkillOperationExecutor;
+          const placements = yield* SkillPlacements;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          const reviews = yield* SkillReviews.SkillOperationReviews;
+
+          // 1. Before startup is ready, cleanup keeps both checkouts with unavailable reason.
+          const beforeReady = yield* cleanup.runNow;
+          expect(beforeReady.counts.removed).toBe(0);
+          expect(beforeReady.entries.find((e) => e.path === wtA)).toMatchObject({
+            outcome: "kept",
+            reason: "Skills safety state could not be verified",
+          });
+          expect(NodeFS.existsSync(wtA)).toBe(true);
+          expect(NodeFS.existsSync(wtB)).toBe(true);
+
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const pkgRef = yield* fx.importSkillPackage({
+            packageId: "pkg-busy-demo",
+            componentId: "busy-demo",
+            skillMd: "---\nname: busy-demo\ndescription: busy\n---\n# busy\n",
+          });
+
+          // 2. While a real Skills Copy install is running, cleanup returns immediately with kept/busy.
+          const previewA = yield* placements.previewCopyInstall({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            destination: { kind: "checkout", projectId: SKILLS_PROJECT_ID, threadId: threadA },
+            leaf: "busy-demo",
+            ref: pkgRef,
+          });
+          expect(previewA.status).toBe("ready");
+          if (previewA.status !== "ready") return;
+
+          pauseNextPublish = true;
+          const installFiber = yield* Effect.forkChild(
+            placements.applyCopyInstall({
+              session: SKILLS_SESSION,
+              environmentId: SKILLS_ENV_ID,
+              reviewId: previewA.reviewId,
+              requestId: SkillOperationRequestId.make("req-maint-busy-install"),
+            }),
+          );
+          yield* Deferred.await(publishEntered);
+
+          const duringOpReport = yield* cleanup.runNow;
+          expect(duringOpReport.counts.removed).toBe(0);
+          expect(duringOpReport.entries.find((e) => e.path === wtA)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation is in progress",
+          });
+          expect(duringOpReport.entries.find((e) => e.path === wtB)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation is in progress",
+          });
+          expect(NodeFS.existsSync(wtA)).toBe(true);
+          expect(NodeFS.existsSync(wtB)).toBe(true);
+
+          yield* Deferred.succeed(releasePublish, undefined);
+          const installResult = yield* Fiber.join(installFiber);
+          expect(installResult.operation.status).toBe("applied");
+
+          // 3. Lock order (withWorkspaceLease before withMaintenancePermit) + incoming Skills op gets
+          //    typed busy while cleanup holds the permit and keeps its review unspent.
+          // Only target wtB for removal so wtA remains for the incoming Skills operation.
+          fx.setThreads(fx.getThreads().filter((t) => t.id === threadB));
+          // Prepare a review for an incoming Copy install on wtA (keep threadA visible to SkillTarget via preview).
+          fx.setThreads([
+            ...fx.getThreads(),
+            shell({
+              id: threadA,
+              projectId: SKILLS_PROJECT_ID,
+              title: "Thread busy-a",
+              branch: "wt-busy-a",
+              worktreePath: wtA,
+              // Not settled -> cleanup skips wtA and only removes wtB.
+              settledAt: null,
+              updatedAt: DateTime.makeUnsafe(Date.parse("2026-12-03T00:00:00.000Z")),
+            }),
+          ]);
+          const incomingPreview = yield* placements.previewCopyInstall({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            destination: { kind: "checkout", projectId: SKILLS_PROJECT_ID, threadId: threadA },
+            leaf: "second-skill",
+            ref: pkgRef,
+          });
+          expect(incomingPreview.status).toBe("ready");
+          if (incomingPreview.status !== "ready") return;
+
+          // Hold wtB's workspace lease externally before starting cleanup: cleanup must NOT take
+          // the maintenance permit while waiting on the workspace lease.
+          const leaseHeld = yield* Deferred.make<void>();
+          const releaseExternalLease = yield* Deferred.make<void>();
+          const externalLeaseFiber = yield* Effect.forkChild(
+            withWorkspaceLease(
+              wtB,
+              Effect.gen(function* () {
+                orderLog.push("external-lease:acquired");
+                yield* Deferred.succeed(leaseHeld, undefined);
+                yield* Deferred.await(releaseExternalLease);
+                orderLog.push("external-lease:released");
+              }),
+            ),
+          );
+          yield* Deferred.await(leaseHeld);
+
+          pauseNextWorktreeRemove = true;
+          recordOrder = true;
+          const cleanupFiber = yield* Effect.forkChild(cleanup.runNow);
+
+          // While external workspace lease is held, executor permit is still free (no reverse lock order).
+          const probeWhileLeaseHeld = yield* executor.withMaintenancePermit(
+            Effect.sync(() => {
+              orderLog.push("probe:inside-permit");
+              return "free-while-waiting-on-lease";
+            }),
+          );
+          expect(probeWhileLeaseHeld).toEqual({
+            kind: "acquired",
+            value: "free-while-waiting-on-lease",
+          });
+
+          // Release external lease -> cleanup enters withWorkspaceLease -> acquires maintenance permit -> pauses in git worktree remove.
+          yield* Deferred.succeed(releaseExternalLease, undefined);
+          yield* Fiber.join(externalLeaseFiber);
+          yield* Deferred.await(removeEntered);
+
+          // Incoming real Skills operation gets typed busy immediately and does NOT spend its review.
+          const busyErr = yield* Effect.flip(
+            placements.applyCopyInstall({
+              session: SKILLS_SESSION,
+              environmentId: SKILLS_ENV_ID,
+              reviewId: incomingPreview.reviewId,
+              requestId: SkillOperationRequestId.make("req-maint-during-cleanup"),
+            }),
+          );
+          expect(busyErr.reason).toBe("busy");
+          const stillUnspent = yield* reviews
+            .peek(incomingPreview.reviewId, {
+              environmentId: SKILLS_ENV_ID,
+              sessionId: SKILLS_SESSION.sessionId,
+              authority: SKILLS_SESSION.authority,
+              scopes: SKILLS_SESSION.scopes,
+              operationClass: "filesystem",
+            })
+            .pipe(Effect.exit);
+          expect(Exit.isSuccess(stillUnspent)).toBe(true);
+
+          // Release cleanup -> wtB removed, permit released, and the unspent review now succeeds!
+          yield* Deferred.succeed(releaseRemove, undefined);
+          const cleanupReport = yield* Fiber.join(cleanupFiber);
+          recordOrder = false;
+          expect(cleanupReport.entries.find((e) => e.path === wtB)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(NodeFS.existsSync(wtB)).toBe(false);
+
+          expect(orderLog).toEqual([
+            "external-lease:acquired",
+            "permit:enter",
+            "probe:inside-permit",
+            "permit:exit",
+            "external-lease:released",
+            "permit:enter",
+            "git:worktree-remove",
+            "permit:exit",
+          ]);
+
+          const afterCleanupInstall = yield* placements.applyCopyInstall({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            reviewId: incomingPreview.reviewId,
+            requestId: SkillOperationRequestId.make("req-maint-during-cleanup"),
+          });
+          expect(afterCleanupInstall.operation.status).toBe("applied");
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (base) => ({
+                ...base,
+                publishCopy: (proof, expected, opId, plan) =>
+                  Effect.gen(function* () {
+                    if (pauseNextPublish) {
+                      pauseNextPublish = false;
+                      yield* Deferred.succeed(publishEntered, undefined);
+                      yield* Deferred.await(releasePublish);
+                    }
+                    return yield* base.publishCopy(proof, expected, opId, plan);
+                  }),
+              }),
+              wrapExecutor: (base) => ({
+                ...base,
+                withMaintenancePermit: (effect) =>
+                  base.withMaintenancePermit(
+                    Effect.gen(function* () {
+                      const active = recordOrder;
+                      if (active) orderLog.push("permit:enter");
+                      return yield* effect.pipe(
+                        Effect.ensuring(
+                          Effect.sync(() => {
+                            if (active) orderLog.push("permit:exit");
+                          }),
+                        ),
+                      );
+                    }),
+                  ),
+              }),
+              wrapGit: (base) => ({
+                ...base,
+                execute: (input) =>
+                  Effect.gen(function* () {
+                    if (
+                      pauseNextWorktreeRemove &&
+                      input.args.includes("worktree") &&
+                      input.args.includes("remove")
+                    ) {
+                      pauseNextWorktreeRemove = false;
+                      orderLog.push("git:worktree-remove");
+                      yield* Deferred.succeed(removeEntered, undefined);
+                      yield* Deferred.await(releaseRemove);
+                    }
+                    return yield* base.execute(input);
+                  }),
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
+
+  it.live(
+    "keeps checkouts with repair-required intact quarantine, mid-discard partial quarantine, and pending repair child under both default and tracked-changes policies",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        const executable = yield* HostProcess.ExecutablePath;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) return;
+
+        const fx = yield* createSkillsMaintenanceFixture();
+        const threadIntact = ThreadId.make("thread-maint-intact");
+        const { wtPath: wtIntact } = yield* fx.addWorktree("intact", threadIntact, {
+          createAgentsDir: true,
+        });
+
+        let failDiscard = false;
+        let destructiveGitCalls = 0;
+
+        // Part A: Intact quarantine + pending repair child.
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const journal = yield* SkillJournal.SkillOperationJournal;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const pkgRef = yield* fx.importSkillPackage({
+            packageId: "pkg-intact-quarantine",
+            componentId: "intact-demo",
+            skillMd: "---\nname: intact-demo\ndescription: intact\n---\n# intact\n",
+            supportFiles: [{ path: "notes/data.txt", bytes: "precious-bytes\n" }],
+          });
+          const installed = yield* fx.installSkillCopy({
+            threadId: threadIntact,
+            leaf: "intact-demo",
+            ref: pkgRef,
+            requestId: "req-maint-intact-install",
+          });
+
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            placementId: installed.placementId,
+          });
+          expect(remPrev.status).toBe("ready");
+          if (remPrev.status !== "ready") return;
+
+          failDiscard = true;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-maint-intact-remove"),
+          });
+          failDiscard = false;
+          expect(remRes.operation.status).toBe("repair-required");
+
+          const quarantineDir = fx.path.join(
+            wtIntact,
+            `.t3-skill-quarantine-${remRes.operation.opId}`,
+          );
+          expect(NodeFS.existsSync(quarantineDir)).toBe(true);
+          expect(
+            NodeFS.readFileSync(fx.path.join(quarantineDir, "notes", "data.txt"), "utf8"),
+          ).toBe("precious-bytes\n");
+
+          // Verify git status is clean (quarantine is excluded by .git/info/exclude).
+          const status = yield* fx.runGit(wtIntact, ["status", "--porcelain=v1"]);
+          expect(status.stdout.trim()).toBe("");
+
+          // Under default ("uncommitted-changes") AND "tracked-changes", cleanup keeps with repair reason.
+          for (const policy of ["uncommitted-changes", "tracked-changes"] as const) {
+            fx.setPolicy(policy);
+            destructiveGitCalls = 0;
+            const report = yield* cleanup.runNow;
+            expect(report.counts.removed).toBe(0);
+            expect(report.entries.find((e) => e.path === wtIntact)).toMatchObject({
+              outcome: "kept",
+              reason: "A Skills operation requires repair in this checkout",
+            });
+            expect(destructiveGitCalls).toBe(0);
+            expect(
+              NodeFS.readFileSync(fx.path.join(quarantineDir, "notes", "data.txt"), "utf8"),
+            ).toBe("precious-bytes\n");
+          }
+
+          // Reserve a pending repair child on that repair-required parent -> keeps as active op.
+          const wtStat = NodeFS.lstatSync(wtIntact, { bigint: true });
+          const rootKeys = buildMaintenanceRootKeys({
+            projectId: SKILLS_PROJECT_ID,
+            canonicalCheckoutPath: NodeFS.realpathSync(wtIntact),
+            boundaryIdentity: { dev: wtStat.dev, ino: wtStat.ino },
+          });
+          const childRes = yield* journal.reserve(
+            {
+              issuerSessionId: SKILLS_SESSION.sessionId,
+              requestId: SkillOperationRequestId.make("req-maint-pending-repair-child"),
+              targetIdentity: SkillOperationTargetIdentity.make("skill:v1:maint-repair-child"),
+              kind: "remove-copy",
+              preconditionDigest: "a".repeat(64),
+              plan: { fixture: "pending-repair-child" },
+              steps: [{ preimage: "before", postimage: "after", undo: null }],
+            },
+            {
+              projectId: SKILLS_PROJECT_ID,
+              claims: [
+                {
+                  logicalRootKey: rootKeys.logicalRootKeys[0]!,
+                  physicalRootKey: rootKeys.physicalRootKeys[0]!,
+                  leafKey: "intact-demo",
+                },
+              ],
+              related: { opId: remRes.operation.opId, purpose: "repair" },
+              checkLive: Effect.succeed(true),
+            },
+          );
+          expect(childRes.kind).toBe("reserved");
+
+          destructiveGitCalls = 0;
+          const pendingChildReport = yield* cleanup.runNow;
+          expect(pendingChildReport.counts.removed).toBe(0);
+          expect(pendingChildReport.entries.find((e) => e.path === wtIntact)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation is active in this checkout",
+          });
+          expect(destructiveGitCalls).toBe(0);
+          expect(NodeFS.existsSync(quarantineDir)).toBe(true);
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (base) => ({
+                ...base,
+                dispatch: (job) =>
+                  failDiscard && job.op === "discard"
+                    ? Effect.fail(
+                        new SkillWorker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                      )
+                    : base.dispatch(job),
+              }),
+              wrapGit: (base) => ({
+                ...base,
+                execute: (input) => {
+                  if (
+                    (input.args.includes("clean") && input.args.includes("-ffdx")) ||
+                    (input.args.includes("worktree") && input.args.includes("remove"))
+                  ) {
+                    destructiveGitCalls += 1;
+                  }
+                  return base.execute(input);
+                },
+              }),
+            }),
+          ),
+        );
+
+        // Part B: Partial quarantine from real child worker exit(42) mid-discard (R-85 / R-92).
+        const fxPartial = yield* createSkillsMaintenanceFixture();
+        const threadPartial = ThreadId.make("thread-maint-partial");
+        const { wtPath: wtPartial } = yield* fxPartial.addWorktree("partial", threadPartial, {
+          createAgentsDir: true,
+        });
+        const markerFlag = fxPartial.path.join(fxPartial.root, "crash-first-unlink.flag");
+        const workerMainUrl = NodeURL.pathToFileURL(
+          fxPartial.path.resolve(import.meta.dirname, "./skills/skillMutationWorkerMain.ts"),
+        ).href;
+        const treeNativeUrl = NodeURL.pathToFileURL(
+          fxPartial.path.resolve(import.meta.dirname, "./skills/skillTreeNative.ts"),
+        ).href;
+        let sawMidDiscardCrash = false;
+        let partialDestructiveCalls = 0;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const pkgRef = yield* fxPartial.importSkillPackage({
+            packageId: "pkg-partial-quarantine",
+            componentId: "partial-demo",
+            skillMd: "---\nname: partial-demo\ndescription: partial\n---\n# partial\n",
+            supportFiles: [
+              { path: "notes/one.txt", bytes: "one\n" },
+              { path: "notes/two.txt", bytes: "two\n" },
+            ],
+          });
+          const installed = yield* fxPartial.installSkillCopy({
+            threadId: threadPartial,
+            leaf: "partial-demo",
+            ref: pkgRef,
+            requestId: "req-maint-partial-install",
+          });
+
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            placementId: installed.placementId,
+          });
+          expect(remPrev.status).toBe("ready");
+          if (remPrev.status !== "ready") return;
+
+          NodeFS.writeFileSync(markerFlag, "armed");
+          const remRes = yield* placements.applyCopyRemove({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-maint-partial-remove"),
+          });
+          NodeFS.rmSync(markerFlag, { force: true });
+
+          expect(sawMidDiscardCrash).toBe(true);
+          expect(remRes.operation.status).toBe("repair-required");
+          const partialDir = fxPartial.path.join(
+            wtPartial,
+            `.t3-skill-quarantine-${remRes.operation.opId}`,
+          );
+          expect(NodeFS.existsSync(partialDir)).toBe(true);
+
+          fxPartial.setPolicy("tracked-changes");
+          const report = yield* cleanup.runNow;
+          expect(report.counts.removed).toBe(0);
+          expect(report.entries.find((e) => e.path === wtPartial)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation requires repair in this checkout",
+          });
+          expect(partialDestructiveCalls).toBe(0);
+          expect(NodeFS.existsSync(partialDir)).toBe(true);
+        }).pipe(
+          Effect.provide(
+            fxPartial.buildRuntimeLayer({
+              workerConfig: {
+                onEvent: (event) => {
+                  if (event.type === "exit" && event.code === 42) {
+                    sawMidDiscardCrash = true;
+                  }
+                },
+                launch: () => ({
+                  command: executable,
+                  args: [
+                    "--input-type=module",
+                    "-e",
+                    `import * as fs from "node:fs";
+import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)};
+import { openSkillTreeNative } from ${JSON.stringify(treeNativeUrl)};
+await runSkillMutationWorker({
+  loadNative: (...args) => {
+    const library = openSkillTreeNative(...args);
+    return {
+      ...library,
+      native: {
+        ...library.native,
+        unlink: (dirFd, name, kind) => {
+          library.native.unlink(dirFd, name, kind);
+          if (fs.existsSync(${JSON.stringify(markerFlag)})) {
+            fs.rmSync(${JSON.stringify(markerFlag)}, { force: true });
+            process.exit(42);
+          }
+        },
+      },
+    };
+  },
+});`,
+                  ],
+                  cwd: "/",
+                  env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                }),
+              },
+              wrapGit: (base) => ({
+                ...base,
+                execute: (input) => {
+                  if (
+                    (input.args.includes("clean") && input.args.includes("-ffdx")) ||
+                    (input.args.includes("worktree") && input.args.includes("remove"))
+                  ) {
+                    partialDestructiveCalls += 1;
+                  }
+                  return base.execute(input);
+                },
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
+
+  it.live(
+    "keeps checkouts with leftover quarantine, stage, or swap slots even with an empty journal under tracked-changes, and removes once cleared",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) return;
+
+        const fx = yield* createSkillsMaintenanceFixture();
+        fx.setPolicy("tracked-changes");
+
+        const opHex = "0123456789abcdef0123456789abcdef";
+        const cases = [
+          {
+            name: "quarantine-slot",
+            relSlotPath: `.t3-skill-quarantine-${opHex}`,
+            createAgentsDir: false,
+          },
+          {
+            name: "stage-slot",
+            relSlotPath: `.t3-skill-stage-${opHex}`,
+            createAgentsDir: false,
+          },
+          {
+            name: "swap-slot",
+            relSlotPath: `.agents/skills/.t3-skill-swap-${opHex}`,
+            createAgentsDir: true,
+          },
+        ] as const;
+
+        let destructiveCalls = 0;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          for (const testCase of cases) {
+            const threadId = ThreadId.make(`thread-leftover-${testCase.name}`);
+            const { wtPath } = yield* fx.addWorktree(testCase.name, threadId, {
+              createAgentsDir: testCase.createAgentsDir,
+            });
+            fx.setThreads(fx.getThreads().filter((t) => t.id === threadId));
+            const slotDir = fx.path.join(wtPath, testCase.relSlotPath);
+            NodeFS.mkdirSync(slotDir, { recursive: true });
+            NodeFS.writeFileSync(fx.path.join(slotDir, "SKILL.md"), "# leftover\n");
+
+            destructiveCalls = 0;
+            const keptReport = yield* cleanup.runNow;
+            expect(keptReport.counts.removed).toBe(0);
+            expect(keptReport.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "kept",
+              reason: "Leftover Skills operation files remain in this checkout",
+            });
+            expect(destructiveCalls).toBe(0);
+            expect(NodeFS.readFileSync(fx.path.join(slotDir, "SKILL.md"), "utf8")).toBe(
+              "# leftover\n",
+            );
+
+            // Clearing the leftover slot allows the next cleanup pass to remove the worktree.
+            NodeFS.rmSync(slotDir, { recursive: true, force: true });
+            const removedReport = yield* cleanup.runNow;
+            expect(removedReport.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(NodeFS.existsSync(wtPath)).toBe(false);
+          }
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapGit: (base) => ({
+                ...base,
+                execute: (input) => {
+                  if (
+                    (input.args.includes("clean") && input.args.includes("-ffdx")) ||
+                    (input.args.includes("worktree") && input.args.includes("remove"))
+                  ) {
+                    destructiveCalls += 1;
+                  }
+                  return base.execute(input);
+                },
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
+
+  it.live(
+    "fails closed (R-89) on unreadable checkout directories, SQL claim lookup errors, and worker listLeftovers failures, and skips worker on unsupported hosts",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) return;
+
+        const fx = yield* createSkillsMaintenanceFixture();
+        fx.setPolicy("tracked-changes");
+        const threadId = ThreadId.make("thread-maint-r89");
+        const { wtPath } = yield* fx.addWorktree("r89", threadId, { createAgentsDir: true });
+        const skillsDir = fx.path.join(wtPath, ".agents", "skills");
+
+        let failClaimRead = false;
+        let failWorkerLeftovers = false;
+        let lockSkillsDirAfterMeasure = false;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          // 1. SQL claim lookup error -> fail-closed keep.
+          failClaimRead = true;
+          const sqlErrReport = yield* cleanup.runNow;
+          failClaimRead = false;
+          expect(sqlErrReport.counts.removed).toBe(0);
+          expect(sqlErrReport.entries.find((e) => e.path === wtPath)).toMatchObject({
+            outcome: "kept",
+            reason: "Skills safety state could not be verified",
+          });
+          expect(NodeFS.existsSync(wtPath)).toBe(true);
+
+          // 2. Worker listLeftovers error -> fail-closed keep.
+          failWorkerLeftovers = true;
+          const workerErrReport = yield* cleanup.runNow;
+          failWorkerLeftovers = false;
+          expect(workerErrReport.counts.removed).toBe(0);
+          expect(workerErrReport.entries.find((e) => e.path === wtPath)).toMatchObject({
+            outcome: "kept",
+            reason: "Skills safety state could not be verified",
+          });
+          expect(NodeFS.existsSync(wtPath)).toBe(true);
+
+          // 3. Unreadable .agents/skills before cleanup starts -> kept, never deleted.
+          yield* Effect.acquireUseRelease(
+            Effect.sync(() => NodeFS.chmodSync(skillsDir, 0o000)),
+            () =>
+              Effect.gen(function* () {
+                const report = yield* cleanup.runNow;
+                expect(report.counts.removed).toBe(0);
+                expect(report.entries.find((e) => e.path === wtPath)?.outcome).toBe("kept");
+                expect(NodeFS.existsSync(wtPath)).toBe(true);
+              }),
+            () => Effect.sync(() => NodeFS.chmodSync(skillsDir, 0o755)),
+          );
+
+          // 4. .agents/skills becomes unreadable after measureWorktree -> Window 2 gate keeps with R-89 reason.
+          yield* Effect.ensuring(
+            Effect.gen(function* () {
+              lockSkillsDirAfterMeasure = true;
+              const report = yield* cleanup.runNow;
+              lockSkillsDirAfterMeasure = false;
+              expect(report.counts.removed).toBe(0);
+              expect(report.entries.find((e) => e.path === wtPath)).toMatchObject({
+                outcome: "kept",
+                reason: "Skills safety state could not be verified",
+              });
+              expect(NodeFS.existsSync(wtPath)).toBe(true);
+            }),
+            Effect.sync(() => {
+              lockSkillsDirAfterMeasure = false;
+              if (NodeFS.existsSync(skillsDir)) NodeFS.chmodSync(skillsDir, 0o755);
+            }),
+          );
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapJournal: (base) => ({
+                ...base,
+                findActiveClaimForRoots: (input) =>
+                  failClaimRead
+                    ? Effect.fail(
+                        new SqlError.SqlError({
+                          reason: new SqlError.UnknownError({
+                            cause: new Error("simulated-db-error"),
+                          }),
+                        }),
+                      )
+                    : base.findActiveClaimForRoots(input),
+              }),
+              wrapWorker: (base) => ({
+                ...base,
+                dispatch: (job) =>
+                  failWorkerLeftovers && job.op === "listLeftovers"
+                    ? Effect.fail(
+                        new SkillWorker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                      )
+                    : base.dispatch(job),
+              }),
+              wrapFs: (baseFs) => ({
+                ...baseFs,
+                readDirectory: (directory, options) =>
+                  baseFs.readDirectory(directory, options).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        if (lockSkillsDirAfterMeasure && directory === skillsDir) {
+                          lockSkillsDirAfterMeasure = false;
+                          NodeFS.chmodSync(skillsDir, 0o000);
+                        }
+                      }),
+                    ),
+                  ),
+              }),
+            }),
+          ),
+        );
+
+        // 5. Unsupported host (win32/x64): active claim still keeps, clean checkout removes without calling worker.
+        const fxWin = yield* createSkillsMaintenanceFixture();
+        const winThread = ThreadId.make("thread-maint-win");
+        const { wtPath: wtWin } = yield* fxWin.addWorktree("win", winThread);
+        let winLeftoverCalls = 0;
+
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const journal = yield* SkillJournal.SkillOperationJournal;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const wtStat = NodeFS.lstatSync(wtWin, { bigint: true });
+          const rootKeys = buildMaintenanceRootKeys({
+            projectId: SKILLS_PROJECT_ID,
+            canonicalCheckoutPath: NodeFS.realpathSync(wtWin),
+            boundaryIdentity: { dev: wtStat.dev, ino: wtStat.ino },
+          });
+          const op = yield* journal.reserve(
+            {
+              issuerSessionId: SKILLS_SESSION.sessionId,
+              requestId: SkillOperationRequestId.make("req-maint-win-claim"),
+              targetIdentity: SkillOperationTargetIdentity.make("skill:v1:maint-win-claim"),
+              kind: "setup",
+              preconditionDigest: "b".repeat(64),
+              plan: { fixture: "win-claim" },
+              steps: [{ preimage: "before", postimage: "after", undo: null }],
+            },
+            {
+              projectId: SKILLS_PROJECT_ID,
+              claims: [
+                {
+                  logicalRootKey: rootKeys.logicalRootKeys[0]!,
+                  physicalRootKey: rootKeys.physicalRootKeys[0]!,
+                  leafKey: null,
+                },
+              ],
+              checkLive: Effect.succeed(true),
+            },
+          );
+          expect(op.kind).toBe("reserved");
+
+          const keptReport = yield* cleanup.runNow;
+          expect(keptReport.entries.find((e) => e.path === wtWin)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation is active in this checkout",
+          });
+          expect(winLeftoverCalls).toBe(0);
+
+          yield* journal.finish(op.operation.opId, "conflict");
+          const removedReport = yield* cleanup.runNow;
+          expect(removedReport.entries.find((e) => e.path === wtWin)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(winLeftoverCalls).toBe(0);
+          expect(NodeFS.existsSync(wtWin)).toBe(false);
+        }).pipe(
+          Effect.provide(
+            fxWin.buildRuntimeLayer({
+              platform: "win32",
+              architecture: "x64",
+              wrapWorker: (base) => ({
+                ...base,
+                dispatch: (job) => {
+                  if (job.op === "listLeftovers") winLeftoverCalls += 1;
+                  return base.dispatch(job);
+                },
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
+
+  it.live(
+    "gates Window 1 (taskFolders.remove and inspectCheckout) for nested slots, busy permit, unreadable dirs, non-Git projectPath, permit release on throw, and clean removal",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) return;
+
+        const fx = yield* createSkillsMaintenanceFixture();
+        fx.setPolicy("tracked-changes");
+
+        const trackedRepository = Effect.fnUntraced(function* (name: string) {
+          const folder = fx.path.join(fx.repo, "dist", name);
+          yield* fx.fs.makeDirectory(folder, { recursive: true });
+          yield* fx.runGit(folder, ["init", "-b", "main"]);
+          yield* fx.runGit(folder, ["config", "user.email", "cleanup@example.test"]);
+          yield* fx.runGit(folder, ["config", "user.name", "Cleanup test"]);
+          yield* fx.fs.writeFileString(fx.path.join(folder, "tracked.txt"), `${name}\n`);
+          yield* fx.runGit(folder, ["add", "."]);
+          yield* fx.runGit(folder, ["commit", "-m", "initial"]);
+          return { name, path: folder };
+        });
+
+        const api = yield* trackedRepository("api");
+        const web = yield* trackedRepository("web");
+
+        const tfContext = yield* Layer.build(
+          layerTaskFoldersWithGit({
+            workspaceRoot: fx.repo,
+            trackedFolders: [api, web],
+            thread: null,
+          }).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerConfig.layerTest(fx.repo, fx.path.join(fx.root, "t3")),
+                NodeCrypto.layer,
+              ).pipe(Layer.provideMerge(NodeServices.layer)),
+            ),
+          ),
+        );
+        const realTaskFolders = Context.get(tfContext, TaskFolders.TaskFolders);
+        const plan = yield* realTaskFolders.plan({ projectId: SKILLS_PROJECT_ID });
+        const { taskFolder } = yield* realTaskFolders.create({
+          plan: plan!,
+          branch: "task-maint",
+          projectStart: { refName: "main", baseRefName: "main" },
+          startFromOrigin: false,
+        });
+        const tfRoot = taskFolder.root;
+        const apiWorktree = fx.path.join(tfRoot, "dist", "api");
+        const webWorktree = fx.path.join(tfRoot, "dist", "web");
+
+        const opHex = "abcdef0123456789abcdef0123456789";
+        const apiSlot = fx.path.join(apiWorktree, `.t3-skill-quarantine-${opHex}`);
+        NodeFS.mkdirSync(apiSlot, { recursive: true });
+        NodeFS.writeFileSync(fx.path.join(apiSlot, "SKILL.md"), "# keep api\n");
+
+        const tfThread = shell({
+          id: ThreadId.make("thread-maint-tf"),
+          projectId: SKILLS_PROJECT_ID,
+          title: "Task Folder Thread",
+          branch: "task-maint",
+          worktreePath: tfRoot,
+          settledAt: DateTime.makeUnsafe(Date.parse(SKILLS_AT)),
+        });
+        fx.setThreads([tfThread]);
+
+        let removeCalls = 0;
+        let throwOnRemove = false;
+        fx.setTaskFolders({
+          find: (target) => realTaskFolders.find(target),
+          remove: (input) =>
+            Effect.gen(function* () {
+              removeCalls += 1;
+              if (throwOnRemove) {
+                return yield* new TaskFolderError({
+                  operation: "remove",
+                  detail: "simulated task folder remove failure",
+                });
+              }
+              return yield* realTaskFolders.remove(input);
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const executor = yield* SkillExecutor.SkillOperationExecutor;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          // 1. Busy permit: taskFolders.remove is NOT called at all.
+          const holdEntered = yield* Deferred.make<void>();
+          const releaseHold = yield* Deferred.make<void>();
+          const holder = yield* Effect.forkChild(
+            executor.withMaintenancePermit(
+              Effect.gen(function* () {
+                yield* Deferred.succeed(holdEntered, undefined);
+                yield* Deferred.await(releaseHold);
+              }),
+            ),
+          );
+          yield* Deferred.await(holdEntered);
+          removeCalls = 0;
+          const busyReport = yield* cleanup.runNow;
+          expect(removeCalls).toBe(0);
+          expect(busyReport.entries.find((e) => e.path === tfRoot)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation is in progress",
+          });
+          yield* Deferred.succeed(releaseHold, undefined);
+          yield* Fiber.join(holder);
+
+          // 2. Throwing taskFolders.remove releases the maintenance permit unconditionally.
+          throwOnRemove = true;
+          const failReport = yield* cleanup.runNow;
+          throwOnRemove = false;
+          expect(failReport.entries.find((e) => e.path === tfRoot)?.outcome).toBe("failed");
+          expect(yield* executor.withMaintenancePermit(Effect.succeed("released"))).toEqual({
+            kind: "acquired",
+            value: "released",
+          });
+
+          // 3. Leftover slot in nested `api`: `api` kept with Skills reason, `web` removed cleanly, root kept.
+          const nestedReport = yield* cleanup.runNow;
+          expect(nestedReport.entries.find((e) => e.path === apiWorktree)).toMatchObject({
+            outcome: "kept",
+            reason: "Leftover Skills operation files remain in this checkout",
+          });
+          expect(nestedReport.entries.find((e) => e.path === webWorktree)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(nestedReport.entries.find((e) => e.path === tfRoot)).toMatchObject({
+            outcome: "kept",
+            reason: "Holds a repository that was kept",
+          });
+          expect(NodeFS.existsSync(apiSlot)).toBe(true);
+          expect(NodeFS.existsSync(webWorktree)).toBe(false);
+
+          // 4. Clear `api`'s leftover slot, then make `api/.agents/skills` unreadable -> inspectCheckout fails closed.
+          NodeFS.rmSync(apiSlot, { recursive: true, force: true });
+          const apiSkillsDir = fx.path.join(apiWorktree, ".agents", "skills");
+          NodeFS.mkdirSync(apiSkillsDir, { recursive: true });
+          yield* Effect.acquireUseRelease(
+            Effect.sync(() => NodeFS.chmodSync(apiSkillsDir, 0o000)),
+            () =>
+              Effect.gen(function* () {
+                const unreadableReport = yield* cleanup.runNow;
+                expect(unreadableReport.entries.find((e) => e.path === apiWorktree)).toMatchObject({
+                  outcome: "kept",
+                  reason: "Skills safety state could not be verified",
+                });
+                expect(NodeFS.existsSync(apiWorktree)).toBe(true);
+              }),
+            () => Effect.sync(() => NodeFS.chmodSync(apiSkillsDir, 0o755)),
+          );
+
+          // 5. Clean task folder with no Skills state -> removed cleanly.
+          const cleanReport = yield* cleanup.runNow;
+          expect(cleanReport.entries.find((e) => e.path === apiWorktree)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(cleanReport.entries.find((e) => e.path === tfRoot)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(NodeFS.existsSync(tfRoot)).toBe(false);
+
+          // 6. Non-Git projectPath (projectIsWorktree: false) with a leftover slot -> kept before taskFolders.remove runs.
+          const plainFolder = fx.path.join(fx.worktreesDir, "plain-task-folder");
+          const plainSlot = fx.path.join(plainFolder, `.t3-skill-stage-${opHex}`);
+          NodeFS.mkdirSync(plainSlot, { recursive: true });
+          fx.setThreads([
+            shell({
+              id: ThreadId.make("thread-maint-tf-plain"),
+              projectId: SKILLS_PROJECT_ID,
+              title: "Plain Task Folder",
+              branch: "plain-task",
+              worktreePath: plainFolder,
+              settledAt: DateTime.makeUnsafe(Date.parse(SKILLS_AT)),
+            }),
+          ]);
+          let plainRemoveCalls = 0;
+          fx.setTaskFolders({
+            find: () =>
+              Effect.succeed({
+                root: plainFolder,
+                projectId: SKILLS_PROJECT_ID,
+                projectRoot: fx.repo,
+                anchor: fx.repo,
+                projectPath: plainFolder,
+                projectIsWorktree: false,
+                repositories: [],
+              }),
+            remove: () =>
+              Effect.sync(() => {
+                plainRemoveCalls += 1;
+                return { removed: [plainFolder], kept: [] };
+              }),
+          });
+          const plainReport = yield* cleanup.runNow;
+          expect(plainRemoveCalls).toBe(0);
+          expect(plainReport.entries.find((e) => e.path === plainFolder)).toMatchObject({
+            outcome: "kept",
+            reason: "Leftover Skills operation files remain in this checkout",
+          });
+          expect(NodeFS.existsSync(plainSlot)).toBe(true);
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
+
+  it.live(
+    "removes a checkout with no Skills state identically to base with 1 permit attempt, 1 indexed claim read, and 1 scoped listLeftovers observation",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) return;
+
+        const fx = yield* createSkillsMaintenanceFixture();
+        const threadId = ThreadId.make("thread-maint-clean");
+        const { wtPath } = yield* fx.addWorktree("clean-no-skills", threadId);
+
+        let permitAttempts = 0;
+        let claimLookups = 0;
+        let listLeftoversCalls = 0;
+        const gitOps: Array<{ readonly operation: string; readonly args: ReadonlyArray<string> }> =
+          [];
+
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const report = yield* cleanup.runNow;
+          expect(report.counts).toEqual({ removed: 1, kept: 0, failed: 0 });
+          expect(report.entries).toHaveLength(1);
+          expect(report.entries[0]).toMatchObject({
+            kind: "worktree",
+            outcome: "removed",
+            path: wtPath,
+            projectPath: fx.repo,
+            threadId,
+          });
+          expect(report.entries[0]?.reason).toMatch(/^Settled for \d+ days$/u);
+          expect(report.entries[0]?.bytes).toBeGreaterThan(0);
+          expect(NodeFS.existsSync(wtPath)).toBe(false);
+
+          expect(permitAttempts).toBe(1);
+          expect(claimLookups).toBe(1);
+          expect(listLeftoversCalls).toBe(1);
+          // Zero Skills-triggered Git commands: every Git command belongs solely to StorageCleanup.
+          expect(gitOps.every((entry) => entry.operation.startsWith("StorageCleanup."))).toBe(true);
+          expect(
+            gitOps.some(
+              (entry) => entry.args.includes("worktree") && entry.args.includes("remove"),
+            ),
+          ).toBe(true);
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapExecutor: (base) => ({
+                ...base,
+                withMaintenancePermit: (effect) => {
+                  permitAttempts += 1;
+                  return base.withMaintenancePermit(effect);
+                },
+              }),
+              wrapJournal: (base) => ({
+                ...base,
+                findActiveClaimForRoots: (input) => {
+                  claimLookups += 1;
+                  return base.findActiveClaimForRoots(input);
+                },
+              }),
+              wrapWorker: (base) => ({
+                ...base,
+                dispatch: (job) => {
+                  if (job.op === "listLeftovers") listLeftoversCalls += 1;
+                  return base.dispatch(job);
+                },
+              }),
+              wrapGit: (base) => ({
+                ...base,
+                execute: (input) => {
+                  gitOps.push({ operation: input.operation, args: input.args });
+                  return base.execute(input);
+                },
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
+
+  it.live(
+    "keeps a repair-required checkout across a server restart without applying repair, and removes it only after deleted-thread R-90 acknowledge and manual slot clearance",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) return;
+
+        const fx = yield* createSkillsMaintenanceFixture();
+        const threadId = ThreadId.make("thread-maint-restart");
+        const { wtPath, threadShell } = yield* fx.addWorktree("restart", threadId, {
+          createAgentsDir: true,
+        });
+
+        let failDiscard = false;
+        let origRemoveOpId!: SkillOperationId;
+        let quarantineDir!: string;
+
+        // Runtime 1: create repair-required operation with intact quarantine, verify Pass 1 keeps it.
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const pkgRef = yield* fx.importSkillPackage({
+            packageId: "pkg-restart-demo",
+            componentId: "restart-demo",
+            skillMd: "---\nname: restart-demo\ndescription: restart\n---\n# restart\n",
+          });
+          const installed = yield* fx.installSkillCopy({
+            threadId,
+            leaf: "restart-demo",
+            ref: pkgRef,
+            requestId: "req-maint-restart-install",
+          });
+
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            placementId: installed.placementId,
+          });
+          expect(remPrev.status).toBe("ready");
+          if (remPrev.status !== "ready") return;
+
+          failDiscard = true;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-maint-restart-remove"),
+          });
+          failDiscard = false;
+          expect(remRes.operation.status).toBe("repair-required");
+          origRemoveOpId = remRes.operation.opId;
+          quarantineDir = fx.path.join(wtPath, `.t3-skill-quarantine-${origRemoveOpId}`);
+          expect(NodeFS.existsSync(quarantineDir)).toBe(true);
+
+          const pass1 = yield* cleanup.runNow;
+          expect(pass1.counts.removed).toBe(0);
+          expect(pass1.entries.find((e) => e.path === wtPath)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation requires repair in this checkout",
+          });
+          expect(NodeFS.existsSync(quarantineDir)).toBe(true);
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (base) => ({
+                ...base,
+                dispatch: (job) =>
+                  failDiscard && job.op === "discard"
+                    ? Effect.fail(
+                        new SkillWorker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                      )
+                    : base.dispatch(job),
+              }),
+            }),
+          ),
+        );
+
+        // Runtime 2 (brand new server instance on the same SQLite DB & checkout):
+        // Startup must NOT apply/finish/retire the repair; Pass 2 still keeps; deleted thread still
+        // keeps; explicit R-90 present-unregistered acknowledge retires claim but leaves slot ->
+        // Pass 2c keeps for leftover slot -> manual slot removal -> Pass 3 removes worktree!
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const journal = yield* SkillJournal.SkillOperationJournal;
+          const placements = yield* SkillPlacements;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          const sql = yield* SqlClient.SqlClient;
+
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+          const persistedAfterStart = yield* journal.findById(origRemoveOpId, {
+            includePaths: false,
+          });
+          expect(persistedAfterStart?.status).toBe("repair-required");
+
+          // Pass 2: live thread after restart -> still kept for repair-required.
+          const pass2 = yield* cleanup.runNow;
+          expect(pass2.counts.removed).toBe(0);
+          expect(pass2.entries.find((e) => e.path === wtPath)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation requires repair in this checkout",
+          });
+          expect(NodeFS.existsSync(quarantineDir)).toBe(true);
+
+          // Soft-delete the thread while the checkout remains on disk.
+          const deletedShell: OrchestrationV2ThreadShell = {
+            ...threadShell,
+            deletedAt: DateTime.makeUnsafe(Date.parse(SKILLS_AT)),
+          };
+          fx.setThreads([deletedShell]);
+          yield* sql`
+            INSERT OR REPLACE INTO orchestration_v2_projection_threads (
+              thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+              created_at, updated_at, archived_at, deleted_at, payload_json
+            ) VALUES (
+              ${threadId}, ${SKILLS_PROJECT_ID}, ${deletedShell.title}, 'codex', 'full-access', 'default',
+              ${SKILLS_AT}, ${SKILLS_AT}, NULL, ${SKILLS_AT}, ${JSON.stringify(deletedShell)}
+            )
+          `;
+
+          // Pass 2b: deleted thread with worktreeOnDelete -> still kept while repair-required claim holds.
+          const pass2b = yield* cleanup.runNow;
+          expect(pass2b.counts.removed).toBe(0);
+          expect(pass2b.entries.find((e) => e.path === wtPath)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation requires repair in this checkout",
+          });
+
+          // Explicit R-90 present-unregistered acknowledge retires the parent and drops claims without touching disk.
+          const ackPreview = yield* placements.previewCopyRepair({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            opId: origRemoveOpId,
+            disposition: "acknowledge",
+          });
+          expect(ackPreview.status).toBe("ready");
+          if (ackPreview.status !== "ready") return;
+          expect(ackPreview.finishDisposition).toBe("checkout-unregistered");
+          const ackApplied = yield* placements.applyCopyRepair({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            reviewId: ackPreview.reviewId,
+            requestId: SkillOperationRequestId.make("req-maint-restart-ack"),
+          });
+          expect(ackApplied.operation.status).toBe("applied");
+          expect((yield* journal.findById(origRemoveOpId, { includePaths: false }))?.status).toBe(
+            "retired",
+          );
+          expect(NodeFS.existsSync(quarantineDir)).toBe(true);
+
+          // Pass 2c: claim is gone, but the untouched quarantine directory keeps the checkout as leftover-slot.
+          const pass2c = yield* cleanup.runNow;
+          expect(pass2c.counts.removed).toBe(0);
+          expect(pass2c.entries.find((e) => e.path === wtPath)).toMatchObject({
+            outcome: "kept",
+            reason: "Leftover Skills operation files remain in this checkout",
+          });
+
+          // After the person manually clears the leftover quarantine directory, Pass 3 removes the worktree.
+          NodeFS.rmSync(quarantineDir, { recursive: true, force: true });
+          const pass3 = yield* cleanup.runNow;
+          expect(pass3.counts.removed).toBe(1);
+          expect(pass3.entries.find((e) => e.path === wtPath)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(NodeFS.existsSync(wtPath)).toBe(false);
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
+});
