@@ -1,3 +1,14 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The native fixture launches the pinned relay entry points.
+import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Native subprocesses use the exact worktree migration artifacts.
+import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Native subprocesses and the old entry point use a disposable directory.
+import * as NodeFS from "node:fs";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The child entry points and paths are resolved before the process starts.
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { describe, expect, it } from "@effect/vitest";
 import type * as PgClient from "@effect/sql-pg/PgClient";
 import * as Effect from "effect/Effect";
@@ -16,7 +27,83 @@ import {
   migrateThrough,
 } from "./testDatabase.ts";
 
+it.effect.each([
+  { mode: "verify-full", files: "explicit", tls: true, chainOnly: false },
+  { mode: "verify-ca", files: "explicit", tls: true, chainOnly: true },
+  { mode: "verify-full", files: "system", tls: true, chainOnly: false },
+  { mode: "verify-ca", files: "system", tls: true, chainOnly: true },
+  { mode: "prefer", files: "explicit", tls: true, chainOnly: false },
+  { mode: "allow", files: "explicit", tls: true, chainOnly: false },
+  { mode: "disable", files: "explicit", tls: false, chainOnly: false },
+  { mode: "verify-full", files: "none", tls: false, chainOnly: false },
+  { mode: "verify-ca", files: "none", tls: false, chainOnly: false },
+  { mode: "prefer", files: "none", tls: false, chainOnly: false },
+] as const)(
+  "builds client options lazily with sslmode=$mode and $files TLS files",
+  ({ mode, files, tls, chainOnly }) =>
+    Effect.gen(function* () {
+      const filesystem = yield* FileSystem.FileSystem;
+      const directory = yield* filesystem.makeTempDirectoryScoped();
+      const url = new URL("postgresql://fixture@127.0.0.1:1/fixture");
+      url.searchParams.set("sslmode", mode);
+      const contents = {
+        sslrootcert: "ca-fixture",
+        sslcert: "cert-fixture",
+        sslkey: "key-fixture",
+      };
+      if (files === "system") url.searchParams.set("sslrootcert", "system");
+      if (files === "explicit") {
+        for (const [option, value] of Object.entries(contents)) {
+          const path = NodePath.join(directory, option);
+          yield* filesystem.writeFileString(path, value);
+          url.searchParams.set(option, path);
+        }
+      }
+      const { $client } = yield* RelayDb.RelayDb.pipe(
+        Effect.provide(Database.layer(Redacted.make(url.href))),
+      );
+      const options = $client.config.ssl;
+      if (!tls) {
+        expect(options).toBeUndefined();
+        return;
+      }
+      expect(typeof options).toBe("object");
+      if (typeof options !== "object") return;
+      expect(options.ca === (files === "system" ? undefined : contents.sslrootcert)).toBe(true);
+      expect(options.cert === (files === "system" ? undefined : contents.sslcert)).toBe(true);
+      expect(options.key === (files === "system" ? undefined : contents.sslkey)).toBe(true);
+      expect(options.rejectUnauthorized).not.toBe(false);
+      if (chainOnly) {
+        expect(options.checkServerIdentity?.("fixture", {} as never)).toBeUndefined();
+        expect(options.checkServerIdentity).toBeTypeOf("function");
+      } else {
+        expect(options.checkServerIdentity).toBeUndefined();
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
+);
+
+it.effect("names an unreadable TLS option without exposing the configured path", () =>
+  Effect.gen(function* () {
+    const filesystem = yield* FileSystem.FileSystem;
+    const directory = yield* filesystem.makeTempDirectoryScoped();
+    const path = NodePath.join(directory, "absent-ca");
+    const url = new URL("postgresql://fixture@127.0.0.1/fixture?sslmode=verify-full");
+    url.searchParams.set("sslrootcert", path);
+    const result = yield* RelayDb.RelayDb.pipe(
+      Effect.provide(Database.layer(Redacted.make(url.href))),
+      Effect.result,
+    );
+    expect(result._tag).toBe("Failure");
+    if (result._tag === "Failure") {
+      expect(result.failure.message).toBe("Could not read the PostgreSQL sslrootcert file.");
+      expect(result.failure.message.includes(path)).toBe(false);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
+);
+
 const teamId = "00000000-0000-4000-a000-000000000010";
+const previousVaultMigration = "20261124133716_ws_connect_display_name";
+const vaultMigration = "20261202090000_ws_connect_vault";
 const admin = "00000000-0000-4000-a000-000000000011";
 const member = "00000000-0000-4000-a000-000000000012";
 const disabled = "00000000-0000-4000-a000-000000000013";
@@ -130,6 +217,17 @@ const registrySnapshot = (sql: PgClient.PgClient, teamNamespace: string) =>
 const journal = (sql: PgClient.PgClient) =>
   sql`SELECT * FROM drizzle.__drizzle_migrations ORDER BY id`;
 
+const grantRuntime = Effect.fn("VaultDatabaseFixture.grantRuntime")(function* (
+  sql: PgClient.PgClient,
+  group: string,
+) {
+  yield* sql`GRANT USAGE ON SCHEMA public, drizzle TO ${sql(group)}`;
+  yield* sql`GRANT SELECT ON drizzle.__drizzle_migrations TO ${sql(group)}`;
+  yield* sql`GRANT SELECT ON SEQUENCE drizzle.__drizzle_migrations_id_seq TO ${sql(group)}`;
+  yield* sql`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${sql(group)}`;
+  yield* sql`GRANT USAGE, SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq TO ${sql(group)}`;
+});
+
 const seedAdminSession = Effect.fn("TeamsUpgradeFixture.seedAdminSession")(function* (
   sql: PgClient.PgClient,
 ) {
@@ -147,6 +245,7 @@ describe("self-hosted teams migration", () => {
     "20261123012526_team_host_link_approvals",
     "20261123021556_ws_connect_audit_reads",
     "20261124133716_ws_connect_display_name",
+    vaultMigration,
   ])("refuses to migrate if %s is missing", (migration) =>
     Effect.gen(function* () {
       const sql = yield* seedBaseline();
@@ -278,6 +377,7 @@ describe("self-hosted teams migration", () => {
         "20261123012526_team_host_link_approvals",
         "20261123021556_ws_connect_audit_reads",
         "20261124133716_ws_connect_display_name",
+        vaultMigration,
       ]);
       yield* Database.migrate;
       expect(yield* journal(sql)).toEqual(afterJournal);
@@ -394,7 +494,10 @@ it.effect(
 
       yield* Database.migrate;
       const migratedJournal = yield* journal(sql);
-      expect(migratedJournal).toHaveLength(previousJournal.length + 1);
+      expect(migratedJournal.slice(previousJournal.length).map(({ name }) => name)).toEqual([
+        previousVaultMigration,
+        vaultMigration,
+      ]);
       expect(
         yield* sql`SELECT display_name FROM ws_connect_users WHERE user_id = ${admin}`,
       ).toEqual([{ display_name: null }]);
@@ -422,7 +525,964 @@ it.effect(
     ),
 );
 
-if (process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined) {
+describe("Vault R1 migration", () => {
+  it("freezes the migration SQL and its Drizzle snapshot", () => {
+    const directory = new URL(`../../migrations/postgres/${vaultMigration}/`, import.meta.url);
+    for (const [file, hash] of [
+      ["migration.sql", "c4a4916ac01b53de1bed53632758726dcc19a4f87aefaab28d4f55a6c8aa2cf6"],
+      ["snapshot.json", "4374dc488a3a113d7365218b42adde7923770e059bcfac3004769ca3dc0541d7"],
+    ] as const) {
+      expect(
+        NodeCrypto.createHash("sha256")
+          .update(NodeFS.readFileSync(new URL(file, directory)))
+          .digest("hex"),
+      ).toBe(hash);
+    }
+  });
+
+  it.effect("refuses a pre-R1 ledger and a superuser on an exact ledger", () =>
+    Effect.gen(function* () {
+      yield* migrateThrough(previousVaultMigration);
+      expect(yield* Effect.result(Database.assertServingDatabase())).toMatchObject({
+        _tag: "Failure",
+        failure: { message: expect.stringContaining("Run the relay migration") },
+      });
+      yield* Database.migrate;
+      yield* Database.assertMigrationLedger();
+      expect(yield* Effect.result(Database.assertServingDatabase())).toMatchObject({
+        _tag: "Failure",
+        failure: { message: expect.stringContaining("restricted PostgreSQL serving role") },
+      });
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
+  it.effect("rejects a wrong hash before applying pending migrations", () =>
+    Effect.gen(function* () {
+      yield* migrateThrough(previousVaultMigration);
+      const { $client: sql } = yield* RelayDb.RelayDb;
+      yield* sql`
+        UPDATE drizzle.__drizzle_migrations SET hash = repeat('0', 64)
+        WHERE name = ${previousVaultMigration}
+      `;
+      const before = yield* journal(sql);
+      expect((yield* Effect.result(Database.migrate))._tag).toBe("Failure");
+      expect(yield* journal(sql)).toEqual(before);
+      expect(yield* sql`SELECT to_regclass('ws_vault_state') AS state`).toEqual([{ state: null }]);
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
+  it.effect("adds only the initial singleton to the pinned Teams and Audit database", () =>
+    Effect.gen(function* () {
+      yield* migrateThrough(previousVaultMigration);
+      const { $client: sql } = yield* RelayDb.RelayDb;
+      yield* sql`
+        INSERT INTO ws_connect_users (user_id, username, role, enabled, password_hash)
+        VALUES (${admin}, 'fixture-admin', 'admin', true, 'inert-fixture')
+      `;
+      yield* sql`INSERT INTO ws_connect_teams (id, name) VALUES (${teamId}, 'Before Vault')`;
+      yield* sql`
+        INSERT INTO ws_connect_team_members (user_id, team_id, role)
+        VALUES (${admin}, ${teamId}, 'admin')
+      `;
+      yield* sql`
+        INSERT INTO ws_connect_audit_events
+          (actor_id, actor_name, action, team_id, target_type, target_id, details)
+        VALUES (${admin}, 'fixture-admin', 'team.create', ${teamId}, 'team', ${teamId}, '{}')
+      `;
+      const legacyRows = sql`
+        SELECT to_jsonb(accounts) AS account, to_jsonb(teams) AS team,
+               to_jsonb(members) AS membership, to_jsonb(events) AS event
+        FROM ws_connect_users AS accounts
+        JOIN ws_connect_team_members AS members USING (user_id)
+        JOIN ws_connect_teams AS teams ON teams.id = members.team_id
+        JOIN ws_connect_audit_events AS events ON events.team_id = teams.id
+      `;
+      const before = yield* legacyRows;
+      const beforeJournal = yield* journal(sql);
+
+      yield* Database.migrate;
+
+      expect(yield* legacyRows).toEqual(before);
+      const afterJournal = yield* journal(sql);
+      expect(afterJournal.slice(0, -1)).toEqual(beforeJournal);
+      expect(afterJournal.at(-1)?.name).toBe(vaultMigration);
+
+      const state = sql`
+        SELECT singleton, lifecycle, authority_mode, active_kek_id, kek_generation::text AS generation,
+               restore_incarnation
+        FROM ws_vault_state
+      `;
+      const initial = yield* state;
+      expect(initial).toEqual([
+        {
+          singleton: 1,
+          lifecycle: "unprovisioned",
+          authority_mode: "disabled",
+          active_kek_id: null,
+          generation: "0",
+          restore_incarnation: expect.stringMatching(/^[0-9a-f-]{36}$/u),
+        },
+      ]);
+      yield* Database.migrate;
+      expect(yield* state).toEqual(initial);
+      expect(yield* journal(sql)).toEqual(afterJournal);
+
+      expect(
+        (yield* sql`SELECT tablename FROM pg_tables WHERE schemaname = 'public'
+                    AND tablename LIKE 'ws_vault_%' ORDER BY tablename`).map(
+          ({ tablename }) => tablename,
+        ),
+      ).toEqual([
+        "ws_vault_accounts",
+        "ws_vault_audit_events",
+        "ws_vault_item_ids",
+        "ws_vault_items",
+        "ws_vault_kek_canaries",
+        "ws_vault_recovery_receipts",
+        "ws_vault_spaces",
+        "ws_vault_state",
+      ]);
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
+  it.effect("enforces the ciphertext, lifecycle and audit scope CHECK corrections", () =>
+    Effect.gen(function* () {
+      yield* Database.migrate;
+      const { $client: sql } = yield* RelayDb.RelayDb;
+      yield* sql`INSERT INTO ws_connect_teams (id, name) VALUES (${teamId}, 'Vault fixture')`;
+      yield* sql`
+        INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+        VALUES (${admin}, decode(repeat('00', 12), 'hex'), decode(repeat('00', 48), 'hex'))
+      `;
+      const [space] = yield* sql<{ space_id: string }>`
+        INSERT INTO ws_vault_spaces (kind, team_id) VALUES ('team', ${teamId}) RETURNING space_id
+      `;
+      yield* sql`INSERT INTO ws_vault_item_ids (item_id) VALUES (${member})`;
+      yield* sql`
+        INSERT INTO ws_vault_items (
+          item_id, space_id, kind, version, field_count, next_field_ordinal, kek_id,
+          dek_nonce, wrapped_dek, meta_nonce, meta_ciphertext, value_nonce, value_ciphertext
+        ) VALUES (
+          ${member}, ${space!.space_id}, 'note', 1, 1, 2, ${admin},
+          decode(repeat('00', 12), 'hex'), decode(repeat('00', 48), 'hex'),
+          decode(repeat('00', 12), 'hex'), decode(repeat('00', 17), 'hex'),
+          decode(repeat('00', 12), 'hex'), decode(repeat('00', 131088), 'hex')
+        )
+      `;
+      expect(
+        (yield* Effect.result(
+          sql`UPDATE ws_vault_items SET value_ciphertext = decode(repeat('00', 131089), 'hex')`,
+        ))._tag,
+      ).toBe("Failure");
+      for (const mode of ["totp", "exception"]) {
+        expect(
+          (yield* Effect.result(sql`
+            UPDATE ws_vault_state SET lifecycle = 'recovery', authority_mode = ${mode}
+          `))._tag,
+        ).toBe("Failure");
+      }
+      yield* sql`
+        INSERT INTO ws_vault_audit_events (visibility, team_id, operator_label, action)
+        VALUES ('installation', ${teamId}, 'fixture', 'team_recover')
+      `;
+      for (const action of ["team_recover", "key_activate"]) {
+        expect(
+          (yield* Effect.result(sql`
+            INSERT INTO ws_vault_audit_events (visibility, team_id, operator_label, action)
+            VALUES ('installation', ${action === "team_recover" ? null : teamId}, 'fixture', ${action})
+          `))._tag,
+        ).toBe("Failure");
+      }
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+});
+
+it("keeps the hosted schema in sync with the frozen PostgreSQL snapshot", () => {
+  const relayRoot = NodeURL.fileURLToPath(new URL("../../", import.meta.url));
+  const result = NodeChildProcess.execFileSync(
+    NodePath.join(relayRoot, "node_modules", ".bin", "drizzle-kit"),
+    [
+      "generate",
+      "--dialect",
+      "postgresql",
+      "--schema",
+      "./src/persistence/schema.ts",
+      "--out",
+      "./migrations/postgres",
+      "--explain",
+      "--output",
+      "json",
+    ],
+    { cwd: relayRoot, encoding: "utf8" },
+  );
+  expect(JSON.parse(result)).toMatchObject({ status: "no_changes", dialect: "postgresql" });
+});
+
+const nativePostgresPort = process.env["TEAM_HOST_TEST_POSTGRES_PORT"];
+if (nativePostgresPort !== undefined) {
+  const relayRoot = NodeURL.fileURLToPath(new URL("../../", import.meta.url));
+  const relayEntryPoint = NodeURL.fileURLToPath(new URL("./main.ts", import.meta.url));
+  const previousRelayCommit = "093d194f24";
+  const clusterOwner = process.env["TEAM_HOST_TEST_POSTGRES_SUPERUSER"] ?? "postgres";
+  const fixturePath = process.env["PATH"];
+  const noListen = `
+    import { Server } from "node:net";
+    Server.prototype.listen = function () {
+      process.stderr.write("Unexpected HTTP listen attempt\\n");
+      throw new Error("Unexpected HTTP listen attempt");
+    };
+  `;
+
+  const nativeRelay = Effect.fn("VaultNativeFixture.relay")(function* () {
+    const { $client: sql } = yield* RelayDb.RelayDb;
+    const [target] = yield* sql<{ database: string; owner: string }>`
+      SELECT current_database() AS database, current_user AS owner
+    `;
+    if (
+      !target ||
+      !/^teams_[0-9a-f]{32}$/u.test(target.database) ||
+      target.owner !== "team_host_fixture"
+    ) {
+      return yield* Effect.die("Expected the disposable native relay database.");
+    }
+    const role = `vault_runtime_${NodeCrypto.randomUUID().replaceAll("-", "")}`;
+    const group = `vault_runtime_dml_${NodeCrypto.randomUUID().replaceAll("-", "")}`;
+    const fs = yield* FileSystem.FileSystem;
+    const directory = NodeFS.realpathSync(yield* fs.makeTempDirectoryScoped());
+    const listenerProbe = NodePath.join(directory, "no-listen.mjs");
+    NodeFS.writeFileSync(listenerProbe, noListen);
+    for (const name of ["config", "run", "tmp", "home", "base", "live", "staged"]) {
+      NodeFS.mkdirSync(NodePath.join(directory, name), { mode: 0o700 });
+    }
+    const liveFile = NodePath.join(directory, "live", "ring.json");
+    const childEnvironment = {
+      PATH: fixturePath,
+      HOME: NodePath.join(directory, "home"),
+      TMPDIR: NodePath.join(directory, "tmp"),
+      XDG_CONFIG_HOME: NodePath.join(directory, "config"),
+      XDG_RUNTIME_DIR: NodePath.join(directory, "run"),
+      T3CODE_HOME: NodePath.join(directory, "base"),
+    };
+
+    function administer(statement: string, database = target!.database) {
+      return NodeChildProcess.execFileSync(
+        "psql",
+        [
+          "-X",
+          "-w",
+          "-q",
+          "-At",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-h",
+          "127.0.0.1",
+          "-p",
+          nativePostgresPort!,
+          "-d",
+          database,
+          "-U",
+          clusterOwner,
+        ],
+        {
+          cwd: directory,
+          env: childEnvironment,
+          input: statement,
+          encoding: "utf8",
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      );
+    }
+
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        administer(`
+        BEGIN;
+        CREATE ROLE ${group} NOLOGIN;
+        CREATE ROLE ${role} LOGIN;
+        GRANT ${group} TO ${role};
+        COMMIT;
+      `),
+      ),
+      () =>
+        Effect.sync(() =>
+          administer(`
+        DROP OWNED BY ${role}, ${group};
+        DROP ROLE ${role}, ${group};
+      `),
+        ),
+    );
+    yield* sql`REVOKE CONNECT, TEMPORARY ON DATABASE ${sql(target.database)} FROM PUBLIC`;
+    yield* sql`REVOKE CREATE ON SCHEMA public FROM PUBLIC`;
+    yield* sql`GRANT CONNECT ON DATABASE ${sql(target.database)} TO ${sql(group)}`;
+
+    function environment(username: string) {
+      const url = new URL("postgresql://127.0.0.1");
+      url.port = nativePostgresPort!;
+      url.username = username;
+      url.pathname = target!.database;
+      return {
+        ...childEnvironment,
+        WS_CONNECT_DATABASE_URL: url.href,
+        WS_CONNECT_HOST: "127.0.0.1",
+        WS_CONNECT_PORT: "8788",
+        WS_CONNECT_VAULT_KEY_FILE: liveFile,
+      };
+    }
+
+    function runInEnvironment(
+      args: ReadonlyArray<string>,
+      env: NodeJS.ProcessEnv,
+      entryPoint = relayEntryPoint,
+    ) {
+      const result = NodeChildProcess.spawnSync(
+        process.execPath,
+        ["--import", listenerProbe, entryPoint, ...args],
+        {
+          cwd: directory,
+          env,
+          encoding: "utf8",
+          input: "synthetic relay test password\n",
+        },
+      );
+      if (result.error) throw result.error;
+      return { status: result.status, output: result.stdout + result.stderr };
+    }
+
+    const run = (args: ReadonlyArray<string>, username = role, entryPoint = relayEntryPoint) =>
+      runInEnvironment(args, environment(username), entryPoint);
+
+    function startActivation(ring: string, canary: string) {
+      return new Promise<number | null>((resolve, reject) => {
+        const child = NodeChildProcess.spawn(
+          process.execPath,
+          [
+            "--import",
+            listenerProbe,
+            relayEntryPoint,
+            "vault-provision",
+            "activate",
+            "--ring-file",
+            ring,
+            "--canary-file",
+            canary,
+            "--operator",
+            "fixture-operator",
+          ],
+          { cwd: directory, env: environment(role), stdio: "ignore" },
+        );
+        child.once("error", reject);
+        child.once("close", resolve);
+      });
+    }
+
+    return {
+      startActivation,
+      environment,
+      directory,
+      liveFile,
+      sql,
+      role,
+      group,
+      owner: target.owner,
+      database: target.database,
+      run,
+      runInEnvironment,
+      administer,
+    };
+  });
+
+  function expectRefused(result: { status: number | null; output: string }, message: string) {
+    expect(result.status).toBe(1);
+    expect(result.output).toContain(message);
+    expect(result.output).not.toContain("Unexpected HTTP listen attempt");
+  }
+
+  it.live("accepts serving logins with quoted PostgreSQL identifiers", () =>
+    Effect.gen(function* () {
+      const { sql, run, role, group, administer } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      for (const suffix of ["Upper", ".dot", " space"]) {
+        const quotedRole = role + suffix;
+        administer(`ALTER ROLE ${role} RENAME TO "${quotedRole}";`);
+        try {
+          expectRefused(run(["serve"], quotedRole), "Vault is unprovisioned");
+        } finally {
+          administer(`ALTER ROLE "${quotedRole}" RENAME TO ${role};`);
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("keeps a decoy database untouched when a maintenance child has the wrong target", () =>
+    Effect.gen(function* () {
+      const { sql, run, owner } = yield* nativeRelay();
+      for (const command of ["migrate", "restore-fence"]) {
+        expectRefused(
+          run([command, "--quarantine-database", "expected_quarantine"], owner),
+          "connected to a different database",
+        );
+        expect(yield* sql`SELECT to_regnamespace('drizzle') IS NULL AS untouched`).toEqual([
+          { untouched: true },
+        ]);
+      }
+      expect(run(["restore-fence"], owner).status).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("runs the offline CLI only with the dedicated recovery login and exact plan", () =>
+    Effect.gen(function* () {
+      const fixture = yield* nativeRelay();
+      const identifier = NodeCrypto.randomUUID().replaceAll("-", "");
+      const quarantine = `vault_restore_${identifier}`;
+      const maintenanceRole = `vault_owner_${identifier}`;
+      yield* Effect.acquireRelease(
+        Effect.sync(() => fixture.administer(`CREATE ROLE ${maintenanceRole} LOGIN`)),
+        () => Effect.sync(() => fixture.administer(`DROP ROLE ${maintenanceRole}`)),
+      );
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          fixture.administer(`CREATE DATABASE ${quarantine} OWNER ${maintenanceRole}`),
+        ),
+        () => Effect.sync(() => fixture.administer(`DROP DATABASE ${quarantine}`)),
+      );
+      fixture.administer(`REVOKE CONNECT ON DATABASE ${quarantine} FROM PUBLIC`);
+      const ownerEnv = fixture.environment(maintenanceRole);
+      const ownerUrl = new URL(ownerEnv.WS_CONNECT_DATABASE_URL);
+      ownerUrl.pathname = quarantine;
+      const run = (args: ReadonlyArray<string>) =>
+        fixture.runInEnvironment(args, {
+          ...ownerEnv,
+          WS_CONNECT_DATABASE_URL: ownerUrl.href,
+          WS_CONNECT_VAULT_KEY_FILE: undefined,
+        });
+      const sql = (command: string) => fixture.administer(command, quarantine).trim();
+      const success = (args: ReadonlyArray<string>) => {
+        const outcome = run(args);
+        expect(outcome.status, outcome.output).toBe(0);
+        expect(outcome.output).not.toContain("Unexpected HTTP listen attempt");
+        return outcome.output;
+      };
+      const missingRoleUrl = new URL(ownerUrl);
+      missingRoleUrl.username = "missing_fixture_role";
+      expectRefused(
+        fixture.runInEnvironment(["check-quarantine", "--quarantine-database", quarantine], {
+          ...ownerEnv,
+          WS_CONNECT_DATABASE_URL: missingRoleUrl.href,
+        }),
+        "could not connect to or verify the quarantine database",
+      );
+
+      success(["check-quarantine", "--quarantine-database", quarantine]);
+      success(["migrate", "--quarantine-database", quarantine]);
+      const adminId = "00000000-0000-4000-a000-000000000022";
+      const memberId = "00000000-0000-4000-a000-000000000023";
+      const teamId = sql("SELECT id FROM ws_connect_teams WHERE legacy_default");
+      const offlineAdmin = [
+        "vault-recover-account",
+        "fixture-admin",
+        "--password-stdin",
+        "--operator",
+        "fixture",
+      ];
+      const offlineMember = [
+        "vault-recover-account",
+        "fixture-member",
+        "--password-stdin",
+        "--operator",
+        "fixture",
+      ];
+      const exit = ["vault-exit-recovery", "--operator", "fixture"];
+      sql(`
+        INSERT INTO ws_connect_users (user_id, username, role, password_hash) VALUES
+          ('${adminId}', 'fixture-admin', 'admin', 'fixture-verifier'),
+          ('${memberId}', 'fixture-member', 'member', 'fixture-verifier');
+        INSERT INTO ws_connect_team_members (team_id, user_id, role)
+          VALUES ('${teamId}', '${adminId}', 'admin');
+      `);
+      const expectRecoveryWithoutAdmission = () => {
+        expect(
+          sql(`SELECT admitted_incarnation IS NULL,
+            recovered_incarnation = (SELECT restore_incarnation FROM ws_vault_state)
+            FROM ws_vault_accounts WHERE user_id = '${adminId}'`),
+        ).toBe("t|t");
+        expect(
+          sql("SELECT count(*) FROM ws_vault_audit_events WHERE action = 'admit_account'"),
+        ).toBe("0");
+      };
+      success(offlineAdmin);
+      expectRecoveryWithoutAdmission();
+      success(["restore-fence", "--quarantine-database", quarantine]);
+
+      fixture.administer(`GRANT CONNECT ON DATABASE ${quarantine} TO ${fixture.group}`);
+      expectRefused(
+        run(["reset-admin-password", "fixture-admin", "--password-stdin"]),
+        "Another PostgreSQL login has effective CONNECT",
+      );
+      expectRefused(run(offlineAdmin), "Another PostgreSQL login has effective CONNECT");
+      expectRefused(run(exit), "Another PostgreSQL login has effective CONNECT");
+      fixture.administer(`REVOKE CONNECT ON DATABASE ${quarantine} FROM ${fixture.group}`);
+      expect(
+        sql(`SELECT count(*) FROM ws_vault_audit_events WHERE action = 'recover_account'`),
+      ).toBe("1");
+
+      success(offlineAdmin);
+      success(offlineMember);
+      success(["reset-admin-password", "fixture-admin", "--password-stdin"]);
+      expect(
+        sql(`SELECT count(*) FROM ws_vault_audit_events WHERE action = 'recover_account'`),
+      ).toBe("3");
+      expect(
+        sql(
+          `SELECT recovered_incarnation IS NULL FROM ws_vault_accounts WHERE user_id = '${adminId}'`,
+        ),
+      ).toBe("t");
+      expect(
+        sql(
+          `SELECT count(*) FROM ws_connect_audit_events WHERE action = 'account.recover' AND actor_id IS NULL`,
+        ),
+      ).toBe("4");
+
+      success(offlineAdmin);
+      success([
+        "vault-team-recover",
+        teamId,
+        "fixture-member",
+        "--role",
+        "member",
+        "--operator",
+        "fixture",
+      ]);
+      const restoreIncarnation = sql("SELECT restore_incarnation FROM ws_vault_state");
+      const accounts = [
+        { userId: adminId, role: "admin" },
+        { userId: memberId, role: "member" },
+      ];
+      const planFile = NodePath.join(fixture.directory, "plan.json");
+      NodeFS.writeFileSync(
+        planFile,
+        JSON.stringify({
+          version: 1,
+          restoreIncarnation,
+          accounts,
+          closedAccounts: [],
+          teams: [{ teamId, archived: false, members: accounts }],
+          retainItems: [],
+        }),
+        { mode: 0o600 },
+      );
+      const reconcile = ["vault-reconcile", "--plan-file", planFile, "--operator", "fixture"];
+      expectRefused(run(exit), "Apply a current Vault reconciliation plan");
+      const digest = success(reconcile).match(/sha256:[0-9a-f]{64}/u)?.[0];
+      if (!digest) return yield* Effect.die("Missing checked plan digest.");
+      success([...reconcile, "--confirm-digest", digest]);
+      success(exit);
+      expect(sql("SELECT lifecycle, authority_mode FROM ws_vault_state")).toBe(
+        "unprovisioned|disabled",
+      );
+      expect(sql(`SELECT count(*) FROM ws_vault_audit_events WHERE action = 'recovery_exit'`)).toBe(
+        "1",
+      );
+      expect(
+        sql(
+          `SELECT pg_catalog.has_database_privilege('${fixture.role}', pg_catalog.current_database(), 'CONNECT')`,
+        ),
+      ).toBe("f");
+      expectRefused(run(exit), "requires a quarantine database in Vault recovery");
+      success(offlineAdmin);
+      expectRecoveryWithoutAdmission();
+
+      sql(`
+        INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+        VALUES ('${adminId}', decode(repeat('00', 12), 'hex'), decode(repeat('00', 48), 'hex'));
+        UPDATE ws_vault_state SET lifecycle = 'ready', active_kek_id = '${adminId}',
+          kek_generation = 1;
+      `);
+      expect(sql("SELECT lifecycle, authority_mode FROM ws_vault_state")).toBe("ready|disabled");
+      success(offlineAdmin);
+      expectRecoveryWithoutAdmission();
+      expect(
+        sql("SELECT count(*) FROM ws_vault_audit_events WHERE action = 'recover_account'"),
+      ).toBe("6");
+      expect(
+        sql(
+          "SELECT count(*) FROM ws_connect_audit_events WHERE action = 'account.recover' AND actor_id IS NULL",
+        ),
+      ).toBe("7");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("backs up with the serving login and verifies the archive offline", () =>
+    Effect.gen(function* () {
+      const { sql, group, role, directory, environment } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+
+      const signer = NodePath.join(directory, "fixture-signer.pem");
+      const identity = NodePath.join(directory, "fixture-age-identity");
+      const recipient = NodePath.join(directory, "fixture-age-recipient");
+      const { privateKey } = NodeCrypto.generateKeyPairSync("ed25519");
+      NodeFS.writeFileSync(signer, privateKey.export({ format: "pem", type: "pkcs8" }), {
+        mode: 0o600,
+      });
+      const { WS_CONNECT_DATABASE_URL: databaseUrl, ...offlineEnvironment } = environment(role);
+      NodeChildProcess.execFileSync("age-keygen", ["-o", identity], {
+        env: offlineEnvironment,
+        stdio: "ignore",
+      });
+      NodeFS.writeFileSync(
+        recipient,
+        NodeChildProcess.execFileSync("age-keygen", ["-y", identity], {
+          env: offlineEnvironment,
+        }),
+      );
+      const script = NodePath.join(relayRoot, "scripts", "ws-connect-backup.sh");
+      const backup = NodeChildProcess.spawnSync(
+        script,
+        ["backup", "--recipient-file", recipient, "--output-dir", directory],
+        {
+          cwd: relayRoot,
+          env: {
+            ...offlineEnvironment,
+            WS_CONNECT_BACKUP_DATABASE_URL: databaseUrl,
+            WS_CONNECT_TEAM_HOST_ISSUER: "https://relay.example.test",
+            WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: signer,
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(backup.stderr).toBe("");
+      expect(backup.status).toBe(0);
+      const verify = NodeChildProcess.spawnSync(
+        script,
+        ["verify", backup.stdout.trim(), "--identity-file", identity],
+        { cwd: relayRoot, env: offlineEnvironment, encoding: "utf8" },
+      );
+      expect(verify.status).toBe(0);
+      expect(verify.stdout).toContain("Verified WS Connect backup.");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live(
+    "requires explicit migration by the database owner and keeps old admin commands DDL-free",
+    () =>
+      Effect.gen(function* () {
+        const { sql, run, owner, group } = yield* nativeRelay();
+        expectRefused(run(["serve"], owner), "Run the relay migration");
+        expectRefused(
+          run(["bootstrap-admin", "fixture-admin", "--password-stdin"], owner),
+          "Run the relay migration",
+        );
+        expectRefused(
+          run(["reset-admin-password", "fixture-admin", "--password-stdin"], owner),
+          "Run the relay migration",
+        );
+        expect(yield* sql`SELECT to_regclass('drizzle.__drizzle_migrations') AS ledger`).toEqual([
+          { ledger: null },
+        ]);
+        expectRefused(run(["migrate"]), "maintenance database owner");
+        expectRefused(run(["migrate"], clusterOwner), "non-superuser maintenance database owner");
+        expect(run(["migrate"], owner).status).toBe(0);
+        yield* grantRuntime(sql, group);
+        const before = yield* journal(sql);
+        expect(run(["bootstrap-admin", "fixture-admin", "--password-stdin"]).status).toBe(0);
+        expect(run(["reset-admin-password", "fixture-admin", "--password-stdin"]).status).toBe(0);
+        expect(
+          run(["reset-admin-password", "fixture-admin", "--password-stdin"], owner).status,
+        ).toBe(0);
+        expect(yield* journal(sql)).toEqual(before);
+      }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("reports missing drizzle schema access as a migration ownership problem", () =>
+    Effect.gen(function* () {
+      const { run, owner, administer } = yield* nativeRelay();
+      yield* migrateThrough(previousVaultMigration);
+      administer(`
+        ALTER SCHEMA drizzle OWNER TO CURRENT_USER;
+        REVOKE USAGE ON SCHEMA drizzle FROM "${owner}";
+      `);
+      expectRefused(
+        run(["migrate"], owner),
+        "The WS Connect maintenance database owner must own the drizzle schema and relay objects.",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("rejects owner, inherited DDL and membership even when the ledger matches", () =>
+    Effect.gen(function* () {
+      const { sql, run, owner, database, group, role, administer } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      expectRefused(run(["serve"], owner), "restricted PostgreSQL serving role");
+      expectRefused(run(["serve"], clusterOwner), "restricted PostgreSQL serving role");
+      yield* sql`GRANT CREATE ON DATABASE ${sql(database)} TO ${sql(group)}`;
+      expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+      yield* sql`REVOKE CREATE ON DATABASE ${sql(database)} FROM ${sql(group)}`;
+      for (const schema of ["public", "drizzle"]) {
+        yield* sql`GRANT CREATE ON SCHEMA ${sql(schema)} TO ${sql(group)}`;
+        expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+        yield* sql`REVOKE CREATE ON SCHEMA ${sql(schema)} FROM ${sql(group)}`;
+      }
+      yield* sql`GRANT UPDATE (hash) ON drizzle.__drizzle_migrations TO ${sql(group)}`;
+      expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+      yield* sql`REVOKE UPDATE (hash) ON drizzle.__drizzle_migrations FROM ${sql(group)}`;
+      yield* sql`REVOKE SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq FROM ${sql(group)}`;
+      expectRefused(run(["serve"]), "required PostgreSQL serving grants");
+      yield* sql`GRANT SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq TO ${sql(group)}`;
+      administer(`CREATE SCHEMA relay_fixture_owned AUTHORIZATION ${role};`);
+      expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+      administer(`DROP SCHEMA relay_fixture_owned; GRANT ${owner} TO ${role} WITH INHERIT FALSE;`);
+      expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("reports missing ledger grants separately from ledger incompatibility", () =>
+    Effect.gen(function* () {
+      const { sql, run, group } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      yield* sql`REVOKE USAGE ON SCHEMA drizzle FROM ${sql(group)}`;
+      expectRefused(run(["serve"]), "required PostgreSQL serving grants");
+      yield* sql`GRANT USAGE ON SCHEMA drizzle TO ${sql(group)}`;
+      yield* sql`REVOKE SELECT ON drizzle.__drizzle_migrations FROM ${sql(group)}`;
+      expectRefused(run(["serve"]), "required PostgreSQL serving grants");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live(
+    "refuses maintenance privileges, writable ledger sequences and privileged predefined roles",
+    () =>
+      Effect.gen(function* () {
+        const { sql, run, group, administer } = yield* nativeRelay();
+        yield* migrateThrough(vaultMigration);
+        yield* grantRuntime(sql, group);
+        for (const grant of [
+          "MAINTAIN ON drizzle.__drizzle_migrations",
+          "MAINTAIN ON public.ws_vault_state",
+          "USAGE ON SEQUENCE drizzle.__drizzle_migrations_id_seq",
+          "UPDATE ON SEQUENCE drizzle.__drizzle_migrations_id_seq",
+        ]) {
+          administer(`GRANT ${grant} TO ${group};`);
+          expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+          administer(`REVOKE ${grant} FROM ${group};`);
+        }
+        for (const predefined of [
+          "pg_maintain",
+          "pg_execute_server_program",
+          "pg_read_server_files",
+          "pg_write_server_files",
+        ]) {
+          administer(`GRANT ${predefined} TO ${group};`);
+          expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+          administer(`REVOKE ${predefined} FROM ${group};`);
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("refuses a pre-R1, malformed, reordered, same-timestamp or future migration ledger", () =>
+    Effect.gen(function* () {
+      const { sql, run, group } = yield* nativeRelay();
+      yield* migrateThrough(previousVaultMigration);
+      yield* sql`GRANT USAGE ON SCHEMA drizzle TO ${sql(group)}`;
+      yield* sql`GRANT SELECT ON drizzle.__drizzle_migrations TO ${sql(group)}`;
+      expectRefused(run(["serve"]), "Run the relay migration");
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      const before = yield* journal(sql);
+      const tests = [
+        sql`UPDATE drizzle.__drizzle_migrations SET hash = 'invalid' WHERE name = ${vaultMigration}`,
+        sql`UPDATE drizzle.__drizzle_migrations SET hash = repeat('0', 64) WHERE name = ${vaultMigration}`,
+        sql`
+          UPDATE drizzle.__drizzle_migrations SET created_at = (
+            SELECT created_at FROM drizzle.__drizzle_migrations WHERE name = ${previousVaultMigration}
+          ) WHERE name = ${vaultMigration}
+        `,
+
+        sql`
+          UPDATE drizzle.__drizzle_migrations SET id = (SELECT max(id) + 1 FROM drizzle.__drizzle_migrations)
+          WHERE name = ${previousVaultMigration}
+        `,
+        sql`
+          INSERT INTO drizzle.__drizzle_migrations (hash, created_at, name)
+          VALUES (repeat('1', 64), 1999999999000, '20991231235959_fixture')
+        `,
+        sql`ALTER TABLE drizzle.__drizzle_migrations RENAME COLUMN hash TO bad_hash`,
+      ];
+      for (const change of tests) {
+        yield* change;
+        expectRefused(run(["serve"]), "incompatible relay migration ledger");
+        if (change === tests.at(-1)) {
+          yield* sql`ALTER TABLE drizzle.__drizzle_migrations RENAME COLUMN bad_hash TO hash`;
+        }
+        yield* sql`DELETE FROM drizzle.__drizzle_migrations`;
+        for (const row of before) {
+          yield* sql`
+            INSERT INTO drizzle.__drizzle_migrations (id, name, hash, created_at)
+            VALUES (${row.id}, ${row.name}, ${row.hash}, ${row.created_at})
+          `;
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("keeps the pinned pre-R1 binary offline with the serving role", () =>
+    Effect.gen(function* () {
+      const { sql, directory, run, group } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      const old = NodePath.join(directory, "old-relay");
+      const oldSelfHosted = NodePath.join(old, "src", "selfHosted");
+      const oldMigrations = NodePath.join(old, "migrations", "postgres");
+      NodeFS.mkdirSync(oldSelfHosted, { recursive: true, mode: 0o700 });
+      NodeFS.mkdirSync(oldMigrations, { recursive: true, mode: 0o700 });
+      NodeFS.symlinkSync(
+        NodePath.join(relayRoot, "node_modules"),
+        NodePath.join(old, "node_modules"),
+      );
+      for (const file of NodeFS.readdirSync(NodePath.join(relayRoot, "src"))) {
+        if (file !== "selfHosted") {
+          NodeFS.symlinkSync(
+            NodePath.join(relayRoot, "src", file),
+            NodePath.join(old, "src", file),
+          );
+        }
+      }
+      for (const file of NodeFS.readdirSync(NodePath.join(relayRoot, "src", "selfHosted"))) {
+        if (file === "main.ts" || file === "Database.ts") {
+          const contents = NodeChildProcess.execFileSync(
+            "git",
+            ["show", `${previousRelayCommit}:infra/relay/src/selfHosted/${file}`],
+            { cwd: relayRoot, env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } },
+          );
+          NodeFS.writeFileSync(NodePath.join(oldSelfHosted, file), contents);
+        } else {
+          NodeFS.symlinkSync(
+            NodePath.join(relayRoot, "src", "selfHosted", file),
+            NodePath.join(oldSelfHosted, file),
+          );
+        }
+      }
+      for (const migration of NodeFS.readdirSync(
+        NodePath.join(relayRoot, "migrations", "postgres"),
+      )) {
+        if (migration <= previousVaultMigration) {
+          NodeFS.symlinkSync(
+            NodePath.join(relayRoot, "migrations", "postgres", migration),
+            NodePath.join(oldMigrations, migration),
+          );
+        }
+      }
+      const before = yield* journal(sql);
+      expectRefused(
+        run(["serve"], undefined, NodePath.join(oldSelfHosted, "main.ts")),
+        "WS Connect database migration failed",
+      );
+      expect(yield* journal(sql)).toEqual(before);
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("never requests an HTTP socket with unavailable Vault state or key", () =>
+    Effect.gen(function* () {
+      const { sql, run, group } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      expectRefused(run(["serve"]), "Vault is unprovisioned");
+      yield* sql`UPDATE ws_vault_state SET lifecycle = 'recovery'`;
+      expectRefused(run(["serve"]), "Vault is in recovery");
+      yield* sql`
+        INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+        VALUES (${admin}, decode(repeat('00', 12), 'hex'), decode(repeat('00', 48), 'hex'))
+      `;
+      yield* sql`
+        UPDATE ws_vault_state SET lifecycle = 'ready', authority_mode = 'exception',
+          active_kek_id = ${admin}, kek_generation = 1
+      `;
+      expectRefused(run(["serve"]), "A required Vault file is missing, empty or too large.");
+      yield* sql`DELETE FROM ws_vault_state`;
+      expectRefused(run(["serve"]), "Vault state is missing");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("the serving login provisions and reaches the listener only with its matching key", () =>
+    Effect.gen(function* () {
+      const { sql, directory, liveFile, run, group } = yield* nativeRelay();
+      yield* migrateThrough(previousVaultMigration);
+      yield* Database.migrate;
+      yield* grantRuntime(sql, group);
+      const ring = NodePath.join(directory, "staged", "ring.json");
+      const canary = NodePath.join(directory, "staged", "canary.json");
+      expect(
+        run(["vault-provision", "prepare", "--out-ring", ring, "--out-canary", canary]).status,
+      ).toBe(0);
+      expect(
+        run([
+          "vault-provision",
+          "activate",
+          "--ring-file",
+          ring,
+          "--canary-file",
+          canary,
+          "--operator",
+          "fixture-operator",
+        ]).status,
+      ).toBe(0);
+      expect(run(["vault-verify"]).status).toBe(0);
+      expect(run(["serve"]).output).toContain("Unexpected HTTP listen attempt");
+
+      NodeFS.renameSync(liveFile, NodePath.join(directory, "live", "parked.json"));
+      expectRefused(run(["serve"]), "required Vault file is missing");
+      NodeFS.copyFileSync(canary, liveFile);
+      expectRefused(run(["serve"]), "not a supported canonical keyring");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("accepts a serial ID gap in an otherwise exact ledger", () =>
+    Effect.gen(function* () {
+      const { sql, run, group } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      yield* sql`
+        UPDATE drizzle.__drizzle_migrations SET id = id + 2 WHERE name = ${vaultMigration}
+      `;
+      expectRefused(run(["serve"]), "Vault is unprovisioned");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live.each([
+    { kind: "identical", distinct: false },
+    { kind: "distinct", distinct: true },
+  ])("launches concurrent activation processes with $kind staging pairs", ({ distinct }) =>
+    Effect.gen(function* () {
+      const { directory, group, run, sql, startActivation } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      function prepare(name: string) {
+        const ring = NodePath.join(directory, "staged", `${name}-ring.json`);
+        const canary = NodePath.join(directory, "staged", `${name}-canary.json`);
+        expect(
+          run(["vault-provision", "prepare", "--out-ring", ring, "--out-canary", canary]).status,
+        ).toBe(0);
+        return { ring, canary };
+      }
+
+      const first = prepare("first");
+      const second = distinct ? prepare("second") : first;
+      const results = yield* Effect.promise(() =>
+        Promise.all([
+          startActivation(first.ring, first.canary),
+          startActivation(second.ring, second.canary),
+        ]),
+      );
+      expect(results.filter((status) => status === 0)).toHaveLength(distinct ? 1 : 2);
+      expect(results.filter((status) => status === 1)).toHaveLength(distinct ? 1 : 0);
+      expect(yield* sql`SELECT action FROM ws_vault_audit_events`).toEqual([
+        { action: "key_activate" },
+      ]);
+      expect(run(["vault-verify"]).status).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
   it.effect("upgrades PostgreSQL audit indexes without changing existing records", () =>
     Effect.gen(function* () {
       yield* migrateThrough("20261123012526_team_host_link_approvals");

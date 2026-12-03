@@ -61,6 +61,7 @@ import { vi } from "vite-plus/test";
 import * as RelayDb from "../db.ts";
 import * as LocalAuth from "../selfHosted/LocalAuth.ts";
 import * as Teams from "../selfHosted/Teams.ts";
+import * as VaultRecovery from "../selfHosted/VaultRecovery.ts";
 import { makeSelfHostedRoutes } from "../selfHosted/http.ts";
 import { lastSingleTeamMigration } from "../selfHosted/testDatabase.ts";
 import { pgliteStream } from "../testUtils/pgliteStream.ts";
@@ -1756,6 +1757,85 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
         });
       }),
   );
+  it.effect("rejects historical Team Host assertions and approvals after the recovery fence", () =>
+    Effect.gen(function* () {
+      const setup = yield* linkFixture();
+      const { sql, db, admin, api, call, enrollment, teamId } = setup;
+      const approved = yield* setup.approve();
+      yield* setup.grant(approved.approvalId);
+      const oldLinkProof = setup.hostProof(yield* setup.beginLink());
+      const pending = yield* api.startEnrollment({
+        headers: admin.headers,
+        payload: { environmentId: EnvironmentId.make("historical-pending"), expectedRevision: 0 },
+      });
+      const oldEnrollmentProof = hostAcceptance(pending);
+      expect((yield* setup.issue()).status).toBe(200);
+
+      yield* VaultRecovery.fenceRestoredAuthority().pipe(
+        Effect.provideService(RelayDb.RelayDb, db),
+      );
+      yield* expectCode(yield* setup.issue(), 401, "team_host_auth_invalid");
+      expect(
+        yield* sql`
+        SELECT status, current, challenge_expires_at - challenge_issued_at AS lifetime
+        FROM ws_team_host_enrollments WHERE enrollment_id = ${pending.enrollmentId}
+      `,
+      ).toEqual([{ status: "disabled", current: false, lifetime: 300n }]);
+      expect(
+        yield* sql`
+        SELECT status, current FROM ws_team_host_enrollments WHERE enrollment_id = ${enrollment.enrollmentId}
+      `,
+      ).toEqual([{ status: "active", current: true }]);
+      expect(yield* sql`SELECT 1 FROM ws_team_host_grants`).toEqual([]);
+      expect(yield* sql`SELECT 1 FROM ws_team_host_link_challenges`).toEqual([]);
+
+      const [freshAdmin, freshAlice, freshBob] = yield* Effect.forEach(
+        [adminId, aliceId, bobId] as const,
+        (userId) =>
+          Effect.gen(function* () {
+            const token = NodeCrypto.randomBytes(32).toString("base64url");
+            yield* sql`
+              INSERT INTO ws_connect_sessions (user_id, token_digest, expires_at)
+              VALUES (${userId}, ${accessTokenDigest(token)}, '2100-01-01')
+            `;
+            return token;
+          }),
+      );
+      yield* expectCode(
+        yield* call(
+          "POST",
+          setup.assertionPath,
+          freshAlice!,
+          { environmentId: setup.environmentId },
+          dpop(setup.assertionPath, freshAlice!).proof,
+        ),
+        403,
+        "team_host_grant_required",
+      );
+      expect(
+        (yield* call("POST", `${setup.linkPath}/complete`, freshBob!, oldLinkProof)).status,
+      ).toBe(409);
+      yield* expectCode(
+        yield* call(
+          "POST",
+          `${TEAM_HOST_RELAY_PATH}/enrollments/${pending.enrollmentId}/complete`,
+          freshAdmin!,
+          {
+            ...oldEnrollmentProof,
+            proof: Redacted.value(oldEnrollmentProof.proof),
+          },
+        ),
+        409,
+        "team_host_conflict",
+      );
+      expect(
+        yield* sql`
+        SELECT 1 FROM ws_team_host_grants WHERE team_id = ${teamId}
+      `,
+      ).toEqual([]);
+    }),
+  );
+
   it.effect("restores active, pending and disabled enrollments with grants revoked", () =>
     Effect.gen(function* () {
       const { admin, alice, api, call, db } = yield* fixture();

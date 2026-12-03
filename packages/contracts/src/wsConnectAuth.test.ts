@@ -8,6 +8,7 @@ import {
 } from "./connectRegistry.ts";
 import { WsConnectAuditPage } from "./wsConnectAudit.ts";
 import {
+  WsConnectCapabilities,
   WsConnectClosedAccountResponse,
   WsConnectListInvitationsResponse,
   WsConnectListTeamMembersResponse,
@@ -130,4 +131,15 @@ it.each([
   };
   const references = { session, users, roster, invitations, closed, libraries, revision, audit };
   expect(decodeReferences(references)).toEqual(references);
+});
+
+it("keeps the previous capabilities shape and accepts only a positive Vault flag", () => {
+  const decode = Schema.decodeUnknownOption(WsConnectCapabilities, { onExcessProperty: "error" });
+  const legacy = { teamsV1: true, auditV1: true };
+  expect(Option.getOrUndefined(decode(legacy))).toEqual(legacy);
+  expect(Option.getOrUndefined(decode({ ...legacy, vaultV1: true }))).toEqual({
+    ...legacy,
+    vaultV1: true,
+  });
+  expect(Option.isNone(decode({ ...legacy, vaultV1: false }))).toBe(true);
 });

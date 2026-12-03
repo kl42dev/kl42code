@@ -28,6 +28,16 @@ import {
 export { wsConnectInvitations, wsConnectSessions, wsConnectUsers } from "./wsConnectAuthSchema.ts";
 export { wsConnectAuditEvents } from "./wsConnectAuditSchema.ts";
 export { wsConnectTeamMembers, wsConnectTeams } from "./wsConnectTeamSchema.ts";
+export {
+  wsVaultAccounts,
+  wsVaultAuditEvents,
+  wsVaultItemIds,
+  wsVaultItems,
+  wsVaultKekCanaries,
+  wsVaultRecoveryReceipts,
+  wsVaultSpaces,
+  wsVaultState,
+} from "./wsConnectVaultSchema.ts";
 
 export const relayMobileDevices = pgTable(
   "relay_mobile_devices",

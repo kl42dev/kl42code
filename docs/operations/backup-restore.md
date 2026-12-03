@@ -11,14 +11,75 @@ password hashes, sessions, teams, memberships, invitations, Library registry dat
 Team Host enrollments, grants, approval challenges, audit events, and the migration
 ledger. It also contains the Ed25519 Team Host signing key,
 the configured issuer, listener, and trusted proxy settings, and a manifest
-with table counts and checksums. Provision database
-roles and credentials, TLS and proxy configuration, DNS, and filesystem paths
-separately. Back up each T3 environment separately.
+with table counts and checksums. Vault-era archives record the key IDs needed by
+the database. Store the matching Vault keyring under separate escrow. Provision
+database roles and credentials, TLS and proxy configuration, DNS, and filesystem
+paths separately. Back up each T3 environment separately.
 
 Keep the original signing key and HTTPS issuer when replacing a relay. Team Hosts
 pin that key and issuer. If you lose the key, the database can still contain accounts
 and Library data, but Team Host access has to be rebuilt. Disable the old
 enrollments, unenroll the hosts locally, enroll them again, and recreate grants.
+
+### Provision the first Vault key
+
+Prepare the staged pair and verify its escrow before the maintenance window. Set `WS_CONNECT_VAULT_KEY_FILE` to a new absolute file path in a directory owned by the relay
+OS user with mode `0700`. Keep it separate from the Team Host signer. Set `staged_ring` and
+`staged_canary` to two unused absolute paths in a separate directory with the same ownership
+and mode. Use their real paths so that a directory symlink cannot redirect a write.
+
+```sh
+vp run self-hosted:vault-provision -- prepare --out-ring "$staged_ring" --out-canary "$staged_canary"
+```
+
+Save the reported generation and key ID as `vault_generation` and `vault_key_id`. Ask the
+Vault custodian for a single public X25519 age recipient in `vault_recipient`. Verify that it
+belongs to a separate identity from the regular relay backup. When the regular backup uses
+age recipients, pass its recipient file for the distinct-recipient check. Keep the Vault age
+identity off the relay host.
+
+```sh
+./scripts/ws-connect-vault-key-backup.sh backup \
+  --key-file "$staged_ring" --canary-file "$staged_canary" \
+  --recipient-file "$vault_recipient" --forbid-recipient-file "$relay_recipients" \
+  --output-dir "$vault_backups"
+```
+
+`vault_backups` is an existing owned directory with mode `0700`. The output directory defaults
+to the staged keyring's parent. For passphrase-encrypted regular backups, omit
+`--forbid-recipient-file`. Send the encrypted archive to the custodian for independent
+verification. The custodian uses their private identity file in an owned `0700` directory,
+with mode `0600` on the file.
+
+```sh
+./scripts/ws-connect-vault-key-backup.sh verify "$vault_archive" --identity-file "$vault_identity" \
+  --expected-generation "$vault_generation" --expected-active-key-id "$vault_key_id"
+```
+
+After the custodian confirms the match, stop the relay and hold ingress. Apply the
+migration as the maintenance owner and switch to the
+[restricted serving login](../../infra/relay/README.md#database-roles-and-startup).
+Activate the exact staged pair using a nonsecret operator label, then verify the
+database and live keyring together.
+
+```sh
+vp run self-hosted:vault-provision -- activate --ring-file "$staged_ring" \
+  --canary-file "$staged_canary" --operator "$operator_label"
+vp run self-hosted:vault-verify
+```
+
+If activation is interrupted, keep the relay stopped and retry with the same staged files.
+If prepare itself leaves only one staged file, choose two new unused staged paths. After
+successful activation and verification, retire the clear staged copies and preserve the
+verified archive with the generation, key ID and its associated database backups.
+
+To replace a missing or damaged Vault keyring for an existing database, hold ingress and verify the matching
+archive with the custodian first. Use `restore` with that archive, its identity file and the
+absolute `--target-file` in an owned `0700` staging directory separate from the live
+keyring and Team Host signer directories. Use `--force` only to replace an existing
+private staging file. With ingress still held, install the verified recovery copy as the
+relay OS user's mode-`0600` live keyring, then run `vp run self-hosted:vault-verify`
+before restarting.
 
 ### Schedule backups
 
@@ -29,6 +90,8 @@ major version. For restore, `psql` and `pg_restore` must match the target server
 major version. The script refuses a mismatch and reports both versions. New
 manifests record the source server and dump tool majors. Use the archive's source
 major for recovery, then handle any major upgrade separately.
+Restore requires both clients at 13.22, 14.19, 15.14, 16.10, 17.6 or 18.0 or newer
+within their matching major version.
 
 Choose one encryption method.
 
@@ -44,10 +107,12 @@ Choose one encryption method.
   The backup process needs that file during each run. Keep the recovery copy of
   the passphrase in a separate secret store.
 
-As the relay OS user, load `WS_CONNECT_DATABASE_URL`,
-`WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE`, and `WS_CONNECT_TEAM_HOST_ISSUER` from
-the service configuration. The database URL needs an explicit host, database and
-user. Use the absolute path to the owner-only Ed25519 PKCS#8 PEM and the canonical
+As the relay OS user, set `WS_CONNECT_BACKUP_DATABASE_URL` to the URL for the
+database to export. The restricted serving login has the read grants needed for a
+backup. Set `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` and `WS_CONNECT_TEAM_HOST_ISSUER`
+from the service configuration. Specify the host, database and login in the URL
+itself. Supply the connection credential there and set any required TLS options
+explicitly. Use the absolute path to the owner-only Ed25519 PKCS#8 PEM and the canonical
 HTTPS origin without a trailing slash. Load any configured `WS_CONNECT_HOST`,
 `WS_CONNECT_PORT`, and `WS_CONNECT_TRUSTED_PROXY_IP` overrides too. Set
 `relay_backups` to an existing private output directory.
@@ -60,90 +125,218 @@ Run it once, then schedule it nightly under the same OS user with the same
 working directory, environment, and tool paths. Alert on a nonzero exit and
 copy the printed `ws-connect-*.tar.gz.age` archive to off-host storage after a
 successful run. Backup can run while the relay serves traffic. The script uses
-private plaintext scratch files under `TMPDIR` for the dump and signing key and
-publishes a mode-`0600` encrypted archive.
+a mode-`0700` plaintext work directory under `TMPDIR` for backup, verification and
+restore. On a multi-user Linux host, set `TMPDIR` to a nonsymlink local directory
+owned by the running user with mode `0700`. A nonsymlink root-owned local parent
+with sticky mode `1777` also works. Record the temporary parent used for the job.
+The script cleans up after completion or a normal stop. After an abrupt crash,
+verify the leftover directory's owner and that its operation has stopped before
+removing plaintext staging. After an abrupt stop, also check the backup output
+and signing-key directories for leftover staging. The published archive has mode `0600`.
+
+Keep a nonsecret index linking each database archive to its separately verified
+Vault escrow archive and generation. Preserve the escrow for every retained snapshot
+that lists its key IDs.
 
 ### Verify offline
 
 Set `relay_archive` to the archive path and `relay_identity` to the matching
 private age identity file. Verify on a trusted machine with space for the
 decrypted archive and its contents. The script needs `pg_restore` to list the
-dump, without a database connection. It checks the members, SHA-256 digests and
-signing-key thumbprint, and reports the source server and dump tool versions when
-available. Older manifests can lack the version fields. If the versions are
-unavailable, use the backup host's version records to choose the PostgreSQL major.
+dump and read its migration ledger without connecting to a database. It checks
+the members, SHA-256 digests, signing-key thumbprint and ledger against the
+manifest. It prints the recorded Vault key IDs when the archive has the Vault
+migration. Older archives can lack the version fields and Vault inventory. If
+the PostgreSQL versions are unavailable, use the backup host's version records to
+choose the recovery server's major version.
 
 ```sh
 ./scripts/ws-connect-backup.sh verify "$relay_archive" --identity-file "$relay_identity"
 ```
 
-### Restore on the same or a replacement host
+### Restore into quarantine
 
-1. Verify a trusted archive offline. Stop the relay and keep traffic away from the
-   destination while you restore and reconcile access. On a replacement host,
-   keep the original relay offline before taking over its issuer.
-2. Provision an empty, dedicated database. Point `WS_CONNECT_DATABASE_URL` at it
-   with a role allowed to restore the dump and apply migrations. Point
-   `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` at the absolute destination key path
-   in an existing writable private directory. Preserve any existing key
-   separately before using `--force`.
-3. Restore with `--purge-sessions` after an incident or when using an older
-   snapshot. It deletes all restored relay sessions, so users must sign in
-   again. Omit the flag only when you intend to keep the snapshot's sessions.
+Before restoring a recipient-encrypted archive, compare the archive's checksum
+with the checksum saved in the backup custody record during the backup run because
+recipient encryption provides confidentiality alone.
 
-   ```sh
-   ./scripts/ws-connect-backup.sh restore "$relay_archive" --identity-file "$relay_identity" --purge-sessions
+1. Verify the trusted archive offline and create an empty PostgreSQL database with
+   a fresh name and a dedicated non-superuser maintenance login. The login must
+   own no other database, including through role membership, so restored SQL
+   cannot exercise owner privileges on another database. From an administrative
+   connection, revoke `CONNECT` from `PUBLIC`, the current serving login, any
+   previous serving login, and every other login with the privilege. Revoke
+   inherited grants from the roles that confer them. Close all existing
+   quarantine connections.
+
+   ```sql
+   CREATE ROLE ws_connect_quarantine_maintenance LOGIN;
+   CREATE DATABASE ws_connect_quarantine OWNER ws_connect_quarantine_maintenance;
+   REVOKE CONNECT ON DATABASE ws_connect_quarantine FROM PUBLIC;
    ```
 
-   Add `--force` to replace an existing regular signing-key file. The database
-   must still be empty. Restore imports the dump in one transaction and checks its
-   table counts against the archive manifest. It applies known pending migrations
-   and verifies the resulting counts before any session purge and key installation.
-   When a restore applies the Teams migration to a single-team archive, it checks
-   that the original team ID is now the default team ID.
+2. Set `WS_CONNECT_RESTORE_DATABASE_URL` to the quarantine database as its
+   maintenance owner. Leave the live `WS_CONNECT_DATABASE_URL` available, if
+   configured, for the distinct-target check. Put the host, port if needed,
+   database and user in the URL authority and path. Use only explicit TLS and
+   connection-timeout options in its query. For the relay CLI, supplying
+   `sslrootcert`, `sslcert`, or `sslkey` requires TLS with `sslmode=prefer`,
+   `sslmode=allow`, or omitted `sslmode`. There is no plaintext fallback
+   with those files. `sslrootcert=system` selects the Node trust store. Use it
+   with `sslmode=verify-ca` for chain verification with the Node trust store.
+   Point
+   `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` at an absolute destination in a
+   separate local directory owned by the operator with mode `0700`.
+3. Import the verified archive.
 
-4. Apply the settings printed on success. Preserve the archived issuer and
-   configure the listener and trusted proxy for the destination host. Check
-   which accounts, passwords, enrollments and grants were current at the
-   snapshot time. A stale restore can re-enable disabled accounts, restore old
-   passwords and sessions, revive revoked grants, and rewind Library revisions.
-   Restrict access while you reapply later account and grant changes and reset
-   passwords as needed.
-5. Start the relay with its usual service configuration. Check `/health` through
-   the proxy, sign in, open an expected Library revision, and obtain a Team Host
-   assertion for a known enrollment before reopening access.
+   ```sh
+   ./scripts/ws-connect-backup.sh restore "$relay_archive" --identity-file "$relay_identity"
+   ```
 
-| Refusal or failure                                                                                      | What to do                                                                                                                                                            |
-| ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Missing tool or flag value, invalid or unreadable age key file, or unwritable output directory          | Check the tool paths, supply exactly one encryption method, and use valid, readable age inputs and an existing writable directory. A pre-existing archive is kept.    |
-| `Supply an owner-only regular passphrase file containing one UTF-8 passphrase line of up to 512 bytes.` | Use a readable regular file with one printable UTF-8 passphrase line of up to 512 bytes and set its mode with `chmod 600 "$relay_passphrase"`.                        |
-| Invalid issuer, database URL, signing key or key path                                                   | Use the relay's canonical HTTPS origin and explicit PostgreSQL URL. Use an absolute key path in a writable directory and an owner-only Ed25519 PKCS#8 PEM for backup. |
-| Decryption, archive layout, checksum, signing-key or dump listing failure                               | Confirm the decryption credential and compatible `pg_restore`. Retrieve another trusted copy if verification still fails.                                             |
-| PostgreSQL version mismatch                                                                             | Select client tools with the server's major version on `PATH` and retry. Confirm the restore database uses the archive's source major.                                |
-| Snapshot, connection or permission failure                                                              | Confirm the exact database and role and check that the source is migrated. On restore, confirm the role can create the archived objects and apply migrations.         |
-| Active `ws-connect` connection                                                                          | Stop the relay and wait for its connections to close. Keep other writers away too.                                                                                    |
-| Target database already contains tables                                                                 | Point at a fresh empty database.                                                                                                                                      |
-| Unknown migration or a ledger that disagrees with the manifest                                          | For an unknown migration, use the checkout that made the archive or a newer compatible checkout. For a missing or inconsistent ledger, use another verified archive.  |
-| Target signing key exists or is an unsafe file type                                                     | Use a new path, or preserve the existing regular file and opt in with `--force`. Choose a regular file path in place of a symlink or directory.                       |
-| Import finished, but a count, migration, session purge or key installation step failed                  | Keep the relay stopped. Preserve the error output and inspect the target. Correct the reported problem and retry into a fresh empty database.                         |
+   Use `--force` to replace an existing quarantine signer after preserving its
+   prior copy. The relay verifies the imported counts, ledger and Vault key
+   inventory, applies missing migrations to older archives, and records
+   `recovery/disabled` with a fresh incarnation. The fence revokes every
+   restored relay session, invitation, activation or reset ticket, and Team
+   Host grant. It disables pending enrollments and clears link challenges.
+   Keep the active enrollment records for review. Previously issued leases and
+   sessions on a Team Host follow that host's revocation and expiry rules.
+   Existing scripts can still supply `--purge-sessions`.
+
+4. Keep the quarantine credential and signer off the serving configuration.
+   Preserve the archived HTTPS issuer. If the archive lists Vault keys, select
+   the matching escrow from the custody index and have the custodian verify its
+   generation and active key with `ws-connect-vault-key-backup.sh verify`. Use
+   the escrow helper's `restore --target-file` to stage the verified ring in a
+   separate owned `0700` quarantine directory. Leave the database and keys
+   offline for account, Team and Vault reconciliation before any cutover.
+   The escrow helper authenticates only the active key's canary, and full key
+   and item reconciliation occurs when leaving recovery.
+
+If import or verification fails, keep the target isolated and retry into a fresh
+empty quarantine after correcting the cause. If the operation stops after the
+fence commits, confirm the restored incarnation and use only the signer from
+that verified archive, or retry with a fresh quarantine. If the archive's
+migration ledger is newer than the helper, use compatible relay code.
+Drop an abandoned quarantine database after inspecting it.
+
+### Reconcile the quarantined relay
+
+1. From `infra/relay`, point `WS_CONNECT_DATABASE_URL` at the fenced database
+   with its dedicated maintenance login. Keep ingress stopped and serving
+   credentials disconnected. For a keyed restore, point `WS_CONNECT_VAULT_KEY_FILE`
+   at the verified ring staged in step 4 above. Leave it unset for a keyless
+   restore. Read the current `restore_incarnation` from `ws_vault_state` over
+   the maintenance connection, then close that connection before running the
+   recovery commands.
+2. Independently verify each retained account owner, including at least one
+   installation administrator. Supply one fresh owner-held UTF-8 password line
+   on stdin for each account. Use a confidential input and keep the password out
+   of command arguments, files, shell history, and operator labels. In Bash,
+   read it without echo and pipe it with the shell's built-in `printf`.
+
+   ```bash
+   IFS= read -rs owner_password
+   printf '%s\n' "$owner_password" | vp run self-hosted:vault-recover-account -- \
+     "$verified_username" --password-stdin --operator "$operator_label"
+   unset owner_password
+   ```
+
+   An operator label is a nonblank printable string of at most 64 UTF-8 bytes.
+   Use an operator identifier and exclude account data. A verified recovery
+   revokes the account's old sessions and invitations and records the recovery
+   for this restore. If an independently verified roster needs repair before
+   reconciliation, run the Team command for an active enabled account. The
+   repaired Team keeps its archive state.
+
+   ```sh
+   vp run self-hosted:vault-team-recover -- "$team_id" "$verified_username" \
+     --role "$team_role" --operator "$operator_label"
+   ```
+
+3. Compare the backup inventory to current account, closure, Team roster, and
+   item history. Prepare an owned regular UTF-8 JSON plan of at most 16 MiB.
+   Keep the file free of symlinks and group or other write access. Use its real
+   path without symlinked parent directories. Use canonical lowercase UUIDs. Include the following members exactly once.
+
+   | Member               | Contents                                                                                            |
+   | -------------------- | --------------------------------------------------------------------------------------------------- |
+   | `version`            | `1`                                                                                                 |
+   | `restoreIncarnation` | The current restore's UUID                                                                          |
+   | `accounts`           | `{userId,role}` for each independently recovered active enabled account                             |
+   | `closedAccounts`     | UUIDs of accounts whose closure you verified                                                        |
+   | `teams`              | Every restored Team as `{teamId,archived,members}` with the exact roster as `{userId,role}` entries |
+   | `retainItems`        | Every current item revision to keep as `{spaceId,itemId,version}`                                   |
+
+   Use `admin` or `member` for each role, a boolean for `archived`, and a positive
+   32-bit integer for each item version. List a kept active administrator for
+   installation access and at least one eligible administrator on every active
+   Team. Put only identifiers and dispositions in the plan. Applying it disables
+   omitted active accounts, retains closed usernames and Private spaces, and
+   purges unlisted ciphertext from all spaces while keeping allocation IDs.
+   Include any ciphertext you need to keep from a closed account or archived
+   Team. Review the purged item count before approving the exact digest.
+
+   ```sh
+   vp run self-hosted:vault-reconcile -- --plan-file "$plan_file" --operator "$operator_label"
+   vp run self-hosted:vault-reconcile -- --plan-file "$plan_file" --operator "$operator_label" \
+     --confirm-digest "$reviewed_sha256_digest"
+   ```
+
+   Use the complete `sha256:<64 lowercase hex characters>` value from the preview.
+   Keep the approved plan with the restore record. The receipt binds its digest,
+   and the installation audit records reconciliation. Repeat the preview and
+   apply after any later offline password or roster change.
+
+4. Verify the complete escrow and retained envelopes and commit the exit.
+
+   ```sh
+   vp run self-hosted:vault-exit-recovery -- --operator "$operator_label"
+   ```
+
+   A verified keyed target exits to `ready/disabled`. A generation-zero target
+   with no active key, canaries, or items exits to `unprovisioned/disabled`. Keep
+   it offline through [first-key provisioning](#provision-the-first-vault-key)
+   before starting it. If the receipt, escrow, or any retained item fails
+   verification, keep the target quarantined and correct the evidence and plan.
+
+5. Treat database publication as a separate cutover. After a successful exit,
+   replace the old serving credential, configure the restricted serving login
+   and verified signer and ring, verify the key and relay health, and reopen
+   ingress with a Vault-aware relay. Keep the old relay and its credential
+   disconnected. Review Team Host enrollments and grant access again only from
+   current evidence.
+
+   To enable Vault after this restore, keep ingress held and follow the
+   [offline enable procedure](../../infra/relay/README.md#enable-or-withdraw-vault).
+   Verify each Vault account owner again after the enable cut. Password
+   recovery during reconciliation establishes ordinary access after exit.
 
 ### Recover a forgotten administrator password
 
-Run the recovery command with `vp` from `infra/relay` on the relay host. Point
-`WS_CONNECT_DATABASE_URL` at the existing relay database. Set
-`admin_username` to the administrator's username and use `admin_password_file`
-for a private file containing one new UTF-8 password line of at least 12 Unicode
-characters and at most 256 bytes.
+Run the command with `vp` from `infra/relay` with the serving login for the
+existing, fully migrated relay database. Pipe one fresh UTF-8 password line to
+stdin. Use at least 12 Unicode characters and at most 256 UTF-8 bytes.
 
-```sh
-vp run self-hosted:reset-admin-password -- "$admin_username" --password-stdin < "$admin_password_file"
+```bash
+IFS= read -rs owner_password
+printf '%s\n' "$owner_password" | vp run self-hosted:reset-admin-password -- \
+  "$admin_username" --password-stdin
+unset owner_password
 ```
 
-The command applies pending relay migrations before checking the account. An
-enabled installation administrator with an active account can recover access.
-The command changes the password, revokes the administrator's sessions, and
-records the recovery in one transaction. Remove the temporary password file
-after use and sign in again with the new password.
+The account must be an enabled installation administrator. The command
+replaces its password, revokes its sessions and invitations, and clears its
+Vault admission. In a fenced restore, use the quarantine login. The reset
+also clears the current reconciliation receipt in this mode.
+
+For a Vault owner, independently verify the person and use the offline
+`self-hosted:vault-recover-account` procedure with the maintenance owner, a
+fresh password on stdin and a named operator. This records recovery in any
+lifecycle and admits the owner only in `ready/exception`. Use the
+[offline mode procedure](../../infra/relay/README.md#enable-or-withdraw-vault)
+to withdraw Vault, retain the matching keyring for its ciphertext, or enable
+again with fresh owner verification.
 
 ## One T3 environment
 
@@ -239,11 +432,11 @@ For argument or flag errors, use `t3 backup create --help`,
 
 1. **Relay.** Verify a recent archive offline, then restore it against a scratch
    PostgreSQL database and a separate signing-key path using the steps above.
-   Keep it isolated from real relay traffic. Compare the issuer printed by
-   restore with the source issuer. Check accounts, Library revisions, enrollments
-   and grants against the snapshot. Check that session counts match the selected
-   purge policy. Record the archive, any PostgreSQL and `pg_dump` versions printed
-   by verify, and the result.
+   Confirm that the old and current serving logins cannot connect. Compare the
+   issuer and retained accounts, Library revisions and enrollments with the snapshot.
+   Confirm `recovery/disabled` with a fresh incarnation and no restored sessions,
+   invitations, Team Host grants or link challenges. Record the archive, the
+   PostgreSQL and `pg_dump` versions, the matching escrow index entry, and the result.
 2. **Environment.** Use a disposable source home and a scratch destination. Set
    `source_t3_home`, `target_t3_home`, and `environment_archive` to absolute
    paths. Set `environment_passphrase` to a private file holding the backup
@@ -278,4 +471,6 @@ The environment procedure was checked with the source CLI on macOS. Windows,
 the packaged single-file executable, and restores across volumes remain
 unverified. Keep `TMPDIR` and the destination T3 home on the same filesystem for
 the environment drill. Relay archives cover the current database and signing key.
-Vault escrow-key backup and recovery will need a separate procedure when the vault ships.
+The [first Vault key procedure](#provision-the-first-vault-key) covers escrow backup, verification,
+and keyring restore. The escrow tool was exercised on macOS with real age identities.
+Linux x86_64 filesystem qualification is pending.
