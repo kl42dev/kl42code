@@ -3,7 +3,6 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
-import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
@@ -80,7 +79,7 @@ const requestPackedSelfUpdate = Effect.fn("test.requestPackedSelfUpdate")(functi
     Effect.sync(() => new WebSocket(url)),
     (socket) => Effect.sync(() => socket.close()),
   );
-  const reply = yield* Effect.promise(
+  return yield* Effect.promise(
     () =>
       new Promise<unknown>((resolve, reject) => {
         socket.addEventListener("error", () => reject(new Error("Fixture update socket failed.")), {
@@ -111,10 +110,6 @@ const requestPackedSelfUpdate = Effect.fn("test.requestPackedSelfUpdate")(functi
         );
       }),
   );
-  expect(reply).toMatchObject({
-    _tag: "Success",
-    value: { targetVersion, method: "boot-service" },
-  });
 }, Effect.scoped);
 
 const requireSeaBuild = Effect.fn("test.requireSeaBuild")(function* (
@@ -502,31 +497,6 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
         yield* Effect.promise(() =>
           build({
             ...packOptions,
-            plugins: [
-              ...packOptions.plugins,
-              {
-                name: "packed-test-trial-interruption",
-                load(id) {
-                  if (
-                    version === packageJson.version ||
-                    id !== path.join(import.meta.dirname, "bin.ts")
-                  )
-                    return;
-                  return `
-import { DatabaseSync } from "node:sqlite";
-const fixtureDatabase = process.env.T3_PACKED_TRIAL_DB;
-const fixtureUpdate = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT ?? "{}").update;
-if (process.argv[2] === "serve" && fixtureDatabase !== undefined &&
-    fixtureUpdate?.status === "pending" && fixtureUpdate.dbPath === fixtureDatabase) {
-  const db = new DatabaseSync(fixtureDatabase);
-  db.exec("CREATE TABLE packed_trial_canary (id INTEGER);");
-  db.close();
-  process.exit(29);
-}
-${NodeFS.readFileSync(id, "utf8")}`;
-                },
-              },
-            ],
             entry: [path.join(import.meta.dirname, "bin.ts")],
             outDir: path.join(root, "bootstrap"),
             deps: {
@@ -551,20 +521,13 @@ ${NodeFS.readFileSync(id, "utf8")}`;
       const targetVersion = "0.1.12";
       const candidateBinary = yield* pack(path.join(root, "candidate"), targetVersion);
 
-      for (const shape of [
-        "plain",
-        "linked",
-        "sealed",
-        "sealed-rollback",
-        "sealed-local-update",
-      ] as const) {
+      for (const shape of ["plain", "linked", "sealed", "sealed-local-update"] as const) {
         yield* Effect.gen(function* () {
           const fixture = yield* acquireIsolatedHomeFixture(`t3-packed-legacy-${shape}-`, {
             createBaseDir: true,
           });
           const { baseDir, stateDir, fixtureRoot } = fixture;
           const sealed = shape !== "plain" && shape !== "linked";
-          const rollback = shape === "sealed-rollback";
           const localUpdate = shape === "sealed-local-update";
           const physicalStateDir = shape === "linked" ? path.join(fixtureRoot, "state") : stateDir;
           yield* fs.makeDirectory(physicalStateDir);
@@ -617,7 +580,6 @@ ${NodeFS.readFileSync(id, "utf8")}`;
             T3CODE_PORT: String(port),
             T3CODE_TAILSCALE_SERVE: "false",
             T3CODE_TELEMETRY_ENABLED: "false",
-            ...(rollback ? { T3_PACKED_TRIAL_DB: path.join(stateDir, "statev2.sqlite") } : {}),
           };
           if (sealed) {
             const legacy = path.join(stateDir, "secrets");
@@ -697,10 +659,9 @@ ${NodeFS.readFileSync(id, "utf8")}`;
           expect.soft(preflight, `${shape} staged preflight`).toMatchObject({ _tag: "Success" });
           yield* fs.remove(secretStoreLockPath(physicalStateDir), { force: true });
 
-          const { ready, failed } = yield* Effect.acquireRelease(
+          const { ready } = yield* Effect.acquireRelease(
             Effect.sync(() => {
               const { promise: ready, resolve } = Promise.withResolvers<string>();
-              const { promise: failed, resolve: fail } = Promise.withResolvers<string>();
               const watcher = NodeFS.watch(physicalStateDir, (_event, file) => {
                 if (file === "server-runtime.json") resolve("serving");
               });
@@ -715,18 +676,16 @@ ${NodeFS.readFileSync(id, "utf8")}`;
                 const parked = /parked for maintenance \(([\w-]+)\)/.exec(diagnostic);
                 if (parked !== null) {
                   resolve(parked[1]!);
-                  fail(parked[1]!);
                 }
               });
               child.on("error", (error) => resolve(error.name));
               const closed = new Promise<void>((done) => {
                 child.once("close", (code) => {
                   resolve(`launcher exited ${code}`);
-                  fail(`launcher exited ${code}`);
                   done();
                 });
               });
-              return { child, closed, watcher, ready, failed };
+              return { child, closed, watcher, ready };
             }),
             ({ child, closed, watcher }) =>
               Effect.promise(async () => {
@@ -767,46 +726,22 @@ ${NodeFS.readFileSync(id, "utf8")}`;
               expect(issued.code).toBe(0);
               const original = sealedStoreBytes(baseDir);
               const selectionPath = path.join(baseDir, "runtime", "service-state.json");
-              const currentPid = JSON.parse(state).pid;
-              const { promise: outcome, resolve } = Promise.withResolvers<string>();
-              yield* Effect.acquireRelease(
-                Effect.sync(() =>
-                  NodeFS.watch(stateDir, (_event, file) => {
-                    if (file !== "server-runtime.json") return;
-                    const selection = JSON.parse(NodeFS.readFileSync(selectionPath, "utf8"));
-                    const publishedPath = path.join(stateDir, file);
-                    if (
-                      (selection.update?.status === "committed" ||
-                        selection.update?.status === "rolled-back") &&
-                      NodeFS.existsSync(publishedPath) &&
-                      JSON.parse(NodeFS.readFileSync(publishedPath, "utf8")).pid !== currentPid
-                    ) {
-                      resolve(selection.update.status);
-                    }
-                  }),
-                ),
-                (watch) => Effect.sync(() => watch.close()),
+              const selection = yield* fs.readFileString(selectionPath);
+              const entries = (yield* fs.readDirectory(baseDir, { recursive: true })).toSorted();
+              const reply = yield* requestPackedSelfUpdate(
+                origin,
+                issued.stdout.trim(),
+                targetVersion,
               );
-              yield* requestPackedSelfUpdate(origin, issued.stdout.trim(), targetVersion);
-              expect(yield* Effect.promise(() => Promise.race([outcome, failed]))).toBe(
-                rollback ? "rolled-back" : "committed",
-              );
-              const selection = JSON.parse(yield* fs.readFileString(selectionPath));
-              expect(selection.activeVersion).toBe(rollback ? version : targetVersion);
-              if (rollback) {
-                expect(selection.update.reason).toBe("candidate-exited:29");
-                using database = new NodeSqlite.DatabaseSync(
-                  path.join(stateDir, "statev2.sqlite"),
-                  {
-                    readOnly: true,
-                  },
-                );
-                expect(
-                  database
-                    .prepare("SELECT name FROM sqlite_schema WHERE name = 'packed_trial_canary'")
-                    .get(),
-                ).toBeUndefined();
-              }
+              expect.soft(reply).toMatchObject({ _tag: "Failure" });
+              expect.soft(JSON.stringify(reply)).toContain(`t3 update --base-dir ${baseDir}`);
+              expect.soft(yield* fs.readFileString(selectionPath)).toBe(selection);
+              expect
+                .soft(yield* fs.readFileString(path.join(stateDir, "server-runtime.json")))
+                .toBe(state);
+              expect
+                .soft((yield* fs.readDirectory(baseDir, { recursive: true })).toSorted())
+                .toEqual(entries);
               const current = sealedStoreBytes(baseDir);
               expect(current.size).toBe(original.size);
               expect([...original].every(([file, bytes]) => current.get(file)?.equals(bytes))).toBe(

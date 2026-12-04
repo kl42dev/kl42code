@@ -7,10 +7,6 @@ import * as NodePath from "node:path";
 
 import { parseUnambiguousJson } from "@t3tools/contracts/unambiguousJson";
 
-import {
-  SERVICE_CONVERSION_PHASES,
-  type ServiceLayoutProof,
-} from "./pendingServiceUpdateDecision.ts";
 import type { SupportedLauncherProtocol } from "./serviceProtocol.ts";
 
 export const LAUNCHER_GUARD_ARGS = ["__service-launcher", "--secret-store-capabilities"] as const;
@@ -85,10 +81,12 @@ type DatabasePreflightResult =
   | { readonly status: "blocked"; readonly version: string; readonly reason: string };
 
 export type ServicePreflightResult = DatabasePreflightResult & {
-  readonly store?: ServiceLayoutProof;
+  readonly store?:
+    | { readonly layout: "stable-sealed"; readonly keyId: string }
+    | { readonly layout: "unproved" };
 };
 
-function readServiceLayoutProof(value: unknown): ServiceLayoutProof | undefined {
+function readSealedStoreProof(value: unknown): ServicePreflightResult["store"] {
   if (typeof value !== "object" || value === null || !("layout" in value)) return undefined;
   if (value.layout === "stable-sealed") {
     return Object.keys(value).length === 2 &&
@@ -98,27 +96,23 @@ function readServiceLayoutProof(value: unknown): ServiceLayoutProof | undefined 
       ? { layout: value.layout, keyId: value.keyId }
       : undefined;
   }
-  if (Object.keys(value).length !== 1) return undefined;
-  const layout = SERVICE_CONVERSION_PHASES.find((phase) => phase === value.layout);
-  return layout === undefined
-    ? value.layout === "unproved"
-      ? { layout: "unproved" }
-      : undefined
-    : { layout };
+  return value.layout === "unproved" && Object.keys(value).length === 1
+    ? { layout: "unproved" }
+    : undefined;
 }
 
 export function readServicePreflightResult(
   result: ProbeOutput,
   launcherProtocol: SupportedLauncherProtocol,
   version: string,
-  requireLayoutProof = false,
+  requireSealedProof = false,
 ): ServicePreflightResult | undefined {
   if (result.code !== 0) return undefined;
   const record = readProbeObject(result);
-  if (record?.version !== version || Object.keys(record).length !== (requireLayoutProof ? 4 : 3))
+  if (record?.version !== version || Object.keys(record).length !== (requireSealedProof ? 4 : 3))
     return undefined;
-  const store = requireLayoutProof ? readServiceLayoutProof(record.store) : undefined;
-  if (requireLayoutProof && store === undefined) return undefined;
+  const store = requireSealedProof ? readSealedStoreProof(record.store) : undefined;
+  if (requireSealedProof && store === undefined) return undefined;
   const witness = store === undefined ? {} : { store };
   if (record.status === "ready" && record.launcherProtocol === launcherProtocol) {
     return { status: "ready", version, launcherProtocol, ...witness };

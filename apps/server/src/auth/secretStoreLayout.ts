@@ -3,7 +3,7 @@ import * as NodePath from "node:path";
 
 import { observeSecretStoreLayout } from "./secretStoreObserver.ts";
 import { probeUntouchedSecretStore } from "./secretStoreQuickProbe.ts";
-import type { RecoveryPhase, RecoveryRefusal } from "./secretStoreRecovery.ts";
+import type { RecoveryRefusal } from "./secretStoreRecovery.ts";
 
 export { probeStateDirectoryStatus, probeUntouchedSecretStore } from "./secretStoreQuickProbe.ts";
 
@@ -33,7 +33,6 @@ export type SecretStoreLayoutStatus =
 export interface SecretStoreLayoutClassification {
   readonly status: SecretStoreLayoutStatus;
   readonly keyId?: string;
-  readonly transitionPhase?: Exclude<RecoveryPhase, "absent" | "legacy" | "v2">;
   readonly reason?:
     | RecoveryRefusal
     | "unsafe_home"

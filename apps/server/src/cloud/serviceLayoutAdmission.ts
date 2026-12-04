@@ -137,6 +137,9 @@ export function acquireServiceLayout(
 export const SERVICE_PENDING_LAYOUT_MESSAGE =
   "This launcher cannot finish the pending update with the current secret-store layout.";
 
+export const sealedServiceUpdateMessage = (baseDirArgument: string) =>
+  `Update a home with a sealed secret store on the server machine with \`t3 update --base-dir ${baseDirArgument}\`.`;
+
 export function serviceLayoutMessage(
   reason: string,
   path?: string,
@@ -154,6 +157,10 @@ export function serviceLayoutMessage(
   }
   const home = baseDirArgument ?? "<home>";
   switch (reason) {
+    case "update-already-pending":
+      return "Another server update is already pending.";
+    case "self-update-layout-blocked":
+      return `The secret-store layout cannot be verified for a self-update. ${sealedServiceUpdateMessage(home)} Run \`t3 secrets-store status --base-dir ${home}\` to see its state and recovery steps.`;
     case "restore_journal":
       return `A backup restore is unfinished. Stop T3 Code for this home and run \`t3 backup recover --base-dir ${home}\`.`;
     case "layout_recovery":
@@ -162,10 +169,6 @@ export function serviceLayoutMessage(
       return `A conversion of the secret store is unfinished. Stop T3 Code for this home and run \`t3 secrets-store recover --base-dir ${home}\`.`;
     case "selection-locked":
       return "Another operation is changing the service selection. Wait for it to finish, then retry.";
-    case "sealed-fallback-unproved":
-      return "The previous runtime could not prove it reads this sealed secret store and can roll back the update. Choose a previous runtime that supports the sealed format before updating.";
-    case "sealed-candidate-unproved":
-      return "The target runtime could not prove it reads this sealed secret store and the selected database. Choose a runtime that supports the sealed format.";
     case "database-target-unproved":
     case "database-admission-changed":
       return "Could not verify the physical database for this service. Check the database path and permissions, then retry.";

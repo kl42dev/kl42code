@@ -2344,29 +2344,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       readPendingServiceUpdateState(maintenanceBaseDir, fenceRecord?.updateId),
     );
     const restorePending = pending?.kind === "rollback_pending";
-    let pendingLayoutBlocked = false;
-    if (
-      parkReason === undefined &&
+    const pendingLayoutBlocked =
       pending !== undefined &&
       pending.kind !== "unreadable_state" &&
-      readServiceLayout(maintenanceStateDir) === "unproved"
-    ) {
-      const staged = yield* Effect.forEach(
-        [pending.fromVersion, pending.targetVersion],
-        (version) => {
-          const runtime = pinnedRuntimePaths(path, maintenanceBaseDir, version, platform);
-          return Effect.gen(function* () {
-            const sentinel = yield* fs
-              .readFileString(runtime.sentinelPath)
-              .pipe(Effect.orElseSucceed(() => ""));
-            return sentinel.trim() === version && (yield* fs.exists(runtime.entryPath));
-          });
-        },
-      );
-      pendingLayoutBlocked =
-        staged.some((installed) => !installed) ||
-        servicePreflightLayoutBlocker(maintenanceStateDir, false, maintenanceBaseDir) !== undefined;
-    }
+      readServiceLayout(maintenanceStateDir) === "unproved";
     const acceptUnprovedSnapshot =
       fenceRecord !== undefined &&
       pending?.kind !== "unreadable_state" &&

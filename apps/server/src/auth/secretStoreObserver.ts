@@ -740,13 +740,10 @@ export function observeSecretStoreLayout(paths: MigrationPaths): SecretStoreLayo
         status: "v2",
         ...(keyId === undefined ? {} : { keyId }),
       };
-    if (phase === "v2" || phase === "v2_cleanup")
-      return { status: "v2_cleanup", transitionPhase: "v2_cleanup" };
+    if (phase === "v2" || phase === "v2_cleanup") return { status: "v2_cleanup" };
     if (phase === "absent" || phase === "legacy" || phase === "legacy_cleanup")
-      return { status: "legacy_cleanup", transitionPhase: "legacy_cleanup" };
-    return phase === "unavailable"
-      ? { status: "unsafe_layout" }
-      : { status: "layout_recovery", transitionPhase: phase };
+      return { status: "legacy_cleanup" };
+    return { status: "layout_recovery" };
   } catch (cause) {
     if (isSkillTreeNativeError(cause) && cause.call === "load")
       return { status: "unsupported_layout" };

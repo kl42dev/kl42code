@@ -47,10 +47,6 @@ import {
   type SupportedLauncherProtocol,
 } from "./serviceProtocol.ts";
 import { ServiceUpdateFenceReadError } from "./serviceUpdateFence.ts";
-import {
-  type ServiceLayoutProof,
-  decidePendingServiceUpdate,
-} from "./pendingServiceUpdateDecision.ts";
 
 const layoutRefusal = (
   admission: Extract<ReturnType<typeof acquireLiveServiceLayout>, { ok: false }>,
@@ -113,7 +109,7 @@ export function runServicePreflight(input: {
   const stateDir = input.stateDir ?? NodePath.dirname(input.databasePath);
   const baseDir = NodePath.dirname(stateDir);
   const home = hostShellWord(platform, baseDir);
-  let store: ServiceLayoutProof | undefined =
+  let store: ServicePreflightResult["store"] =
     input.liveDatabasePath === undefined ? undefined : { layout: "unproved" };
   const blocked = (reason: string) =>
     ({
@@ -124,21 +120,15 @@ export function runServicePreflight(input: {
     }) as const;
   const pathBlocker = serviceHomePathBlocker(baseDir, stateDir);
   if (pathBlocker !== undefined) return blocked(serviceLayoutMessage(pathBlocker, undefined, home));
-  let physicalLiveDir = stateDir;
+  let physicalDir: string;
   try {
-    const physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
-    if (input.liveDatabasePath !== undefined)
-      physicalLiveDir = physicalServiceDatabaseDirectory(stateDir, input.liveDatabasePath);
+    physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
     const stateFence = findBlockingServiceUpdateFence(stateDir, input.updateId);
     const physicalFence =
       physicalDir === stateDir
         ? undefined
         : findBlockingServiceUpdateFence(physicalDir, input.updateId);
-    const liveFence =
-      physicalLiveDir === stateDir || physicalLiveDir === physicalDir
-        ? undefined
-        : findBlockingServiceUpdateFence(physicalLiveDir, input.updateId);
-    const fence = stateFence ?? physicalFence ?? liveFence;
+    const fence = stateFence ?? physicalFence;
     if (fence !== undefined) {
       return blocked(
         serviceLayoutMessage(
@@ -161,25 +151,18 @@ export function runServicePreflight(input: {
       input.allowOwnedCleanup === true && input.updateId === undefined,
     );
   if (store !== undefined) {
-    const observed = classifySecretStoreLayout(stateDir);
-    const physical =
-      physicalLiveDir === stateDir ? observed : classifySecretStoreLayout(physicalLiveDir);
-    const transition = observed.transitionPhase ?? physical.transitionPhase;
-    if (transition !== undefined) {
-      store = { layout: transition };
-    } else if (
-      observed.status === "v2" &&
-      observed.keyId !== undefined &&
-      (physical.status === "legacy" || physical.keyId === observed.keyId)
-    ) {
-      store = { layout: "stable-sealed", keyId: observed.keyId };
+    if (input.liveDatabasePath !== input.databasePath) {
+      return blocked(serviceLayoutMessage("database-target-unproved", undefined, home));
     }
-    const gate = decidePendingServiceUpdate({
-      phase: "layout",
-      stopped: false,
-      layout: store.layout,
-    });
-    if (gate.action === "park") return blocked(serviceLayoutMessage(gate.reason, undefined, home));
+    const { status, keyId, reason } = classifySecretStoreLayout(stateDir, baseDir);
+    if (status !== "v2" || keyId === undefined) {
+      return blocked(serviceLayoutMessage(reason ?? status, undefined, home));
+    }
+    if (physicalDir !== stateDir) {
+      const blocker = servicePreflightLayoutBlocker(physicalDir, false, undefined, keyId);
+      if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, undefined, home));
+    }
+    store = { layout: "stable-sealed", keyId };
   } else if (input.updateId !== undefined) {
     const blocker = checkLayout(stateDir);
     if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, undefined, home));
