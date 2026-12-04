@@ -244,6 +244,7 @@ const runGitRaw = (
 ) =>
   ProcessRunner.runProcessWithSpawn(
     {
+      command: "git",
       args: input.args,
       env: input.env,
       timeoutBehavior: "timedOutResult",

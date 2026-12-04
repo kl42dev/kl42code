@@ -35,6 +35,11 @@ export interface PreparedGitSpawn {
   readonly resolvedCommand: string;
   readonly resolvedArgs: ReadonlyArray<string>;
   readonly shell: boolean;
+  /**
+   * Invokes `ChildProcessSpawner.spawn` eagerly before returning the annotated Effect so
+   * direct synchronous throws from `spawner.spawn` remain defects outside caller mappers,
+   * while typed `PlatformError` failures and defects inside the returned Effect reach them.
+   */
   readonly spawn: () => Effect.Effect<
     ChildProcessSpawner.ChildProcessHandle,
     PlatformError.PlatformError,
@@ -180,8 +185,10 @@ export const make = Effect.gen(function* () {
       resolvedCommand: executable,
       resolvedArgs,
       shell: shell ?? false,
-      spawn: () =>
-        Effect.flatMap(Effect.annotateCurrentSpan(spanAttributes), () => spawner.spawn(command)),
+      spawn: () => {
+        const spawnEffect = spawner.spawn(command);
+        return Effect.andThen(Effect.annotateCurrentSpan(spanAttributes), spawnEffect);
+      },
     } satisfies PreparedGitSpawn;
   });
 

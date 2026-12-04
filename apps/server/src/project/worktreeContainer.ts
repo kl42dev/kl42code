@@ -58,6 +58,7 @@ export const makeIsWorktreeContainer = Effect.gen(function* () {
     const git = (args: ReadonlyArray<string>) =>
       ProcessRunner.runProcessWithSpawn(
         {
+          command: "git",
           args: ["-C", workspaceRoot, ...args],
           env,
           timeoutBehavior: "timedOutResult",

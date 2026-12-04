@@ -223,7 +223,7 @@ export const make = Effect.gen(function* () {
               cause: new Error("GitProcess service is unavailable in VcsProcess.runGit."),
             }),
           )
-        : ProcessRunner.runProcessWithSpawn(commonOptions, (options) =>
+        : ProcessRunner.runProcessWithSpawn({ command: "git", ...commonOptions }, (options) =>
             gitProcess.prepare({
               operation: input.operation,
               executionClass: input.executionClass,

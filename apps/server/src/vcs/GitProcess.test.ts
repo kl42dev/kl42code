@@ -1,15 +1,18 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import { ProjectId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as ThreadCli from "../cli/thread.ts";
 import * as ServerConfig from "../config.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
@@ -130,7 +133,7 @@ describe("GitProcess", () => {
           });
 
           yield* ProcessRunner.runProcessWithSpawn(
-            { args: ["rev-parse", "--show-toplevel"], cwd: "/repo/c" },
+            { command: "git", args: ["rev-parse", "--show-toplevel"], cwd: "/repo/c" },
             (options) =>
               gitProcess.prepare({
                 ...options,
@@ -315,7 +318,7 @@ describe("GitProcess", () => {
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         );
         const output = yield* ProcessRunner.runProcessWithSpawn(
-          { args: ["status"], cwd: "/repo" },
+          { command: "git", args: ["status"], cwd: "/repo" },
           (options) =>
             constructed.prepare({
               ...options,
@@ -332,6 +335,127 @@ describe("GitProcess", () => {
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         );
         expect(reused).toBe(constructed);
+      }),
+  );
+
+  it.effect(
+    "CLI checkout discovery emits ProcessRunner.make when resolving a project from a sibling worktree",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const parent = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-span-" }),
+        );
+        const root = `${parent}/repo`;
+        const worktree = `${parent}/repo-wt`;
+        yield* fs.makeDirectory(root, { recursive: true });
+        yield* fs.makeDirectory(worktree, { recursive: true });
+        const { spans, tracer } = makeSpanRecorder();
+        const spawner = makeMockSpawner(() =>
+          Effect.succeed(makeHandle({ stdout: `worktree ${worktree}\0\0worktree ${root}\0\0` })),
+        );
+
+        const project = yield* ThreadCli.resolveProject(
+          {
+            call: () =>
+              Effect.succeed({
+                projects: [
+                  {
+                    id: ProjectId.make("proj-cli-span"),
+                    title: "Demo",
+                    workspaceRoot: root,
+                  },
+                ],
+                nextCursor: null,
+              }),
+          } as unknown as ThreadCli.ThreadTools,
+          worktree,
+        ).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.withTracer(tracer),
+        );
+
+        expect(project.id).toBe(ProjectId.make("proj-cli-span"));
+        expect(spans.filter((span) => span.name === "ProcessRunner.make")).toHaveLength(1);
+        expect(
+          spans.some(
+            (span) =>
+              span.name === "processRunner.runProcessCore" &&
+              span.attributes["process.command"] === "git",
+          ),
+        ).toBe(true);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "keeps synchronous throws directly from spawner.spawn as defects in GitVcsDriverCore while typing defects inside the returned Effect",
+    () =>
+      Effect.gen(function* () {
+        const directBoom = new Error("sync-spawner-throw-r1");
+        const directSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => {
+            throw directBoom;
+          }),
+        );
+        const directGitLayer = GitProcess.layer.pipe(Layer.provide(directSpawnerLayer));
+        const directDriverLayer = GitVcsDriver.layer.pipe(
+          Layer.provide(directGitLayer),
+          Layer.provide(
+            VcsProcess.layer.pipe(Layer.provide(directGitLayer), Layer.provide(directSpawnerLayer)),
+          ),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-git-sync-throw-" })),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+
+        const directExit = yield* Effect.flatMap(GitVcsDriver.GitVcsDriver, (driver) =>
+          driver.execute({
+            operation: "test.syncSpawnerThrow",
+            cwd: process.cwd(),
+            args: ["status"],
+          }),
+        ).pipe(Effect.provide(directDriverLayer), Effect.exit);
+
+        expect(Exit.isFailure(directExit)).toBe(true);
+        if (Exit.isFailure(directExit)) {
+          expect(Cause.hasDies(directExit.cause)).toBe(true);
+          expect(Cause.squash(directExit.cause)).toBe(directBoom);
+        }
+
+        // A throw raised when running the returned Effect (like Node's ENOTDIR/E2BIG inside Effect.callback)
+        // still reaches GitVcsDriverCore's catchDefect mapper and becomes a typed GitCommandError.
+        const inEffectBoom = new Error("spawn git E2BIG");
+        const inEffectSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.callback<never, never>(() => {
+              throw inEffectBoom;
+            }),
+          ),
+        );
+        const inEffectGitLayer = GitProcess.layer.pipe(Layer.provide(inEffectSpawnerLayer));
+        const inEffectDriverLayer = GitVcsDriver.layer.pipe(
+          Layer.provide(inEffectGitLayer),
+          Layer.provide(
+            VcsProcess.layer.pipe(
+              Layer.provide(inEffectGitLayer),
+              Layer.provide(inEffectSpawnerLayer),
+            ),
+          ),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-git-effect-throw-" })),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+
+        const typedError = yield* Effect.flatMap(GitVcsDriver.GitVcsDriver, (driver) =>
+          driver.execute({
+            operation: "test.inEffectSpawnerThrow",
+            cwd: process.cwd(),
+            args: ["status"],
+          }),
+        ).pipe(Effect.provide(inEffectDriverLayer), Effect.flip);
+
+        expect(typedError._tag).toBe("GitCommandError");
+        expect(typedError.cause).toBe(inEffectBoom);
       }),
   );
 });

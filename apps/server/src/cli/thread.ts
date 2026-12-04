@@ -291,10 +291,12 @@ const listAllProjects = Effect.fn("cli.thread.listAllProjects")(function* (tools
 
 /** The checkouts of the git repository at `directory`, or none outside a repository. */
 const listGitCheckouts = Effect.fn("cli.thread.listGitCheckouts")(function* (directory: string) {
+  yield* ProcessRunner.ProcessRunner;
   const gitProcess = yield* GitProcess.resolveOrMake;
   const list = (args: ReadonlyArray<string>) =>
     ProcessRunner.runProcessWithSpawn(
       {
+        command: "git",
         args: ["worktree", "list", "--porcelain", ...args],
         cwd: directory,
       },
@@ -365,6 +367,7 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
     Option.isSome(targetInfo) && targetInfo.value.type === "File" ? path.dirname(target) : target;
   const listed = yield* listGitCheckouts(gitDirectory).pipe(
     Effect.flatMap((paths) => Effect.forEach(paths, realPath)),
+    Effect.provide(ProcessRunner.layer),
   );
   const ownCheckout = listed
     .filter((checkout) => contains(checkout, target))
