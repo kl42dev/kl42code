@@ -120,8 +120,9 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     cwd: string,
     args: ReadonlyArray<string>,
     env?: NodeJS.ProcessEnv,
+    run = execute,
   ) =>
-    execute({
+    run({
       operation: `WorktreeCheckoutCache.git.${operation}`,
       cwd,
       args,
@@ -147,22 +148,23 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
   const describe = Effect.fn("WorktreeCheckoutCache.describe")(function* (
     cwd: string,
     rev: string,
+    executeHook?: typeof execute,
   ) {
-    const stdout = yield* git("describe", cwd, [
+    const args = [
       "rev-parse",
       "--path-format=absolute",
       "--git-common-dir",
       "--show-object-format",
-      "--git-path",
-      "hooks/post-index-change",
       `${rev}^{commit}`,
       `${rev}^{tree}`,
-    ]);
-    const [commonDir, objectFormat, indexHook, commit, tree] = stdout?.trim().split("\n") ?? [];
+      ...(executeHook ? ["--git-path", "hooks/post-index-change"] : []),
+    ];
+    const stdout = yield* git("describe", cwd, args, undefined, executeHook);
+    const [commonDir, objectFormat, commit, tree, indexHook] = stdout?.trim().split("\n") ?? [];
     if (
       !commonDir ||
       objectFormat !== "sha1" ||
-      !indexHook ||
+      (executeHook && !indexHook) ||
       !commit ||
       !tree ||
       !TREE_ID.test(tree)
@@ -180,7 +182,10 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
       commonDir,
       commit,
       tree,
-      indexHook: path.resolve(cwd, indexHook),
+      hasIndexHook:
+        executeHook && indexHook
+          ? fileSystem.exists(path.resolve(cwd, indexHook))
+          : Effect.succeed(false),
       bucket: path.join(cacheDir, repositoryKey),
     };
   });
@@ -512,11 +517,12 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     readonly refName: string;
     readonly checkoutWorkers: string;
     readonly lockReason?: string | undefined;
+    /** Only explicit worktrees inspect and replay repository hooks with their request executor. */
     readonly executeHook?: typeof execute | undefined;
   }) {
     if (!(yield* gitSupported)) return false;
     const worktreePath = path.resolve(input.cwd, input.worktreePath);
-    const requested = yield* describe(input.cwd, input.refName);
+    const requested = yield* describe(input.cwd, input.refName, input.executeHook);
     if (requested === null) return false;
     const entries = yield* listEntries(requested.bucket);
     if (entries.length === 0) return false;
@@ -533,8 +539,8 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
 
     const populate = Effect.gen(function* () {
       // What Git checked out, which can differ from `requested` when a tag shares the branch name.
-      const target = yield* describe(worktreePath, "HEAD");
-      if (target === null || (yield* fileSystem.exists(target.indexHook))) return null;
+      const target = yield* describe(worktreePath, "HEAD", input.executeHook);
+      if (target === null || (yield* target.hasIndexHook)) return null;
       const worktreeFingerprint = yield* fingerprint(worktreePath, target.commonDir);
       if (worktreeFingerprint === null) return null;
       const compatible = entries.filter((entry) => entry.fingerprint === worktreeFingerprint);
@@ -566,7 +572,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
       // Checked again: a file added during the clone would otherwise come along unnoticed.
       if (!(yield* directoriesUnchanged(base))) return yield* reject(base);
       // A tracked hooks folder only exists once the files do; Git would have run this hook.
-      if (yield* fileSystem.exists(target.indexHook)) return null;
+      if (yield* target.hasIndexHook) return null;
       const restated = yield* restate({
         source: path.join(base.directory, "index"),
         target: path.join(yield* gitDirOf(worktreePath), "index"),
@@ -612,7 +618,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
         base.tree,
         target.tree,
       ]);
-      if (moved === null || (yield* fileSystem.exists(target.indexHook))) return null;
+      if (moved === null || (yield* target.hasIndexHook)) return null;
       return target;
     });
     const rollback = (

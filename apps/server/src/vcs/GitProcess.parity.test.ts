@@ -205,6 +205,13 @@ const autoMaintenanceConfig = [
   ["gc.auto", "0"],
 ] as const;
 
+const automaticConfig = (nullDevice = "/dev/null") => [
+  ...autoMaintenanceConfig,
+  ["core.hooksPath", nullDevice],
+  ["core.fsmonitor", "false"],
+  ["log.showSignature", "false"],
+];
+
 /**
  * Repeatable spawn-option, collector, admission, deadline, and span parity suite pinned against
  * base commit `10460d75b9` across all eight Git spawn routes (R1-R8).
@@ -295,7 +302,7 @@ describe("GitProcess route parity against base 10460d75b9", () => {
         assertRepoSelectorsCleared(r1Posix.env, ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]);
         expect(r1Posix.gitConfigEntries).toEqual([
           ["safe.bareRepository", "explicit"],
-          ...autoMaintenanceConfig,
+          ...automaticConfig(),
         ]);
         // R1 per-stream default is 1,000,000 bytes (not the 16 MiB ref-snapshot override).
         expect(exactOutput.stdout.length).toBe(1_000_000);
@@ -362,7 +369,7 @@ describe("GitProcess route parity against base 10460d75b9", () => {
           ["maintenance.auto", "true"],
           ["safe.bareRepository", "explicit"],
           ["core.longpaths", "true"],
-          ...autoMaintenanceConfig,
+          ...automaticConfig("NUL"),
         ]);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -545,7 +552,7 @@ describe("GitProcess route parity against base 10460d75b9", () => {
           assertRepoSelectorsCleared(spawn.env);
           expect(spawn.gitConfigEntries).toEqual([
             ["safe.bareRepository", "explicit"],
-            ...autoMaintenanceConfig,
+            ...(index === 0 ? automaticConfig() : autoMaintenanceConfig),
           ]);
         }
 
@@ -635,7 +642,7 @@ describe("GitProcess route parity against base 10460d75b9", () => {
         assertRepoSelectorsCleared(r4Spawn.env);
         expect(r4Spawn.gitConfigEntries).toEqual([
           ["safe.bareRepository", "explicit"],
-          ...autoMaintenanceConfig,
+          ...automaticConfig(),
         ]);
 
         // R5: RepositoryIdentityResolver
@@ -657,7 +664,7 @@ describe("GitProcess route parity against base 10460d75b9", () => {
           assertRepoSelectorsCleared(spawn.env);
           expect(spawn.gitConfigEntries).toEqual([
             ["safe.bareRepository", "explicit"],
-            ...autoMaintenanceConfig,
+            ...automaticConfig(),
           ]);
         }
 
@@ -730,7 +737,7 @@ describe("GitProcess route parity against base 10460d75b9", () => {
         expect(r6.args).toEqual(["worktree", "list", "--porcelain", "-z"]);
         expect(r6.cwd).toBe(worktree);
         expect(r6.extendEnv).toBe(true);
-        expect(r6.gitConfigEntries).toEqual(autoMaintenanceConfig);
+        expect(r6.gitConfigEntries).toEqual(automaticConfig());
         expect(r6.forceKillAfter).toBe("1 second");
         expect(spans.filter((span) => span.name === "ProcessRunner.make")).toHaveLength(1);
         expect(
@@ -842,7 +849,7 @@ describe("GitProcess route parity against base 10460d75b9", () => {
         for (const spawn of spawns) {
           expect(spawn.executable).toBe("git");
           expect(spawn.cwd).toBe(root);
-          expect(spawn.gitConfigEntries).toEqual(autoMaintenanceConfig);
+          expect(spawn.gitConfigEntries).toEqual(automaticConfig());
           expect(spawn.extendEnv).toBe(true);
           expect(spawn.forceKillAfter).toBeUndefined();
           expect(spawn.shell).toBeUndefined();
@@ -950,7 +957,7 @@ describe("GitProcess route parity against base 10460d75b9", () => {
         expect(r8.executable).toBe("git");
         expect(r8.args).toEqual(["rev-parse", "--show-toplevel"]);
         expect(r8.cwd).toBe(nestedCwd);
-        expect(r8.gitConfigEntries).toEqual(autoMaintenanceConfig);
+        expect(r8.gitConfigEntries).toEqual(automaticConfig());
         expect(r8.extendEnv).toBe(true);
         expect(r8.shell).toBeUndefined();
         // Removing forceKillAfter at cursorWorkspaceMcpServers turns this assertion red.

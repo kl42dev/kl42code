@@ -570,7 +570,7 @@ it.effect.each([
         invalidationFailure = commonDirFailure;
 
         const created = yield* driver
-          .createWorktree({
+          .createWorktreeExplicit({
             cwd,
             path: worktreePath,
             refName: initialBranch,
@@ -7339,7 +7339,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           const worktrees = git(cwd, ["worktree", "list", "--porcelain"]);
 
           const cancelled = yield* driver
-            .createWorktree(input, {
+            .createWorktreeExplicit(input, {
               progress: {
                 onCheckoutProgress: ({ total }) =>
                   total === 1000 ? Deferred.succeed(hookStarted, undefined) : Effect.void,
@@ -7361,7 +7361,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           yield* fs.remove(hookPath);
           const claimed = yield* Deferred.make<void>();
           const retry = yield* driver
-            .createWorktree(input, {
+            .createWorktreeExplicit(input, {
               progress: { onWorktreeClaimed: () => Deferred.succeed(claimed, undefined) },
             })
             .pipe(Effect.forkChild);
@@ -7393,7 +7393,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* fs.chmod(path.join(cwd, ".git/hooks/post-checkout"), 0o755);
         const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "parallel");
 
-        yield* driver.createWorktree({
+        yield* driver.createWorktreeExplicit({
           cwd,
           path: worktreePath,
           refName: initialBranch,
@@ -7418,7 +7418,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         ] as const) {
           yield* git(cwd, ["config", "checkout.workers", configured]);
           const configuredPath = path.join(yield* makeTmpDir("git-worktrees-"), "configured");
-          yield* driver.createWorktree({
+          yield* driver.createWorktreeExplicit({
             cwd,
             path: configuredPath,
             refName: initialBranch,
@@ -7435,7 +7435,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           '#!/bin/sh\ngit worktree unlock "$PWD" 2>/dev/null || :\ngit worktree lock --reason user-kept "$PWD"\n',
         );
         const lockedPath = path.join(yield* makeTmpDir("git-worktrees-"), "hook-locked");
-        yield* driver.createWorktree({
+        yield* driver.createWorktreeExplicit({
           cwd,
           path: lockedPath,
           refName: initialBranch,
@@ -7465,7 +7465,12 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "locale");
 
         const result = yield* driver
-          .createWorktree({ cwd, path: worktreePath, refName: initialBranch, newRefName: "locale" })
+          .createWorktreeExplicit({
+            cwd,
+            path: worktreePath,
+            refName: initialBranch,
+            newRefName: "locale",
+          })
           .pipe(Effect.result);
 
         assert.equal(
@@ -7495,7 +7500,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "noisy");
 
           const result = yield* driver
-            .createWorktree(
+            .createWorktreeExplicit(
               { cwd, path: worktreePath, refName: initialBranch, newRefName: "t3/noisy" },
               withProgress ? { progress: { onCheckoutProgress: () => Effect.void } } : undefined,
             )
@@ -7569,7 +7574,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* fs.chmod(path.join(cwd, ".git/hooks/post-checkout"), 0o755);
         const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "locked");
 
-        const created = yield* driver.createWorktree({
+        const created = yield* driver.createWorktreeExplicit({
           cwd,
           path: worktreePath,
           refName: initialBranch,
@@ -8137,7 +8142,12 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* fs.chmod(hook, 0o755);
         const driver = yield* GitVcsDriver.GitVcsDriver;
         const error = yield* driver
-          .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "unmarked" })
+          .createWorktreeExplicit({
+            cwd,
+            path: null,
+            refName: initialBranch,
+            newRefName: "unmarked",
+          })
           .pipe(Effect.flip);
         assert.match(error.message, /Could not mark/);
         assert.deepEqual(yield* driver.listWorktreePaths(cwd), [yield* fs.realPath(cwd)]);
@@ -8679,7 +8689,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* fileSystem.chmod(pathService.join(repo, ".git/hooks/post-checkout"), 0o755);
         const failed = pathService.join(worktrees, "failed");
         yield* Effect.flip(
-          driver.createWorktree({
+          driver.createWorktreeExplicit({
             cwd,
             path: failed,
             refName: initialBranch,

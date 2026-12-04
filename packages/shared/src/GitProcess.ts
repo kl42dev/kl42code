@@ -176,9 +176,20 @@ export const make = Effect.gen(function* () {
     // A caller without an env overlay previously inherited the process environment.
     const extendEnv = input.env === undefined ? true : input.extendEnv;
     const baseEnv = extendEnv ? { ...globalThis.process.env, ...input.env } : (input.env ?? {});
+    const config = gitMaintenanceEnv(baseEnv, hostPlatform);
+    // An invalid inherited count leaves the overlay empty so Git can diagnose it.
+    if (input.executionClass === "automatic" && Object.keys(config).length > 0) {
+      for (const [key, value] of [
+        ["core.hooksPath", hostPlatform === "win32" ? "NUL" : "/dev/null"],
+        ["core.fsmonitor", "false"],
+        ["log.showSignature", "false"],
+      ] as const) {
+        Object.assign(config, gitConfigEnv(config, key, value, hostPlatform));
+      }
+    }
     const command = ChildProcess.make(executable, resolvedArgs, {
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
-      env: { ...input.env, ...gitMaintenanceEnv(baseEnv, hostPlatform) },
+      env: { ...input.env, ...config },
       ...(extendEnv !== undefined ? { extendEnv } : {}),
       ...(shell !== undefined ? { shell } : {}),
       ...(input.forceKillAfter !== undefined ? { forceKillAfter: input.forceKillAfter } : {}),

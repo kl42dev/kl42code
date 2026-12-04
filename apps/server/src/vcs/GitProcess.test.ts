@@ -2,11 +2,13 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ProjectId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -94,6 +96,145 @@ describe("GitProcess", () => {
       expect(GitProcess.isGitExecutable("tea")).toBe(false);
       expect(GitProcess.isGitExecutable("jj")).toBe(false);
     }),
+  );
+
+  it.effect.each(["linux", "win32"] as const)(
+    "appends class-specific Git settings after inherited entries on %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const environments: Array<NodeJS.ProcessEnv | undefined> = [];
+        const spawner = makeMockSpawner((command) => {
+          environments.push(command.options.env);
+          return Effect.succeed(makeHandle({}));
+        });
+        const owner = yield* GitProcess.make.pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(HostProcess.Platform, platform),
+        );
+        const base = {
+          GIT_CONFIG_COUNT: platform === "win32" ? "0" : "1",
+          ...(platform === "win32" ? { git_config_count: "1" } : {}),
+          GIT_CONFIG_KEY_0: "user.name",
+          GIT_CONFIG_VALUE_0: "Fixture",
+          GIT_SSH: "user-supplied-ssh",
+        };
+        for (const executionClass of ["explicit", "automatic"] as const) {
+          yield* owner.spawn({
+            executionClass,
+            operation: "test.env",
+            args: ["status"],
+            checkout: undefined,
+            env: base,
+            extendEnv: false,
+            resolveExecutable: false,
+          });
+        }
+        const explicit = {
+          ...base,
+          GIT_CONFIG_COUNT: "3",
+          ...(platform === "win32" ? { git_config_count: "3" } : {}),
+          GIT_CONFIG_KEY_1: "maintenance.auto",
+          GIT_CONFIG_VALUE_1: "false",
+          GIT_CONFIG_KEY_2: "gc.auto",
+          GIT_CONFIG_VALUE_2: "0",
+        };
+        expect(environments).toEqual([
+          explicit,
+          {
+            ...explicit,
+            GIT_CONFIG_COUNT: "6",
+            ...(platform === "win32" ? { git_config_count: "6" } : {}),
+            GIT_CONFIG_KEY_3: "core.hooksPath",
+            GIT_CONFIG_VALUE_3: platform === "win32" ? "NUL" : "/dev/null",
+            GIT_CONFIG_KEY_4: "core.fsmonitor",
+            GIT_CONFIG_VALUE_4: "false",
+            GIT_CONFIG_KEY_5: "log.showSignature",
+            GIT_CONFIG_VALUE_5: "false",
+          },
+        ]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["core.hooksPath", "core.fsmonitor", "log.showSignature"] as const)(
+    "only explicit Git observes the configured %s",
+    (setting) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const owner = yield* GitProcess.make;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "git-process-policy-" });
+        const cwd = path.join(root, "repo");
+        yield* fs.makeDirectory(cwd);
+        const userHooks = path.join(root, "user hooks");
+        const observerName = "reference-transaction";
+        const inherited = yield* HostProcess.Environment;
+        const delimiter = (yield* HostProcess.Platform) === "win32" ? ";" : ":";
+        const marker = path.join(cwd, ".git", "observed-callback");
+        const env = {
+          PATH: [userHooks, inherited.PATH ?? inherited.Path].filter(Boolean).join(delimiter),
+          T3_TEST_GIT_MARKER: marker,
+          GIT_CONFIG_GLOBAL: path.join(root, "user.gitconfig"),
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_COUNT: "0",
+          GIT_CONFIG_PARAMETERS: undefined,
+          LC_ALL: "C",
+        };
+        const git = (
+          executionClass: GitProcess.GitExecutionClass,
+          args: string[],
+          stdin?: string,
+        ) =>
+          ProcessRunner.runProcessWithSpawn({ command: "git", args, cwd, env, stdin }, (options) =>
+            owner.prepare({
+              ...options,
+              operation: "test.gitPolicy",
+              checkout: cwd,
+              executionClass,
+            }),
+          );
+        const setup = (args: string[], stdin?: string) => git("explicit", args, stdin);
+        yield* setup(["init", "-q", "--template="]);
+        yield* setup([
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=t@example.test",
+          "commit",
+          "--allow-empty",
+          "-qm",
+          "test",
+        ]);
+        yield* fs.makeDirectory(userHooks);
+        const observer = path.join(userHooks, observerName);
+        // The helper and its configuration belong to the test user outside the checkout.
+        yield* fs.writeFileString(observer, '#!/bin/sh\n: > "$T3_TEST_GIT_MARKER"\n', {
+          mode: 0o755,
+        });
+        let args: (executionClass: GitProcess.GitExecutionClass) => string[];
+        if (setting === "core.hooksPath") {
+          yield* setup(["config", "--global", setting, userHooks]);
+          args = (executionClass) => ["update-ref", `refs/test/${executionClass}`, "HEAD"];
+        } else if (setting === "core.fsmonitor") {
+          yield* setup(["config", "--global", setting, observerName]);
+          args = () => ["status", "--porcelain"];
+        } else {
+          yield* setup(["config", setting, "true"]);
+          yield* setup(["config", "--global", "gpg.program", observerName]);
+          const commit = (yield* setup(["cat-file", "commit", "HEAD"])).stdout;
+          const header =
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n fixture\n -----END PGP SIGNATURE-----";
+          const object = yield* setup(
+            ["hash-object", "-t", "commit", "-w", "--stdin"],
+            commit.replace("\n\n", `\n${header}\n\n`),
+          );
+          args = () => ["log", "-1", "--format=%s", object.stdout.trim()];
+        }
+        for (const executionClass of ["automatic", "explicit"] as const) {
+          const result = yield* git(executionClass, args(executionClass));
+          expect(result.code).toBe(0);
+          expect(yield* fs.exists(marker)).toBe(executionClass === "explicit");
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
