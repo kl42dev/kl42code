@@ -38,10 +38,9 @@ export const SKILLS_MAINTENANCE_KEEP_MESSAGES: Record<SkillsMaintenanceKeepReaso
 };
 
 /**
- * Pure keep-or-remove decision for automated checkout cleanup.
- * Never repairs or mutates anything; fails closed whenever the permit is busy or unavailable,
- * an overlapping active claim holds, a leftover slot is present, or safe removal cannot be
- * positively established (R-89).
+ * Fail-closed keep-or-remove decision for automated checkout cleanup (R-89); never mutates.
+ * Covers executor-produced claims and slots excluded by the held permit; a same-user non-Skills
+ * writer racing between observation and deletion is outside it (SECURITY.md; same window as base).
  */
 export function decideSkillsMaintenanceKeep(
   input: SkillsMaintenanceDecisionInput,

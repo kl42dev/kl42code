@@ -1386,6 +1386,10 @@ const make = Effect.gen(function* () {
     return "none";
   });
 
+  // Evaluated under the held Skills maintenance permit: guarantees exclusion against claims and
+  // leftover slots produced by the Skills executor. A same-user non-Skills writer creating a
+  // slot-named directory between observation and deletion is outside this guarantee (SECURITY.md;
+  // base cleanup has the same residual interval for any local change).
   const evaluateSkillsKeepForCheckout = Effect.fn("StorageCleanup.evaluateSkillsKeepForCheckout")(
     function* ({
       checkoutPath,
