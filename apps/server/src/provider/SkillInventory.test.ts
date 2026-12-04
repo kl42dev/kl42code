@@ -556,6 +556,117 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
       }).pipe(Effect.provide(Layer.merge(placementDatabase, Executor.layerPlacementChanges))),
   );
 
+  it.effect("reserves first-page placement status at the retained inventory byte limit", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "skills-placement-budget-" }),
+      );
+      const home = path.join(root, "home");
+      yield* fs.makeDirectory(home);
+      yield* seedPlacement({
+        id: "6",
+        cwd: home,
+        projectId: null,
+        leaf: "unlinked-skill",
+        mode: "link",
+        intent: "unlinked",
+        noRealization: true,
+      });
+      const virtualSkill = (index: number, descriptionBytes = 660): ServerProviderSkill => ({
+        name: `${"例".repeat(215)}-${String(index).padStart(4, "0")}`,
+        displayName: "記".repeat(250),
+        description:
+          "語".repeat(Math.floor(descriptionBytes / 3)) + "x".repeat(descriptionBytes % 3),
+        path: `virtual-${String(index).padStart(4, "0")}`,
+        enabled: true,
+        scope: "personal",
+      });
+      let skills = [virtualSkill(0)];
+      const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+      const harness = makeSkillInventoryHarness({
+        root,
+        home,
+        path,
+        providers: () => [makeProvider({ instanceId: "provider", driver: "codex", skills })],
+      });
+      yield* Effect.gen(function* () {
+        const inventory = yield* SkillInventory.SkillInventory;
+        const request = { target: { kind: "environment" as const }, limit: 250 };
+        const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+        const sample = yield* inventory.listInventory(
+          { ...request, includePlacements: true },
+          context,
+        );
+        assert.lengthOf(sample.placements ?? [], 1);
+        assert.lengthOf(sample.rows, 1);
+
+        const catalogTarget = 2 * 1024 * 1024 - 8;
+        const firstRowCost = bytes(sample.rows[0]) + 64;
+        let estimatedBytes = bytes(sample.instances) + firstRowCost;
+        while (estimatedBytes < catalogTarget && skills.length < 1_024) {
+          const index = skills.length;
+          skills.push(virtualSkill(index));
+          estimatedBytes += firstRowCost + String(index).length - 1;
+        }
+        assert.isAtLeast(estimatedBytes, catalogTarget);
+        let excess = estimatedBytes - catalogTarget;
+        for (let index = 0; excess > 0; index++) {
+          const trim = Math.min(excess, 659);
+          skills[index] = virtualSkill(index, 660 - trim);
+          excess -= trim;
+        }
+
+        let legacy = yield* inventory.listInventory(
+          { ...request, includePlacements: false },
+          context,
+        );
+        assert.equal(legacy.coverage, "held");
+        let retainedBytes = bytes(legacy.instances);
+        let rowCount = 0;
+        while (true) {
+          assert.notProperty(legacy, "placements");
+          assert.notProperty(legacy, "placementsTruncated");
+          assert.isAtMost(bytes(legacy), SkillInventory.SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES);
+          for (const row of legacy.rows) {
+            assert.equal(row.kind, "virtual");
+            retainedBytes += bytes(row) + 64;
+            rowCount++;
+          }
+          if (legacy.nextCursor === null) break;
+          legacy = yield* inventory.listInventory(
+            { ...request, cursor: legacy.nextCursor },
+            context,
+          );
+        }
+        assert.equal(rowCount, skills.length);
+        assert.equal(retainedBytes, catalogTarget);
+
+        const optedIn = { ...request, includePlacements: true, refresh: true };
+        const full = yield* inventory.listInventory(optedIn, context);
+        if (full.coverage === "held") assert.isTrue(full.placementsTruncated);
+        else assert.equal(full.coverage, "partial-truncated");
+
+        const statusBytes = bytes({ placements: [], placementsTruncated: false }) - 1;
+        const lastIndex = skills.length - 1;
+        skills[lastIndex] = virtualSkill(lastIndex, 660 - (statusBytes - 8));
+        const tight = yield* inventory.listInventory(optedIn, context);
+        assert.equal(tight.coverage, "held");
+        assert.deepEqual(tight.placements, []);
+        assert.isTrue(tight.placementsTruncated);
+        assert.isAtMost(bytes(tight), SkillInventory.SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES);
+        const cursor = tight.nextCursor ?? assert.fail("Missing opted-in inventory cursor");
+        const continuation = yield* inventory.listInventory(
+          { ...request, includePlacements: true, cursor },
+          context,
+        );
+        assert.notProperty(continuation, "placements");
+        assert.notProperty(continuation, "placementsTruncated");
+      }).pipe(Effect.provide(harness));
+    }).pipe(Effect.provide(placementDatabase)),
+  );
+
   it.effect("enriches only the opted-in verified checkout and never adopts portable lineage", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

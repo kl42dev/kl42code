@@ -380,6 +380,7 @@ type ActiveJob = {
 const compareAscii = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const utf8Len = (v: string | null | undefined) => (v ? Buffer.byteLength(v, "utf8") : 0);
 const jsonByteLength = (v: unknown) => utf8Len(JSON.stringify(v));
+const placementStatusBytes = jsonByteLength({ placements: [], placementsTruncated: false }) - 1;
 const hashId = (...parts: ReadonlyArray<string>) =>
   NodeCrypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 32) as SkillRowId;
 const newOpaqueId = () => NodeCrypto.randomBytes(16).toString("hex") as SkillSnapshotId;
@@ -1243,6 +1244,7 @@ const make = Effect.gen(function* () {
       readonly checkout: SkillInventoryPage["checkout"];
       readonly grantTier: SkillGrantTier;
       readonly pending: boolean;
+      readonly reservePlacementStatus?: boolean;
       readonly verifiedCheckout: VerifiedCheckout | null;
       readonly displayCwd: string | null;
       readonly held: {
@@ -1444,6 +1446,8 @@ const make = Effect.gen(function* () {
       const rowJsonBytes: Array<number> = [];
       const descriptors =
         input.mode === "canonical" ? new Map<SkillRowId, PrivateDescriptor>() : null;
+      const retainedLimit =
+        MAX_RETAINED_SNAPSHOT_BYTES - (input.reservePlacementStatus ? placementStatusBytes : 0);
       let retainedBytes = jsonByteLength(input.held.instances);
 
       for (const draft of [...drafts.values()].sort((a, b) => compareAscii(a.copyId, b.copyId))) {
@@ -1504,7 +1508,7 @@ const make = Effect.gen(function* () {
               };
         const rowBytes = jsonByteLength(row);
         const entryBytes = rowBytes + estimateDescriptorBytes(descriptor) + 64;
-        if (retainedBytes + entryBytes > MAX_RETAINED_SNAPSHOT_BYTES) {
+        if (retainedBytes + entryBytes > retainedLimit) {
           truncated = true;
           break;
         }
@@ -1515,7 +1519,7 @@ const make = Effect.gen(function* () {
       }
 
       // Write evidence uses spare capacity so the S1 rows and pagination keep their byte budget.
-      let spareBytes = MAX_RETAINED_SNAPSHOT_BYTES - retainedBytes;
+      let spareBytes = retainedLimit - retainedBytes;
       let verifiedCheckout = input.verifiedCheckout;
       const registration = verifiedCheckout?.registration;
       if (registration !== undefined && verifiedCheckout !== null) {
@@ -1885,8 +1889,7 @@ const make = Effect.gen(function* () {
     readonly resolveCached: (candidate: string) => Effect.Effect<BoundedPathResolution>;
   }) {
     const { payload, target } = input;
-    const envelopeBytes = jsonByteLength({ placements: [], placementsTruncated: false }) - 1;
-    if (payload.descriptors === null || payload.spareBytes < envelopeBytes) return payload;
+    if (payload.descriptors === null) return payload;
     if (placementStore === undefined) return yield* new SkillInventoryError({ reason: "io-error" });
     const { entries, truncated } = yield* placementStore
       .listPlacementsForCheckout(target)
@@ -1965,7 +1968,7 @@ const make = Effect.gen(function* () {
     ) {
       return yield* new SkillInventoryError({ reason: "snapshot-changed" });
     }
-    let spareBytes = payload.spareBytes - envelopeBytes;
+    let spareBytes = payload.spareBytes;
     let placementsTruncated = truncated;
     const rowJsonBytes = [...payload.rowJsonBytes];
     const rows = payload.rows.map((row, index) => {
@@ -2446,6 +2449,7 @@ const make = Effect.gen(function* () {
       checkout: checkoutKind,
       grantTier: "enriched",
       pending: false,
+      reservePlacementStatus: placementTarget !== undefined,
       verifiedCheckout,
       displayCwd,
       held,
