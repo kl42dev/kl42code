@@ -48,6 +48,7 @@ import * as Target from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as Executor from "./SkillOperationExecutor.ts";
 import * as Journal from "./SkillOperationJournal.ts";
+import { observeBoundarySlots } from "./SkillOperationObservation.ts";
 import * as Reviews from "./SkillOperationReviews.ts";
 import * as Startup from "./SkillOperationStartup.ts";
 import {
@@ -181,6 +182,7 @@ const createRepairFixture = Effect.fn("SkillOperationRepairTest.createFixture")(
         readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
       };
       readonly loadNative?: typeof openSkillTreeNative;
+      readonly architecture?: NodeJS.Architecture;
     }) => {
       const sqlite = Layer.effectDiscard(
         Effect.gen(function* () {
@@ -291,6 +293,9 @@ const createRepairFixture = Effect.fn("SkillOperationRepairTest.createFixture")(
         NodeCrypto.layer,
         ...(layerOptions?.loadNative
           ? [Layer.succeed(Journal.LoadSkillTreeNative, layerOptions.loadNative)]
+          : []),
+        ...(layerOptions?.architecture
+          ? [Layer.succeed(HostProcess.Architecture, layerOptions.architecture)]
           : []),
       ).pipe(Layer.provideMerge(NodeServices.layer));
 
@@ -3517,9 +3522,10 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
         );
 
         // Phase 2: delete the thread (worktree still present on disk) and repoint the project (repo still present),
-        // then Preview and Apply through a counting worker proving ZERO worker calls and zero disk changes.
+        // then verify R-96a refuses checkout-unregistered while slots remain, and once cleared, Preview and Apply
+        // finish with ZERO mutating worker calls and zero disk changes to the untouched skill folder.
         fx.rows.threads.delete(wt.threadId);
-        let workerCalls = 0;
+        let mutatingWorkerCalls = 0;
 
         yield* Effect.gen(function* () {
           const startup = yield* Startup.SkillOperationStartup;
@@ -3528,7 +3534,7 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           const store = yield* SkillPlacementStore;
           const sql = yield* SqlClient.SqlClient;
           assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
-          workerCalls = 0;
+          mutatingWorkerCalls = 0;
 
           // (A) Deleted thread, worktree still present with leaf + quarantine slot.
           const restoreRefused = yield* placements.previewCopyRepair({
@@ -3540,7 +3546,7 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           assert.strictEqual(restoreRefused.status, "refused");
           if (restoreRefused.status === "refused") {
             assert.strictEqual(restoreRefused.reason, "checkout-unregistered");
-            assert.deepStrictEqual(restoreRefused.offeredDispositions, ["acknowledge"]);
+            assert.deepStrictEqual(restoreRefused.offeredDispositions, []);
           }
 
           const savedRefused = yield* placements.previewCopyRepair({
@@ -3552,9 +3558,24 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           assert.strictEqual(savedRefused.status, "refused");
           if (savedRefused.status === "refused") {
             assert.strictEqual(savedRefused.reason, "checkout-unregistered");
-            assert.deepStrictEqual(savedRefused.offeredDispositions, ["acknowledge"]);
+            assert.deepStrictEqual(savedRefused.offeredDispositions, []);
           }
 
+          // R-96a: while wtSlotDir remains, acknowledge refuses naming wtSlotDir.
+          const slotBlockedPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: wtOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(slotBlockedPrev.status, "refused");
+          if (slotBlockedPrev.status === "refused") {
+            assert.strictEqual(slotBlockedPrev.reason, "repair-manual-clear");
+            assert.include(slotBlockedPrev.guidance, wtSlotDir);
+          }
+
+          // Manually clear wtSlotDir (leaving wtLeafFile untouched) -> acknowledge now offers checkout-unregistered.
+          NodeFS.rmSync(wtSlotDir, { recursive: true, force: true });
           const ackPrev = yield* placements.previewCopyRepair({
             session: SESSION,
             environmentId: ENV_ID,
@@ -3572,7 +3593,7 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           const summary = ackPrev.disclosures.reviewSummary ?? "";
           assert.include(summary, "still there");
           assert.include(summary, "no longer manages");
-          assert.include(summary, "cannot restore into it or look inside it");
+          assert.include(summary, "cannot restore into it");
           assert.include(summary, ".t3-skill-*");
 
           const ackApplied = yield* placements.applyCopyRepair({
@@ -3584,7 +3605,7 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           assert.strictEqual(ackApplied.operation.status, "applied");
           assert.strictEqual(ackApplied.operation.finishDetails?.reason, "checkout-unregistered");
 
-          // Parent retired, claims released, placement deleted, saved archive removed, ZERO worker calls, disk untouched!
+          // Parent retired, claims released, placement deleted, saved archive removed, ZERO mutating worker calls, leaf untouched!
           assert.strictEqual(
             (yield* journal.findById(wtOpId, { includePaths: false }))?.status,
             "retired",
@@ -3596,16 +3617,11 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           `;
           assert.strictEqual(wtClaims[0]?.count, 0);
           assert.isFalse(NodeFS.existsSync(fx.path.join(fx.undoRoot, wtOpId)));
-          assert.strictEqual(workerCalls, 0);
+          assert.strictEqual(mutatingWorkerCalls, 0);
           assert.strictEqual(NodeFS.readFileSync(wtLeafFile, "utf8"), "untouched-user-content\n");
-          assert.isTrue(NodeFS.existsSync(wtSlotDir));
-          assert.strictEqual(
-            NodeFS.readFileSync(fx.path.join(wtSlotDir, "payload.txt"), "utf8"),
-            "keep-on-disk\n",
-          );
 
           // (B) Repointed project (also updated in projection_projects so live-check sees the repoint!),
-          // registered checkout still present -> metadata-only acknowledge succeeds with ZERO worker calls.
+          // registered checkout still present -> refused while regSlotDir remains, succeeds once cleared with ZERO mutating worker calls.
           fx.rows.projects.set(PROJECT_1, {
             ...fx.rows.projects.get(PROJECT_1)!,
             workspaceRoot: otherRepo,
@@ -3615,6 +3631,19 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
             WHERE project_id = ${PROJECT_1}
           `;
 
+          const regBlockedPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId: regOpId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(regBlockedPrev.status, "refused");
+          if (regBlockedPrev.status === "refused") {
+            assert.strictEqual(regBlockedPrev.reason, "repair-manual-clear");
+            assert.include(regBlockedPrev.guidance, regSlotDir);
+          }
+
+          NodeFS.rmSync(regSlotDir, { recursive: true, force: true });
           const regAckPrev = yield* placements.previewCopyRepair({
             session: SESSION,
             environmentId: ENV_ID,
@@ -3641,52 +3670,53 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           );
           assert.isTrue(Option.isNone(yield* store.findPlacementById(regPlacementId)));
           assert.isFalse(NodeFS.existsSync(fx.path.join(fx.undoRoot, regOpId)));
-          assert.strictEqual(workerCalls, 0);
-          assert.isTrue(NodeFS.existsSync(regSlotDir));
+          assert.strictEqual(mutatingWorkerCalls, 0);
         }).pipe(
           Effect.provide(
             fx.buildRuntimeLayer({
               wrapWorker: (real) => ({
                 ...real,
                 prepareCopy: (...args) => {
-                  workerCalls += 1;
+                  mutatingWorkerCalls += 1;
                   return real.prepareCopy(...args);
                 },
                 captureTree: (...args) => {
-                  workerCalls += 1;
+                  mutatingWorkerCalls += 1;
                   return real.captureTree(...args);
                 },
                 publishCopy: (...args) => {
-                  workerCalls += 1;
+                  mutatingWorkerCalls += 1;
                   return real.publishCopy(...args);
                 },
                 publishArchive: (...args) => {
-                  workerCalls += 1;
+                  mutatingWorkerCalls += 1;
                   return real.publishArchive(...args);
                 },
                 verifyArchive: (...args) => {
-                  workerCalls += 1;
+                  mutatingWorkerCalls += 1;
                   return real.verifyArchive(...args);
                 },
                 observe: (...args) => {
-                  workerCalls += 1;
+                  mutatingWorkerCalls += 1;
                   return real.observe(...args);
                 },
                 observeEntries: (...args) => {
-                  workerCalls += 1;
+                  mutatingWorkerCalls += 1;
                   return real.observeEntries(...args);
                 },
                 quarantine: (...args) => {
-                  workerCalls += 1;
+                  mutatingWorkerCalls += 1;
                   return real.quarantine(...args);
                 },
                 restore: (...args) => {
-                  workerCalls += 1;
+                  mutatingWorkerCalls += 1;
                   return real.restore(...args);
                 },
-                dispatch: (...args) => {
-                  workerCalls += 1;
-                  return real.dispatch(...args);
+                dispatch: (job) => {
+                  if (job.op !== "listLeftovers") {
+                    mutatingWorkerCalls += 1;
+                  }
+                  return real.dispatch(job);
                 },
               }),
             }),
@@ -3994,6 +4024,17 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
               }
             });
 
+          // R-96a: clear operation quarantine slots before testing checkout-unregistered live-checks;
+          // saved Undo archives remain intact so restore-saved returns when registration comes back.
+          NodeFS.rmSync(fx.path.join(fx.repo, `.t3-skill-quarantine-${regOpId}`), {
+            recursive: true,
+            force: true,
+          });
+          NodeFS.rmSync(fx.path.join(wt.worktreePath, `.t3-skill-quarantine-${wtOpId}`), {
+            recursive: true,
+            force: true,
+          });
+
           // 1a. Reserve live check: project repointed -> restored between Apply's proof and journal.reserve -> refuses changed!
           yield* setProjectRoot(otherRepo);
           const regAckPrev1 = yield* placements.previewCopyRepair({
@@ -4090,12 +4131,12 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
             session: SESSION,
             environmentId: ENV_ID,
             opId: regOpId,
-            disposition: "restore",
+            disposition: "restore-saved",
           });
           assert.strictEqual(regRestoreAfterReturn.status, "ready");
 
           // 2b. Final commit window: worktree thread deleted -> restored right before final durable commit ->
-          //     commit rolls back, child settles conflict, placement & archive stay intact, and restore is offered again!
+          //     commit rolls back, child settles conflict, placement & archive stay intact, and restore-saved is offered again!
           yield* setWtThreadState(wt.worktreePath, true);
           const wtAckPrev2 = yield* placements.previewCopyRepair({
             session: SESSION,
@@ -4124,7 +4165,7 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
             session: SESSION,
             environmentId: ENV_ID,
             opId: wtOpId,
-            disposition: "restore",
+            disposition: "restore-saved",
           });
           assert.strictEqual(wtRestoreAfterReturn.status, "ready");
 
@@ -5833,6 +5874,328 @@ await runSkillMutationWorker({
                   workerCalls += 1;
                   return real.dispatch(...args);
                 },
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.live(
+    "refuses checkout-unregistered finish while operation slots remain or observation fails, on native and unsupported hosts, and succeeds once cleared (R-96a)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+          return;
+        }
+        const fx = yield* createRepairFixture({ separateStateBase: true });
+        const otherRepo = fx.path.join(fx.root, "r96a-other-repo");
+        NodeFS.mkdirSync(otherRepo, { recursive: true });
+
+        let blockDiscard = false;
+        let opId = "" as SkillOperationId;
+        let placementId = "" as SkillPlacementId;
+        let quarantineSlot = "";
+        let stageSlot = "";
+        let swapSlot = "";
+
+        // Phase 1: create a real repair-required Remove with an intact quarantine slot.
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-r96a-repair",
+            componentId: "r96a-skill",
+            skillMd: "---\nname: r96a-skill\ndescription: r96a\n---\n# original\n",
+          });
+          const inst = yield* fx.installSkillCopy({
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "r96a-leaf",
+            ref,
+            requestId: "req-r96a-inst",
+          });
+          placementId = inst.placementId;
+          blockDiscard = true;
+          const remPrev = yield* placements.previewCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            placementId,
+          });
+          assert.strictEqual(remPrev.status, "ready");
+          if (remPrev.status !== "ready") return;
+          const remRes = yield* placements.applyCopyRemove({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r96a-rem"),
+          });
+          blockDiscard = false;
+          assert.strictEqual(remRes.operation.status, "repair-required");
+          opId = remRes.operation.opId;
+          quarantineSlot = fx.path.join(fx.repo, `.t3-skill-quarantine-${opId}`);
+          stageSlot = fx.path.join(fx.repo, `.t3-skill-stage-${opId}`);
+          swapSlot = fx.path.join(fx.repo, ".agents", "skills", `.t3-skill-swap-${opId}`);
+          assert.isTrue(NodeFS.existsSync(quarantineSlot));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) =>
+                  blockDiscard && job.op === "discard"
+                    ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                    : real.dispatch(job),
+              }),
+            }),
+          ),
+        );
+
+        // Repoint the project so the recorded boundary is present-unregistered.
+        fx.rows.projects.set(PROJECT_1, {
+          ...fx.rows.projects.get(PROJECT_1)!,
+          workspaceRoot: otherRepo,
+        });
+
+        // 0. Unsupported host (ia32): previewCopyRepair refuses (never lets checkout-unregistered through)
+        //    and the shared observer (observeBoundarySlots) finds quarantineSlot via no-follow listing with 0 worker calls.
+        let ia32WorkerCalls = 0;
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const sql = yield* SqlClient.SqlClient;
+          const fs = yield* FileSystem.FileSystem;
+          const worker = yield* Worker.SkillMutationWorker;
+          yield* sql`UPDATE projection_projects SET workspace_root = ${otherRepo} WHERE project_id = ${PROJECT_1}`;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+          ia32WorkerCalls = 0;
+          const ia32Refused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(ia32Refused.status, "refused");
+          if (ia32Refused.status === "refused") {
+            assert.strictEqual(ia32Refused.reason, "unsupported-platform");
+          }
+          const stat = yield* fs.lstat(fx.repo);
+          const obs = yield* observeBoundarySlots({
+            boundary: {
+              path: fx.repo,
+              identity: { dev: stat.dev, ino: Option.getOrThrow(stat.ino) },
+            },
+            fs,
+            path: fx.path,
+            hostPlatform: yield* HostProcess.Platform,
+            hostArchitecture: "ia32",
+            worker,
+          });
+          assert.strictEqual(obs.kind, "ok");
+          if (obs.kind === "ok") {
+            assert.include(
+              obs.slots.map((slot) => slot.path),
+              quarantineSlot,
+            );
+          }
+          assert.strictEqual(ia32WorkerCalls, 0);
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              architecture: "ia32",
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) => {
+                  ia32WorkerCalls += 1;
+                  return real.dispatch(job);
+                },
+              }),
+            }),
+          ),
+        );
+
+        let failLeftovers = false;
+        let recreateSlotBeforeAckStep = false;
+        yield* Effect.gen(function* () {
+          const startup = yield* Startup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const journal = yield* Journal.SkillOperationJournal;
+          const store = yield* SkillPlacementStore;
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE projection_projects SET workspace_root = ${otherRepo} WHERE project_id = ${PROJECT_1}`;
+          assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+          // 1. Quarantine slot present -> refused naming exact quarantine path; claim and Undo stay.
+          const qRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(qRefused.status, "refused");
+          if (qRefused.status === "refused") {
+            assert.strictEqual(qRefused.reason, "repair-manual-clear");
+            assert.include(qRefused.guidance, quarantineSlot);
+          }
+          assert.strictEqual(
+            (yield* journal.findById(opId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.isTrue(NodeFS.existsSync(fx.path.join(fx.undoRoot, opId)));
+
+          // 2. Replace quarantine with stage slot -> refused naming stage path.
+          NodeFS.rmSync(quarantineSlot, { recursive: true, force: true });
+          NodeFS.mkdirSync(stageSlot, { recursive: true });
+          const stRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(stRefused.status, "refused");
+          if (stRefused.status === "refused") {
+            assert.strictEqual(stRefused.reason, "repair-manual-clear");
+            assert.include(stRefused.guidance, stageSlot);
+          }
+
+          // 3. Replace stage with swap slot -> refused naming swap path.
+          NodeFS.rmSync(stageSlot, { recursive: true, force: true });
+          NodeFS.mkdirSync(swapSlot, { recursive: true });
+          const swRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(swRefused.status, "refused");
+          if (swRefused.status === "refused") {
+            assert.strictEqual(swRefused.reason, "repair-manual-clear");
+            assert.include(swRefused.guidance, swapSlot);
+          }
+
+          // 4. Observation failure -> refused (never treated as none), even when slots are cleared.
+          NodeFS.rmSync(swapSlot, { recursive: true, force: true });
+          failLeftovers = true;
+          const obsRefused = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          failLeftovers = false;
+          assert.strictEqual(obsRefused.status, "refused");
+          if (obsRefused.status === "refused") {
+            assert.strictEqual(obsRefused.reason, "unreadable");
+          }
+
+          // 5. Preview succeeds when cleared, but if slot reappears before Apply seal -> refused naming path!
+          const readyPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(readyPrev.status, "ready");
+          if (readyPrev.status !== "ready") return;
+          assert.strictEqual(readyPrev.finishDisposition, "checkout-unregistered");
+
+          NodeFS.mkdirSync(quarantineSlot, { recursive: true });
+          const sealRefused = yield* Effect.result(
+            placements.applyCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: readyPrev.reviewId,
+              requestId: SkillOperationRequestId.make("req-r96a-seal-blocked"),
+            }),
+          );
+          assert.isTrue(Result.isFailure(sealRefused));
+          if (Result.isFailure(sealRefused)) {
+            assert.strictEqual(sealRefused.failure.reason, "repair-manual-clear");
+            assert.include(sealRefused.failure.guidance ?? "", quarantineSlot);
+          }
+          assert.strictEqual(
+            (yield* journal.findById(opId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.isTrue(NodeFS.existsSync(fx.path.join(fx.undoRoot, opId)));
+
+          // 6. Mid-apply reappearance (after seal, before step 0 completes) -> settles conflict, parent stays repair-required.
+          NodeFS.rmSync(quarantineSlot, { recursive: true, force: true });
+          const readyPrev2 = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(readyPrev2.status, "ready");
+          if (readyPrev2.status !== "ready") return;
+          recreateSlotBeforeAckStep = true;
+          const midConflict = yield* placements.applyCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: readyPrev2.reviewId,
+            requestId: SkillOperationRequestId.make("req-r96a-mid-conflict"),
+          });
+          recreateSlotBeforeAckStep = false;
+          assert.strictEqual(midConflict.operation.status, "conflict");
+          assert.strictEqual(
+            (yield* journal.findById(opId, { includePaths: false }))?.status,
+            "repair-required",
+          );
+          assert.isTrue(NodeFS.existsSync(fx.path.join(fx.undoRoot, opId)));
+
+          // 7. Clear the slot -> acknowledge succeeds, retires op, removes claims, placement, and Undo.
+          NodeFS.rmSync(quarantineSlot, { recursive: true, force: true });
+          const finalPrev = yield* placements.previewCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            opId,
+            disposition: "acknowledge",
+          });
+          assert.strictEqual(finalPrev.status, "ready");
+          if (finalPrev.status !== "ready") return;
+          const finalApplied = yield* placements.applyCopyRepair({
+            session: SESSION,
+            environmentId: ENV_ID,
+            reviewId: finalPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r96a-final-ack"),
+          });
+          assert.strictEqual(finalApplied.operation.status, "applied");
+          assert.strictEqual(
+            (yield* journal.findById(opId, { includePaths: false }))?.status,
+            "retired",
+          );
+          assert.isTrue(Option.isNone(yield* store.findPlacementById(placementId)));
+          assert.isFalse(NodeFS.existsSync(fx.path.join(fx.undoRoot, opId)));
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                dispatch: (job) => {
+                  if (failLeftovers && job.op === "listLeftovers") {
+                    return Effect.fail(
+                      new Worker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                    );
+                  }
+                  return real.dispatch(job);
+                },
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                reserve: (reservation, admission) =>
+                  real.reserve(reservation, admission).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        if (recreateSlotBeforeAckStep) {
+                          recreateSlotBeforeAckStep = false;
+                          NodeFS.mkdirSync(quarantineSlot, { recursive: true });
+                        }
+                      }),
+                    ),
+                  ),
               }),
             }),
           ),

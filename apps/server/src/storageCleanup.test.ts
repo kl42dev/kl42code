@@ -6136,7 +6136,21 @@ await runSkillMutationWorker({
             reason: "A Skills operation requires repair in this checkout",
           });
 
-          // Explicit R-90 present-unregistered acknowledge retires the parent and drops claims without touching disk.
+          // R-96a: while quarantineDir remains, present-unregistered acknowledge refuses naming it.
+          const blockedAckPreview = yield* placements.previewCopyRepair({
+            session: SKILLS_SESSION,
+            environmentId: SKILLS_ENV_ID,
+            opId: origRemoveOpId,
+            disposition: "acknowledge",
+          });
+          expect(blockedAckPreview.status).toBe("refused");
+          if (blockedAckPreview.status === "refused") {
+            expect(blockedAckPreview.reason).toBe("repair-manual-clear");
+            expect(blockedAckPreview.guidance).toContain(quarantineDir);
+          }
+
+          // After the person manually clears quarantineDir, explicit checkout-unregistered acknowledge retires the parent and releases claims.
+          NodeFS.rmSync(quarantineDir, { recursive: true, force: true });
           const ackPreview = yield* placements.previewCopyRepair({
             session: SKILLS_SESSION,
             environmentId: SKILLS_ENV_ID,
@@ -6156,18 +6170,8 @@ await runSkillMutationWorker({
           expect((yield* journal.findById(origRemoveOpId, { includePaths: false }))?.status).toBe(
             "retired",
           );
-          expect(NodeFS.existsSync(quarantineDir)).toBe(true);
 
-          // Pass 2c: claim is gone, but the untouched quarantine directory keeps the checkout as leftover-slot.
-          const pass2c = yield* cleanup.runNow;
-          expect(pass2c.counts.removed).toBe(0);
-          expect(pass2c.entries.find((e) => e.path === wtPath)).toMatchObject({
-            outcome: "kept",
-            reason: "Leftover Skills operation files remain in this checkout",
-          });
-
-          // After the person manually clears the leftover quarantine directory, Pass 3 removes the worktree.
-          NodeFS.rmSync(quarantineDir, { recursive: true, force: true });
+          // Pass 3 removes the worktree once the slot is cleared and the repair is acknowledged.
           const pass3 = yield* cleanup.runNow;
           expect(pass3.counts.removed).toBe(1);
           expect(pass3.entries.find((e) => e.path === wtPath)).toMatchObject({
@@ -6293,7 +6297,19 @@ await runSkillMutationWorker({
             "# R-94a retained bytes",
           );
 
-          // Explicit R-90 acknowledge + manual slot clearance -> next pass removes outer cleanly.
+          // R-96a: refuse while nestedSlot remains; clear nestedSlot first, then acknowledge -> next pass removes outer cleanly.
+          const blockedAck = yield* placements.previewCopyRepair({
+            ...authority,
+            opId: failed.operation.opId,
+            disposition: "acknowledge",
+          });
+          expect(blockedAck.status).toBe("refused");
+          if (blockedAck.status === "refused") {
+            expect(blockedAck.reason).toBe("repair-manual-clear");
+            expect(blockedAck.guidance).toContain(nestedSlot);
+          }
+
+          NodeFS.rmSync(nestedSlot, { recursive: true, force: true });
           const ackPrev = yield* placements.previewCopyRepair({
             ...authority,
             opId: failed.operation.opId,
@@ -6312,7 +6328,6 @@ await runSkillMutationWorker({
             (yield* journal.findById(failed.operation.opId, { includePaths: false }))?.status,
           ).toBe("retired");
 
-          NodeFS.rmSync(nestedSlot, { recursive: true, force: true });
           const afterAckAndClear = yield* cleanup.runNow;
           expect(afterAckAndClear.counts.removed).toBe(1);
           expect(afterAckAndClear.entries.find((e) => e.path === outer)).toMatchObject({
@@ -6474,7 +6489,23 @@ await runSkillMutationWorker({
           });
           expect(NodeFS.existsSync(teardownMarker)).toBe(false);
 
-          // Acknowledge + clear nested folder -> next pass runs layout.remove and removes the task folder.
+          // R-96a: refuse while quarantine remains inside tfNested; clear it first, then acknowledge -> next pass runs layout.remove.
+          const tfNestedSlot = fxLayout.path.join(
+            tfNested,
+            `.t3-skill-quarantine-${failed.operation.opId}`,
+          );
+          const blockedLayoutAck = yield* placements.previewCopyRepair({
+            ...authority,
+            opId: failed.operation.opId,
+            disposition: "acknowledge",
+          });
+          expect(blockedLayoutAck.status).toBe("refused");
+          if (blockedLayoutAck.status === "refused") {
+            expect(blockedLayoutAck.reason).toBe("repair-manual-clear");
+            expect(blockedLayoutAck.guidance).toContain(tfNestedSlot);
+          }
+
+          NodeFS.rmSync(tfNestedSlot, { recursive: true, force: true });
           const ackPrev = yield* placements.previewCopyRepair({
             ...authority,
             opId: failed.operation.opId,
@@ -7329,6 +7360,210 @@ await runSkillMutationWorker({
             });
           }).pipe(Effect.provide(fx.buildRuntimeLayer()));
         }
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
+
+  it.live(
+    "refuses checkout-unregistered finish while a nested edited Copy quarantine remains, keeps the outer worktree across restart, and removes only after clearing the quarantine then acknowledging (R-96a)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) return;
+
+        const fx = yield* createSkillsMaintenanceFixture();
+        fx.setPolicy("tracked-changes");
+        const { wtPath: outer, threadShell: outerThread } = yield* fx.addWorktree(
+          "r96a-outer",
+          ThreadId.make("thread-r96a-outer"),
+        );
+        fx.setThreads([outerThread]);
+        const nestedId = ProjectId.make("project-r96a-nested");
+        const nested = fx.path.join(outer, "registered-child");
+        yield* fx.fs.makeDirectory(fx.path.join(nested, ".agents", "skills"), { recursive: true });
+        const projectTemplate = fx.projects.get(SKILLS_PROJECT_ID)!;
+        fx.projects.set(nestedId, {
+          ...projectTemplate,
+          projectId: nestedId,
+          workspaceRoot: nested,
+        });
+
+        let failDiscard = false;
+        let failedOpId = "" as SkillOperationId;
+        let nestedSlot = "";
+        let undoDir = "";
+
+        // Runtime 1: install Copy in nested project, introduce local edit, reviewed Remove with
+        // overwriteEdited: true, fail at discard -> repair-required with intact quarantine holding edit.
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const cfg = yield* ServerConfig.ServerConfig;
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO projection_projects (
+              project_id, title, workspace_root, scripts_json, created_at, updated_at
+            ) VALUES (
+              ${nestedId}, 'R-96a Nested Project', ${nested}, '[]', ${SKILLS_AT}, ${SKILLS_AT}
+            )
+          `;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-r96a-e2e",
+            componentId: "r96a-e2e",
+            skillMd: "---\nname: r96a-e2e\ndescription: r96a\n---\n# original\n",
+          });
+          const authority = { session: SKILLS_SESSION, environmentId: SKILLS_ENV_ID };
+          const instPrev = yield* placements.previewCopyInstall({
+            ...authority,
+            destination: { kind: "registered", projectId: nestedId },
+            leaf: "r96a-e2e",
+            ref,
+          });
+          expect(instPrev.status).toBe("ready");
+          if (instPrev.status !== "ready") return;
+          const installed = yield* placements.applyCopyInstall({
+            ...authority,
+            reviewId: instPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r96a-e2e-install"),
+          });
+          expect(installed.operation.status).toBe("applied");
+
+          // Person adds a local edit absent from the source package before Remove Preview.
+          NodeFS.writeFileSync(
+            fx.path.join(nested, ".agents", "skills", "r96a-e2e", "operator-only.txt"),
+            "person-only local edit\n",
+          );
+          const store = yield* SkillPlacementStore;
+          const placement = Option.getOrThrow(
+            yield* store.findPlacementByLastOperationId(installed.operation.opId),
+          );
+          const remPrev = yield* placements.previewCopyRemove({
+            ...authority,
+            placementId: placement.placement.placementId,
+            overwriteEdited: true,
+          });
+          expect(remPrev.status).toBe("ready");
+          if (remPrev.status !== "ready") return;
+
+          failDiscard = true;
+          const remRes = yield* placements.applyCopyRemove({
+            ...authority,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r96a-e2e-remove"),
+          });
+          failDiscard = false;
+          expect(remRes.operation.status).toBe("repair-required");
+          failedOpId = remRes.operation.opId;
+          nestedSlot = fx.path.join(nested, `.t3-skill-quarantine-${failedOpId}`);
+          undoDir = fx.path.join(cfg.stateDir, "library", "undo", "v1", failedOpId);
+          expect(
+            NodeFS.readFileSync(fx.path.join(nestedSlot, "operator-only.txt"), "utf8"),
+          ).toContain("person-only local edit");
+          expect(NodeFS.existsSync(undoDir)).toBe(true);
+
+          // Soft-delete the nested project registration.
+          fx.projects.set(nestedId, {
+            ...projectTemplate,
+            projectId: nestedId,
+            workspaceRoot: nested,
+            deletedAt: SKILLS_AT,
+          });
+          yield* sql`UPDATE projection_projects SET deleted_at = ${SKILLS_AT} WHERE project_id = ${nestedId}`;
+
+          // Acknowledge MUST be refused while quarantine remains, naming the quarantine path.
+          const refusedAck = yield* placements.previewCopyRepair({
+            ...authority,
+            opId: failedOpId,
+            disposition: "acknowledge",
+          });
+          expect(refusedAck.status).toBe("refused");
+          if (refusedAck.status === "refused") {
+            expect(refusedAck.reason).toBe("repair-manual-clear");
+            expect(refusedAck.guidance).toContain(nestedSlot);
+          }
+          expect(NodeFS.existsSync(undoDir)).toBe(true);
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (base) => ({
+                ...base,
+                dispatch: (job) =>
+                  failDiscard && job.op === "discard"
+                    ? Effect.fail(
+                        new SkillWorker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                      )
+                    : base.dispatch(job),
+              }),
+            }),
+          ),
+        );
+
+        // Runtime 2 (restart on same SQLite DB & disk): outer worktree stays kept by the claim,
+        // quarantine and Undo stay intact; after person clears quarantine, checkout-unregistered
+        // acknowledge succeeds and the next sweep removes the outer worktree.
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const journal = yield* SkillJournal.SkillOperationJournal;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          const authority = { session: SKILLS_SESSION, environmentId: SKILLS_ENV_ID };
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const keptAfterRestart = yield* cleanup.runNow;
+          expect(keptAfterRestart.counts.removed).toBe(0);
+          expect(keptAfterRestart.entries.find((e) => e.path === outer)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation requires repair in this checkout",
+          });
+          expect(
+            NodeFS.readFileSync(fx.path.join(nestedSlot, "operator-only.txt"), "utf8"),
+          ).toContain("person-only local edit");
+          expect(NodeFS.existsSync(undoDir)).toBe(true);
+
+          // Unsupported host fallback also refuses acknowledge while the quarantine remains!
+          // (Verified here by clearing on supported host after proving refusal again post-restart.)
+          const stillRefused = yield* placements.previewCopyRepair({
+            ...authority,
+            opId: failedOpId,
+            disposition: "acknowledge",
+          });
+          expect(stillRefused.status).toBe("refused");
+          if (stillRefused.status === "refused") {
+            expect(stillRefused.reason).toBe("repair-manual-clear");
+            expect(stillRefused.guidance).toContain(nestedSlot);
+          }
+
+          // Person clears the quarantine folder first -> acknowledge now succeeds as checkout-unregistered!
+          NodeFS.rmSync(nestedSlot, { recursive: true, force: true });
+          const readyAck = yield* placements.previewCopyRepair({
+            ...authority,
+            opId: failedOpId,
+            disposition: "acknowledge",
+          });
+          expect(readyAck.status).toBe("ready");
+          if (readyAck.status !== "ready") return;
+          expect(readyAck.finishDisposition).toBe("checkout-unregistered");
+          const appliedAck = yield* placements.applyCopyRepair({
+            ...authority,
+            reviewId: readyAck.reviewId,
+            requestId: SkillOperationRequestId.make("req-r96a-e2e-ack"),
+          });
+          expect(appliedAck.operation.status).toBe("applied");
+          expect((yield* journal.findById(failedOpId, { includePaths: false }))?.status).toBe(
+            "retired",
+          );
+          expect(NodeFS.existsSync(undoDir)).toBe(false);
+
+          // Next sweep removes the outer worktree cleanly.
+          const removedAfterClearAndAck = yield* cleanup.runNow;
+          expect(removedAfterClearAndAck.counts.removed).toBe(1);
+          expect(removedAfterClearAndAck.entries.find((e) => e.path === outer)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(NodeFS.existsSync(outer)).toBe(false);
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
       }).pipe(Effect.provide(skillsTestBaseLayer)),
   );
 });

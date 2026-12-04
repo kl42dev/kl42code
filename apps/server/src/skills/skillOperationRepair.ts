@@ -7,7 +7,9 @@ import {
 } from "@t3tools/contracts/library";
 import * as SkillOps from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import type * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
@@ -21,8 +23,10 @@ import type * as Journal from "./SkillOperationJournal.ts";
 import {
   decodeOperationEnvelope,
   isSqlError,
+  observeBoundarySlots,
   SkillOperationExecutorError,
   SkillOperationSettlementError,
+  type ObservedBoundaryDirectory,
   type SkillJournalOperation,
   type SkillOperationObserver,
   type SkillOperationWorkerProof,
@@ -325,7 +329,10 @@ const CopyRepairDecisionInputSchema = Schema.Struct({
       }),
     }),
     Schema.Struct({ kind: Schema.Literal("verified-gone") }),
-    Schema.Struct({ kind: Schema.Literal("present-unregistered") }),
+    Schema.Struct({
+      kind: Schema.Literal("present-unregistered"),
+      remainingSlotPaths: Schema.optionalKey(Schema.Array(Schema.String)),
+    }),
     Schema.Struct({
       kind: Schema.Literal("unavailable"),
       reason: CopyRepairCheckoutUnavailableReasonSchema,
@@ -490,6 +497,8 @@ function decodeCopyRepairReviewMetadata(value: unknown): Option.Option<CopyRepai
 export interface CopyRepairDependencies {
   readonly platform: NodeJS.Platform;
   readonly architecture: NodeJS.Architecture;
+  readonly fs: FileSystem.FileSystem;
+  readonly path: Path.Path;
   readonly sql: SqlClient.SqlClient;
   readonly targets: Target.SkillMutationTarget["Service"];
   readonly worker: Worker.SkillMutationWorker["Service"];
@@ -1509,6 +1518,29 @@ function mapWorkerInspectionFailure(
 }
 
 // R-87: single shared fresh inspection feeding both Preview and Apply through decideCopyRepair.
+const observeUnregisteredOperationSlots = Effect.fnUntraced(function* (
+  deps: Pick<CopyRepairDependencies, "fs" | "path" | "platform" | "architecture" | "worker">,
+  boundary: ObservedBoundaryDirectory,
+  originalOpId: SkillOps.SkillOperationId,
+  priorRepairId: string | null,
+) {
+  const observation = yield* observeBoundarySlots({
+    boundary,
+    fs: deps.fs,
+    path: deps.path,
+    hostPlatform: deps.platform,
+    hostArchitecture: deps.architecture,
+    worker: deps.worker,
+  });
+  if (observation.kind === "unobservable") return null;
+  const ownedIds = new Set<string>(
+    priorRepairId === null ? [originalOpId] : [originalOpId, priorRepairId],
+  );
+  return observation.slots
+    .filter((slot) => ownedIds.has(slot.operationId))
+    .map((slot) => slot.path);
+});
+
 const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepairState")(function* (
   deps: CopyRepairDependencies,
   session: Target.SkillMutationSession,
@@ -1731,7 +1763,18 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
     checkoutState = { kind: "verified-gone" };
   } else if (destResult.success.kind === "present-unregistered") {
     destinationProof = destResult.success;
-    checkoutState = { kind: "present-unregistered" };
+    const remainingSlotPaths = yield* observeUnregisteredOperationSlots(
+      deps,
+      destResult.success.boundary,
+      originalOpId,
+      activeRepairChild.kind === "repair-required" ? activeRepairChild.opId : null,
+    );
+    checkoutState =
+      remainingSlotPaths === null
+        ? { kind: "unavailable", reason: "unreadable" }
+        : remainingSlotPaths.length > 0
+          ? { kind: "present-unregistered", remainingSlotPaths }
+          : { kind: "present-unregistered" };
   } else {
     const target = destResult.success.target;
     if (!hasExactNeutralParentPath(target.boundary.path, target.parent.path)) {
@@ -2783,10 +2826,22 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
           inspected.originalPlan.leaf !== meta.leaf ||
           inspected.originalOp.targetIdentity !== meta.originalTargetIdentity
         ) {
+          const refusedAck =
+            inspected.decision.kind === "refuse"
+              ? inspected.decision.unavailable.acknowledge
+              : undefined;
+          const isUnregSlotBlocked =
+            meta.finishDisposition === "checkout-unregistered" &&
+            refusedAck?.reason === "repair-manual-clear";
           return yield* toRepairExecutorError(
-            "changed",
+            isUnregSlotBlocked ? "repair-manual-clear" : "changed",
             undefined,
-            COPY_REPAIR_REFUSAL_GUIDANCE.changed,
+            isUnregSlotBlocked
+              ? refusedAck.guidance
+              : meta.finishDisposition === "checkout-unregistered" &&
+                  refusedAck?.reason === "unreadable"
+                ? refusedAck.guidance
+                : COPY_REPAIR_REFUSAL_GUIDANCE.changed,
           );
         }
 
@@ -2963,6 +3018,22 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
                   proofResult.success.kind !== expectedProofKind
                 ) {
                   return { kind: "conflict" as const, reason: "changed" };
+                }
+                if (
+                  meta.finishDisposition === "checkout-unregistered" &&
+                  proofResult.success.kind === "present-unregistered"
+                ) {
+                  const remaining = yield* observeUnregisteredOperationSlots(
+                    deps,
+                    proofResult.success.boundary,
+                    meta.originalOpId,
+                    meta.priorRepairId,
+                  );
+                  if (remaining === null)
+                    return { kind: "conflict" as const, reason: "unreadable" };
+                  if (remaining.length > 0) {
+                    return { kind: "conflict" as const, reason: "repair-manual-clear" };
+                  }
                 }
                 return {
                   kind: "done" as const,

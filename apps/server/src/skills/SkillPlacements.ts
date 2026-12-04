@@ -1,8 +1,10 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as PackageLibrary from "../library/PackageLibrary.ts";
@@ -114,6 +116,11 @@ const make = Effect.gen(function* () {
     placementStore: yield* SkillPlacementStore,
     source: Option.getOrUndefined(yield* Effect.serviceOption(Source.SkillMutationSource)),
   };
+  const repairDeps = {
+    ...deps,
+    fs: yield* FileSystem.FileSystem,
+    path: yield* Path.Path,
+  };
 
   return {
     previewCopyInstall: Effect.fn("SkillPlacements.previewCopyInstall")((input) =>
@@ -141,10 +148,10 @@ const make = Effect.gen(function* () {
       applyCopyUndo(deps, input),
     ),
     previewCopyRepair: Effect.fn("SkillPlacements.previewCopyRepair")((input) =>
-      previewCopyRepair(deps, input),
+      previewCopyRepair(repairDeps, input),
     ),
     applyCopyRepair: Effect.fn("SkillPlacements.applyCopyRepair")((input) =>
-      applyCopyRepair(deps, input),
+      applyCopyRepair(repairDeps, input),
     ),
   } satisfies SkillPlacementsShape;
 });
