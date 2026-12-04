@@ -224,6 +224,8 @@ export function serviceLayoutMessage(reason: string, home: string, path?: string
       return `A conversion of the secret store is unfinished. Stop T3 Code for this home and run \`t3 secrets-store recover --base-dir ${home}\`.`;
     case "selection-locked":
       return "Another operation is changing the service selection. Wait for it to finish, then retry.";
+    case "layout-witness-unavailable":
+      return `The running version could not verify this archive layout for an update started from a client. Run \`t3 update <version> --base-dir ${home}\` on the server machine. If that also fails, check the database path and permissions.`;
     case "database-target-unproved":
     case "database-admission-changed":
       return "Could not verify the physical database for this service. Check the database path and permissions, then retry.";

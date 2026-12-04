@@ -1740,7 +1740,8 @@ export class Launcher {
           1,
           { signal },
         );
-        if (witness.status !== "ready") throw new PendingUpdateBlocked("database-target-unproved");
+        if (witness.status !== "ready")
+          throw new PendingUpdateBlocked("layout-witness-unavailable");
       }
       let target: ServiceDatabaseTarget;
       try {

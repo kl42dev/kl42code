@@ -31,6 +31,7 @@ import { checkStartupLayoutReadOnly } from "./auth/SecretStoreAdmission.ts";
 import { acquireLayoutLock } from "./auth/SecretStoreLock.ts";
 import { runSecretStoreTransition } from "./auth/SecretStoreMigration.ts";
 import { acquireIsolatedHomeFixture } from "./auth/secretStoreIsolation.testkit.ts";
+import { hostShellWord } from "./cli/invocation.ts";
 import { serviceMaintenanceLines } from "./cli/service.ts";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import { publishServiceUpdateFence, serviceUpdateFencePath } from "./cloud/serviceUpdateFence.ts";
@@ -4005,7 +4006,7 @@ if (process.argv.includes("--live-database-path")) {
     }),
   );
 
-  it.effect.each([
+  const startupLayoutImages = [
     ["no archive", true],
     ["legacy", true],
     ["sealed", true],
@@ -4019,9 +4020,14 @@ if (process.argv.includes("--live-database-path")) {
     ["restore journal", false],
     ["restore journal", false, WS_METHODS.serverUpdateServerWithProgress],
     ["unreadable directory", false],
+  ] as const;
+
+  it.effect.each([
+    ...startupLayoutImages,
+    ["sealed", true, WS_METHODS.serverUpdateServerWithProgress, true],
   ] as const)(
-    "matches native startup and update acceptance for %s (ready: %s, streaming method: %s)",
-    ([image, expectedReady, method = WS_METHODS.serverUpdateServer]) =>
+    "checks native startup and update acceptance for %s (startup ready: %s, streaming method: %s)",
+    ([image, expectedReady, method = WS_METHODS.serverUpdateServer, failLayoutProbe = false]) =>
       Effect.gen(function* () {
         const fixture = yield* acquireIsolatedHomeFixture("t3-live-archive-update-", {
           createStateDir: true,
@@ -4047,12 +4053,13 @@ if (process.argv.includes("--live-database-path")) {
         const version = packageJson.version;
         const target = "99.0.0";
         const runCli = `void import(${JSON.stringify(new URL("./binMain.ts", import.meta.url).href)}).then(({ runCliCommand }) => runCliCommand());`;
+        const layoutProbe = failLayoutProbe ? "process.exit(1);" : `${runCli} return;`;
         const entry = yield* writeFakeRuntime(
           fs,
           path,
           path.join(runtimeDir, "versions", version),
           runCli,
-          `if (process.argv.includes("--startup-layout-only")) { ${runCli} return; }`,
+          `if (process.argv.includes("--startup-layout-only")) { ${layoutProbe} }`,
           [1, 2],
         );
         const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: version };
@@ -4225,9 +4232,25 @@ if (process.argv.includes("--live-database-path")) {
             }),
         );
 
-        expect.soft(exit).toMatchObject({ _tag: startupReady ? "Success" : "Failure" });
-        expect.soft(exit).toMatchObject({ _tag: expectedReady ? "Success" : "Failure" });
-        if (expectedReady) return;
+        if (failLayoutProbe) {
+          const home = hostShellWord(yield* HostProcess.Platform, baseDir);
+          expect.soft(exit).toMatchObject({
+            _tag: "Failure",
+            cause: [
+              {
+                _tag: "Fail",
+                error: {
+                  _tag: "ServerSelfUpdateError",
+                  reason: `The running version could not verify this archive layout for an update started from a client. Run \`t3 update <version> --base-dir ${home}\` on the server machine. If that also fails, check the database path and permissions.`,
+                },
+              },
+            ],
+          });
+        } else {
+          expect.soft(exit).toMatchObject({ _tag: startupReady ? "Success" : "Failure" });
+          expect.soft(exit).toMatchObject({ _tag: expectedReady ? "Success" : "Failure" });
+          if (expectedReady) return;
+        }
         if (image === "restore journal")
           expect.soft(JSON.stringify(exit)).toContain("unfinished backup restore");
         expect.soft(progress).not.toContain("complete");
