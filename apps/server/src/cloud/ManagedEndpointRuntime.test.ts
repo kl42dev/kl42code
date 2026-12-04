@@ -509,6 +509,78 @@ describe("CloudManagedEndpointRuntime", () => {
     }),
   );
 
+  it.effect("restarts a relay client that ignores SIGTERM within a bounded time", () => {
+    // cloudflared on a half-open HTTP/2 socket keeps running after SIGTERM; only SIGKILL stops it.
+    const exits: Array<Deferred.Deferred<ChildProcessSpawner.ExitCode>> = [];
+    return Effect.gen(function* () {
+      const started = yield* Queue.unbounded<number>();
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.gen(function* () {
+          const pid = 900 + exits.length;
+          const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+          exits.push(exit);
+          const handle = ChildProcessSpawner.makeHandle({
+            ...makeHandle({ pid, exitCode: Deferred.await(exit), onKill: () => {} }),
+            kill: (options) =>
+              options?.forceKillAfter === undefined
+                ? Deferred.await(exit).pipe(Effect.asVoid)
+                : Effect.sleep(options.forceKillAfter).pipe(
+                    Effect.andThen(Deferred.succeed(exit, ChildProcessSpawner.ExitCode(137))),
+                    Effect.asVoid,
+                  ),
+          });
+          yield* Queue.offer(started, pid);
+          return handle;
+        }),
+      );
+      const runtime = yield* buildCloudManagedEndpointRuntime(spawner);
+      yield* runtime.applyConfig(tunnelConfig);
+      expect(yield* Queue.take(started)).toBe(900);
+
+      const restart = yield* runtime
+        .restartConnector(900, Effect.succeed(true))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust(Duration.minutes(1));
+
+      expect(restart.pollUnsafe()).toEqual(Exit.succeed(true));
+    }).pipe(
+      Effect.ensuring(
+        Effect.suspend(() =>
+          Effect.forEach(
+            exits,
+            (exit) => Deferred.succeed(exit, ChildProcessSpawner.ExitCode(143)),
+            {
+              discard: true,
+            },
+          ),
+        ),
+      ),
+    );
+  });
+
+  it.effect("backs off restarting a relay client that ran 30s but never registered", () =>
+    Effect.gen(function* () {
+      // cloudflared retries edge discovery for ~30s on a dead resolver, then exits.
+      const fixture = yield* makeTransportSpawner();
+      const runtime = yield* buildCloudManagedEndpointRuntime(fixture.spawner);
+      yield* runtime.applyConfig(tunnelConfig);
+      expect(yield* Queue.take(fixture.started)).toBe(0);
+      // A connector that registered and stayed up is replaced at once (e.g. killed on wake).
+      yield* fixture.observe(runtime, 0);
+      yield* TestClock.adjust(Duration.seconds(31));
+      yield* Deferred.succeed(fixture.exits[0]!, ChildProcessSpawner.ExitCode(143));
+      expect(yield* Queue.take(fixture.started)).toBe(1);
+
+      yield* TestClock.adjust(Duration.seconds(31));
+      yield* Deferred.succeed(fixture.exits[1]!, ChildProcessSpawner.ExitCode(1));
+      yield* TestClock.adjust(Duration.millis(500));
+      expect(fixture.spawned).toHaveLength(2);
+
+      yield* TestClock.adjust(Duration.millis(600));
+      expect(fixture.spawned).toHaveLength(3);
+    }),
+  );
+
   it.effect("still owns a relay client when activation is interrupted while recording it", () =>
     Effect.gen(function* () {
       const fixture = yield* makeTransportSpawner();
@@ -638,6 +710,27 @@ describe("CloudManagedEndpointRuntime", () => {
           expect(next.spawned[1]!.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
         }).pipe(Effect.scoped);
       }),
+  );
+
+  it.effect("falls back to HTTP/2 when QUIC registration keeps timing out at startup", () =>
+    Effect.gen(function* () {
+      // cloudflared exits after its first QUIC registration fails, before its own fallback runs.
+      const registrationTimeout =
+        '2026-12-03T11:10:31Z ERR Register tunnel error from server side error="context deadline exceeded" connIndex=0 event=0 ip=2606:4700:a0::5\n' +
+        '2026-12-03T11:10:33Z ERR initial tunnel connection failed error="control stream error: context deadline exceeded"\n';
+      const fixture = yield* makeTransportSpawner();
+      const runtime = yield* buildCloudManagedEndpointRuntime(fixture.spawner);
+      yield* runtime.applyConfig(tunnelConfig);
+      for (let attempt = 0; attempt < 10; attempt++) {
+        expect(yield* Queue.take(fixture.started)).toBe(attempt);
+        if (fixture.spawned[attempt]!.args.includes("--protocol")) break;
+        yield* fixture.emit(attempt, registrationTimeout);
+        yield* TestClock.adjust(Duration.seconds(7));
+        yield* Deferred.succeed(fixture.exits[attempt]!, ChildProcessSpawner.ExitCode(1));
+        yield* TestClock.adjust(Duration.seconds(61));
+      }
+      expect(fixture.spawned.at(-1)!.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
+    }),
   );
 
   it.effect("remembers an HTTP/2 fallback the relay client made on its own", () =>
