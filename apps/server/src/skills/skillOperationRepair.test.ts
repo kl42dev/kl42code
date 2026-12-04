@@ -6202,4 +6202,188 @@ await runSkillMutationWorker({
         );
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.live("R-96d: a slot returning after the last observation is released with the checkout", () =>
+    Effect.gen(function* () {
+      const hostPlatform = yield* HostProcess.Platform;
+      const hostArch = yield* HostProcess.Architecture;
+      if (!isSupportedWorkerHost(hostPlatform, hostArch)) {
+        return;
+      }
+      const fx = yield* createRepairFixture({ separateStateBase: true });
+      const otherRepo = fx.path.join(fx.root, "r96d-other-repo");
+      const parkedQuarantine = fx.path.join(fx.root, "r96d-parked-quarantine");
+      NodeFS.mkdirSync(otherRepo, { recursive: true });
+
+      const expectedSentence =
+        "After this acknowledgement, T3 no longer protects this checkout: if a .t3-skill-* folder is moved back into it later, storage cleanup may delete that folder together with the worktree that contains it, so keep anything you want from it somewhere else first.";
+
+      let blockDiscard = false;
+      let opId = "" as SkillOperationId;
+      let placementId = "" as SkillPlacementId;
+      let quarantineSlot = "";
+
+      // Phase 1: create a real repair-required Copy remove with an edited intact quarantine slot.
+      yield* Effect.gen(function* () {
+        const startup = yield* Startup.SkillOperationStartup;
+        const placements = yield* SkillPlacements;
+        assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+        const ref = yield* fx.importSkillPackage({
+          packageId: "pkg-r96d-repair",
+          componentId: "r96d-skill",
+          skillMd: "---\nname: r96d-skill\ndescription: r96d\n---\n# original\n",
+        });
+        const inst = yield* fx.installSkillCopy({
+          destination: { kind: "registered", projectId: PROJECT_1 },
+          leaf: "r96d-leaf",
+          ref,
+          requestId: "req-r96d-inst",
+        });
+        placementId = inst.placementId;
+        NodeFS.writeFileSync(
+          fx.path.join(fx.repo, ".agents", "skills", "r96d-leaf", "local-note.txt"),
+          "local-edit-before-remove\n",
+          "utf8",
+        );
+
+        blockDiscard = true;
+        const remPrev = yield* placements.previewCopyRemove({
+          session: SESSION,
+          environmentId: ENV_ID,
+          placementId,
+          overwriteEdited: true,
+        });
+        assert.strictEqual(remPrev.status, "ready");
+        if (remPrev.status !== "ready") return;
+        const remRes = yield* placements.applyCopyRemove({
+          session: SESSION,
+          environmentId: ENV_ID,
+          reviewId: remPrev.reviewId,
+          requestId: SkillOperationRequestId.make("req-r96d-rem"),
+        });
+        blockDiscard = false;
+        assert.strictEqual(remRes.operation.status, "repair-required");
+        opId = remRes.operation.opId;
+        quarantineSlot = fx.path.join(fx.repo, `.t3-skill-quarantine-${opId}`);
+        assert.isTrue(NodeFS.existsSync(quarantineSlot));
+      }).pipe(
+        Effect.provide(
+          fx.buildRuntimeLayer({
+            wrapWorker: (real) => ({
+              ...real,
+              dispatch: (job) =>
+                blockDiscard && job.op === "discard"
+                  ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+                  : real.dispatch(job),
+            }),
+          }),
+        ),
+      );
+
+      // Phase 2: repoint project so fx.repo is present-unregistered, move quarantine aside,
+      // confirm Preview discloses post-acknowledgement release, then return quarantine after
+      // Apply's second (last) listLeftovers observation and before journal.markStepDone.
+      fx.rows.projects.set(PROJECT_1, {
+        ...fx.rows.projects.get(PROJECT_1)!,
+        workspaceRoot: otherRepo,
+      });
+      NodeFS.renameSync(quarantineSlot, parkedQuarantine);
+
+      let countingApplyObservations = false;
+      let applyObservations = 0;
+      let returnedSlotBeforeCommit = false;
+
+      yield* Effect.gen(function* () {
+        const startup = yield* Startup.SkillOperationStartup;
+        const placements = yield* SkillPlacements;
+        const journal = yield* Journal.SkillOperationJournal;
+        const store = yield* SkillPlacementStore;
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE projection_projects SET workspace_root = ${otherRepo} WHERE project_id = ${PROJECT_1}`;
+        assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+
+        const refusedRestore = yield* placements.previewCopyRepair({
+          session: SESSION,
+          environmentId: ENV_ID,
+          opId,
+          disposition: "restore",
+        });
+        assert.strictEqual(refusedRestore.status, "refused");
+        if (refusedRestore.status === "refused") {
+          assert.strictEqual(refusedRestore.reason, "checkout-unregistered");
+          assert.include(refusedRestore.guidance, expectedSentence);
+        }
+
+        const readyPrev = yield* placements.previewCopyRepair({
+          session: SESSION,
+          environmentId: ENV_ID,
+          opId,
+          disposition: "acknowledge",
+        });
+        assert.strictEqual(readyPrev.status, "ready");
+        if (readyPrev.status !== "ready") return;
+        assert.strictEqual(readyPrev.finishDisposition, "checkout-unregistered");
+        assert.include(readyPrev.disclosures.reviewSummary ?? "", expectedSentence);
+
+        countingApplyObservations = true;
+        const applied = yield* placements.applyCopyRepair({
+          session: SESSION,
+          environmentId: ENV_ID,
+          reviewId: readyPrev.reviewId,
+          requestId: SkillOperationRequestId.make("req-r96d-ack"),
+        });
+        countingApplyObservations = false;
+
+        assert.strictEqual(applyObservations, 2);
+        assert.isTrue(returnedSlotBeforeCommit);
+        assert.isTrue(NodeFS.existsSync(quarantineSlot));
+        assert.strictEqual(applied.operation.status, "applied");
+        assert.strictEqual(applied.operation.finishDetails?.reason, "checkout-unregistered");
+        assert.strictEqual(
+          (yield* journal.findById(opId, { includePaths: false }))?.status,
+          "retired",
+        );
+        assert.isTrue(Option.isNone(yield* store.findPlacementById(placementId)));
+        const claims = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM skill_operation_claims
+          WHERE op_id IN (${opId}, ${applied.operation.opId})
+        `;
+        assert.strictEqual(claims[0]?.count, 0);
+        assert.isFalse(NodeFS.existsSync(fx.path.join(fx.undoRoot, opId)));
+      }).pipe(
+        Effect.provide(
+          fx.buildRuntimeLayer({
+            wrapWorker: (real) => ({
+              ...real,
+              dispatch: (job) =>
+                real.dispatch(job).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      if (countingApplyObservations && job.op === "listLeftovers") {
+                        applyObservations += 1;
+                      }
+                    }),
+                  ),
+                ),
+            }),
+            wrapJournal: (real) => ({
+              ...real,
+              markStepDone: (...args) =>
+                Effect.suspend(() => {
+                  if (
+                    countingApplyObservations &&
+                    applyObservations === 2 &&
+                    !returnedSlotBeforeCommit
+                  ) {
+                    NodeFS.renameSync(parkedQuarantine, quarantineSlot);
+                    returnedSlotBeforeCommit = true;
+                  }
+                  return real.markStepDone(...args);
+                }),
+            }),
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(runLayer)),
+  );
 });
