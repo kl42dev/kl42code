@@ -13,11 +13,13 @@ import * as Fiber from "effect/Fiber";
 import type * as SqlError from "effect/sql/SqlError";
 
 import {
+  buildMaintenanceRootKeys,
   buildSetupClaims,
   buildSkillRootClaims,
   composeProjectLiveCheck,
   skillLogicalRootKey,
   skillPhysicalRootKey,
+  skillWorktreeCheckoutKey,
 } from "./skillOperationClaims.ts";
 import {
   FIXTURE_TIMESTAMP,
@@ -89,7 +91,90 @@ describe("skillOperationClaims", () => {
           `${testCase.name}:${family}`,
         );
       }
+      assert.strictEqual(claims.length, testCase.rootFamilies.length, `${testCase.name}:length`);
     }
+
+    const worktreePath = "/tmp/example-worktree";
+    const checkoutKey = skillWorktreeCheckoutKey(worktreePath);
+    assert.match(checkoutKey, /^[a-f0-9]{64}$/u);
+    assert.strictEqual(checkoutKey, skillWorktreeCheckoutKey(worktreePath));
+
+    assert.deepStrictEqual(
+      buildMaintenanceRootKeys({
+        projectId: PRIMARY_PROJECT_ID,
+        canonicalCheckoutPath: worktreePath,
+        boundaryIdentity: { dev: 7n, ino: 9n },
+      }),
+      {
+        logicalRootKeys: [
+          skillLogicalRootKey({
+            scope: "worktree",
+            projectId: PRIMARY_PROJECT_ID,
+            checkoutKey,
+            rootFamily: "neutral",
+          }),
+          skillLogicalRootKey({
+            scope: "worktree",
+            projectId: PRIMARY_PROJECT_ID,
+            checkoutKey,
+            rootFamily: "claude",
+          }),
+        ],
+        physicalRootKeys: [
+          skillPhysicalRootKey({ boundaryIdentity: { dev: 7n, ino: 9n }, rootFamily: "neutral" }),
+          skillPhysicalRootKey({ boundaryIdentity: { dev: 7n, ino: 9n }, rootFamily: "claude" }),
+        ],
+      },
+    );
+
+    assert.deepStrictEqual(
+      buildMaintenanceRootKeys({
+        projectId: PRIMARY_PROJECT_ID,
+        canonicalCheckoutPath: worktreePath,
+        boundaryIdentity: null,
+      }),
+      {
+        logicalRootKeys: [
+          skillLogicalRootKey({
+            scope: "worktree",
+            projectId: PRIMARY_PROJECT_ID,
+            checkoutKey,
+            rootFamily: "neutral",
+          }),
+          skillLogicalRootKey({
+            scope: "worktree",
+            projectId: PRIMARY_PROJECT_ID,
+            checkoutKey,
+            rootFamily: "claude",
+          }),
+        ],
+        physicalRootKeys: [],
+      },
+    );
+
+    assert.deepStrictEqual(
+      buildMaintenanceRootKeys({
+        projectId: null,
+        canonicalCheckoutPath: worktreePath,
+        boundaryIdentity: { dev: 7n, ino: 9n },
+      }),
+      {
+        logicalRootKeys: [],
+        physicalRootKeys: [
+          skillPhysicalRootKey({ boundaryIdentity: { dev: 7n, ino: 9n }, rootFamily: "neutral" }),
+          skillPhysicalRootKey({ boundaryIdentity: { dev: 7n, ino: 9n }, rootFamily: "claude" }),
+        ],
+      },
+    );
+
+    assert.deepStrictEqual(
+      buildMaintenanceRootKeys({
+        projectId: null,
+        canonicalCheckoutPath: null,
+        boundaryIdentity: null,
+      }),
+      { logicalRootKeys: [], physicalRootKeys: [] },
+    );
   });
 
   it.effect(

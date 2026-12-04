@@ -258,6 +258,24 @@ export type SkillOperationClaim = {
   readonly physicalRootKey: string;
   readonly leafKey: string | null;
 };
+/** @public Consumed by automated maintenance gating (S2-C4 part 4 / R-96b). */
+export type ActiveCopyClaimBoundary = {
+  readonly opId: SkillOperationId;
+  readonly kind: SkillOperationKind;
+  readonly status: "pending" | "repair-required";
+  readonly repairsOpId: SkillOperationId | null;
+  readonly boundaryPath: string | null;
+};
+/** @public Consumed by automated maintenance gating (S2-C4 part 4). */
+export type ActiveRootClaimMatch = {
+  readonly opId: SkillOperationId | null;
+  readonly kind: SkillOperationKind | null;
+  readonly status: SkillOperationStatus | null;
+  readonly repairsOpId: SkillOperationId | null;
+  readonly activeCopyClaims?: ReadonlyArray<ActiveCopyClaimBoundary>;
+  readonly activeCopyClaimsTruncated?: boolean;
+  readonly overflowClaimPath?: string | null;
+};
 /** @public Consumed by S2-C repair admission. */
 export type SkillOperationRepairMode = "filesystem" | "acknowledge";
 /** @public Consumed by S2-C undo and repair admission. */
@@ -2598,6 +2616,103 @@ const make = Effect.gen(function* () {
     return yield* Effect.forEach(rows, (row) => toHistory(row, includePaths));
   });
 
+  const findActiveClaimForRoots = Effect.fn("SkillOperationJournal.findActiveClaimForRoots")(
+    function* ({
+      logicalRootKeys,
+      physicalRootKeys,
+      activeCopyLimit,
+    }: {
+      readonly logicalRootKeys: ReadonlyArray<string>;
+      readonly physicalRootKeys: ReadonlyArray<string>;
+      readonly activeCopyLimit?: number;
+    }): Effect.fn.Return<ActiveRootClaimMatch | null, Failure> {
+      if (
+        !Array.isArray(logicalRootKeys) ||
+        !Array.isArray(physicalRootKeys) ||
+        logicalRootKeys.length > claimLimit ||
+        physicalRootKeys.length > claimLimit ||
+        !logicalRootKeys.every(validRootKey) ||
+        !physicalRootKeys.every(validRootKey) ||
+        (activeCopyLimit !== undefined &&
+          (!Number.isInteger(activeCopyLimit) ||
+            activeCopyLimit < 1 ||
+            activeCopyLimit > claimLimit))
+      ) {
+        return yield* refuse("invalid-plan");
+      }
+      const logical = [...new Set(logicalRootKeys)];
+      const physical = [...new Set(physicalRootKeys)];
+      if (logical.length === 0 && physical.length === 0 && activeCopyLimit === undefined) {
+        return yield* refuse("invalid-plan");
+      }
+      const logicalSql =
+        logical.length > 0
+          ? sql`SELECT op_id FROM skill_operation_claims WHERE ${sql.in("logical_root_key", logical)}`
+          : null;
+      const physicalSql =
+        physical.length > 0
+          ? sql`SELECT op_id FROM skill_operation_claims WHERE ${sql.in("physical_root_key", physical)}`
+          : null;
+      const exactIds =
+        logicalSql && physicalSql
+          ? sql`${logicalSql} UNION ${physicalSql}`
+          : (logicalSql ?? physicalSql);
+      const exactSelect =
+        exactIds === null
+          ? null
+          : sql`SELECT 'exact' AS source, c.op_id AS opId, op.operation_kind AS kind, op.status AS status, op.repairs_op_id AS repairsOpId, NULL AS boundaryPath
+            FROM (${logicalSql && physicalSql ? exactIds : sql`SELECT DISTINCT op_id FROM (${exactIds})`}) c
+            LEFT JOIN skill_operations op ON op.op_id = c.op_id
+            ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' AND op.operation_kind <> 'setup' THEN 1 WHEN op.status = 'repair-required' AND op.operation_kind = 'setup' THEN 3 ELSE 2 END, c.op_id LIMIT 1`;
+      type CombinedRow = ActiveRootClaimMatch & {
+        readonly source: "exact" | "copy";
+        readonly opId: SkillOperationId;
+        readonly boundaryPath: unknown;
+      };
+      if (activeCopyLimit === undefined) {
+        const [row] = yield* NodeSqlite.readOnly(sql<CombinedRow>`${exactSelect!}`);
+        return row
+          ? { opId: row.opId, kind: row.kind, status: row.status, repairsOpId: row.repairsOpId }
+          : null;
+      }
+      const copySelect = sql`SELECT 'copy' AS source, sc.op_id AS opId, op.operation_kind AS kind, op.status AS status, op.repairs_op_id AS repairsOpId,
+        COALESCE(json_extract(op.plan_json, '$.plan.witness.boundaryPath'), json_extract(op.plan_json, '$.witness.boundaryPath')) AS boundaryPath
+        FROM (SELECT DISTINCT op_id FROM skill_operation_claims) sc
+        CROSS JOIN skill_operations op ON op.op_id = sc.op_id
+        WHERE op.status IN ('pending', 'repair-required') AND op.operation_kind <> 'setup'
+        ORDER BY CASE WHEN op.status = 'pending' THEN 0 ELSE 1 END, sc.op_id LIMIT ${activeCopyLimit + 1}`;
+      const rows = yield* NodeSqlite.readOnly(
+        exactSelect === null
+          ? sql<CombinedRow>`${copySelect}`
+          : sql<CombinedRow>`SELECT * FROM (${exactSelect}) UNION ALL SELECT * FROM (${copySelect})`,
+      );
+      if (rows.length === 0) return null;
+      const exactRow = rows.find((row) => row.source === "exact");
+      const copyRows = rows.filter((row) => row.source === "copy");
+      const overflow = copyRows[activeCopyLimit];
+      return {
+        opId: exactRow?.opId ?? null,
+        kind: exactRow?.kind ?? null,
+        status: exactRow?.status ?? null,
+        repairsOpId: exactRow?.repairsOpId ?? null,
+        activeCopyClaims: copyRows.slice(0, activeCopyLimit).map((row) => ({
+          opId: row.opId,
+          kind: row.kind!,
+          status: row.status as "pending" | "repair-required",
+          repairsOpId: row.repairsOpId,
+          boundaryPath: typeof row.boundaryPath === "string" ? row.boundaryPath : null,
+        })),
+        activeCopyClaimsTruncated: overflow !== undefined,
+        ...(overflow === undefined
+          ? {}
+          : {
+              overflowClaimPath:
+                typeof overflow.boundaryPath === "string" ? overflow.boundaryPath : overflow.opId,
+            }),
+      };
+    },
+  );
+
   const lookupUndo = Effect.fn("SkillOperationJournal.lookupUndo")(function* (
     opId: SkillOperationId,
     expectedClass: SkillOperationClass,
@@ -2808,6 +2923,7 @@ const make = Effect.gen(function* () {
     finish,
     recordUndo,
     listHistory,
+    findActiveClaimForRoots,
     readUndo,
     locateUndo,
     locateOperationUndo,

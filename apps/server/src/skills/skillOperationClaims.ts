@@ -12,8 +12,47 @@ import type * as Journal from "./SkillOperationJournal.ts";
 /** @public Consumed by S2-C action planners (Setup, Copies, Links, Moves, Removes). */
 export type SkillRootFamily = "neutral" | "claude";
 
+const ALL_SKILL_ROOT_FAMILIES: ReadonlyArray<SkillRootFamily> = ["neutral", "claude"];
+
 function sha256Hex(input: string): string {
   return NodeCrypto.createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+/** @public Canonical checkout key for a resolved worktree boundary path. */
+export function skillWorktreeCheckoutKey(canonicalCheckoutPath: string): string {
+  return sha256Hex(JSON.stringify(canonicalCheckoutPath));
+}
+
+/** @public Builds all canonical root claim keys that can overlap a worktree checkout. */
+export function buildMaintenanceRootKeys(input: {
+  readonly projectId: ProjectId | null;
+  readonly canonicalCheckoutPath: string | null;
+  readonly boundaryIdentity: { readonly dev: bigint; readonly ino: bigint } | null;
+}): {
+  readonly logicalRootKeys: ReadonlyArray<string>;
+  readonly physicalRootKeys: ReadonlyArray<string>;
+} {
+  const logicalRootKeys =
+    input.projectId !== null && input.canonicalCheckoutPath !== null
+      ? ALL_SKILL_ROOT_FAMILIES.map((rootFamily) =>
+          skillLogicalRootKey({
+            scope: "worktree",
+            projectId: input.projectId,
+            checkoutKey: skillWorktreeCheckoutKey(input.canonicalCheckoutPath!),
+            rootFamily,
+          }),
+        )
+      : [];
+  const physicalRootKeys =
+    input.boundaryIdentity !== null
+      ? ALL_SKILL_ROOT_FAMILIES.map((rootFamily) =>
+          skillPhysicalRootKey({
+            boundaryIdentity: input.boundaryIdentity!,
+            rootFamily,
+          }),
+        )
+      : [];
+  return { logicalRootKeys, physicalRootKeys };
 }
 
 /** @public Canonical NFC case-folded leaf key matching the journal's claim validation rule. */

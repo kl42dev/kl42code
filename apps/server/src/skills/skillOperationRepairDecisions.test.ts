@@ -869,7 +869,7 @@ describe("decideCopyRepair", () => {
       const summary = ack.disclosures.reviewSummary ?? "";
       assert.include(summary, "still there");
       assert.include(summary, "no longer manages");
-      assert.include(summary, "cannot restore into it or look inside it");
+      assert.include(summary, "cannot restore into it");
       assert.include(summary, ".t3-skill-*");
       assert.strictEqual(unregRowBearing.unavailable.restore?.reason, "checkout-unregistered");
       assert.strictEqual(
@@ -957,6 +957,31 @@ describe("decideCopyRepair", () => {
     for (const [reason, guidance] of Object.entries(COPY_REPAIR_REFUSAL_GUIDANCE)) {
       assert.isAbove(guidance.length, 20, reason);
       assert.match(guidance, /row|rows|retired|repair-required/iu, `${reason}: ${guidance}`);
+    }
+  });
+
+  it("refuses checkout-unregistered acknowledge naming remaining slot paths until cleared (R-96a)", () => {
+    const slotPath = "/wt/outer/nested/.t3-skill-quarantine-0123456789abcdef0123456789abcdef";
+    const blocked = decideCopyRepair(
+      baseUpdateInput({
+        originalMode: "remove-copy",
+        steps: removeSteps(1),
+        checkout: {
+          kind: "present-unregistered",
+          remainingSlotPaths: [slotPath],
+        } as unknown as Parameters<typeof decideCopyRepair>[0]["checkout"],
+        savedArchive: "unverifiable",
+      }),
+    );
+    assert.strictEqual(blocked.kind, "refuse");
+    if (blocked.kind === "refuse") {
+      assert.strictEqual(blocked.reason, "repair-manual-clear");
+      assert.strictEqual(blocked.detail, "slots-remaining");
+      assert.include(blocked.guidance, slotPath);
+      assert.strictEqual(blocked.unavailable.acknowledge?.reason, "repair-manual-clear");
+      assert.include(blocked.unavailable.acknowledge?.guidance ?? "", slotPath);
+      assert.strictEqual(blocked.unavailable.restore?.reason, "checkout-unregistered");
+      assert.strictEqual(blocked.unavailable["restore-saved"]?.reason, "checkout-unregistered");
     }
   });
 });

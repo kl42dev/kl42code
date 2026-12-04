@@ -1,10 +1,17 @@
 import * as SkillOps from "@t3tools/contracts/skillOperations";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as SqlError from "effect/sql/SqlError";
 
+import { resolvePathBounded } from "../workspace/SkillCheckoutTarget.ts";
+import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import type * as Target from "./SkillMutationTarget.ts";
 import type * as Worker from "./SkillMutationWorker.ts";
 import type * as Journal from "./SkillOperationJournal.ts";
@@ -321,4 +328,187 @@ export const classifyObservedLivePrefix = Effect.fnUntraced(function* (
     Effect.suspend(() => journal.verifyOperationUndo(operation, verifyTreeArchiveOffLoop(worker))),
   );
   return Exit.isSuccess(undoExit) ? "partial" : "repair-required";
+});
+
+const SKILLS_SLOT_NAME_PATTERN = /^\.t3-skill-(stage|quarantine|swap)-([a-f0-9]{32})$/u;
+
+export type ObservedBoundaryDirectory = {
+  readonly path: string;
+  readonly identity: { readonly dev: bigint; readonly ino: bigint };
+};
+
+export type ObservedBoundarySlot = {
+  readonly kind: SkillOperationLiveSlotKind;
+  readonly operationId: SkillOps.SkillOperationId;
+  readonly path: string;
+};
+
+export type BoundarySlotObservation =
+  | { readonly kind: "ok"; readonly slots: ReadonlyArray<ObservedBoundarySlot> }
+  | { readonly kind: "unobservable" };
+
+/** Read-only scoped boundary slot observer shared by maintenance cleanup and repair finish (R-94b/R-96a/R-96c). */
+export const observeBoundarySlots = Effect.fnUntraced(function* ({
+  boundary,
+  fs,
+  path,
+  hostPlatform,
+  hostArchitecture,
+  worker,
+}: {
+  readonly boundary: ObservedBoundaryDirectory;
+  readonly fs: FileSystem.FileSystem;
+  readonly path: Path.Path;
+  readonly hostPlatform: NodeJS.Platform;
+  readonly hostArchitecture: NodeJS.Architecture;
+  readonly worker: Worker.SkillMutationWorker["Service"];
+}): Effect.fn.Return<BoundarySlotObservation, never> {
+  const unobservable: BoundarySlotObservation = { kind: "unobservable" };
+  const windows = hostPlatform === "win32";
+  const dirKey = (dir: ObservedBoundaryDirectory) => `${dir.identity.dev}:${dir.identity.ino}`;
+  const isInside = (targetPath: string) => {
+    const rootKey = windows ? boundary.path.toLowerCase() : boundary.path;
+    const targetKey = windows ? targetPath.toLowerCase() : targetPath;
+    if (rootKey === targetKey) return true;
+    const rel = path.relative(rootKey, targetKey);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  };
+  const optionalFs = <A>(ef: Effect.Effect<A, PlatformError.PlatformError>) =>
+    Effect.result(
+      ef.pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null))),
+    );
+
+  const listDirSlots = Effect.fnUntraced(function* (
+    dir: ObservedBoundaryDirectory,
+    mode: "root" | "swap" | "both",
+  ): Effect.fn.Return<ReadonlyArray<ObservedBoundarySlot> | null, never> {
+    const statRes = yield* optionalFs(fs.lstat(dir.path));
+    if (Result.isFailure(statRes)) return null;
+    const info = statRes.success;
+    if (info === null) return mode === "swap" ? [] : null;
+    if (
+      info.type !== "Directory" ||
+      info.dev !== dir.identity.dev ||
+      Option.isNone(info.ino) ||
+      info.ino.value !== dir.identity.ino
+    ) {
+      return null;
+    }
+    const listRes = yield* optionalFs(fs.readDirectory(dir.path));
+    if (Result.isFailure(listRes)) return null;
+    if (listRes.success === null) return mode === "swap" ? [] : null;
+    const found: ObservedBoundarySlot[] = [];
+    for (const name of listRes.success) {
+      const match = SKILLS_SLOT_NAME_PATTERN.exec(name);
+      if (match === null) continue;
+      const kind = match[1] as SkillOperationLiveSlotKind;
+      if (mode === "both" || (mode === "swap" ? kind === "swap" : kind !== "swap")) {
+        found.push({
+          kind,
+          operationId: match[2] as SkillOps.SkillOperationId,
+          path: path.join(dir.path, name),
+        });
+      }
+    }
+    return found;
+  });
+
+  const resolveDirStep = Effect.fnUntraced(function* (entryPath: string, allowOutside: boolean) {
+    const lstatRes = yield* optionalFs(fs.lstat(entryPath));
+    if (Result.isFailure(lstatRes)) return "unobservable" as const;
+    const raw = lstatRes.success;
+    if (raw === null || raw.type === "File") return null;
+    const direct = raw.type === "Directory";
+    let targetPath = entryPath;
+    let info = raw;
+    if (raw.type === "SymbolicLink") {
+      const resolved = yield* resolvePathBounded(entryPath).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
+      if (resolved.status !== "found") return "unobservable" as const;
+      targetPath = resolved.canonicalPath;
+      info = resolved.info;
+    } else if (!direct) {
+      return "unobservable" as const;
+    }
+    if (info.type === "File") return null;
+    if (info.type !== "Directory") return "unobservable" as const;
+    if (!allowOutside && !isInside(targetPath)) return null;
+    if (
+      (!allowOutside || direct) &&
+      (info.dev !== boundary.identity.dev || Option.isNone(info.ino))
+    ) {
+      return "unobservable" as const;
+    }
+    return {
+      path: targetPath,
+      identity: { dev: info.dev, ino: Option.getOrElse(info.ino, () => 0n) },
+      direct,
+    };
+  });
+
+  const resolveChain = Effect.fnUntraced(function* (parentName: ".agents" | ".claude") {
+    const parent = yield* resolveDirStep(path.join(boundary.path, parentName), true);
+    if (parent === "unobservable") return "unobservable" as const;
+    if (parent === null) return { parent: null, skills: null, direct: true };
+    const skills = yield* resolveDirStep(path.join(parent.path, "skills"), false);
+    if (skills === "unobservable") return "unobservable" as const;
+    return {
+      parent: parent.direct ? { path: parent.path, identity: parent.identity } : null,
+      skills: skills === null ? null : { path: skills.path, identity: skills.identity },
+      direct: parent.direct && (skills === null || skills.direct),
+    };
+  });
+
+  const agents = yield* resolveChain(".agents");
+  if (agents === "unobservable") return unobservable;
+  const claude = yield* resolveChain(".claude");
+  if (claude === "unobservable") return unobservable;
+
+  const boundaryKey = dirKey(boundary);
+  const extraSwapDirs = new Map<string, ObservedBoundaryDirectory>();
+  if (agents.skills !== null) extraSwapDirs.set(dirKey(agents.skills), agents.skills);
+  if (claude.skills !== null) extraSwapDirs.set(dirKey(claude.skills), claude.skills);
+  const rootAlsoSwap = extraSwapDirs.has(boundaryKey);
+
+  const slots: ObservedBoundarySlot[] = [];
+  if (rootAlsoSwap || !isSupportedWorkerHost(hostPlatform, hostArchitecture)) {
+    const rootSlots = yield* listDirSlots(boundary, rootAlsoSwap ? "both" : "root");
+    if (rootSlots === null) return unobservable;
+    slots.push(...rootSlots);
+    extraSwapDirs.delete(boundaryKey);
+  } else {
+    const nativeParents: readonly [
+      ObservedBoundaryDirectory | null,
+      ObservedBoundaryDirectory | null,
+    ] = agents.direct ? [agents.parent, agents.skills] : [null, null];
+    if (agents.direct && agents.skills !== null) extraSwapDirs.delete(dirKey(agents.skills));
+
+    const exit = yield* Effect.exit(
+      worker.dispatch({ op: "listLeftovers", proof: { boundary, parents: nativeParents } }),
+    );
+    if (Exit.isFailure(exit)) {
+      if (Cause.hasInterruptsOnly(exit.cause))
+        return yield* Effect.failCause(exit.cause as Cause.Cause<never>);
+      return unobservable;
+    }
+    if (!Array.isArray(exit.value)) return unobservable;
+    for (const slot of exit.value) {
+      const parentDir = slot.kind === "swap" ? nativeParents[1] : boundary;
+      if (parentDir === null) return unobservable;
+      slots.push({
+        kind: slot.kind,
+        operationId: slot.operationId,
+        path: path.join(parentDir.path, `.t3-skill-${slot.kind}-${slot.operationId}`),
+      });
+    }
+  }
+
+  for (const dir of extraSwapDirs.values()) {
+    const swapSlots = yield* listDirSlots(dir, "swap");
+    if (swapSlots === null) return unobservable;
+    slots.push(...swapSlots);
+  }
+  return { kind: "ok", slots };
 });

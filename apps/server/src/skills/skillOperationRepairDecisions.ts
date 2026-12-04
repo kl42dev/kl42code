@@ -62,7 +62,10 @@ export type CopyRepairCheckoutState =
       readonly slots: CopyRepairObservedSlots;
     }
   | { readonly kind: "verified-gone" }
-  | { readonly kind: "present-unregistered" }
+  | {
+      readonly kind: "present-unregistered";
+      readonly remainingSlotPaths?: ReadonlyArray<string>;
+    }
   | {
       readonly kind: "unavailable";
       readonly reason: CopyRepairCheckoutUnavailableReason;
@@ -211,7 +214,7 @@ const COPY_REPAIR_CHECKOUT_GONE_DISCLOSURE =
   "Nothing exists at the recorded checkout location: the checkout was deleted or moved. If it was moved, its contents are untouched, T3 no longer manages the skill there, ownership is released, and the saved Undo copy is deleted.";
 
 const COPY_REPAIR_CHECKOUT_UNREGISTERED_DISCLOSURE =
-  "The checkout folder is still there. T3 no longer manages this checkout, so it cannot restore into it or look inside it; ownership is released and the saved Undo copy is deleted. Anything in the skill folder and any .t3-skill-* folder beside it stays as it is and is yours to keep or delete.";
+  "The checkout folder is still there. T3 no longer manages this checkout and cannot restore into it; none of this operation's .t3-skill-* slots remain, ownership is released, and the saved Undo copy is deleted. Anything left in the skill folder stays as it is and is yours to keep or delete. After this acknowledgement, T3 no longer protects this checkout: if a .t3-skill-* folder is moved back into it later, storage cleanup may delete that folder together with the worktree that contains it, so keep anything you want from it somewhere else first.";
 
 export const COPY_REPAIR_REFUSAL_GUIDANCE: Readonly<Record<CopyRepairRefusalReason, string>> = {
   "invalid-transition":
@@ -229,7 +232,7 @@ export const COPY_REPAIR_REFUSAL_GUIDANCE: Readonly<Record<CopyRepairRefusalReas
   "checkout-gone":
     "Nothing exists at the recorded checkout location: the checkout was deleted or moved. Filesystem restore is unavailable; acknowledge the repair (checkout-gone row) so ownership is released and the saved Undo copy is deleted. If it was moved, its contents are untouched and T3 no longer manages the skill there.",
   "checkout-unregistered":
-    "The checkout folder is still there, but T3 no longer manages this checkout, so it cannot restore into it or look inside it. Acknowledge the repair (checkout-unregistered row) to release ownership and delete the saved Undo copy; anything in the skill folder and any .t3-skill-* folder beside it stays as it is and is yours to keep or delete.",
+    "The checkout folder is still there, but T3 no longer manages this checkout, so it cannot restore into it. Clear any remaining .t3-skill-* slot for this operation and acknowledge the repair (checkout-unregistered row) to release ownership and delete the saved Undo copy; anything else in the skill folder stays as it is and is yours to keep or delete. After this acknowledgement, T3 no longer protects this checkout: if a .t3-skill-* folder is moved back into it later, storage cleanup may delete that folder together with the worktree that contains it, so keep anything you want from it somewhere else first.",
   "target-unavailable":
     "The recorded checkout volume or project registration could not be verified (such as a detached volume or a repointed project whose old directory is gone). Remount the volume or restore the project registration and re-run Preview to reach a present, checkout-gone, or checkout-unregistered row.",
   "wrong-checkout":
@@ -649,6 +652,23 @@ export function decideCopyRepair(input: CopyRepairDecisionInput): CopyRepairDeci
 
   if (input.checkout.kind === "present-unregistered") {
     const unregRefusal = makeRefusal("checkout-unregistered", "checkout-unregistered");
+    const remainingSlots = input.checkout.remainingSlotPaths ?? [];
+    if (remainingSlots.length > 0) {
+      const slotRefusal: CopyRepairRefusal = {
+        reason: "repair-manual-clear",
+        detail: "slots-remaining",
+        guidance: `Temporary operation slot ${remainingSlots.join(", ")} still remains in the unregistered checkout. Move or delete ${remainingSlots.length === 1 ? "that folder" : "those folders"} manually, then re-run Preview to reach the checkout-unregistered row.`,
+      };
+      return {
+        kind: "refuse",
+        ...slotRefusal,
+        unavailable: {
+          restore: unregRefusal,
+          "restore-saved": unregRefusal,
+          acknowledge: slotRefusal,
+        },
+      };
+    }
     const ackPlan: CopyRepairDispositionPlan = {
       disposition: "acknowledge",
       finishDisposition: "checkout-unregistered",
@@ -949,8 +969,16 @@ function sameCheckoutState(left: CopyRepairCheckoutState, right: CopyRepairCheck
   if (left.kind !== right.kind) {
     return false;
   }
-  if (left.kind === "verified-gone" || left.kind === "present-unregistered") {
+  if (left.kind === "verified-gone") {
     return true;
+  }
+  if (left.kind === "present-unregistered" && right.kind === "present-unregistered") {
+    const leftSlots = left.remainingSlotPaths ?? [];
+    const rightSlots = right.remainingSlotPaths ?? [];
+    return (
+      leftSlots.length === rightSlots.length &&
+      leftSlots.every((slotPath, index) => slotPath === rightSlots[index])
+    );
   }
   if (left.kind === "unavailable" && right.kind === "unavailable") {
     return left.reason === right.reason;
