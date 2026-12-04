@@ -7942,5 +7942,6 @@
   "2d54975e1bc251aa": "Approbation précédente",
   "3776cd138a436b6e": "Approbation suivante",
   "81e637a9e1eee50b": "Impossible de confirmer la réponse. Vérifiez le fil avant de réessayer.",
-  "70e5634eeb18b160": "L’hôte n’a pas pu arrêter cette exécution."
+  "70e5634eeb18b160": "L’hôte n’a pas pu arrêter cette exécution.",
+  "6c831f2cb9e20911": "Les fils archivés ne peuvent pas recevoir de messages. Désarchivez le fil pour envoyer ceci."
 }

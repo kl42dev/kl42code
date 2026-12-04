@@ -7948,5 +7948,6 @@
   "2d54975e1bc251aa": "Vorherige Genehmigung",
   "3776cd138a436b6e": "Nächste Genehmigung",
   "81e637a9e1eee50b": "Die Antwort konnte nicht bestätigt werden. Prüfe den Thread vor einem erneuten Versuch.",
-  "70e5634eeb18b160": "Der Host konnte diesen Lauf nicht stoppen."
+  "70e5634eeb18b160": "Der Host konnte diesen Lauf nicht stoppen.",
+  "6c831f2cb9e20911": "Archivierte Threads können keine Nachrichten empfangen. Hole den Thread aus dem Archiv, um dies zu senden."
 }
