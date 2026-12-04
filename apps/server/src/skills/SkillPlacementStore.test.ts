@@ -467,26 +467,31 @@ describe("SkillPlacementStore", () => {
           assert.strictEqual(staleUpdate._tag, "SkillPlacementStoreError");
           assert.strictEqual(staleUpdate.reason, "version-conflict");
 
-          const wrongIdentityDraft = yield* store.validateCopyPlacementUpdateDraft({
-            placementId,
-            expectedRowVersion: 2,
-            realizationCheckoutKey: "registered",
-            expectedOwnedRootId: ownedRootId,
-            expectedEntryIdentity: { dev: 1n, ino: 501n, birthtimeNs: 13n },
-            packageId: packageA,
-            revisionId: revisionA,
-            componentId: componentA,
-          });
-          const wrongIdentityErr = yield* store
-            .updateCopyPlacementCas(wrongIdentityDraft, {
-              installedFingerprint: digestA,
-              treeFingerprint: digestB,
-              entryIdentity: { dev: 1n, ino: 502n },
-              lastOperationId: opThree,
-            })
-            .pipe(Effect.flip);
-          assert.strictEqual(wrongIdentityErr._tag, "SkillPlacementStoreError");
-          assert.strictEqual(wrongIdentityErr.reason, "version-conflict");
+          for (const expectedEntryIdentity of [
+            { dev: 1n, ino: 501n, birthtimeNs: 13n },
+            { dev: 1n, ino: 999n },
+          ]) {
+            const wrongIdentityDraft = yield* store.validateCopyPlacementUpdateDraft({
+              placementId,
+              expectedRowVersion: 2,
+              realizationCheckoutKey: "registered",
+              expectedOwnedRootId: ownedRootId,
+              expectedEntryIdentity,
+              packageId: packageA,
+              revisionId: revisionA,
+              componentId: componentA,
+            });
+            const wrongIdentityErr = yield* store
+              .updateCopyPlacementCas(wrongIdentityDraft, {
+                installedFingerprint: digestA,
+                treeFingerprint: digestB,
+                entryIdentity: { dev: 1n, ino: 502n },
+                lastOperationId: opThree,
+              })
+              .pipe(Effect.flip);
+            assert.strictEqual(wrongIdentityErr._tag, "SkillPlacementStoreError");
+            assert.strictEqual(wrongIdentityErr.reason, "version-conflict");
+          }
 
           // CAS delete rejects stale row_version and succeeds on exact version + identity, removing both rows.
           const staleDeleteDraft = yield* store.validateCopyPlacementDeleteDraft({
