@@ -6754,4 +6754,301 @@ await runSkillMutationWorker({
         );
       }).pipe(Effect.provide(skillsTestBaseLayer)),
   );
+
+  it.live(
+    "resolves symlinked Skills parents inside candidate tree once, skips outside targets and regular files, fails closed on unresolvable links, and removes checkouts with Setup's .claude/skills alias (R-94c)",
+    () =>
+      Effect.gen(function* () {
+        const opHex = "0123456789abcdef0123456789abcdef";
+        const swapName = `.t3-skill-swap-${opHex}`;
+
+        // 1. Review's exact sequence: .agents -> .agents-real (inside tree) holding a swap slot keeps,
+        //    and removing the slot lets the next pass remove the checkout.
+        {
+          const fx = yield* createSkillsMaintenanceFixture();
+          fx.setPolicy("tracked-changes");
+          const { wtPath } = yield* fx.addWorktree(
+            "r94c-agents-in-tree",
+            ThreadId.make("thread-r94c-agents-in-tree"),
+          );
+          const realSlot = fx.path.join(wtPath, ".agents-real", "skills", swapName);
+          yield* fx.fs.makeDirectory(realSlot, { recursive: true });
+          yield* fx.fs.writeFileString(fx.path.join(realSlot, "SKILL.md"), "# R-94c swap bytes\n");
+          NodeFS.symlinkSync(".agents-real", fx.path.join(wtPath, ".agents"));
+
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            const kept = yield* cleanup.runNow;
+            expect(kept.counts.removed).toBe(0);
+            expect(kept.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "kept",
+              reason: "Leftover Skills operation files remain in this checkout",
+            });
+            expect(NodeFS.readFileSync(fx.path.join(realSlot, "SKILL.md"), "utf8")).toContain(
+              "# R-94c swap bytes",
+            );
+
+            NodeFS.rmSync(realSlot, { recursive: true, force: true });
+            const removed = yield* cleanup.runNow;
+            expect(removed.counts.removed).toBe(1);
+            expect(removed.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(NodeFS.existsSync(wtPath)).toBe(false);
+          }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+        }
+
+        // 2. .agents/skills -> ../shared-skills AND .claude/skills -> ../shared-skills (two names
+        //    reaching the same in-tree target): observed ONCE, keeps with slot, removes when clean.
+        {
+          const fx = yield* createSkillsMaintenanceFixture();
+          fx.setPolicy("tracked-changes");
+          const { wtPath } = yield* fx.addWorktree(
+            "r94c-skills-in-tree-dedup",
+            ThreadId.make("thread-r94c-skills-in-tree-dedup"),
+          );
+          const sharedSkills = fx.path.join(wtPath, "shared-skills");
+          const sharedSlot = fx.path.join(sharedSkills, swapName);
+          yield* fx.fs.makeDirectory(sharedSlot, { recursive: true });
+          yield* fx.fs.writeFileString(fx.path.join(sharedSlot, "SKILL.md"), "# R-94c shared\n");
+          yield* fx.fs.makeDirectory(fx.path.join(wtPath, ".agents"), { recursive: true });
+          yield* fx.fs.makeDirectory(fx.path.join(wtPath, ".claude"), { recursive: true });
+          NodeFS.symlinkSync("../shared-skills", fx.path.join(wtPath, ".agents", "skills"));
+          NodeFS.symlinkSync("../shared-skills", fx.path.join(wtPath, ".claude", "skills"));
+          const canonicalShared = NodeFS.realpathSync(sharedSkills);
+
+          let observingSlots = false;
+          let sharedReadsDuringObservation = 0;
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            const kept = yield* cleanup.runNow;
+            observingSlots = false;
+            expect(kept.counts.removed).toBe(0);
+            expect(kept.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "kept",
+              reason: "Leftover Skills operation files remain in this checkout",
+            });
+            expect(sharedReadsDuringObservation).toBe(1);
+
+            NodeFS.rmSync(sharedSlot, { recursive: true, force: true });
+            sharedReadsDuringObservation = 0;
+            const removed = yield* cleanup.runNow;
+            observingSlots = false;
+            expect(removed.counts.removed).toBe(1);
+            expect(removed.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(sharedReadsDuringObservation).toBe(1);
+            expect(NodeFS.existsSync(wtPath)).toBe(false);
+          }).pipe(
+            Effect.provide(
+              fx.buildRuntimeLayer({
+                wrapJournal: (base) => ({
+                  ...base,
+                  findActiveClaimForRoots: (input) =>
+                    base.findActiveClaimForRoots(input).pipe(
+                      Effect.tap(() =>
+                        Effect.sync(() => {
+                          observingSlots = true;
+                        }),
+                      ),
+                    ),
+                }),
+                wrapFs: (baseFs) => ({
+                  ...baseFs,
+                  readDirectory: (directory, options) => {
+                    if (observingSlots && directory === canonicalShared) {
+                      sharedReadsDuringObservation += 1;
+                    }
+                    return baseFs.readDirectory(directory, options);
+                  },
+                }),
+              }),
+            ),
+          );
+        }
+
+        // 3. Targets outside the candidate tree (.agents and .agents/skills): skipped, checkout
+        //    removed, outside directories and their files left completely untouched.
+        for (const variant of ["agents-outside", "skills-outside"] as const) {
+          const fx = yield* createSkillsMaintenanceFixture();
+          fx.setPolicy("tracked-changes");
+          const { wtPath } = yield* fx.addWorktree(
+            `r94c-${variant}`,
+            ThreadId.make(`thread-r94c-${variant}`),
+          );
+          const outsideRoot = fx.path.join(fx.root, `outside-${variant}`);
+          const outsideSlot =
+            variant === "agents-outside"
+              ? fx.path.join(outsideRoot, "skills", swapName)
+              : fx.path.join(outsideRoot, swapName);
+          yield* fx.fs.makeDirectory(outsideSlot, { recursive: true });
+          yield* fx.fs.writeFileString(fx.path.join(outsideSlot, "SKILL.md"), "# outside bytes\n");
+          if (variant === "agents-outside") {
+            NodeFS.symlinkSync(outsideRoot, fx.path.join(wtPath, ".agents"));
+          } else {
+            yield* fx.fs.makeDirectory(fx.path.join(wtPath, ".agents"), { recursive: true });
+            NodeFS.symlinkSync(outsideRoot, fx.path.join(wtPath, ".agents", "skills"));
+          }
+
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            const removed = yield* cleanup.runNow;
+            expect(removed.counts.removed).toBe(1);
+            expect(removed.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(NodeFS.existsSync(wtPath)).toBe(false);
+            expect(NodeFS.readFileSync(fx.path.join(outsideSlot, "SKILL.md"), "utf8")).toContain(
+              "# outside bytes",
+            );
+          }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+        }
+
+        // 4. Unresolvable symlinks (dangling and loop) fail closed as unobservable.
+        for (const brokenKind of ["dangling", "loop"] as const) {
+          const fx = yield* createSkillsMaintenanceFixture();
+          fx.setPolicy("tracked-changes");
+          const { wtPath } = yield* fx.addWorktree(
+            `r94c-${brokenKind}`,
+            ThreadId.make(`thread-r94c-${brokenKind}`),
+          );
+          if (brokenKind === "dangling") {
+            NodeFS.symlinkSync("does-not-exist", fx.path.join(wtPath, ".agents"));
+          } else {
+            NodeFS.symlinkSync(".agents-b", fx.path.join(wtPath, ".agents"));
+            NodeFS.symlinkSync(".agents", fx.path.join(wtPath, ".agents-b"));
+          }
+
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            const kept = yield* cleanup.runNow;
+            expect(kept.counts.removed).toBe(0);
+            expect(kept.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "kept",
+              reason: "Skills safety state could not be verified",
+            });
+          }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+        }
+
+        // 5. Regular files at .agents or .agents/skills stay skip and remove cleanly.
+        for (const fileVariant of ["agents-file", "skills-file"] as const) {
+          const fx = yield* createSkillsMaintenanceFixture();
+          fx.setPolicy("tracked-changes");
+          const { wtPath } = yield* fx.addWorktree(
+            `r94c-${fileVariant}`,
+            ThreadId.make(`thread-r94c-${fileVariant}`),
+          );
+          if (fileVariant === "agents-file") {
+            yield* fx.fs.writeFileString(fx.path.join(wtPath, ".agents"), "not a directory\n");
+          } else {
+            yield* fx.fs.makeDirectory(fx.path.join(wtPath, ".agents"), { recursive: true });
+            yield* fx.fs.writeFileString(
+              fx.path.join(wtPath, ".agents", "skills"),
+              "not a directory\n",
+            );
+          }
+
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            const removed = yield* cleanup.runNow;
+            expect(removed.counts.removed).toBe(1);
+            expect(removed.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(NodeFS.existsSync(wtPath)).toBe(false);
+          }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+        }
+
+        // 6. Checkout with Setup's own .claude/skills -> ../.agents/skills alias and no slot is
+        //    observed once and removed cleanly.
+        {
+          const fx = yield* createSkillsMaintenanceFixture();
+          fx.setPolicy("tracked-changes");
+          const { wtPath } = yield* fx.addWorktree(
+            "r94c-setup-alias",
+            ThreadId.make("thread-r94c-setup-alias"),
+          );
+          const agentsSkills = fx.path.join(wtPath, ".agents", "skills");
+          yield* fx.fs.makeDirectory(agentsSkills, { recursive: true });
+          yield* fx.fs.makeDirectory(fx.path.join(wtPath, ".claude"), { recursive: true });
+          NodeFS.symlinkSync("../.agents/skills", fx.path.join(wtPath, ".claude", "skills"));
+          const canonicalAgentsSkills = NodeFS.realpathSync(agentsSkills);
+
+          let observingSlots = false;
+          let serverReadsDuringObservation = 0;
+          let workerListCalls = 0;
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            const removed = yield* cleanup.runNow;
+            observingSlots = false;
+            expect(removed.counts.removed).toBe(1);
+            expect(removed.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(NodeFS.existsSync(wtPath)).toBe(false);
+            // On supported hosts, worker listLeftovers already observes .agents/skills once;
+            // .claude/skills deduplicates onto it with 0 duplicate server reads.
+            const hostPlatform = yield* HostProcess.Platform;
+            const hostArch = yield* HostProcess.Architecture;
+            if (isSupportedWorkerHost(hostPlatform, hostArch)) {
+              expect(workerListCalls).toBe(1);
+              expect(serverReadsDuringObservation).toBe(0);
+            } else {
+              expect(serverReadsDuringObservation).toBe(1);
+            }
+          }).pipe(
+            Effect.provide(
+              fx.buildRuntimeLayer({
+                wrapJournal: (base) => ({
+                  ...base,
+                  findActiveClaimForRoots: (input) =>
+                    base.findActiveClaimForRoots(input).pipe(
+                      Effect.tap(() =>
+                        Effect.sync(() => {
+                          observingSlots = true;
+                        }),
+                      ),
+                    ),
+                }),
+                wrapWorker: (base) => ({
+                  ...base,
+                  dispatch: (job) => {
+                    if (job.op === "listLeftovers") workerListCalls += 1;
+                    return base.dispatch(job);
+                  },
+                }),
+                wrapFs: (baseFs) => ({
+                  ...baseFs,
+                  readDirectory: (directory, options) => {
+                    if (observingSlots && directory === canonicalAgentsSkills) {
+                      serverReadsDuringObservation += 1;
+                    }
+                    return baseFs.readDirectory(directory, options);
+                  },
+                }),
+              }),
+            ),
+          );
+        }
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
 });

@@ -1195,16 +1195,20 @@ const make = Effect.gen(function* () {
       : "none";
   });
 
-  const observeOptionalParentDir = Effect.fnUntraced(function* (
-    dirPath: string,
-    boundaryDev: bigint,
+  const resolveOptionalParentDir = Effect.fnUntraced(function* (
+    entryPath: string,
+    boundary: MaintenanceDirectoryProof,
   ): Effect.fn.Return<
-    | { readonly kind: "directory"; readonly proof: MaintenanceDirectoryProof }
+    | {
+        readonly kind: "directory";
+        readonly proof: MaintenanceDirectoryProof;
+        readonly traversedSymlink: boolean;
+      }
     | { readonly kind: "skip" }
     | { readonly kind: "unobservable" },
     never
   > {
-    const exit = yield* Effect.exit(fs.lstat(dirPath));
+    const exit = yield* Effect.exit(fs.lstat(entryPath));
     if (Exit.isFailure(exit)) {
       if (Cause.hasInterruptsOnly(exit.cause)) {
         return yield* Effect.failCause(exit.cause as Cause.Cause<never>);
@@ -1216,49 +1220,151 @@ const make = Effect.gen(function* () {
       return { kind: "unobservable" };
     }
     const info = exit.value;
-    if (info.type !== "Directory") {
-      // Skills writers reject non-directory or symlinked .agents / .agents/skills, so no swap slot can live here.
+    if (info.type === "File") {
       return { kind: "skip" };
     }
-    if (info.dev !== boundaryDev || Option.isNone(info.ino)) {
-      return { kind: "unobservable" };
+    if (info.type === "Directory") {
+      if (info.dev !== boundary.identity.dev || Option.isNone(info.ino)) {
+        return { kind: "unobservable" };
+      }
+      return {
+        kind: "directory",
+        proof: { path: entryPath, identity: { dev: info.dev, ino: info.ino.value } },
+        traversedSymlink: false,
+      };
     }
-    return {
-      kind: "directory",
-      proof: { path: dirPath, identity: { dev: info.dev, ino: info.ino.value } },
-    };
+    if (info.type === "SymbolicLink") {
+      const resolvedExit = yield* Effect.exit(
+        resolvePathBounded(entryPath).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        ),
+      );
+      if (Exit.isFailure(resolvedExit)) {
+        if (Cause.hasInterruptsOnly(resolvedExit.cause)) {
+          return yield* Effect.failCause(resolvedExit.cause);
+        }
+        return { kind: "unobservable" };
+      }
+      const resolved = resolvedExit.value;
+      if (resolved.status !== "found") {
+        return { kind: "unobservable" };
+      }
+      const inTree =
+        pathKey(resolved.canonicalPath) === pathKey(boundary.path) ||
+        inside(boundary.path, resolved.canonicalPath);
+      if (!inTree) {
+        // Removing the checkout removes only the link, not a target outside the candidate tree.
+        return { kind: "skip" };
+      }
+      if (resolved.info.type === "File") {
+        return { kind: "skip" };
+      }
+      if (
+        resolved.info.type !== "Directory" ||
+        resolved.info.dev !== boundary.identity.dev ||
+        Option.isNone(resolved.info.ino)
+      ) {
+        return { kind: "unobservable" };
+      }
+      return {
+        kind: "directory",
+        proof: {
+          path: resolved.canonicalPath,
+          identity: { dev: resolved.info.dev, ino: resolved.info.ino.value },
+        },
+        traversedSymlink: true,
+      };
+    }
+    return { kind: "unobservable" };
   });
 
   const observeMaintenanceSlots = Effect.fnUntraced(function* (
     boundary: MaintenanceDirectoryProof,
   ): Effect.fn.Return<SkillsMaintenanceSlotState, never> {
-    const agents = yield* observeOptionalParentDir(
-      path.join(boundary.path, ".agents"),
-      boundary.identity.dev,
-    );
-    if (agents.kind === "unobservable") return "unobservable";
-    let parents: readonly [MaintenanceDirectoryProof | null, MaintenanceDirectoryProof | null];
-    if (agents.kind === "skip") {
-      parents = [null, null];
-    } else {
-      const skills = yield* observeOptionalParentDir(
-        path.join(agents.proof.path, "skills"),
-        boundary.identity.dev,
+    const dirIdentityKey = (proof: MaintenanceDirectoryProof) =>
+      `${proof.identity.dev.toString()}:${proof.identity.ino.toString()}`;
+
+    const resolveSkillsChain = Effect.fnUntraced(function* (
+      parentName: ".agents" | ".claude",
+    ): Effect.fn.Return<
+      | {
+          readonly kind: "ok";
+          readonly parent: MaintenanceDirectoryProof | null;
+          readonly skills: MaintenanceDirectoryProof | null;
+          readonly traversedSymlink: boolean;
+        }
+      | { readonly kind: "unobservable" },
+      never
+    > {
+      const parent = yield* resolveOptionalParentDir(
+        path.join(boundary.path, parentName),
+        boundary,
       );
-      if (skills.kind === "unobservable") return "unobservable";
-      parents = skills.kind === "directory" ? [agents.proof, skills.proof] : [agents.proof, null];
-    }
+      if (parent.kind === "unobservable") return { kind: "unobservable" };
+      if (parent.kind === "skip") {
+        return { kind: "ok", parent: null, skills: null, traversedSymlink: false };
+      }
+      const skills = yield* resolveOptionalParentDir(
+        path.join(parent.proof.path, "skills"),
+        boundary,
+      );
+      if (skills.kind === "unobservable") return { kind: "unobservable" };
+      return {
+        kind: "ok",
+        parent: parent.proof,
+        skills: skills.kind === "directory" ? skills.proof : null,
+        traversedSymlink:
+          parent.traversedSymlink || (skills.kind === "directory" && skills.traversedSymlink),
+      };
+    });
+
+    const agentsChain = yield* resolveSkillsChain(".agents");
+    if (agentsChain.kind === "unobservable") return "unobservable";
+    const claudeChain = yield* resolveSkillsChain(".claude");
+    if (claudeChain.kind === "unobservable") return "unobservable";
+
+    const observedSwapIds = new Set<string>();
+    const extraSwapDirs: MaintenanceDirectoryProof[] = [];
+    const registerSwapDir = (dir: MaintenanceDirectoryProof | null) => {
+      if (dir === null) return;
+      const key = dirIdentityKey(dir);
+      if (observedSwapIds.has(key)) return;
+      observedSwapIds.add(key);
+      extraSwapDirs.push(dir);
+    };
+
     if (!isSupportedWorkerHost(hostPlatform, hostArchitecture)) {
       const rootState = yield* observeDirectorySlotsNoFollow(boundary, "root");
       if (rootState !== "none") return rootState;
-      const skillsParent = parents[1];
-      if (skillsParent === null) return "none";
-      return yield* observeDirectorySlotsNoFollow(skillsParent, "swap");
+      registerSwapDir(agentsChain.skills);
+      registerSwapDir(claudeChain.skills);
+      for (const dir of extraSwapDirs) {
+        const swapState = yield* observeDirectorySlotsNoFollow(dir, "swap");
+        if (swapState !== "none") return swapState;
+      }
+      return "none";
     }
+
+    let nativeParents: readonly [
+      MaintenanceDirectoryProof | null,
+      MaintenanceDirectoryProof | null,
+    ];
+    if (!agentsChain.traversedSymlink) {
+      nativeParents = [agentsChain.parent, agentsChain.skills];
+      if (agentsChain.skills !== null) {
+        observedSwapIds.add(dirIdentityKey(agentsChain.skills));
+      }
+    } else {
+      nativeParents = [null, null];
+      registerSwapDir(agentsChain.skills);
+    }
+    registerSwapDir(claudeChain.skills);
+
     const exit = yield* Effect.exit(
       skillWorker.dispatch({
         op: "listLeftovers",
-        proof: { boundary, parents },
+        proof: { boundary, parents: nativeParents },
       }),
     );
     if (Exit.isFailure(exit)) {
@@ -1270,7 +1376,14 @@ const make = Effect.gen(function* () {
     if (!Array.isArray(exit.value)) {
       return "unobservable";
     }
-    return exit.value.length > 0 ? "present" : "none";
+    if (exit.value.length > 0) {
+      return "present";
+    }
+    for (const dir of extraSwapDirs) {
+      const swapState = yield* observeDirectorySlotsNoFollow(dir, "swap");
+      if (swapState !== "none") return swapState;
+    }
+    return "none";
   });
 
   const evaluateSkillsKeepForCheckout = Effect.fn("StorageCleanup.evaluateSkillsKeepForCheckout")(
