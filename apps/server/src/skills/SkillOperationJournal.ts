@@ -390,6 +390,35 @@ const validImages = (preimage: string, postimage: string) =>
   [preimage, postimage].every((s) => s.length > 0 && Buffer.byteLength(s) <= imageBytesLimit);
 const validRootKey = (v: unknown): v is string =>
   typeof v === "string" && /^[!-~]+$/u.test(v) && Buffer.byteLength(v) <= claimKeyBytesLimit;
+const validCheckoutPath = (v: unknown): v is string =>
+  typeof v === "string" &&
+  v.length > 0 &&
+  v.length <= 4096 &&
+  !v.includes("\0") &&
+  (v.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(v));
+function normalizeCheckoutPrefix(
+  checkoutPath: string,
+  windows: boolean,
+): { readonly exactRoot: string; readonly childPrefix: string } {
+  if (windows) {
+    let normalized = checkoutPath.replace(/\\/gu, "/").toLowerCase();
+    while (normalized.length > 1 && normalized.endsWith("/") && !/^[a-z]:\/$/u.test(normalized)) {
+      normalized = normalized.slice(0, -1);
+    }
+    return {
+      exactRoot: normalized,
+      childPrefix: normalized.endsWith("/") ? normalized : `${normalized}/`,
+    };
+  }
+  let normalized = checkoutPath;
+  while (normalized.length > 1 && normalized.endsWith("/")) {
+    normalized = normalized.slice(0, -1);
+  }
+  return {
+    exactRoot: normalized,
+    childPrefix: normalized === "/" ? "/" : `${normalized}/`,
+  };
+}
 const validLeafKey = (v: unknown): v is string | null =>
   v === null ||
   (typeof v === "string" &&
@@ -2548,9 +2577,11 @@ const make = Effect.gen(function* () {
     function* ({
       logicalRootKeys,
       physicalRootKeys,
+      canonicalCheckoutPath,
     }: {
       readonly logicalRootKeys: ReadonlyArray<string>;
       readonly physicalRootKeys: ReadonlyArray<string>;
+      readonly canonicalCheckoutPath?: string | null;
     }): Effect.fn.Return<ActiveRootClaimMatch | null, Failure> {
       if (
         !Array.isArray(logicalRootKeys) ||
@@ -2558,47 +2589,75 @@ const make = Effect.gen(function* () {
         logicalRootKeys.length > claimLimit ||
         physicalRootKeys.length > claimLimit ||
         !logicalRootKeys.every(validRootKey) ||
-        !physicalRootKeys.every(validRootKey)
+        !physicalRootKeys.every(validRootKey) ||
+        (canonicalCheckoutPath !== undefined &&
+          canonicalCheckoutPath !== null &&
+          !validCheckoutPath(canonicalCheckoutPath))
       ) {
         return yield* refuse("invalid-plan");
       }
       const logical = [...new Set(logicalRootKeys)];
       const physical = [...new Set(physicalRootKeys)];
-      if (logical.length === 0 && physical.length === 0) {
+      const checkoutPath =
+        canonicalCheckoutPath !== undefined && canonicalCheckoutPath !== null
+          ? canonicalCheckoutPath
+          : null;
+      if (logical.length === 0 && physical.length === 0 && checkoutPath === null) {
         return yield* refuse("invalid-plan");
       }
-      const query =
-        logical.length > 0 && physical.length > 0
-          ? sql<ActiveRootClaimMatch>`
-              SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
-              FROM (
-                SELECT op_id FROM skill_operation_claims WHERE ${sql.in("logical_root_key", logical)}
-                UNION
-                SELECT op_id FROM skill_operation_claims WHERE ${sql.in("physical_root_key", physical)}
-              ) c
-              LEFT JOIN skill_operations op ON op.op_id = c.op_id
-              ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
-              LIMIT 1
-            `
-          : logical.length > 0
-            ? sql<ActiveRootClaimMatch>`
-                SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
-                FROM (
-                  SELECT DISTINCT op_id FROM skill_operation_claims WHERE ${sql.in("logical_root_key", logical)}
-                ) c
-                LEFT JOIN skill_operations op ON op.op_id = c.op_id
-                ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
-                LIMIT 1
-              `
-            : sql<ActiveRootClaimMatch>`
-                SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
-                FROM (
-                  SELECT DISTINCT op_id FROM skill_operation_claims WHERE ${sql.in("physical_root_key", physical)}
-                ) c
-                LEFT JOIN skill_operations op ON op.op_id = c.op_id
-                ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
-                LIMIT 1
-              `;
+      const windows = yield* HostProcess.isWindows;
+      const branches = [];
+      if (logical.length > 0) {
+        branches.push(
+          sql`SELECT op_id FROM skill_operation_claims WHERE ${sql.in("logical_root_key", logical)}`,
+        );
+      }
+      if (physical.length > 0) {
+        branches.push(
+          sql`SELECT op_id FROM skill_operation_claims WHERE ${sql.in("physical_root_key", physical)}`,
+        );
+      }
+      if (checkoutPath !== null) {
+        const { exactRoot, childPrefix } = normalizeCheckoutPrefix(checkoutPath, windows);
+        const recordedPath = sql`COALESCE(
+          json_extract(op.plan_json, '$.plan.witness.boundaryPath'),
+          json_extract(op.plan_json, '$.witness.boundaryPath'),
+          CASE WHEN op.operation_kind = 'setup' THEN p.workspace_root END
+        )`;
+        const normalizedRecordedPath = windows
+          ? sql`CASE
+              WHEN lower(replace(${recordedPath}, '\\', '/')) GLOB '[a-z]:/'
+                THEN lower(replace(${recordedPath}, '\\', '/'))
+              ELSE rtrim(lower(replace(${recordedPath}, '\\', '/')), '/')
+            END`
+          : sql`CASE
+              WHEN ${recordedPath} = '/' THEN '/'
+              ELSE rtrim(${recordedPath}, '/')
+            END`;
+        branches.push(sql`
+          SELECT sc.op_id
+          FROM (SELECT DISTINCT op_id FROM skill_operation_claims) sc
+          CROSS JOIN skill_operations op ON op.op_id = sc.op_id
+          LEFT JOIN projection_projects p ON p.project_id = op.project_id
+          WHERE op.status IN ('pending', 'repair-required')
+            AND typeof(${recordedPath}) = 'text'
+            AND (
+              ${normalizedRecordedPath} = ${exactRoot}
+              OR substr(${normalizedRecordedPath}, 1, ${childPrefix.length}) = ${childPrefix}
+            )
+        `);
+      }
+      const candidateIds =
+        branches.length === 1
+          ? sql`SELECT DISTINCT op_id FROM (${branches[0]!})`
+          : branches.reduce((acc, next) => sql`${acc} UNION ${next}`);
+      const query = sql<ActiveRootClaimMatch>`
+        SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
+        FROM (${candidateIds}) c
+        LEFT JOIN skill_operations op ON op.op_id = c.op_id
+        ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
+        LIMIT 1
+      `;
       const [row] = yield* NodeSqlite.readOnly(query);
       return row ?? null;
     },

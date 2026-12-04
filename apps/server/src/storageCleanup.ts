@@ -1283,10 +1283,19 @@ const make = Effect.gen(function* () {
         boundaryIdentity: boundary?.identity ?? null,
       });
       let claimsState: SkillsMaintenanceClaimState;
-      if (rootKeys.logicalRootKeys.length === 0 && rootKeys.physicalRootKeys.length === 0) {
+      if (
+        rootKeys.logicalRootKeys.length === 0 &&
+        rootKeys.physicalRootKeys.length === 0 &&
+        canonicalCheckoutPath === null
+      ) {
         claimsState = "unobservable";
       } else {
-        const claimsExit = yield* Effect.exit(skillJournal.findActiveClaimForRoots(rootKeys));
+        const claimsExit = yield* Effect.exit(
+          skillJournal.findActiveClaimForRoots({
+            ...rootKeys,
+            ...(canonicalCheckoutPath !== null ? { canonicalCheckoutPath } : {}),
+          }),
+        );
         if (Exit.isFailure(claimsExit)) {
           if (Cause.hasInterruptsOnly(claimsExit.cause)) {
             return yield* Effect.failCause(claimsExit.cause as Cause.Cause<never>);
@@ -1812,8 +1821,9 @@ const make = Effect.gen(function* () {
               const checkoutBytes = new Map<string, number | null>();
               const permitResult = yield* skillExecutor.withMaintenancePermit(
                 Effect.gen(function* () {
-                  // Protect non-Git task-folder paths (removeLinks) and already-gone checkouts
-                  // (pruneWorktrees / store.remove) that TaskFolders.remove does not pass to inspect.
+                  // Protect non-Git task-folder paths (removeLinks), distinct outer task-folder
+                  // roots, and already-gone checkouts (pruneWorktrees / store.remove) that
+                  // TaskFolders.remove does not pass to inspect.
                   const extraPaths: string[] = [];
                   if (!taskFolder.projectIsWorktree) {
                     extraPaths.push(taskFolder.projectPath);
@@ -1822,6 +1832,12 @@ const make = Effect.gen(function* () {
                     ...taskFolder.repositories.map((repository) => repository.worktreePath),
                     ...(taskFolder.projectIsWorktree ? [taskFolder.projectPath] : []),
                   ];
+                  if (
+                    taskFolder.root !== taskFolder.projectPath &&
+                    !gitCheckouts.includes(taskFolder.root)
+                  ) {
+                    extraPaths.push(taskFolder.root);
+                  }
                   for (const checkoutPath of gitCheckouts) {
                     const present = yield* fs
                       .exists(checkoutPath)

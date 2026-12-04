@@ -6176,4 +6176,337 @@ await runSkillMutationWorker({
         }).pipe(Effect.provide(fx.buildRuntimeLayer()));
       }).pipe(Effect.provide(skillsTestBaseLayer)),
   );
+
+  it.live(
+    "keeps an outer worktree and custom-layout task folder when a nested deleted-registration project holds a repair-required Copy claim, and removes after acknowledge and manual slot clearance (R-94a)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) return;
+
+        // Part A: Single worktree containing a nested registered project whose registration is deleted.
+        const fx = yield* createSkillsMaintenanceFixture();
+        fx.setPolicy("tracked-changes");
+        const { wtPath: outer, threadShell: outerThread } = yield* fx.addWorktree(
+          "r94a-outer",
+          ThreadId.make("thread-r94a-outer"),
+        );
+        fx.setThreads([outerThread]);
+        const nestedId = ProjectId.make("project-r94a-nested");
+        const nested = fx.path.join(outer, "registered-child");
+        yield* fx.fs.makeDirectory(fx.path.join(nested, ".agents", "skills"), { recursive: true });
+        const projectTemplate = fx.projects.get(SKILLS_PROJECT_ID)!;
+        fx.projects.set(nestedId, {
+          ...projectTemplate,
+          projectId: nestedId,
+          workspaceRoot: nested,
+        });
+
+        let failDiscard = false;
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          const journal = yield* SkillJournal.SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO projection_projects (
+              project_id, title, workspace_root, scripts_json, created_at, updated_at
+            ) VALUES (
+              ${nestedId}, 'Nested Child Project', ${nested}, '[]', ${SKILLS_AT}, ${SKILLS_AT}
+            )
+          `;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const ref = yield* fx.importSkillPackage({
+            packageId: "pkg-r94a-nested",
+            componentId: "r94a-nested",
+            skillMd: "---\nname: r94a-nested\ndescription: nested\n---\n# R-94a retained bytes\n",
+          });
+          const authority = { session: SKILLS_SESSION, environmentId: SKILLS_ENV_ID };
+          const preview = yield* placements.previewCopyInstall({
+            ...authority,
+            destination: { kind: "registered", projectId: nestedId },
+            leaf: "r94a-nested",
+            ref,
+          });
+          expect(preview).toMatchObject({ status: "ready" });
+          if (preview.status !== "ready") return;
+          const installed = yield* placements.applyCopyInstall({
+            ...authority,
+            reviewId: preview.reviewId,
+            requestId: SkillOperationRequestId.make("req-r94a-install"),
+          });
+          expect(installed.operation.status).toBe("applied");
+
+          const store = yield* SkillPlacementStore;
+          const placement = Option.getOrThrow(
+            yield* store.findPlacementByLastOperationId(installed.operation.opId),
+          );
+          const remPrev = yield* placements.previewCopyRemove({
+            ...authority,
+            placementId: placement.placement.placementId,
+          });
+          expect(remPrev).toMatchObject({ status: "ready" });
+          if (remPrev.status !== "ready") return;
+
+          failDiscard = true;
+          const failed = yield* placements.applyCopyRemove({
+            ...authority,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r94a-remove"),
+          });
+          failDiscard = false;
+          expect(failed.operation.status).toBe("repair-required");
+
+          const nestedSlot = fx.path.join(nested, `.t3-skill-quarantine-${failed.operation.opId}`);
+          expect(NodeFS.readFileSync(fx.path.join(nestedSlot, "SKILL.md"), "utf8")).toContain(
+            "# R-94a retained bytes",
+          );
+
+          // While nested project is registered, live containment check keeps outer.
+          const whileRegistered = yield* cleanup.runNow;
+          expect(whileRegistered.entries.find((e) => e.path === outer)).toMatchObject({
+            outcome: "kept",
+            reason: "Contains a project checkout",
+          });
+
+          // Soft-delete the nested project registration: live containment check no longer fires,
+          // so the Skills gate MUST keep outer for the nested repair-required Copy claim!
+          fx.projects.set(nestedId, {
+            ...projectTemplate,
+            projectId: nestedId,
+            workspaceRoot: nested,
+            deletedAt: SKILLS_AT,
+          });
+          yield* sql`UPDATE projection_projects SET deleted_at = ${SKILLS_AT} WHERE project_id = ${nestedId}`;
+
+          const afterDelete = yield* cleanup.runNow;
+          expect(afterDelete.counts.removed).toBe(0);
+          expect(afterDelete.entries.find((e) => e.path === outer)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation requires repair in this checkout",
+          });
+          expect(NodeFS.readFileSync(fx.path.join(nestedSlot, "SKILL.md"), "utf8")).toContain(
+            "# R-94a retained bytes",
+          );
+
+          // Explicit R-90 acknowledge + manual slot clearance -> next pass removes outer cleanly.
+          const ackPrev = yield* placements.previewCopyRepair({
+            ...authority,
+            opId: failed.operation.opId,
+            disposition: "acknowledge",
+          });
+          expect(ackPrev.status).toBe("ready");
+          if (ackPrev.status !== "ready") return;
+          expect(ackPrev.finishDisposition).toBe("checkout-unregistered");
+          const ackApplied = yield* placements.applyCopyRepair({
+            ...authority,
+            reviewId: ackPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r94a-ack"),
+          });
+          expect(ackApplied.operation.status).toBe("applied");
+          expect(
+            (yield* journal.findById(failed.operation.opId, { includePaths: false }))?.status,
+          ).toBe("retired");
+
+          NodeFS.rmSync(nestedSlot, { recursive: true, force: true });
+          const afterAckAndClear = yield* cleanup.runNow;
+          expect(afterAckAndClear.counts.removed).toBe(1);
+          expect(afterAckAndClear.entries.find((e) => e.path === outer)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(NodeFS.existsSync(outer)).toBe(false);
+        }).pipe(
+          Effect.provide(
+            fx.buildRuntimeLayer({
+              wrapWorker: (base) => ({
+                ...base,
+                dispatch: (job) =>
+                  failDiscard && job.op === "discard"
+                    ? Effect.fail(
+                        new SkillWorker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                      )
+                    : base.dispatch(job),
+              }),
+            }),
+          ),
+        );
+
+        // Part B: Non-Git / custom-layout task folder with a nested deleted-registration repair claim.
+        const fxLayout = yield* createSkillsMaintenanceFixture();
+        fxLayout.setPolicy("tracked-changes");
+        const plainWorkspace = fxLayout.path.join(fxLayout.root, "custom-layout-project");
+        const trackedSub = fxLayout.path.join(plainWorkspace, "sub");
+        yield* fxLayout.fs.makeDirectory(trackedSub, { recursive: true });
+        yield* fxLayout.runGit(trackedSub, ["init", "-b", "main"]);
+        yield* fxLayout.runGit(trackedSub, ["config", "user.email", "cleanup@example.test"]);
+        yield* fxLayout.runGit(trackedSub, ["config", "user.name", "Cleanup test"]);
+        yield* fxLayout.fs.writeFileString(fxLayout.path.join(trackedSub, "tracked.txt"), "sub\n");
+        yield* fxLayout.runGit(trackedSub, ["add", "."]);
+        yield* fxLayout.runGit(trackedSub, ["commit", "-m", "initial"]);
+        const teardownMarker = fxLayout.path.join(plainWorkspace, "layout-teardown-ran");
+        yield* fxLayout.fs.writeFileString(
+          fxLayout.path.join(plainWorkspace, "t3.json"),
+          JSON.stringify({
+            worktreeLayout: {
+              create:
+                'mkdir -p "$T3_WORKTREE_PROJECT_PATH" && git -C "$T3_PROJECT_ROOT/sub" worktree add -q -b "$T3_WORKTREE_BRANCH" "$T3_WORKTREE_PROJECT_PATH/sub" main',
+              remove: 'touch "$T3_PROJECT_ROOT/layout-teardown-ran"',
+            },
+          }),
+        );
+        const tfCtx = yield* Layer.build(
+          layerTaskFoldersWithGit({
+            workspaceRoot: plainWorkspace,
+            trackedFolders: [{ name: "sub", path: trackedSub }],
+            thread: null,
+          }).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerConfig.layerTest(fxLayout.repo, fxLayout.path.join(fxLayout.root, "t3")),
+                NodeCrypto.layer,
+              ).pipe(Layer.provideMerge(NodeServices.layer)),
+            ),
+          ),
+        );
+        const tfSvc = Context.get(tfCtx, TaskFolders.TaskFolders);
+        const tfPlan = yield* tfSvc.plan({ projectId: SKILLS_PROJECT_ID });
+        const { taskFolder } = yield* tfSvc.create({
+          plan: tfPlan!,
+          branch: "r94a-custom-layout",
+          projectStart: { refName: "main", baseRefName: "main" },
+          startFromOrigin: false,
+        });
+        expect(taskFolder.projectIsWorktree).toBe(false);
+        const tfProjectPath = taskFolder.projectPath;
+        const tfNested = fxLayout.path.join(tfProjectPath, "nested-child");
+        yield* fxLayout.fs.makeDirectory(fxLayout.path.join(tfNested, ".agents", "skills"), {
+          recursive: true,
+        });
+        const tfNestedId = ProjectId.make("project-r94a-tf-nested");
+        const layoutProjectTemplate = fxLayout.projects.get(SKILLS_PROJECT_ID)!;
+        fxLayout.projects.set(tfNestedId, {
+          ...layoutProjectTemplate,
+          projectId: tfNestedId,
+          workspaceRoot: tfNested,
+        });
+        fxLayout.setThreads([
+          shell({
+            id: ThreadId.make("thread-r94a-custom-layout"),
+            projectId: SKILLS_PROJECT_ID,
+            branch: "r94a-custom-layout",
+            worktreePath: tfProjectPath,
+            settledAt: DateTime.makeUnsafe(Date.parse(SKILLS_AT)),
+          }),
+        ]);
+        fxLayout.setTaskFolders({ find: tfSvc.find, remove: tfSvc.remove });
+
+        let failLayoutDiscard = false;
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const placements = yield* SkillPlacements;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO projection_projects (
+              project_id, title, workspace_root, scripts_json, created_at, updated_at
+            ) VALUES (
+              ${tfNestedId}, 'Nested Layout Project', ${tfNested}, '[]', ${SKILLS_AT}, ${SKILLS_AT}
+            )
+          `;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const ref = yield* fxLayout.importSkillPackage({
+            packageId: "pkg-r94a-layout",
+            componentId: "r94a-layout",
+            skillMd: "---\nname: r94a-layout\ndescription: layout\n---\n# Layout bytes\n",
+          });
+          const authority = { session: SKILLS_SESSION, environmentId: SKILLS_ENV_ID };
+          const preview = yield* placements.previewCopyInstall({
+            ...authority,
+            destination: { kind: "registered", projectId: tfNestedId },
+            leaf: "r94a-layout",
+            ref,
+          });
+          expect(preview).toMatchObject({ status: "ready" });
+          if (preview.status !== "ready") return;
+          const installed = yield* placements.applyCopyInstall({
+            ...authority,
+            reviewId: preview.reviewId,
+            requestId: SkillOperationRequestId.make("req-r94a-layout-install"),
+          });
+          const store = yield* SkillPlacementStore;
+          const placement = Option.getOrThrow(
+            yield* store.findPlacementByLastOperationId(installed.operation.opId),
+          );
+          const remPrev = yield* placements.previewCopyRemove({
+            ...authority,
+            placementId: placement.placement.placementId,
+          });
+          expect(remPrev).toMatchObject({ status: "ready" });
+          if (remPrev.status !== "ready") return;
+          failLayoutDiscard = true;
+          const failed = yield* placements.applyCopyRemove({
+            ...authority,
+            reviewId: remPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r94a-layout-remove"),
+          });
+          failLayoutDiscard = false;
+          expect(failed.operation.status).toBe("repair-required");
+
+          // Delete nested project registration -> custom-layout task folder keeps before layout.remove runs.
+          fxLayout.projects.set(tfNestedId, {
+            ...layoutProjectTemplate,
+            projectId: tfNestedId,
+            workspaceRoot: tfNested,
+            deletedAt: SKILLS_AT,
+          });
+          yield* sql`UPDATE projection_projects SET deleted_at = ${SKILLS_AT} WHERE project_id = ${tfNestedId}`;
+
+          const keptLayout = yield* cleanup.runNow;
+          expect(keptLayout.counts.removed).toBe(0);
+          expect(keptLayout.entries.find((e) => e.path === tfProjectPath)).toMatchObject({
+            outcome: "kept",
+            reason: "A Skills operation requires repair in this checkout",
+          });
+          expect(NodeFS.existsSync(teardownMarker)).toBe(false);
+
+          // Acknowledge + clear nested folder -> next pass runs layout.remove and removes the task folder.
+          const ackPrev = yield* placements.previewCopyRepair({
+            ...authority,
+            opId: failed.operation.opId,
+            disposition: "acknowledge",
+          });
+          expect(ackPrev.status).toBe("ready");
+          if (ackPrev.status !== "ready") return;
+          yield* placements.applyCopyRepair({
+            ...authority,
+            reviewId: ackPrev.reviewId,
+            requestId: SkillOperationRequestId.make("req-r94a-layout-ack"),
+          });
+          NodeFS.rmSync(tfNested, { recursive: true, force: true });
+
+          const removedLayout = yield* cleanup.runNow;
+          expect(removedLayout.counts.removed).toBeGreaterThanOrEqual(1);
+          expect(NodeFS.existsSync(teardownMarker)).toBe(true);
+          expect(NodeFS.existsSync(tfProjectPath)).toBe(false);
+        }).pipe(
+          Effect.provide(
+            fxLayout.buildRuntimeLayer({
+              wrapWorker: (base) => ({
+                ...base,
+                dispatch: (job) =>
+                  failLayoutDiscard && job.op === "discard"
+                    ? Effect.fail(
+                        new SkillWorker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                      )
+                    : base.dispatch(job),
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
 });

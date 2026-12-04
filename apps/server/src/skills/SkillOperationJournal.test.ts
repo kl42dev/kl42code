@@ -5290,3 +5290,192 @@ it.effect(
       );
     }).pipe(Effect.provide(setup)),
 );
+
+it.effect(
+  "findActiveClaimForRoots matches active claims at or below canonicalCheckoutPath without matching sibling prefixes (R-94a)",
+  () =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const outerProjectId = ProjectId.make("project-maint-outer");
+          const nestedProjectId = ProjectId.make("project-maint-nested");
+          const outerPath = "/maint/wt-outer";
+          const nestedPath = "/maint/wt-outer/registered-child";
+          const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
+
+          const nestedOp = yield* journal.reserve(
+            {
+              ...input("maint-nested-copy", "/maint/wt-outer/registered-child/leaf-a"),
+              kind: "remove-copy",
+              plan: {
+                executorVersion: 1,
+                plan: {
+                  copyVersion: 1,
+                  mode: "remove-copy",
+                  witness: { boundaryPath: nestedPath },
+                },
+              },
+              steps: noUndoStep,
+            },
+            admissionOf(
+              [
+                claim(
+                  "logical:v1:neutral:registered:nested",
+                  "physical:v1:neutral:dev:505:ino:606",
+                  "leaf-a",
+                ),
+              ],
+              { projectId: nestedProjectId },
+            ),
+          );
+          yield* journal.finish(nestedOp.operation.opId, "repair-required");
+
+          // Verify SQLite drives the nested path branch from skill_operation_claims (0 rows when idle),
+          // never scanning finished history in skill_operations.
+          const explainRows = yield* sql<{ detail: string }>`
+            EXPLAIN QUERY PLAN
+            SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
+            FROM (
+              SELECT op_id FROM skill_operation_claims WHERE logical_root_key IN (${"logical:v1:neutral:outer"})
+              UNION
+              SELECT op_id FROM skill_operation_claims WHERE physical_root_key IN (${"physical:v1:neutral:dev:1:ino:2"})
+              UNION
+              SELECT sc.op_id
+              FROM (SELECT DISTINCT op_id FROM skill_operation_claims) sc
+              CROSS JOIN skill_operations op ON op.op_id = sc.op_id
+              LEFT JOIN projection_projects p ON p.project_id = op.project_id
+              WHERE op.status IN ('pending', 'repair-required')
+                AND typeof(
+                  COALESCE(
+                    json_extract(op.plan_json, '$.plan.witness.boundaryPath'),
+                    json_extract(op.plan_json, '$.witness.boundaryPath'),
+                    CASE WHEN op.operation_kind = 'setup' THEN p.workspace_root END
+                  )
+                ) = 'text'
+                AND (
+                  COALESCE(
+                    json_extract(op.plan_json, '$.plan.witness.boundaryPath'),
+                    json_extract(op.plan_json, '$.witness.boundaryPath'),
+                    CASE WHEN op.operation_kind = 'setup' THEN p.workspace_root END
+                  ) = ${outerPath}
+                  OR substr(
+                    COALESCE(
+                      json_extract(op.plan_json, '$.plan.witness.boundaryPath'),
+                      json_extract(op.plan_json, '$.witness.boundaryPath'),
+                      CASE WHEN op.operation_kind = 'setup' THEN p.workspace_root END
+                    ),
+                    1,
+                    ${`${outerPath}/`.length}
+                  ) = ${`${outerPath}/`}
+                )
+            ) c
+            LEFT JOIN skill_operations op ON op.op_id = c.op_id
+            ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
+            LIMIT 1
+          `;
+          const planText = explainRows.map((row) => row.detail).join("\n");
+          assert.include(planText, "skill_operation_claims_logical_idx");
+          assert.include(planText, "skill_operation_claims_physical_idx");
+          assert.include(planText, "sqlite_autoindex_skill_operation_claims_1");
+          assert.notInclude(planText, "SCAN op");
+          assert.notInclude(planText, "SCAN skill_operations");
+
+          // Outer root finds the nested repair-required claim by recorded boundaryPath.
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [`logical:v1:neutral:worktree:${outerProjectId}:outer`],
+              physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
+              canonicalCheckoutPath: outerPath,
+            }),
+            { opId: nestedOp.operation.opId, status: "repair-required", repairsOpId: null },
+          );
+
+          // Exact-root match by canonicalCheckoutPath works even when logical/physical keys are empty.
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [],
+              physicalRootKeys: [],
+              canonicalCheckoutPath: nestedPath,
+            }),
+            { opId: nestedOp.operation.opId, status: "repair-required", repairsOpId: null },
+          );
+
+          // Invalid canonicalCheckoutPath is rejected.
+          assert.propertyVal(
+            yield* journal
+              .findActiveClaimForRoots({
+                logicalRootKeys: [],
+                physicalRootKeys: [],
+                canonicalCheckoutPath: "relative/path",
+              })
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-plan",
+          );
+
+          // Sibling prefixes must NOT match.
+          assert.isNull(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: ["logical:v1:neutral:sibling"],
+              physicalRootKeys: ["physical:v1:neutral:dev:3:ino:4"],
+              canonicalCheckoutPath: "/maint/wt-out",
+            }),
+          );
+          assert.isNull(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: ["logical:v1:neutral:sibling-2"],
+              physicalRootKeys: ["physical:v1:neutral:dev:3:ino:5"],
+              canonicalCheckoutPath: "/maint/wt-outer-2",
+            }),
+          );
+
+          // Once retired/finished (claims deleted), outer root no longer matches.
+          yield* journal.retireRepair(nestedOp.operation.opId);
+          assert.isNull(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [`logical:v1:neutral:worktree:${outerProjectId}:outer`],
+              physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
+              canonicalCheckoutPath: outerPath,
+            }),
+          );
+
+          // Pending Setup on a nested registered project (resolved via projection_projects.workspace_root) also matches.
+          yield* sql`
+            INSERT INTO projection_projects (
+              project_id, title, workspace_root, scripts_json, created_at, updated_at
+            ) VALUES (
+              ${nestedProjectId}, 'Nested Setup', ${nestedPath}, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+            )
+          `;
+          const nestedSetup = yield* journal.reserve(
+            {
+              ...input("maint-nested-setup", "/maint/wt-outer/registered-child/setup"),
+              kind: "setup",
+              steps: noUndoStep,
+            },
+            admissionOf(
+              [
+                claim(
+                  "logical:v1:neutral:registered:nested-setup",
+                  "physical:v1:neutral:dev:505:ino:606",
+                  null,
+                ),
+              ],
+              { projectId: nestedProjectId },
+            ),
+          );
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [`logical:v1:neutral:worktree:${outerProjectId}:outer`],
+              physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
+              canonicalCheckoutPath: outerPath,
+            }),
+            { opId: nestedSetup.operation.opId, status: "pending", repairsOpId: null },
+          );
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
