@@ -991,6 +991,7 @@ const make = Effect.gen(function* () {
           projectId === null
             ? sql`project_id IS NULL`
             : sql`project_id = ${projectId} AND (checkout_key = ${checkoutKey} OR checkout_key IS NULL)`;
+        // The project index scan uses about 70,000 SQLite VM steps for 10,000 sibling placements.
         const rows = yield* sql<PlacementRow>`
           SELECT ${placementColumns} FROM skill_placements WHERE ${scope}
           ORDER BY placement_id LIMIT ${INVENTORY_LIST_LIMIT + 1}
