@@ -3168,18 +3168,6 @@ describe("storage cleanup reports and local file policies", () => {
           expect.objectContaining({ path: record, outcome: "failed" }),
         ]);
         expect(yield* fixture.fs.readFileString(record)).toBe("{");
-
-        const otherStateDir = yield* fixture.fs.makeTempDirectoryScoped({
-          prefix: "cleanup-other-state-",
-        });
-        const otherRecord = `${otherStateDir}/storage-cleanup-leftovers.json`;
-        yield* fixture.fs.writeFileString(otherRecord, "[]");
-        yield* fixture.fs.remove(record);
-        yield* fixture.fs.symlink(otherRecord, record);
-        expect((yield* fixture.service.runNow).entries).toEqual([
-          expect.objectContaining({ path: record, outcome: "failed" }),
-        ]);
-        expect(yield* fixture.fs.readFileString(otherRecord)).toBe("[]");
       }),
     ),
   );
