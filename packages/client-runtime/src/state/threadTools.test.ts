@@ -3127,6 +3127,7 @@ describe("threadTools state", () => {
                 } as typeof v2Projection.thread,
               },
             });
+            yield* Queue.offer(threadItems, { kind: "synchronized" });
 
             const ref = { environmentId: ENV_A, threadId: v2ThreadId };
             const sessionGenAtom = environmentSessionGenerationAtom(runtime, ENV_A);
@@ -3594,6 +3595,7 @@ describe("threadTools state", () => {
             } as typeof v2Projection.thread,
           },
         });
+        yield* Queue.offer(threadItems, { kind: "synchronized" });
         yield* AtomRegistry.mount(registry, envThreads.stateAtom(ENV_A, v2ThreadId));
         yield* AtomRegistry.toStream(registry, envDetails.sequenceAtom(ref)).pipe(
           Stream.filter((sequence) => sequence === 10),
@@ -4110,6 +4112,7 @@ describe("threadTools state", () => {
             },
           },
         });
+        yield* Queue.offer(childItems, { kind: "synchronized" });
 
         const childRef = { environmentId: ENV_A, threadId: childId };
         const sessionGenAtom = environmentSessionGenerationAtom(runtime, ENV_A);
@@ -4156,6 +4159,7 @@ describe("threadTools state", () => {
             } as typeof v2Projection.thread,
           },
         });
+        yield* Queue.offer(ownerItems, { kind: "synchronized" });
         const unmountOwner1 = registry.mount(envThreads.stateAtom(ENV_A, ownerId));
         yield* AtomRegistry.toStream(registry, directAtom).pipe(
           Stream.filter((state) => state.status === "ready"),
@@ -4196,6 +4200,7 @@ describe("threadTools state", () => {
             } as typeof v2Projection.thread,
           },
         });
+        yield* Queue.offer(ownerItems, { kind: "synchronized" });
         const unmountOwner2 = registry.mount(envThreads.stateAtom(ENV_A, ownerId));
         yield* AtomRegistry.toStream(registry, directAtom).pipe(
           Stream.filter((state) => state.status === "ready"),

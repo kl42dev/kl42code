@@ -23,6 +23,7 @@ import {
   type DispatchGuardedRemoteComposerStopInput,
   type OrchestrationV2ThreadLaunchInput,
   type OrchestrationV2ThreadProjection,
+  type ProviderInteractionMode,
   type ProjectMutation,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
@@ -34,6 +35,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import { RpcClientError } from "effect/rpc";
@@ -55,6 +57,7 @@ import {
   dispatchGuardedComposerStop,
   interruptThreadTurn,
   isUnsupportedGuardedStop,
+  promoteQueuedRun,
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
@@ -65,6 +68,8 @@ const layerTestRandom = Layer.succeed(
   SecureRandom.SecureRandom,
   SecureRandom.make((size) => new Uint8Array(size)),
 );
+
+class Refused extends Schema.TaggedError<Refused>()("Refused", {}) {}
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -81,6 +86,7 @@ const CONNECTED_STATE: SupervisorConnectionState = {
 
 const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(function* (input: {
   readonly commands: OrchestrationV2Command[];
+  readonly onDispatch?: (command: OrchestrationV2Command) => void;
   readonly projects: ProjectMutation[];
   readonly launches?: OrchestrationV2ThreadLaunchInput[];
   readonly projection?: OrchestrationV2ThreadProjection;
@@ -93,6 +99,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
       Effect.sync(() => {
         input.commands.push(command);
+        input.onDispatch?.(command);
         return { sequence: input.commands.length };
       }),
     [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: (
@@ -166,6 +173,28 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
 });
 
+const loseDispatchReply = Effect.fn("TestEnvironmentCommands.loseDispatchReply")(function* (
+  supervisor: EnvironmentSupervisor.EnvironmentSupervisor["Service"],
+  type: OrchestrationV2Command["type"],
+  duringOutage: () => void,
+) {
+  const replacement = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+  const method = ORCHESTRATION_V2_WS_METHODS.dispatchCommand;
+  const client = {
+    ...replacement.client,
+    [method]: (command: OrchestrationV2Command) =>
+      Effect.gen(function* () {
+        const reply = yield* replacement.client[method](command);
+        if (command.type !== type) return reply;
+        yield* SubscriptionRef.set(supervisor.session, Option.none());
+        duringOutage();
+        yield* SubscriptionRef.set(supervisor.session, Option.some(replacement));
+        return yield* Effect.failCause(Cause.interrupt());
+      }),
+  } as WsRpcProtocolClient;
+  yield* SubscriptionRef.set(supervisor.session, Option.some({ ...replacement, client }));
+});
+
 describe("V2 environment commands", () => {
   it.effect("keeps visit dispatch on its existing unguarded client path", () =>
     Effect.gen(function* () {
@@ -203,6 +232,42 @@ describe("V2 environment commands", () => {
         { type: "queued-run.start", commandId: "send-selected", threadId, runId: "selected" },
         { type: "queue.resume", commandId: "resume-queue", threadId },
       ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("keeps a later queued run held after the first Resume reply is lost", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const resumedRun = { id: "B", status: "held" };
+      const laterRun = { id: "C", status: "queued" };
+      const waiting = [resumedRun];
+      const supervisor = yield* makeSupervisor({
+        commands,
+        projects: [],
+        onDispatch(command) {
+          if (command.type === "queue.resume") {
+            const head = waiting.shift()!;
+            head.status = "starting";
+          }
+        },
+      });
+      yield* loseDispatchReply(supervisor, "queue.resume", () => {
+        expect(resumedRun.status).toBe("starting");
+        waiting.push(laterRun);
+        resumedRun.status = "failed";
+        laterRun.status = "held";
+      });
+      const exit = yield* resumeThreadQueue({
+        commandId: CommandId.make("resume-B"),
+        threadId: v2ThreadId,
+      }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.exit,
+      );
+
+      expect(laterRun).toEqual({ id: "C", status: "held" });
+      expect(commands.map((command) => command.commandId)).toEqual(["resume-B"]);
+      expect(Exit.hasInterrupts(exit)).toBe(true);
     }).pipe(Effect.provide(layerTestRandom)),
   );
 
@@ -521,6 +586,61 @@ describe("V2 environment commands", () => {
           type: "message.dispatch",
           interactionMode: "plan",
         });
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect.each(["thread.interaction-mode.set", "message.dispatch"] as const)(
+    "returns an unconfirmed Plan send on an older host after losing the %s reply",
+    (lostReply) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const receipts = new Set<CommandId>();
+        const runModes: ProviderInteractionMode[] = [];
+        let threadMode: ProviderInteractionMode = "default";
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          advertiseMessageInteractionMode: false,
+          onDispatch(command) {
+            if (receipts.has(command.commandId)) return;
+            receipts.add(command.commandId);
+            if (command.type === "thread.interaction-mode.set")
+              threadMode = command.interactionMode;
+            if (command.type === "message.dispatch") runModes.push(threadMode);
+          },
+        });
+        yield* loseDispatchReply(supervisor, lostReply, () => {
+          expect(threadMode).toBe("plan");
+          // Another client switches the thread to Build while the sender is offline.
+          threadMode = "default";
+        });
+        const exit = yield* startThreadTurn({
+          commandId: CommandId.make("send-plan"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("plan-message"),
+            role: "user",
+            text: "Make a plan",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+        }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.exit,
+        );
+
+        const modeWriteLost = lostReply === "thread.interaction-mode.set";
+        expect({
+          attempts: commands.map((command) => command.commandId),
+          runModes,
+        }).toEqual({
+          attempts: modeWriteLost
+            ? ["send-plan:interaction-mode"]
+            : ["send-plan:interaction-mode", "send-plan"],
+          runModes: modeWriteLost ? [] : ["plan"],
+        });
+        expect(Exit.hasInterrupts(exit)).toBe(true);
       }).pipe(Effect.provide(layerTestRandom)),
   );
 
@@ -937,6 +1057,126 @@ describe("V2 environment commands", () => {
         "command-host-gone-false",
         "command-host-gone-true",
       ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  const turnSends = [
+    {
+      name: "new thread's first message",
+      method: ORCHESTRATION_V2_WS_METHODS.launchThread,
+      send: (commandId: CommandId) =>
+        startThreadTurn({
+          commandId,
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make(commandId),
+            role: "user",
+            text: "hi",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          bootstrap: {
+            createThread: {
+              projectId: ProjectId.make("project-1"),
+              title: "Thread",
+              modelSelection: v2Projection.thread.modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdAt: "2026-06-20T00:00:00.000Z",
+            },
+          },
+        }),
+    },
+    {
+      name: "queued message sent now",
+      method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      send: (commandId: CommandId) =>
+        resumeThreadQueue({ commandId, threadId: v2ThreadId, runId: RunId.make("queued") }),
+    },
+    {
+      name: "queued message steered",
+      method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      send: (commandId: CommandId) =>
+        promoteQueuedRun({
+          commandId,
+          threadId: v2ThreadId,
+          queuedRunId: RunId.make("queued"),
+          targetRunId: RunId.make("running"),
+        }),
+    },
+  ] as const;
+
+  const sendFailingFirstAttempt = Effect.fn("TestEnvironmentCommands.sendFailingFirstAttempt")(
+    function* (turnSend: (typeof turnSends)[number], failure: Effect.Effect<never, Refused>) {
+      const supervisor = yield* makeSupervisor({
+        commands: [],
+        projects: [],
+        launches: [],
+        advertiseMessageInteractionMode: false,
+      });
+      const healthySession = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      const attempts: string[] = [];
+      const firstAttemptFailed = yield* Deferred.make<void>();
+      const healthyMethod = (
+        healthySession.client as unknown as Record<
+          string,
+          (input: unknown) => Effect.Effect<unknown>
+        >
+      )[turnSend.method]!;
+      const failingClient = {
+        ...healthySession.client,
+        [turnSend.method]: (input: { readonly commandId: CommandId }) =>
+          Effect.gen(function* () {
+            attempts.push(input.commandId);
+            if (attempts.length > 1) return yield* healthyMethod(input);
+            yield* SubscriptionRef.set(supervisor.session, Option.none());
+            yield* Deferred.succeed(firstAttemptFailed, undefined);
+            return yield* failure;
+          }),
+      } as unknown as WsRpcProtocolClient;
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        Option.some({ ...healthySession, client: failingClient }),
+      );
+      const sendFiber = yield* turnSend
+        .send(CommandId.make("command-turn-send"))
+        .pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+      yield* Deferred.await(firstAttemptFailed);
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        Option.some({ ...healthySession, client: failingClient }),
+      );
+      return { exit: yield* Fiber.await(sendFiber), attempts };
+    },
+  );
+
+  it.effect.each(turnSends)("resends a $name lost to a session close", (turnSend) =>
+    Effect.gen(function* () {
+      const { exit, attempts } = yield* sendFailingFirstAttempt(
+        turnSend,
+        Effect.failCause(Cause.interrupt()),
+      );
+
+      expect(attempts).toEqual(["command-turn-send", "command-turn-send"]);
+      expect(Exit.isSuccess(exit)).toBe(true);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("doesn't resend a new thread's first message the server refused", () =>
+    Effect.gen(function* () {
+      const { exit, attempts } = yield* sendFailingFirstAttempt(
+        turnSends[0],
+        Effect.fail(new Refused()),
+      );
+
+      expect(attempts).toEqual(["command-turn-send"]);
+      expect(Exit.isFailure(exit)).toBe(true);
     }).pipe(Effect.provide(layerTestRandom)),
   );
 
