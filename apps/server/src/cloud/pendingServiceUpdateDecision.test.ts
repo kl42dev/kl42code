@@ -245,14 +245,16 @@ const probeCurrent = { action: "probe", storeVersion: 2 };
 const beginUpdate = { action: "pending" };
 const park = (reason: string) => ({ action: "park", reason });
 const maintenance = park("secret-store-maintenance");
-const fencePresent = { reason: "service_update_pending" } as const;
-const fenceUnreadable = { reason: "update-fence-unreadable", path: "fence" } as const;
-const fenced = park(fencePresent.reason);
-const unreadable = { ...park(fenceUnreadable.reason), path: fenceUnreadable.path };
+const fencePresent = { kind: "foreign" } as const;
+const fenceUnreadable = { kind: "unreadable", path: "fence" } as const;
+const fenced = park("service_update_pending");
+const unreadable = { ...park("update-fence-unreadable"), path: fenceUnreadable.path };
 const runtimes = [undefined, "ready", "missing", "blocked"] as const;
 
 it.each([
   ["pending", "legacy", undefined, [beginUpdate, beginUpdate, beginUpdate, beginUpdate]],
+  ["pending", "legacy", { kind: "matching" }, [beginUpdate, beginUpdate, beginUpdate, beginUpdate]],
+  ["pending", "legacy", { kind: "own-other-update" }, [fenced, fenced, fenced, fenced]],
   ["pending", "legacy", fencePresent, [fenced, fenced, fenced, fenced]],
   ["pending", "legacy", fenceUnreadable, [unreadable, unreadable, unreadable, unreadable]],
   ["pending", "unproved", undefined, [maintenance, maintenance, maintenance, maintenance]],

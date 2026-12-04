@@ -62,10 +62,9 @@ export interface ActiveServiceStartFacts {
   readonly selection: "matches" | "changed" | "unreadable";
   readonly layout: ServiceUpdateLayout;
   readonly update: "pending" | "settled";
-  readonly fence?: {
-    readonly reason: "service_update_pending" | "update-fence-unreadable";
-    readonly path?: string | undefined;
-  };
+  readonly fence?:
+    | { readonly kind: "absent" | "matching" | "own-other-update" | "foreign" }
+    | { readonly kind: "unreadable"; readonly path?: string | undefined };
   readonly runtime?: RuntimeProof;
   readonly blockage?: string;
 }
@@ -118,12 +117,14 @@ export function decidePendingServiceUpdate(
     if (!facts.serving) return { action: "park", reason: "service-serving-unproved" };
     if (facts.selection === "unreadable") return { action: "park", reason: "selection-unreadable" };
     if (facts.selection === "changed") return { action: "park", reason: "selection-changed" };
-    if (facts.fence !== undefined)
+    if (facts.fence?.kind === "unreadable")
       return {
         action: "park",
-        reason: facts.fence.reason,
+        reason: "update-fence-unreadable",
         ...(facts.fence.path === undefined ? {} : { path: facts.fence.path }),
       };
+    if (facts.fence?.kind === "foreign" || facts.fence?.kind === "own-other-update")
+      return { action: "park", reason: "service_update_pending" };
     if (facts.blockage === "waiting-disk-space") return { action: "wait" };
     if (facts.blockage !== undefined) return { action: "park", reason: facts.blockage };
     if (facts.update === "pending")

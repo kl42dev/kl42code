@@ -1650,7 +1650,23 @@ export class Launcher {
           }
         }
       };
-      assertFenceOwner();
+      const observeFence = (): NonNullable<ActiveServiceStartFacts["fence"]> => {
+        let kind: "absent" | "matching" = "absent";
+        try {
+          for (const directory of serviceDatabaseDirectories(stateDir)) {
+            const record = readServiceUpdateFence(directory);
+            if (record === undefined) continue;
+            if (record.launcherBaseDir !== fence.launcherBaseDir) return { kind: "foreign" };
+            if (record.updateId !== fence.updateId) return { kind: "own-other-update" };
+            kind = "matching";
+          }
+          return { kind };
+        } catch (cause) {
+          if (!(cause instanceof ServiceUpdateFenceReadError)) throw cause;
+          return { kind: "unreadable", path: cause.path };
+        }
+      };
+      const observedFence = observeFence();
       const quick = probeUntouchedSecretStore(stateDir);
       const blockage = [stateDir, ...serviceDatabaseDirectories(stateDir)]
         .map((directory) => (directory === stateDir ? quick : probeUntouchedSecretStore(directory)))
@@ -1662,6 +1678,7 @@ export class Launcher {
         selection: "matches",
         layout: quick === "legacy" || quick === "absent" ? "legacy" : "unproved",
         update: "pending",
+        fence: observedFence,
         ...(blockage === undefined ? {} : { blockage }),
       });
       if (gate.action === "park" || gate.action === "stop") return await perform(gate);
@@ -2330,8 +2347,8 @@ export class Launcher {
       });
     const blocked = (reason: string, path?: string) =>
       decide(
-        reason === "service_update_pending" || reason === "update-fence-unreadable"
-          ? { fence: { reason, path } }
+        reason === "update-fence-unreadable"
+          ? { fence: { kind: "unreadable", path } }
           : { blockage: reason },
       );
     const decideStart = async (): Promise<ReturnType<typeof decide>> => {
