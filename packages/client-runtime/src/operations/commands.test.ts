@@ -975,6 +975,33 @@ describe("V2 environment commands", () => {
         }),
     },
     {
+      name: "message after saving an older server's interaction mode",
+      method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      expectedAttempts: [
+        "command-turn-send:interaction-mode",
+        "command-turn-send:interaction-mode",
+        "command-turn-send",
+      ],
+      send: (commandId: CommandId) =>
+        startThreadTurn({
+          commandId,
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make(commandId),
+            role: "user",
+            text: "hi",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+        }),
+    },
+    {
+      name: "resumed queue",
+      method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      send: (commandId: CommandId) => resumeThreadQueue({ commandId, threadId: v2ThreadId }),
+    },
+    {
       name: "queued message sent now",
       method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
       send: (commandId: CommandId) =>
@@ -995,7 +1022,12 @@ describe("V2 environment commands", () => {
 
   const sendFailingFirstAttempt = Effect.fn("TestEnvironmentCommands.sendFailingFirstAttempt")(
     function* (turnSend: (typeof turnSends)[number], failure: Effect.Effect<never, Refused>) {
-      const supervisor = yield* makeSupervisor({ commands: [], projects: [], launches: [] });
+      const supervisor = yield* makeSupervisor({
+        commands: [],
+        projects: [],
+        launches: [],
+        advertiseMessageInteractionMode: false,
+      });
       const healthySession = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
       const attempts: string[] = [];
       const firstAttemptFailed = yield* Deferred.make<void>();
@@ -1042,7 +1074,11 @@ describe("V2 environment commands", () => {
         Effect.failCause(Cause.interrupt()),
       );
 
-      expect(attempts).toEqual(["command-turn-send", "command-turn-send"]);
+      expect(attempts).toEqual(
+        "expectedAttempts" in turnSend
+          ? turnSend.expectedAttempts
+          : ["command-turn-send", "command-turn-send"],
+      );
       expect(Exit.isSuccess(exit)).toBe(true);
     }).pipe(Effect.provide(layerTestRandom)),
   );

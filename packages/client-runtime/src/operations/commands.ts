@@ -921,7 +921,10 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   const bootstrap = input.bootstrap?.createThread;
   const prepareWorktree = input.bootstrap?.prepareWorktree;
   // A created thread starts in the launch's mode; an existing one may not have it yet.
-  if (bootstrap === undefined) yield* saveInteractionModeForOlderServer(input, commandId);
+  if (bootstrap === undefined) {
+    const saveMode = saveInteractionModeForOlderServer(input, commandId);
+    yield* resend ? resendAfterSocketLoss(saveMode) : saveMode;
+  }
   if (bootstrap !== undefined || prepareWorktree !== undefined) {
     const existingProjection =
       bootstrap === undefined ? yield* getProjection(input.threadId) : null;
