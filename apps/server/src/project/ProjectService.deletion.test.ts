@@ -50,6 +50,15 @@ import * as ServerSettings from "../serverSettings.ts";
 import { layerPlacementChanges } from "../skills/SkillOperationExecutor.ts";
 import * as Journal from "../skills/SkillOperationJournal.ts";
 import {
+  applyFreshSetup,
+  isSupportedPosixHost,
+  makeSetupHarness,
+  makeSqlFailure,
+  ordinarySession,
+  PRIMARY_PROJECT_ID,
+  TEST_ENVIRONMENT_ID,
+} from "../skills/skillSetup.fixture.ts";
+import {
   SkillPlacementChanges,
   type SkillPlacementChange,
 } from "../skills/SkillPlacementChanges.ts";
@@ -63,14 +72,13 @@ import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 const layerEventPersistence = EventSink.layer.pipe(
   Layer.provideMerge(Layer.merge(EventStore.layer, ProjectionStore.layer)),
 );
-const layerServices = Layer.mergeAll(
+const layerProjectServices = Layer.mergeAll(
   LegacyV1ThreadImporter.layer.pipe(Layer.provideMerge(layerEventPersistence)),
   ProjectionReplay.layer.pipe(Layer.provide(layerEventPersistence)),
   OrchestrationEventStore.layer,
   ProjectStore.layer,
   IdAllocator.layer,
   ThreadCommandExecutor.layer,
-  Journal.layer,
   layerPlacementChanges,
   Placements.SkillPlacementStore.layer,
   Layer.succeed(WorkspacePaths.WorkspacePaths, {
@@ -96,10 +104,11 @@ const layerServices = Layer.mergeAll(
   ),
   Layer.provideMerge(ServerSettings.layerTest()),
 );
-const layerDatabase = SqlitePersistence.layerMemory.pipe(
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "project-deletion-test-" })),
-  Layer.provideMerge(NodeServices.layer),
-);
+const layerTestConfig = ServerConfig.layerTest(process.cwd(), {
+  prefix: "project-deletion-test-",
+}).pipe(Layer.provideMerge(NodeServices.layer));
+const layerServices = Layer.merge(layerProjectServices, Journal.layer);
+const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provideMerge(layerTestConfig));
 const layerDeletionTest = layerServices.pipe(Layer.provideMerge(layerDatabase));
 const decodeEffectRequest = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationEffectRequestV2),
@@ -237,6 +246,135 @@ it.effect.each(["pending", "repair-required"] as const)(
       assert.isNotNull((yield* service.delete({ commandId, projectId, force: true })).deletedAt);
       assert.isNotNull((yield* projections.getThreadProjection(threadId)).thread.deletedAt);
     }).pipe(Effect.provide(layerDeletionTest)),
+);
+
+it.effect.each(["forward", "undo"] as const)(
+  "retires interrupted %s Setup with the project after refusing deletion while it is pending",
+  (mode) =>
+    Effect.gen(function* () {
+      if (!(yield* isSupportedPosixHost)) return;
+      const stepDone = yield* Deferred.make<void>();
+      const releaseStep = yield* Deferred.make<void>();
+      const pauseAfterStep = Deferred.succeed(stepDone, undefined).pipe(
+        Effect.andThen(Deferred.await(releaseStep)),
+      );
+      let interruptSetup = false;
+      const fixture = yield* makeSetupHarness({
+        initGit: true,
+        wrapWorker: (worker) => ({
+          ...worker,
+          createSetupParent: (proof, expected) =>
+            worker
+              .createSetupParent(proof, expected)
+              .pipe(Effect.tap(() => (mode === "forward" ? pauseAfterStep : Effect.void))),
+          removeSetupClaudeAlias: (proof, parent, expected) =>
+            worker
+              .removeSetupClaudeAlias(proof, parent, expected)
+              .pipe(Effect.tap(() => pauseAfterStep)),
+        }),
+        wrapJournal: (journal) => ({
+          ...journal,
+          markStepDone: (opId, ordinal, receipt) =>
+            interruptSetup && ordinal === 0
+              ? Effect.fail(makeSqlFailure("first Setup marker failed"))
+              : journal.markStepDone(opId, ordinal, receipt),
+        }),
+      });
+      const original =
+        mode === "undo"
+          ? (yield* applyFreshSetup(fixture, { includeClaudeAlias: true, requestId: "seed-setup" }))
+              .applied.operation
+          : undefined;
+      const owner = { session: ordinarySession(), environmentId: TEST_ENVIRONMENT_ID };
+      const preview =
+        original === undefined
+          ? yield* fixture.setup.previewSetup({
+              ...owner,
+              destination: { kind: "registered", projectId: PRIMARY_PROJECT_ID },
+              includeClaudeAlias: true,
+            })
+          : yield* fixture.setup.previewUndoSetup({ ...owner, opId: original.opId });
+      if (preview.status !== "ready") return assert.fail("Expected a ready Setup review");
+      const applyInput = {
+        ...owner,
+        reviewId: preview.reviewId,
+        requestId: SkillOperationRequestId.make("interrupt-setup"),
+      };
+      const setup =
+        original === undefined
+          ? fixture.setup.applySetup(applyInput)
+          : fixture.setup.applyUndoSetup(applyInput);
+      const dependencies = Layer.merge(
+        Layer.succeed(SqlClient.SqlClient, fixture.sql),
+        Layer.succeed(Journal.SkillOperationJournal, fixture.journal),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ProjectService.make;
+        const sql = fixture.sql;
+        const commandId = CommandId.make("delete-interrupted-setup");
+        const command = { commandId, projectId: PRIMARY_PROJECT_ID, force: true };
+        interruptSetup = true;
+        const work = yield* Effect.forkChild(setup);
+        const events = sql`SELECT 1 FROM orchestration_events WHERE command_id = ${commandId}`;
+        const receipts = sql`SELECT 1 FROM orchestration_command_receipts WHERE command_id = ${commandId}`;
+        yield* Effect.gen(function* () {
+          yield* Deferred.await(stepDone);
+          const pending = yield* service.delete(command).pipe(Effect.flip);
+          assert.deepInclude(pending, {
+            _tag: "ProjectSkillsRetirementBlockedError",
+            reason: "pending",
+          });
+          assert.isEmpty(yield* events);
+          assert.isEmpty(yield* receipts);
+        }).pipe(Effect.ensuring(Deferred.succeed(releaseStep, undefined)));
+        const { operation } = yield* Fiber.join(work);
+        const { opId } = operation;
+        const claims = sql`SELECT 1 FROM skill_operation_claims WHERE op_id = ${opId}`;
+        assert.equal(operation.status, "repair-required");
+        assert.equal(operation.projectId, PRIMARY_PROJECT_ID);
+        assert.isNotEmpty(yield* claims);
+        assert.deepInclude(
+          yield* fixture.setup.previewUndoSetup({ ...owner, opId: original?.opId ?? opId }),
+          { status: "refused", reason: "undo-unavailable" },
+        );
+
+        const moved = `${fixture.repository}-moved`;
+        yield* fixture.fs.rename(fixture.repository, moved);
+        const agents = fixture.path.join(moved, ".agents");
+        assert.isTrue(yield* fixture.fs.exists(agents));
+        yield* sql`
+          CREATE TRIGGER abort_setup_retirement BEFORE UPDATE ON orchestration_command_receipts
+          WHEN NEW.command_type = 'project.delete' BEGIN SELECT RAISE(ABORT, 'cut before commit'); END
+        `;
+        const attempt = yield* service.delete(command).pipe(Effect.result);
+        assert.equal(attempt._tag, "Failure");
+        assert.equal(
+          (yield* fixture.journal.findById(opId, { includePaths: false }))?.status,
+          "repair-required",
+        );
+        assert.isNotEmpty(yield* claims);
+        assert.isEmpty(yield* events);
+        assert.isEmpty(yield* receipts);
+        yield* sql`DROP TRIGGER abort_setup_retirement`;
+
+        const deleted = yield* service.delete(command);
+        const retired = yield* fixture.journal.findById(opId, { includePaths: false });
+        assert.isNotNull(deleted.deletedAt);
+        assert.deepInclude(retired, { projectId: PRIMARY_PROJECT_ID, status: "retired" });
+        assert.isEmpty(yield* claims);
+        if (original !== undefined) {
+          assert.equal(
+            (yield* fixture.journal.findById(original.opId, { includePaths: false }))?.status,
+            "retired",
+          );
+        }
+        assert.isTrue(yield* fixture.fs.exists(agents));
+        assert.deepEqual(yield* service.delete(command), deleted);
+        assert.deepEqual(yield* fixture.journal.findById(opId, { includePaths: false }), retired);
+        assert.lengthOf(yield* events, 1);
+        assert.lengthOf(yield* receipts, 1);
+      }).pipe(Effect.provide(layerProjectServices.pipe(Layer.provideMerge(dependencies))));
+    }).pipe(Effect.provide(layerTestConfig)),
 );
 
 it.effect("keeps Skills admission closed while a force-delete awaits a child commit", () =>
