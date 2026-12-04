@@ -221,7 +221,9 @@ it.effect.each(["pending", "repair-required"] as const)(
         assert.propertyVal(failure, "projectId", projectId);
         assert.match(
           failure.message,
-          status === "pending" ? /finish.*retry/i : /repair.*acknowledge.*retry/i,
+          status === "pending"
+            ? /finish.*retry.*start the owning server.*startup can classify.*retry/i
+            : /repair.*acknowledge.*retry/i,
         );
       }
       assert.isNull((yield* projections.getThreadProjection(threadId)).thread.deletedAt);

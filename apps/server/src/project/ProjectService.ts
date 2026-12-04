@@ -117,7 +117,7 @@ export class ProjectSkillsRetirementBlockedError extends Schema.TaggedError<
 }) {
   override get message(): string {
     return this.reason === "pending"
-      ? "Wait for the project's pending Skills operation to finish, then retry deletion."
+      ? "Wait for the project's pending Skills operation to finish, then retry deletion. If it was interrupted, restore access to its storage and start the owning server (or restart it once active work has finished) so startup can classify the operation, then retry deletion or follow the indicated repair action."
       : "Open Skills operation history and repair or acknowledge the project's unresolved operation, then retry deletion. You can acknowledge after a checkout was deleted or moved.";
   }
 }
