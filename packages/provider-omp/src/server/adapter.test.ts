@@ -28,6 +28,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
@@ -114,6 +115,7 @@ const makeFakeOmp = Effect.gen(function* () {
   let extraState: OmpRpcRecord = {};
   let settings: ReadonlyArray<OmpRpcRecord> = [];
   let subagents: ReadonlyArray<OmpRpcRecord> = [];
+  let cancelSubagentResult = false;
   let entries: unknown = { entries: [], leafId: null };
   let nextIdentity:
     | {
@@ -210,7 +212,7 @@ const makeFakeOmp = Effect.gen(function* () {
                   : record["type"] === "get_session_lease"
                     ? { held: sessionClaimed ? [nativeSessionId] : [], unknown: [] }
                     : record["type"] === "cancel_subagent"
-                      ? { cancelled: false }
+                      ? { cancelled: cancelSubagentResult }
                       : record["type"] === "resolve_plan_review"
                         ? { accepted: true }
                         : record["type"] === "get_pending_plan_review"
@@ -351,6 +353,9 @@ const makeFakeOmp = Effect.gen(function* () {
     },
     setSubagents: (value: ReadonlyArray<OmpRpcRecord>) => {
       subagents = value;
+    },
+    setCancelSubagentResult: (value: boolean) => {
+      cancelSubagentResult = value;
     },
     restoreModelOnSwitch: (value: unknown) => {
       modelAfterSwitch = value;
@@ -3672,6 +3677,13 @@ describe("OmpAdapterV2", () => {
         modelSelection: modelSelection("default"),
         runtimePolicy,
       });
+      const otherThread = { ...providerThread, id: ProviderThreadId.make("other-provider-thread") };
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
       yield* startTurn(runtime, providerThread);
       yield* fake.takeRequest("prompt");
       yield* fake.emit({ type: "agent_start" });
@@ -3709,6 +3721,17 @@ describe("OmpAdapterV2", () => {
       }
       yield* fake.emit({ type: "session_settled" });
       yield* takeEvent((event) => event.type === "turn.terminal");
+      // The live child dies with the OMP process, so idle release and replacement checks must wait for it.
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      assert.isTrue(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(otherThread, { includeSubagents: true }),
+      );
+      assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(providerThread));
       yield* startTurn(runtime, providerThread, "default", [], "Next turn", undefined, 2);
       yield* fake.takeRequest("prompt");
       yield* fake.emit({
@@ -3728,6 +3751,12 @@ describe("OmpAdapterV2", () => {
         assert.equal(completedChild.subagent.parentNodeId, child.subagent.parentNodeId);
         assert.deepEqual(completedChild.subagent.startedAt, child.subagent.startedAt);
       }
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
       assert.isDefined(runtime.stopSubagent);
       if (runtime.stopSubagent !== undefined) {
         const failure = yield* runtime
@@ -3759,6 +3788,229 @@ describe("OmpAdapterV2", () => {
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  const watchSessionEvents = Effect.fnUntraced(function* (
+    runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+  ) {
+    const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+    const statuses: Array<{ status: string; lastError: string | null | undefined }> = [];
+    const drained = yield* runtime.events.pipe(
+      Stream.runForEach((event) =>
+        Effect.gen(function* () {
+          if (event.type === "provider_session.updated")
+            statuses.push({
+              status: event.providerSession.status,
+              lastError: event.providerSession.lastError,
+            });
+          yield* Queue.offer(emitted, event);
+        }),
+      ),
+      Effect.exit,
+      Effect.forkScoped,
+    );
+    const takeEvent = (predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean) =>
+      Effect.gen(function* () {
+        while (true) {
+          const event = yield* Queue.take(emitted);
+          if (predicate(event)) return event;
+        }
+      });
+    return { statuses, drained, takeEvent };
+  });
+
+  const startSettledTurnWithLiveChild = Effect.fnUntraced(function* (
+    fake: FakeOmp,
+    runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+    takeEvent: (
+      predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean,
+    ) => Effect.Effect<ProviderAdapter.ProviderAdapterV2Event>,
+  ) {
+    const providerThread = yield* runtime.ensureThread({
+      threadId: THREAD_ID,
+      modelSelection: modelSelection("default"),
+      runtimePolicy,
+    });
+    yield* startTurn(runtime, providerThread);
+    yield* fake.takeRequest("prompt");
+    const turnUpdated = yield* takeEvent((event) => event.type === "provider_turn.updated");
+    if (turnUpdated.type !== "provider_turn.updated")
+      return yield* Effect.die("Expected provider_turn.updated");
+    yield* fake.emit({ type: "agent_start" });
+    yield* fake.emit({ type: "agent_end", isTerminal: false, messages: [] });
+    yield* fake.emit({ type: "prompt_result", status: "completed", sessionSettled: false });
+    yield* fake.emit({
+      type: "subagent_lifecycle",
+      payload: {
+        id: "native-child",
+        agent: "explore",
+        description: "Inspect files",
+        status: "started",
+        parentToolCallId: "spawn",
+      },
+    });
+    yield* takeEvent((event) => event.type === "subagent.updated");
+    yield* fake.emit({ type: "session_settled" });
+    yield* takeEvent((event) => event.type === "turn.terminal");
+    return { providerThread, providerTurnId: turnUpdated.providerTurn.id };
+  });
+
+  it.effect("stops counting a live native child when its owner is stopped after settlement", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const adapter = yield* makeAdapter(fake);
+      const runtime = yield* adapter.openSession({
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const { statuses, drained, takeEvent } = yield* watchSessionEvents(runtime);
+      const { providerThread, providerTurnId } = yield* startSettledTurnWithLiveChild(
+        fake,
+        runtime,
+        takeEvent,
+      );
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      assert.isTrue(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+      const otherThread = { ...providerThread, id: ProviderThreadId.make("other-provider-thread") };
+      yield* runtime.interruptTurn({
+        providerThread: otherThread,
+        providerTurnId,
+        requestRuntimeRestart: true,
+      });
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      yield* runtime.interruptTurn({
+        providerThread,
+        providerTurnId,
+        requestRuntimeRestart: true,
+      });
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+      const exit = yield* Fiber.join(drained);
+      assert.isTrue(Exit.isSuccess(exit));
+      assert.deepEqual(statuses.at(-1), { status: "stopped", lastError: null });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("stops counting a live native child when its owning turn is interrupted", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      const turnUpdated = yield* takeEvent((event) => event.type === "provider_turn.updated");
+      if (turnUpdated.type !== "provider_turn.updated")
+        return assert.fail("expected provider_turn.updated");
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({
+        type: "subagent_lifecycle",
+        payload: {
+          id: "native-child",
+          agent: "explore",
+          description: "Inspect files",
+          status: "started",
+          parentToolCallId: "spawn",
+        },
+      });
+      yield* takeEvent((event) => event.type === "subagent.updated");
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      assert.isTrue(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+      yield* runtime.interruptTurn({
+        providerThread,
+        providerTurnId: turnUpdated.providerTurn.id,
+      });
+      yield* fake.takeRequest("abort");
+      yield* fake.emit({ type: "session_settled" });
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "interrupted");
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("stops counting a live native child when stopSubagent cancels it", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setCancelSubagentResult(true);
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const { providerThread } = yield* startSettledTurnWithLiveChild(fake, runtime, takeEvent);
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      assert.isTrue(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+      const stopped = yield* runtime.stopSubagent!({
+        providerThread,
+        nativeTaskId: "native-child",
+      });
+      assert.isDefined(stopped);
+      assert.equal(stopped?.status, "cancelled");
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "stops counting a live native child when the OMP process exits and keeps the exit an error",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeOmp;
+        const adapter = yield* makeAdapter(fake);
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const { statuses, drained, takeEvent } = yield* watchSessionEvents(runtime);
+        const { providerThread } = yield* startSettledTurnWithLiveChild(fake, runtime, takeEvent);
+        assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+        assert.isTrue(
+          yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+            includeSubagents: true,
+          }),
+        );
+        yield* fake.closeStdout;
+        const exit = yield* Fiber.join(drained);
+        assert.isTrue(Exit.isFailure(exit));
+        assert.deepEqual(statuses.at(-1), {
+          status: "error",
+          lastError: "Omp process exited unexpectedly.",
+        });
+        assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+        assert.isFalse(
+          yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+            includeSubagents: true,
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("negotiates native planning and resolves recovered reviews by native identity", () =>
@@ -4661,6 +4913,173 @@ describe("OmpAdapterV2", () => {
           cancelled.runtimeRequest.id === pending.runtimeRequest.id,
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("ends the session as stopped when OMP exits while idle", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const adapter = yield* makeAdapter(fake);
+      const runtime = yield* adapter.openSession({
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const { statuses, drained } = yield* watchSessionEvents(runtime);
+      yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      yield* fake.closeStdout;
+      const exit = yield* Fiber.join(drained);
+      assert.isTrue(Exit.isSuccess(exit));
+      assert.deepEqual(statuses.at(-1), { status: "stopped", lastError: null });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps OMP process exit an error during startup before and during registration", () =>
+    Effect.gen(function* () {
+      // Before ensureThread has registered a thread.
+      const beforeFake = yield* makeFakeOmp;
+      const beforeAdapter = yield* makeAdapter(beforeFake);
+      const beforeRuntime = yield* beforeAdapter.openSession({
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const beforeWatch = yield* watchSessionEvents(beforeRuntime);
+      yield* beforeFake.closeStdout;
+      const beforeExit = yield* Fiber.join(beforeWatch.drained);
+      assert.isTrue(Exit.isFailure(beforeExit));
+      assert.deepEqual(beforeWatch.statuses.at(-1), {
+        status: "error",
+        lastError: "Omp process exited unexpectedly.",
+      });
+
+      // While ensureThread is still in progress.
+      const duringFake = yield* makeFakeOmp;
+      duringFake.delaySessionStart();
+      const duringAdapter = yield* makeAdapter(duringFake);
+      const duringRuntime = yield* duringAdapter.openSession({
+        threadId: THREAD_ID,
+        providerSessionId: ProviderSessionId.make("provider-session-omp-startup"),
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const duringWatch = yield* watchSessionEvents(duringRuntime);
+      const registerFiber = yield* duringRuntime
+        .ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        })
+        .pipe(Effect.exit, Effect.forkScoped);
+      yield* duringFake.takeRequest("set_subagent_subscription");
+      yield* duringFake.closeStdout;
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(registerFiber)));
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(duringWatch.drained)));
+      assert.deepEqual(duringWatch.statuses.at(-1), {
+        status: "error",
+        lastError: "Omp process exited unexpectedly.",
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps OMP process exit an error while a turn is active", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const adapter = yield* makeAdapter(fake);
+      const runtime = yield* adapter.openSession({
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const { statuses, drained, takeEvent } = yield* watchSessionEvents(runtime);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* takeEvent((event) => event.type === "provider_turn.updated");
+      yield* fake.closeStdout;
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "failed");
+      const exit = yield* Fiber.join(drained);
+      assert.isTrue(Exit.isFailure(exit));
+      assert.deepEqual(statuses.at(-1), {
+        status: "error",
+        lastError: "Omp process exited unexpectedly.",
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "keeps OMP process exit an error when unsolicited activity is detected or pending",
+    () =>
+      Effect.gen(function* () {
+        // Without continuationRequests, unsolicited activity terminates the session with an error.
+        const unsolicitedFake = yield* makeFakeOmp;
+        const unsolicitedAdapter = yield* makeAdapter(unsolicitedFake);
+        const unsolicitedRuntime = yield* unsolicitedAdapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const unsolicitedWatch = yield* watchSessionEvents(unsolicitedRuntime);
+        yield* unsolicitedRuntime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        yield* unsolicitedFake.emit({ type: "agent_start" });
+        assert.isTrue(Exit.isSuccess(yield* Fiber.join(unsolicitedWatch.drained)));
+        assert.deepEqual(unsolicitedWatch.statuses.at(-1), {
+          status: "error",
+          lastError:
+            "Omp started agent work outside an active T3 turn. The session was stopped to prevent invisible tool execution.",
+        });
+
+        // With continuationRequests, exiting while a buffered native wake is pending stays an error.
+        const wakeFake = yield* makeFakeOmp;
+        const offeredWakes = yield* Queue.unbounded<unknown>();
+        const wakeAdapter = yield* makeOmpAdapterV2({
+          instanceId: OMP_INSTANCE_ID,
+          settings: { enabled: true, binaryPath: "omp", launchArgs: "", customModels: [] },
+          environment: {},
+          continuationRequests: {
+            offer: (request) => Queue.offer(offeredWakes, request).pipe(Effect.asVoid),
+          },
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, wakeFake.spawner));
+        const wakeRuntime = yield* wakeAdapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: ProviderSessionId.make("provider-session-omp-wake"),
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const wakeWatch = yield* watchSessionEvents(wakeRuntime);
+        yield* wakeRuntime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        yield* wakeFake.emit({ type: "agent_start" });
+        yield* Queue.take(offeredWakes);
+        assert.isTrue(yield* wakeRuntime.hasPendingBackgroundWork!);
+        yield* wakeFake.closeStdout;
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(wakeWatch.drained)));
+        assert.deepEqual(wakeWatch.statuses.at(-1), {
+          status: "error",
+          lastError: "Omp process exited unexpectedly.",
+        });
+        assert.isFalse(yield* wakeRuntime.hasPendingBackgroundWork!);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("emits session-start dialogs before a turn exists", () =>
