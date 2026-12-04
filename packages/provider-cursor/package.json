@@ -50,6 +50,10 @@
     "./server/skills": {
       "types": "./src/server/skills.ts",
       "import": "./src/server/skills.ts"
+    },
+    "./server/workspaceMcpServers": {
+      "types": "./src/server/workspaceMcpServers.ts",
+      "import": "./src/server/workspaceMcpServers.ts"
     }
   },
   "scripts": {
