@@ -1598,11 +1598,15 @@ const make = Effect.gen(function* () {
                       branch: workspaceStrategy.branch,
                     }
                   : workspaceStrategy;
+            const resumedFromAcceptedReceipt =
+              (Option.isSome(launchReceipt) && launchReceipt.value.status === "accepted") ||
+              claimed.replayed === true ||
+              messageWasAlreadyAccepted;
             yield* schedulePreparation(
               { ...input, workspaceStrategy: preparationStrategy },
               threadId,
               runId,
-              explicit,
+              explicit && !resumedFromAcceptedReceipt,
             );
           }).pipe(Effect.onError(() => releasePreparation(input.commandId)));
         }

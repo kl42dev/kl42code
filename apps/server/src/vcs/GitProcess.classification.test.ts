@@ -5,6 +5,7 @@ import {
   CommandId,
   EnvironmentId,
   MessageId,
+  NonNegativeInt,
   ProjectId,
   ProviderInstanceId,
   RunId,
@@ -20,6 +21,7 @@ import {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -336,6 +338,14 @@ const makeThreadLaunchLayer = (input: {
     readonly runId: RunId;
     readonly baseRef: string;
   };
+  readonly acceptedReceipt?: {
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly baseRef: string;
+    readonly branch: string;
+    readonly startFromOrigin: boolean;
+  };
 }) => {
   const nodeLayer = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
   const receiptNone = Option.none();
@@ -358,6 +368,7 @@ const makeThreadLaunchLayer = (input: {
     runId: RunId,
     baseRef: string,
     startFromOrigin: boolean,
+    branch?: string,
   ) => ({
     id: runId,
     threadId,
@@ -366,17 +377,25 @@ const makeThreadLaunchLayer = (input: {
     workspacePreparation: {
       type: "worktree" as const,
       baseRef,
+      ...(branch === undefined ? {} : { branch }),
       startFromOrigin,
     },
   });
   const storedStrategy = new Map<
     string,
-    { readonly baseRef: string; readonly startFromOrigin: boolean }
+    { readonly baseRef: string; readonly branch?: string; readonly startFromOrigin: boolean }
   >();
   if (input.preparingRun) {
     storedStrategy.set(input.preparingRun.runId, {
       baseRef: input.preparingRun.baseRef,
       startFromOrigin: false,
+    });
+  }
+  if (input.acceptedReceipt) {
+    storedStrategy.set(input.acceptedReceipt.runId, {
+      baseRef: input.acceptedReceipt.baseRef,
+      branch: input.acceptedReceipt.branch,
+      startFromOrigin: input.acceptedReceipt.startFromOrigin,
     });
   }
   const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -400,21 +419,26 @@ const makeThreadLaunchLayer = (input: {
           );
         }
         if (command.type === "thread.create" && command.initialMessage !== undefined) {
-          const runId = RunId.make("run-launched");
+          const isReplay =
+            input.acceptedReceipt !== undefined &&
+            command.commandId === input.acceptedReceipt.commandId;
+          const runId = isReplay ? input.acceptedReceipt.runId : RunId.make("run-launched");
           const strategy = command.initialMessage.workspaceStrategy;
-          if (strategy?.type === "worktree") {
+          if (!isReplay && strategy?.type === "worktree") {
             storedStrategy.set(runId, {
               baseRef: strategy.baseRef,
+              ...(strategy.branch === undefined ? {} : { branch: strategy.branch }),
               startFromOrigin: strategy.startFromOrigin === true,
             });
           }
           return {
             sequence: 2,
+            ...(isReplay ? { replayed: true } : {}),
             storedEvents: [
               {
                 event: {
                   type: "thread.created" as const,
-                  threadId: command.threadId,
+                  threadId: isReplay ? input.acceptedReceipt.threadId : command.threadId,
                 },
               },
               {
@@ -436,7 +460,15 @@ const makeThreadLaunchLayer = (input: {
         thread: makeThreadShell(threadId),
         runs:
           requestedRunId && strategy
-            ? [makeRun(threadId, requestedRunId, strategy.baseRef, strategy.startFromOrigin)]
+            ? [
+                makeRun(
+                  threadId,
+                  requestedRunId,
+                  strategy.baseRef,
+                  strategy.startFromOrigin,
+                  strategy.branch,
+                ),
+              ]
             : [],
         messages: [],
       } as never);
@@ -482,7 +514,20 @@ const makeThreadLaunchLayer = (input: {
         ServerSettings.layerTest({ newWorktreesStartFromOrigin: true }),
         Layer.mock(TextGeneration.TextGeneration)({}),
         Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
-          getByCommandId: () => Effect.succeed(receiptNone),
+          getByCommandId: (commandId) =>
+            Effect.succeed(
+              input.acceptedReceipt !== undefined && commandId === input.acceptedReceipt.commandId
+                ? Option.some({
+                    commandId: input.acceptedReceipt.commandId,
+                    threadId: input.acceptedReceipt.threadId,
+                    commandType: "thread.create",
+                    acceptedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+                    resultSequence: NonNegativeInt.make(2),
+                    status: "accepted" as const,
+                    error: null,
+                  })
+                : receiptNone,
+            ),
           getProjectByCommandId: () => Effect.succeed(receiptNone),
         }),
         IdAllocator.layer,
@@ -1288,6 +1333,87 @@ describe("GitProcess execution classification", () => {
               liveScratchVerifyDiff.every((event) => event.executionClass === "explicit"),
             ).toBe(true);
             expect(allLiveConflictDiffs.every((event) => event.executionClass === "explicit")).toBe(
+              true,
+            );
+          }).pipe(Effect.provide(stackLayer), Effect.withTracer(recorder.tracer));
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+
+    it.live(
+      "lowers launchThreadExplicit preparation to automatic when launchCore resumes from an accepted launch receipt",
+      () =>
+        Effect.gen(function* () {
+          const recorder = makeRecorder();
+          const fs = yield* FileSystem.FileSystem;
+          const root = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "t3-ui-launch-receipt-replay-" }),
+          );
+          const stackLayer = makeGitStackLayer(root, recorder.gitProcessLayer);
+
+          yield* Effect.gen(function* () {
+            const { clone } = yield* makeRemoteAndClone;
+            const projectId = ProjectId.make("project-ui-launch-replay");
+            const commandId = CommandId.make("cmd-ui-launch-replayed");
+            const threadId = ThreadId.make("thread-replayed");
+            const runId = RunId.make("run-replayed");
+            const onRelease = yield* Deferred.make<void, Error>();
+            const project = {
+              id: projectId,
+              title: "App",
+              workspaceRoot: clone,
+              scripts: [],
+              trackedFolders: [],
+            } as unknown as Project;
+            const launchLayer = makeThreadLaunchLayer({
+              projectId,
+              project,
+              root,
+              gitStackLayer: stackLayer,
+              onRelease,
+              acceptedReceipt: {
+                commandId,
+                threadId,
+                runId,
+                baseRef: "main",
+                branch: "t3/replayed-wt",
+                startFromOrigin: true,
+              },
+            });
+
+            recorder.clear();
+            const launched = yield* Effect.gen(function* () {
+              const result = yield* ThreadMessageIntake.launchThreadExplicit({
+                commandId,
+                projectId,
+                title: "Human UI thread replay",
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.3-codex",
+                },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                workspaceStrategy: {
+                  type: "worktree",
+                  baseRef: "main",
+                  branch: "t3/replayed-wt",
+                  startFromOrigin: true,
+                },
+                initialMessage: { text: "Start work", attachments: [] },
+                createdBy: "user",
+                creationSource: "web",
+              });
+              yield* Deferred.await(onRelease);
+              return result;
+            }).pipe(Effect.provide(launchLayer));
+
+            expect(launched.resumed).toBe(true);
+            assert.isTrue(recorder.events.some((event) => event.args.includes("fetch")));
+            assert.isTrue(
+              recorder.events.some(
+                (event) => event.args.includes("worktree") && event.args.includes("add"),
+              ),
+            );
+            expect(recorder.events.every((event) => event.executionClass === "automatic")).toBe(
               true,
             );
           }).pipe(Effect.provide(stackLayer), Effect.withTracer(recorder.tracer));
