@@ -956,10 +956,11 @@ type ChildJobError = {
 };
 
 const ZERO_SUMMARY_DIGEST = sha256Digest("");
+const identityWithBirthTime = { dev: 0n, ino: 0n, birthtimeNs: 0n };
 const TREE_SUMMARY_REPLY_BYTES = measureBytes(
   {
     kind: "tree-summary",
-    identity: { dev: 0n, ino: 0n, birthtimeNs: 0n },
+    identity: identityWithBirthTime,
     digest: ZERO_SUMMARY_DIGEST,
     descriptorDigest: ZERO_SUMMARY_DIGEST,
     rawFingerprint: ZERO_SUMMARY_DIGEST,
@@ -1219,8 +1220,7 @@ const runJobInChild = (
     }));
   }
   if (j.op === "createParkParent") {
-    const identity = { dev: 0n, ino: 0n };
-    const reply = j.expected[0] === null ? [identity, null] : [j.expected[0], identity];
+    const reply = [identityWithBirthTime, j.expected[0] === null ? null : identityWithBirthTime];
     if (measureBytes(reply, maxReplyBytes) > maxReplyBytes)
       return Effect.fail({ reason: "result-undeliverable" as const });
     return t.createParkParent(j.proof, j.expected);

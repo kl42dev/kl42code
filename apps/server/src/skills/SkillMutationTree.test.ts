@@ -25,8 +25,8 @@ import * as Layer from "effect/Layer";
 import * as ServerConfig from "../config.ts";
 import * as Tree from "./SkillMutationTree.ts";
 import type {
+  ParkTreeMove,
   ProvedParkEndpoints,
-  ProvedParkMove,
   ProvedParkParent,
   ProvedSetupParents,
   ProvedTarget,
@@ -37,6 +37,11 @@ import { runMigrations } from "../persistence/Migrations.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import { SKILL_TREE_ARCHIVE_MAX_ENTRIES, encodeSkillTreeArchive } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
+import {
+  alterParkStats,
+  parkIdentityReader,
+  withoutParkBirthTime,
+} from "./skillParkIdentity.fixture.ts";
 
 const absent = { kind: "absent" } as const;
 const opId = SkillOperationId.make("a".repeat(32));
@@ -185,6 +190,18 @@ const treeImage = Effect.fn("SkillMutationTree.testTreeImage")(function* (proof:
   return image;
 });
 
+const parkCheckout = Effect.fn("SkillMutationTree.testParkCheckout")(function* (
+  parents?: Parameters<typeof fixture>[0],
+) {
+  const fx = yield* fixture(parents);
+  const readParkIdentity = yield* parkIdentityReader;
+  return {
+    ...fx,
+    readIdentity: readParkIdentity,
+    directory: (path: string) => ({ path, identity: readParkIdentity(path) }),
+  };
+});
+
 const parkParentProof = (fx: Fixture): ProvedParkParent => {
   const off = fx.path.join(fx.agents, "skills-off");
   return {
@@ -200,7 +217,7 @@ const parkParentProof = (fx: Fixture): ProvedParkParent => {
 };
 
 const parkFixture = Effect.fn("SkillMutationTree.testPark")(function* () {
-  const fx = yield* fixture();
+  const fx = yield* parkCheckout();
   makeTree(fx);
   NodeFS.renameSync(fx.path.join(fx.location, "SKILL.md"), fx.path.join(fx.location, "Skill.Md"));
   NodeFS.mkdirSync(fx.path.join(fx.location, "examples"));
@@ -224,7 +241,7 @@ const parkFixture = Effect.fn("SkillMutationTree.testPark")(function* () {
       fx.directory(fx.path.join(fx.root, relative)),
     ),
   };
-  const move: ProvedParkMove = {
+  const move: ParkTreeMove = {
     ...endpoints,
     direction: "park",
     observedAt: "move",
@@ -560,7 +577,7 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
     () =>
       Effect.gen(function* () {
         if (!(yield* isPosix)) return;
-        const fx = yield* fixture("missing");
+        const fx = yield* parkCheckout("missing");
         const first = parkParentProof(fx);
         const create = (proof: ProvedParkParent, expected: Tree.ParkParentImage) =>
           onTree((tree) => tree.createParkParent(proof, expected)).pipe(
@@ -573,7 +590,19 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         expect((yield* Effect.flip(create(first, [null, null]))).reason).toBe("conflict");
         const second = parkParentProof(fx);
         expect((yield* Effect.flip(create(second, [null, null]))).reason).toBe("conflict");
-        const complete = yield* create(second, agents);
+        const heldParent = fx.readIdentity(fx.agents);
+        if (heldParent.birthtimeNs !== undefined) {
+          const other = { ...heldParent, birthtimeNs: heldParent.birthtimeNs + 1n };
+          for (const recorded of [heldParent, withoutParkBirthTime(heldParent)]) {
+            const proof = {
+              ...second,
+              parkedParents: [{ path: fx.agents, identity: recorded }, null] as const,
+            };
+            expect((yield* Effect.flip(create(proof, [other, null]))).reason).toBe("conflict");
+            expect(NodeFS.readdirSync(fx.agents)).toEqual([]);
+          }
+        }
+        const complete = yield* create(second, [withoutParkBirthTime(heldParent), null]);
         expect(complete).toEqual([
           agents[0],
           fx.directory(fx.path.join(fx.agents, "skills-off")).identity,
@@ -699,7 +728,7 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
     (name) =>
       Effect.gen(function* () {
         if (!(yield* isPosix)) return;
-        const fx = yield* fixture(name === ".agents" ? "missing" : "partial");
+        const fx = yield* parkCheckout(name === ".agents" ? "missing" : "partial");
         const proof = parkParentProof(fx);
         const parent = name === ".agents" ? fx.root : fx.agents;
         const held = fx.path.join(fx.temp, "held-mkdir-parent");
@@ -764,6 +793,217 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       expect(fx.directory(original).identity).toEqual(expected.identity);
       expect(NodeFS.readdirSync(sibling)).toEqual([]);
     }),
+  );
+
+  it.effect.each(
+    (["park", "restore"] as const).flatMap((direction) =>
+      (
+        [
+          "move preimage",
+          "held source",
+          "source tree",
+          "definition",
+          "definition in tree",
+          "final definition",
+          "final source",
+          "destination tree",
+        ] as const
+      ).map((cut) => ({ direction, cut })),
+    ),
+  )("checks the $direction birth time at the $cut comparison", ({ direction, cut }) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const { fx, move, expected, original, parked } = yield* parkFixture();
+      if (direction === "restore") NodeFS.renameSync(original, parked);
+      const from = direction === "park" ? original : parked;
+      const to = direction === "park" ? parked : original;
+      const leaf = move.sourceIdentity;
+      const definition = fx.readIdentity(fx.path.join(from, move.sourceDefinition.name));
+      const checkingDefinition = cut.includes("definition");
+      const reviewed = checkingDefinition ? definition : expected.identity;
+      const otherBirth = (reviewed.birthtimeNs ?? 0n) + 1n;
+      let heldSkill: number | undefined;
+      let definitionChecks = 0;
+      let renamed = false;
+      const load: typeof openSkillTreeNative = (platform, architecture) => {
+        const lib = openSkillTreeNative(platform, architecture);
+        const { native } = lib;
+        const measured = alterParkStats(native, (stat, fd, name) => {
+          if (
+            stat.ino === definition.ino &&
+            fd === heldSkill &&
+            name === move.sourceDefinition.name
+          )
+            definitionChecks++;
+          if (stat.dev !== reviewed.dev || stat.ino !== reviewed.ino) return stat;
+          const replaced =
+            (cut === "held source" && fd === heldSkill && name === undefined) ||
+            (cut === "source tree" && name === fx.leaf && definitionChecks === 1) ||
+            (cut === "definition" && fd === heldSkill && definitionChecks === 1) ||
+            (cut === "definition in tree" && fd !== heldSkill) ||
+            (cut === "final definition" && fd === heldSkill && definitionChecks === 2) ||
+            (cut === "final source" && !renamed && name === fx.leaf && definitionChecks === 2) ||
+            (cut === "destination tree" && renamed);
+          return replaced ? { ...stat, birthtimeNs: otherBirth } : stat;
+        });
+        return {
+          ...lib,
+          native: {
+            ...measured,
+            openDirectory(parent, name) {
+              const fd = native.openDirectory(parent, name);
+              if (name === fx.leaf) heldSkill ??= fd;
+              return fd;
+            },
+            rename(...args) {
+              native.rename(...args);
+              renamed = true;
+            },
+          },
+        };
+      };
+      const result = yield* Effect.result(
+        onTree((tree) =>
+          tree.moveParkTree(
+            {
+              ...move,
+              direction,
+              sourceIdentity: cut === "move preimage" ? { ...leaf, birthtimeNs: otherBirth } : leaf,
+              sourceDefinition: {
+                ...move.sourceDefinition,
+                identity:
+                  cut === "final definition" || cut === "definition in tree"
+                    ? withoutParkBirthTime(definition)
+                    : definition,
+              },
+            },
+            {
+              ...expected,
+              identity:
+                cut === "final source" || cut === "destination tree"
+                  ? withoutParkBirthTime(expected.identity)
+                  : expected.identity,
+            },
+          ),
+        ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.LoadSkillTreeNative, load)),
+      );
+      // When the filesystem provides no birth time, the recorded device and inode still match.
+      if (reviewed.birthtimeNs === undefined) {
+        expect(result._tag).toBe("Success");
+      } else {
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            reason: cut === "destination tree" ? "repair-required" : "conflict",
+          },
+        });
+      }
+      expect(renamed).toBe(reviewed.birthtimeNs === undefined || cut === "destination tree");
+      expect(fx.readIdentity(renamed ? to : from)).toEqual(expected.identity);
+      expect(NodeFS.existsSync(renamed ? from : to)).toBe(false);
+    }),
+  );
+
+  it.effect.each(["park", "restore"] as const)(
+    "compares both observations of a shared .agents parent during %s with a legacy proof",
+    (direction) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, move, expected, original, parked } = yield* parkFixture();
+        const from = direction === "park" ? fx.location : parked;
+        const to = direction === "park" ? parked : fx.location;
+        NodeFS.renameSync(original, from);
+        const agents = fx.directory(fx.agents);
+        const legacy = { ...agents, identity: withoutParkBirthTime(agents.identity) };
+        let observations = 0;
+        const load: typeof openSkillTreeNative = (platform, arch) => {
+          const lib = openSkillTreeNative(platform, arch);
+          return {
+            ...lib,
+            native: alterParkStats(lib.native, (stat, _fd, name) => {
+              if (name === ".agents") observations++;
+              return observations === 2 &&
+                stat.dev === agents.identity.dev &&
+                stat.ino === agents.identity.ino
+                ? { ...stat, birthtimeNs: (agents.identity.birthtimeNs ?? 0n) + 1n }
+                : stat;
+            }),
+          };
+        };
+        const result = yield* Effect.result(
+          onTree((tree) =>
+            tree.moveParkTree(
+              {
+                ...move,
+                direction,
+                originalRoot: ".agents/skills",
+                originalParents: [legacy, fx.directory(fx.parent)],
+                parkedParents: [legacy, move.parkedParents[1]],
+              },
+              expected,
+            ),
+          ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.LoadSkillTreeNative, load)),
+        );
+        expect(observations).toBe(2);
+        const known = agents.identity.birthtimeNs !== undefined;
+        if (known)
+          expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "conflict" } });
+        else expect(result._tag).toBe("Success");
+        expect(NodeFS.existsSync(from)).toBe(known);
+        expect(NodeFS.existsSync(to)).toBe(!known);
+      }),
+  );
+
+  it.effect.each(
+    (["original", "parked"] as const).flatMap((endpoint) =>
+      (["closing", "held to tree", "tree to closing"] as const).map((cut) => ({ endpoint, cut })),
+    ),
+  )(
+    "detects a reused $endpoint inode at the $cut endpoint observation when birth time is available",
+    ({ endpoint, cut }) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, move, expected, original, parked, originalParent, parkedParent } =
+          yield* parkFixture();
+        if (endpoint === "parked") NodeFS.renameSync(original, parked);
+        const parent = fx.readIdentity(endpoint === "original" ? originalParent : parkedParent);
+        let listings = 0;
+        let leafStats = 0;
+        const load: typeof openSkillTreeNative = (platform, arch) => {
+          const lib = openSkillTreeNative(platform, arch);
+          const native = alterParkStats(lib.native, (stat, _fd, name) => {
+            if (stat.dev !== expected.identity.dev || stat.ino !== expected.identity.ino)
+              return stat;
+            if (name === fx.leaf) leafStats++;
+            if (cut !== "closing" && name === fx.leaf && leafStats === 1)
+              return withoutParkBirthTime(stat);
+            return (cut === "held to tree" ? leafStats > 1 : name === fx.leaf && listings === 2)
+              ? { ...stat, birthtimeNs: (stat.birthtimeNs ?? 0n) + 1n }
+              : stat;
+          });
+          return {
+            ...lib,
+            native: {
+              ...native,
+              names(fd, options) {
+                if (native.stat(fd).ino === parent.ino) listings++;
+                return native.names(fd, options);
+              },
+            },
+          };
+        };
+        const result = yield* Effect.result(
+          onTree((tree) => tree.observeParkEndpoints(move)).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, load),
+          ),
+        );
+        if (expected.identity.birthtimeNs === undefined) expect(result._tag).toBe("Success");
+        else expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "conflict" } });
+        expect(listings).toBe(
+          cut === "held to tree" && expected.identity.birthtimeNs !== undefined ? 1 : 2,
+        );
+      }),
   );
 
   it.effect.each(["skills-off", "Skill.Md"])(
@@ -852,7 +1092,7 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
   it.effect("observes each Park parent ordinal and refuses linked or nested parents", () =>
     Effect.gen(function* () {
       if (!(yield* isPosix)) return;
-      const fx = yield* fixture("missing");
+      const fx = yield* parkCheckout("missing");
       const proof = parkParentProof(fx);
       const tree = yield* Tree.SkillMutationTree;
       const observe = tree.observeParkParent(proof);

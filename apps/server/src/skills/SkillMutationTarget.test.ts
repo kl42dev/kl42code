@@ -2,7 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import {
   AuthFilesystemReadScope,
   AuthOrchestrationReadScope,
@@ -34,6 +34,14 @@ import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import * as Target from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
+import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
+import {
+  alterParkStats,
+  parkIdentityReader,
+  withoutParkBirthTime,
+} from "./skillParkIdentity.fixture.ts";
+import * as Native from "./skillTreeNative.ts";
+import type { SkillTreeSummary } from "./skillTreeObservation.ts";
 
 const PROJECT = ProjectId.make("project");
 const THREAD = ThreadId.make("thread");
@@ -207,6 +215,7 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
 
 it.live("seals Park to the real source, literal inverse, checkout and session", () =>
   Effect.gen(function* () {
+    const readParkIdentity = yield* parkIdentityReader;
     const fx = yield* fixture();
     yield* fx.init(fx.repo);
     const { cwd } = yield* fx.worktree("park-worktree");
@@ -262,10 +271,27 @@ it.live("seals Park to the real source, literal inverse, checkout and session", 
         const second = yield* proofs.proveParkParent(SESSION, CHECKOUT);
         const created = yield* worker.createParkParent(second, agents);
         assert.deepStrictEqual(yield* worker.observeParkParent(endpoints), created);
+        assert.deepStrictEqual(created, [
+          readParkIdentity(fx.path.dirname(off)),
+          readParkIdentity(off),
+        ]);
         assert.isFalse(yield* fx.fs.exists(fx.neutral(cwd)));
         const move = yield* prove;
         assert.strictEqual(move.originalRoot, source.rootKind);
-        assert.deepStrictEqual(move.sourceDefinition, source.sourceDefinition);
+        assert.deepStrictEqual(source.sourceDefinition, {
+          name: move.sourceDefinition.name,
+          identity: withoutParkBirthTime(readParkIdentity(file)),
+        });
+        assert.deepStrictEqual(move.sourceDefinition.identity, readParkIdentity(file));
+        assert.deepStrictEqual(move.sourceIdentity, readParkIdentity(folder));
+        assert.deepStrictEqual(move.boundary.identity, readParkIdentity(cwd));
+        assert.deepStrictEqual(
+          source.boundary.identity,
+          withoutParkBirthTime(move.boundary.identity),
+        );
+        for (const dir of [...move.originalParents, ...move.parkedParents]) {
+          assert.deepStrictEqual(dir!.identity, readParkIdentity(dir!.path));
+        }
         assert.strictEqual(proofs.sameParkMove(move, yield* prove)._tag, "Success");
         yield* expectRefusal(
           proofs.proveParkMove({ ...SESSION, sessionId: AuthSessionId.make("different") }, request),
@@ -286,7 +312,22 @@ it.live("seals Park to the real source, literal inverse, checkout and session", 
         }
         const before = yield* worker.observeParkEndpoints(move);
         if (before.original.kind !== "tree-summary") assert.fail("Expected the real legacy skill");
-        assert.deepStrictEqual(yield* worker.moveParkTree(move, before.original), before.original);
+        assert.deepStrictEqual(before.original.identity, move.sourceIdentity);
+        const moveThroughWorker = Effect.fnUntraced(function* (
+          proof: Target.ProvedParkMove,
+          expected: SkillTreeSummary,
+        ) {
+          const { identity } = expected;
+          if (identity.birthtimeNs !== undefined) {
+            const stale = { ...identity, birthtimeNs: identity.birthtimeNs + 1n };
+            const failure = yield* Effect.flip(
+              worker.moveParkTree(proof, { ...expected, identity: stale }),
+            );
+            assert.strictEqual(failure.reason, "conflict");
+          }
+          assert.deepStrictEqual(yield* worker.moveParkTree(proof, expected), expected);
+        });
+        yield* moveThroughWorker(move, before.original);
         const recovery = yield* proofs.proveParkEndpointsRecovery(endpoints);
         const after = yield* worker.observeParkEndpoints(recovery);
         assert.deepStrictEqual(after, { original: { kind: "absent" }, parked: before.original });
@@ -298,6 +339,12 @@ it.live("seals Park to the real source, literal inverse, checkout and session", 
         const restore = yield* proofs.proveParkMove(SESSION, reverse);
         assert.deepStrictEqual(restore.sourceDefinition, move.sourceDefinition);
         assert.notStrictEqual(restore.observedAt, move.observedAt);
+        assert.strictEqual(proofs.sameParkMove(move, restore)._tag, "Failure");
+        const otherSession = yield* proofs.proveParkMove(
+          { ...SESSION, sessionId: AuthSessionId.make("different") },
+          reverse,
+        );
+        assert.strictEqual(proofs.sameParkMove(restore, otherSession)._tag, "Failure");
         const parkedFile = fx.path.join(off, location.leaf, "sKiLl.MD");
         yield* fx.fs.writeFileString(parkedFile + ".new", "replacement");
         yield* fx.fs.rename(parkedFile + ".new", parkedFile);
@@ -310,7 +357,7 @@ it.live("seals Park to the real source, literal inverse, checkout and session", 
         yield* fx.fs.rename(fx.path.join(cwd, ".old-opencode"), fx.path.join(cwd, ".opencode"));
         const current = yield* worker.observeParkEndpoints(edited);
         if (current.parked.kind !== "tree-summary") assert.fail("Expected the edited parked skill");
-        assert.deepStrictEqual(yield* worker.moveParkTree(edited, current.parked), current.parked);
+        yield* moveThroughWorker(edited, current.parked);
         assert.strictEqual(yield* fx.fs.readFileString(file), "replacement");
         fx.rows.thread = { ...fx.rows.thread!, worktreePath: null };
         yield* expectRefusal(proofs.proveParkEndpointsRecovery(move), "changed");
@@ -320,6 +367,133 @@ it.live("seals Park to the real source, literal inverse, checkout and session", 
 );
 
 it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget", (it) => {
+  it.effect.each(["park", "restore"] as const)(
+    "compares native birth times in %s proofs and falls back when either observation lacks one",
+    (direction) =>
+      Effect.gen(function* () {
+        if (!isSupportedWorkerHost(yield* HostProcess.Platform, yield* HostProcess.Architecture))
+          return;
+        const readParkIdentity = yield* parkIdentityReader;
+        const fx = yield* fixture();
+        const location = {
+          destination: ENVIRONMENT,
+          originalRoot: ".claude/skills",
+          leaf: "example",
+        } as const;
+        const originalParent = fx.path.join(fx.home, location.originalRoot);
+        const parkedParent = fx.path.join(fx.home, ".agents/skills-off");
+        const source = fx.path.join(
+          direction === "park" ? originalParent : parkedParent,
+          location.leaf,
+        );
+        const definition = fx.path.join(source, "SKILL.md");
+        for (const path of [originalParent, parkedParent, source])
+          yield* fx.fs.makeDirectory(path, { recursive: true });
+        yield* fx.fs.writeFileString(definition, "skill");
+        const sourceIdentity = readParkIdentity(source);
+        const openNative = Native.openSkillTreeNative;
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            const observe = proofs.proveParkEndpoints(SESSION, location);
+            const parent = proofs.proveParkParent(SESSION, ENVIRONMENT);
+            const prove = (recorded: Target.ProvedParkEndpoints) =>
+              proofs.proveParkMove(SESSION, {
+                direction,
+                recorded,
+                sourceIdentity: withoutParkBirthTime(sourceIdentity),
+              });
+            const recorded = yield* observe;
+            const original = yield* prove(recorded);
+            const originalParentProof = yield* parent;
+            for (const [site, path] of Object.entries({
+              boundary: fx.home,
+              originalParent,
+              parkedParent,
+              source,
+              definition,
+            })) {
+              const identity = readParkIdentity(path);
+              const substituteBirthTime = (birthtimeNs: bigint | undefined, onlyOpened = false) =>
+                vi.spyOn(Native, "openSkillTreeNative").mockImplementation((platform, arch) => {
+                  const lib = openNative(platform, arch);
+                  return {
+                    ...lib,
+                    native: alterParkStats(lib.native, (stat, _fd, name) => {
+                      if (
+                        (onlyOpened && name !== undefined) ||
+                        stat.dev !== identity.dev ||
+                        stat.ino !== identity.ino
+                      )
+                        return stat;
+                      return birthtimeNs === undefined
+                        ? withoutParkBirthTime(stat)
+                        : { ...stat, birthtimeNs };
+                    }),
+                  };
+                });
+              const reobserve = Effect.fnUntraced(function* (birthtimeNs: bigint | undefined) {
+                using _native = substituteBirthTime(birthtimeNs);
+                return {
+                  move: yield* prove(yield* observe),
+                  parent: yield* parent,
+                  fromRecord: yield* Effect.result(
+                    proofs.proveParkMove(SESSION, { direction, recorded, sourceIdentity }),
+                  ),
+                  recovery: yield* Effect.result(proofs.proveParkEndpointsRecovery(recorded)),
+                };
+              });
+              const other = yield* reobserve((identity.birthtimeNs ?? 0n) + 1n);
+              const unknown = yield* reobserve(undefined);
+              assert.strictEqual(other.move.targetIdentity, original.targetIdentity, site);
+              assert.notStrictEqual(other.move.observedAt, original.observedAt, site);
+              if (site === "boundary" || site === "parkedParent")
+                assert.notStrictEqual(
+                  other.parent.observedAt,
+                  originalParentProof.observedAt,
+                  site,
+                );
+              const known = identity.birthtimeNs !== undefined;
+              assert.strictEqual(
+                proofs.sameParkMove(original, other.move)._tag,
+                known ? "Failure" : "Success",
+                site,
+              );
+              assert.strictEqual(
+                proofs.sameParkMove(other.move, unknown.move)._tag,
+                "Success",
+                site,
+              );
+              assert.strictEqual(
+                proofs.sameParkMove(unknown.move, other.move)._tag,
+                "Success",
+                site,
+              );
+              assert.strictEqual(
+                other.fromRecord._tag,
+                known && site !== "definition" ? "Failure" : "Success",
+                site,
+              );
+              if (Result.isFailure(other.fromRecord))
+                assert.strictEqual(other.fromRecord.failure.reason, "changed", site);
+              assert.strictEqual(
+                other.recovery._tag,
+                known && site === "boundary" ? "Failure" : "Success",
+                site,
+              );
+              assert.strictEqual(unknown.fromRecord._tag, "Success", site);
+              if (site === "source" || site === "definition") {
+                using _native = substituteBirthTime((identity.birthtimeNs ?? 0n) + 1n, true);
+                const split = yield* Effect.result(prove(recorded));
+                assert.strictEqual(split._tag, known ? "Failure" : "Success", site);
+                if (Result.isFailure(split))
+                  assert.strictEqual(split.failure.reason, "changed", site);
+              }
+            }
+          }),
+        );
+      }),
+  );
   it.effect("requires live read scopes and an ordinary destination route", () =>
     Effect.gen(function* () {
       const fx = yield* fixture();

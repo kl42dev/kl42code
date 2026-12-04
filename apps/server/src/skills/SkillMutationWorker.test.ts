@@ -25,9 +25,9 @@ import {
   SKILL_MATERIALIZATION_LIMITS as LIMITS,
 } from "../library/librarySkillMaterializationPlan.ts";
 import type {
+  ParkTreeMove,
   ProvedParkEndpoints,
   ProvedParkParent,
-  ProvedParkMove,
   ProvedSetupParents,
   ProvedTarget,
 } from "./SkillMutationTarget.ts";
@@ -43,6 +43,7 @@ import {
   skillTreeArchiveRecordByteLength,
 } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
+import { parkIdentityReader, withoutParkBirthTime } from "./skillParkIdentity.fixture.ts";
 
 const ABSENT = { kind: "absent" } as const;
 const OP_1 = SkillOperationId.make("a".repeat(32));
@@ -1481,7 +1482,7 @@ describe("SkillMutationWorker", () => {
             assert.deepStrictEqual(before.parked, ABSENT);
             if (before.original.kind !== "tree-summary")
               throw new Error("Expected the original tree");
-            const move: ProvedParkMove = {
+            const move: ParkTreeMove = {
               ...endpoints,
               direction: "park",
               observedAt: "c".repeat(64),
@@ -1536,6 +1537,7 @@ describe("SkillMutationWorker", () => {
     withNode(
       Effect.gen(function* () {
         if (!(yield* isPosixHost)) return;
+        const readParkIdentity = yield* parkIdentityReader;
         const fx = yield* makeFixture();
         const { off, parent } = parkProofs(fx);
         const executable = yield* HostProcess.ExecutablePath;
@@ -1555,7 +1557,7 @@ describe("SkillMutationWorker", () => {
           NodeFS.writeFileSync(file, "expected");
           const image = yield* (yield* Tree.SkillMutationTree).observe(fx.proof());
           if (image.kind !== "tree") throw new Error("Expected the original tree");
-          const move: ProvedParkMove = {
+          const move: ParkTreeMove = {
             ...endpoints,
             direction: "park",
             observedAt: "c".repeat(64),
@@ -1566,7 +1568,7 @@ describe("SkillMutationWorker", () => {
             (yield* Effect.flip(worker.moveParkTree(move, image))).reason,
             "result-undeliverable",
           );
-          assert.deepStrictEqual(dirLocator(folder).identity, image.identity);
+          assert.deepStrictEqual(readParkIdentity(folder), image.identity);
           assert.deepStrictEqual(NodeFS.readdirSync(off), []);
         }).pipe(
           Effect.provide(Layer.merge(Worker.layer, Tree.layer)),
@@ -1583,6 +1585,96 @@ describe("SkillMutationWorker", () => {
             }),
           }),
         );
+      }),
+    ),
+  );
+
+  it.live.each([
+    { step: ".agents", bytes: 129 },
+    { step: "skills-off", bytes: 226 },
+    { step: "rename", bytes: 605 },
+  ])("preflights the full birth-time reply before $step", ({ step, bytes }) =>
+    withNode(
+      Effect.gen(function* () {
+        if (!(yield* isPosixHost)) return;
+        const readParkIdentity = yield* parkIdentityReader;
+        const fx = yield* makeFixture();
+        const { off, parent } = parkProofs(fx);
+        const executable = yield* HostProcess.ExecutablePath;
+        const url = new URL("./skillMutationWorkerMain.ts", import.meta.url).href;
+        const agents = fx.path.dirname(off);
+        const folder = fx.path.join(fx.parent, "demo-skill");
+        let moveJob: { move: ParkTreeMove; expected: Tree.TreePreimage } | undefined;
+        if (step === "rename") {
+          NodeFS.mkdirSync(off);
+          NodeFS.mkdirSync(folder);
+          const file = fx.path.join(folder, "SKILL.md");
+          NodeFS.writeFileSync(file, "skill");
+          const expected = yield* Effect.flatMap(Tree.SkillMutationTree, (tree) =>
+            tree.observe(fx.proof()),
+          ).pipe(Effect.provide(Tree.layer));
+          if (expected.kind !== "tree") assert.fail("Expected the original tree");
+          moveJob = {
+            expected,
+            move: {
+              ...parkProofs(fx).endpoints,
+              direction: "park",
+              observedAt: "c".repeat(64),
+              sourceIdentity: readParkIdentity(folder),
+              sourceDefinition: { name: "SKILL.md", identity: readParkIdentity(file) },
+            },
+          };
+        }
+        if (step === ".agents") NodeFS.renameSync(agents, agents + "-saved");
+        const operation = Effect.gen(function* () {
+          const worker = yield* Worker.SkillMutationWorker;
+          if (moveJob !== undefined)
+            return yield* worker.moveParkTree(moveJob.move, moveJob.expected);
+          if (step === ".agents")
+            return yield* worker.createParkParent({ ...parent, parkedParents: [null, null] }, [
+              null,
+              null,
+            ]);
+          return yield* worker.createParkParent(parent, [
+            withoutParkBirthTime(readParkIdentity(agents)),
+            null,
+          ]);
+        });
+        const withBudget = (maxReplyBytes: number) =>
+          operation.pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () => ({
+                command: executable,
+                cwd: "/",
+                env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                args: [
+                  "--input-type=module",
+                  "-e",
+                  `const { runSkillMutationWorker } = await import(${JSON.stringify(url)}); await runSkillMutationWorker({ maxReplyBytes: ${maxReplyBytes} });`,
+                ],
+              }),
+            }),
+          );
+        const target =
+          step === ".agents"
+            ? agents
+            : step === "skills-off"
+              ? off
+              : fx.path.join(off, "demo-skill");
+        const failed = yield* Effect.flip(withBudget(bytes - 1));
+        assert.strictEqual(failed.reason, "result-undeliverable");
+        assert.isFalse(NodeFS.existsSync(target));
+        const result = yield* withBudget(bytes);
+        if ("kind" in result) {
+          assert.deepStrictEqual(result.identity, readParkIdentity(target));
+          assert.isFalse(NodeFS.existsSync(folder));
+        } else {
+          assert.deepStrictEqual(result, [
+            readParkIdentity(agents),
+            step === ".agents" ? null : readParkIdentity(off),
+          ]);
+        }
       }),
     ),
   );
