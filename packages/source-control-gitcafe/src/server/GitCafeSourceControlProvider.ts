@@ -508,9 +508,9 @@ export const make = Effect.gen(function* () {
           const remoteBranch = { cwd: input.cwd, remoteName, remoteBranch: pull.headRefName };
           if (input.force !== true && !branches.includes(localBranch))
             yield* git.fetchRemoteBranch({ ...remoteBranch, localBranch });
-          else yield* git.fetchRemoteTrackingBranch(remoteBranch);
+          else yield* git.fetchRemoteTrackingBranchExplicit(remoteBranch);
           if (input.force === true)
-            yield* git.execute({
+            yield* git.executeExplicit({
               operation: "GitCafeSourceControlProvider.checkoutChangeRequest",
               cwd: input.cwd,
               // The upstream is recorded next, through the host's serialized config write.

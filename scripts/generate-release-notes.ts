@@ -217,6 +217,7 @@ const readCommits = Effect.fn("generateReleaseNotes.readCommits")(function* (
   previousTag: string,
   ref: string,
 ) {
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Release notes generator script outside T3 runtime.
   const log = yield* run("git", [
     "log",
     "--reverse",

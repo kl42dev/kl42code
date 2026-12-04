@@ -68,9 +68,9 @@ function git(
 ): Effect.Effect<string, VcsError, VcsProcess.VcsProcess> {
   return Effect.gen(function* () {
     const vcsProcess = yield* VcsProcess.VcsProcess;
-    const result = yield* vcsProcess.run({
+    const result = yield* vcsProcess.runGit({
       operation: "CheckpointStore.test.git",
-      command: "git",
+      executionClass: "automatic",
       cwd,
       args,
       timeoutMs: 10_000,

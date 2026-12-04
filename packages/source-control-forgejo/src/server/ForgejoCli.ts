@@ -229,7 +229,7 @@ const ForgejoKeysConfig = Config.all({
 export const make = Effect.gen(function* () {
   // Optional strings cannot fail to decode.
   const { dataHome, appData } = yield* Effect.suspend(() => ForgejoKeysConfig).pipe(Effect.orDie);
-  const { process } = yield* SourceControlHost.SourceControlHost;
+  const { git, process } = yield* SourceControlHost.SourceControlHost;
   const fileSystem = yield* FileSystem.FileSystem;
   const httpClient = yield* HttpClient.HttpClient;
   const authLock = yield* Semaphore.make(1);
@@ -535,10 +535,9 @@ export const make = Effect.gen(function* () {
       (input.repository ? parseForgejoRemote(input.repository) : null) ??
       (input.context ? parseForgejoRemote(input.context.remoteUrl) : null);
     if (!remote && (!input.repository || input.host)) {
-      const result = yield* process
-        .run({
+      const result = yield* git
+        .runAutomaticProcess({
           operation: "ForgejoCli.remote",
-          command: "git",
           args: input.host ? ["remote", "-v"] : ["remote", "get-url", "origin"],
           cwd: input.cwd,
           allowNonZeroExit: true,

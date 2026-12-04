@@ -310,6 +310,7 @@ export default defineConfig({
       "t3code/no-native-title-tooltip": "error",
       // Test files only (the rule checks the filename).
       "t3code/no-polling-loop-in-tests": "error",
+      "t3code/no-raw-git-process": "error",
       "t3code/no-raw-mcp-registration": "error",
       "t3code/no-real-time-wait-in-tests": "error",
       "t3code/no-test-in-loop": "error",
@@ -401,6 +402,16 @@ export default defineConfig({
       {
         files: ["apps/server/src/mcp/McpHttpServer.ts"],
         rules: { "t3code/no-raw-mcp-registration": "off" },
+      },
+      {
+        // GitProcess is the sole owner of production Git process starts; remaining exemptions are established test roots only.
+        files: [
+          "packages/shared/src/GitProcess.ts",
+          "**/*.{test,spec,e2e}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
+          "packages/*-testing/**",
+          "evals/**",
+        ],
+        rules: { "t3code/no-raw-git-process": "off" },
       },
       {
         files: ["apps/web/src/**"],

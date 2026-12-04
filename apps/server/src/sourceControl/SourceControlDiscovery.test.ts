@@ -121,7 +121,12 @@ const layerDiscovery = (
     Layer.provideMerge(TestSourceControlHost.layer({ process: { run: runProcess } })),
     Layer.provideMerge(ServerSettings.ServerSettingsService.layerTest()),
     Layer.provideMerge(Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({})),
-    Layer.provideMerge(Layer.mock(VcsProcess.VcsProcess)({ run: runProcess })),
+    Layer.provideMerge(
+      Layer.mock(VcsProcess.VcsProcess)({
+        run: runProcess,
+        runGit: (input) => runProcess({ ...input, command: "git" }),
+      }),
+    ),
     Layer.provideMerge(
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-discovery-" }),
     ),

@@ -524,9 +524,9 @@ export const make = Effect.gen(function* () {
             const remoteBranch = { cwd: input.cwd, remoteName, remoteBranch: localBranch };
             if (input.force !== true && !branches.includes(localBranch))
               yield* git.fetchRemoteBranch({ ...remoteBranch, localBranch });
-            else yield* git.fetchRemoteTrackingBranch(remoteBranch);
+            else yield* git.fetchRemoteTrackingBranchExplicit(remoteBranch);
             if (input.force === true)
-              yield* git.execute({
+              yield* git.executeExplicit({
                 operation,
                 cwd: input.cwd,
                 // The upstream is recorded next, through the host's serialized config write.
@@ -546,7 +546,7 @@ export const make = Effect.gen(function* () {
           // A fork's head, or one synced from GitHub, is only reachable through its pull ref.
           const localBranch = `pr-${pull.number}`;
           const tracking = `refs/remotes/${remoteName}/pull/${pull.number}`;
-          yield* git.execute({
+          yield* git.executeExplicit({
             operation,
             cwd: input.cwd,
             args: ["fetch", "--no-tags", remoteName, `+refs/pull/${pull.number}/head:${tracking}`],
@@ -583,14 +583,14 @@ export const make = Effect.gen(function* () {
               );
           }
           if (exists)
-            yield* git.execute({
+            yield* git.executeExplicit({
               operation,
               cwd: input.cwd,
               args: ["checkout", "--no-track", "-B", localBranch, tracking, "--"],
             });
           else
             yield* git.createBranch({ cwd: input.cwd, branch: localBranch, startPoint: tracking });
-          yield* git.writeConfigValue({ cwd: input.cwd, key: ownerKey, value: owner });
+          yield* git.writeConfigValueExplicit({ cwd: input.cwd, key: ownerKey, value: owner });
           yield* Effect.scoped(git.switchRef({ cwd: input.cwd, refName: localBranch }));
         }).pipe(
           Effect.mapError((cause) =>

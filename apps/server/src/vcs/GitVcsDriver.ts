@@ -52,6 +52,7 @@ import {
 } from "./GitVcsDriverCore.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import * as CheckpointUntrackedBlobs from "./checkpointUntrackedBlobs.ts";
+import type * as GitProcess from "./GitProcess.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
@@ -363,6 +364,9 @@ export class GitVcsDriver extends Context.Service<
   GitVcsDriver,
   {
     readonly execute: (input: ExecuteGitInput) => Effect.Effect<ExecuteGitResult, GitCommandError>;
+    readonly executeExplicit: (
+      input: ExecuteGitInput,
+    ) => Effect.Effect<ExecuteGitResult, GitCommandError>;
     readonly status: (input: VcsStatusInput) => Effect.Effect<VcsStatusResult, GitCommandError>;
     readonly statusDetails: (cwd: string) => Effect.Effect<GitStatusDetails, GitCommandError>;
     readonly statusDetailsLocal: (
@@ -380,6 +384,11 @@ export class GitVcsDriver extends Context.Service<
       filePaths?: readonly string[],
       options?: { readonly includePatch?: boolean },
     ) => Effect.Effect<GitPreparedCommitContext | null, GitCommandError>;
+    readonly prepareCommitContextExplicit: (
+      cwd: string,
+      filePaths?: readonly string[],
+      options?: { readonly includePatch?: boolean },
+    ) => Effect.Effect<GitPreparedCommitContext | null, GitCommandError>;
     readonly commit: (
       cwd: string,
       subject: string,
@@ -387,6 +396,11 @@ export class GitVcsDriver extends Context.Service<
       options?: GitCommitOptions,
     ) => Effect.Effect<{ commitSha: string }, GitCommandError | GitNothingToCommitError>;
     readonly pushCurrentBranch: (
+      cwd: string,
+      fallbackBranch: string | null,
+      options?: { readonly remoteName?: string | null },
+    ) => Effect.Effect<GitPushResult, GitCommandError>;
+    readonly pushCurrentBranchExplicit: (
       cwd: string,
       fallbackBranch: string | null,
       options?: { readonly remoteName?: string | null },
@@ -429,10 +443,17 @@ export class GitVcsDriver extends Context.Service<
       input: VcsListRefsInput,
     ) => Effect.Effect<VcsListRefsResult, GitCommandError>;
     readonly pullCurrentBranch: (cwd: string) => Effect.Effect<VcsPullResult, GitCommandError>;
+    readonly pullCurrentBranchExplicit: (
+      cwd: string,
+    ) => Effect.Effect<VcsPullResult, GitCommandError>;
     readonly resolveNewWorktreeProjectDirectory: (
       cwd: string,
     ) => Effect.Effect<string | undefined, GitCommandError>;
     readonly createWorktree: (
+      input: VcsCreateWorktreeInput,
+      options?: CreateWorktreeOptions,
+    ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
+    readonly createWorktreeExplicit: (
       input: VcsCreateWorktreeInput,
       options?: CreateWorktreeOptions,
     ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
@@ -475,10 +496,16 @@ export class GitVcsDriver extends Context.Service<
     readonly fetchWorktreeBaseCommit: (
       input: GitFetchWorktreeBaseCommitInput & { readonly remote?: GitWorktreeBaseRemote },
     ) => Effect.Effect<GitResolveRemoteTrackingCommitResult | null, GitCommandError>;
+    readonly fetchWorktreeBaseCommitExplicit: (
+      input: GitFetchWorktreeBaseCommitInput & { readonly remote?: GitWorktreeBaseRemote },
+    ) => Effect.Effect<GitResolveRemoteTrackingCommitResult | null, GitCommandError>;
     readonly fetchRemoteBranch: (
       input: GitFetchRemoteBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly fetchRemoteTrackingBranch: (
+      input: GitFetchRemoteTrackingBranchInput,
+    ) => Effect.Effect<void, GitCommandError>;
+    readonly fetchRemoteTrackingBranchExplicit: (
       input: GitFetchRemoteTrackingBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly setBranchUpstream: (
@@ -489,7 +516,13 @@ export class GitVcsDriver extends Context.Service<
     readonly writeConfigValue: (
       input: GitWriteConfigValueInput,
     ) => Effect.Effect<void, GitCommandError>;
+    readonly writeConfigValueExplicit: (
+      input: GitWriteConfigValueInput,
+    ) => Effect.Effect<void, GitCommandError>;
     readonly removeWorktree: (
+      input: VcsRemoveWorktreeInput,
+    ) => Effect.Effect<void, GitCommandError>;
+    readonly removeWorktreeExplicit: (
       input: VcsRemoveWorktreeInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly pruneWorktrees: (input: {
@@ -624,6 +657,7 @@ const gitCommand = Effect.fn("GitVcsDriver.gitCommand")(
   (
     process: VcsProcess.VcsProcess["Service"],
     operation: string,
+    executionClass: GitProcess.GitExecutionClass,
     cwd: string,
     args: ReadonlyArray<string>,
     options?: {
@@ -633,13 +667,14 @@ const gitCommand = Effect.fn("GitVcsDriver.gitCommand")(
       readonly allowNonZeroExit?: boolean;
       readonly timeoutMs?: number;
       readonly maxOutputBytes?: number;
-      readonly outputMode?: VcsProcess.VcsProcessInput["outputMode"];
+      readonly outputMode?: VcsProcess.VcsProcessGitInput["outputMode"];
       readonly appendTruncationMarker?: boolean;
     },
   ) =>
-    process.run({
+    process.runGit({
       operation,
-      command: "git",
+      executionClass,
+      checkout: cwd,
       args: ["-C", cwd, ...args],
       cwd,
       spawnCwd: globalThis.process.cwd(),
@@ -688,7 +723,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     args: ReadonlyArray<string>,
     maxOutputBytes: number,
   ) {
-    const result = yield* gitCommand(vcsProcess, operation, cwd, args, {
+    const result = yield* gitCommand(vcsProcess, operation, "automatic", cwd, args, {
       env: { LC_ALL: "C" },
       allowNonZeroExit: true,
       timeoutMs: 5_000,
@@ -726,7 +761,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     ).pipe(Effect.map((stdout) => stdout?.trim() === "true"));
 
   const execute: VcsDriver.VcsDriver["Service"]["execute"] = (input) =>
-    gitCommand(vcsProcess, input.operation, input.cwd, input.args, {
+    gitCommand(vcsProcess, input.operation, "automatic", input.cwd, input.args, {
       ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
       ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
       ...(input.env !== undefined ? { env: input.env } : {}),
@@ -771,14 +806,20 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     if (lines[0]?.trim() !== "true") return null;
     // A newline inside a path breaks the line framing; ask for each path on its own.
     if (lines.length !== 3) {
-      const root = yield* gitCommand(vcsProcess, "GitVcsDriver.detectRepository", cwd, [
-        "rev-parse",
-        "--show-toplevel",
-      ]);
-      const gitCommonDir = yield* gitCommand(vcsProcess, "GitVcsDriver.detectRepository", cwd, [
-        "rev-parse",
-        "--git-common-dir",
-      ]).pipe(Effect.orElseSucceed(() => null));
+      const root = yield* gitCommand(
+        vcsProcess,
+        "GitVcsDriver.detectRepository",
+        "automatic",
+        cwd,
+        ["rev-parse", "--show-toplevel"],
+      );
+      const gitCommonDir = yield* gitCommand(
+        vcsProcess,
+        "GitVcsDriver.detectRepository",
+        "automatic",
+        cwd,
+        ["rev-parse", "--git-common-dir"],
+      ).pipe(Effect.orElseSucceed(() => null));
       return {
         kind: "git" as const,
         rootPath: root.stdout.trim(),
@@ -799,6 +840,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     gitCommand(
       vcsProcess,
       "GitVcsDriver.listWorkspaceFiles",
+      "automatic",
       cwd,
       [
         ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
@@ -842,6 +884,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const result = yield* gitCommand(
         vcsProcess,
         "GitVcsDriver.listRemotes",
+        "automatic",
         cwd,
         ["remote", "-v"],
         {
@@ -897,6 +940,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const result = yield* gitCommand(
         vcsProcess,
         "GitVcsDriver.filterIgnoredPaths",
+        "automatic",
         cwd,
         [...WORKSPACE_GIT_HARDENED_CONFIG_ARGS, "check-ignore", "--no-index", "-z", "--stdin"],
         {
@@ -931,7 +975,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   });
 
   const initRepository: VcsDriver.VcsDriver["Service"]["initRepository"] = (input) =>
-    gitCommand(vcsProcess, "GitVcsDriver.initRepository", input.cwd, ["init"], {
+    gitCommand(vcsProcess, "GitVcsDriver.initRepository", "explicit", input.cwd, ["init"], {
       timeoutMs: 10_000,
       maxOutputBytes: 64 * 1024,
     }).pipe(Effect.asVoid);
@@ -1177,9 +1221,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     if (indexStat !== null && unflaggedIndexes.get(cwd) === indexStat) return false;
     let flagged = false;
     let recordStart = true;
-    yield* vcsProcess.run({
+    yield* vcsProcess.runGit({
       operation: "GitVcsDriver.checkpoints.resolveCleanHead",
-      command: "git",
+      executionClass: "automatic",
+      checkout: cwd,
       cwd,
       args: ["ls-files", "-v", "-z"],
       maxOutputBytes: 1,
@@ -1379,9 +1424,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             let record: Uint8Array[] = [];
             const flagged: string[] = [];
             const skipped: string[] = [];
-            yield* vcsProcess.run({
+            yield* vcsProcess.runGit({
               operation,
-              command: "git",
+              executionClass: "automatic",
+              checkout: input.cwd,
               cwd: input.cwd,
               args: [...indexConfig, "ls-files", "--full-name", "--sparse", "--stage", "-v", "-z"],
               env: commitEnv,
@@ -2136,9 +2182,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             let recordStart = true;
             let keep = false;
             let record: Uint8Array[] = [];
-            yield* vcsProcess.run({
+            yield* vcsProcess.runGit({
               operation,
-              command: "git",
+              executionClass: "automatic",
+              checkout: input.cwd,
               cwd: input.cwd,
               args: ["ls-files", "--full-name", "--sparse", "-v", "-z", "--", ...scope],
               maxOutputBytes: 4_096,

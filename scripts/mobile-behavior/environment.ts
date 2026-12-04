@@ -94,6 +94,7 @@ function writeScratch(baseDir: string) {
     "---\nname: eval-notes\ndescription: Takes notes for the eval.\n---\nTake notes.\n",
   );
   const git = (...args: string[]) =>
+    // oxlint-disable-next-line t3code/no-raw-git-process -- mobile-behavior eval harness initializes a throwaway workspace repository.
     NodeChildProcess.execFileSync("git", ["-C", workspace, ...args], { stdio: "ignore" });
   git("init", "-q");
   git("add", "-A");

@@ -4,7 +4,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import * as ProcessRunner from "../processRunner.ts";
-import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
+import * as GitProcess from "../vcs/GitProcess.ts";
+import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/GitProcess.ts";
 
 const parseGitfileTarget = (contents: string): string | undefined => {
   const firstLine = contents.split(/\r?\n/u, 1)[0] ?? "";
@@ -24,7 +25,7 @@ const splitNul = (stdout: string) => stdout.split("\0").filter((entry) => entry 
 export const makeIsWorktreeContainer = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const processRunner = yield* ProcessRunner.ProcessRunner;
+  const gitProcess = yield* GitProcess.resolveOrMake;
   const platform = yield* HostProcess.Platform;
   const env = {
     ...unsetInheritedRepositoryEnv(process.env, platform),
@@ -55,17 +56,24 @@ export const makeIsWorktreeContainer = Effect.gen(function* () {
     if (!isInside(root.value, gitDir.value)) return false;
 
     const git = (args: ReadonlyArray<string>) =>
-      processRunner
-        .run({
+      ProcessRunner.runProcessWithSpawn(
+        {
           command: "git",
           args: ["-C", workspaceRoot, ...args],
           env,
           timeoutBehavior: "timedOutResult",
-        })
-        .pipe(
-          Effect.map((result) => (result.code === 0 && !result.timedOut ? result.stdout : null)),
-          Effect.orElseSucceed(() => null),
-        );
+        },
+        (options) =>
+          gitProcess.prepare({
+            ...options,
+            operation: "ProjectService.isWorktreeContainer",
+            executionClass: "automatic",
+            checkout: workspaceRoot,
+          }),
+      ).pipe(
+        Effect.map((result) => (result.code === 0 && !result.timedOut ? result.stdout : null)),
+        Effect.orElseSucceed(() => null),
+      );
 
     // Initializing Git in a bare container clears core.bare, so it is refused while still bare.
     const isBare = yield* git(["rev-parse", "--is-bare-repository"]);

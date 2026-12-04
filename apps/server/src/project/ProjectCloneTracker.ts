@@ -219,7 +219,7 @@ export const make = Effect.gen(function* () {
   ) {
     const pulses = yield* Queue.sliding<void>(1);
     yield* watchForStall(projectId, pulses).pipe(Effect.forkScoped);
-    return yield* repositories.cloneRepository(
+    return yield* repositories.cloneRepositoryExplicit(
       {
         remoteUrl: tracked.input.cloneUrl,
         destinationPath: tracked.input.destinationPath,

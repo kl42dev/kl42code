@@ -45,7 +45,7 @@ export const cascadeRebaseStack = Effect.fn("cascadeRebaseStack")(function* (inp
   readonly remote?: string;
 }) {
   const appAccess = yield* GitHubAppAccess.GitHubAppAccess;
-  const { process } = yield* SourceControlHost.SourceControlHost;
+  const { git: gitHost } = yield* SourceControlHost.SourceControlHost;
   const fileSystem = yield* FileSystem.FileSystem;
   // A push takes one credential up front, so it must be one that reaches the repository.
   const { token } = yield* appAccess.credentialFor(input.host, input.repository);
@@ -76,9 +76,8 @@ export const cascadeRebaseStack = Effect.fn("cascadeRebaseStack")(function* (inp
     GIT_CONFIG_VALUE_2: "noreply@t3.codes",
   };
   const git = (args: ReadonlyArray<string>, allowNonZeroExit = false) =>
-    process.run({
+    gitHost.runExplicitProcess({
       operation: "cascadeRebaseStack",
-      command: "git",
       args,
       cwd: directory,
       env,

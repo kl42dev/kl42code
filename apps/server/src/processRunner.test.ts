@@ -4,11 +4,14 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Cause from "effect/Cause";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
@@ -303,6 +306,94 @@ describe("runProcess", () => {
       expect(result.stdout).toBe("stdin payload");
       expect(result.code).toBe(0);
     }),
+  );
+
+  it.effect(
+    "annotates process.command on runProcessCore span before resolution and attributes preparation timeouts to the logical command",
+    () =>
+      Effect.gen(function* () {
+        const spans: Array<{
+          readonly name: string;
+          readonly attributes: Record<string, unknown>;
+        }> = [];
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              spans.push({
+                name: span.name,
+                attributes: Object.fromEntries(span.attributes.entries()),
+              });
+              end(endTime, exit);
+            };
+            return span;
+          },
+        });
+
+        let spawnCalls = 0;
+        const spawner = makeSpawner(() => {
+          spawnCalls += 1;
+          return Effect.succeed(makeHandle({}));
+        });
+        const resolverBoom = new Error("synthetic-resolver-defect");
+        const resolverExit = yield* runWith(spawner)({
+          command: "git",
+          args: ["status"],
+          cwd: "/repo",
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(SpawnExecutableResolution, () => {
+            throw resolverBoom;
+          }),
+          Effect.withTracer(tracer),
+          Effect.exit,
+        );
+        expect(Exit.isFailure(resolverExit) && Cause.hasDies(resolverExit.cause)).toBe(true);
+        expect(spawnCalls).toBe(0);
+        const coreSpan = spans.find((span) => span.name === "processRunner.runProcessCore");
+        expect(coreSpan?.attributes["process.command"]).toBe("git");
+
+        const timeoutFiber = yield* ProcessRunner.runProcessWithSpawn(
+          {
+            command: "git",
+            args: ["status"],
+            cwd: "/repo",
+            timeout: "100 millis",
+          },
+          () => Effect.never,
+        ).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("200 millis");
+        const timeoutError = yield* Fiber.join(timeoutFiber);
+        expect(timeoutError._tag).toBe("ProcessTimeoutError");
+        if (timeoutError._tag !== "ProcessTimeoutError") {
+          return expect.fail("Expected ProcessTimeoutError");
+        }
+        expect(timeoutError.command).toBe("git");
+      }),
+  );
+
+  it.effect(
+    "preserves synchronous throws directly from spawner.spawn as defects instead of typing them as ProcessSpawnError",
+    () =>
+      Effect.gen(function* () {
+        const directBoom = new Error("sync-spawner-throw");
+        const spawner = ChildProcessSpawner.make(() => {
+          throw directBoom;
+        });
+
+        const exit = yield* runWith(spawner)({
+          command: "jj",
+          args: ["--version"],
+          cwd: "/repo",
+        }).pipe(Effect.exit);
+
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          expect(Cause.hasDies(exit.cause)).toBe(true);
+          expect(Cause.squash(exit.cause)).toBe(directBoom);
+        }
+      }),
   );
 });
 

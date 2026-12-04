@@ -41,6 +41,8 @@ export interface SourceControlProcessInput {
   readonly concurrency?: { readonly key: string; readonly limit: number };
 }
 
+export type SourceControlGitProcessInput = Omit<SourceControlProcessInput, "command">;
+
 export interface SourceControlProcessOutput {
   readonly exitCode: ChildProcessSpawner.ExitCode;
   readonly stdout: string;
@@ -93,6 +95,19 @@ export class SourceControlHost extends Context.Service<
         readonly maxOutputBytes?: number;
         readonly appendTruncationMarker?: boolean;
       }) => Effect.Effect<SourceControlGitOutput, GitCommandError>;
+      readonly executeExplicit: (input: {
+        readonly operation: string;
+        readonly cwd: string;
+        readonly args: ReadonlyArray<string>;
+        readonly maxOutputBytes?: number;
+        readonly appendTruncationMarker?: boolean;
+      }) => Effect.Effect<SourceControlGitOutput, GitCommandError>;
+      readonly runAutomaticProcess: (
+        input: SourceControlGitProcessInput,
+      ) => Effect.Effect<SourceControlProcessOutput, VcsError>;
+      readonly runExplicitProcess: (
+        input: SourceControlGitProcessInput,
+      ) => Effect.Effect<SourceControlProcessOutput, VcsError>;
       readonly resolveCommit: (input: {
         readonly cwd: string;
         readonly revision: string;
@@ -118,6 +133,9 @@ export class SourceControlHost extends Context.Service<
       readonly fetchRemoteTrackingBranch: (
         input: SourceControlGitRemoteBranch,
       ) => Effect.Effect<void, GitCommandError>;
+      readonly fetchRemoteTrackingBranchExplicit: (
+        input: SourceControlGitRemoteBranch,
+      ) => Effect.Effect<void, GitCommandError>;
       readonly setBranchUpstream: (
         input: SourceControlGitRemoteBranch & { readonly branch: string },
       ) => Effect.Effect<void, GitCommandError>;
@@ -131,6 +149,11 @@ export class SourceControlHost extends Context.Service<
         readonly startPoint: string;
       }) => Effect.Effect<void, GitCommandError>;
       readonly writeConfigValue: (input: {
+        readonly cwd: string;
+        readonly key: string;
+        readonly value: string;
+      }) => Effect.Effect<void, GitCommandError>;
+      readonly writeConfigValueExplicit: (input: {
         readonly cwd: string;
         readonly key: string;
         readonly value: string;

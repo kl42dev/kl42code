@@ -36,7 +36,7 @@ describe("VcsDriverRegistry", () => {
       ),
       Layer.provide(
         Layer.mock(VcsProcess.VcsProcess)({
-          run: (input) =>
+          runGit: (input) =>
             Effect.gen(function* () {
               const fs = yield* FileSystem.FileSystem;
               const path = yield* Path.Path;
@@ -139,7 +139,7 @@ describe("VcsDriverRegistry", () => {
       ),
       Layer.provide(
         Layer.mock(VcsProcess.VcsProcess)({
-          run: (input) =>
+          runGit: (input) =>
             normalizeGitArgs(input.args).join(" ") === DETECT_COMMAND
               ? Effect.succeed(detectOutput)
               : Effect.fail(

@@ -380,6 +380,7 @@ export async function buildPiDurableRuntime(input: BuildInput) {
     });
     await NodeFSP.chmod(NodePath.join(temporary, HOST_FILE), 0o644);
 
+    // oxlint-disable-next-line t3code/no-raw-git-process -- Pi runtime build script outside T3 runtime.
     const { stdout: commit } = await execFile("git", ["rev-parse", "HEAD"], { cwd: repoRoot });
     const manifest = {
       version: 1,

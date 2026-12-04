@@ -106,6 +106,9 @@ function makeLayer(input: {
     ensureRemote: vi.fn<HostGit["ensureRemote"]>(() => Effect.succeed("octocat")),
     fetchRemoteBranch: vi.fn<HostGit["fetchRemoteBranch"]>(() => Effect.void),
     fetchRemoteTrackingBranch: vi.fn<HostGit["fetchRemoteTrackingBranch"]>(() => Effect.void),
+    fetchRemoteTrackingBranchExplicit: vi.fn<HostGit["fetchRemoteTrackingBranchExplicit"]>(
+      () => Effect.void,
+    ),
     setBranchUpstream: vi.fn<HostGit["setBranchUpstream"]>(() => Effect.void),
     switchRef: vi.fn<HostGit["switchRef"]>((request) =>
       Effect.succeed({ refName: request.refName }),
@@ -872,6 +875,50 @@ it.effect("checks out fork pull requests through an ensured fork remote", () => 
     });
   }).pipe(Effect.provide(layer));
 });
+
+it.effect(
+  "uses explicit fetch methods for both missing and existing local branches during pull request checkout",
+  () =>
+    Effect.gen(function* () {
+      const sameRepoPr = {
+        ...bitbucketPullRequest,
+        source: {
+          branch: { name: "feature/source-control" },
+          repository: {
+            full_name: "pingdotgg/t3code",
+            workspace: { slug: "pingdotgg" },
+          },
+        },
+      };
+
+      const missing = makeLayer({
+        response: () => Response.json(sameRepoPr),
+        git: { listLocalBranchNames: vi.fn(() => Effect.succeed([])) },
+      });
+      yield* Effect.flatMap(BitbucketApi.BitbucketApi, (bitbucket) =>
+        bitbucket.checkoutPullRequest({ cwd: "/repo", reference: "42" }),
+      ).pipe(Effect.provide(missing.layer));
+      assert.strictEqual(missing.git.fetchRemoteBranch.mock.calls.length, 1);
+      assert.strictEqual(missing.git.fetchRemoteTrackingBranch.mock.calls.length, 0);
+      assert.strictEqual(missing.git.fetchRemoteTrackingBranchExplicit.mock.calls.length, 0);
+
+      const existing = makeLayer({
+        response: () => Response.json(sameRepoPr),
+        git: { listLocalBranchNames: vi.fn(() => Effect.succeed(["feature/source-control"])) },
+      });
+      yield* Effect.flatMap(BitbucketApi.BitbucketApi, (bitbucket) =>
+        bitbucket.checkoutPullRequest({ cwd: "/repo", reference: "42" }),
+      ).pipe(Effect.provide(existing.layer));
+      assert.strictEqual(existing.git.fetchRemoteBranch.mock.calls.length, 0);
+      assert.strictEqual(existing.git.fetchRemoteTrackingBranch.mock.calls.length, 0);
+      assert.strictEqual(existing.git.fetchRemoteTrackingBranchExplicit.mock.calls.length, 1);
+      assert.deepStrictEqual(existing.git.fetchRemoteTrackingBranchExplicit.mock.calls[0]?.[0], {
+        cwd: "/repo",
+        remoteName: "origin",
+        remoteBranch: "feature/source-control",
+      });
+    }),
+);
 
 it.effect("refuses a url that points away from the configured Bitbucket", () => {
   const { layer, execute } = makeLayer({ response: () => new Response("{}", { status: 200 }) });

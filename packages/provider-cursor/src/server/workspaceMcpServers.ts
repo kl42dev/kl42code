@@ -1,13 +1,18 @@
 // The SDK leaves editor variables literal; agent-level stdio clients take precedence.
 import type { McpServerConfig } from "@cursor/sdk";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import {
+  collectSpawnedCommand,
+  PROBE_FORCE_KILL_AFTER,
+} from "@t3tools/provider-core/server/snapshotProbe";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as ChildProcess from "effect/process/ChildProcess";
-import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
+import * as GitProcess from "@t3tools/shared/GitProcess";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 // The SDK's own placeholder grammar: `${env:NAME}`, `${NAME}` and `${NAME:-default}`.
@@ -83,6 +88,9 @@ function cursorProjectSlug(projectRoot: string): string {
 export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(function* (
   cwd: string,
   environment: NodeJS.ProcessEnv,
+  options?: {
+    readonly spawnGit?: ProviderHost.ProviderHostSpawnGit;
+  },
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -100,10 +108,54 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
     );
 
   const hostEnvironment = yield* HostProcess.Environment;
-  const root = yield* spawnAndCollect(
-    "git",
-    ChildProcess.make("git", ["rev-parse", "--show-toplevel"], { cwd }),
-  ).pipe(Effect.option);
+  const hostSpawnGit =
+    options?.spawnGit ??
+    Option.getOrUndefined(
+      Option.flatMap(yield* Effect.serviceOption(ProviderHost.ProviderHost), (host) =>
+        Option.fromUndefinedOr(host.spawnGit),
+      ),
+    );
+  const spawnGit: ProviderHost.ProviderHostSpawnGit | undefined =
+    hostSpawnGit ??
+    (yield* Effect.gen(function* () {
+      const gitProcessOption = yield* Effect.serviceOption(GitProcess.GitProcess);
+      const gitProcess = Option.isSome(gitProcessOption)
+        ? Option.some(gitProcessOption.value)
+        : yield* Option.match(
+            yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner),
+            {
+              onNone: () => Effect.succeed(Option.none<GitProcess.GitProcessShape>()),
+              onSome: (spawner) =>
+                GitProcess.make.pipe(
+                  Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                  Effect.asSome,
+                ),
+            },
+          );
+      return Option.match(gitProcess, {
+        onNone: () => undefined,
+        onSome:
+          (service): ProviderHost.ProviderHostSpawnGit =>
+          (input) =>
+            service.spawn({
+              ...input,
+              executionClass: "automatic",
+              resolveExecutable: false,
+            }),
+      });
+    }));
+  const root = spawnGit
+    ? yield* collectSpawnedCommand(
+        "git",
+        spawnGit({
+          operation: "cursorWorkspaceMcpServers.resolveGitTopLevel",
+          checkout: cwd,
+          args: ["rev-parse", "--show-toplevel"],
+          cwd,
+          forceKillAfter: PROBE_FORCE_KILL_AFTER,
+        }),
+      ).pipe(Effect.option)
+    : Option.none();
   const projectRoot = Option.isSome(root) && root.value.code === 0 ? root.value.stdout.trim() : cwd;
   const userHome = yield* HostProcess.HomeDirectory;
   const cursorDataDirectory = hostEnvironment.CURSOR_DATA_DIR || path.join(userHome, ".cursor");

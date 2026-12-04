@@ -91,48 +91,60 @@ export const make = Effect.gen(function* () {
     const executable = input.executable;
     const versionArgs = input.versionArgs;
 
-    return process
-      .run({
-        operation: "source-control.discovery.probe",
-        command: executable,
-        args: versionArgs,
-        cwd: config.cwd,
-        timeoutMs: 5_000,
-        maxOutputBytes: 8_000,
-        appendTruncationMarker: true,
-      })
-      .pipe(
-        Effect.map(
-          (result) =>
-            ({
-              kind: input.kind,
-              label: input.label,
-              executable,
-              implemented: input.implemented,
-              status: "available" as const,
-              version: Option.orElse(firstNonEmptyLine(result.stdout), () =>
-                firstNonEmptyLine(result.stderr),
-              ),
-              installHint: input.installHint,
-              detail: Option.none<string>(),
-            }) satisfies DiscoveryProbeResult<Kind>,
-        ),
-        Effect.catch((cause) =>
-          Effect.gen(function* () {
-            const installHint = yield* failedProbeHint(input, cause);
-            return {
-              kind: input.kind,
-              label: input.label,
-              executable,
-              implemented: input.implemented,
-              status: "missing" as const,
-              version: Option.none<string>(),
-              installHint,
-              detail: detailFromCause(cause),
-            } satisfies DiscoveryProbeResult<Kind>;
-          }),
-        ),
-      );
+    const runProbe =
+      input.kind === "git"
+        ? process.runGit({
+            operation: "source-control.discovery.probe",
+            executionClass: "automatic",
+            checkout: config.cwd,
+            args: versionArgs,
+            cwd: config.cwd,
+            timeoutMs: 5_000,
+            maxOutputBytes: 8_000,
+            appendTruncationMarker: true,
+          })
+        : process.run({
+            operation: "source-control.discovery.probe",
+            command: executable,
+            args: versionArgs,
+            cwd: config.cwd,
+            timeoutMs: 5_000,
+            maxOutputBytes: 8_000,
+            appendTruncationMarker: true,
+          });
+
+    return runProbe.pipe(
+      Effect.map(
+        (result) =>
+          ({
+            kind: input.kind,
+            label: input.label,
+            executable,
+            implemented: input.implemented,
+            status: "available" as const,
+            version: Option.orElse(firstNonEmptyLine(result.stdout), () =>
+              firstNonEmptyLine(result.stderr),
+            ),
+            installHint: input.installHint,
+            detail: Option.none<string>(),
+          }) satisfies DiscoveryProbeResult<Kind>,
+      ),
+      Effect.catch((cause) =>
+        Effect.gen(function* () {
+          const installHint = yield* failedProbeHint(input, cause);
+          return {
+            kind: input.kind,
+            label: input.label,
+            executable,
+            implemented: input.implemented,
+            status: "missing" as const,
+            version: Option.none<string>(),
+            installHint,
+            detail: detailFromCause(cause),
+          } satisfies DiscoveryProbeResult<Kind>;
+        }),
+      ),
+    );
   };
 
   return SourceControlDiscovery.of({
