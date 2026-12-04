@@ -104,6 +104,36 @@ const captureProcessResult = (input: {
   );
 
 describe("VcsProcess.run", () => {
+  it.live("passes the Git maintenance policy to Git started by a forge helper", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-forge-git-" });
+      const helper = `
+        const { execFileSync } = require("node:child_process");
+        const keys = ["maintenance.auto", "gc.auto", "safe.bareRepository"];
+        const values = keys.map((key) =>
+          execFileSync("git", ["config", "--get", key], { encoding: "utf8" }).trim(),
+        );
+        console.log(JSON.stringify(values));
+      `;
+      const result = yield* run({
+        operation: "test.forgeGitConfig",
+        command: process.execPath,
+        cwd,
+        args: ["-e", helper],
+        env: {
+          GIT_CONFIG_COUNT: "2",
+          GIT_CONFIG_KEY_0: "maintenance.auto",
+          GIT_CONFIG_VALUE_0: "true",
+          GIT_CONFIG_KEY_1: "gc.auto",
+          GIT_CONFIG_VALUE_1: "6700",
+        },
+      });
+
+      expect(JSON.parse(result.stdout)).toEqual(["false", "0", "explicit"]);
+    }).pipe(provideLive, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("explains a locked Git index and allows restore after the lock is released", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

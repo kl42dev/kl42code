@@ -108,6 +108,12 @@ export const gitConfigEnv = (
   };
 };
 
+// Failed auto-GC can leave a new full-size temporary pack after every fetch.
+export const gitMaintenanceEnv = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => {
+  const maintenance = gitConfigEnv(env, "maintenance.auto", "false", platform);
+  return { ...maintenance, ...gitConfigEnv({ ...env, ...maintenance }, "gc.auto", "0", platform) };
+};
+
 /**
  * A project can contain a fake bare repository whose config runs commands such as `core.fsmonitor`.
  * Require `--git-dir` or `GIT_DIR` to open bare repositories; Git before 2.38 ignores this setting.
@@ -170,12 +176,9 @@ export const make = Effect.gen(function* () {
     // A caller without an env overlay previously inherited the process environment.
     const extendEnv = input.env === undefined ? true : input.extendEnv;
     const baseEnv = extendEnv ? { ...globalThis.process.env, ...input.env } : (input.env ?? {});
-    // Failed auto-GC can leave a new full-size temporary pack after every fetch.
-    const maintenanceEnv = gitConfigEnv(baseEnv, "maintenance.auto", "false", hostPlatform);
-    const autoGcEnv = gitConfigEnv({ ...baseEnv, ...maintenanceEnv }, "gc.auto", "0", hostPlatform);
     const command = ChildProcess.make(executable, resolvedArgs, {
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
-      env: { ...input.env, ...maintenanceEnv, ...autoGcEnv },
+      env: { ...input.env, ...gitMaintenanceEnv(baseEnv, hostPlatform) },
       ...(extendEnv !== undefined ? { extendEnv } : {}),
       ...(shell !== undefined ? { shell } : {}),
       ...(input.forceKillAfter !== undefined ? { forceKillAfter: input.forceKillAfter } : {}),

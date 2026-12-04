@@ -193,6 +193,8 @@ export const make = Effect.gen(function* () {
     baseError: VcsProcessErrorContext,
   ) {
     let failedExit = false;
+    const inheritedEnv = { ...process.env, ...input.env };
+    const bareRepositoryEnv = GitProcess.explicitBareRepositoryEnv(inheritedEnv, hostPlatform);
     const commonOptions = {
       args: input.args,
       cwd: input.cwd,
@@ -206,7 +208,10 @@ export const make = Effect.gen(function* () {
         // LANGUAGE leaves LC_CTYPE, which hooks inherit, alone.
         ...(input.isGit ? { LANGUAGE: "C" } : {}),
         ...input.env,
-        ...GitProcess.explicitBareRepositoryEnv({ ...process.env, ...input.env }, hostPlatform),
+        ...bareRepositoryEnv,
+        ...(input.isGit
+          ? {}
+          : GitProcess.gitMaintenanceEnv({ ...inheritedEnv, ...bareRepositoryEnv }, hostPlatform)),
       },
       timeout: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       maxOutputBytes: input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
