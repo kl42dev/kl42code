@@ -362,6 +362,7 @@ type InventorySubject = {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId | null;
   logicalRootKey: string | null;
+  consumedHomeRoot: boolean;
 };
 type ActiveJob = {
   readonly key: string;
@@ -395,13 +396,21 @@ const deliveryChannelsForDriver = (d: ProviderDriverKind): ReadonlyArray<SkillDe
 const fsFailureStatus = (tag: string): "missing" | "forbidden" | "unreadable" =>
   tag === "NotFound" ? "missing" : tag === "PermissionDenied" ? "forbidden" : "unreadable";
 const sameIdentity = (a: FileStatId, b: FileStatId) => a.dev === b.dev && a.ino === b.ino;
+const homeSkillsRootKey = skillLogicalRootKey({
+  scope: "environment",
+  projectId: null,
+  checkoutKey: null,
+  rootFamily: "neutral",
+});
 function subjectMatchesPlacementChange(subject: InventorySubject, change: SkillPlacementChange) {
-  if (subject.projectId !== change.projectId) return false;
+  if (change.kind === "project-retired") return subject.projectId === change.projectId;
+  if (change.environmentId !== subject.environmentId) return false;
+  if (change.projectId === null)
+    return subject.consumedHomeRoot && change.logicalRootKeys.includes(homeSkillsRootKey);
   return (
-    change.kind === "project-retired" ||
-    (change.environmentId === subject.environmentId &&
-      subject.logicalRootKey !== null &&
-      change.logicalRootKeys.includes(subject.logicalRootKey))
+    subject.projectId === change.projectId &&
+    subject.logicalRootKey !== null &&
+    change.logicalRootKeys.includes(subject.logicalRootKey)
   );
 }
 const sameFileIdentity = (a: FileStatId, b: FileSystem.File.Info) =>
@@ -2032,15 +2041,6 @@ const make = Effect.gen(function* () {
           ? target.workspaceRoot
           : (target.worktreePath ?? target.workspaceRoot);
     }
-    if (target.target.kind === "environment") {
-      subject.logicalRootKey = skillLogicalRootKey({
-        scope: "environment",
-        projectId: null,
-        checkoutKey: null,
-        rootFamily: "neutral",
-      });
-    }
-
     const pathCache = new Map<
       string,
       Effect.Success<ReturnType<typeof resolveSkillPathAncestry>>
@@ -2085,6 +2085,8 @@ const make = Effect.gen(function* () {
     if (home !== undefined) {
       const resolvedHome = yield* resolveCached(home);
       if (resolvedHome.status === "found" && resolvedHome.info.type === "Directory") {
+        // Provider entries can read home before the supplemental scan reaches it.
+        subject.consumedHomeRoot = true;
         pushSpec(resolvedHome.canonicalPath, "neutral");
         const ino = Option.getOrUndefined(resolvedHome.info.ino);
         if (
@@ -2751,6 +2753,7 @@ const make = Effect.gen(function* () {
         environmentId,
         projectId: resolvedTarget.kind === "checkout" ? resolvedTarget.projectId : null,
         logicalRootKey: null,
+        consumedHomeRoot: false,
       },
       (subject) => runEnrichedScanJob(resolvedTarget, includePlacements, subject),
     );

@@ -302,6 +302,19 @@ const placementDatabase = SkillPlacementStore.layer.pipe(Layer.provideMerge(Sqli
 const placementPackage = LibraryPackageId.make("fixture-tools");
 const placementComponent = LibraryComponentId.make("fixture-skill");
 const placementRevision = LibraryRevisionId.make(`sha256:${"a".repeat(64)}`);
+const homeSkillsChange = {
+  kind: "operation",
+  environmentId: ENV_ID,
+  projectId: null,
+  logicalRootKeys: [
+    skillLogicalRootKey({
+      scope: "environment",
+      projectId: null,
+      checkoutKey: null,
+      rootFamily: "neutral",
+    }),
+  ],
+} as const;
 
 const writeCopyFixture = Effect.fn("SkillInventoryTest.writeCopyFixture")(function* (
   skillsRoot: string,
@@ -404,6 +417,145 @@ const seedPlacement = Effect.fn("SkillInventoryTest.seedPlacement")(function* (i
 });
 
 it.layer(NodeServices.layer)("SkillInventory", (it) => {
+  it.effect.each([true, false])(
+    "invalidates a project generation on personal Skills commit only if it read home (home present: %s)",
+    (hasHome) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "skills-home-inventory-" }),
+        );
+        const home = path.join(root, "home");
+        const workspaceRoot = path.join(root, "checkout");
+        if (hasHome) yield* fs.makeDirectory(home);
+        const projectSkills = path.join(workspaceRoot, ".agents", "skills");
+        yield* writeCopyFixture(projectSkills, "project-skill");
+        yield* writeCopyFixture(projectSkills, "second-project-skill");
+        const projectId = ProjectId.make("project-with-personal-inventory");
+        const harness = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot })],
+        });
+        yield* Effect.gen(function* () {
+          const inventory = yield* SkillInventory.SkillInventory;
+          const changes = yield* SkillPlacementChanges;
+          const sql = yield* SqlClient.SqlClient;
+          const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const request = {
+            target: { kind: "project" as const, projectId },
+            includePlacements: true,
+          };
+          const before = yield* inventory.listInventory({ ...request, limit: 1 }, context);
+          const cursor = before.nextCursor ?? assert.fail("Missing project inventory cursor");
+
+          yield* writeCopyFixture(path.join(home, ".agents", "skills"), "new-personal-skill");
+          yield* NodeSqlite.withDurableTransaction(sql)(
+            seedPlacement({ id: "1", cwd: home, projectId: null, leaf: "new-personal-skill" }).pipe(
+              Effect.andThen(sql.afterCommit(changes.notify(homeSkillsChange))),
+            ),
+          );
+
+          const after = yield* inventory.listInventory(request, context);
+          const expected = ["project-skill", "second-project-skill"];
+          if (hasHome) expected.push("new-personal-skill");
+          assert.sameMembers(
+            after.rows.map(({ name }) => name),
+            expected,
+          );
+          const continuation = inventory.listInventory({ ...request, cursor }, context);
+          if (hasHome) {
+            assert.propertyVal(yield* continuation.pipe(Effect.flip), "reason", "cursor-expired");
+          } else {
+            assert.equal((yield* continuation).snapshotId, before.snapshotId);
+          }
+        }).pipe(Effect.provide(harness));
+      }).pipe(Effect.provide(Layer.merge(placementDatabase, Executor.layerPlacementChanges))),
+  );
+
+  it.effect(
+    "drops an in-flight project scan that read a personal provider entry before removal",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "skills-home-scan-" }),
+        );
+        const home = path.join(root, "home");
+        const workspaceRoot = path.join(root, "checkout");
+        yield* fs.makeDirectory(workspaceRoot);
+        const personal = yield* writeCopyFixture(path.join(home, ".agents", "skills"), "personal");
+        const placementId = yield* seedPlacement({
+          id: "1",
+          cwd: home,
+          projectId: null,
+          leaf: "personal",
+        });
+        const readEntry = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const projectId = ProjectId.make("project-scanning-personal-skills");
+        const harness = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot })],
+          providers: () => [
+            makeProvider({
+              instanceId: "codex",
+              driver: "codex",
+              skills: [{ name: "personal", path: personal.file, enabled: true, scope: "personal" }],
+            }),
+          ],
+          fileSystemLayer: Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.make({
+              ...fs,
+              lstat: (candidate) =>
+                fs
+                  .lstat(candidate)
+                  .pipe(
+                    Effect.tap(() =>
+                      candidate === personal.file
+                        ? Deferred.succeed(readEntry, undefined).pipe(
+                            Effect.andThen(Deferred.await(resume)),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
+            }),
+          ),
+        });
+        yield* Effect.gen(function* () {
+          const inventory = yield* SkillInventory.SkillInventory;
+          const changes = yield* SkillPlacementChanges;
+          const sql = yield* SqlClient.SqlClient;
+          const scan = yield* inventory
+            .listInventory(
+              { target: { kind: "project", projectId }, includePlacements: true },
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+            )
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Effect.gen(function* () {
+            yield* Deferred.await(readEntry);
+            yield* fs.rename(personal.dir, path.join(root, "removed-personal-skill"));
+            yield* NodeSqlite.withDurableTransaction(sql)(
+              sql`DELETE FROM skill_placements WHERE placement_id = ${placementId}`.pipe(
+                Effect.andThen(sql.afterCommit(changes.notify(homeSkillsChange))),
+              ),
+            );
+          }).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+          const invalidated = yield* Fiber.join(scan);
+          assert.equal(invalidated._tag, "Failure");
+          if (invalidated._tag === "Failure") {
+            assert.propertyVal(invalidated.failure, "reason", "snapshot-changed");
+          }
+        }).pipe(Effect.provide(harness));
+      }).pipe(Effect.provide(Layer.merge(placementDatabase, Executor.layerPlacementChanges))),
+  );
+
   it.effect("enriches only the opted-in verified checkout and never adopts portable lineage", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
