@@ -1133,10 +1133,67 @@ const make = Effect.gen(function* () {
       });
   });
 
+  const SKILLS_MAINTENANCE_SLOT_PATTERN = /^\.t3-skill-(stage|quarantine|swap)-([a-f0-9]{32})$/u;
+
+  const matchesSkillsSlotName = (name: string, slotMode: "root" | "swap"): boolean => {
+    const match = SKILLS_MAINTENANCE_SLOT_PATTERN.exec(name);
+    if (match === null) return false;
+    const kind = match[1];
+    return slotMode === "swap" ? kind === "swap" : kind === "stage" || kind === "quarantine";
+  };
+
   type MaintenanceDirectoryProof = {
     readonly path: string;
     readonly identity: { readonly dev: bigint; readonly ino: bigint };
   };
+
+  const observeDirectorySlotsNoFollow = Effect.fnUntraced(function* (
+    dir: MaintenanceDirectoryProof,
+    slotMode: "root" | "swap",
+  ): Effect.fn.Return<SkillsMaintenanceSlotState, never> {
+    const statExit = yield* Effect.exit(fs.lstat(dir.path));
+    if (Exit.isFailure(statExit)) {
+      if (Cause.hasInterruptsOnly(statExit.cause)) {
+        return yield* Effect.failCause(statExit.cause as Cause.Cause<never>);
+      }
+      const failure = Cause.findErrorOption(statExit.cause);
+      if (
+        slotMode === "swap" &&
+        Option.isSome(failure) &&
+        failure.value.reason._tag === "NotFound"
+      ) {
+        return "none";
+      }
+      return "unobservable";
+    }
+    const info = statExit.value;
+    if (
+      info.type !== "Directory" ||
+      info.dev !== dir.identity.dev ||
+      Option.isNone(info.ino) ||
+      info.ino.value !== dir.identity.ino
+    ) {
+      return "unobservable";
+    }
+    const listExit = yield* Effect.exit(fs.readDirectory(dir.path));
+    if (Exit.isFailure(listExit)) {
+      if (Cause.hasInterruptsOnly(listExit.cause)) {
+        return yield* Effect.failCause(listExit.cause as Cause.Cause<never>);
+      }
+      const failure = Cause.findErrorOption(listExit.cause);
+      if (
+        slotMode === "swap" &&
+        Option.isSome(failure) &&
+        failure.value.reason._tag === "NotFound"
+      ) {
+        return "none";
+      }
+      return "unobservable";
+    }
+    return listExit.value.some((name) => matchesSkillsSlotName(name, slotMode))
+      ? "present"
+      : "none";
+  });
 
   const observeOptionalParentDir = Effect.fnUntraced(function* (
     dirPath: string,
@@ -1175,9 +1232,6 @@ const make = Effect.gen(function* () {
   const observeMaintenanceSlots = Effect.fnUntraced(function* (
     boundary: MaintenanceDirectoryProof,
   ): Effect.fn.Return<SkillsMaintenanceSlotState, never> {
-    if (!isSupportedWorkerHost(hostPlatform, hostArchitecture)) {
-      return "none";
-    }
     const agents = yield* observeOptionalParentDir(
       path.join(boundary.path, ".agents"),
       boundary.identity.dev,
@@ -1193,6 +1247,13 @@ const make = Effect.gen(function* () {
       );
       if (skills.kind === "unobservable") return "unobservable";
       parents = skills.kind === "directory" ? [agents.proof, skills.proof] : [agents.proof, null];
+    }
+    if (!isSupportedWorkerHost(hostPlatform, hostArchitecture)) {
+      const rootState = yield* observeDirectorySlotsNoFollow(boundary, "root");
+      if (rootState !== "none") return rootState;
+      const skillsParent = parents[1];
+      if (skillsParent === null) return "none";
+      return yield* observeDirectorySlotsNoFollow(skillsParent, "swap");
     }
     const exit = yield* Effect.exit(
       skillWorker.dispatch({

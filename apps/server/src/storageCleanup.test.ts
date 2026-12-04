@@ -6509,4 +6509,249 @@ await runSkillMutationWorker({
         );
       }).pipe(Effect.provide(skillsTestBaseLayer)),
   );
+
+  it.live(
+    "observes leftover quarantine, stage, and swap slots via no-follow listings on unsupported hosts, with and without claims, and removes clean checkouts (R-94b)",
+    () =>
+      Effect.gen(function* () {
+        const opHex = "0123456789abcdef0123456789abcdef";
+        const slotCases = [
+          {
+            kind: "quarantine",
+            relPath: `.t3-skill-quarantine-${opHex}`,
+          },
+          {
+            kind: "stage",
+            relPath: `.t3-skill-stage-${opHex}`,
+          },
+          {
+            kind: "swap",
+            relPath: `.agents/skills/.t3-skill-swap-${opHex}`,
+          },
+        ] as const;
+
+        // 1. Without claims: each slot kind keeps on an unsupported host; clearing removes cleanly.
+        for (const slotCase of slotCases) {
+          const fx = yield* createSkillsMaintenanceFixture();
+          fx.setPolicy("tracked-changes");
+          const threadId = ThreadId.make(`thread-r94b-noclaim-${slotCase.kind}`);
+          const { wtPath } = yield* fx.addWorktree(`r94b-noclaim-${slotCase.kind}`, threadId);
+          const slotDir = fx.path.join(wtPath, slotCase.relPath);
+          yield* fx.fs.makeDirectory(slotDir, { recursive: true });
+          yield* fx.fs.writeFileString(
+            fx.path.join(slotDir, "SKILL.md"),
+            `# R-94b ${slotCase.kind} bytes\n`,
+          );
+
+          let workerCalls = 0;
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            const kept = yield* cleanup.runNow;
+            expect(kept.counts.removed).toBe(0);
+            expect(kept.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "kept",
+              reason: "Leftover Skills operation files remain in this checkout",
+            });
+            expect(NodeFS.readFileSync(fx.path.join(slotDir, "SKILL.md"), "utf8")).toContain(
+              `# R-94b ${slotCase.kind} bytes`,
+            );
+            expect(workerCalls).toBe(0);
+
+            // Clearing the slot permits removal on the same unsupported host without calling worker.
+            NodeFS.rmSync(slotDir, { recursive: true, force: true });
+            const removed = yield* cleanup.runNow;
+            expect(removed.counts.removed).toBe(1);
+            expect(removed.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(NodeFS.existsSync(wtPath)).toBe(false);
+            expect(workerCalls).toBe(0);
+          }).pipe(
+            Effect.provide(
+              fx.buildRuntimeLayer({
+                architecture: "ia32",
+                wrapWorker: (base) => ({
+                  ...base,
+                  dispatch: (job) => {
+                    if (job.op === "listLeftovers") workerCalls += 1;
+                    return base.dispatch(job);
+                  },
+                }),
+              }),
+            ),
+          );
+        }
+
+        // 2. With active Copy repair-required claim: each slot kind keeps for the claim on win32/x64.
+        for (const slotCase of slotCases) {
+          const fx = yield* createSkillsMaintenanceFixture();
+          fx.setPolicy("tracked-changes");
+          const threadId = ThreadId.make(`thread-r94b-claim-${slotCase.kind}`);
+          const { wtPath } = yield* fx.addWorktree(`r94b-claim-${slotCase.kind}`, threadId);
+          const slotDir = fx.path.join(wtPath, slotCase.relPath);
+          yield* fx.fs.makeDirectory(slotDir, { recursive: true });
+          yield* fx.fs.writeFileString(
+            fx.path.join(slotDir, "SKILL.md"),
+            `# R-94b claimed ${slotCase.kind}\n`,
+          );
+
+          let workerCalls = 0;
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const journal = yield* SkillJournal.SkillOperationJournal;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            const wtStat = NodeFS.lstatSync(wtPath, { bigint: true });
+            const canonicalWt = NodeFS.realpathSync(wtPath);
+            const rootKeys = buildMaintenanceRootKeys({
+              projectId: SKILLS_PROJECT_ID,
+              canonicalCheckoutPath: canonicalWt,
+              boundaryIdentity: { dev: wtStat.dev, ino: wtStat.ino },
+            });
+            const reserved = yield* journal.reserve(
+              {
+                issuerSessionId: SKILLS_SESSION.sessionId,
+                requestId: SkillOperationRequestId.make(`req-r94b-${slotCase.kind}`),
+                targetIdentity: SkillOperationTargetIdentity.make(`skill:v1:r94b-${slotCase.kind}`),
+                kind: "remove-copy",
+                preconditionDigest: "c".repeat(64),
+                plan: {
+                  executorVersion: 1,
+                  plan: { copyVersion: 1, witness: { boundaryPath: canonicalWt } },
+                },
+                steps: [{ preimage: "before", postimage: "after", undo: null }],
+              },
+              {
+                projectId: SKILLS_PROJECT_ID,
+                claims: [
+                  {
+                    logicalRootKey: rootKeys.logicalRootKeys[0]!,
+                    physicalRootKey: rootKeys.physicalRootKeys[0]!,
+                    leafKey: "leaf-a",
+                  },
+                ],
+                checkLive: Effect.succeed(true),
+              },
+            );
+            yield* journal.finish(reserved.operation.opId, "repair-required");
+
+            const keptByClaim = yield* cleanup.runNow;
+            expect(keptByClaim.counts.removed).toBe(0);
+            expect(keptByClaim.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "kept",
+              reason: "A Skills operation requires repair in this checkout",
+            });
+            expect(workerCalls).toBe(0);
+
+            // Retiring the claim still leaves the slot, which keeps on the unsupported host.
+            yield* journal.retireRepair(reserved.operation.opId);
+            const keptBySlot = yield* cleanup.runNow;
+            expect(keptBySlot.counts.removed).toBe(0);
+            expect(keptBySlot.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "kept",
+              reason: "Leftover Skills operation files remain in this checkout",
+            });
+            expect(workerCalls).toBe(0);
+          }).pipe(
+            Effect.provide(
+              fx.buildRuntimeLayer({
+                platform: "win32",
+                architecture: "x64",
+                wrapWorker: (base) => ({
+                  ...base,
+                  dispatch: (job) => {
+                    if (job.op === "listLeftovers") workerCalls += 1;
+                    return base.dispatch(job);
+                  },
+                }),
+              }),
+            ),
+          );
+        }
+
+        // 3. Listing failure (unreadable .agents/skills) on unsupported host fails closed as unobservable,
+        //    and a separate clean checkout on the same unsupported host is removed.
+        const fxUnreadable = yield* createSkillsMaintenanceFixture();
+        fxUnreadable.setPolicy("tracked-changes");
+        const { wtPath: wtUnreadable } = yield* fxUnreadable.addWorktree(
+          "r94b-unreadable",
+          ThreadId.make("thread-r94b-unreadable"),
+        );
+        const skillsDir = fxUnreadable.path.join(wtUnreadable, ".agents", "skills");
+        yield* fxUnreadable.fs.makeDirectory(skillsDir, { recursive: true });
+        let locked = false;
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const kept = yield* cleanup.runNow;
+          expect(kept.counts.removed).toBe(0);
+          expect(kept.entries.find((e) => e.path === wtUnreadable)).toMatchObject({
+            outcome: "kept",
+            reason: "Skills safety state could not be verified",
+          });
+          expect(locked).toBe(true);
+        }).pipe(
+          Effect.ensuring(Effect.sync(() => NodeFS.chmodSync(skillsDir, 0o755))),
+          Effect.provide(
+            fxUnreadable.buildRuntimeLayer({
+              architecture: "ia32",
+              wrapJournal: (base) => ({
+                ...base,
+                findActiveClaimForRoots: (input) =>
+                  base.findActiveClaimForRoots(input).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        if (!locked) {
+                          locked = true;
+                          NodeFS.chmodSync(skillsDir, 0o000);
+                        }
+                      }),
+                    ),
+                  ),
+              }),
+            }),
+          ),
+        );
+
+        const fxClean = yield* createSkillsMaintenanceFixture();
+        fxClean.setPolicy("tracked-changes");
+        const { wtPath: wtClean } = yield* fxClean.addWorktree(
+          "r94b-clean",
+          ThreadId.make("thread-r94b-clean"),
+        );
+        let cleanWorkerCalls = 0;
+        yield* Effect.gen(function* () {
+          const startup = yield* SkillStartup.SkillOperationStartup;
+          const cleanup = yield* StorageCleanup.StorageCleanup;
+          expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+          const removed = yield* cleanup.runNow;
+          expect(removed.counts.removed).toBe(1);
+          expect(removed.entries.find((e) => e.path === wtClean)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(NodeFS.existsSync(wtClean)).toBe(false);
+          expect(cleanWorkerCalls).toBe(0);
+        }).pipe(
+          Effect.provide(
+            fxClean.buildRuntimeLayer({
+              architecture: "ia32",
+              wrapWorker: (base) => ({
+                ...base,
+                dispatch: (job) => {
+                  if (job.op === "listLeftovers") cleanWorkerCalls += 1;
+                  return base.dispatch(job);
+                },
+              }),
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
 });
