@@ -4,7 +4,10 @@ import { ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES, ActivePromptSkillName } from "./
 import { NonNegativeInt, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { LibraryComponentId, LibraryPackageId, LibraryRevisionId } from "./library.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { SkillCursor, SkillRowId, SkillSnapshotId } from "./skillInventoryIds.ts";
 import { SkillPlacementId } from "./skillOperations.ts";
+
+export { SkillCursor, SkillRowId, SkillSnapshotId } from "./skillInventoryIds.ts";
 
 export const SKILL_INVENTORY_ORIGINS = ["provider", "supplemental"] as const;
 export const SKILL_INVENTORY_STATES = ["active"] as const;
@@ -31,12 +34,6 @@ export const SKILL_INVENTORY_DISABLED_REASONS = [
   "invalid",
 ] as const;
 
-export const SkillRowId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u));
-export type SkillRowId = typeof SkillRowId.Type;
-export const SkillSnapshotId = SkillRowId;
-export type SkillSnapshotId = typeof SkillSnapshotId.Type;
-export const SkillCursor = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,512}$/u));
-export type SkillCursor = typeof SkillCursor.Type;
 const Label = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 const SmallTag = TrimmedNonEmptyString.check(Schema.isMaxLength(32));
 const FileToken = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256));

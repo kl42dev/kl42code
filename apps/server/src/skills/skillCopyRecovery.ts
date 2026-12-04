@@ -40,7 +40,6 @@ import {
 
 export const COPY_STRICT_SCHEMA = SKILL_WITNESS_STRICT_SCHEMA;
 const SAFE_REASON_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u;
-const RESERVED_SLOT_LEAF_PATTERN = /^\.t3-skill-(?:stage|quarantine|swap)-/u;
 
 export const CopyInstallStepKindSchema = Schema.Literals(["ensure-git-exclude", "publish-copy"]);
 export type CopyInstallStepKind = typeof CopyInstallStepKindSchema.Type;
@@ -257,11 +256,6 @@ export function decodeCopyPersistedPlan(value: unknown): Option.Option<CopyPersi
 
 export function copySha256Hex(input: string): string {
   return NodeCrypto.createHash("sha256").update(input, "utf8").digest("hex");
-}
-
-export function isReservedSkillLeafName(leaf: string): boolean {
-  const folded = leaf.toLowerCase();
-  return folded === ".git" || RESERVED_SLOT_LEAF_PATTERN.test(folded);
 }
 
 export function hasExactNeutralParentPath(boundaryPath: string, parentPath: string): boolean {
