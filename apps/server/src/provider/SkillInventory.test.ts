@@ -475,9 +475,13 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
       }).pipe(Effect.provide(Layer.merge(placementDatabase, Executor.layerPlacementChanges))),
   );
 
-  it.effect(
-    "drops an in-flight project scan that read a personal provider entry before removal",
-    () =>
+  it.effect.each([
+    { target: "project", cut: "definition" },
+    { target: "project", cut: "home" },
+    { target: "environment", cut: "home" },
+  ] as const)(
+    "drops an in-flight $target scan after a home commit during the $cut lookup",
+    ({ target, cut }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -494,9 +498,102 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           projectId: null,
           leaf: "personal",
         });
-        const readEntry = yield* Deferred.make<void>();
+        const lookupStarted = yield* Deferred.make<void>();
         const resume = yield* Deferred.make<void>();
+        const atCut = Deferred.succeed(lookupStarted, undefined).pipe(
+          Effect.andThen(Deferred.await(resume)),
+        );
+        let providerListed = false;
+        let providerSkills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "personal", path: personal.file, enabled: true, scope: "personal" },
+        ];
         const projectId = ProjectId.make("project-scanning-personal-skills");
+        const harness = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot })],
+          providers: () => {
+            providerListed = true;
+            return [makeProvider({ instanceId: "codex", driver: "codex", skills: providerSkills })];
+          },
+          fileSystemLayer: Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.make({
+              ...fs,
+              lstat: (candidate) =>
+                Effect.suspend(() => {
+                  const stat = fs.lstat(candidate);
+                  if (!providerListed) return stat;
+                  if (cut === "home" && candidate === home) return atCut.pipe(Effect.andThen(stat));
+                  if (cut === "definition" && candidate === personal.file) {
+                    return stat.pipe(Effect.tap(() => atCut));
+                  }
+                  return stat;
+                }),
+            }),
+          ),
+        });
+        yield* Effect.gen(function* () {
+          const inventory = yield* SkillInventory.SkillInventory;
+          const changes = yield* SkillPlacementChanges;
+          const sql = yield* SqlClient.SqlClient;
+          const request = {
+            target:
+              target === "project"
+                ? { kind: "project" as const, projectId }
+                : { kind: "environment" as const },
+            includePlacements: true,
+          };
+          const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const scan = yield* inventory
+            .listInventory(request, context)
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Effect.gen(function* () {
+            yield* Deferred.await(lookupStarted);
+            yield* fs.rename(personal.dir, path.join(root, "removed-personal-skill"));
+            yield* NodeSqlite.withDurableTransaction(sql)(
+              sql`DELETE FROM skill_placements WHERE placement_id = ${placementId}`.pipe(
+                Effect.andThen(sql.afterCommit(changes.notify(homeSkillsChange))),
+              ),
+            );
+            providerSkills = [];
+          }).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+          const invalidated = yield* Fiber.join(scan);
+          const cached = yield* inventory.listInventory(request, context);
+          assert.notInclude(
+            cached.rows.map(({ name }) => name),
+            "personal",
+          );
+          assert.equal(invalidated._tag, "Failure");
+          if (invalidated._tag === "Failure") {
+            assert.propertyVal(invalidated.failure, "reason", "snapshot-changed");
+          }
+        }).pipe(Effect.provide(harness));
+      }).pipe(Effect.provide(Layer.merge(placementDatabase, Executor.layerPlacementChanges))),
+  );
+
+  it.effect.each(["PermissionDenied", "NotFound"] as const)(
+    "expires a personal provider row and its cursor after a home commit despite a %s home lookup",
+    (fault) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "skills-home-lookup-" }),
+        );
+        const home = path.join(root, "home");
+        const workspaceRoot = path.join(root, "checkout");
+        const personal = yield* writeCopyFixture(path.join(home, ".agents", "skills"), "personal");
+        yield* writeCopyFixture(path.join(workspaceRoot, ".agents", "skills"), "local");
+        const placementId = yield* seedPlacement({
+          id: "1",
+          cwd: home,
+          projectId: null,
+          leaf: "personal",
+        });
+        const projectId = ProjectId.make("project-reading-personal-skill");
+        let homeLookupFailed = false;
         const harness = makeSkillInventoryHarness({
           root,
           home,
@@ -514,17 +611,18 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             FileSystem.make({
               ...fs,
               lstat: (candidate) =>
-                fs
-                  .lstat(candidate)
-                  .pipe(
-                    Effect.tap(() =>
-                      candidate === personal.file
-                        ? Deferred.succeed(readEntry, undefined).pipe(
-                            Effect.andThen(Deferred.await(resume)),
-                          )
-                        : Effect.void,
-                    ),
-                  ),
+                Effect.suspend(() => {
+                  if (candidate !== home || homeLookupFailed) return fs.lstat(candidate);
+                  homeLookupFailed = true;
+                  return Effect.fail(
+                    PlatformError.systemError({
+                      _tag: fault,
+                      module: "FileSystem",
+                      method: "lstat",
+                      pathOrDescriptor: candidate,
+                    }),
+                  );
+                }),
             }),
           ),
         });
@@ -532,26 +630,31 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           const inventory = yield* SkillInventory.SkillInventory;
           const changes = yield* SkillPlacementChanges;
           const sql = yield* SqlClient.SqlClient;
-          const scan = yield* inventory
-            .listInventory(
-              { target: { kind: "project", projectId }, includePlacements: true },
-              { sessionId: SESSION_A, scopes: FULL_SCOPES },
-            )
-            .pipe(Effect.result, Effect.forkChild);
-          yield* Effect.gen(function* () {
-            yield* Deferred.await(readEntry);
-            yield* fs.rename(personal.dir, path.join(root, "removed-personal-skill"));
-            yield* NodeSqlite.withDurableTransaction(sql)(
-              sql`DELETE FROM skill_placements WHERE placement_id = ${placementId}`.pipe(
-                Effect.andThen(sql.afterCommit(changes.notify(homeSkillsChange))),
-              ),
-            );
-          }).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
-          const invalidated = yield* Fiber.join(scan);
-          assert.equal(invalidated._tag, "Failure");
-          if (invalidated._tag === "Failure") {
-            assert.propertyVal(invalidated.failure, "reason", "snapshot-changed");
-          }
+          const request = {
+            target: { kind: "project" as const, projectId },
+            includePlacements: true,
+          };
+          const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const personalIdentity = (page: SkillInventoryPage) =>
+            page.rows.find(({ name }) => name === "personal")?.identityMode;
+          const before = yield* inventory.listInventory(request, context);
+          const first = yield* inventory.listInventory({ ...request, limit: 1 }, context);
+          const cursor = first.nextCursor ?? assert.fail("Missing inventory cursor");
+          assert.isTrue(homeLookupFailed);
+          assert.equal(personalIdentity(before), "canonical");
+
+          yield* fs.rename(personal.dir, path.join(root, "removed-personal-skill"));
+          yield* NodeSqlite.withDurableTransaction(sql)(
+            sql`DELETE FROM skill_placements WHERE placement_id = ${placementId}`.pipe(
+              Effect.andThen(sql.afterCommit(changes.notify(homeSkillsChange))),
+            ),
+          );
+          const after = yield* inventory.listInventory(request, context);
+          assert.equal(personalIdentity(after), "lexical");
+          const expired = yield* inventory
+            .listInventory({ ...request, cursor }, context)
+            .pipe(Effect.flip);
+          assert.propertyVal(expired, "reason", "cursor-expired");
         }).pipe(Effect.provide(harness));
       }).pipe(Effect.provide(Layer.merge(placementDatabase, Executor.layerPlacementChanges))),
   );

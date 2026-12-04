@@ -362,7 +362,7 @@ type InventorySubject = {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId | null;
   logicalRootKey: string | null;
-  consumedHomeRoot: boolean;
+  homeRevision: number | null;
 };
 type ActiveJob = {
   readonly key: string;
@@ -403,11 +403,12 @@ const homeSkillsRootKey = skillLogicalRootKey({
   checkoutKey: null,
   rootFamily: "neutral",
 });
+const changesHomeSkills = (change: Extract<SkillPlacementChange, { kind: "operation" }>) =>
+  change.projectId === null && change.logicalRootKeys.includes(homeSkillsRootKey);
 function subjectMatchesPlacementChange(subject: InventorySubject, change: SkillPlacementChange) {
   if (change.kind === "project-retired") return subject.projectId === change.projectId;
   if (change.environmentId !== subject.environmentId) return false;
-  if (change.projectId === null)
-    return subject.consumedHomeRoot && change.logicalRootKeys.includes(homeSkillsRootKey);
+  if (change.projectId === null) return subject.homeRevision !== null && changesHomeSkills(change);
   return (
     subject.projectId === change.projectId &&
     subject.logicalRootKey !== null &&
@@ -722,6 +723,8 @@ const make = Effect.gen(function* () {
   const queuedJobs = new Map<string, ActiveJob>();
   const generations = new Map<string, GenerationEntry>();
   const sessionHandles = new Map<SkillSnapshotId, SessionHandle>();
+  const homeRevisions = new Map<EnvironmentId, number>();
+  const getHomeRevision = (environmentId: EnvironmentId) => homeRevisions.get(environmentId) ?? 0;
   const expiryLock = Semaphore.makeUnsafe(1);
   let expiryFiber: Fiber.Fiber<void, never> | null = null;
   let scheduledExpiryAt = Infinity;
@@ -732,6 +735,9 @@ const make = Effect.gen(function* () {
   };
   if (placementChanges !== undefined) {
     yield* placementChanges.subscribe((change) => {
+      if (change.kind === "operation" && changesHomeSkills(change)) {
+        homeRevisions.set(change.environmentId, getHomeRevision(change.environmentId) + 1);
+      }
       for (const [id, generation] of generations) {
         if (
           generation.subject !== null &&
@@ -826,8 +832,14 @@ const make = Effect.gen(function* () {
     completedAt: number,
     payload: SnapshotPayload,
   ) {
-    if (typeof owner !== "string" && owner.invalidated) {
-      return yield* new SkillInventoryError({ reason: "snapshot-changed" });
+    if (typeof owner !== "string") {
+      const { homeRevision, environmentId } = owner.subject;
+      if (
+        owner.invalidated ||
+        (homeRevision !== null && homeRevision !== getHomeRevision(environmentId))
+      ) {
+        return yield* new SkillInventoryError({ reason: "snapshot-changed" });
+      }
     }
     const canonicalKey = typeof owner === "string" ? null : owner.key;
     const ownerSessionId = typeof owner === "string" ? owner : null;
@@ -2068,11 +2080,13 @@ const make = Effect.gen(function* () {
       (stateDirectory !== null && isWithinExactRoot(path, p, stateDirectory)) ||
       isInternalCanonicalPath(p);
 
+    const homeRevision = getHomeRevision(subject.environmentId);
     const held = yield* collectHeldProviders(heldLexicalCwd, displayCwd, now);
     const protectedRes = yield* collectProtectedRoots(displayCwd, held.allProviders, resolveCached);
     let initialTruncated = protectedRes.truncated;
 
     const home = Option.getOrUndefined(homeDirectory);
+    let absentHomePath: string | undefined;
     let placementTarget: PlacementTarget | undefined;
     const supplementalSpecs: Array<{
       readonly directory: string;
@@ -2087,9 +2101,8 @@ const make = Effect.gen(function* () {
       });
     if (home !== undefined) {
       const resolvedHome = yield* resolveCached(home);
+      if (resolvedHome.status === "not-found") absentHomePath = resolvedHome.canonicalLocation;
       if (resolvedHome.status === "found" && resolvedHome.info.type === "Directory") {
-        // Provider entries can read home before the supplemental scan reaches it.
-        subject.consumedHomeRoot = true;
         pushSpec(resolvedHome.canonicalPath, "neutral");
         const ino = Option.getOrUndefined(resolvedHome.info.ino);
         if (
@@ -2111,6 +2124,7 @@ const make = Effect.gen(function* () {
         }
       }
     }
+    if (absentHomePath === undefined) subject.homeRevision = homeRevision;
     if (target.kind === "checkout" && displayCwd !== null && verifiedCheckout !== null) {
       pushSpec(displayCwd, "workspace");
       const { resolved, identity, registration } = verifiedCheckout;
@@ -2195,7 +2209,10 @@ const make = Effect.gen(function* () {
       pinKey: string | null,
     ): Effect.fn.Return<EnrichedCandidate> {
       const provenanceBase = provenanceFromHeldSkill(skill, displayCwd, home, path);
-      if (!isAbsoluteLocalSkillPath(skill.path)) {
+      const isFile = isAbsoluteLocalSkillPath(skill.path);
+      if (provenanceBase === "user" || (provenanceBase === "neutral" && isFile))
+        subject.homeRevision = homeRevision;
+      if (!isFile) {
         return lexicalCandidate(
           hashId("t3-skill-copy:synthetic:v1", listing.provider.instanceId, skill.path),
           provenanceBase,
@@ -2207,6 +2224,11 @@ const make = Effect.gen(function* () {
       if (resolvedFile.status === "found" && resolvedFile.info.type === "Directory") {
         lexicalFilePath = path.join(lexicalFilePath, "SKILL.md");
         resolvedFile = yield* resolveCached(lexicalFilePath);
+      }
+      if (absentHomePath !== undefined) {
+        const location = toResolvedRoot(resolvedFile);
+        if (location !== null && isWithinExactRoot(path, location.path, absentHomePath))
+          subject.homeRevision = homeRevision;
       }
       if (
         resolvedFile.status !== "found" ||
@@ -2757,7 +2779,7 @@ const make = Effect.gen(function* () {
         environmentId,
         projectId: resolvedTarget.kind === "checkout" ? resolvedTarget.projectId : null,
         logicalRootKey: null,
-        consumedHomeRoot: false,
+        homeRevision: null,
       },
       (subject) => runEnrichedScanJob(resolvedTarget, includePlacements, subject),
     );
