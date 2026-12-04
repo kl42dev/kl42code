@@ -32,7 +32,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { serviceMaintenanceLines } from "../cli/service.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
-import { serviceLauncherLockPath } from "../serviceLauncher.ts";
+import { serviceLauncherLockPath, writeServiceState } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
@@ -1993,6 +1993,65 @@ process.disconnect();
         expect(status.maintenanceReason).toBe("update-fence-unreadable");
         expect(status).toHaveProperty("maintenancePath", fence);
       }),
+  );
+
+  it.effect.each(["stopped", "parked"] as const)(
+    "names the missing selection file instead of treating its fence as orphaned (%s)",
+    (activity) =>
+      Effect.gen(function* () {
+        const { baseDir, fs, service } = yield* makeHarness();
+        const path = yield* Path.Path;
+        const owner = yield* fs.realPath(baseDir);
+        const stateDir = path.join(owner, "userdata");
+        const selectionPath = path.join(owner, "runtime", "service-state.json");
+        const fence = path.join(stateDir, ".service-update-pending");
+        yield* fs.makeDirectory(stateDir, { mode: 0o700 });
+        yield* Effect.promise(async () => {
+          const lease = acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          try {
+            await runSecretStoreTransition({ baseDir: owner, stateDir, command: "upgrade", lease });
+          } finally {
+            lease.release();
+          }
+          await writeServiceState(selectionPath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.2.3",
+            update: {
+              id: "pending",
+              status: "pending",
+              fromVersion: "1.2.3",
+              targetVersion: "1.2.4",
+              dbPath: path.join(stateDir, "statev2.sqlite"),
+            },
+          });
+        });
+        const contents = JSON.stringify({ launcherBaseDir: owner, updateId: "pending" });
+        yield* fs.writeFileString(fence, contents);
+        yield* fs.rename(selectionPath, `${selectionPath}.saved`);
+        if (activity === "parked") {
+          const lifetime = yield* Effect.acquireRelease(
+            Effect.sync(() => new NodeSqlite.DatabaseSync(serviceLauncherLockPath(owner))),
+            (db) => Effect.sync(() => db.close()),
+          );
+          lifetime.exec("BEGIN EXCLUSIVE;");
+          yield* fs.writeFileString(
+            path.join(owner, "runtime", ".service-maintenance-parked"),
+            "selection-unreadable\n",
+          );
+        }
+
+        const lines = (yield* serviceMaintenanceLines(yield* service.status, baseDir)).join("\n");
+
+        expect.soft(lines).toContain(`Recover the service selection at ${selectionPath}`);
+        expect.soft(lines).not.toContain("no update is recorded as pending for it");
+        expect.soft(lines).not.toContain("Removing it by hand");
+        expect.soft(yield* fs.readFileString(fence)).toBe(contents);
+        expect(yield* fs.exists(selectionPath)).toBe(false);
+      }).pipe(Effect.provideService(HostProcess.IsExecutable, false)),
   );
 
   it.effect.each([

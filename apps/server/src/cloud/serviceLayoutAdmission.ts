@@ -15,7 +15,6 @@ import {
 import { probeUntouchedSecretStore, resolveStateDirectory } from "../auth/secretStoreQuickProbe.ts";
 import { readSmallServiceFile } from "./serviceFiles.ts";
 import {
-  expectedServiceUpdateFencePath,
   readServiceUpdateFence,
   resolveDatabasePath,
   serviceDatabaseDirectories,
@@ -31,12 +30,12 @@ export function physicalServiceDatabaseDirectory(stateDir: string, databasePath:
   }
 }
 
-export function hasSelectedRestoreJournal(stateDir: string, databasePath: string) {
-  return (
-    probeUntouchedSecretStore(stateDir) === "restore_journal" ||
-    probeUntouchedSecretStore(
-      NodePath.dirname(expectedServiceUpdateFencePath(stateDir, databasePath)),
-    ) === "restore_journal"
+export function hasServiceRestoreJournal(
+  stateDir: string,
+  directories: ReadonlyArray<string> = serviceDatabaseDirectories(stateDir),
+) {
+  return [stateDir, ...directories].some(
+    (directory) => probeUntouchedSecretStore(directory) === "restore_journal",
   );
 }
 

@@ -35,7 +35,7 @@ import {
 import {
   acquireLiveServiceLayout,
   acquireServiceLayout,
-  hasSelectedRestoreJournal,
+  hasServiceRestoreJournal,
   physicalServiceDatabaseDirectory,
   readServiceLayout,
   blockedStoreUpdateMessage,
@@ -1166,6 +1166,59 @@ function sameServiceSelection(selected: ServiceState, expected: ServiceState): b
     : true;
 }
 
+function decidePendingUpdateStart(
+  stateDir: string,
+  expectedFence: ServiceUpdateFence,
+  facts: Pick<ActiveServiceStartFacts, "stopped" | "serving">,
+  abandonDatabasePath?: string,
+) {
+  const directories = serviceDatabaseDirectories(stateDir);
+  const matchingDirectories: string[] = [];
+  let fence: NonNullable<ActiveServiceStartFacts["fence"]> = { kind: "absent" };
+  try {
+    for (const directory of directories) {
+      const record = readServiceUpdateFence(directory);
+      if (record === undefined) continue;
+      if (record.launcherBaseDir !== expectedFence.launcherBaseDir) {
+        fence = { kind: "foreign" };
+        break;
+      }
+      if (record.updateId !== expectedFence.updateId) {
+        fence = { kind: "own-other-update" };
+        break;
+      }
+      matchingDirectories.push(directory);
+      fence = { kind: "matching" };
+    }
+  } catch (cause) {
+    if (!(cause instanceof ServiceUpdateFenceReadError)) throw cause;
+    fence = { kind: "unreadable", path: cause.path };
+  }
+  const journalDirectories =
+    abandonDatabasePath === undefined
+      ? directories
+      : [
+          NodePath.dirname(expectedServiceUpdateFencePath(stateDir, abandonDatabasePath)),
+          ...matchingDirectories,
+        ];
+  const quick = probeUntouchedSecretStore(stateDir);
+  const blockage = hasServiceRestoreJournal(stateDir, journalDirectories)
+    ? "restore_journal"
+    : quick === "unsafe_layout" ||
+        directories.some((directory) => probeUntouchedSecretStore(directory) === "unsafe_layout")
+      ? "unsafe_layout"
+      : undefined;
+  return decidePendingServiceUpdate({
+    ...facts,
+    phase: "start",
+    selection: "matches",
+    layout: quick === "legacy" || quick === "absent" ? "legacy" : "unproved",
+    update: "pending",
+    fence,
+    ...(blockage === undefined ? {} : { blockage }),
+  });
+}
+
 type RuntimeProof =
   | { readonly status: "missing" | "blocked" }
   | { readonly status: "ready"; readonly stillInstalled: () => Promise<boolean> };
@@ -1652,43 +1705,15 @@ export class Launcher {
           }
         }
       };
-      const observeFence = (): NonNullable<ActiveServiceStartFacts["fence"]> => {
-        let kind: "absent" | "matching" = "absent";
-        try {
-          for (const directory of serviceDatabaseDirectories(stateDir)) {
-            const record = readServiceUpdateFence(directory);
-            if (record === undefined) continue;
-            if (record.launcherBaseDir !== fence.launcherBaseDir) return { kind: "foreign" };
-            if (record.updateId !== fence.updateId) return { kind: "own-other-update" };
-            kind = "matching";
-          }
-          return { kind };
-        } catch (cause) {
-          if (!(cause instanceof ServiceUpdateFenceReadError)) throw cause;
-          return { kind: "unreadable", path: cause.path };
-        }
-      };
-      const observedFence = observeFence();
-      const quick = probeUntouchedSecretStore(stateDir);
-      const blockage = hasSelectedRestoreJournal(stateDir, pending.dbPath)
-        ? "restore_journal"
-        : [stateDir, ...serviceDatabaseDirectories(stateDir)].some(
-              (directory) =>
-                (directory === stateDir ? quick : probeUntouchedSecretStore(directory)) ===
-                "unsafe_layout",
-            )
-          ? "unsafe_layout"
-          : undefined;
-      const gate = decidePendingServiceUpdate({
-        phase: "start",
-        stopped: stopped(),
-        serving: phase === "operator-abandon" || this.#servingLock !== undefined,
-        selection: "matches",
-        layout: quick === "legacy" || quick === "absent" ? "legacy" : "unproved",
-        update: "pending",
-        fence: observedFence,
-        ...(blockage === undefined ? {} : { blockage }),
-      });
+      const gate = decidePendingUpdateStart(
+        stateDir,
+        fence,
+        {
+          stopped: stopped(),
+          serving: phase === "operator-abandon" || this.#servingLock !== undefined,
+        },
+        phase === "operator-abandon" ? pending.dbPath : undefined,
+      );
       if (gate.action === "park" || gate.action === "stop") return await perform(gate);
       let target: ServiceDatabaseTarget;
       try {
@@ -1954,9 +1979,7 @@ export class Launcher {
       if (found !== undefined) {
         const path = serviceUpdateFencePath(found.directory);
         throw new Error(
-          cause === undefined && ownTouchedFence(found)
-            ? orphanServiceUpdateMessage(path)
-            : `Recover the service selection at ${statePath} before abandoning the update. ${describeServiceUpdateFenceRemoval(path)}`,
+          `Recover the service selection at ${statePath} before abandoning the update. ${describeServiceUpdateFenceRemoval(path)}`,
           { cause },
         );
       }
@@ -1974,13 +1997,34 @@ export class Launcher {
     }
 
     const lockPath = serviceLauncherLockPath(baseDir);
+    const servingLockPath = serviceServingLockPath(baseDir);
     inspectRegularServiceFile(lockPath);
+    // A restore refusal can be proved before opening or creating any maintenance locks.
+    const restoreJournal = await readServiceState(statePath)
+      .then(({ update }) => {
+        if (update?.status !== "pending") return false;
+        const gate = decidePendingUpdateStart(
+          stateDir,
+          { launcherBaseDir: NodeFS.realpathSync(baseDir), updateId: update.id },
+          { stopped: false, serving: true },
+          update.dbPath,
+        );
+        return gate.action === "park" && gate.reason === "restore_journal";
+      })
+      .catch(() => false);
+    if (
+      restoreJournal &&
+      !(await serviceLauncherIsRunning(lockPath)) &&
+      !(await serviceLauncherIsRunning(servingLockPath))
+    ) {
+      throw new Error(serviceLayoutMessage("restore_journal", serviceHomeArgument(baseDir)));
+    }
     const lifetime = await tryAcquireSqliteLock(lockPath);
     if (lifetime === undefined) {
       throw new Error("The service launcher is still running. Stop it, then retry abandon-update.");
     }
     try {
-      if (await serviceLauncherIsRunning(serviceServingLockPath(baseDir))) {
+      if (await serviceLauncherIsRunning(servingLockPath)) {
         throw new Error(
           "The service is still serving this home. Stop it, then retry abandon-update.",
         );

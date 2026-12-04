@@ -11,16 +11,22 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import {
+  ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
+  WS_METHODS,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import { FetchHttpClient } from "effect/http";
+import { FetchHttpClient, HttpClient } from "effect/http";
 import { vi } from "vite-plus/test";
 
+import packageJson from "../package.json" with { type: "json" };
 import { acquireLayoutLock } from "./auth/SecretStoreLock.ts";
 import { runSecretStoreTransition } from "./auth/SecretStoreMigration.ts";
 import { acquireIsolatedHomeFixture } from "./auth/secretStoreIsolation.testkit.ts";
@@ -531,7 +537,7 @@ it.effect("treats a corrupt park marker as parked only while the launcher is run
     assert.isUndefined(yield* Effect.promise(() => readServiceLauncherParkReason(baseDir)));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
-it.effect.each(["missing", "unreadable"] as const)(
+it.effect.each(["missing", "unreadable", "removed from a sealed home"] as const)(
   "abandon-update identifies a fence when the service selection is %s",
   (selection) =>
     Effect.gen(function* () {
@@ -542,20 +548,47 @@ it.effect.each(["missing", "unreadable"] as const)(
       });
       const fence = path.join(stateDir, ".service-update-pending");
       const contents = JSON.stringify({ launcherBaseDir: baseDir, updateId: "pending" });
-      yield* fs.writeFileString(fence, contents);
+      const statePath = path.join(baseDir, "runtime", "service-state.json");
       if (selection === "unreadable") {
-        const runtimeDir = path.join(baseDir, "runtime");
-        yield* fs.makeDirectory(runtimeDir);
-        yield* fs.writeFileString(path.join(runtimeDir, "service-state.json"), "{bad-json");
+        yield* fs.makeDirectory(path.dirname(statePath));
+        yield* fs.writeFileString(statePath, "{bad-json");
+      } else if (selection === "removed from a sealed home") {
+        yield* Effect.promise(async () => {
+          const lease = acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          try {
+            await runSecretStoreTransition({ baseDir, stateDir, command: "upgrade", lease });
+          } finally {
+            lease.release();
+          }
+          await writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+            update: {
+              id: "pending",
+              status: "pending",
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              dbPath: path.join(stateDir, "statev2.sqlite"),
+            },
+          });
+        });
+        yield* fs.rename(statePath, `${statePath}.saved`);
       }
+      yield* fs.writeFileString(fence, contents);
 
       const failure = yield* Effect.tryPromise({
         try: () => Launcher.abandonStoppedUpdate(baseDir),
         catch: (cause) => String(cause),
       }).pipe(Effect.flip);
-      assert.include(failure, fence);
-      assert.include(failure, "releases the database");
-      assert.include(failure, "cannot safely roll back");
+      expect.soft(failure).toContain(`Recover the service selection at ${statePath}`);
+      expect.soft(failure).toContain(fence);
+      expect.soft(failure).toContain("releases the database");
+      expect.soft(failure).toContain("cannot safely roll back");
+      expect.soft(failure).not.toContain("no update is recorded as pending for it");
       assert.equal(yield* fs.readFileString(fence), contents);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -677,6 +710,77 @@ it.effect.each([
       if ("archive" in options) {
         assert.equal(yield* fs.readFileString(archivedJournal), '{"version":1}\n');
       }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["missing", "replacement"] as const)(
+  "does not write on abandon when the matching fence and restore journal follow the V2 link to V1 (%s V2)",
+  (destination) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { baseDir, stateDir, fixtureRoot } = yield* acquireIsolatedHomeFixture(
+        "t3-abandon-moved-db-",
+        { createStateDir: true },
+      );
+      const archive = path.join(fixtureRoot, "archive");
+      const originalDb = path.join(archive, "original.sqlite");
+      const v2 = path.join(stateDir, "statev2.sqlite");
+      const journal = path.join(archive, "environment-restore-journal.json");
+      const fence = serviceUpdateFencePath(archive);
+      const statePath = path.join(baseDir, "runtime", "service-state.json");
+      yield* fs.makeDirectory(archive);
+      yield* fs.writeFileString(journal, '{"version":1}\n', { mode: 0o600 });
+      yield* Effect.sync(() => {
+        using db = new NodeSqlite.DatabaseSync(originalDb);
+        db.exec("CREATE TABLE fixture (value INTEGER); INSERT INTO fixture VALUES (17)");
+      });
+      yield* fs.symlink(originalDb, v2);
+      yield* writeFakeRuntime(fs, path, path.join(baseDir, "runtime", "versions", "1.0.0"), "");
+      yield* Effect.promise(async () => {
+        await publishServiceUpdateFence(
+          archive,
+          { launcherBaseDir: baseDir, updateId: "pending" },
+          () => {},
+        );
+        await writeServiceState(statePath, {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          update: {
+            id: "pending",
+            status: "pending",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            dbPath: v2,
+          },
+        });
+      });
+      yield* fs.rename(v2, path.join(stateDir, "state.sqlite"));
+      if (destination === "replacement") {
+        yield* Effect.sync(() => {
+          using db = new NodeSqlite.DatabaseSync(v2);
+          db.exec("CREATE TABLE fixture (value INTEGER); INSERT INTO fixture VALUES (71)");
+        });
+      }
+      const files = [statePath, fence, journal, originalDb];
+      if (destination === "replacement") files.push(v2);
+      const before = yield* Effect.forEach(files, fs.readFile);
+      const entriesBefore = (yield* fs.readDirectory(fixtureRoot, { recursive: true })).toSorted();
+
+      const result = yield* Effect.tryPromise({
+        try: () => Launcher.abandonStoppedUpdate(baseDir),
+        catch: (cause) => String(cause),
+      }).pipe(Effect.result);
+
+      expect.soft(result).toMatchObject({
+        _tag: "Failure",
+        failure: expect.stringContaining("unfinished backup restore"),
+      });
+      expect.soft(yield* fs.exists(serviceUpdateFencePath(stateDir))).toBe(false);
+      expect.soft(yield* Effect.forEach(files, fs.readFile)).toEqual(before);
+      expect((yield* fs.readDirectory(fixtureRoot, { recursive: true })).toSorted()).toEqual(
+        entriesBefore,
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -3898,6 +4002,191 @@ if (process.argv.includes("--live-database-path")) {
         .toEqual(before);
       expect(yield* fs.readFileString(statePath)).toBe(selection);
     }),
+  );
+
+  it.effect.each([WS_METHODS.serverUpdateServer, WS_METHODS.serverUpdateServerWithProgress])(
+    "refuses %s with an inactive archive restore journal and keeps serving",
+    (method) =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-live-archive-update-", {
+          createStateDir: true,
+        });
+        const { baseDir, stateDir, fixtureRoot } = fixture;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const port = yield* (yield* NetService.NetService).reserveLoopbackPort();
+        const origin = `http://127.0.0.1:${port}`;
+        const environment = fixture.childEnv({
+          T3CODE_HOST: "127.0.0.1",
+          T3CODE_PORT: String(port),
+          T3CODE_MODE: "web",
+          T3CODE_NO_BROWSER: "1",
+          T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "false",
+          T3CODE_TAILSCALE_SERVE: "false",
+          T3CODE_TELEMETRY_ENABLED: "false",
+          T3CODE_RELEASE_BASE_URL: origin,
+        });
+        const runtimeDir = path.join(baseDir, "runtime");
+        const statePath = path.join(runtimeDir, "service-state.json");
+        const runtimeRecord = path.join(stateDir, "server-runtime.json");
+        const version = packageJson.version;
+        const target = "99.0.0";
+        const entry = yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(runtimeDir, "versions", version),
+          `void import(${JSON.stringify(new URL("./binMain.ts", import.meta.url).href)}).then(({ runCliCommand }) => runCliCommand());`,
+          "",
+          [1, 2],
+        );
+        const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: version };
+        yield* Effect.promise(() => writeServiceState(statePath, state));
+        const ready = Promise.withResolvers<string>();
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeFS.watch(stateDir, (_event, file) => {
+              if (file === "server-runtime.json" && NodeFS.existsSync(runtimeRecord)) {
+                ready.resolve(NodeFS.readFileSync(runtimeRecord, "utf8"));
+              }
+            }),
+          ),
+          (watcher) => Effect.sync(() => watcher.close()),
+        );
+        const launcher = new Launcher(baseDir, state, {
+          environment,
+          logs: {
+            redirect: true,
+            start: async () => {},
+            write: () => false,
+            close: async () => {},
+          },
+        });
+        const running = launcher.run();
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            await launcher.stop("SIGTERM");
+            await running;
+          }),
+        );
+        const serving = yield* Effect.promise(() => Promise.race([ready.promise, running]));
+        if (typeof serving !== "string")
+          throw new Error("The fixture launcher exited before serving.");
+        expect(JSON.parse(serving)).toMatchObject({ origin, serviceManaged: true });
+        const health = HttpClient.get(`${origin}/.well-known/t3/environment`).pipe(
+          Effect.map((response) => response.status),
+        );
+        expect(yield* health).toBe(200);
+
+        const runner = yield* ProcessRunner.ProcessRunner;
+        const issued = yield* runner.run({
+          command: entry,
+          args: [
+            "auth",
+            "session",
+            "issue",
+            "--base-dir",
+            baseDir,
+            "--scope",
+            "environment:maintain",
+            "--token-only",
+          ],
+          cwd: fixtureRoot,
+          env: environment,
+          extendEnv: false,
+        });
+        expect(issued.code).toBe(0);
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(runtimeDir, "versions", target),
+          "process.exit(79);",
+          "",
+          [1, 2],
+        );
+
+        const archive = path.join(baseDir, "archive");
+        const archivedDb = path.join(archive, "state.sqlite");
+        yield* fs.makeDirectory(archive);
+        yield* Effect.sync(() => {
+          using db = new NodeSqlite.DatabaseSync(archivedDb);
+          db.exec("CREATE TABLE fixture (id INTEGER)");
+        });
+        yield* fs.writeFileString(
+          path.join(archive, "environment-restore-journal.json"),
+          '{"version":1}\n',
+          { mode: 0o600 },
+        );
+        yield* fs.symlink(archivedDb, path.join(stateDir, "state.sqlite"));
+        const ticketReply = yield* HttpClient.post(`${origin}/api/auth/websocket-ticket/rpc`, {
+          headers: { authorization: `Bearer ${issued.stdout.trim()}` },
+        });
+        expect(ticketReply.status).toBe(200);
+        const { ticket } = (yield* ticketReply.json) as { readonly ticket: string };
+        const url = new URL("/ws", origin);
+        url.protocol = "ws:";
+        url.searchParams.set(
+          ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+          ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+        );
+        url.searchParams.set("wsTicket", ticket);
+        const before = (yield* fs.readDirectory(runtimeDir, { recursive: true })).toSorted();
+        const selection = yield* fs.readFileString(statePath);
+        const socket = yield* Effect.acquireRelease(
+          Effect.sync(() => new WebSocket(url)),
+          (socket) => Effect.sync(() => socket.close()),
+        );
+        const { exit, progress } = yield* Effect.promise(
+          () =>
+            new Promise<{ exit: unknown; progress: string[] }>((resolve, reject) => {
+              const progress: string[] = [];
+              socket.addEventListener(
+                "close",
+                () => reject(new Error("Update RPC closed before replying.")),
+                { once: true },
+              );
+              socket.addEventListener(
+                "open",
+                () =>
+                  socket.send(
+                    JSON.stringify({
+                      _tag: "Request",
+                      id: "archive-update",
+                      tag: method,
+                      payload: { targetVersion: target },
+                      headers: [],
+                    }),
+                  ),
+                { once: true },
+              );
+              socket.addEventListener("message", (event) => {
+                const frame = JSON.parse(String(event.data));
+                if (frame._tag === "Chunk") {
+                  for (const value of frame.values) progress.push(value.type);
+                  socket.send(JSON.stringify({ _tag: "Ack", requestId: "archive-update" }));
+                }
+                if (frame._tag === "Exit") resolve({ exit: frame.exit, progress });
+              });
+            }),
+        );
+
+        expect.soft(exit).toMatchObject({ _tag: "Failure" });
+        expect.soft(JSON.stringify(exit)).toContain("unfinished backup restore");
+        expect.soft(progress).not.toContain("complete");
+        expect.soft(yield* health.pipe(Effect.orElseSucceed(() => undefined))).toBe(200);
+        expect
+          .soft(yield* fs.readFileString(runtimeRecord).pipe(Effect.orElseSucceed(() => "")))
+          .toBe(serving);
+        expect.soft(yield* fs.readFileString(statePath)).toBe(selection);
+        expect.soft(yield* fs.exists(serviceUpdateFencePath(stateDir))).toBe(false);
+        expect.soft(yield* fs.exists(serviceUpdateFencePath(archive))).toBe(false);
+        expect((yield* fs.readDirectory(runtimeDir, { recursive: true })).toSorted()).toEqual(
+          before,
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(NetService.layer, ProcessRunner.layer, FetchHttpClient.layer),
+        ),
+      ),
   );
 
   it.effect.each([

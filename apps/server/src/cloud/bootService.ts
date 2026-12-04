@@ -25,8 +25,8 @@ import * as ProcessRunner from "../processRunner.ts";
 import {
   acquireLiveServiceLayout,
   blockedStoreUpdateMessage,
+  hasServiceRestoreJournal,
   orphanServiceUpdateMessage,
-  hasSelectedRestoreJournal,
   readServiceLayout,
   serviceHomePathBlocker,
   serviceLayoutMessage,
@@ -2363,7 +2363,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const restoreJournal =
       pending !== undefined &&
       update?.status === "pending" &&
-      hasSelectedRestoreJournal(maintenanceStateDir, update.dbPath);
+      fence._tag === "Success" &&
+      (yield* Effect.try({
+        try: () => hasServiceRestoreJournal(maintenanceStateDir),
+        catch: () => admissionFailure("Could not verify the physical database for service status."),
+      }));
     const restorePending = pending?.kind === "rollback_pending";
     const pendingLayoutBlocked =
       pending !== undefined &&
@@ -2405,24 +2409,26 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           ))
         : unreadableFence?.path;
     const maintenanceMessage =
-      ownFence &&
-      foundFence !== undefined &&
-      fencePath !== undefined &&
-      selection !== undefined &&
-      fenceRecord.updateId !== update?.id &&
-      (readServiceLayout(stateDir) === "unproved" ||
-        readServiceLayout(foundFence.directory) === "unproved")
-        ? orphanServiceUpdateMessage(fencePath)
-        : maintenanceReason === "secret-store-maintenance" &&
-            maintenancePath !== undefined &&
-            update?.status === "pending"
-          ? blockedStoreUpdateMessage(
-              maintenanceStateDir,
-              maintenanceSelectionPath,
-              maintenancePath,
-              fencePath !== undefined,
-            )
-          : undefined;
+      ownFence && selection === null
+        ? `Recover the service selection at ${maintenanceSelectionPath} from the service installation or a backup before trying again.`
+        : ownFence &&
+            foundFence !== undefined &&
+            fencePath !== undefined &&
+            selection !== undefined &&
+            fenceRecord.updateId !== update?.id &&
+            (readServiceLayout(stateDir) === "unproved" ||
+              readServiceLayout(foundFence.directory) === "unproved")
+          ? orphanServiceUpdateMessage(fencePath)
+          : maintenanceReason === "secret-store-maintenance" &&
+              maintenancePath !== undefined &&
+              update?.status === "pending"
+            ? blockedStoreUpdateMessage(
+                maintenanceStateDir,
+                maintenanceSelectionPath,
+                maintenancePath,
+                fencePath !== undefined,
+              )
+            : undefined;
     const maintenance = {
       ...(maintenanceReason === undefined ? {} : { maintenanceReason }),
       ...(maintenancePath === undefined ? {} : { maintenancePath }),
