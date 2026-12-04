@@ -208,15 +208,19 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
           ? Effect.mapError(effect, mapTreeErrorToWorkerError)
           : Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }));
 
+      const unsupported = () =>
+        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }));
       const service: Worker.SkillMutationWorker["Service"] = {
-        prepareCopy: () =>
-          Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+        createParkParent: unsupported,
+        moveParkTree: unsupported,
+        observeParkParent: unsupported,
+        observeParkEndpoints: unsupported,
+        prepareCopy: unsupported,
         publishCopy: (proof, expected, operationId, plan) =>
           "source" in plan
             ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }))
             : ensureHost(tree.publishCopy(proof, expected, operationId, plan)),
-        captureTree: () =>
-          Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+        captureTree: unsupported,
         publishArchive: () =>
           Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
         verifyArchive: () =>
@@ -253,6 +257,11 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
           }
           const validJob = decoded.job;
           switch (validJob.op) {
+            case "createParkParent":
+            case "moveParkTree":
+            case "observeParkParent":
+            case "observeParkEndpoints":
+              return unsupported();
             case "prepareCopy":
               return service.prepareCopy(validJob.input);
             case "publishCopy":

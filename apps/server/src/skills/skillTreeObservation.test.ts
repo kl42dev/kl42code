@@ -21,6 +21,7 @@ import {
 } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
 import { sameIdentity } from "./skillIdentity.ts";
+import { alterParkStats, withoutParkBirthTime } from "./skillParkIdentity.fixture.ts";
 import { captureSkillTree, observeSkillTree } from "./skillTreeObservation.ts";
 
 const legacyIdentity = { dev: 1n, ino: 2n };
@@ -43,6 +44,100 @@ it.each([
 ] as const)("compares identities with %s", (_label, recorded, observed, matches) => {
   expect(sameIdentity(recorded, observed)).toBe(matches);
 });
+
+const birth = knownIdentity.birthtimeNs;
+const otherBirth = birth + 1n;
+it.effect.each(
+  [
+    // The held stats open and close each descriptor. The named stats first look up, then close and recheck the entry.
+    { site: "opened descriptor", named: [], held: [birth] },
+    { site: "closing descriptor", named: [], held: [undefined, birth] },
+    { site: "closing name", named: [undefined, birth], held: [] },
+    { site: "recheck name", named: [undefined, undefined, birth], held: [] },
+    {
+      site: "conflicting closing name",
+      named: [undefined, otherBirth],
+      held: [birth],
+      conflict: true,
+    },
+    {
+      site: "conflicting recheck",
+      named: [undefined, undefined, otherBirth],
+      held: [birth],
+      conflict: true,
+    },
+    { site: "caller only", named: [], held: [], suppliedRoot: true },
+    {
+      site: "conflicting opened root",
+      named: [],
+      held: [otherBirth],
+      suppliedRoot: true,
+      conflict: true,
+    },
+    {
+      site: "recheck closing descriptor",
+      named: [],
+      held: [undefined, undefined, undefined, birth],
+      rootOnly: true,
+    },
+    {
+      site: "conflicting recheck closing name",
+      named: [undefined, undefined, undefined, otherBirth],
+      held: [undefined, undefined, birth],
+      rootOnly: true,
+      conflict: true,
+    },
+  ].flatMap((row) =>
+    (row.suppliedRoot || row.rootOnly ? [""] : ["", "SKILL.md"]).map((path) => ({ ...row, path })),
+  ),
+)("retains the strongest tree birth time at the $site for '$path'", (row) =>
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    const architecture = yield* HostProcess.Architecture;
+    if (platform !== "darwin" && platform !== "linux") return;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.makeDirectory(path.join(root, "skill"));
+    yield* fs.writeFileString(path.join(root, "skill", "SKILL.md"), "skill");
+    using library = openSkillTreeNative(platform, architecture);
+    const native = library.native;
+    const parent = native.openRoot(root);
+    try {
+      const device = native.stat(parent).dev;
+      const baseline = observeSkillTree(native, parent, "skill", device);
+      const entry = baseline.entries.find((item) => item.path === row.path)!;
+      const named = [...row.named];
+      const held = [...row.held];
+      const measured = alterParkStats(native, (stat, _fd, name) => {
+        if (stat.ino !== entry.ino || stat.dev !== entry.dev) return stat;
+        const birthtimeNs = (name === undefined ? held : named).shift();
+        return birthtimeNs === undefined ? withoutParkBirthTime(stat) : { ...stat, birthtimeNs };
+      });
+      const expectedRoot = row.suppliedRoot
+        ? { ...baseline.identity, birthtimeNs: birth }
+        : undefined;
+      const read = () =>
+        observeSkillTree(measured, parent, "skill", device, undefined, expectedRoot);
+      if (row.conflict) {
+        expect(read).toThrow(expect.objectContaining({ reason: "changed" }));
+      } else {
+        expect(read()).toEqual({
+          ...baseline,
+          identity:
+            entry.kind === "directory"
+              ? { ...baseline.identity, birthtimeNs: birth }
+              : baseline.identity,
+          entries: baseline.entries.map((item) =>
+            item === entry ? { ...entry, birthtimeNs: birth } : item,
+          ),
+        });
+      }
+    } finally {
+      native.close(parent);
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect("records exact files and refuses symlinks inside a skill", () =>
   Effect.gen(function* () {

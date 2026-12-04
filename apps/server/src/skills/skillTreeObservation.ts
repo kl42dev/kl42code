@@ -18,7 +18,12 @@ import {
   type EncodedSkillTreeArchive,
   type SkillTreeArchiveEntry,
 } from "./skillTreeArchive.ts";
-import { pickSkillTreeIdentity, sameIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
+import {
+  pickSkillTreeIdentity,
+  preferKnownIdentity,
+  sameIdentity,
+  type SkillTreeIdentity,
+} from "./skillIdentity.ts";
 import type { SkillTreeNative, SkillTreeStat } from "./skillTreeNative.ts";
 
 export const SkillTreeObservationLimitKindSchema = Schema.Literals([
@@ -120,16 +125,23 @@ export function holdDescriptor(native: SkillTreeNative, fd: number, scope: Dispo
   return fd;
 }
 
-type ObservedNode =
+function checkedStat(reference: SkillTreeStat, current: SkillTreeStat | null): SkillTreeStat {
+  if (current === null || !sameStat(reference, current)) {
+    throw new SkillTreeObservationError({ reason: "changed" });
+  }
+  return preferKnownIdentity(reference, current);
+}
+
+type ObservedNode = { readonly path: string; stat: SkillTreeStat } & (
   | {
       readonly kind: "directory";
-      readonly stat: SkillTreeStat;
       readonly children: ReadonlyMap<string, ObservedNode>;
     }
   | {
       readonly kind: "file";
-      readonly stat: SkillTreeStat;
-    };
+      readonly sha256: LibraryContentDigest;
+    }
+);
 
 export type SkillTreeCaptureResult =
   | {
@@ -190,6 +202,7 @@ function walkSkillTree(
   const capturedEntries: Array<SkillTreeArchiveEntry> = [];
   const siblingValidator =
     captureLimitBytes === undefined ? null : createSkillTreeSiblingNameValidator();
+  let entryCount = 0;
   let files = 0;
   let total = 0;
   let archiveEncodedBytes: number = SKILL_TREE_ARCHIVE_HEADER_BYTES;
@@ -204,17 +217,19 @@ function walkSkillTree(
   }
 
   function walk(dir: number, name: string, path: string, depth: number): ObservedNode {
-    const observed = native.statAt(dir, name);
-    if (
-      observed === null ||
-      (depth === 0 && expectedRoot && !sameIdentity(observed, expectedRoot))
-    ) {
+    const named = native.statAt(dir, name);
+    const expected = depth === 0 ? expectedRoot : undefined;
+    if (named === null || (expected && !sameIdentity(named, expected))) {
       throw new SkillTreeObservationError({ reason: "changed" });
     }
+    const observed =
+      named.birthtimeNs === undefined && expected?.birthtimeNs !== undefined
+        ? { ...named, birthtimeNs: expected.birthtimeNs }
+        : named;
     if (observed.dev !== device) {
       throw new SkillTreeObservationError({ reason: "cross-device" });
     }
-    if (entries.length > maxEntries) {
+    if (entryCount > maxEntries) {
       throw new SkillTreeObservationError({ reason: "limit", limitKind: "entry-count" });
     }
     if (
@@ -277,12 +292,10 @@ function walkSkillTree(
       observed.kind === "directory" ? native.openDirectory(dir, name) : native.openFile(dir, name),
       scope,
     );
-    if (!sameStat(observed, native.stat(fd))) {
-      throw new SkillTreeObservationError({ reason: "changed" });
-    }
+    const opened = checkedStat(observed, native.stat(fd));
+    entryCount++;
     let node: ObservedNode;
     if (observed.kind === "directory") {
-      entries.push({ ...observed, path, kind: "directory", sha256: null });
       if (captureLimitBytes !== undefined) {
         capturedEntries.push({ kind: "directory", path, mode: maskedMode });
       }
@@ -306,7 +319,7 @@ function walkSkillTree(
         }
         children.set(child, walk(fd, child, childPath, depth + 1));
       }
-      node = { kind: "directory", stat: observed, children };
+      node = { kind: "directory", path, stat: opened, children };
     } else {
       files += 1;
       total += fileSize;
@@ -321,39 +334,28 @@ function walkSkillTree(
         throw new SkillTreeObservationError({ reason: "changed" });
       }
       const content = bytes.subarray(0, fileSize);
-      entries.push({
-        ...observed,
-        path,
-        kind: "file",
-        sha256: sha256Digest(content),
-      });
+      node = { kind: "file", path, stat: opened, sha256: sha256Digest(content) };
       if (captureLimitBytes !== undefined) {
         capturedEntries.push({ kind: "file", path, mode: maskedMode, bytes: content });
       }
-      node = { kind: "file", stat: observed };
     }
     afterRead?.(fd);
-    if (!sameStat(observed, native.stat(fd)) || !sameStat(observed, native.statAt(dir, name))) {
-      throw new SkillTreeObservationError({ reason: "changed" });
-    }
+    node.stat = checkedStat(node.stat, native.stat(fd));
+    node.stat = checkedStat(node.stat, native.statAt(dir, name));
     return node;
   }
 
   // R-74: re-verify metadata of every observed entry after the read pass so an in-place save to
   // an earlier entry during the walk fails closed without hashing the tree twice.
   function recheck(dir: number, name: string, node: ObservedNode): void {
-    const current = native.statAt(dir, name);
-    if (!sameStat(node.stat, current)) {
-      throw new SkillTreeObservationError({ reason: "changed" });
-    }
+    let stat = checkedStat(node.stat, native.statAt(dir, name));
     if (node.kind === "file") {
+      entries.push({ ...stat, path: node.path, kind: "file", sha256: node.sha256 });
       return;
     }
     using scope = new DisposableStack();
     const fd = holdDescriptor(native, native.openDirectory(dir, name), scope);
-    if (!sameStat(node.stat, native.stat(fd))) {
-      throw new SkillTreeObservationError({ reason: "changed" });
-    }
+    stat = checkedStat(stat, native.stat(fd));
     const seen = new Set<string>();
     for (const childName of native.names(fd)) {
       if (seen.has(childName)) {
@@ -369,9 +371,9 @@ function walkSkillTree(
     if (seen.size !== node.children.size) {
       throw new SkillTreeObservationError({ reason: "changed" });
     }
-    if (!sameStat(node.stat, native.stat(fd)) || !sameStat(node.stat, native.statAt(dir, name))) {
-      throw new SkillTreeObservationError({ reason: "changed" });
-    }
+    stat = checkedStat(stat, native.stat(fd));
+    stat = checkedStat(stat, native.statAt(dir, name));
+    entries.push({ ...stat, path: node.path, kind: "directory", sha256: null });
   }
 
   const root = walk(parent, leaf, "", 0);

@@ -178,15 +178,18 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
   };
   const dispatchFake: Worker.SkillMutationWorker["Service"]["dispatch"] = (job) =>
     options.worker?.dispatch ? options.worker.dispatch(job) : defaultDispatch(job);
+  const unsupported = () =>
+    Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }));
   const fakeWorkerLayer = Layer.succeed(
     Worker.SkillMutationWorker,
     Worker.SkillMutationWorker.of({
-      prepareCopy: () =>
-        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
-      publishCopy: () =>
-        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
-      captureTree: () =>
-        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+      createParkParent: unsupported,
+      moveParkTree: unsupported,
+      observeParkParent: unsupported,
+      observeParkEndpoints: unsupported,
+      prepareCopy: unsupported,
+      publishCopy: unsupported,
+      captureTree: unsupported,
       publishArchive: () =>
         Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       verifyArchive: (archive) =>

@@ -108,7 +108,7 @@ export function digestSkillFileDescriptors(
  * Sibling-name fold shared by Copy planning, Copy packet staging, tree capture and the archive
  * codec. Lowercasing alone misses names APFS treats as one entry (sharp s and "ss", final sigma).
  */
-function foldSkillTreeEntryName(name: string): string {
+export function foldSkillTreeEntryName(name: string): string {
   return name.normalize("NFKC").toLowerCase().toUpperCase().normalize("NFKC").toLowerCase();
 }
 

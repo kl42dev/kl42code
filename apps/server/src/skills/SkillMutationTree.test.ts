@@ -24,13 +24,24 @@ import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
 import * as Tree from "./SkillMutationTree.ts";
-import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
+import type {
+  ParkTreeMove,
+  ProvedParkEndpoints,
+  ProvedParkParent,
+  ProvedSetupParents,
+  ProvedTarget,
+} from "./SkillMutationTarget.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
 import { SKILL_MATERIALIZATION_LIMITS as limits } from "../library/librarySkillMaterializationPlan.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import { SKILL_TREE_ARCHIVE_MAX_ENTRIES, encodeSkillTreeArchive } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
+import {
+  alterParkStats,
+  parkIdentityReader,
+  withoutParkBirthTime,
+} from "./skillParkIdentity.fixture.ts";
 
 const absent = { kind: "absent" } as const;
 const opId = SkillOperationId.make("a".repeat(32));
@@ -123,6 +134,7 @@ const fixture = Effect.fn("SkillMutationTree.testFixture")(function* (
     location,
     proof,
     setupProof,
+    directory,
     swap,
   };
 });
@@ -176,6 +188,70 @@ const treeImage = Effect.fn("SkillMutationTree.testTreeImage")(function* (proof:
   const image = yield* onTree((tree) => tree.observe(proof));
   if (image.kind !== "tree") throw new Error("Expected a tree in the fixture");
   return image;
+});
+
+const parkCheckout = Effect.fn("SkillMutationTree.testParkCheckout")(function* (
+  parents?: Parameters<typeof fixture>[0],
+) {
+  const fx = yield* fixture(parents);
+  const readParkIdentity = yield* parkIdentityReader;
+  return {
+    ...fx,
+    readIdentity: readParkIdentity,
+    directory: (path: string) => ({ path, identity: readParkIdentity(path) }),
+  };
+});
+
+const parkParentProof = (fx: Fixture): ProvedParkParent => {
+  const off = fx.path.join(fx.agents, "skills-off");
+  return {
+    boundary: fx.directory(fx.root),
+    parkedRoot: ".agents/skills-off",
+    parkedParents: [
+      NodeFS.existsSync(fx.agents) ? fx.directory(fx.agents) : null,
+      NodeFS.existsSync(off) ? fx.directory(off) : null,
+    ],
+    observedAt: "parent",
+    targetIdentity: SkillOperationTargetIdentity.make("park-parent"),
+  };
+};
+
+const parkFixture = Effect.fn("SkillMutationTree.testPark")(function* () {
+  const fx = yield* parkCheckout();
+  makeTree(fx);
+  NodeFS.renameSync(fx.path.join(fx.location, "SKILL.md"), fx.path.join(fx.location, "Skill.Md"));
+  NodeFS.mkdirSync(fx.path.join(fx.location, "examples"));
+  NodeFS.writeFileSync(fx.path.join(fx.location, "examples/example.txt"), "preserve");
+  const expected = yield* treeImage(fx.proof()).pipe(Effect.provide(Tree.layer));
+  const originalParent = fx.path.join(fx.root, ".config/opencode/skills");
+  const parkedParent = fx.path.join(fx.root, ".agents/skills-off");
+  const original = fx.path.join(originalParent, fx.leaf);
+  const parked = fx.path.join(parkedParent, fx.leaf);
+  NodeFS.mkdirSync(originalParent, { recursive: true });
+  NodeFS.mkdirSync(parkedParent);
+  NodeFS.renameSync(fx.location, original);
+  const endpoints: ProvedParkEndpoints = {
+    ...parkParentProof(fx),
+    originalRoot: ".config/opencode/skills",
+    destination: { kind: "environment" },
+    leaf: fx.leaf,
+    scope: "environment",
+    locatorSeal: "test",
+    originalParents: [".config", ".config/opencode", ".config/opencode/skills"].map((relative) =>
+      fx.directory(fx.path.join(fx.root, relative)),
+    ),
+  };
+  const move: ParkTreeMove = {
+    ...endpoints,
+    direction: "park",
+    observedAt: "move",
+    sourceIdentity: expected.identity,
+    sourceDefinition: {
+      name: "Skill.Md",
+      identity: fx.directory(fx.path.join(original, "Skill.Md")).identity,
+    },
+  };
+  return { fx, expected, endpoints, move, original, parked, originalParent, parkedParent };
 });
 
 const actions = [
@@ -494,6 +570,591 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       );
       expect(yield* fx.fs.exists(fx.parent)).toBe(true);
     }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect(
+    "creates only the next missing Park parent from its exact preimage with checkout modes",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* parkCheckout("missing");
+        const first = parkParentProof(fx);
+        const create = (proof: ProvedParkParent, expected: Tree.ParkParentImage) =>
+          onTree((tree) => tree.createParkParent(proof, expected)).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.SkillCopyMask, 0o027),
+          );
+        const agents = yield* create(first, [null, null]);
+        expect(agents).toEqual([fx.directory(fx.agents).identity, null]);
+        expect(NodeFS.readdirSync(fx.agents)).toEqual([]);
+        expect((yield* Effect.flip(create(first, [null, null]))).reason).toBe("conflict");
+        const second = parkParentProof(fx);
+        expect((yield* Effect.flip(create(second, [null, null]))).reason).toBe("conflict");
+        const heldParent = fx.readIdentity(fx.agents);
+        if (heldParent.birthtimeNs !== undefined) {
+          const other = { ...heldParent, birthtimeNs: heldParent.birthtimeNs + 1n };
+          for (const recorded of [heldParent, withoutParkBirthTime(heldParent)]) {
+            const proof = {
+              ...second,
+              parkedParents: [{ path: fx.agents, identity: recorded }, null] as const,
+            };
+            expect((yield* Effect.flip(create(proof, [other, null]))).reason).toBe("conflict");
+            expect(NodeFS.readdirSync(fx.agents)).toEqual([]);
+          }
+        }
+        const complete = yield* create(second, [withoutParkBirthTime(heldParent), null]);
+        expect(complete).toEqual([
+          agents[0],
+          fx.directory(fx.path.join(fx.agents, "skills-off")).identity,
+        ]);
+        expect(NodeFS.readdirSync(fx.agents)).toEqual(["skills-off"]);
+        for (const dir of [fx.agents, fx.path.join(fx.agents, "skills-off")]) {
+          expect(NodeFS.statSync(dir).mode & 0o777).toBe(0o750);
+        }
+        expect((yield* Effect.flip(create(parkParentProof(fx), complete))).reason).toBe("conflict");
+      }),
+  );
+
+  it.effect(
+    "moves the same skill directory, definition, contents and modes in both directions",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, expected, move, original, parked } = yield* parkFixture();
+        const before = diskImage(original);
+        const tree = yield* Tree.SkillMutationTree;
+        for (const direction of ["park", "restore"] as const) {
+          const [from, to] = direction === "park" ? [original, parked] : [parked, original];
+          const image = yield* tree.moveParkTree({ ...move, direction }, expected);
+          expect(image.digest).toBe(expected.digest);
+          expect(image.identity).toEqual(expected.identity);
+          expect(fx.directory(fx.path.join(to, "Skill.Md")).identity).toEqual(
+            move.sourceDefinition.identity,
+          );
+          expect(diskImage(to)).toEqual(before);
+          expect(diskImage(from)).toBeNull();
+        }
+      }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect.each([
+    "",
+    ".config",
+    ".config/opencode",
+    ".config/opencode/skills",
+    ".agents",
+    ".agents/skills-off",
+  ])("keeps the Park operation in held directories when %s is replaced", (relative) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const { fx, expected, move, original, parked } = yield* parkFixture();
+      const component = fx.path.join(fx.root, relative);
+      const held = fx.path.join(fx.temp, "held-component");
+      const saved = (name: string) =>
+        name.startsWith(component + "/")
+          ? fx.path.join(held, fx.path.relative(component, name))
+          : name;
+      const relocated = Effect.sync(() => {
+        NodeFS.renameSync(component, held);
+        NodeFS.mkdirSync(component);
+        NodeFS.writeFileSync(fx.path.join(component, "sentinel"), "keep");
+      });
+      const image = yield* onTree((tree) => tree.moveParkTree(move, expected)).pipe(
+        Effect.provide(Tree.layer),
+        Effect.provideService(Tree.BeforeSkillTreeAction, relocated),
+      );
+      expect(image.identity).toEqual(expected.identity);
+      expect(fx.directory(saved(parked)).identity).toEqual(expected.identity);
+      expect(NodeFS.existsSync(saved(original))).toBe(false);
+      expect(NodeFS.readdirSync(component)).toEqual(["sentinel"]);
+    }),
+  );
+
+  it.effect.each([
+    "source parent",
+    "destination parent",
+    "definition",
+    "extra definition",
+    "variant",
+    "occupied",
+    "nested",
+    "foreign digest",
+  ] as const)("refuses a changed Park %s before rename", (change) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const { fx, expected, move, original, parked, originalParent, parkedParent } =
+        yield* parkFixture();
+      const before = fx.directory(original).identity;
+      let source = original;
+      let current = expected;
+      if (change === "source parent" || change === "destination parent") {
+        const parent = change === "source parent" ? originalParent : parkedParent;
+        NodeFS.renameSync(parent, parent + "-saved");
+        NodeFS.mkdirSync(parent);
+        if (change === "source parent") source = fx.path.join(parent + "-saved", fx.leaf);
+      } else if (change === "definition") {
+        const file = fx.path.join(original, "Skill.Md");
+        NodeFS.writeFileSync(file + ".new", "skill");
+        NodeFS.renameSync(file + ".new", file);
+      } else if (change === "extra definition") {
+        if (NodeFS.existsSync(fx.path.join(original, "SKILL.md"))) return;
+        NodeFS.writeFileSync(fx.path.join(original, "SKILL.md"), "other");
+      } else if (change === "variant" || change === "occupied") {
+        NodeFS.mkdirSync(
+          change === "variant" ? fx.path.join(parkedParent, fx.leaf.toUpperCase()) : parked,
+        );
+      } else if (change === "nested") {
+        NodeFS.mkdirSync(fx.path.join(original, "examples/.git"));
+      } else {
+        current = { ...expected, digest: sha256Digest("different") };
+      }
+      if (change === "definition" || change === "extra definition") {
+        const observed = yield* onTree((tree) => tree.observeParkEndpoints(move));
+        if (observed.original.kind !== "tree") throw new Error("Expected the current skill tree");
+        current = observed.original;
+      }
+      const originalBefore = diskImage(source);
+      const destinationBefore = diskImage(parkedParent);
+      const error = yield* Effect.flip(onTree((tree) => tree.moveParkTree(move, current)));
+      expect(error.reason).toBe("conflict");
+      expect(fx.directory(source).identity).toEqual(before);
+      expect(diskImage(source)).toEqual(originalBefore);
+      expect(diskImage(parkedParent)).toEqual(destinationBefore);
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect.each([".agents", "skills-off"] as const)(
+    "creates %s relative to its held Park parent",
+    (name) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* parkCheckout(name === ".agents" ? "missing" : "partial");
+        const proof = parkParentProof(fx);
+        const parent = name === ".agents" ? fx.root : fx.agents;
+        const held = fx.path.join(fx.temp, "held-mkdir-parent");
+        const created = yield* onTree((tree) =>
+          tree.createParkParent(proof, [proof.parkedParents[0]?.identity ?? null, null]),
+        ).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(
+            Tree.BeforeSkillTreeAction,
+            Effect.sync(() => {
+              NodeFS.renameSync(parent, held);
+              NodeFS.mkdirSync(parent);
+            }),
+          ),
+        );
+        expect(fx.directory(fx.path.join(held, name)).identity).toEqual(
+          created[name === ".agents" ? 0 : 1],
+        );
+        expect(NodeFS.readdirSync(parent)).toEqual([]);
+      }),
+  );
+
+  it.effect("checks Park destination spelling after the final definition check", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const { fx, expected, move, original, parkedParent } = yield* parkFixture();
+      const sibling = fx.path.join(parkedParent, fx.leaf.toUpperCase());
+      let heldSkill: number | undefined;
+      let definitions = 0;
+      let renames = 0;
+      const load: typeof openSkillTreeNative = (platform, architecture) => {
+        const library = openSkillTreeNative(platform, architecture);
+        const { native } = library;
+        return {
+          ...library,
+          native: {
+            ...native,
+            openDirectory(parent, name) {
+              const fd = native.openDirectory(parent, name);
+              if (name === fx.leaf) heldSkill ??= fd;
+              return fd;
+            },
+            names(fd, options) {
+              if (fd === heldSkill && ++definitions === 2) NodeFS.mkdirSync(sibling);
+              return native.names(fd, options);
+            },
+            rename(...args) {
+              renames++;
+              native.rename(...args);
+            },
+          },
+        };
+      };
+      const failure = yield* Effect.flip(
+        onTree((tree) => tree.moveParkTree(move, expected)).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, load),
+        ),
+      );
+      expect(failure.reason).toBe("conflict");
+      expect(renames).toBe(0);
+      expect(fx.directory(original).identity).toEqual(expected.identity);
+      expect(NodeFS.readdirSync(sibling)).toEqual([]);
+    }),
+  );
+
+  it.effect.each(
+    (["park", "restore"] as const).flatMap((direction) =>
+      (
+        [
+          "move preimage",
+          "held source",
+          "source tree",
+          "definition",
+          "definition in tree",
+          "final definition",
+          "final source",
+          "destination tree",
+        ] as const
+      ).map((cut) => ({ direction, cut })),
+    ),
+  )("checks the $direction birth time at the $cut comparison", ({ direction, cut }) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const { fx, move, expected, original, parked } = yield* parkFixture();
+      if (direction === "restore") NodeFS.renameSync(original, parked);
+      const from = direction === "park" ? original : parked;
+      const to = direction === "park" ? parked : original;
+      const leaf = move.sourceIdentity;
+      const definition = fx.readIdentity(fx.path.join(from, move.sourceDefinition.name));
+      const checkingDefinition = cut.includes("definition");
+      const reviewed = checkingDefinition ? definition : expected.identity;
+      const otherBirth = (reviewed.birthtimeNs ?? 0n) + 1n;
+      let heldSkill: number | undefined;
+      let definitionChecks = 0;
+      let renamed = false;
+      const load: typeof openSkillTreeNative = (platform, architecture) => {
+        const lib = openSkillTreeNative(platform, architecture);
+        const { native } = lib;
+        const measured = alterParkStats(native, (stat, fd, name) => {
+          if (
+            stat.ino === definition.ino &&
+            fd === heldSkill &&
+            name === move.sourceDefinition.name
+          )
+            definitionChecks++;
+          if (stat.dev !== reviewed.dev || stat.ino !== reviewed.ino) return stat;
+          const replaced =
+            (cut === "held source" && fd === heldSkill && name === undefined) ||
+            (cut === "source tree" && name === fx.leaf && definitionChecks === 1) ||
+            (cut === "definition" && fd === heldSkill && definitionChecks === 1) ||
+            (cut === "definition in tree" && fd !== heldSkill) ||
+            (cut === "final definition" && fd === heldSkill && definitionChecks === 2) ||
+            (cut === "final source" && !renamed && name === fx.leaf && definitionChecks === 2) ||
+            (cut === "destination tree" && renamed);
+          return replaced ? { ...stat, birthtimeNs: otherBirth } : stat;
+        });
+        return {
+          ...lib,
+          native: {
+            ...measured,
+            openDirectory(parent, name) {
+              const fd = native.openDirectory(parent, name);
+              if (name === fx.leaf) heldSkill ??= fd;
+              return fd;
+            },
+            rename(...args) {
+              native.rename(...args);
+              renamed = true;
+            },
+          },
+        };
+      };
+      const result = yield* Effect.result(
+        onTree((tree) =>
+          tree.moveParkTree(
+            {
+              ...move,
+              direction,
+              sourceIdentity: cut === "move preimage" ? { ...leaf, birthtimeNs: otherBirth } : leaf,
+              sourceDefinition: {
+                ...move.sourceDefinition,
+                identity:
+                  cut === "final definition" || cut === "definition in tree"
+                    ? withoutParkBirthTime(definition)
+                    : definition,
+              },
+            },
+            {
+              ...expected,
+              identity:
+                cut === "final source" || cut === "destination tree"
+                  ? withoutParkBirthTime(expected.identity)
+                  : expected.identity,
+            },
+          ),
+        ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.LoadSkillTreeNative, load)),
+      );
+      // When the filesystem provides no birth time, the recorded device and inode still match.
+      if (reviewed.birthtimeNs === undefined) {
+        expect(result._tag).toBe("Success");
+      } else {
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            reason: cut === "destination tree" ? "repair-required" : "conflict",
+          },
+        });
+      }
+      expect(renamed).toBe(reviewed.birthtimeNs === undefined || cut === "destination tree");
+      expect(fx.readIdentity(renamed ? to : from)).toEqual(expected.identity);
+      expect(NodeFS.existsSync(renamed ? from : to)).toBe(false);
+    }),
+  );
+
+  it.effect.each(["park", "restore"] as const)(
+    "compares both observations of a shared .agents parent during %s with a legacy proof",
+    (direction) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, move, expected, original, parked } = yield* parkFixture();
+        const from = direction === "park" ? fx.location : parked;
+        const to = direction === "park" ? parked : fx.location;
+        NodeFS.renameSync(original, from);
+        const agents = fx.directory(fx.agents);
+        const legacy = { ...agents, identity: withoutParkBirthTime(agents.identity) };
+        let observations = 0;
+        const load: typeof openSkillTreeNative = (platform, arch) => {
+          const lib = openSkillTreeNative(platform, arch);
+          return {
+            ...lib,
+            native: alterParkStats(lib.native, (stat, _fd, name) => {
+              if (name === ".agents") observations++;
+              return observations === 2 &&
+                stat.dev === agents.identity.dev &&
+                stat.ino === agents.identity.ino
+                ? { ...stat, birthtimeNs: (agents.identity.birthtimeNs ?? 0n) + 1n }
+                : stat;
+            }),
+          };
+        };
+        const result = yield* Effect.result(
+          onTree((tree) =>
+            tree.moveParkTree(
+              {
+                ...move,
+                direction,
+                originalRoot: ".agents/skills",
+                originalParents: [legacy, fx.directory(fx.parent)],
+                parkedParents: [legacy, move.parkedParents[1]],
+              },
+              expected,
+            ),
+          ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.LoadSkillTreeNative, load)),
+        );
+        expect(observations).toBe(2);
+        const known = agents.identity.birthtimeNs !== undefined;
+        if (known)
+          expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "conflict" } });
+        else expect(result._tag).toBe("Success");
+        expect(NodeFS.existsSync(from)).toBe(known);
+        expect(NodeFS.existsSync(to)).toBe(!known);
+      }),
+  );
+
+  it.effect.each(
+    (["original", "parked"] as const).flatMap((endpoint) =>
+      (["closing", "held to tree", "tree to closing"] as const).map((cut) => ({ endpoint, cut })),
+    ),
+  )(
+    "detects a reused $endpoint inode at the $cut endpoint observation when birth time is available",
+    ({ endpoint, cut }) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, move, expected, original, parked, originalParent, parkedParent } =
+          yield* parkFixture();
+        if (endpoint === "parked") NodeFS.renameSync(original, parked);
+        const parent = fx.readIdentity(endpoint === "original" ? originalParent : parkedParent);
+        let listings = 0;
+        let leafStats = 0;
+        const load: typeof openSkillTreeNative = (platform, arch) => {
+          const lib = openSkillTreeNative(platform, arch);
+          const native = alterParkStats(lib.native, (stat, _fd, name) => {
+            if (stat.dev !== expected.identity.dev || stat.ino !== expected.identity.ino)
+              return stat;
+            if (name === fx.leaf) leafStats++;
+            if (cut !== "closing" && name === fx.leaf && leafStats === 1)
+              return withoutParkBirthTime(stat);
+            return (cut === "held to tree" ? leafStats > 1 : name === fx.leaf && listings === 2)
+              ? { ...stat, birthtimeNs: (stat.birthtimeNs ?? 0n) + 1n }
+              : stat;
+          });
+          return {
+            ...lib,
+            native: {
+              ...native,
+              names(fd, options) {
+                if (native.stat(fd).ino === parent.ino) listings++;
+                return native.names(fd, options);
+              },
+            },
+          };
+        };
+        const result = yield* Effect.result(
+          onTree((tree) => tree.observeParkEndpoints(move)).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, load),
+          ),
+        );
+        if (expected.identity.birthtimeNs === undefined) expect(result._tag).toBe("Success");
+        else expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "conflict" } });
+        expect(listings).toBe(
+          cut === "held to tree" && expected.identity.birthtimeNs !== undefined ? 1 : 2,
+        );
+      }),
+  );
+
+  it.effect.each(["skills-off", "Skill.Md"])(
+    "refuses a cross-device Park entry %s before any member read or rename",
+    (mounted) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, expected, move, original, parked } = yield* parkFixture();
+        let reads = 0;
+        const load: typeof openSkillTreeNative = (platform, architecture) => {
+          const lib = openSkillTreeNative(platform, architecture);
+          const { native } = lib;
+          return {
+            ...lib,
+            native: {
+              ...native,
+              statAt: (fd, name) => {
+                const stat = native.statAt(fd, name);
+                return name === mounted && stat !== null ? { ...stat, dev: stat.dev + 1n } : stat;
+              },
+              read: (fd, bytes) => {
+                reads++;
+                return native.read(fd, bytes);
+              },
+            },
+          };
+        };
+        const failure = yield* Effect.flip(
+          onTree((tree) => tree.moveParkTree(move, expected)).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, load),
+          ),
+        );
+        expect(failure.reason).toBe("conflict");
+        expect(failure.cause?.reason).toBe("cross-device");
+        expect(reads).toBe(0);
+        expect(fx.directory(original).identity).toEqual(expected.identity);
+        expect(NodeFS.existsSync(parked)).toBe(false);
+      }),
+  );
+
+  it.effect.each(["EXDEV", "ENOSYS", "EEXIST", "post-rename sync"] as const)(
+    "preserves the filesystem image at a Park %s cut",
+    (cut) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, expected, move, original, parked } = yield* parkFixture();
+        let calls = 0;
+        const probe = nativeProbe((call, invoke) => {
+          if (call.funcName === "renameatx_np" || call.funcName === "renameat2") {
+            calls++;
+            expect(call.paramsValue[4]).toBe(call.funcName === "renameatx_np" ? 4 : 1);
+            if (cut === "EEXIST") NodeFS.mkdirSync(parked);
+            if (cut === "EXDEV" || cut === "ENOSYS")
+              return { value: -1, errnoCode: NodeOS.constants.errno[cut], errnoMessage: cut };
+          }
+          if (calls > 0 && cut === "post-rename sync" && call.funcName === "fsync")
+            return injectedIo;
+          return invoke();
+        });
+        const error = yield* Effect.flip(
+          onTree((tree) => tree.moveParkTree(move, expected)).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, probe),
+          ),
+        );
+        expect(calls).toBe(1);
+        expect(error.reason).toBe(
+          cut === "post-rename sync"
+            ? "repair-required"
+            : cut === "ENOSYS"
+              ? "unsupported"
+              : "conflict",
+        );
+        if (cut === "post-rename sync") {
+          expect(NodeFS.existsSync(original)).toBe(false);
+          expect(fx.directory(parked).identity).toEqual(expected.identity);
+        } else {
+          expect(fx.directory(original).identity).toEqual(expected.identity);
+          if (cut === "EEXIST") expect(NodeFS.readdirSync(parked)).toEqual([]);
+          else expect(NodeFS.existsSync(parked)).toBe(false);
+        }
+      }),
+  );
+
+  it.effect("observes each Park parent ordinal and refuses linked or nested parents", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* parkCheckout("missing");
+      const proof = parkParentProof(fx);
+      const tree = yield* Tree.SkillMutationTree;
+      const observe = tree.observeParkParent(proof);
+      expect(yield* observe).toEqual([null, null]);
+      NodeFS.mkdirSync(fx.agents);
+      expect(yield* observe).toEqual([fx.directory(fx.agents).identity, null]);
+      const off = fx.path.join(fx.agents, "skills-off");
+      NodeFS.symlinkSync(fx.decoyParent, off);
+      expect((yield* Effect.flip(observe)).reason).toBe("conflict");
+      NodeFS.unlinkSync(off);
+      NodeFS.mkdirSync(off);
+      expect(yield* observe).toEqual([
+        fx.directory(fx.agents).identity,
+        fx.directory(off).identity,
+      ]);
+      NodeFS.mkdirSync(fx.path.join(off, ".git"));
+      expect((yield* Effect.flip(observe)).reason).toBe("conflict");
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect(
+    "observes both Park endpoints, including foreign entries and a missing legacy root",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, expected, endpoints, move, original, parked, originalParent } =
+          yield* parkFixture();
+        const tree = yield* Tree.SkillMutationTree;
+        const observe = tree.observeParkEndpoints(endpoints);
+        expect(yield* observe).toMatchObject({
+          original: { digest: expected.digest },
+          parked: absent,
+        });
+        yield* tree.moveParkTree(move, expected);
+        expect(yield* observe).toMatchObject({
+          original: absent,
+          parked: { digest: expected.digest, identity: expected.identity },
+        });
+        NodeFS.symlinkSync(fx.decoyParent, original);
+        expect((yield* observe).original).toEqual({
+          kind: "link",
+          target: fx.decoyParent,
+          identity: fx.directory(original).identity,
+        });
+        NodeFS.unlinkSync(original);
+        NodeFS.renameSync(originalParent, originalParent + "-moved");
+        expect((yield* Effect.flip(observe)).reason).toBe("conflict");
+        const missing = {
+          ...endpoints,
+          originalParents: [...endpoints.originalParents.slice(0, -1), null],
+        };
+        expect((yield* tree.observeParkEndpoints(missing)).original).toEqual(absent);
+        NodeFS.renameSync(parked, parked + "-moved");
+        NodeFS.writeFileSync(parked, "foreign");
+        expect((yield* tree.observeParkEndpoints(missing)).parked).toEqual({
+          kind: "file",
+          identity: fx.directory(parked).identity,
+        });
+        NodeFS.renameSync(parked, parked + "-saved");
+        NodeFS.mkdirSync(fx.path.join(fx.path.dirname(parked), fx.leaf.toUpperCase()));
+        expect((yield* Effect.flip(tree.observeParkEndpoints(missing))).reason).toBe("conflict");
+      }).pipe(Effect.provide(Tree.layer)),
   );
 
   it.effect.each(actions)(
