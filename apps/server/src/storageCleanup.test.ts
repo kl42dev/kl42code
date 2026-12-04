@@ -7946,4 +7946,322 @@ await runSkillMutationWorker({
         }
       }).pipe(Effect.provide(skillsTestBaseLayer)),
   );
+
+  it.live(
+    "resolves Skills parent chains to their final target and lists root-aliased targets once on native and fallback hosts (R-96c)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        const swapId = "a".repeat(32);
+        const swapLinkId = "b".repeat(32);
+        const quarantineId = "c".repeat(32);
+        const modes: ReadonlyArray<{
+          readonly label: "native" | "fallback";
+          readonly architecture: NodeJS.Architecture;
+        }> = isSupportedWorkerHost(hostPlatform, hostArch)
+          ? [
+              { label: "native", architecture: hostArch },
+              { label: "fallback", architecture: "ia32" },
+            ]
+          : [{ label: "fallback", architecture: "ia32" }];
+
+        for (const mode of modes) {
+          // 1. outside-then-inside: .agents -> external, external/skills -> wt/shared
+          {
+            const fx = yield* createSkillsMaintenanceFixture();
+            fx.setPolicy("tracked-changes");
+            const { wtPath } = yield* fx.addWorktree(
+              `r96c-out-in-${mode.label}`,
+              ThreadId.make(`th-r96c-out-in-${mode.label}`),
+            );
+            const shared = fx.path.join(wtPath, "shared");
+            const external = fx.path.join(fx.root, `ext-out-in-${mode.label}`);
+            NodeFS.mkdirSync(shared, { recursive: true });
+            NodeFS.mkdirSync(external, { recursive: true });
+            NodeFS.symlinkSync(shared, fx.path.join(external, "skills"), "dir");
+            NodeFS.symlinkSync(external, fx.path.join(wtPath, ".agents"), "dir");
+
+            const swapDir = fx.path.join(shared, `.t3-skill-swap-${swapId}`);
+            const swapLink = fx.path.join(shared, `.t3-skill-swap-${swapLinkId}`);
+            NodeFS.mkdirSync(swapDir);
+
+            yield* Effect.gen(function* () {
+              const startup = yield* SkillStartup.SkillOperationStartup;
+              const cleanup = yield* StorageCleanup.StorageCleanup;
+              expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+              const keptDir = yield* cleanup.runNow;
+              expect(keptDir.counts.removed).toBe(0);
+              expect(keptDir.entries.find((e) => e.path === wtPath)).toMatchObject({
+                outcome: "kept",
+                reason: "Leftover Skills operation files remain in this checkout",
+              });
+
+              // Swap symlink inside wt/shared is also caught.
+              NodeFS.rmSync(swapDir, { recursive: true, force: true });
+              NodeFS.symlinkSync(external, swapLink, "dir");
+              const keptLink = yield* cleanup.runNow;
+              expect(keptLink.counts.removed).toBe(0);
+              expect(keptLink.entries.find((e) => e.path === wtPath)).toMatchObject({
+                outcome: "kept",
+                reason: "Leftover Skills operation files remain in this checkout",
+              });
+
+              // Once cleared, wtPath removes cleanly while external stays untouched.
+              NodeFS.rmSync(swapLink, { force: true });
+              const removed = yield* cleanup.runNow;
+              expect(removed.counts.removed).toBe(1);
+              expect(NodeFS.existsSync(wtPath)).toBe(false);
+              expect(NodeFS.existsSync(external)).toBe(true);
+            }).pipe(Effect.provide(fx.buildRuntimeLayer({ architecture: mode.architecture })));
+          }
+
+          // 2. ancestor-reentry: worktree named "skills", .agents -> .. -> .agents/skills IS wtPath (listed ONCE!).
+          {
+            const fx = yield* createSkillsMaintenanceFixture();
+            fx.setPolicy("tracked-changes");
+            const { wtPath } = yield* fx.addWorktree(
+              "skills",
+              ThreadId.make(`th-r96c-ancestor-${mode.label}`),
+            );
+            const canonicalWt = NodeFS.realpathSync(wtPath);
+            NodeFS.symlinkSync("..", fx.path.join(wtPath, ".agents"), "dir");
+            const swapInRoot = fx.path.join(wtPath, `.t3-skill-swap-${swapId}`);
+            NodeFS.mkdirSync(swapInRoot);
+
+            let observing = false;
+            let workerListCalls = 0;
+            let rootReaddirs = 0;
+            yield* Effect.gen(function* () {
+              const startup = yield* SkillStartup.SkillOperationStartup;
+              const cleanup = yield* StorageCleanup.StorageCleanup;
+              expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+              const kept = yield* cleanup.runNow;
+              observing = false;
+              expect(kept.counts.removed).toBe(0);
+              expect(kept.entries.find((e) => e.path === wtPath)).toMatchObject({
+                outcome: "kept",
+                reason: "Leftover Skills operation files remain in this checkout",
+              });
+              expect(workerListCalls + rootReaddirs).toBe(1);
+
+              workerListCalls = 0;
+              rootReaddirs = 0;
+              NodeFS.rmSync(swapInRoot, { recursive: true, force: true });
+              const removed = yield* cleanup.runNow;
+              observing = false;
+              expect(removed.counts.removed).toBe(1);
+              expect(workerListCalls + rootReaddirs).toBe(1);
+            }).pipe(
+              Effect.provide(
+                fx.buildRuntimeLayer({
+                  architecture: mode.architecture,
+                  wrapJournal: (base) => ({
+                    ...base,
+                    findActiveClaimForRoots: (input) =>
+                      base.findActiveClaimForRoots(input).pipe(
+                        Effect.tap(() =>
+                          Effect.sync(() => {
+                            observing = true;
+                          }),
+                        ),
+                      ),
+                  }),
+                  wrapWorker: (base) => ({
+                    ...base,
+                    dispatch: (job) => {
+                      if (job.op === "listLeftovers") workerListCalls += 1;
+                      return base.dispatch(job);
+                    },
+                  }),
+                  wrapFs: (baseFs) => ({
+                    ...baseFs,
+                    readDirectory: (directory, options) => {
+                      if (observing && directory === canonicalWt) rootReaddirs += 1;
+                      return baseFs.readDirectory(directory, options);
+                    },
+                  }),
+                }),
+              ),
+            );
+          }
+
+          // 3 & 4. root-itself and root-with-slot: .agents/skills -> .. lists wtPath ONCE recognizing both quarantine and swap!
+          {
+            const fx = yield* createSkillsMaintenanceFixture();
+            fx.setPolicy("tracked-changes");
+            const { wtPath } = yield* fx.addWorktree(
+              `r96c-root-${mode.label}`,
+              ThreadId.make(`th-r96c-root-${mode.label}`),
+            );
+            const canonicalWt = NodeFS.realpathSync(wtPath);
+            NodeFS.mkdirSync(fx.path.join(wtPath, ".agents"), { recursive: true });
+            NodeFS.symlinkSync("..", fx.path.join(wtPath, ".agents", "skills"), "dir");
+            const qSlot = fx.path.join(wtPath, `.t3-skill-quarantine-${quarantineId}`);
+            const sSlot = fx.path.join(wtPath, `.t3-skill-swap-${swapId}`);
+            NodeFS.mkdirSync(qSlot);
+
+            let observing = false;
+            let workerListCalls = 0;
+            let rootReaddirs = 0;
+            yield* Effect.gen(function* () {
+              const startup = yield* SkillStartup.SkillOperationStartup;
+              const cleanup = yield* StorageCleanup.StorageCleanup;
+              expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+              // root-with-slot (quarantine) -> kept, listed ONCE.
+              const keptQ = yield* cleanup.runNow;
+              observing = false;
+              expect(keptQ.counts.removed).toBe(0);
+              expect(keptQ.entries.find((e) => e.path === wtPath)?.outcome).toBe("kept");
+              expect(workerListCalls + rootReaddirs).toBe(1);
+
+              // root-with-slot (swap) -> kept, listed ONCE.
+              workerListCalls = 0;
+              rootReaddirs = 0;
+              NodeFS.rmSync(qSlot, { recursive: true, force: true });
+              NodeFS.mkdirSync(sSlot);
+              const keptS = yield* cleanup.runNow;
+              observing = false;
+              expect(keptS.counts.removed).toBe(0);
+              expect(keptS.entries.find((e) => e.path === wtPath)?.outcome).toBe("kept");
+              expect(workerListCalls + rootReaddirs).toBe(1);
+
+              // root-itself (clean) -> removed, listed ONCE.
+              workerListCalls = 0;
+              rootReaddirs = 0;
+              NodeFS.rmSync(sSlot, { recursive: true, force: true });
+              const removed = yield* cleanup.runNow;
+              observing = false;
+              expect(removed.counts.removed).toBe(1);
+              expect(workerListCalls + rootReaddirs).toBe(1);
+            }).pipe(
+              Effect.provide(
+                fx.buildRuntimeLayer({
+                  architecture: mode.architecture,
+                  wrapJournal: (base) => ({
+                    ...base,
+                    findActiveClaimForRoots: (input) =>
+                      base.findActiveClaimForRoots(input).pipe(
+                        Effect.tap(() =>
+                          Effect.sync(() => {
+                            observing = true;
+                          }),
+                        ),
+                      ),
+                  }),
+                  wrapWorker: (base) => ({
+                    ...base,
+                    dispatch: (job) => {
+                      if (job.op === "listLeftovers") workerListCalls += 1;
+                      return base.dispatch(job);
+                    },
+                  }),
+                  wrapFs: (baseFs) => ({
+                    ...baseFs,
+                    readDirectory: (directory, options) => {
+                      if (observing && directory === canonicalWt) rootReaddirs += 1;
+                      return baseFs.readDirectory(directory, options);
+                    },
+                  }),
+                }),
+              ),
+            );
+          }
+
+          // 5. outside: .agents -> external, external/skills stays outside -> skipped, wtPath removed, external untouched.
+          {
+            const fx = yield* createSkillsMaintenanceFixture();
+            fx.setPolicy("tracked-changes");
+            const { wtPath } = yield* fx.addWorktree(
+              `r96c-outside-${mode.label}`,
+              ThreadId.make(`th-r96c-outside-${mode.label}`),
+            );
+            const external = fx.path.join(fx.root, `ext-outside-${mode.label}`);
+            const externalSwap = fx.path.join(external, "skills", `.t3-skill-swap-${swapId}`);
+            NodeFS.mkdirSync(externalSwap, { recursive: true });
+            NodeFS.symlinkSync(external, fx.path.join(wtPath, ".agents"), "dir");
+
+            yield* Effect.gen(function* () {
+              const startup = yield* SkillStartup.SkillOperationStartup;
+              const cleanup = yield* StorageCleanup.StorageCleanup;
+              expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+              const removed = yield* cleanup.runNow;
+              expect(removed.counts.removed).toBe(1);
+              expect(NodeFS.existsSync(wtPath)).toBe(false);
+              expect(NodeFS.existsSync(externalSwap)).toBe(true);
+            }).pipe(Effect.provide(fx.buildRuntimeLayer({ architecture: mode.architecture })));
+          }
+
+          // 6. Setup layout (.agents/skills + .claude/skills -> ../.agents/skills): keeps present behavior & cost.
+          {
+            const fx = yield* createSkillsMaintenanceFixture();
+            fx.setPolicy("tracked-changes");
+            const { wtPath } = yield* fx.addWorktree(
+              `r96c-setup-${mode.label}`,
+              ThreadId.make(`th-r96c-setup-${mode.label}`),
+            );
+            const agentsSkills = fx.path.join(wtPath, ".agents", "skills");
+            NodeFS.mkdirSync(agentsSkills, { recursive: true });
+            NodeFS.mkdirSync(fx.path.join(wtPath, ".claude"), { recursive: true });
+            NodeFS.symlinkSync("../.agents/skills", fx.path.join(wtPath, ".claude", "skills"));
+            const canonicalSkills = NodeFS.realpathSync(agentsSkills);
+
+            let observing = false;
+            let workerListCalls = 0;
+            let skillsReaddirs = 0;
+            yield* Effect.gen(function* () {
+              const startup = yield* SkillStartup.SkillOperationStartup;
+              const cleanup = yield* StorageCleanup.StorageCleanup;
+              expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+              const removed = yield* cleanup.runNow;
+              observing = false;
+              expect(removed.counts.removed).toBe(1);
+              if (mode.label === "native") {
+                expect(workerListCalls).toBe(1);
+                expect(skillsReaddirs).toBe(0);
+              } else {
+                expect(workerListCalls).toBe(0);
+                expect(skillsReaddirs).toBe(1);
+              }
+            }).pipe(
+              Effect.provide(
+                fx.buildRuntimeLayer({
+                  architecture: mode.architecture,
+                  wrapJournal: (base) => ({
+                    ...base,
+                    findActiveClaimForRoots: (input) =>
+                      base.findActiveClaimForRoots(input).pipe(
+                        Effect.tap(() =>
+                          Effect.sync(() => {
+                            observing = true;
+                          }),
+                        ),
+                      ),
+                  }),
+                  wrapWorker: (base) => ({
+                    ...base,
+                    dispatch: (job) => {
+                      if (job.op === "listLeftovers") workerListCalls += 1;
+                      return base.dispatch(job);
+                    },
+                  }),
+                  wrapFs: (baseFs) => ({
+                    ...baseFs,
+                    readDirectory: (directory, options) => {
+                      if (observing && directory === canonicalSkills) skillsReaddirs += 1;
+                      return baseFs.readDirectory(directory, options);
+                    },
+                  }),
+                }),
+              ),
+            );
+          }
+        }
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
 });
