@@ -164,22 +164,13 @@ export const serviceConversionRecoveryMessage = (baseDirArgument: string) =>
 export const sealedServiceUpdateMessage = (baseDirArgument: string) =>
   `Update a home with a sealed secret store on the server machine with \`t3 update --base-dir ${baseDirArgument}\`.`;
 
-export function serviceLayoutMessage(
-  reason: string,
-  path?: string,
-  baseDirArgument?: string,
-): string {
+export function serviceLayoutMessage(reason: string, home: string, path?: string): string {
   if (reason === "update-fence-unreadable") {
     return `Could not read the service update fence${path === undefined ? "" : ` at ${path}`}. Check its permissions and contents.`;
   }
   if (reason === "service_update_pending") {
-    const status =
-      baseDirArgument === undefined
-        ? "`t3 service status` for the T3 home that owns the database"
-        : `\`t3 service status --base-dir ${baseDirArgument}\``;
-    return `A service update owns this database. Run ${status} to see its state and recovery steps.`;
+    return `A service update owns this database. Run \`t3 service status --base-dir ${home}\` to see its state and recovery steps.`;
   }
-  const home = baseDirArgument ?? "<home>";
   switch (reason) {
     case "busy":
       return "The secret store is busy because another operation holds its layout lock. Wait for it to finish, then retry.";

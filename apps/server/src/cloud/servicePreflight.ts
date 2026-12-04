@@ -55,8 +55,8 @@ const layoutRefusal = (
 ) =>
   serviceLayoutMessage(
     admission.reason,
-    "path" in admission ? admission.path : undefined,
     hostShellWord(platform, "launcherBaseDir" in admission ? admission.launcherBaseDir : baseDir),
+    "path" in admission ? admission.path : undefined,
   );
 
 export function servicePreflightLayoutBlocker(
@@ -119,7 +119,7 @@ export function runServicePreflight(input: {
       ...(store === undefined ? {} : { store }),
     }) as const;
   const pathBlocker = serviceHomePathBlocker(baseDir, stateDir);
-  if (pathBlocker !== undefined) return blocked(serviceLayoutMessage(pathBlocker, undefined, home));
+  if (pathBlocker !== undefined) return blocked(serviceLayoutMessage(pathBlocker, home));
   let physicalDir: string;
   try {
     physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
@@ -133,7 +133,6 @@ export function runServicePreflight(input: {
       return blocked(
         serviceLayoutMessage(
           "service_update_pending",
-          undefined,
           hostShellWord(platform, fence.launcherBaseDir),
         ),
       );
@@ -142,7 +141,7 @@ export function runServicePreflight(input: {
     return blocked(
       cause instanceof ServiceUpdateFenceReadError
         ? cause.message
-        : serviceLayoutMessage("database-target-unproved"),
+        : serviceLayoutMessage("database-target-unproved", home),
     );
   }
   const checkLayout = (directory: string) =>
@@ -152,20 +151,20 @@ export function runServicePreflight(input: {
     );
   if (store !== undefined) {
     if (input.liveDatabasePath !== input.databasePath) {
-      return blocked(serviceLayoutMessage("database-target-unproved", undefined, home));
+      return blocked(serviceLayoutMessage("database-target-unproved", home));
     }
     const { status, keyId, reason } = classifySecretStoreLayout(stateDir, baseDir);
     if (status !== "v2" || keyId === undefined) {
-      return blocked(serviceLayoutMessage(reason ?? status, undefined, home));
+      return blocked(serviceLayoutMessage(reason ?? status, home));
     }
     if (physicalDir !== stateDir) {
       const blocker = servicePreflightLayoutBlocker(physicalDir, false, undefined, keyId);
-      if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, undefined, home));
+      if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, home));
     }
     store = { layout: "stable-sealed", keyId };
   } else if (input.updateId !== undefined) {
     const blocker = checkLayout(stateDir);
-    if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, undefined, home));
+    if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, home));
   }
 
   const admission =
@@ -183,7 +182,7 @@ export function runServicePreflight(input: {
     return blocked(
       cause instanceof ServiceUpdateFenceReadError
         ? cause.message
-        : serviceLayoutMessage("database-target-unproved"),
+        : serviceLayoutMessage("database-target-unproved", home),
     );
   } finally {
     admission?.release();
@@ -256,31 +255,26 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
           }),
       );
     const baseDir = input.baseDir ?? NodePath.dirname(input.stateDir);
+    const home = hostShellWord(platform, baseDir);
     const initial = yield* acquire("launcher");
     if (!initial.ok) return yield* blocked(layoutRefusal(initial, platform, baseDir));
     if (input.sealedKeyId !== undefined && initial.version !== 2) {
-      return yield* blocked(
-        serviceLayoutMessage("layout-changed", undefined, hostShellWord(platform, baseDir)),
-      );
+      return yield* blocked(serviceLayoutMessage("layout-changed", home));
     }
     const physical = yield* Effect.try({
       try: () => physicalServiceDatabaseDirectory(input.stateDir, input.databasePath),
-      catch: () => blocked(serviceLayoutMessage("database-target-unproved")),
+      catch: () => blocked(serviceLayoutMessage("database-target-unproved", home)),
     });
     const proveSealed = initial.version === 2 && input.allowOwnedCleanup !== true;
     if (initial.version === 2) {
       const blocker = checkLayout(input.stateDir) ?? checkLayout(physical);
       if (blocker !== undefined) {
-        return yield* blocked(
-          serviceLayoutMessage(blocker, undefined, hostShellWord(platform, baseDir)),
-        );
+        return yield* blocked(serviceLayoutMessage(blocker, home));
       }
       if (proveSealed) {
         sealedKeyId ??= classifySecretStoreLayout(input.stateDir, baseDir).keyId;
         if (sealedKeyId === undefined) {
-          return yield* blocked(
-            serviceLayoutMessage("layout-changed", undefined, hostShellWord(platform, baseDir)),
-          );
+          return yield* blocked(serviceLayoutMessage("layout-changed", home));
         }
       }
     }
@@ -329,9 +323,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
       sealedAdmission ?? (initial.version === 2 ? yield* acquire(checkLayout) : initial);
     if (!admission.ok) return yield* blocked(layoutRefusal(admission, platform, baseDir));
     if (admission.version !== initial.version) {
-      return yield* blocked(
-        serviceLayoutMessage("layout-changed", undefined, hostShellWord(platform, baseDir)),
-      );
+      return yield* blocked(serviceLayoutMessage("layout-changed", home));
     }
     const launcherProtocol =
       capabilities.status === "missing"
@@ -388,9 +380,7 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         checkLayout(input.stateDir) !== undefined ||
         checkLayout(physical) !== undefined)
     ) {
-      return yield* blocked(
-        serviceLayoutMessage("layout-changed", undefined, hostShellWord(platform, baseDir)),
-      );
+      return yield* blocked(serviceLayoutMessage("layout-changed", home));
     }
   },
   Effect.scoped,

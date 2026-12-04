@@ -43,7 +43,6 @@ const reportServiceAdmission = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
               ? error.cause.message
               : serviceLayoutMessage(
                   error.reason,
-                  undefined,
                   hostShellWord(platform, error.launcherBaseDir ?? error.baseDir),
                 ),
         });
@@ -278,7 +277,7 @@ function formatServiceMaintenance(
     status.maintenanceReason === "update-fence-unreadable"
   ) {
     return [
-      `  ${serviceLayoutMessage(status.maintenanceReason, status.maintenancePath, baseDirArgument)}`,
+      `  ${serviceLayoutMessage(status.maintenanceReason, baseDirArgument, status.maintenancePath)}`,
       `  Logs: ${status.logPath}`,
     ];
   }

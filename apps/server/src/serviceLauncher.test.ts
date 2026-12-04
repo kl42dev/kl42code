@@ -3784,7 +3784,9 @@ process.send({ type: "secret-store-maintenance", reason: ${JSON.stringify(refusa
       const response = yield* Effect.promise(() => Promise.race([parked.promise, running]));
       expect
         .soft(response)
-        .toContain(blocker === "linked base" ? "t3 secrets-store status" : reason);
+        .toContain(
+          blocker === "linked base" ? `t3 secrets-store status --base-dir ${baseDir}` : reason,
+        );
       expect.soft(yield* fs.readDirectory(directory, { recursive: true })).toEqual(before);
       expect(spawnedChildren.length - childCount).toBe(blocker === "invalid marker" ? 1 : 0);
     }),

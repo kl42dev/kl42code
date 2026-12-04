@@ -1172,6 +1172,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         isBootServiceAdmissionError(cause) ? cause : new BootServiceInstallError({ cause }),
     });
   const stateDir = path.join(input.baseDir, "userdata");
+  const baseDirArgument = hostShellWord(platform, input.baseDir);
   const databasePath = path.join(stateDir, "statev2.sqlite");
   const admissionFailure = (reason: string) => new BootServiceAdmissionError({ reason });
   const withLayout = <A, E, R>(
@@ -1208,18 +1209,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                 throw admissionFailure(
                   cause instanceof ServiceUpdateFenceReadError
                     ? cause.message
-                    : serviceLayoutMessage("layout-changed"),
+                    : serviceLayoutMessage("layout-changed", baseDirArgument),
                 );
               }
             })
           : admissionFailure(
               serviceLayoutMessage(
                 admission.ok ? "layout-changed" : admission.reason,
+                "launcherBaseDir" in admission
+                  ? hostShellWord(platform, admission.launcherBaseDir)
+                  : baseDirArgument,
                 "path" in admission ? admission.path : undefined,
-                hostShellWord(
-                  platform,
-                  "launcherBaseDir" in admission ? admission.launcherBaseDir : input.baseDir,
-                ),
               ),
             ),
       (admission) =>
@@ -1540,15 +1540,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         serviceHomePathBlocker(input.baseDir, stateDir) ??
         servicePreflightLayoutBlocker(stateDir, false, input.baseDir);
       if (blocker !== undefined) {
-        return yield* admissionFailure(
-          serviceLayoutMessage(blocker, undefined, hostShellWord(platform, input.baseDir)),
-        );
+        return yield* admissionFailure(serviceLayoutMessage(blocker, baseDirArgument));
       }
       sealedKeyId = classifySecretStoreLayout(stateDir, input.baseDir).keyId;
       if (sealedKeyId === undefined)
-        return yield* admissionFailure(
-          serviceLayoutMessage("layout-changed", undefined, hostShellWord(platform, input.baseDir)),
-        );
+        return yield* admissionFailure(serviceLayoutMessage("layout-changed", baseDirArgument));
       yield* withLayout(() => Effect.void, undefined, false, sealedKeyId, false);
     } else {
       yield* checkLayout;
@@ -1876,7 +1872,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       const blocker =
         serviceHomePathBlocker(input.baseDir, stateDir) ??
         servicePreflightLayoutBlocker(stateDir, true, input.baseDir);
-      if (blocker !== undefined) return yield* admissionFailure(serviceLayoutMessage(blocker));
+      if (blocker !== undefined)
+        return yield* admissionFailure(serviceLayoutMessage(blocker, baseDirArgument));
       const selection = yield* fs
         .readFileString(statePath)
         .pipe(
@@ -1904,7 +1901,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           admissionFailure(
             cause instanceof ServiceUpdateFenceReadError
               ? cause.message
-              : serviceLayoutMessage("database-target-unproved"),
+              : serviceLayoutMessage("database-target-unproved", baseDirArgument),
           ),
       });
       const verifyRuntime = yield* Effect.gen(function* () {
@@ -1946,7 +1943,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                 catch: (cause) =>
                   isBootServiceAdmissionError(cause)
                     ? cause
-                    : admissionFailure(serviceLayoutMessage("layout-changed")),
+                    : admissionFailure(serviceLayoutMessage("layout-changed", baseDirArgument)),
               });
             }),
           launcherBaseDir,

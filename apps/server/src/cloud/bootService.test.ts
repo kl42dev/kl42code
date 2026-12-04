@@ -949,8 +949,11 @@ process.exit(child.status ?? 1);
         yield* fs.writeFileString(path.join(stateDir, marker), "invalid image", { mode: 0o600 });
         const before = yield* fs.readDirectory(stateDir);
         commands.length = 0;
-        const restart = yield* service.restart.pipe(Effect.exit);
+        const restart = yield* service.restart.pipe(Effect.result);
         expect.soft(restart._tag).toBe("Failure");
+        if (restart._tag === "Failure") {
+          expect.soft(restart.failure.message).toContain(`--base-dir ${baseDir}`);
+        }
         expect(
           commands.filter((command) =>
             /^systemd-run |^systemctl --user (stop|restart)/.test(command),

@@ -1285,7 +1285,8 @@ export class Launcher {
 
   async run(): Promise<void> {
     const blocker = serviceHomePathBlocker(this.#baseDir);
-    if (blocker !== undefined) throw new Error(serviceLayoutMessage(blocker));
+    if (blocker !== undefined)
+      throw new Error(serviceLayoutMessage(blocker, serviceHomeArgument(this.#baseDir)));
     const onSigterm = () => void this.stop("SIGTERM");
     const onSigint = () => void this.stop("SIGINT");
     process.once("SIGTERM", onSigterm);
@@ -1905,7 +1906,8 @@ export class Launcher {
   ): Promise<"abandoned" | "none"> {
     const stateDir = NodePath.join(baseDir, "userdata");
     const blocker = serviceHomePathBlocker(baseDir, stateDir);
-    if (blocker !== undefined) throw new Error(serviceLayoutMessage(blocker));
+    if (blocker !== undefined)
+      throw new Error(serviceLayoutMessage(blocker, serviceHomeArgument(baseDir)));
     const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     const acceptUnprovedSnapshot = options.acceptUnprovedSnapshot ?? false;
     const noPending = () => {
@@ -1996,8 +1998,8 @@ export class Launcher {
           throw new Error(
             serviceLayoutMessage(
               reason,
-              outcome?.action === "park" ? outcome.path : undefined,
               serviceHomeArgument(baseDir),
+              outcome?.action === "park" ? outcome.path : undefined,
             ),
           );
         }
@@ -2625,9 +2627,7 @@ export class Launcher {
     });
     if (request.action === "stop") return;
     if (request.action === "park") {
-      await reject(
-        serviceLayoutMessage(request.reason, undefined, serviceHomeArgument(this.#baseDir)),
-      );
+      await reject(serviceLayoutMessage(request.reason, serviceHomeArgument(this.#baseDir)));
       return;
     }
     if (!isExactServiceVersion(message.targetVersion)) {
@@ -2668,8 +2668,8 @@ export class Launcher {
                 outcome.reason === "secret-store-maintenance"
                   ? "self-update-layout-blocked"
                   : outcome.reason,
-                outcome.path,
                 serviceHomeArgument(this.#baseDir),
+                outcome.path,
               );
       await reject(message).catch(() => undefined);
     }
@@ -2965,7 +2965,8 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     throw new Error("T3CODE_HOME is required by the T3 Code service launcher.");
   }
   const blocker = serviceHomePathBlocker(baseDir);
-  if (blocker !== undefined) throw new Error(serviceLayoutMessage(blocker));
+  if (blocker !== undefined)
+    throw new Error(serviceLayoutMessage(blocker, serviceHomeArgument(baseDir)));
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const windows = process.platform === "win32";
   let logs: ReturnType<typeof serviceLogs> | undefined;
