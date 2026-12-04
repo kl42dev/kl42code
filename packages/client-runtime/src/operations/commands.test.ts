@@ -85,6 +85,7 @@ const CONNECTED_STATE: SupervisorConnectionState = {
 
 const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(function* (input: {
   readonly commands: OrchestrationV2Command[];
+  readonly onDispatch?: (command: OrchestrationV2Command) => void;
   readonly projects: ProjectMutation[];
   readonly launches?: OrchestrationV2ThreadLaunchInput[];
   readonly projection?: OrchestrationV2ThreadProjection;
@@ -97,6 +98,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
       Effect.sync(() => {
         input.commands.push(command);
+        input.onDispatch?.(command);
         return { sequence: input.commands.length };
       }),
     [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: (
@@ -170,6 +172,28 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
 });
 
+const loseDispatchReply = Effect.fn("TestEnvironmentCommands.loseDispatchReply")(function* (
+  supervisor: EnvironmentSupervisor.EnvironmentSupervisor["Service"],
+  type: OrchestrationV2Command["type"],
+  duringOutage: () => void,
+) {
+  const replacement = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+  const method = ORCHESTRATION_V2_WS_METHODS.dispatchCommand;
+  const client = {
+    ...replacement.client,
+    [method]: (command: OrchestrationV2Command) =>
+      Effect.gen(function* () {
+        const reply = yield* replacement.client[method](command);
+        if (command.type !== type) return reply;
+        yield* SubscriptionRef.set(supervisor.session, Option.none());
+        duringOutage();
+        yield* SubscriptionRef.set(supervisor.session, Option.some(replacement));
+        return yield* Effect.failCause(Cause.interrupt());
+      }),
+  } as WsRpcProtocolClient;
+  yield* SubscriptionRef.set(supervisor.session, Option.some({ ...replacement, client }));
+});
+
 describe("V2 environment commands", () => {
   it.effect("keeps visit dispatch on its existing unguarded client path", () =>
     Effect.gen(function* () {
@@ -207,6 +231,42 @@ describe("V2 environment commands", () => {
         { type: "queued-run.start", commandId: "send-selected", threadId, runId: "selected" },
         { type: "queue.resume", commandId: "resume-queue", threadId },
       ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("keeps a later queued run held after the first Resume reply is lost", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const resumedRun = { id: "B", status: "held" };
+      const laterRun = { id: "C", status: "queued" };
+      const waiting = [resumedRun];
+      const supervisor = yield* makeSupervisor({
+        commands,
+        projects: [],
+        onDispatch(command) {
+          if (command.type === "queue.resume") {
+            const head = waiting.shift()!;
+            head.status = "starting";
+          }
+        },
+      });
+      yield* loseDispatchReply(supervisor, "queue.resume", () => {
+        expect(resumedRun.status).toBe("starting");
+        waiting.push(laterRun);
+        resumedRun.status = "failed";
+        laterRun.status = "held";
+      });
+      const exit = yield* resumeThreadQueue({
+        commandId: CommandId.make("resume-B"),
+        threadId: v2ThreadId,
+      }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.exit,
+      );
+
+      expect(laterRun).toEqual({ id: "C", status: "held" });
+      expect(commands.map((command) => command.commandId)).toEqual(["resume-B"]);
+      expect(Exit.hasInterrupts(exit)).toBe(true);
     }).pipe(Effect.provide(layerTestRandom)),
   );
 
@@ -995,11 +1055,6 @@ describe("V2 environment commands", () => {
           runtimeMode: "full-access",
           interactionMode: "plan",
         }),
-    },
-    {
-      name: "resumed queue",
-      method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
-      send: (commandId: CommandId) => resumeThreadQueue({ commandId, threadId: v2ThreadId }),
     },
     {
       name: "queued message sent now",

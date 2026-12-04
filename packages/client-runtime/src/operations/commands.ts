@@ -1463,14 +1463,12 @@ export const mergeThreadBack = Effect.fn("EnvironmentCommands.mergeThreadBack")(
 export const resumeThreadQueue = Effect.fn("EnvironmentCommands.resumeThreadQueue")(function* (
   input: ResumeThreadQueueInput,
 ) {
+  const { threadId, runId } = input;
+  const commandId = yield* allocateCommandId(input);
+  // Replaying Resume can release a newer queue head after the original run fails.
+  if (runId === undefined) return yield* dispatch({ type: "queue.resume", commandId, threadId });
   return yield* resendAfterSocketLoss(
-    dispatch({
-      ...(input.runId === undefined
-        ? { type: "queue.resume" as const }
-        : { type: "queued-run.start" as const, runId: input.runId }),
-      commandId: yield* allocateCommandId(input),
-      threadId: input.threadId,
-    }),
+    dispatch({ type: "queued-run.start", commandId, threadId, runId }),
   );
 });
 
