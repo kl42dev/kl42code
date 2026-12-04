@@ -53,7 +53,7 @@ describe("t3code/no-raw-git-process", () => {
       export const cmd = ChildProcess.make("git", ["status"]);
     `,
     (output) => {
-      assert.match(output, /apps\/server\/src\/vcs\/GitProcess\.ts/);
+      assert.match(output, /packages\/shared\/src\/GitProcess\.ts/);
     },
   );
 
@@ -311,6 +311,135 @@ describe("t3code/no-raw-git-process", () => {
       import { resolveSpawnCommand } from "@t3tools/shared/shell";
 
       export const resolved = resolveSpawnCommand("git", ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports runner.run when literal { command: 'git', ... } is lifted into an immutable local constant",
+    `
+      export const run = (runner: { run: (input: { command: string; args: string[] }) => unknown }) => {
+        const request = { command: "git", args: ["status"] };
+        return runner.run(request);
+      };
+    `,
+  );
+
+  rule.invalid(
+    "reports runner.run when { command: 'git' } flows through an immutable object spread",
+    `
+      export const run = (runner: { run: (input: { command: string; args: string[] }) => unknown }) => {
+        const base = { command: "git" };
+        const request = { ...base, args: ["status"] };
+        return runner.run(request);
+      };
+    `,
+  );
+
+  rule.invalid(
+    "reports same-file immutable constant object property passed to spawn",
+    `
+      import * as NodeChildProcess from "node:child_process";
+
+      const config = { bin: "git", nested: { tool: "/usr/bin/git" } };
+      export const child = NodeChildProcess.spawn(config.bin, ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports nested property and destructured binding from an immutable same-file object",
+    `
+      import { execFile } from "node:child_process";
+
+      const config = { nested: { bin: "/usr/bin/git" } };
+      const { bin } = config.nested;
+      export const out = execFile(bin, ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports local helper called with an immutable object binding carrying command: 'git'",
+    `
+      import { spawn } from "node:child_process";
+
+      const runSpec = ({ command, args }: { command: string; args: string[] }) =>
+        spawn(command, args);
+      const spec = { command: "git", args: ["status"] };
+      export const out = runSpec(spec);
+    `,
+  );
+
+  rule.invalid(
+    "reports spawn function stored on an immutable same-file object",
+    `
+      import * as NodeChildProcess from "node:child_process";
+
+      const proc = { run: NodeChildProcess.spawn };
+      export const child = proc.run("git", ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports NodeChildProcess.spawn bound with .bind(null)",
+    `
+      import * as NodeChildProcess from "node:child_process";
+
+      const boundSpawn = NodeChildProcess.spawn.bind(null);
+      export const child = boundSpawn("git", ["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports NodeChildProcess.spawn partially applied with .bind(null, 'git')",
+    `
+      import * as NodeChildProcess from "node:child_process";
+
+      const runGit = NodeChildProcess.spawn.bind(null, "git");
+      export const child = runGit(["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports immediate .bind(thisArg) invocation and bound ChildProcess.make",
+    `
+      import * as ChildProcess from "effect/process/ChildProcess";
+
+      const makeGit = ChildProcess.make.bind(ChildProcess, "git");
+      export const cmd = makeGit(["status"]);
+    `,
+  );
+
+  rule.invalid(
+    "reports bound local helper forwarding git via .bind(null, 'git')",
+    `
+      import { execFile } from "node:child_process";
+
+      const runCmd = (bin: string, args: string[]) => execFile(bin, args);
+      const runGit = runCmd.bind(null, "git");
+      export const out = runGit(["status"]);
+    `,
+  );
+
+  rule.valid(
+    "allows bound spawn functions invoked with non-git executables and mutated object bindings",
+    `
+      import * as NodeChildProcess from "node:child_process";
+
+      const boundNode = NodeChildProcess.spawn.bind(null, "node");
+      export const a = boundNode(["index.js"]);
+
+      const mutableConfig = { bin: "git" };
+      mutableConfig.bin = "gh";
+      export const b = NodeChildProcess.spawn(mutableConfig.bin, ["pr", "list"]);
+    `,
+  );
+
+  rule.valid(
+    "documents non-coverage: allows values crossing a file boundary",
+    `
+      import { execFile } from "node:child_process";
+      import { EXTERNAL_TOOL_BIN } from "./externalConfig.ts";
+
+      export const out = execFile(EXTERNAL_TOOL_BIN, ["status"]);
     `,
   );
 });

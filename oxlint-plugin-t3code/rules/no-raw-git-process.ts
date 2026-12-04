@@ -3,10 +3,9 @@ import * as Option from "effect/Option";
 
 import { getPropertyName, isIdentifier, unwrapExpression } from "../utils.ts";
 
-// Scope boundary: covers direct/aliased/promisified spawns, same-file computed/interpolated
-// executables, local helpers, and leading-git shell calls. Does NOT parse arbitrary shell
-// syntax (e.g. `sh -c "true && git status"`), inspect external script files, or track child
-// git calls inside third-party CLIs.
+// Frozen slice 0 scope: tracks same-file spawn aliases, promisify, .bind(), immutable object
+// bindings/properties, computed/interpolated strings, local helpers, and leading-git shell text.
+// Out of scope: cross-file values, shell syntax beyond the leading-git pattern, external scripts.
 
 const NODE_CHILD_PROCESS_MODULES = new Set(["node:child_process", "child_process"]);
 const NODE_UTIL_MODULES = new Set(["node:util", "util"]);
@@ -39,7 +38,7 @@ const GIT_SHELL_COMMAND_PATTERN =
 const TEMPLATE_GIT_SUFFIX_PATTERN = /[\\/]git(?:\.exe)?$/iu;
 
 const MESSAGE =
-  "Route every Git process start through apps/server/src/vcs/GitProcess.ts (or a service/host method backed by GitProcess) with an explicit executionClass.";
+  "Route every Git process start through GitProcess (packages/shared/src/GitProcess.ts, or a service/host method backed by GitProcess) with an explicit executionClass.";
 
 type NodeCpKind = "direct" | "shell";
 
@@ -48,6 +47,12 @@ type FunctionNode = ESTree.Function | ESTree.ArrowFunctionExpression;
 type ParamRef =
   | { readonly type: "positional"; readonly index: number }
   | { readonly type: "objectProperty"; readonly index: number; readonly property: string };
+
+interface BoundCallable<K> {
+  readonly kind: K;
+  readonly boundArgs: ReadonlyArray<ESTree.Node>;
+  readonly sourceBindCalls: ReadonlyArray<ESTree.CallExpression>;
+}
 
 interface HelperSink {
   readonly kind: "direct" | "shell" | "resolve";
@@ -120,6 +125,29 @@ const setScoped = <T>(
 ): boolean => {
   const map = getScopeMap(table, scope);
   if (map.get(name) === value) return false;
+  map.set(name, value);
+  return true;
+};
+
+const sameBoundCallable = <K>(
+  left: BoundCallable<K> | undefined,
+  right: BoundCallable<K>,
+): boolean =>
+  left !== undefined &&
+  left.kind === right.kind &&
+  left.boundArgs.length === right.boundArgs.length &&
+  left.boundArgs.every((arg, index) => arg === right.boundArgs[index]) &&
+  left.sourceBindCalls.length === right.sourceBindCalls.length &&
+  left.sourceBindCalls.every((call, index) => call === right.sourceBindCalls[index]);
+
+const setScopedCallable = <K>(
+  table: ScopeTable<BoundCallable<K>>,
+  scope: ESTree.Node,
+  name: string,
+  value: BoundCallable<K>,
+): boolean => {
+  const map = getScopeMap(table, scope);
+  if (sameBoundCallable(map.get(name), value)) return false;
   map.set(name, value);
   return true;
 };
@@ -255,31 +283,44 @@ const sinkKey = (sink: HelperSink): string => {
   return `${sink.kind}|${p}${a}`;
 };
 
-const getArgumentForParamRef = (
-  args: ReadonlyArray<ESTree.Node>,
-  ref: ParamRef,
-): ESTree.Node | null => {
-  const arg = args[ref.index];
-  if (arg === undefined || arg.type === "SpreadElement") return null;
-  if (ref.type === "positional") return arg;
-  const unwrapped = unwrapExpression(arg);
-  if (Option.isNone(unwrapped) || unwrapped.value.type !== "ObjectExpression") return null;
-  for (const property of unwrapped.value.properties) {
-    if (property.type !== "Property") continue;
-    const key = getPropertyName(property.key);
-    if (Option.isSome(key) && key.value === ref.property) {
-      return property.value;
-    }
+const getRootMemberIdentifier = (node: ESTree.Node): string | null => {
+  let current: ESTree.Node = node;
+  while (current.type === "MemberExpression") {
+    const next = unwrapExpression(current.object);
+    if (Option.isNone(next)) return null;
+    current = next.value;
   }
-  return null;
+  return current.type === "Identifier" ? current.name : null;
 };
+
+const extractBindCall = (
+  node: ESTree.CallExpression,
+): { readonly target: ESTree.Node; readonly boundArgs: ReadonlyArray<ESTree.Node> } | null => {
+  const callee = unwrapExpression(node.callee);
+  if (Option.isNone(callee) || callee.value.type !== "MemberExpression") return null;
+  const method = getPropertyName(callee.value.property);
+  if (Option.isNone(method) || method.value !== "bind") return null;
+  const boundArgs: Array<ESTree.Node> = [];
+  for (let index = 1; index < node.arguments.length; index += 1) {
+    const arg = node.arguments[index];
+    if (arg === undefined || arg.type === "SpreadElement") return null;
+    boundArgs.push(arg);
+  }
+  return { target: callee.value.object, boundArgs };
+};
+
+const plainCallable = <K>(kind: K): BoundCallable<K> => ({
+  kind,
+  boundArgs: [],
+  sourceBindCalls: [],
+});
 
 export default defineRule({
   meta: {
     type: "problem",
     docs: {
       description:
-        "Disallow starting Git OS processes outside apps/server/src/vcs/GitProcess.ts, including via spawn binding chains, util.promisify aliases, same-file computed/interpolated executables, and local helper functions. Does not parse arbitrary shell syntax beyond leading-git commands or inspect external script files invoked by path.",
+        "Disallow starting Git OS processes outside packages/shared/src/GitProcess.ts. Frozen slice 0 scope: checks direct, aliased, util.promisify, and .bind()-bound node:child_process spawns, effect/process/ChildProcess.make (calls and tagged templates), @t3tools/shared/shell resolveSpawnCommand, runner .run({ command }) calls (inline or via immutable same-file object bindings and spreads), same-file constant/computed/interpolated executables and immutable object properties/destructurings, leading-git shell strings (exec/execSync and shell -c launchers), and same-file local helper functions (including bound helpers). Out of scope: values or functions crossing a file boundary, arbitrary shell syntax beyond the single leading-git pattern, external script files invoked by path, and child git calls inside third-party CLIs.",
     },
   },
   createOnce(context) {
@@ -290,6 +331,7 @@ export default defineRule({
     const callExpressions: Array<ESTree.CallExpression> = [];
     const taggedTemplates: Array<ESTree.TaggedTemplateExpression> = [];
     const reassignedNames = new Set<string>();
+    const mutatedObjectNames = new Set<string>();
 
     const reset = () => {
       programNode = null;
@@ -299,11 +341,15 @@ export default defineRule({
       callExpressions.length = 0;
       taggedTemplates.length = 0;
       reassignedNames.clear();
+      mutatedObjectNames.clear();
     };
 
     const recordReassignedPattern = (node: ESTree.Node) => {
       if (node.type === "Identifier") {
         reassignedNames.add(node.name);
+      } else if (node.type === "MemberExpression") {
+        const rootName = getRootMemberIdentifier(node);
+        if (rootName !== null) mutatedObjectNames.add(rootName);
       } else if (node.type === "ObjectPattern") {
         for (const prop of node.properties) {
           if (prop.type === "Property") {
@@ -324,24 +370,25 @@ export default defineRule({
       const rootScope = programNode;
 
       const nodeCpNamespaces: ScopeTable<true> = new Map();
-      const nodeCpFunctions: ScopeTable<NodeCpKind> = new Map();
+      const nodeCpFunctions: ScopeTable<BoundCallable<NodeCpKind>> = new Map();
       const utilNamespaces: ScopeTable<true> = new Map();
       const promisifyFunctions: ScopeTable<true> = new Map();
       const pathNamespaces: ScopeTable<true> = new Map();
       const pathJoinFunctions: ScopeTable<true> = new Map();
       const effectCpNamespaces: ScopeTable<true> = new Map();
-      const effectMakeFunctions: ScopeTable<true> = new Map();
+      const effectMakeFunctions: ScopeTable<BoundCallable<"effectMake">> = new Map();
       const shellNamespaces: ScopeTable<true> = new Map();
-      const resolveSpawnFunctions: ScopeTable<true> = new Map();
+      const resolveSpawnFunctions: ScopeTable<BoundCallable<"resolve">> = new Map();
 
       const stringValues: ScopeTable<string> = new Map();
       const stringArrayValues: ScopeTable<ReadonlyArray<string>> = new Map();
       const gitExecutableBindings: ScopeTable<true> = new Map();
       const gitShellBindings: ScopeTable<true> = new Map();
+      const objectBindings: ScopeTable<ESTree.ObjectExpression> = new Map();
 
       const helperFunctions: ScopeTable<FunctionNode> = new Map();
       const helperSinks = new Map<FunctionNode, Map<string, HelperSink>>();
-      const helperBindings: ScopeTable<FunctionNode> = new Map();
+      const helperBindings: ScopeTable<BoundCallable<FunctionNode>> = new Map();
       const functionParamAliases = new Map<FunctionNode, Map<string, ParamRef>>();
 
       const isImmutableDeclarator = (decl: ESTree.VariableDeclarator): boolean => {
@@ -377,9 +424,9 @@ export default defineRule({
               const imported = getPropertyName(specifier.imported);
               if (Option.isSome(imported)) {
                 if (DIRECT_SPAWN_FUNCTIONS.has(imported.value)) {
-                  setScoped(nodeCpFunctions, rootScope, localName, "direct");
+                  setScopedCallable(nodeCpFunctions, rootScope, localName, plainCallable("direct"));
                 } else if (SHELL_EXEC_FUNCTIONS.has(imported.value)) {
-                  setScoped(nodeCpFunctions, rootScope, localName, "shell");
+                  setScopedCallable(nodeCpFunctions, rootScope, localName, plainCallable("shell"));
                 }
               }
             }
@@ -425,7 +472,12 @@ export default defineRule({
             } else if (specifier.type === "ImportSpecifier" && specifier.importKind !== "type") {
               const imported = getPropertyName(specifier.imported);
               if (Option.isSome(imported) && imported.value === "make") {
-                setScoped(effectMakeFunctions, rootScope, localName, true);
+                setScopedCallable(
+                  effectMakeFunctions,
+                  rootScope,
+                  localName,
+                  plainCallable("effectMake"),
+                );
               }
             }
             continue;
@@ -450,7 +502,12 @@ export default defineRule({
             } else if (specifier.type === "ImportSpecifier" && specifier.importKind !== "type") {
               const imported = getPropertyName(specifier.imported);
               if (Option.isSome(imported) && imported.value === "resolveSpawnCommand") {
-                setScoped(resolveSpawnFunctions, rootScope, localName, true);
+                setScopedCallable(
+                  resolveSpawnFunctions,
+                  rootScope,
+                  localName,
+                  plainCallable("resolve"),
+                );
               }
             }
           }
@@ -462,7 +519,7 @@ export default defineRule({
         if (fnDecl.id !== null) {
           const scope = getScopeForDeclaration(fnDecl, "block");
           setScoped(helperFunctions, scope, fnDecl.id.name, fnDecl);
-          setScoped(helperBindings, scope, fnDecl.id.name, fnDecl);
+          setScopedCallable(helperBindings, scope, fnDecl.id.name, plainCallable(fnDecl));
         }
       }
 
@@ -472,7 +529,7 @@ export default defineRule({
         if (fn !== null) {
           const scope = declScope(decl);
           setScoped(helperFunctions, scope, decl.id.name, fn);
-          setScoped(helperBindings, scope, decl.id.name, fn);
+          setScopedCallable(helperBindings, scope, decl.id.name, plainCallable(fn));
         }
       }
 
@@ -503,9 +560,9 @@ export default defineRule({
           } else if (decl.id.type === "ObjectPattern") {
             bindObjectPattern(decl.id, (imported, local) => {
               if (DIRECT_SPAWN_FUNCTIONS.has(imported)) {
-                setScoped(nodeCpFunctions, scope, local, "direct");
+                setScopedCallable(nodeCpFunctions, scope, local, plainCallable("direct"));
               } else if (SHELL_EXEC_FUNCTIONS.has(imported)) {
-                setScoped(nodeCpFunctions, scope, local, "shell");
+                setScopedCallable(nodeCpFunctions, scope, local, plainCallable("shell"));
               }
             });
           }
@@ -532,7 +589,68 @@ export default defineRule({
         }
       }
 
-      const isPromisifyCallee = (callee: unknown): boolean => {
+      const resolveObjectExpression = (
+        node: unknown,
+        depth = 0,
+      ): Option.Option<ESTree.ObjectExpression> => {
+        if (depth > 8) return Option.none();
+        const expr = unwrapExpression(node);
+        if (Option.isNone(expr)) return Option.none();
+        if (expr.value.type === "ObjectExpression") return Option.some(expr.value);
+        if (expr.value.type === "Identifier") {
+          const found = lookupScoped(objectBindings, expr.value, expr.value.name);
+          return found === undefined ? Option.none() : Option.some(found);
+        }
+        if (expr.value.type === "MemberExpression") {
+          const propertyValue = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propertyValue)) {
+            return resolveObjectExpression(propertyValue.value, depth + 1);
+          }
+        }
+        return Option.none();
+      };
+
+      const getObjectPropertyFromObject = (
+        obj: ESTree.ObjectExpression,
+        propName: string,
+        depth = 0,
+      ): Option.Option<ESTree.Node> => {
+        if (depth > 8) return Option.none();
+        for (let index = obj.properties.length - 1; index >= 0; index -= 1) {
+          const prop = obj.properties[index];
+          if (prop === undefined) continue;
+          if (prop.type === "Property") {
+            const key = getPropertyName(prop.key);
+            if (Option.isSome(key) && key.value === propName) {
+              return Option.some(prop.value);
+            }
+          } else if (prop.type === "SpreadElement") {
+            const spreadObj = resolveObjectExpression(prop.argument, depth + 1);
+            if (Option.isSome(spreadObj)) {
+              const fromSpread = getObjectPropertyFromObject(spreadObj.value, propName, depth + 1);
+              if (Option.isSome(fromSpread)) return fromSpread;
+            }
+          }
+        }
+        return Option.none();
+      };
+
+      const resolveObjectPropertyNode = (
+        member: ESTree.MemberExpression,
+        depth = 0,
+      ): Option.Option<ESTree.Node> => {
+        if (depth > 8) return Option.none();
+        const propName = member.computed
+          ? evaluateStaticString(member.property, depth + 1)
+          : getPropertyName(member.property);
+        if (Option.isNone(propName)) return Option.none();
+        const obj = resolveObjectExpression(member.object, depth + 1);
+        if (Option.isNone(obj)) return Option.none();
+        return getObjectPropertyFromObject(obj.value, propName.value, depth + 1);
+      };
+
+      const isPromisifyCallee = (callee: unknown, depth = 0): boolean => {
+        if (depth > 8) return false;
         const expr = unwrapExpression(callee);
         if (Option.isNone(expr)) return false;
         if (expr.value.type === "Identifier") {
@@ -540,18 +658,26 @@ export default defineRule({
         }
         if (expr.value.type === "MemberExpression") {
           const property = getPropertyName(expr.value.property);
-          if (Option.isNone(property) || property.value !== "promisify") return false;
-          const object = unwrapExpression(expr.value.object);
-          return (
-            Option.isSome(object) &&
-            object.value.type === "Identifier" &&
-            lookupScoped(utilNamespaces, object.value, object.value.name) === true
-          );
+          if (Option.isSome(property) && property.value === "promisify") {
+            const object = unwrapExpression(expr.value.object);
+            if (
+              Option.isSome(object) &&
+              object.value.type === "Identifier" &&
+              lookupScoped(utilNamespaces, object.value, object.value.name) === true
+            ) {
+              return true;
+            }
+          }
+          const propVal = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propVal)) {
+            return isPromisifyCallee(propVal.value, depth + 1);
+          }
         }
         return false;
       };
 
-      const isPathJoinCallee = (callee: unknown): boolean => {
+      const isPathJoinCallee = (callee: unknown, depth = 0): boolean => {
+        if (depth > 8) return false;
         const expr = unwrapExpression(callee);
         if (Option.isNone(expr)) return false;
         if (expr.value.type === "Identifier") {
@@ -559,18 +685,29 @@ export default defineRule({
         }
         if (expr.value.type === "MemberExpression") {
           const property = getPropertyName(expr.value.property);
-          if (Option.isNone(property) || !PATH_JOIN_FUNCTIONS.has(property.value)) return false;
-          const object = unwrapExpression(expr.value.object);
-          return (
-            Option.isSome(object) &&
-            object.value.type === "Identifier" &&
-            lookupScoped(pathNamespaces, object.value, object.value.name) === true
-          );
+          if (Option.isSome(property) && PATH_JOIN_FUNCTIONS.has(property.value)) {
+            const object = unwrapExpression(expr.value.object);
+            if (
+              Option.isSome(object) &&
+              object.value.type === "Identifier" &&
+              lookupScoped(pathNamespaces, object.value, object.value.name) === true
+            ) {
+              return true;
+            }
+          }
+          const propVal = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propVal)) {
+            return isPathJoinCallee(propVal.value, depth + 1);
+          }
         }
         return false;
       };
 
-      const resolveNodeCpFunction = (callee: unknown): Option.Option<NodeCpKind> => {
+      const resolveNodeCpCallable = (
+        callee: unknown,
+        depth = 0,
+      ): Option.Option<BoundCallable<NodeCpKind>> => {
+        if (depth > 8) return Option.none();
         const expr = unwrapExpression(callee);
         if (Option.isNone(expr)) return Option.none();
 
@@ -581,63 +718,183 @@ export default defineRule({
 
         if (expr.value.type === "MemberExpression") {
           const object = unwrapExpression(expr.value.object);
-          if (Option.isNone(object) || object.value.type !== "Identifier") return Option.none();
-          if (lookupScoped(nodeCpNamespaces, object.value, object.value.name) !== true) {
-            return Option.none();
+          if (
+            Option.isSome(object) &&
+            object.value.type === "Identifier" &&
+            lookupScoped(nodeCpNamespaces, object.value, object.value.name) === true
+          ) {
+            const property = getPropertyName(expr.value.property);
+            if (Option.isSome(property)) {
+              if (DIRECT_SPAWN_FUNCTIONS.has(property.value)) {
+                return Option.some(plainCallable("direct"));
+              }
+              if (SHELL_EXEC_FUNCTIONS.has(property.value)) {
+                return Option.some(plainCallable("shell"));
+              }
+            }
           }
-          const property = getPropertyName(expr.value.property);
-          if (Option.isNone(property)) return Option.none();
-          if (DIRECT_SPAWN_FUNCTIONS.has(property.value)) return Option.some("direct");
-          if (SHELL_EXEC_FUNCTIONS.has(property.value)) return Option.some("shell");
+          const propVal = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propVal)) {
+            return resolveNodeCpCallable(propVal.value, depth + 1);
+          }
           return Option.none();
         }
 
-        if (
-          expr.value.type === "CallExpression" &&
-          expr.value.arguments.length >= 1 &&
-          isPromisifyCallee(expr.value.callee)
-        ) {
-          return resolveNodeCpFunction(expr.value.arguments[0]);
+        if (expr.value.type === "CallExpression") {
+          if (expr.value.arguments.length >= 1 && isPromisifyCallee(expr.value.callee, depth + 1)) {
+            return resolveNodeCpCallable(expr.value.arguments[0], depth + 1);
+          }
+          const bind = extractBindCall(expr.value);
+          if (bind !== null) {
+            const target = resolveNodeCpCallable(bind.target, depth + 1);
+            if (Option.isSome(target)) {
+              return Option.some({
+                kind: target.value.kind,
+                boundArgs: [...target.value.boundArgs, ...bind.boundArgs],
+                sourceBindCalls: [...target.value.sourceBindCalls, expr.value],
+              });
+            }
+          }
         }
 
         return Option.none();
       };
 
-      const isEffectChildProcessMake = (callee: unknown): boolean => {
+      const resolveEffectChildProcessMake = (
+        callee: unknown,
+        depth = 0,
+      ): Option.Option<BoundCallable<"effectMake">> => {
+        if (depth > 8) return Option.none();
         const expr = unwrapExpression(callee);
-        if (Option.isNone(expr)) return false;
+        if (Option.isNone(expr)) return Option.none();
 
         if (expr.value.type === "Identifier") {
-          return lookupScoped(effectMakeFunctions, expr.value, expr.value.name) === true;
+          const found = lookupScoped(effectMakeFunctions, expr.value, expr.value.name);
+          return found === undefined ? Option.none() : Option.some(found);
         }
 
-        if (expr.value.type !== "MemberExpression") return false;
-        const property = getPropertyName(expr.value.property);
-        if (Option.isNone(property) || property.value !== "make") return false;
+        if (expr.value.type === "MemberExpression") {
+          const property = getPropertyName(expr.value.property);
+          if (Option.isSome(property) && property.value === "make") {
+            const object = unwrapExpression(expr.value.object);
+            if (
+              Option.isSome(object) &&
+              object.value.type === "Identifier" &&
+              (lookupScoped(effectCpNamespaces, object.value, object.value.name) === true ||
+                object.value.name === "ChildProcess")
+            ) {
+              return Option.some(plainCallable("effectMake"));
+            }
+          }
+          const propVal = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propVal)) {
+            return resolveEffectChildProcessMake(propVal.value, depth + 1);
+          }
+          return Option.none();
+        }
 
-        const object = unwrapExpression(expr.value.object);
-        if (Option.isNone(object) || object.value.type !== "Identifier") return false;
-        return (
-          lookupScoped(effectCpNamespaces, object.value, object.value.name) === true ||
-          object.value.name === "ChildProcess"
-        );
+        if (expr.value.type === "CallExpression") {
+          const bind = extractBindCall(expr.value);
+          if (bind !== null) {
+            const target = resolveEffectChildProcessMake(bind.target, depth + 1);
+            if (Option.isSome(target)) {
+              return Option.some({
+                kind: "effectMake",
+                boundArgs: [...target.value.boundArgs, ...bind.boundArgs],
+                sourceBindCalls: [...target.value.sourceBindCalls, expr.value],
+              });
+            }
+          }
+        }
+
+        return Option.none();
       };
 
-      const isResolveSpawnCommandCall = (callee: unknown): boolean => {
+      const resolveShellResolveSpawn = (
+        callee: unknown,
+        depth = 0,
+      ): Option.Option<BoundCallable<"resolve">> => {
+        if (depth > 8) return Option.none();
         const expr = unwrapExpression(callee);
-        if (Option.isNone(expr)) return false;
+        if (Option.isNone(expr)) return Option.none();
 
         if (expr.value.type === "Identifier") {
-          return lookupScoped(resolveSpawnFunctions, expr.value, expr.value.name) === true;
+          const found = lookupScoped(resolveSpawnFunctions, expr.value, expr.value.name);
+          return found === undefined ? Option.none() : Option.some(found);
         }
 
-        if (expr.value.type !== "MemberExpression") return false;
-        const property = getPropertyName(expr.value.property);
-        if (Option.isNone(property) || property.value !== "resolveSpawnCommand") return false;
+        if (expr.value.type === "MemberExpression") {
+          const property = getPropertyName(expr.value.property);
+          if (Option.isSome(property) && property.value === "resolveSpawnCommand") {
+            const object = unwrapExpression(expr.value.object);
+            if (
+              Option.isSome(object) &&
+              object.value.type === "Identifier" &&
+              lookupScoped(shellNamespaces, object.value, object.value.name) === true
+            ) {
+              return Option.some(plainCallable("resolve"));
+            }
+          }
+          const propVal = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propVal)) {
+            return resolveShellResolveSpawn(propVal.value, depth + 1);
+          }
+          return Option.none();
+        }
 
-        const object = unwrapExpression(expr.value.object);
-        if (Option.isNone(object) || object.value.type !== "Identifier") return false;
-        return lookupScoped(shellNamespaces, object.value, object.value.name) === true;
+        if (expr.value.type === "CallExpression") {
+          const bind = extractBindCall(expr.value);
+          if (bind !== null) {
+            const target = resolveShellResolveSpawn(bind.target, depth + 1);
+            if (Option.isSome(target)) {
+              return Option.some({
+                kind: "resolve",
+                boundArgs: [...target.value.boundArgs, ...bind.boundArgs],
+                sourceBindCalls: [...target.value.sourceBindCalls, expr.value],
+              });
+            }
+          }
+        }
+
+        return Option.none();
+      };
+
+      const resolveHelperCallable = (
+        callee: unknown,
+        depth = 0,
+      ): Option.Option<BoundCallable<FunctionNode>> => {
+        if (depth > 8) return Option.none();
+        const expr = unwrapExpression(callee);
+        if (Option.isNone(expr)) return Option.none();
+
+        if (expr.value.type === "Identifier") {
+          const found = lookupScoped(helperBindings, expr.value, expr.value.name);
+          return found === undefined ? Option.none() : Option.some(found);
+        }
+
+        if (expr.value.type === "MemberExpression") {
+          const propVal = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propVal)) {
+            return resolveHelperCallable(propVal.value, depth + 1);
+          }
+          return Option.none();
+        }
+
+        if (expr.value.type === "CallExpression") {
+          const bind = extractBindCall(expr.value);
+          if (bind !== null) {
+            const target = resolveHelperCallable(bind.target, depth + 1);
+            if (Option.isSome(target)) {
+              return Option.some({
+                kind: target.value.kind,
+                boundArgs: [...target.value.boundArgs, ...bind.boundArgs],
+                sourceBindCalls: [...target.value.sourceBindCalls, expr.value],
+              });
+            }
+          }
+        }
+
+        return Option.none();
       };
 
       const evaluateStaticStringArray = (
@@ -651,6 +908,14 @@ export default defineRule({
         if (expr.value.type === "Identifier") {
           const found = lookupScoped(stringArrayValues, expr.value, expr.value.name);
           return found === undefined ? Option.none() : Option.some(found);
+        }
+
+        if (expr.value.type === "MemberExpression") {
+          const propVal = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propVal)) {
+            return evaluateStaticStringArray(propVal.value, depth + 1);
+          }
+          return Option.none();
         }
 
         if (expr.value.type === "ArrayExpression") {
@@ -681,6 +946,14 @@ export default defineRule({
           return found === undefined ? Option.none() : Option.some(found);
         }
 
+        if (expr.value.type === "MemberExpression") {
+          const propVal = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propVal)) {
+            return evaluateStaticString(propVal.value, depth + 1);
+          }
+          return Option.none();
+        }
+
         if (expr.value.type === "TemplateLiteral") {
           let result = expr.value.quasis[0]?.value.cooked ?? "";
           for (let index = 0; index < expr.value.expressions.length; index += 1) {
@@ -702,7 +975,7 @@ export default defineRule({
         }
 
         if (expr.value.type === "CallExpression") {
-          if (isPathJoinCallee(expr.value.callee) && expr.value.arguments.length > 0) {
+          if (isPathJoinCallee(expr.value.callee, depth + 1) && expr.value.arguments.length > 0) {
             const parts: Array<string> = [];
             for (const arg of expr.value.arguments) {
               if (arg.type === "SpreadElement") return Option.none();
@@ -773,6 +1046,14 @@ export default defineRule({
           return lookupScoped(gitExecutableBindings, expr.value, expr.value.name) === true;
         }
 
+        if (expr.value.type === "MemberExpression") {
+          const propVal = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propVal)) {
+            return isGitExecutableExpr(propVal.value, depth + 1);
+          }
+          return false;
+        }
+
         if (expr.value.type === "TemplateLiteral") {
           let trailing = expr.value.quasis[expr.value.quasis.length - 1]?.value.cooked ?? "";
           for (let index = expr.value.expressions.length - 1; index >= 0; index -= 1) {
@@ -796,7 +1077,7 @@ export default defineRule({
 
         if (
           expr.value.type === "CallExpression" &&
-          isPathJoinCallee(expr.value.callee) &&
+          isPathJoinCallee(expr.value.callee, depth + 1) &&
           expr.value.arguments.length > 0
         ) {
           const lastArg = expr.value.arguments[expr.value.arguments.length - 1];
@@ -818,6 +1099,14 @@ export default defineRule({
             lookupScoped(gitShellBindings, expr.value, expr.value.name) === true ||
             lookupScoped(gitExecutableBindings, expr.value, expr.value.name) === true
           );
+        }
+
+        if (expr.value.type === "MemberExpression") {
+          const propVal = resolveObjectPropertyNode(expr.value, depth + 1);
+          if (Option.isSome(propVal)) {
+            return isGitShellCommandExpr(propVal.value, depth + 1);
+          }
+          return false;
         }
 
         const staticValue = evaluateStaticString(expr.value, depth);
@@ -861,7 +1150,94 @@ export default defineRule({
         return false;
       };
 
-      // 3. Fixed-point propagation for alias chains and same-file constant strings.
+      const propagateBinding = (
+        scope: ESTree.Node,
+        local: string,
+        valueNode: ESTree.Node,
+        declNode: ESTree.Node,
+      ): boolean => {
+        let changed = false;
+
+        if (valueNode.type === "Identifier") {
+          const sourceName = valueNode.name;
+          if (lookupScoped(nodeCpNamespaces, valueNode, sourceName) === true) {
+            changed = setScoped(nodeCpNamespaces, scope, local, true) || changed;
+          }
+          if (lookupScoped(utilNamespaces, valueNode, sourceName) === true) {
+            changed = setScoped(utilNamespaces, scope, local, true) || changed;
+          }
+          if (lookupScoped(pathNamespaces, valueNode, sourceName) === true) {
+            changed = setScoped(pathNamespaces, scope, local, true) || changed;
+          }
+          if (lookupScoped(effectCpNamespaces, valueNode, sourceName) === true) {
+            changed = setScoped(effectCpNamespaces, scope, local, true) || changed;
+          }
+          if (lookupScoped(shellNamespaces, valueNode, sourceName) === true) {
+            changed = setScoped(shellNamespaces, scope, local, true) || changed;
+          }
+        }
+
+        if (!mutatedObjectNames.has(local)) {
+          const resolvedObj = resolveObjectExpression(valueNode);
+          if (Option.isSome(resolvedObj)) {
+            changed = setScoped(objectBindings, scope, local, resolvedObj.value) || changed;
+          }
+        }
+
+        const resolvedNodeCp = resolveNodeCpCallable(valueNode);
+        if (Option.isSome(resolvedNodeCp)) {
+          changed =
+            setScopedCallable(nodeCpFunctions, scope, local, resolvedNodeCp.value) || changed;
+        }
+        if (isPromisifyCallee(valueNode)) {
+          changed = setScoped(promisifyFunctions, scope, local, true) || changed;
+        }
+        if (isPathJoinCallee(valueNode)) {
+          changed = setScoped(pathJoinFunctions, scope, local, true) || changed;
+        }
+        const resolvedMake = resolveEffectChildProcessMake(valueNode);
+        if (Option.isSome(resolvedMake)) {
+          changed =
+            setScopedCallable(effectMakeFunctions, scope, local, resolvedMake.value) || changed;
+        }
+        const resolvedShellSpawn = resolveShellResolveSpawn(valueNode);
+        if (Option.isSome(resolvedShellSpawn)) {
+          changed =
+            setScopedCallable(resolveSpawnFunctions, scope, local, resolvedShellSpawn.value) ||
+            changed;
+        }
+        const resolvedHelper = resolveHelperCallable(valueNode);
+        if (Option.isSome(resolvedHelper)) {
+          changed =
+            setScopedCallable(helperBindings, scope, local, resolvedHelper.value) || changed;
+        }
+
+        const evaluatedString = evaluateStaticString(valueNode);
+        if (Option.isSome(evaluatedString)) {
+          changed = setScoped(stringValues, scope, local, evaluatedString.value) || changed;
+          if (GIT_EXECUTABLE_PATTERN.test(evaluatedString.value)) {
+            changed = setScoped(gitExecutableBindings, scope, local, true) || changed;
+          } else if (GIT_SHELL_COMMAND_PATTERN.test(evaluatedString.value)) {
+            changed = setScoped(gitShellBindings, scope, local, true) || changed;
+          }
+        } else {
+          const evaluatedArray = evaluateStaticStringArray(valueNode);
+          if (Option.isSome(evaluatedArray)) {
+            const existing = lookupScoped(stringArrayValues, declNode, local);
+            if (existing === undefined) {
+              changed = setScoped(stringArrayValues, scope, local, evaluatedArray.value) || changed;
+            }
+          } else if (isGitExecutableExpr(valueNode)) {
+            changed = setScoped(gitExecutableBindings, scope, local, true) || changed;
+          } else if (isGitShellCommandExpr(valueNode)) {
+            changed = setScoped(gitShellBindings, scope, local, true) || changed;
+          }
+        }
+
+        return changed;
+      };
+
+      // 3. Fixed-point propagation for alias chains, bound callables, and same-file constant objects/strings.
       for (let pass = 0; pass < 8; pass += 1) {
         let changed = false;
 
@@ -871,13 +1247,23 @@ export default defineRule({
           const init = unwrapExpression(decl.init);
           if (Option.isNone(init)) continue;
 
-          if (decl.id.type === "ObjectPattern" && init.value.type === "Identifier") {
-            const isNodeCp = lookupScoped(nodeCpNamespaces, init.value, init.value.name) === true;
-            const isUtil = lookupScoped(utilNamespaces, init.value, init.value.name) === true;
-            const isPath = lookupScoped(pathNamespaces, init.value, init.value.name) === true;
+          if (decl.id.type === "ObjectPattern") {
+            const isNodeCp =
+              init.value.type === "Identifier" &&
+              lookupScoped(nodeCpNamespaces, init.value, init.value.name) === true;
+            const isUtil =
+              init.value.type === "Identifier" &&
+              lookupScoped(utilNamespaces, init.value, init.value.name) === true;
+            const isPath =
+              init.value.type === "Identifier" &&
+              lookupScoped(pathNamespaces, init.value, init.value.name) === true;
             const isEffectCp =
+              init.value.type === "Identifier" &&
               lookupScoped(effectCpNamespaces, init.value, init.value.name) === true;
-            const isShell = lookupScoped(shellNamespaces, init.value, init.value.name) === true;
+            const isShell =
+              init.value.type === "Identifier" &&
+              lookupScoped(shellNamespaces, init.value, init.value.name) === true;
+            const sourceObject = resolveObjectExpression(init.value);
 
             for (const property of decl.id.properties) {
               if (property.type !== "Property" || property.value.type !== "Identifier") continue;
@@ -887,9 +1273,13 @@ export default defineRule({
 
               if (isNodeCp) {
                 if (DIRECT_SPAWN_FUNCTIONS.has(imported.value)) {
-                  changed = setScoped(nodeCpFunctions, scope, local, "direct") || changed;
+                  changed =
+                    setScopedCallable(nodeCpFunctions, scope, local, plainCallable("direct")) ||
+                    changed;
                 } else if (SHELL_EXEC_FUNCTIONS.has(imported.value)) {
-                  changed = setScoped(nodeCpFunctions, scope, local, "shell") || changed;
+                  changed =
+                    setScopedCallable(nodeCpFunctions, scope, local, plainCallable("shell")) ||
+                    changed;
                 }
               }
               if (isUtil && imported.value === "promisify") {
@@ -899,83 +1289,38 @@ export default defineRule({
                 changed = setScoped(pathJoinFunctions, scope, local, true) || changed;
               }
               if (isEffectCp && imported.value === "make") {
-                changed = setScoped(effectMakeFunctions, scope, local, true) || changed;
+                changed =
+                  setScopedCallable(
+                    effectMakeFunctions,
+                    scope,
+                    local,
+                    plainCallable("effectMake"),
+                  ) || changed;
               }
               if (isShell && imported.value === "resolveSpawnCommand") {
-                changed = setScoped(resolveSpawnFunctions, scope, local, true) || changed;
+                changed =
+                  setScopedCallable(
+                    resolveSpawnFunctions,
+                    scope,
+                    local,
+                    plainCallable("resolve"),
+                  ) || changed;
+              }
+              if (Option.isSome(sourceObject)) {
+                const propVal = getObjectPropertyFromObject(sourceObject.value, imported.value);
+                if (Option.isSome(propVal)) {
+                  const unwrappedVal = unwrapExpression(propVal.value);
+                  if (Option.isSome(unwrappedVal)) {
+                    changed = propagateBinding(scope, local, unwrappedVal.value, decl) || changed;
+                  }
+                }
               }
             }
             continue;
           }
 
           if (decl.id.type !== "Identifier") continue;
-          const local = decl.id.name;
-
-          // Namespace aliases: const cp2 = cp
-          if (init.value.type === "Identifier") {
-            const sourceName = init.value.name;
-            if (lookupScoped(nodeCpNamespaces, init.value, sourceName) === true) {
-              changed = setScoped(nodeCpNamespaces, scope, local, true) || changed;
-            }
-            if (lookupScoped(utilNamespaces, init.value, sourceName) === true) {
-              changed = setScoped(utilNamespaces, scope, local, true) || changed;
-            }
-            if (lookupScoped(pathNamespaces, init.value, sourceName) === true) {
-              changed = setScoped(pathNamespaces, scope, local, true) || changed;
-            }
-            if (lookupScoped(effectCpNamespaces, init.value, sourceName) === true) {
-              changed = setScoped(effectCpNamespaces, scope, local, true) || changed;
-            }
-            if (lookupScoped(shellNamespaces, init.value, sourceName) === true) {
-              changed = setScoped(shellNamespaces, scope, local, true) || changed;
-            }
-            const aliasedHelper = lookupScoped(helperBindings, init.value, sourceName);
-            if (aliasedHelper !== undefined) {
-              changed = setScoped(helperBindings, scope, local, aliasedHelper) || changed;
-            }
-          }
-
-          // Spawn / promisify / path / Effect / shell function aliases.
-          const resolvedNodeCp = resolveNodeCpFunction(init.value);
-          if (Option.isSome(resolvedNodeCp)) {
-            changed = setScoped(nodeCpFunctions, scope, local, resolvedNodeCp.value) || changed;
-          }
-          if (isPromisifyCallee(init.value)) {
-            changed = setScoped(promisifyFunctions, scope, local, true) || changed;
-          }
-          if (isPathJoinCallee(init.value)) {
-            changed = setScoped(pathJoinFunctions, scope, local, true) || changed;
-          }
-          if (isEffectChildProcessMake(init.value)) {
-            changed = setScoped(effectMakeFunctions, scope, local, true) || changed;
-          }
-          if (isResolveSpawnCommandCall(init.value)) {
-            changed = setScoped(resolveSpawnFunctions, scope, local, true) || changed;
-          }
-
-          // Computed static strings, string arrays, and interpolated git paths.
-          const evaluatedString = evaluateStaticString(init.value);
-          if (Option.isSome(evaluatedString)) {
-            changed = setScoped(stringValues, scope, local, evaluatedString.value) || changed;
-            if (GIT_EXECUTABLE_PATTERN.test(evaluatedString.value)) {
-              changed = setScoped(gitExecutableBindings, scope, local, true) || changed;
-            } else if (GIT_SHELL_COMMAND_PATTERN.test(evaluatedString.value)) {
-              changed = setScoped(gitShellBindings, scope, local, true) || changed;
-            }
-          } else {
-            const evaluatedArray = evaluateStaticStringArray(init.value);
-            if (Option.isSome(evaluatedArray)) {
-              const existing = lookupScoped(stringArrayValues, decl, local);
-              if (existing === undefined) {
-                changed =
-                  setScoped(stringArrayValues, scope, local, evaluatedArray.value) || changed;
-              }
-            } else if (isGitExecutableExpr(init.value)) {
-              changed = setScoped(gitExecutableBindings, scope, local, true) || changed;
-            } else if (isGitShellCommandExpr(init.value)) {
-              changed = setScoped(gitShellBindings, scope, local, true) || changed;
-            }
-          }
+          changed = propagateBinding(scope, decl.id.name, init.value, decl) || changed;
         }
 
         if (!changed) break;
@@ -1089,23 +1434,27 @@ export default defineRule({
         return true;
       };
 
+      const getArgumentForParamRef = (
+        args: ReadonlyArray<ESTree.Node>,
+        ref: ParamRef,
+      ): ESTree.Node | null => {
+        const arg = args[ref.index];
+        if (arg === undefined || arg.type === "SpreadElement") return null;
+        if (ref.type === "positional") return arg;
+        const obj = resolveObjectExpression(arg);
+        if (Option.isNone(obj)) return null;
+        return Option.getOrNull(getObjectPropertyFromObject(obj.value, ref.property));
+      };
+
       const getRunnerCommandArg = (call: ESTree.CallExpression): ESTree.Node | null => {
         const callee = unwrapExpression(call.callee);
         if (Option.isNone(callee) || callee.value.type !== "MemberExpression") return null;
         const method = getPropertyName(callee.value.property);
         if (Option.isNone(method) || method.value !== "run") return null;
 
-        const firstArg = unwrapExpression(call.arguments[0]);
-        if (Option.isNone(firstArg) || firstArg.value.type !== "ObjectExpression") return null;
-
-        for (const prop of firstArg.value.properties) {
-          if (prop.type !== "Property") continue;
-          const key = getPropertyName(prop.key);
-          if (Option.isSome(key) && key.value === "command") {
-            return prop.value;
-          }
-        }
-        return null;
+        const firstObj = resolveObjectExpression(call.arguments[0]);
+        if (Option.isNone(firstObj)) return null;
+        return Option.getOrNull(getObjectPropertyFromObject(firstObj.value, "command"));
       };
 
       const getShellLauncherCommandArg = (
@@ -1138,9 +1487,6 @@ export default defineRule({
           const enclosingHelpers = enclosingFns.filter((fn) => allHelpers.has(fn));
           if (enclosingHelpers.length === 0) continue;
 
-          const firstArg = call.arguments[0];
-          const secondArg = call.arguments[1];
-
           for (const enclosing of enclosingHelpers) {
             const recordDirectSink = (cmdNode: unknown, argsNode?: unknown) => {
               const param = resolveParamRef(enclosing, cmdNode, enclosingFns);
@@ -1166,26 +1512,31 @@ export default defineRule({
               }
             };
 
-            if (isEffectChildProcessMake(call.callee)) {
-              recordDirectSink(firstArg, secondArg);
+            const effectMake = resolveEffectChildProcessMake(call.callee);
+            if (Option.isSome(effectMake)) {
+              const effectiveArgs = [...effectMake.value.boundArgs, ...call.arguments];
+              recordDirectSink(effectiveArgs[0], effectiveArgs[1]);
               continue;
             }
 
-            const nodeCpFn = resolveNodeCpFunction(call.callee);
+            const nodeCpFn = resolveNodeCpCallable(call.callee);
             if (Option.isSome(nodeCpFn)) {
-              if (nodeCpFn.value === "shell") {
-                const param = resolveParamRef(enclosing, firstArg, enclosingFns);
+              const effectiveArgs = [...nodeCpFn.value.boundArgs, ...call.arguments];
+              if (nodeCpFn.value.kind === "shell") {
+                const param = resolveParamRef(enclosing, effectiveArgs[0], enclosingFns);
                 if (param !== null) {
                   changed = addHelperSink(enclosing, { kind: "shell", param }) || changed;
                 }
               } else {
-                recordDirectSink(firstArg, secondArg);
+                recordDirectSink(effectiveArgs[0], effectiveArgs[1]);
               }
               continue;
             }
 
-            if (isResolveSpawnCommandCall(call.callee)) {
-              const param = resolveParamRef(enclosing, firstArg, enclosingFns);
+            const shellResolve = resolveShellResolveSpawn(call.callee);
+            if (Option.isSome(shellResolve)) {
+              const effectiveArgs = [...shellResolve.value.boundArgs, ...call.arguments];
+              const param = resolveParamRef(enclosing, effectiveArgs[0], enclosingFns);
               if (param !== null) {
                 changed = addHelperSink(enclosing, { kind: "resolve", param }) || changed;
               }
@@ -1201,26 +1552,23 @@ export default defineRule({
               continue;
             }
 
-            // Propagate through chained local helpers.
-            const callee = unwrapExpression(call.callee);
-            if (Option.isSome(callee) && callee.value.type === "Identifier") {
-              const targetFn = lookupScoped(helperBindings, callee.value, callee.value.name);
-              if (targetFn !== undefined && targetFn !== enclosing) {
-                const targetSinks = helperSinks.get(targetFn);
-                if (targetSinks !== undefined) {
-                  for (const sink of targetSinks.values()) {
-                    const passedCmd = getArgumentForParamRef(call.arguments, sink.param);
-                    const passedArgs =
-                      sink.argsParam === undefined
-                        ? null
-                        : getArgumentForParamRef(call.arguments, sink.argsParam);
-                    if (sink.kind === "direct") {
-                      recordDirectSink(passedCmd, passedArgs ?? undefined);
-                    } else {
-                      const param = resolveParamRef(enclosing, passedCmd, enclosingFns);
-                      if (param !== null) {
-                        changed = addHelperSink(enclosing, { kind: sink.kind, param }) || changed;
-                      }
+            const targetHelper = resolveHelperCallable(call.callee);
+            if (Option.isSome(targetHelper) && targetHelper.value.kind !== enclosing) {
+              const targetSinks = helperSinks.get(targetHelper.value.kind);
+              if (targetSinks !== undefined) {
+                const effectiveArgs = [...targetHelper.value.boundArgs, ...call.arguments];
+                for (const sink of targetSinks.values()) {
+                  const passedCmd = getArgumentForParamRef(effectiveArgs, sink.param);
+                  const passedArgs =
+                    sink.argsParam === undefined
+                      ? null
+                      : getArgumentForParamRef(effectiveArgs, sink.argsParam);
+                  if (sink.kind === "direct") {
+                    recordDirectSink(passedCmd, passedArgs ?? undefined);
+                  } else {
+                    const param = resolveParamRef(enclosing, passedCmd, enclosingFns);
+                    if (param !== null) {
+                      changed = addHelperSink(enclosing, { kind: sink.kind, param }) || changed;
                     }
                   }
                 }
@@ -1233,45 +1581,58 @@ export default defineRule({
       }
 
       // 5. Report raw Git calls across all collected call sites and tagged templates.
+      const invokedBindCalls = new Set<ESTree.CallExpression>();
+      const markInvoked = (callable: BoundCallable<unknown>) => {
+        for (const bindCall of callable.sourceBindCalls) {
+          invokedBindCalls.add(bindCall);
+        }
+      };
+
+      const matchesDirectGit = (args: ReadonlyArray<ESTree.Node>): boolean =>
+        isGitExecutableExpr(args[0]) ||
+        isGitShellCommandExpr(args[0]) ||
+        isShellLauncherWithGitCommand(args[0], args[1]);
+
       for (const node of taggedTemplates) {
-        if (isEffectChildProcessMake(node.tag) && isGitShellCommandExpr(node.quasi)) {
-          context.report({ node, message: MESSAGE });
+        const effectMake = resolveEffectChildProcessMake(node.tag);
+        if (Option.isSome(effectMake)) {
+          markInvoked(effectMake.value);
+          if (isGitShellCommandExpr(node.quasi)) {
+            context.report({ node, message: MESSAGE });
+          }
         }
       }
 
       for (const node of callExpressions) {
-        const firstArg = node.arguments[0];
-        const secondArg = node.arguments[1];
-
-        if (isEffectChildProcessMake(node.callee)) {
-          if (
-            isGitExecutableExpr(firstArg) ||
-            isGitShellCommandExpr(firstArg) ||
-            isShellLauncherWithGitCommand(firstArg, secondArg)
-          ) {
+        const effectMake = resolveEffectChildProcessMake(node.callee);
+        if (Option.isSome(effectMake)) {
+          markInvoked(effectMake.value);
+          const effectiveArgs = [...effectMake.value.boundArgs, ...node.arguments];
+          if (matchesDirectGit(effectiveArgs)) {
             context.report({ node, message: MESSAGE });
           }
           continue;
         }
 
-        const nodeCpFn = resolveNodeCpFunction(node.callee);
+        const nodeCpFn = resolveNodeCpCallable(node.callee);
         if (Option.isSome(nodeCpFn)) {
-          if (nodeCpFn.value === "shell") {
-            if (isGitShellCommandExpr(firstArg)) {
+          markInvoked(nodeCpFn.value);
+          const effectiveArgs = [...nodeCpFn.value.boundArgs, ...node.arguments];
+          if (nodeCpFn.value.kind === "shell") {
+            if (isGitShellCommandExpr(effectiveArgs[0])) {
               context.report({ node, message: MESSAGE });
             }
-          } else if (
-            isGitExecutableExpr(firstArg) ||
-            isGitShellCommandExpr(firstArg) ||
-            isShellLauncherWithGitCommand(firstArg, secondArg)
-          ) {
+          } else if (matchesDirectGit(effectiveArgs)) {
             context.report({ node, message: MESSAGE });
           }
           continue;
         }
 
-        if (isResolveSpawnCommandCall(node.callee)) {
-          if (isGitExecutableExpr(firstArg)) {
+        const shellResolve = resolveShellResolveSpawn(node.callee);
+        if (Option.isSome(shellResolve)) {
+          markInvoked(shellResolve.value);
+          const effectiveArgs = [...shellResolve.value.boundArgs, ...node.arguments];
+          if (isGitExecutableExpr(effectiveArgs[0])) {
             context.report({ node, message: MESSAGE });
           }
           continue;
@@ -1285,44 +1646,75 @@ export default defineRule({
           continue;
         }
 
-        const callee = unwrapExpression(node.callee);
-        if (Option.isSome(callee) && callee.value.type === "Identifier") {
-          const targetFn = lookupScoped(helperBindings, callee.value, callee.value.name);
-          if (targetFn !== undefined) {
-            const targetSinks = helperSinks.get(targetFn);
-            if (targetSinks !== undefined) {
-              let reported = false;
-              for (const sink of targetSinks.values()) {
-                const cmdArg = getArgumentForParamRef(node.arguments, sink.param);
-                if (cmdArg === null) continue;
-                const argsArg =
-                  sink.argsParam === undefined
-                    ? null
-                    : getArgumentForParamRef(node.arguments, sink.argsParam);
+        const targetHelper = resolveHelperCallable(node.callee);
+        if (Option.isSome(targetHelper)) {
+          markInvoked(targetHelper.value);
+          const targetSinks = helperSinks.get(targetHelper.value.kind);
+          if (targetSinks !== undefined) {
+            const effectiveArgs = [...targetHelper.value.boundArgs, ...node.arguments];
+            let reported = false;
+            for (const sink of targetSinks.values()) {
+              const cmdArg = getArgumentForParamRef(effectiveArgs, sink.param);
+              if (cmdArg === null) continue;
+              const argsArg =
+                sink.argsParam === undefined
+                  ? null
+                  : getArgumentForParamRef(effectiveArgs, sink.argsParam);
 
-                if (sink.kind === "resolve") {
-                  if (isGitExecutableExpr(cmdArg)) {
-                    reported = true;
-                    break;
-                  }
-                } else if (sink.kind === "shell") {
-                  if (isGitShellCommandExpr(cmdArg)) {
-                    reported = true;
-                    break;
-                  }
-                } else if (
-                  isGitExecutableExpr(cmdArg) ||
-                  isGitShellCommandExpr(cmdArg) ||
-                  (argsArg !== null && isShellLauncherWithGitCommand(cmdArg, argsArg))
-                ) {
+              if (sink.kind === "resolve") {
+                if (isGitExecutableExpr(cmdArg)) {
                   reported = true;
                   break;
                 }
-              }
-              if (reported) {
-                context.report({ node, message: MESSAGE });
+              } else if (sink.kind === "shell") {
+                if (isGitShellCommandExpr(cmdArg)) {
+                  reported = true;
+                  break;
+                }
+              } else if (
+                isGitExecutableExpr(cmdArg) ||
+                isGitShellCommandExpr(cmdArg) ||
+                (argsArg !== null && isShellLauncherWithGitCommand(cmdArg, argsArg))
+              ) {
+                reported = true;
+                break;
               }
             }
+            if (reported) {
+              context.report({ node, message: MESSAGE });
+            }
+          }
+        }
+      }
+
+      // Report uncalled partial applications that already bind a Git command (e.g. `export const runGit = spawn.bind(null, "git")`).
+      for (const node of callExpressions) {
+        if (invokedBindCalls.has(node) || extractBindCall(node) === null) continue;
+
+        const boundNodeCp = resolveNodeCpCallable(node);
+        if (Option.isSome(boundNodeCp) && boundNodeCp.value.boundArgs.length > 0) {
+          if (
+            boundNodeCp.value.kind === "shell"
+              ? isGitShellCommandExpr(boundNodeCp.value.boundArgs[0])
+              : matchesDirectGit(boundNodeCp.value.boundArgs)
+          ) {
+            context.report({ node, message: MESSAGE });
+          }
+          continue;
+        }
+
+        const boundMake = resolveEffectChildProcessMake(node);
+        if (Option.isSome(boundMake) && boundMake.value.boundArgs.length > 0) {
+          if (matchesDirectGit(boundMake.value.boundArgs)) {
+            context.report({ node, message: MESSAGE });
+          }
+          continue;
+        }
+
+        const boundResolve = resolveShellResolveSpawn(node);
+        if (Option.isSome(boundResolve) && boundResolve.value.boundArgs.length > 0) {
+          if (isGitExecutableExpr(boundResolve.value.boundArgs[0])) {
+            context.report({ node, message: MESSAGE });
           }
         }
       }
@@ -1344,6 +1736,14 @@ export default defineRule({
       },
       AssignmentExpression(node) {
         recordReassignedPattern(node.left);
+      },
+      UpdateExpression(node) {
+        recordReassignedPattern(node.argument);
+      },
+      UnaryExpression(node) {
+        if (node.operator === "delete" && node.argument.type === "MemberExpression") {
+          recordReassignedPattern(node.argument);
+        }
       },
       CallExpression(node) {
         callExpressions.push(node);
