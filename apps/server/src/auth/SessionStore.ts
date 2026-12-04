@@ -32,12 +32,14 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
 import type {
+  AuthenticatedSession,
   ServerAuthInternalError,
   ServerAuthInvalidCredentialError,
 } from "./EnvironmentAuth.ts";
@@ -82,6 +84,34 @@ export interface VerifiedSession {
 
 export interface VerifiedWebSocketTicket extends VerifiedSession {
   readonly audience?: AuthWebSocketTicketUse;
+}
+
+type RpcSessionBinding = Pick<
+  AuthenticatedSession,
+  "sessionId" | "subject" | "method" | "scopes" | "proofKeyThumbprint" | "teamHost"
+>;
+
+const liveRpcSessionProof = Symbol("LiveRpcSessionProof");
+type LiveRpcSessionProof = RpcSessionBinding & {
+  readonly [liveRpcSessionProof]: true;
+  readonly authority: "ordinary" | TeamHostSession["profile"];
+};
+
+class LiveRpcSessionRefused extends Schema.TaggedError<
+  LiveRpcSessionRefused,
+  { readonly brand: unique symbol }
+>()("LiveRpcSessionRefused", {
+  reason: Schema.Literals([
+    "revoked",
+    "expired",
+    "proof-key-changed",
+    "route-changed",
+    "scopes-changed",
+  ]),
+}) {
+  override get message(): string {
+    return "The authenticated RPC session no longer matches its live grant.";
+  }
 }
 
 export type SessionCredentialChange =
@@ -526,6 +556,12 @@ export class SessionStore extends Context.Service<
     readonly verifyWebSocketToken: (
       token: string,
     ) => Effect.Effect<VerifiedWebSocketTicket, SessionCredentialError>;
+    readonly proveLiveRpcSession: (
+      session: RpcSessionBinding,
+    ) => Effect.Effect<
+      LiveRpcSessionProof,
+      LiveRpcSessionRefused | SessionCredentialVerificationError
+    >;
     readonly listActive: () => Effect.Effect<
       ReadonlyArray<AuthClientSession>,
       SessionCredentialInternalError
@@ -641,6 +677,41 @@ function teamHostSessionFields(row: AuthSessions.AuthSessionRecord) {
   const teamHost = teamHostFromRow(row);
   return teamHost === undefined ? {} : { teamHost };
 }
+
+const encodeRpcScopes = Schema.encodeOption(Schema.fromJsonString(AuthEnvironmentScopes));
+
+/** @public Run on the reservation writer to serialize the exact grant check with revocation. */
+export const checkExactRpcSession = Effect.fn("SessionStore.checkExactRpcSession")(function* (
+  sql: SqlClient.SqlClient,
+  proof: LiveRpcSessionProof,
+): Effect.fn.Return<boolean, SqlError.SqlError> {
+  const { teamHost } = proof;
+  if (teamHost !== undefined && (yield* Clock.monotonicTimeNanos) >= teamHost.deadlineNanos)
+    return false;
+  const now = DateTime.formatIso(yield* DateTime.now);
+  const scopes = encodeRpcScopes(
+    teamHost === undefined ? proof.scopes : TEAM_HOST_PERMISSIONS[teamHost.profile],
+  );
+  if (Option.isNone(scopes)) return false;
+  const [matching] = yield* sql`
+    SELECT 1 FROM auth_sessions
+    WHERE session_id = ${proof.sessionId} AND revoked_at IS NULL
+      AND julianday(expires_at) > julianday(${now})
+      AND subject = ${proof.subject} AND method = ${proof.method}
+      AND proof_key_thumbprint IS ${proof.proofKeyThumbprint ?? null}
+      AND team_enrollment_id IS ${teamHost?.enrollmentId ?? null}
+      AND team_id IS ${teamHost?.teamId ?? null}
+      AND team_approval_id IS ${teamHost?.approvalId ?? null}
+      AND ${
+        teamHost !== undefined
+          ? sql`json(scopes) = ${scopes.value}`
+          : sql`json_type(scopes) = 'array'
+            AND NOT EXISTS (SELECT value FROM json_each(scopes) EXCEPT SELECT value FROM json_each(${scopes.value}))
+            AND NOT EXISTS (SELECT value FROM json_each(${scopes.value}) EXCEPT SELECT value FROM json_each(scopes))`
+      }
+  `;
+  return matching !== undefined;
+});
 
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
@@ -1107,6 +1178,57 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.mapError((cause) => new SessionCredentialVerificationError({ sessionId, cause })),
       );
+
+  const proveLiveRpcSession = Effect.fn("SessionStore.proveLiveRpcSession")(function* (
+    session: RpcSessionBinding,
+  ): Effect.fn.Return<
+    LiveRpcSessionProof,
+    LiveRpcSessionRefused | SessionCredentialVerificationError
+  > {
+    const current = yield* getSessionRow(session.sessionId);
+    if (Option.isNone(current) || current.value.revokedAt !== null)
+      return yield* new LiveRpcSessionRefused({ reason: "revoked" });
+    const row = current.value;
+    const { teamHost } = session;
+    if (
+      row.expiresAt.epochMilliseconds <= (yield* Clock.currentTimeMillis) ||
+      (teamHost !== undefined && (yield* Clock.monotonicTimeNanos) >= teamHost.deadlineNanos)
+    )
+      return yield* new LiveRpcSessionRefused({ reason: "expired" });
+    if (
+      row.proofKeyThumbprint !== (session.proofKeyThumbprint ?? null) ||
+      (row.method === "dpop-access-token" && row.proofKeyThumbprint === null)
+    )
+      return yield* new LiveRpcSessionRefused({ reason: "proof-key-changed" });
+    if (
+      row.subject !== session.subject ||
+      row.method !== session.method ||
+      row.teamEnrollmentId !== (teamHost?.enrollmentId ?? null) ||
+      row.teamId !== (teamHost?.teamId ?? null) ||
+      row.teamApprovalId !== (teamHost?.approvalId ?? null) ||
+      teamHostFromRow(row)?.profile !== teamHost?.profile ||
+      (session.sessionId.startsWith(REUSABLE_DEV_SESSION_PREFIX) &&
+        session.sessionId !== devAuth?.sessionId)
+    )
+      return yield* new LiveRpcSessionRefused({ reason: "route-changed" });
+    const scopes = [...new Set(row.scopes)].sort();
+    const authenticatedScopes = new Set(session.scopes);
+    if (
+      scopes.length !== authenticatedScopes.size ||
+      scopes.some((scope) => !authenticatedScopes.has(scope))
+    )
+      return yield* new LiveRpcSessionRefused({ reason: "scopes-changed" });
+    return {
+      [liveRpcSessionProof]: true,
+      sessionId: row.sessionId,
+      subject: row.subject,
+      method: row.method,
+      scopes,
+      authority: teamHost?.profile ?? "ordinary",
+      ...(row.proofKeyThumbprint === null ? {} : { proofKeyThumbprint: row.proofKeyThumbprint }),
+      ...(teamHost === undefined ? {} : { teamHost: { ...teamHost } }),
+    };
+  });
 
   const isTeamSessionActive = Effect.fn("SessionStore.isTeamSessionActive")(function* (
     sessionId: AuthSessionId,
@@ -1730,6 +1852,7 @@ const make = Effect.gen(function* () {
     verify,
     issueWebSocketToken,
     verifyWebSocketToken,
+    proveLiveRpcSession,
     listActive,
     awaitInvalidation,
     get streamChanges() {
