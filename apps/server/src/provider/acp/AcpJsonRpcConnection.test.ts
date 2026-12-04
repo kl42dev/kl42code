@@ -13,7 +13,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Result from "effect/Result";
 import * as Scheduler from "effect/Scheduler";
@@ -1659,6 +1661,142 @@ describe("AcpSessionRuntime", () => {
           Exit.succeed({ stopReason: "cancelled", _meta: { nativeCancel: true } }),
         );
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("fails startup when the agent never answers initialize", () =>
+    Effect.gen(function* () {
+      const initializeSent = yield* Deferred.make<void>();
+      const runtime = yield* AcpSessionRuntime.make({
+        ...mockRuntimeOptions,
+        // A live child that reads stdin and never replies, like one stuck in disk sleep.
+        spawn: { command: "node", args: ["-e", "process.stdin.resume()"] },
+        requestLogger: (event) =>
+          event.method === "initialize" && event.status === "started"
+            ? Deferred.succeed(initializeSent, undefined)
+            : Effect.void,
+      });
+      const startup = yield* runtime.start().pipe(Effect.forkChild);
+      yield* Deferred.await(initializeSent);
+      yield* TestClock.adjust("30 minutes");
+      const exit = yield* Fiber.await(startup);
+      expect(Exit.isFailure(exit)).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  const makeInMemoryWireRuntime = (
+    overrides: Partial<AcpSessionRuntime.AcpSessionRuntimeOptions> = {},
+  ) =>
+    Effect.gen(function* () {
+      const toAgent = yield* Queue.unbounded<{ readonly id: number; readonly method: string }>();
+      const toClient = yield* Queue.unbounded<Uint8Array>();
+      const decoder = new TextDecoder();
+      const encoder = new TextEncoder();
+      const respond = (payload: Record<string, unknown>) =>
+        Queue.offer(
+          toClient,
+          encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", ...payload })}\n`),
+        );
+      const child = ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.never,
+        isRunning: Effect.succeed(true),
+        kill: () => Effect.void,
+        stdin: Sink.forEach((bytes: Uint8Array) =>
+          Effect.forEach(
+            decoder
+              .decode(bytes)
+              .split("\n")
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0),
+            (line) => Queue.offer(toAgent, JSON.parse(line)),
+            { discard: true },
+          ),
+        ),
+        stdout: Stream.fromQueue(toClient),
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+        unref: Effect.succeed(Effect.void),
+      });
+      const runtime = yield* AcpSessionRuntime.make({
+        ...mockRuntimeOptions,
+        ...overrides,
+      }).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => Effect.succeed(child)),
+        ),
+      );
+      return { runtime, toAgent, respond };
+    });
+
+  it.effect.each(["eager", "auth-required"] as const)(
+    "fails startup when the agent never answers automatic %s authenticate",
+    (mode) =>
+      Effect.gen(function* () {
+        const { runtime, toAgent, respond } = yield* makeInMemoryWireRuntime(
+          mode === "eager" ? { authenticateEagerly: true } : {},
+        );
+
+        const startup = yield* runtime.start().pipe(Effect.forkChild);
+        const initRequest = yield* Queue.take(toAgent);
+        expect(initRequest.method).toBe("initialize");
+        yield* respond({
+          id: initRequest.id,
+          result: {
+            protocolVersion: 1,
+            authMethods: [{ id: "test", name: "Test", type: "agent" }],
+          },
+        });
+
+        if (mode === "auth-required") {
+          const setupRequest = yield* Queue.take(toAgent);
+          expect(setupRequest.method).toBe("session/new");
+          yield* respond({
+            id: setupRequest.id,
+            error: { code: -32000, message: "Authentication required" },
+          });
+        }
+
+        const authRequest = yield* Queue.take(toAgent);
+        expect(authRequest.method).toBe("authenticate");
+
+        yield* TestClock.adjust("89 seconds");
+        expect(startup.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("2 seconds");
+
+        const exit = startup.pollUnsafe();
+        assert.isDefined(exit);
+        assert.isTrue(Exit.isFailure(exit));
+        const failure = Option.getOrUndefined(Exit.findErrorOption(exit));
+        assert.instanceOf(failure, EffectAcpErrors.AcpTransportError);
+        expect(failure.operation).toBe("call-rpc");
+        expect(failure.method).toBe("authenticate");
+        expect(failure.detail).toBe("authenticate timed out waiting for RPC response");
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("keeps interactive authenticate outside the startup request deadline", () =>
+    Effect.gen(function* () {
+      const { runtime, toAgent, respond } = yield* makeInMemoryWireRuntime();
+
+      const initFiber = yield* runtime.initialize().pipe(Effect.forkChild);
+      const initRequest = yield* Queue.take(toAgent);
+      expect(initRequest.method).toBe("initialize");
+      yield* respond({ id: initRequest.id, result: { protocolVersion: 1 } });
+      yield* Fiber.join(initFiber);
+
+      assert.isDefined(runtime.authenticate);
+      const authFiber = yield* runtime.authenticate("test").pipe(Effect.forkChild);
+      const authRequest = yield* Queue.take(toAgent);
+      expect(authRequest.method).toBe("authenticate");
+      yield* TestClock.adjust("5 minutes");
+      expect(authFiber.pollUnsafe()).toBeUndefined();
+
+      yield* respond({ id: authRequest.id, result: {} });
+      yield* Fiber.join(authFiber);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("sends a cancel after the cancel timeout when its prompt never goes out", () =>

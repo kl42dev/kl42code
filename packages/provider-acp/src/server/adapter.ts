@@ -90,6 +90,7 @@ import {
   ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
   ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
   applyAcpAgentTerminalUpdate,
+  MAX_AGENT_TERMINAL_OUTPUT_CHARS,
   acpContentBlockDisplayText,
   buildAcpContextPolicyNegotiation,
   embeddedTerminalIdsFromSessionUpdate,
@@ -2175,9 +2176,6 @@ const emptySnapshotState = (): SnapshotMessageState => ({
 const ACP_STOP_CONFIRM_TIMEOUT_MS = 10_000;
 const TOOL_UPDATE_PERSIST_EVERY = 10;
 
-// CommandOutputHub reads the last 256 KiB; retain more so its display cut stays unchanged.
-const MAX_AGENT_TERMINAL_OUTPUT_CHARS = 320 * 1024;
-
 // Agents can resend whole calls while streaming arguments.
 function shouldPersistToolUpdate(
   context: Pick<ActiveAcpTurn, "toolUpdatesSkipped">,
@@ -2879,6 +2877,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           const providerThread: OrchestrationV2ProviderThread = {
             ...updated,
+            // The settled turn's snapshot is still cached as active; no turn runs now.
+            ...(context === null && updated.status === "active" ? { status: "idle" as const } : {}),
             contextUsage: stripAcpContextPolicyMeasurement(updated.contextUsage ?? null),
             updatedAt: yield* DateTime.now,
           };
@@ -2921,7 +2921,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const emitNativeResponseLifecycle =
           options.testHooks?.onNativeResponseLifecycle ?? (() => Effect.void);
         const nextElicitationOrdinal = yield* Ref.make(0);
-        const providerTurns = yield* Ref.make(new Map<string, OrchestrationV2ProviderTurn>());
         const snapshot = yield* Ref.make(emptySnapshotState());
 
         const awaitRuntimeTeardown = Effect.fnUntraced(function* () {
@@ -6552,6 +6551,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   : yield* applyContextPolicyNegotiation(knownProviderThread);
               const providerThread: OrchestrationV2ProviderThread = {
                 ...thread,
+                // The settled turn's snapshot is still cached as active; no turn runs now.
+                ...(context === null && thread.status === "active"
+                  ? { status: "idle" as const }
+                  : {}),
                 contextUsage: stripAcpContextPolicyMeasurement(
                   stateEvent._tag === "UsageUpdated"
                     ? stateEvent.usage
@@ -8921,7 +8924,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Ref.set(promptRuntimeInstructions, new Map());
             yield* Ref.set(compactionMarkers, new Map());
             yield* Ref.set(completedCompactionIds, new Set());
-            yield* Ref.set(providerTurns, new Map());
             yield* Ref.set(snapshot, emptySnapshotState());
             yield* continuationPermit.withPermit(
               Effect.gen(function* () {
@@ -9777,11 +9779,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             });
           }
           const turn = providerTurnPayload(context, settledStatus, now);
-          yield* Ref.update(providerTurns, (current) => {
-            const updated = new Map(current);
-            updated.set(String(turn.id), turn);
-            return updated;
-          });
           yield* emitProviderEvent({
             type: "provider_turn.updated",
             driver,
@@ -10653,11 +10650,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }),
             );
             const runningTurn = providerTurnPayload(context, "running", null);
-            yield* Ref.update(providerTurns, (current) => {
-              const updated = new Map(current);
-              updated.set(String(runningTurn.id), runningTurn);
-              return updated;
-            });
             yield* emitProviderEvent({
               type: "provider_turn.updated",
               driver,
@@ -11807,7 +11799,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   });
                   return {
                     providerThread: snapshotProviderThread,
-                    providerTurns: [...(yield* Ref.get(providerTurns)).values()],
+                    // Imports read only the transcript; turns reach orchestration as events.
+                    providerTurns: [],
                     messages,
                     reasoningMessageIds: [...state.reasoningIds],
                     runtimeRequests: [],
