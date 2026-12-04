@@ -22,7 +22,13 @@ import { parseFrontmatter } from "../library/libraryProjectionPlan.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
 import { SKILL_MATERIALIZATION_LIMITS as LIMITS } from "../library/librarySkillMaterializationPlan.ts";
 import { prepareCopyProvenance, type CopyProvenanceFileInput } from "./skillCopyProvenance.ts";
-import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
+import {
+  isSkillParkLeaf,
+  isSkillParkOriginalRoot,
+  type ProvedSetupParents,
+  type ProvedTarget,
+} from "./SkillMutationTarget.ts";
+import { SkillCheckoutRequestedDestinationSchema } from "./skillCheckoutWitness.ts";
 import * as Tree from "./SkillMutationTree.ts";
 import {
   decodeSkillTreeArchive,
@@ -115,6 +121,44 @@ const SetupProofS = Struct({
   parents: Schema.Tuple([NullOr(DirS), NullOr(DirS)]),
 });
 const SetupImageS = Schema.Tuple([NullOr(IdS), NullOr(IdS)]);
+const ParkSeal = Str.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
+const ParkParentFields = {
+  boundary: DirS,
+  parkedRoot: Lit(".agents/skills-off"),
+  parkedParents: Schema.Tuple([NullOr(DirS), NullOr(DirS)]).check(
+    Schema.makeFilter(([agents, off]) => agents !== null || off === null),
+  ),
+};
+const ParkParentAnchorS = Struct(ParkParentFields);
+const ParkParentProofS = Struct({
+  ...ParkParentFields,
+  targetIdentity: SkillOperationTargetIdentity,
+  observedAt: ParkSeal,
+});
+const ParkParentImageS = SetupImageS.check(
+  Schema.makeFilter(([agents, off]) => agents !== null || off === null),
+);
+const ParkEndpointFields = {
+  ...ParkParentFields,
+  destination: SkillCheckoutRequestedDestinationSchema,
+  originalRoot: RootKinds,
+  originalParents: Arr(NullOr(DirS)).check(Schema.isMaxLength(3)),
+  leaf: Str.check(Schema.makeFilter(isSkillParkLeaf)),
+  targetIdentity: SkillOperationTargetIdentity,
+  scope: Lits(["environment", "registered", "worktree"]),
+  locatorSeal: ParkSeal,
+};
+const ParkEndpointsS = Struct(ParkEndpointFields);
+const ParkMoveS = Struct({
+  ...ParkEndpointFields,
+  direction: Lits(["park", "restore"]),
+  observedAt: ParkSeal,
+  sourceIdentity: IdS,
+  sourceDefinition: Struct({
+    name: Str.check(Schema.makeFilter((name) => name.toLowerCase() === "skill.md")),
+    identity: IdS,
+  }),
+});
 const SetupDirectoryTargetS = Lits(["agents", "agents-skills", "claude"]);
 const LinkS = Struct({ kind: Lit("link"), target: Str, identity: IdS });
 const SetupDirectoryObservationS = Union([
@@ -218,6 +262,10 @@ const PrepareCopyResultS = Union([
 ]);
 const TargetOp = { proof: TargetProofS, operationId: OpId };
 const JobS = Union([
+  Struct({ op: Lit("createParkParent"), proof: ParkParentProofS, expected: ParkParentImageS }),
+  Struct({ op: Lit("moveParkTree"), proof: ParkMoveS, expected: PreS }),
+  Struct({ op: Lit("observeParkParent"), proof: ParkParentAnchorS }),
+  Struct({ op: Lit("observeParkEndpoints"), proof: ParkEndpointsS }),
   Struct({ op: Lit("prepareCopy"), input: CopyLibrarySourceS }),
   Struct({ op: Lit("publishCopy"), ...TargetOp, expected: AbsentS, plan: PublishCopyPlanS }),
   Struct({
@@ -415,6 +463,11 @@ const ObserveSummaryResultS = Union([
   Struct({ kind: Lits(["file", "directory", "special"]), identity: IdS }),
   TreeSummaryS,
 ]);
+const ParkEndpointsResultS = Struct({
+  original: ObserveSummaryResultS,
+  parked: ObserveSummaryResultS,
+});
+export type ParkEndpointsWorkerResult = typeof ParkEndpointsResultS.Type;
 const ResHead = { type: Lit("result"), id: Pos, copyMaskProbes: NonNeg };
 const WorkerMessageS = Union([
   Struct({ type: Lit("ready"), copyMaskProbes: NonNeg }),
@@ -446,6 +499,7 @@ export type SkillMutationWorkerSerializedError = SerErr;
 export type SkillMutationWorkerMessage = typeof WorkerMessageS.Type;
 export type SkillMutationWorkerResult =
   | ObserveSummaryWorkerResult
+  | ParkEndpointsWorkerResult
   | ObserveEntriesWorkerResult
   | PublishArchiveWorkerResult
   | VerifyArchiveWorkerResult
@@ -461,6 +515,10 @@ const decodeEnvS = dec(EnvelopeS);
 const decodeTree = dec(TreeImageS);
 const decodeTreeSummary = dec(TreeSummaryS);
 const RESULT_DECODERS = {
+  createParkParent: dec(ParkParentImageS),
+  moveParkTree: decodeTreeSummary,
+  observeParkParent: dec(ParkParentImageS),
+  observeParkEndpoints: dec(ParkEndpointsResultS),
   prepareCopy: dec(PrepareCopyResultS),
   publishCopy: decodeTree,
   captureTree: dec(CaptureTreeResultS),
@@ -743,6 +801,36 @@ export function decodeWorkerJob(
       job.archive.byteLength > SKILL_TREE_ARCHIVE_MAX_BYTES
     ) {
       return TOO_LARGE;
+    }
+    return { ok: true, job };
+  }
+  if (
+    job.op === "createParkParent" ||
+    job.op === "moveParkTree" ||
+    job.op === "observeParkParent" ||
+    job.op === "observeParkEndpoints"
+  ) {
+    const { proof } = job;
+    if (
+      tooLong(proof.boundary.path) ||
+      proof.parkedParents.some((parent) => parent !== null && tooLong(parent.path))
+    )
+      return TOO_LARGE;
+    if ("originalParents" in proof) {
+      if (proof.originalParents.some((parent) => parent !== null && tooLong(parent.path)))
+        return TOO_LARGE;
+      if (
+        (proof.destination.kind === "environment") !== (proof.scope === "environment") ||
+        (proof.destination.kind === "registered" && proof.scope !== "registered") ||
+        !isSkillParkOriginalRoot(proof.destination.kind, proof.originalRoot) ||
+        proof.originalParents.length !== proof.originalRoot.split("/").length ||
+        proof.originalParents.some(
+          (parent, index, parents) => parent !== null && parents[index - 1] === null,
+        ) ||
+        (job.op === "moveParkTree" &&
+          (proof.originalParents.includes(null) || proof.parkedParents.includes(null)))
+      )
+        return BAD_JOB;
     }
     return { ok: true, job };
   }
@@ -1126,6 +1214,25 @@ const runJobInChild = (
   loadNative: typeof openSkillTreeNative,
   maxReplyBytes: number,
 ): Effect.Effect<SkillMutationWorkerResult, ChildJobError> => {
+  if (j.op === "observeParkParent") return t.observeParkParent(j.proof);
+  if (j.op === "observeParkEndpoints") {
+    return Effect.map(t.observeParkEndpoints(j.proof), ({ original, parked }) => ({
+      original: original.kind === "tree" ? summarizeSkillTreeImage(original) : original,
+      parked: parked.kind === "tree" ? summarizeSkillTreeImage(parked) : parked,
+    }));
+  }
+  if (j.op === "createParkParent") {
+    const identity = { dev: 0n, ino: 0n };
+    const reply = j.expected[0] === null ? [identity, null] : [j.expected[0], identity];
+    if (measureBytes(reply, maxReplyBytes) > maxReplyBytes)
+      return Effect.fail({ reason: "result-undeliverable" as const });
+    return t.createParkParent(j.proof, j.expected);
+  }
+  if (j.op === "moveParkTree") {
+    if (TREE_SUMMARY_REPLY_BYTES > maxReplyBytes)
+      return Effect.fail({ reason: "result-undeliverable" as const });
+    return Effect.map(t.moveParkTree(j.proof, j.expected), summarizeSkillTreeImage);
+  }
   if (j.op === "prepareCopy") {
     const prepared = prepareCopyFromLibrarySource(j.input);
     return Effect.succeed(prepared.ok ? prepared.summary : prepared);
@@ -1366,6 +1473,7 @@ export async function runSkillMutationWorker(options?: {
       if (tree === null) return replyErr(id, { reason: "unsupported" });
       const requiresCopyMask =
         decoded.job.op === "publishCopy" ||
+        decoded.job.op === "createParkParent" ||
         decoded.job.op === "createSetupParent" ||
         decoded.job.op === "createSetupClaudeParent";
       if (requiresCopyMask && maskError) return replyErr(id, maskError);

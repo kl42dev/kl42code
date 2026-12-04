@@ -180,7 +180,8 @@ type SkillParkLocation = {
 type SkillParkLocator = SkillParkLocation & {
   readonly boundary: Directory;
   readonly targetIdentity: SkillOperationTargetIdentity;
-  readonly checkoutSeal: string;
+  readonly scope: "environment" | "registered" | "worktree";
+  readonly locatorSeal: string;
 };
 export type ProvedParkEndpoints = SkillParkLocator & {
   readonly originalParents: ReadonlyArray<Directory | null>;
@@ -464,11 +465,14 @@ function holdParkDirectory(
   parent: number,
   name: string,
   device: bigint,
+  expected?: Identity,
 ) {
   const named = native.statAt(parent, name);
   if (named === null) throw refuse("changed");
   if (named.kind === "link") throw refuse("symlink");
   if (named.kind !== "directory") throw refuse("wrong-type");
+  if (named.dev !== device) throw refusePark("cross-device");
+  if (expected !== undefined && !sameIdentity(named, expected)) throw refuse("changed");
   const fd = holdDescriptor(native, native.openDirectory(parent, name), scope);
   const stat = native.stat(fd);
   if (stat.dev !== device) throw refusePark("cross-device");
@@ -494,6 +498,7 @@ export function holdParkChain(
   let missing: string | null = null;
   for (const [index, name] of names.entries()) {
     path += "/" + name;
+    const before = expected?.[index];
     let directory: Directory | null = null;
     if (missing === null) {
       const actual = uniqueParkName(native, parent, name);
@@ -502,13 +507,21 @@ export function holdParkChain(
         missing = name;
       } else {
         if (actual !== name) throw refusePark("collision");
-        const opened = holdParkDirectory(native, scope, parent, name, boundary.identity.dev);
+        if (before === null) throw refuse("changed");
+        const opened = holdParkDirectory(
+          native,
+          scope,
+          parent,
+          name,
+          boundary.identity.dev,
+          before?.identity,
+        );
         directory = { path, identity: opened.identity };
         parent = opened.fd;
         descriptors.push(parent);
       }
     }
-    const before = expected?.[index];
+    if (before != null && directory === null) throw refuse("parent-missing");
     if (before !== undefined && !sameParkDirectory(before, directory)) throw refuse("changed");
     parents.push(directory);
   }
@@ -1188,6 +1201,14 @@ const make = Effect.gen(function* () {
       owner.git,
     ]);
 
+  const parkLocatorSeal = (owner: ParkOwner, location: SkillParkLocation) =>
+    digest([
+      checkoutSeal(owner),
+      snapshotKey(location.destination),
+      location.originalRoot,
+      location.leaf,
+    ]);
+
   const proveParkParent: SkillMutationTarget["Service"]["proveParkParent"] = Effect.fn(
     "SkillMutationTarget.proveParkParent",
   )(function* (session, destination) {
@@ -1250,14 +1271,16 @@ const make = Effect.gen(function* () {
       originalParents: original.parents,
       parkedParents: parkPair(parked.parents),
       targetIdentity: parkTargetIdentity(owner, location),
-      checkoutSeal: checkoutSeal(owner),
+      scope: owner.scope,
+      locatorSeal: parkLocatorSeal(owner, location),
     };
     return { original, parked, proof };
   };
   const requireParkLocator = (owner: ParkOwner, locator: SkillParkLocator) => {
     if (
       !sameParkDirectory(owner.root, locator.boundary) ||
-      checkoutSeal(owner) !== locator.checkoutSeal ||
+      owner.scope !== locator.scope ||
+      parkLocatorSeal(owner, locator) !== locator.locatorSeal ||
       parkTargetIdentity(owner, locator) !== locator.targetIdentity
     )
       throw refuse("changed");
@@ -1275,7 +1298,11 @@ const make = Effect.gen(function* () {
   });
   const proveParkEndpointsRecovery: SkillMutationTarget["Service"]["proveParkEndpointsRecovery"] =
     Effect.fn("SkillMutationTarget.proveParkEndpointsRecovery")(function* (locator) {
-      const owner = yield* resolveParkOwner(locator.destination, locator);
+      const registration =
+        locator.scope === "registered" && locator.destination.kind === "checkout"
+          ? { kind: "registered" as const, projectId: locator.destination.projectId }
+          : locator.destination;
+      const owner = yield* resolveParkOwner(registration, locator);
       return yield* atParkBoundary(owner, (native, scope, root) => {
         requireParkLocator(owner, locator);
         return parkEndpoints(locator, owner, native, scope, root).proof;
@@ -1320,6 +1347,7 @@ const make = Effect.gen(function* () {
       const named = native.statAt(source.fd, name);
       if (named?.kind === "link") throw refuse("symlink");
       if (named?.kind !== "file" || named.nlink !== 1) throw refuse("wrong-type");
+      if (named.dev !== owner.root.identity.dev) throw refusePark("cross-device");
       const definitionFd = holdDescriptor(native, native.openFile(source.fd, name), scope);
       const stat = native.stat(definitionFd);
       if (stat.dev !== owner.root.identity.dev) throw refusePark("cross-device");
@@ -1358,7 +1386,7 @@ const make = Effect.gen(function* () {
           [...new Set(session.scopes)].sort(),
           snapshotKey(location.destination),
           proof.targetIdentity,
-          proof.checkoutSeal,
+          proof.locatorSeal,
           leaf,
           proof.originalParents,
           proof.parkedParents,

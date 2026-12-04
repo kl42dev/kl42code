@@ -14,7 +14,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
-import type { SkillMutationTree, TreePreimage } from "./SkillMutationTree.ts";
+import type { ParkParentImage, SkillMutationTree, TreePreimage } from "./SkillMutationTree.ts";
 import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import { SkillTreeNativeError } from "./skillTreeNative.ts";
 import {
@@ -129,6 +129,18 @@ export class SkillMutationWorker extends Context.Service<
     ) => WorkerOp<WorkerMain.ObserveEntriesWorkerResult>;
     readonly quarantine: (...args: Parameters<TreeSvc["quarantine"]>) => WorkerOp<SkillTreeSummary>;
     readonly restore: (...args: Parameters<TreeSvc["restore"]>) => WorkerOp<SkillTreeSummary>;
+    readonly createParkParent: (
+      ...args: Parameters<TreeSvc["createParkParent"]>
+    ) => WorkerOp<ParkParentImage>;
+    readonly moveParkTree: (
+      ...args: Parameters<TreeSvc["moveParkTree"]>
+    ) => WorkerOp<SkillTreeSummary>;
+    readonly observeParkParent: (
+      ...args: Parameters<TreeSvc["observeParkParent"]>
+    ) => WorkerOp<ParkParentImage>;
+    readonly observeParkEndpoints: (
+      ...args: Parameters<TreeSvc["observeParkEndpoints"]>
+    ) => WorkerOp<WorkerMain.ParkEndpointsWorkerResult>;
     readonly createSetupParent: (
       ...args: Parameters<TreeSvc["createSetupParent"]>
     ) => WorkerOp<SetupImageResult>;
@@ -399,6 +411,18 @@ const make = Effect.gen(function* () {
     ),
     restore: Effect.fn("SkillMutationWorker.restore")((proof, expected, operationId, quarantined) =>
       runJob<SkillTreeSummary>({ op: "restore", proof, expected, operationId, quarantined }),
+    ),
+    createParkParent: Effect.fn("SkillMutationWorker.createParkParent")((proof, expected) =>
+      runJob<ParkParentImage>({ op: "createParkParent", proof, expected }),
+    ),
+    moveParkTree: Effect.fn("SkillMutationWorker.moveParkTree")((proof, { identity, digest }) =>
+      runJob<SkillTreeSummary>({ op: "moveParkTree", proof, expected: { identity, digest } }),
+    ),
+    observeParkParent: Effect.fn("SkillMutationWorker.observeParkParent")((proof) =>
+      runJob<ParkParentImage>({ op: "observeParkParent", proof }),
+    ),
+    observeParkEndpoints: Effect.fn("SkillMutationWorker.observeParkEndpoints")((proof) =>
+      runJob<WorkerMain.ParkEndpointsWorkerResult>({ op: "observeParkEndpoints", proof }),
     ),
     createSetupParent: Effect.fn("SkillMutationWorker.createSetupParent")((proof, expected) =>
       runJob<SetupImageResult>({ op: "createSetupParent", proof, expected }),

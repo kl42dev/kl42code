@@ -1074,10 +1074,11 @@ const make = Effect.gen(function* () {
         )
           conflict();
         const named = native.statAt(skill, sourceDefinition.name);
+        if (named !== null && named.dev !== device)
+          throw new SkillTreeObservationError({ reason: "cross-device" });
         if (
           named?.kind !== "file" ||
           named.nlink !== 1 ||
-          named.dev !== device ||
           !sameIdentity(named, sourceDefinition.identity)
         )
           conflict();
@@ -1096,11 +1097,14 @@ const make = Effect.gen(function* () {
         )
       )
         conflict();
-      expectParkAbsent(native, to, leaf);
       checkParkChain(native, original);
       checkParkChain(native, parked);
+      rejectRepository(native, skill);
       checkDefinition();
+      expectParkAbsent(native, to, leaf);
       const named = native.statAt(from, leaf);
+      if (named !== null && named.dev !== device)
+        throw new SkillTreeObservationError({ reason: "cross-device" });
       if (named?.kind !== "directory" || !sameIdentity(named, expected.identity)) conflict();
       native.rename(from, leaf, to, leaf, "exclusive");
       held.changed = true;

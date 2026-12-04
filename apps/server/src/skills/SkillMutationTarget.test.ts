@@ -33,6 +33,7 @@ import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import * as Target from "./SkillMutationTarget.ts";
+import * as Worker from "./SkillMutationWorker.ts";
 
 const PROJECT = ProjectId.make("project");
 const THREAD = ThreadId.make("thread");
@@ -199,6 +200,120 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
     worktree,
   };
 });
+
+it.live("seals Park to the real source, literal inverse, checkout and session", () =>
+  Effect.gen(function* () {
+    const fx = yield* fixture();
+    yield* fx.init(fx.repo);
+    const { cwd } = yield* fx.worktree("park-worktree");
+    yield* fx.fs.remove(fx.path.join(cwd, ".agents"), { recursive: true });
+    const folder = fx.path.join(cwd, ".opencode/skills/Straße");
+    const file = fx.path.join(folder, "sKiLl.MD");
+    yield* fx.fs.makeDirectory(folder, { recursive: true });
+    yield* fx.fs.writeFileString(file, "definition");
+    const location = {
+      destination: CHECKOUT,
+      originalRoot: ".opencode/skills",
+      leaf: "Straße",
+    } as const;
+    const stat = yield* fx.fs.stat(file);
+    const root = yield* fx.fs.stat(cwd);
+    const registered = yield* fx.fs.stat(fx.repo);
+    const { ancestry } = yield* resolveSkillPathAncestry(file);
+    yield* fx.use(
+      Effect.gen(function* () {
+        const proofs = yield* Target.SkillMutationTarget;
+        const source = yield* proofs.proveSourceBinding(
+          SESSION,
+          {
+            lexicalPath: file,
+            canonicalPath: file,
+            ancestry: ancestry!,
+            stat: { dev: stat.dev, ino: Option.getOrThrow(stat.ino) },
+            logicalTargetKey: "thread:thread",
+            verifiedCheckout: {
+              resolved: { kind: "worktree" },
+              cwd,
+              identity: { dev: root.dev, ino: Option.getOrThrow(root.ino) },
+              registration: {
+                projectId: PROJECT,
+                path: fx.repo,
+                stat: { dev: registered.dev, ino: Option.getOrThrow(registered.ino) },
+              },
+            },
+          },
+          CHECKOUT,
+        );
+        const request = { direction: "park", destination: CHECKOUT, source } as const;
+        const prove = proofs.proveParkMove(SESSION, request);
+        const parent = yield* proofs.proveParkParent(SESSION, CHECKOUT);
+        assert.deepStrictEqual(parent.parkedParents, [null, null]);
+        const endpoints = yield* proofs.proveParkEndpoints(SESSION, location);
+        assert.deepStrictEqual(endpoints.parkedParents, parent.parkedParents);
+        assert.deepStrictEqual(yield* proofs.proveParkEndpointsRecovery(endpoints), endpoints);
+        yield* expectRefusal(prove, "parent-missing");
+        const off = fx.path.join(cwd, ".agents/skills-off");
+        const worker = yield* Worker.SkillMutationWorker;
+        const agents = yield* worker.createParkParent(parent, [null, null]);
+        const second = yield* proofs.proveParkParent(SESSION, CHECKOUT);
+        const created = yield* worker.createParkParent(second, agents);
+        assert.deepStrictEqual(yield* worker.observeParkParent(endpoints), created);
+        assert.isFalse(yield* fx.fs.exists(fx.neutral(cwd)));
+        const move = yield* prove;
+        assert.strictEqual(move.originalRoot, source.rootKind);
+        assert.deepStrictEqual(move.sourceDefinition, source.sourceDefinition);
+        assert.strictEqual(proofs.sameParkMove(move, yield* prove)._tag, "Success");
+        yield* expectRefusal(
+          proofs.proveParkMove({ ...SESSION, sessionId: AuthSessionId.make("different") }, request),
+          "changed",
+        );
+        yield* expectRefusal(
+          proofs.proveParkMove(SESSION, { ...request, destination: REGISTERED }),
+          "changed",
+        );
+        yield* fx.fs.makeDirectory(fx.path.join(off, "STRASSE"));
+        assert.strictEqual((yield* Effect.flip(prove)).parkReason, "collision");
+        yield* fx.fs.rename(fx.path.join(off, "STRASSE"), fx.path.join(off, "independent"));
+        const secondDefinition = fx.path.join(folder, "SKILL.md");
+        if (!(yield* fx.fs.exists(secondDefinition))) {
+          yield* fx.fs.writeFileString(secondDefinition, "second definition");
+          assert.strictEqual((yield* Effect.flip(prove)).parkReason, "collision");
+          yield* fx.fs.rename(secondDefinition, fx.path.join(cwd, "saved-definition"));
+        }
+        const before = yield* worker.observeParkEndpoints(move);
+        if (before.original.kind !== "tree-summary") assert.fail("Expected the real legacy skill");
+        assert.deepStrictEqual(yield* worker.moveParkTree(move, before.original), before.original);
+        const recovery = yield* proofs.proveParkEndpointsRecovery(endpoints);
+        const after = yield* worker.observeParkEndpoints(recovery);
+        assert.deepStrictEqual(after, { original: { kind: "absent" }, parked: before.original });
+        const reverse = {
+          direction: "restore",
+          recorded: move,
+          sourceIdentity: move.sourceIdentity,
+        } as const;
+        const restore = yield* proofs.proveParkMove(SESSION, reverse);
+        assert.deepStrictEqual(restore.sourceDefinition, move.sourceDefinition);
+        assert.notStrictEqual(restore.observedAt, move.observedAt);
+        const parkedFile = fx.path.join(off, location.leaf, "sKiLl.MD");
+        yield* fx.fs.writeFileString(parkedFile + ".new", "replacement");
+        yield* fx.fs.rename(parkedFile + ".new", parkedFile);
+        const edited = yield* proofs.proveParkMove(SESSION, reverse);
+        assert.strictEqual(proofs.sameParkMove(restore, edited)._tag, "Failure");
+        yield* fx.fs.rename(fx.path.join(cwd, ".opencode"), fx.path.join(cwd, ".old-opencode"));
+        yield* fx.fs.makeDirectory(fx.path.dirname(folder), { recursive: true });
+        yield* expectRefusal(proofs.proveParkMove(SESSION, reverse), "changed");
+        yield* fx.fs.rename(fx.path.join(cwd, ".opencode"), fx.path.join(cwd, ".other-opencode"));
+        yield* fx.fs.rename(fx.path.join(cwd, ".old-opencode"), fx.path.join(cwd, ".opencode"));
+        const current = yield* worker.observeParkEndpoints(edited);
+        if (current.parked.kind !== "tree-summary") assert.fail("Expected the edited parked skill");
+        assert.deepStrictEqual(yield* worker.moveParkTree(edited, current.parked), current.parked);
+        assert.strictEqual(yield* fx.fs.readFileString(file), "replacement");
+        fx.rows.thread = { ...fx.rows.thread!, worktreePath: null };
+        yield* expectRefusal(proofs.proveParkEndpointsRecovery(move), "changed");
+      }).pipe(Effect.provide(Worker.layer)),
+    );
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);
 
 it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget", (it) => {
   it.effect("requires live read scopes and an ordinary destination route", () =>
@@ -586,106 +701,12 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
     }),
   );
 
-  it.effect("seals Park to the real source, literal inverse, checkout and session", () =>
-    Effect.gen(function* () {
-      const fx = yield* fixture();
-      yield* fx.init(fx.repo);
-      const { cwd } = yield* fx.worktree("park-worktree");
-      yield* fx.fs.remove(fx.path.join(cwd, ".agents"), { recursive: true });
-      const folder = fx.path.join(cwd, ".opencode/skills/Straße");
-      const file = fx.path.join(folder, "sKiLl.MD");
-      yield* fx.fs.makeDirectory(folder, { recursive: true });
-      yield* fx.fs.writeFileString(file, "definition");
-      const location = {
-        destination: CHECKOUT,
-        originalRoot: ".opencode/skills",
-        leaf: "Straße",
-      } as const;
-      const stat = yield* fx.fs.stat(file);
-      const root = yield* fx.fs.stat(cwd);
-      const registered = yield* fx.fs.stat(fx.repo);
-      const { ancestry } = yield* resolveSkillPathAncestry(file);
-      yield* fx.use(
-        Effect.gen(function* () {
-          const proofs = yield* Target.SkillMutationTarget;
-          const source = yield* proofs.proveSourceBinding(
-            SESSION,
-            {
-              lexicalPath: file,
-              canonicalPath: file,
-              ancestry: ancestry!,
-              stat: { dev: stat.dev, ino: Option.getOrThrow(stat.ino) },
-              logicalTargetKey: "thread:thread",
-              verifiedCheckout: {
-                resolved: { kind: "worktree" },
-                cwd,
-                identity: { dev: root.dev, ino: Option.getOrThrow(root.ino) },
-                registration: {
-                  projectId: PROJECT,
-                  path: fx.repo,
-                  stat: { dev: registered.dev, ino: Option.getOrThrow(registered.ino) },
-                },
-              },
-            },
-            CHECKOUT,
-          );
-          const request = { direction: "park", destination: CHECKOUT, source } as const;
-          const prove = proofs.proveParkMove(SESSION, request);
-          const parent = yield* proofs.proveParkParent(SESSION, CHECKOUT);
-          assert.deepStrictEqual(parent.parkedParents, [null, null]);
-          const endpoints = yield* proofs.proveParkEndpoints(SESSION, location);
-          assert.deepStrictEqual(endpoints.parkedParents, parent.parkedParents);
-          assert.deepStrictEqual(yield* proofs.proveParkEndpointsRecovery(endpoints), endpoints);
-          yield* expectRefusal(prove, "parent-missing");
-          const off = fx.path.join(cwd, ".agents/skills-off");
-          yield* fx.fs.makeDirectory(off, { recursive: true });
-          const move = yield* prove;
-          assert.strictEqual(move.originalRoot, source.rootKind);
-          assert.deepStrictEqual(move.sourceDefinition, source.sourceDefinition);
-          assert.strictEqual(proofs.sameParkMove(move, yield* prove)._tag, "Success");
-          yield* expectRefusal(
-            proofs.proveParkMove(
-              { ...SESSION, sessionId: AuthSessionId.make("different") },
-              request,
-            ),
-            "changed",
-          );
-          yield* expectRefusal(
-            proofs.proveParkMove(SESSION, { ...request, destination: REGISTERED }),
-            "changed",
-          );
-          yield* fx.fs.makeDirectory(fx.path.join(off, "STRASSE"));
-          assert.strictEqual((yield* Effect.flip(prove)).parkReason, "collision");
-          yield* fx.fs.rename(fx.path.join(off, "STRASSE"), fx.path.join(off, "independent"));
-          yield* fx.fs.rename(folder, fx.path.join(off, location.leaf));
-          const reverse = {
-            direction: "restore",
-            recorded: move,
-            sourceIdentity: move.sourceIdentity,
-          } as const;
-          const restore = yield* proofs.proveParkMove(SESSION, reverse);
-          assert.deepStrictEqual(restore.sourceDefinition, move.sourceDefinition);
-          assert.notStrictEqual(restore.observedAt, move.observedAt);
-          const parkedFile = fx.path.join(off, location.leaf, "sKiLl.MD");
-          yield* fx.fs.writeFileString(parkedFile + ".new", "replacement");
-          yield* fx.fs.rename(parkedFile + ".new", parkedFile);
-          const edited = yield* proofs.proveParkMove(SESSION, reverse);
-          assert.strictEqual(proofs.sameParkMove(restore, edited)._tag, "Failure");
-          yield* fx.fs.rename(fx.path.join(cwd, ".opencode"), fx.path.join(cwd, ".old-opencode"));
-          yield* fx.fs.makeDirectory(fx.path.dirname(folder), { recursive: true });
-          yield* expectRefusal(proofs.proveParkMove(SESSION, reverse), "changed");
-          fx.rows.thread = { ...fx.rows.thread!, worktreePath: null };
-          yield* expectRefusal(proofs.proveParkEndpointsRecovery(move), "changed");
-        }),
-      );
-    }),
-  );
-
   it.effect(
     "restricts Park roots, reserved spellings, nested repositories and personal overlap",
     () =>
       Effect.gen(function* () {
         const fx = yield* fixture();
+        yield* fx.init(fx.repo);
         yield* fx.init(fx.home);
         const legacy = fx.path.join(fx.home, ".opencode/skills/example");
         yield* fx.fs.makeDirectory(legacy, { recursive: true });
@@ -715,11 +736,31 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               }),
               "alternate-parent",
             );
-            yield* fx.fs.makeDirectory(fx.path.join(fx.repo, ".claude"));
-            yield* fx.fs.symlink("../.agents/skills", fx.path.join(fx.repo, ".claude/skills"));
+            const claudeRoot = fx.path.join(fx.repo, ".claude/skills");
+            const parked = fx.path.join(fx.repo, ".agents/skills-off/example");
+            yield* fx.fs.makeDirectory(claudeRoot, { recursive: true });
+            yield* fx.fs.makeDirectory(parked, { recursive: true });
+            yield* fx.fs.writeFileString(fx.path.join(parked, "SKILL.md"), "parked");
+            const recorded = yield* proofs.proveParkEndpoints(SESSION, {
+              ...where,
+              originalRoot: ".claude/skills",
+            });
+            const stat = yield* fx.fs.stat(parked);
+            yield* fx.fs.rename(claudeRoot, claudeRoot + "-saved");
+            yield* fx.fs.symlink("../.agents/skills", claudeRoot);
+            git(fx.repo, "add", ".claude/skills");
             yield* expectRefusal(
-              proofs.proveParkEndpoints(SESSION, { ...where, originalRoot: ".claude/skills" }),
+              proofs.proveParkMove(SESSION, {
+                direction: "restore",
+                recorded,
+                sourceIdentity: { dev: stat.dev, ino: Option.getOrThrow(stat.ino) },
+              }),
               "symlink",
+            );
+            assert.strictEqual(yield* fx.fs.readLink(claudeRoot), "../.agents/skills");
+            assert.strictEqual(
+              yield* fx.fs.readFileString(fx.path.join(parked, "SKILL.md")),
+              "parked",
             );
             yield* fx.fs.makeDirectory(fx.path.join(fx.repo, ".agents/skills-off/.git"), {
               recursive: true,
@@ -728,9 +769,72 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             fx.rows.project = { ...fx.rows.project!, workspaceRoot: fx.home };
             yield* expectRefusal(proofs.proveParkParent(SESSION, REGISTERED), "alternate-parent");
             yield* expectRefusal(proofs.proveParkEndpoints(SESSION, where), "alternate-parent");
+            const file = fx.path.join(legacy, "SKILL.md");
+            const definition = yield* fx.fs.stat(file);
+            const root = yield* fx.fs.stat(fx.home);
+            const identity = { dev: root.dev, ino: Option.getOrThrow(root.ino) };
+            const { ancestry } = yield* resolveSkillPathAncestry(file);
+            const source = yield* proofs.proveSourceBinding(
+              SESSION,
+              {
+                lexicalPath: file,
+                canonicalPath: file,
+                ancestry: ancestry!,
+                stat: { dev: definition.dev, ino: Option.getOrThrow(definition.ino) },
+                logicalTargetKey: "project:project",
+                verifiedCheckout: {
+                  resolved: { kind: "registered" },
+                  cwd: fx.home,
+                  identity,
+                  registration: { projectId: PROJECT, path: fx.home, stat: identity },
+                },
+              },
+              REGISTERED,
+            );
+            yield* expectRefusal(
+              proofs.proveParkMove(SESSION, { direction: "park", destination: REGISTERED, source }),
+              "alternate-parent",
+            );
             yield* expectRefusal(
               proofs.proveParkParent({ ...SESSION, authority: "peer-link" }, ENVIRONMENT),
               "route-forbidden",
+            );
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "recovers a registered Park through the project and binds the literal recorded locator",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.init(fx.repo);
+        yield* fx.use(
+          Effect.gen(function* () {
+            const proofs = yield* Target.SkillMutationTarget;
+            const byThread = yield* proofs.proveParkEndpoints(SESSION, {
+              destination: CHECKOUT,
+              originalRoot: ".agents/skills",
+              leaf: "Review",
+            });
+            yield* expectRefusal(
+              proofs.proveParkEndpointsRecovery({ ...byThread, leaf: "review" }),
+              "changed",
+            );
+            yield* expectRefusal(
+              proofs.proveParkEndpointsRecovery({ ...byThread, destination: REGISTERED }),
+              "changed",
+            );
+            fx.rows.thread = null;
+            assert.deepStrictEqual(yield* proofs.proveParkEndpointsRecovery(byThread), byThread);
+            yield* expectRefusal(
+              proofs.proveParkMove(SESSION, {
+                direction: "restore",
+                recorded: byThread,
+                sourceIdentity: byThread.boundary.identity,
+              }),
+              "wrong-checkout",
             );
           }),
         );

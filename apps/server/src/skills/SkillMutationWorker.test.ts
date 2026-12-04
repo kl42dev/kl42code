@@ -24,7 +24,13 @@ import {
   digestSkillFileDescriptors,
   SKILL_MATERIALIZATION_LIMITS as LIMITS,
 } from "../library/librarySkillMaterializationPlan.ts";
-import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
+import type {
+  ProvedParkEndpoints,
+  ProvedParkParent,
+  ProvedParkMove,
+  ProvedSetupParents,
+  ProvedTarget,
+} from "./SkillMutationTarget.ts";
 import * as Tree from "./SkillMutationTree.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as WorkerMain from "./skillMutationWorkerMain.ts";
@@ -106,6 +112,28 @@ const makeFixture = Effect.fn("SkillMutationWorker.testFixture")(function* () {
   });
   return { root, parent, path, proof, setupProof };
 });
+
+const parkProofs = (fx: Effect.Success<ReturnType<typeof makeFixture>>, leaf = "demo-skill") => {
+  const proof = fx.proof(leaf);
+  const off = fx.path.join(fx.root, ".agents/skills-off");
+  const parent: ProvedParkParent = {
+    boundary: proof.boundary,
+    parkedRoot: ".agents/skills-off",
+    parkedParents: [proof.parents[0]!, NodeFS.existsSync(off) ? dirLocator(off) : null],
+    observedAt: "a".repeat(64),
+    targetIdentity: proof.targetIdentity,
+  };
+  const endpoints: ProvedParkEndpoints = {
+    ...parent,
+    leaf,
+    destination: { kind: "environment" },
+    originalRoot: proof.rootKind,
+    originalParents: proof.parents,
+    scope: "environment",
+    locatorSeal: "b".repeat(64),
+  };
+  return { parent, endpoints, off };
+};
 
 const smallCopyPlan = () => {
   const skillBytes = Buffer.from("skill-body");
@@ -1401,6 +1429,187 @@ describe("SkillMutationWorker", () => {
       ),
   );
 
+  it.live.each(["worker-lost", "result-undeliverable"] as const)(
+    "observes both Park locations and parents after %s without replaying the move",
+    (cut) =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const { parent, off } = parkProofs(fx);
+          const file = fx.path.join(fx.parent, "demo-skill/SKILL.md");
+          NodeFS.mkdirSync(fx.path.dirname(file));
+          NodeFS.writeFileSync(file, "parked in a real worker");
+          const executable = yield* HostProcess.ExecutablePath;
+          const events: Array<Worker.SkillMutationWorkerEvent> = [];
+          const moduleUrl = new URL("./skillMutationWorkerMain.ts", import.meta.url).href;
+          let launches = 0;
+          const cutReply = `
+          const send = process.send.bind(process);
+          process.send = (message, ...args) => {
+            if (message.id === 3 && message.type === "result" && message.ok) {
+              ${cut === "worker-lost" ? "process.exit(0);" : 'return send({ ...message, ok: false, error: { reason: "result-undeliverable" } }, ...args);'}
+            }
+            return send(message, ...args);
+          };
+        `;
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const created = yield* worker.createParkParent(parent, [
+              parent.parkedParents[0]!.identity,
+              null,
+            ]);
+            const { endpoints } = parkProofs(fx);
+            const before = yield* worker.observeParkEndpoints(endpoints);
+            assert.strictEqual(before.original.kind, "tree-summary");
+            assert.deepStrictEqual(before.parked, ABSENT);
+            if (before.original.kind !== "tree-summary")
+              throw new Error("Expected the original tree");
+            const move: ProvedParkMove = {
+              ...endpoints,
+              direction: "park",
+              observedAt: "c".repeat(64),
+              sourceIdentity: before.original.identity,
+              sourceDefinition: { name: "SKILL.md", identity: dirLocator(file).identity },
+            };
+            const failed = yield* Effect.flip(worker.moveParkTree(move, before.original));
+            assert.strictEqual(failed.reason, cut);
+            assert.deepStrictEqual(yield* worker.observeParkParent(parent), created);
+            const after = yield* worker.observeParkEndpoints(endpoints);
+            assert.deepStrictEqual(after, { original: ABSENT, parked: before.original });
+            assert.strictEqual(
+              NodeFS.readFileSync(fx.path.join(off, move.leaf, "SKILL.md"), "utf8"),
+              "parked in a real worker",
+            );
+            assert.lengthOf(
+              events.filter((event) => event.type === "dispatched"),
+              5,
+            );
+            const spawns = events.filter((event) => event.type === "spawn");
+            assert.lengthOf(spawns, cut === "worker-lost" ? 2 : 1);
+            if (cut === "worker-lost") {
+              const exited = events.findIndex(
+                (event) => event.type === "exit" && event.pid === spawns[0]!.pid,
+              );
+              assert.isAtLeast(exited, 0);
+              assert.isBelow(exited, events.indexOf(spawns[1]!));
+            }
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () => ({
+                command: executable,
+                cwd: "/",
+                env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                args: [
+                  "--input-type=module",
+                  "-e",
+                  `${++launches === 1 ? cutReply : ""}
+              const { runSkillMutationWorker } = await import(${JSON.stringify(moduleUrl)});
+              await runSkillMutationWorker();`,
+                ],
+              }),
+              onEvent: (event) => events.push(event),
+            }),
+          );
+        }),
+      ),
+  );
+
+  it.live("refuses an undeliverable Park result before mkdir or rename", () =>
+    withNode(
+      Effect.gen(function* () {
+        if (!(yield* isPosixHost)) return;
+        const fx = yield* makeFixture();
+        const { off, parent } = parkProofs(fx);
+        const executable = yield* HostProcess.ExecutablePath;
+        const url = new URL("./skillMutationWorkerMain.ts", import.meta.url).href;
+        yield* Effect.gen(function* () {
+          const worker = yield* Worker.SkillMutationWorker;
+          const failure = yield* Effect.flip(
+            worker.createParkParent(parent, [parent.parkedParents[0]!.identity, null]),
+          );
+          assert.strictEqual(failure.reason, "result-undeliverable");
+          assert.isFalse(NodeFS.existsSync(off));
+          NodeFS.mkdirSync(off);
+          const { endpoints } = parkProofs(fx);
+          const folder = fx.path.join(fx.parent, endpoints.leaf);
+          NodeFS.mkdirSync(folder);
+          const file = fx.path.join(folder, "SKILL.md");
+          NodeFS.writeFileSync(file, "expected");
+          const image = yield* (yield* Tree.SkillMutationTree).observe(fx.proof());
+          if (image.kind !== "tree") throw new Error("Expected the original tree");
+          const move: ProvedParkMove = {
+            ...endpoints,
+            direction: "park",
+            observedAt: "c".repeat(64),
+            sourceIdentity: image.identity,
+            sourceDefinition: { name: "SKILL.md", identity: dirLocator(file).identity },
+          };
+          assert.strictEqual(
+            (yield* Effect.flip(worker.moveParkTree(move, image))).reason,
+            "result-undeliverable",
+          );
+          assert.deepStrictEqual(dirLocator(folder).identity, image.identity);
+          assert.deepStrictEqual(NodeFS.readdirSync(off), []);
+        }).pipe(
+          Effect.provide(Layer.merge(Worker.layer, Tree.layer)),
+          Effect.provideService(Worker.SkillMutationWorkerConfig, {
+            launch: () => ({
+              command: executable,
+              cwd: "/",
+              env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+              args: [
+                "--input-type=module",
+                "-e",
+                `const { runSkillMutationWorker } = await import(${JSON.stringify(url)}); await runSkillMutationWorker({ maxReplyBytes: 32 });`,
+              ],
+            }),
+          }),
+        );
+      }),
+    ),
+  );
+
+  it.effect("bounds both Park chains and keeps the off root outside ordinary worker jobs", () =>
+    withNode(
+      Effect.gen(function* () {
+        const fx = yield* makeFixture();
+        const { endpoints, parent } = parkProofs(fx);
+        for (const proof of [
+          { ...endpoints, originalParents: [null, endpoints.originalParents[1]] },
+          { ...endpoints, originalRoot: ".opencode/skills" },
+          { ...endpoints, scope: "worktree" },
+          { ...endpoints, parkedRoot: ".claude/skills" },
+          { ...endpoints, leaf: ".T3-skill-swap-local" },
+          { ...endpoints, parkedParents: [null, endpoints.originalParents[1]] },
+        ]) {
+          assert.deepStrictEqual(
+            WorkerMain.decodeWorkerJob({ op: "observeParkEndpoints", proof }),
+            { ok: false, reason: "invalid-job" },
+          );
+        }
+        for (const field of ["originalParents", "parkedParents"] as const) {
+          const proof = {
+            ...endpoints,
+            [field]: [{ path: "/" + "x".repeat(4096), identity: parent.boundary.identity }, null],
+          };
+          assert.deepStrictEqual(
+            WorkerMain.decodeWorkerJob({ op: "observeParkEndpoints", proof }),
+            { ok: false, reason: "message-too-large" },
+          );
+        }
+        assert.deepStrictEqual(
+          WorkerMain.decodeWorkerJob({
+            op: "observe",
+            proof: { ...fx.proof(), rootKind: parent.parkedRoot },
+          }),
+          { ok: false, reason: "invalid-job" },
+        );
+      }),
+    ),
+  );
+
   it.live("rejects malformed Setup worker jobs before spawn and propagates child mask errors", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1451,6 +1660,14 @@ describe("SkillMutationWorker", () => {
             worker.createSetupParent({ ...fx.setupProof(), parents: [null, null] }, [null, null]),
           );
           assert.strictEqual(neutralErr.reason, "io");
+          const park = parkProofs(fx);
+          assert.strictEqual(
+            (yield* Effect.flip(
+              worker.createParkParent(park.parent, [park.parent.parkedParents[0]!.identity, null]),
+            )).reason,
+            "io",
+          );
+          assert.isFalse(NodeFS.existsSync(park.off));
           const fullSetup = fx.setupProof();
           const claudeErr = yield* Effect.flip(
             worker.createSetupClaudeParent(fullSetup, [
