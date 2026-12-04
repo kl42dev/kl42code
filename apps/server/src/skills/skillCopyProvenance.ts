@@ -557,29 +557,14 @@ export function prepareCopyProvenance(
   };
 }
 
-/**
- * Verifies embedded C-11 portable Copy provenance against exact file bytes and executable modes.
- * Valid provenance yields a match candidate only and never establishes placement ownership.
- */
-export function verifyCopyProvenance(
-  files: ReadonlyArray<CopyProvenanceFileInput>,
-): VerifyCopyProvenanceResult {
-  const seen = new Set<string>();
-  let skillMd: CopyProvenanceFileInput | null = null;
-  for (const file of files) {
-    if (!isPortablePackagePath(file.path) || seen.has(file.path)) {
-      return { kind: "unverified", reason: "invalid-tree" };
-    }
-    seen.add(file.path);
-    if (file.path === "SKILL.md") {
-      skillMd = file;
-    }
-  }
-  if (skillMd === null) {
-    return { kind: "unverified", reason: "missing-skill-md" };
-  }
-
-  const slice = parseFrontmatterSlice(skillMd.bytes);
+function parseCopyProvenanceMetadata(bytes: Uint8Array):
+  | Extract<VerifyCopyProvenanceResult, { kind: "absent" | "unverified" }>
+  | {
+      readonly kind: "parsed";
+      readonly provenance: VerifiedCopyProvenanceMetadata;
+      readonly span: LocatedDigestSpan;
+    } {
+  const slice = parseFrontmatterSlice(bytes);
   if (slice === null || !YAML.isMap(slice.document.contents)) {
     return { kind: "unverified", reason: "invalid-frontmatter" };
   }
@@ -619,28 +604,59 @@ export function verifyCopyProvenance(
     return { kind: "unverified", reason: "invalid-metadata" };
   }
 
-  const span = locatePortableDigestSpan(skillMd.bytes, slice);
+  const span = locatePortableDigestSpan(bytes, slice);
   if (span === null || span.value !== rawTreeSha256) {
     return { kind: "unverified", reason: "invalid-metadata" };
   }
 
+  return {
+    kind: "parsed",
+    span,
+    provenance: {
+      packageId: rawPackageId,
+      revisionId: rawRevisionId,
+      componentId: rawComponentId,
+      treeSha256: rawTreeSha256,
+      originVersion: COPY_ORIGIN_VERSION,
+      spaceHint: rawSpaceHint ?? null,
+    },
+  };
+}
+
+export function readCopyLineageHint(prefix: Uint8Array, complete: boolean) {
+  // A truncated line cannot establish a closing delimiter or a complete UTF-8 scalar.
+  const bytes = complete ? prefix : prefix.subarray(0, prefix.lastIndexOf(0x0a) + 1);
+  const parsed = parseCopyProvenanceMetadata(bytes);
+  if (parsed.kind !== "parsed") return null;
+  const { packageId, revisionId, componentId } = parsed.provenance;
+  return { packageId, revisionId, componentId };
+}
+
+/** Verifies portable provenance against exact file bytes and executable modes. */
+export function verifyCopyProvenance(
+  files: ReadonlyArray<CopyProvenanceFileInput>,
+): VerifyCopyProvenanceResult {
+  const seen = new Set<string>();
+  let skillMd: CopyProvenanceFileInput | null = null;
+  for (const file of files) {
+    if (!isPortablePackagePath(file.path) || seen.has(file.path)) {
+      return { kind: "unverified", reason: "invalid-tree" };
+    }
+    seen.add(file.path);
+    if (file.path === "SKILL.md") skillMd = file;
+  }
+  if (skillMd === null) return { kind: "unverified", reason: "missing-skill-md" };
+  const parsed = parseCopyProvenanceMetadata(skillMd.bytes);
+  if (parsed.kind !== "parsed") return parsed;
+  const { provenance, span } = parsed;
   const zeroedSkillMdBytes = Buffer.from(skillMd.bytes);
   zeroedSkillMdBytes.fill(0x30, span.byteStart, span.byteEnd);
   const actualDigest = computePortableTreeDigest(files, zeroedSkillMdBytes);
-  const provenance: VerifiedCopyProvenanceMetadata = {
-    packageId: rawPackageId,
-    revisionId: rawRevisionId,
-    componentId: rawComponentId,
-    treeSha256: rawTreeSha256,
-    originVersion: COPY_ORIGIN_VERSION,
-    spaceHint: rawSpaceHint ?? null,
-  };
-
-  if (actualDigest !== rawTreeSha256) {
+  if (actualDigest !== provenance.treeSha256) {
     return {
       kind: "mismatch",
       provenance,
-      expectedDigest: rawTreeSha256,
+      expectedDigest: provenance.treeSha256,
       actualDigest,
     };
   }

@@ -47,7 +47,12 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectSettingsOverrideSweep from "../provider/ProjectSettingsOverrideSweep.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { layerPlacementChanges } from "../skills/SkillOperationExecutor.ts";
 import * as Journal from "../skills/SkillOperationJournal.ts";
+import {
+  SkillPlacementChanges,
+  type SkillPlacementChange,
+} from "../skills/SkillPlacementChanges.ts";
 import * as Placements from "../skills/SkillPlacementStore.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
@@ -66,6 +71,7 @@ const layerServices = Layer.mergeAll(
   IdAllocator.layer,
   ThreadCommandExecutor.layer,
   Journal.layer,
+  layerPlacementChanges,
   Placements.SkillPlacementStore.layer,
   Layer.succeed(WorkspacePaths.WorkspacePaths, {
     normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot),
@@ -94,6 +100,7 @@ const layerDatabase = SqlitePersistence.layerMemory.pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "project-deletion-test-" })),
   Layer.provideMerge(NodeServices.layer),
 );
+const layerDeletionTest = layerServices.pipe(Layer.provideMerge(layerDatabase));
 const decodeEffectRequest = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationEffectRequestV2),
 );
@@ -229,7 +236,7 @@ it.effect.each(["pending", "repair-required"] as const)(
       else yield* journal.retireRepair(operation.opId);
       assert.isNotNull((yield* service.delete({ commandId, projectId, force: true })).deletedAt);
       assert.isNotNull((yield* projections.getThreadProjection(threadId)).thread.deletedAt);
-    }).pipe(Effect.provide(layerServices), Effect.provide(layerDatabase)),
+    }).pipe(Effect.provide(layerDeletionTest)),
 );
 
 it.effect("keeps Skills admission closed while a force-delete awaits a child commit", () =>
@@ -263,7 +270,7 @@ it.effect("keeps Skills admission closed while a force-delete awaits a child com
     assert.equal(result._tag, "Failure");
     if (result._tag === "Failure") assert.propertyVal(result.failure, "reason", "target-conflict");
     assert.isNotNull((yield* Fiber.join(deleting)).deletedAt);
-  }).pipe(Effect.provide(layerServices), Effect.provide(layerDatabase)),
+  }).pipe(Effect.provide(layerDeletionTest)),
 );
 
 const seedOwnedSkill = Effect.fn("ProjectDeletionTest.seedOwnedSkill")(function* (
@@ -308,6 +315,11 @@ it.effect(
       const otherProject = ProjectId.make("keep-skills");
       const commandId = CommandId.make("delete-skills-project");
       const workspaceRoot = yield* fs.makeTempDirectoryScoped();
+      const changes = yield* SkillPlacementChanges;
+      const notices: SkillPlacementChange[] = [];
+      yield* changes.subscribe((notice) => {
+        notices.push(notice);
+      });
       const skillFolder = path.join(workspaceRoot, ".agents", "skills", "skill");
       const skillFile = path.join(skillFolder, "SKILL.md");
       const linkPath = path.join(path.dirname(skillFolder), "another-skill");
@@ -384,6 +396,7 @@ it.effect(
       assert.deepEqual((yield* journal.readUndo(retiredId!, "filesystem")).preimages, [
         inverseBytes,
       ]);
+      assert.deepEqual(notices, []);
 
       yield* sql`DROP TRIGGER abort_final_project_receipt`;
       const deleted = yield* service.delete({ commandId, projectId });
@@ -420,7 +433,8 @@ it.effect(
       assert.deepEqual(yield* ownership, expectedSurvivors);
       assert.deepEqual(yield* realizations, expectedSurvivors);
       assert.deepEqual(yield* journal.findById(retiredId!, { includePaths: false }), receipt);
-    }).pipe(Effect.provide(layerServices), Effect.provide(layerDatabase)),
+      assert.deepEqual(notices, [{ kind: "project-retired", projectId }]);
+    }).pipe(Effect.provide(layerDeletionTest)),
 );
 
 it.effect(
@@ -448,7 +462,9 @@ it.effect(
               )
             : fs.remove(target, options),
       });
-      const database = SqlitePersistence.layerFromPath(dbPath);
+      const runtime = layerServices.pipe(
+        Layer.provideMerge(SqlitePersistence.layerFromPath(dbPath)),
+      );
       const opId = yield* Effect.gen(function* () {
         const service = yield* ProjectService.make;
         const journal = yield* Journal.SkillOperationJournal;
@@ -462,11 +478,7 @@ it.effect(
         yield* seedOwnedSkill(projectId, operation.opId, 1);
         assert.isNotNull((yield* service.delete({ commandId, projectId })).deletedAt);
         return operation.opId;
-      }).pipe(
-        Effect.provide(layerServices),
-        Effect.provide(database),
-        Effect.provideService(FileSystem.FileSystem, cleanupFault),
-      );
+      }).pipe(Effect.provide(runtime), Effect.provideService(FileSystem.FileSystem, cleanupFault));
       assert.deepEqual(yield* fs.readFile(path.join(undoRoot, opId, "0.bin")), inverseBytes);
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -488,10 +500,13 @@ it.effect(
           yield* sql`SELECT 1 FROM orchestration_events WHERE command_id = ${commandId}`,
           1,
         );
-      }).pipe(Effect.provide(Layer.fresh(layerServices)), Effect.provide(Layer.fresh(database)));
+      }).pipe(Effect.provide(Layer.fresh(runtime)));
     }).pipe(
-      Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "project-retirement-cut-" })),
-      Effect.provide(NodeServices.layer),
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "project-retirement-cut-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
     ),
 );
 
@@ -541,7 +556,7 @@ it.effect("counts indexed retirement probes on an ordinary project deletion", ()
         /skill_(operations_project_status|placements_project)_idx/u,
       );
     }
-  }).pipe(Effect.provide(layerServices), Effect.provide(layerDatabase)),
+  }).pipe(Effect.provide(layerDeletionTest)),
 );
 
 it.effect("retries a partial project deletion without repeating child events or cleanup", () =>

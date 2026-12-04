@@ -50,6 +50,7 @@ import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import * as Executor from "./SkillOperationExecutor.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import * as Reviews from "./SkillOperationReviews.ts";
+import { SkillPlacementChanges, type SkillPlacementChange } from "./SkillPlacementChanges.ts";
 import * as Startup from "./SkillOperationStartup.ts";
 import { encodeSkillTreeArchive } from "./skillTreeArchive.ts";
 
@@ -5060,6 +5061,15 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
     "runs commitApplied inside the final settlement durable transaction and rolls back marker, finish, and rows together on SQL error",
     () =>
       Effect.gen(function* () {
+        const changes = yield* SkillPlacementChanges;
+        let committed = false;
+        const notices: Array<{
+          readonly change: SkillPlacementChange;
+          readonly committed: boolean;
+        }> = [];
+        yield* changes.subscribe((change) => {
+          notices.push({ change, committed });
+        });
         const h = yield* makeHarness();
         yield* h.executor.classifyOnStart();
 
@@ -5077,7 +5087,15 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
             Effect.succeed(
               makeSimplePlan({
                 commitApplied: (opId) =>
-                  Effect.asVoid(h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`),
+                  h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`.pipe(
+                    Effect.andThen(
+                      h.sql.afterCommit(
+                        Effect.sync(() => {
+                          committed = true;
+                        }),
+                      ),
+                    ),
+                  ),
               }),
             ),
         });
@@ -5087,6 +5105,17 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
           SELECT op_id FROM test_commit_applied
         `;
         assert.deepStrictEqual(committedRows, [{ op_id: resOk.operation.opId }]);
+        assert.deepEqual(notices, [
+          {
+            change: {
+              kind: "operation",
+              environmentId: ENV_ID,
+              projectId: null,
+              logicalRootKeys: [defaultClaim().logicalRootKey],
+            },
+            committed: true,
+          },
+        ]);
 
         // 2. Rollback path (SqlError): rolls back markStepDone, finish, and table write together,
         // then settles live via observation of the published tree to repair-required (R-71).
@@ -5133,6 +5162,7 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
           SELECT op_id FROM test_commit_applied
         `;
         assert.deepStrictEqual(rowsAfterRollback, [{ op_id: resOk.operation.opId }]);
+        assert.lengthOf(notices, 2);
 
         // 3. Rollback path (SkillOperationSettlementError): narrowed settlement refusal rolls back
         // and settles live to repair-required without ever returning admission reasons.
@@ -5248,7 +5278,7 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         assert.isDefined(pendingDown);
         assert.strictEqual(pendingDown?.status, "pending");
         assert.strictEqual(downErr.opId, pendingDown?.opId);
-      }).pipe(Effect.provide(runLayer)),
+      }).pipe(Effect.provide(Layer.merge(runLayer, Executor.layerPlacementChanges))),
   );
 
   it.effect(

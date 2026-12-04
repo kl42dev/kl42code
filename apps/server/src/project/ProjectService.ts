@@ -40,6 +40,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { SkillPlacementChanges } from "../skills/SkillPlacementChanges.ts";
 import * as SkillOperationJournal from "../skills/SkillOperationJournal.ts";
 import * as SkillPlacementStore from "../skills/SkillPlacementStore.ts";
 import { makeIsT3CreatedWorktree } from "../worktreeOwnership.ts";
@@ -222,6 +223,9 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const skillJournal = yield* SkillOperationJournal.SkillOperationJournal;
   const skillPlacements = yield* SkillPlacementStore.SkillPlacementStore;
+  const skillPlacementChanges = Option.getOrUndefined(
+    yield* Effect.serviceOption(SkillPlacementChanges),
+  );
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const isT3CreatedWorktree = yield* makeIsT3CreatedWorktree;
@@ -423,7 +427,10 @@ export const make = Effect.gen(function* () {
     projectId: ProjectId,
   ) {
     yield* requireSkillsRetirementClear(projectId);
-    yield* skillPlacements.retireProjectPlacements(projectId);
+    yield* skillPlacements.retireProjectPlacements(
+      projectId,
+      skillPlacementChanges?.notify({ kind: "project-retired", projectId }),
+    );
     yield* skillJournal.retireProjectOperations(projectId);
   });
 

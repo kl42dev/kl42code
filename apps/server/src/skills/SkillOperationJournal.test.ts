@@ -1073,6 +1073,23 @@ it.effect(
               return { prepared, admission, status, finished: finished! };
             }),
           );
+          const undoSource = records[0]!;
+          const restoreRequest = {
+            ...input("archive-free-restore", "/target/restore"),
+            steps: [{ preimage: "absent", postimage: "restored", undo: null }],
+          };
+          const restoreAdmission = admissionOf([], {
+            projectId,
+            related: { purpose: "undo", opId: undoSource.finished.opId },
+          });
+          const { operation: restored } = yield* journal.reserve(restoreRequest, restoreAdmission);
+          yield* journal.markStepDone(restored.opId, 0);
+          yield* journal.finish(restored.opId, "applied");
+          yield* journal.recordUndo(undoSource.finished.opId, restored.opId);
+          records[0] = {
+            ...undoSource,
+            finished: { ...undoSource.finished, undoneByOpId: restored.opId },
+          };
           const before = yield* fs.readDirectory(root);
           assert.lengthOf(before, 5);
           assert.equal(yield* journal.checkProjectRetirement(projectId), "clear");
@@ -1117,6 +1134,16 @@ it.effect(
               status === "other" || status === "environment",
             );
           }
+          const replayedRestore = yield* journal.reserve(restoreRequest, restoreAdmission);
+          assert.equal(replayedRestore.kind, "existing");
+          assert.deepInclude(replayedRestore.operation, {
+            opId: restored.opId,
+            status: "retired",
+            preimageRef: null,
+            reservedBytes: 0,
+            undoOfOpId: undoSource.finished.opId,
+          });
+          assert.isFalse(yield* fs.exists(path.join(root, restored.opId)));
         }),
       );
     }).pipe(Effect.provide(setup)),

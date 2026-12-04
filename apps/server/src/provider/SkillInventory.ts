@@ -37,9 +37,11 @@ import {
   type ServerProviderSkill,
   type SkillCursor,
   type SkillInventoryInput,
+  type SkillInventoryCopyLineage,
   type SkillInventoryInstanceStatus,
   type SkillInventoryObservation,
   type SkillInventoryPage,
+  type SkillInventoryPlacementSummary,
   type SkillInventoryRow,
   type SkillInventoryTarget,
   type SkillReadFileInput,
@@ -74,6 +76,18 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { isScratchFolderRoot } from "../project/scratchFolderRoot.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  SkillPlacementChanges,
+  type SkillPlacementChange,
+} from "../skills/SkillPlacementChanges.ts";
+import { matchesSerializedSkillIdentity } from "../skills/skillCheckoutWitness.ts";
+import { readCopyLineageHint } from "../skills/skillCopyProvenance.ts";
+import {
+  skillLogicalRootKey,
+  skillPhysicalRootKey,
+  skillProjectCheckoutKey,
+} from "../skills/skillOperationClaims.ts";
+import * as PlacementStore from "../skills/SkillPlacementStore.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import { isWithinExactRoot, isWithinResolvedRoot } from "../workspace/resolvedPaths.ts";
 import {
@@ -113,6 +127,7 @@ const MAX_RETAINED_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const MAX_RETAINED_PATH_BYTES = 4_096;
 const DEFAULT_PAGE_LIMIT = 100;
 const MAX_PAGE_LIMIT = 250;
+const MAX_NON_ROW_PLACEMENTS = 64;
 const MAX_PRIVATE_GENERATIONS_PER_SESSION = 4;
 const MAX_TOTAL_HANDLES = 64;
 
@@ -269,6 +284,16 @@ type VerifiedCheckout = {
     readonly stat: FileStatId;
   };
 };
+type PlacementTarget = {
+  readonly scope: "environment" | "registered" | "worktree";
+  readonly projectId: ProjectId | null;
+  readonly checkoutKey: string;
+  readonly cwd: string;
+  readonly identity: { readonly dev: bigint; readonly ino: bigint };
+};
+type PlacementFields = Required<Pick<SkillInventoryPage, "placements" | "placementsTruncated">>;
+type CopyLineageHint = NonNullable<ReturnType<typeof readCopyLineageHint>>;
+type PlacementObservation = SkillInventoryPlacementSummary["observation"];
 type SnapshotPayload = {
   readonly checkout: SkillInventoryPage["checkout"];
   readonly coverage: SkillInventoryPage["coverage"];
@@ -276,9 +301,15 @@ type SnapshotPayload = {
   readonly instancesTruncated: boolean;
   readonly rows: ReadonlyArray<SkillInventoryRow>;
   readonly rowJsonBytes: ReadonlyArray<number>;
+  readonly spareBytes: number;
   readonly envelopeBaseBytes: number;
   readonly descriptors: ReadonlyMap<SkillRowId, PrivateDescriptor> | null;
   readonly verifiedCheckout: VerifiedCheckout | null;
+  readonly placementInventory?: {
+    readonly target: PlacementTarget;
+    readonly fields: PlacementFields;
+    readonly envelopeBytes: number;
+  };
 };
 type GenerationEntry = {
   readonly generationId: string;
@@ -287,6 +318,7 @@ type GenerationEntry = {
   readonly sessions: Set<AuthSessionId>;
   readonly expiresAt: number;
   readonly payload: SnapshotPayload;
+  readonly subject: InventorySubject | null;
 };
 type SessionHandle = {
   readonly generationId: string;
@@ -295,6 +327,7 @@ type SessionHandle = {
   readonly logicalTargetKey: string;
   readonly checkoutBinding: string;
   readonly grantTier: SkillGrantTier;
+  readonly includePlacements: boolean;
 };
 type RowDraft = {
   readonly copyId: SkillRowId;
@@ -325,12 +358,21 @@ type ProviderListing = {
       };
 };
 type RankedSkill = ActivePromptCatalogListedSkill & { readonly copyId: SkillRowId };
+type InventorySubject = {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId | null;
+  logicalRootKey: string | null;
+};
 type ActiveJob = {
   readonly key: string;
   readonly deferred: Deferred.Deferred<GenerationEntry, SkillInventoryError>;
-  readonly runJob: () => Effect.Effect<SnapshotPayload, SkillInventoryError>;
+  readonly runJob: (
+    subject: InventorySubject,
+  ) => Effect.Effect<SnapshotPayload, SkillInventoryError>;
+  readonly subject: InventorySubject;
   readonly sessions: Set<AuthSessionId>;
   waiters: number;
+  invalidated: boolean;
   state: "queued" | "running" | "done";
 };
 
@@ -353,6 +395,15 @@ const deliveryChannelsForDriver = (d: ProviderDriverKind): ReadonlyArray<SkillDe
 const fsFailureStatus = (tag: string): "missing" | "forbidden" | "unreadable" =>
   tag === "NotFound" ? "missing" : tag === "PermissionDenied" ? "forbidden" : "unreadable";
 const sameIdentity = (a: FileStatId, b: FileStatId) => a.dev === b.dev && a.ino === b.ino;
+function subjectMatchesPlacementChange(subject: InventorySubject, change: SkillPlacementChange) {
+  if (subject.projectId !== change.projectId) return false;
+  return (
+    change.kind === "project-retired" ||
+    (change.environmentId === subject.environmentId &&
+      subject.logicalRootKey !== null &&
+      change.logicalRootKeys.includes(subject.logicalRootKey))
+  );
+}
 const sameFileIdentity = (a: FileStatId, b: FileSystem.File.Info) =>
   b.type === "File" && sameIdentity(a, { dev: b.dev, ino: Option.getOrUndefined(b.ino) });
 const toResolvedRoot = (r: BoundedPathResolution) =>
@@ -509,6 +560,8 @@ function sliceInventoryPage(
   offset: number,
   limit: number,
 ): SkillInventoryPage {
+  const placementInventory = offset === 0 ? payload.placementInventory : undefined;
+  const envelopeBytes = payload.envelopeBaseBytes + (placementInventory?.envelopeBytes ?? 0);
   const maxRows = Math.min(limit, MAX_PAGE_LIMIT, payload.rows.length - offset);
   let count = 0;
   let rowsBytes = 0;
@@ -517,10 +570,7 @@ function sliceInventoryPage(
     const nextOff = offset + i + 1;
     const cursorDelta =
       nextOff < payload.rows.length ? encodeCursor(snapshotId, nextOff).length - 2 : 0;
-    if (
-      payload.envelopeBaseBytes + nextBytes + cursorDelta > SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES &&
-      count > 0
-    )
+    if (envelopeBytes + nextBytes + cursorDelta > SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES && count > 0)
       break;
     rowsBytes = nextBytes;
     count += 1;
@@ -534,6 +584,7 @@ function sliceInventoryPage(
     instancesTruncated: payload.instancesTruncated,
     rows: count <= 0 ? [] : payload.rows.slice(offset, nextOff),
     nextCursor: nextOff < payload.rows.length ? encodeCursor(snapshotId, nextOff) : null,
+    ...placementInventory?.fields,
   };
 }
 
@@ -618,6 +669,12 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const taskFolderStore = yield* TaskFolderStore;
+  const placementStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(PlacementStore.SkillPlacementStore),
+  );
+  const placementChanges = Option.getOrUndefined(
+    yield* Effect.serviceOption(SkillPlacementChanges),
+  );
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
   const instanceRegistry = yield* Effect.serviceOption(ProviderInstanceRegistry);
   const activePrompts = yield* ActivePrompts.ActivePrompts;
@@ -663,6 +720,26 @@ const make = Effect.gen(function* () {
     if (!generations.delete(id)) return;
     for (const [sid, h] of sessionHandles) if (h.generationId === id) sessionHandles.delete(sid);
   };
+  if (placementChanges !== undefined) {
+    yield* placementChanges.subscribe((change) => {
+      for (const [id, generation] of generations) {
+        if (
+          generation.subject !== null &&
+          subjectMatchesPlacementChange(generation.subject, change)
+        ) {
+          deleteGeneration(id);
+        }
+      }
+      for (const job of runningJobs.values()) {
+        if (subjectMatchesPlacementChange(job.subject, change)) job.invalidated = true;
+      }
+      if (change.kind === "project-retired") {
+        for (const job of queuedJobs.values()) {
+          if (job.subject.projectId === change.projectId) job.invalidated = true;
+        }
+      }
+    });
+  }
 
   const evictPayload = (incoming: ReadonlySet<AuthSessionId>) => {
     const payloadCounts = new Map<AuthSessionId, number>(
@@ -739,6 +816,9 @@ const make = Effect.gen(function* () {
     completedAt: number,
     payload: SnapshotPayload,
   ) {
+    if (typeof owner !== "string" && owner.invalidated) {
+      return yield* new SkillInventoryError({ reason: "snapshot-changed" });
+    }
     const canonicalKey = typeof owner === "string" ? null : owner.key;
     const ownerSessionId = typeof owner === "string" ? owner : null;
     const sessions = typeof owner === "string" ? new Set([owner]) : owner.sessions;
@@ -761,6 +841,7 @@ const make = Effect.gen(function* () {
       sessions,
       expiresAt: completedAt + SKILL_INVENTORY_CACHE_TTL_MS,
       payload,
+      subject: typeof owner === "string" ? null : owner.subject,
     };
     if (generations.size >= SKILL_INVENTORY_CACHE_MAX_ENTRIES) evictPayload(sessions);
     generations.set(gen.generationId, gen);
@@ -784,6 +865,7 @@ const make = Effect.gen(function* () {
     sessionId: AuthSessionId,
     target: ResolvedTarget,
     grantTier: SkillGrantTier,
+    includePlacements: boolean,
     generation: GenerationEntry,
     now: number,
   ) {
@@ -819,6 +901,7 @@ const make = Effect.gen(function* () {
       logicalTargetKey: target.logicalKey,
       checkoutBinding: target.checkoutBinding,
       grantTier,
+      includePlacements,
     });
     return snapshotId;
   });
@@ -1456,6 +1539,7 @@ const make = Effect.gen(function* () {
         instancesTruncated: input.held.instancesTruncated,
         rows,
         rowJsonBytes,
+        spareBytes,
         envelopeBaseBytes: jsonByteLength({
           snapshotId: TEMPLATE_SNAPSHOT_ID,
           checkout: input.checkout,
@@ -1630,8 +1714,300 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const observePlacementPath = Effect.fn("SkillInventory.observePlacementPath")(function* (
+    candidate: string,
+  ) {
+    const stat = yield* fileSystem.lstat(candidate).pipe(Effect.result);
+    if (stat._tag === "Failure") {
+      return { kind: stat.failure.reason._tag === "NotFound" ? "missing" : "unverified" } as const;
+    }
+    const ino = Option.getOrUndefined(stat.success.ino);
+    return ino === undefined || ino === 0n
+      ? { kind: "unverified" as const }
+      : {
+          kind: "found" as const,
+          type: stat.success.type,
+          identity: { dev: stat.success.dev, ino },
+        };
+  });
+
+  const verifyPlacementBoundary = Effect.fn("SkillInventory.verifyPlacementBoundary")(function* (
+    target: PlacementTarget,
+  ) {
+    const boundary = yield* observePlacementPath(target.cwd);
+    if (
+      boundary.kind !== "found" ||
+      boundary.type !== "Directory" ||
+      !sameIdentity(boundary.identity, target.identity)
+    ) {
+      return yield* new SkillInventoryError({ reason: "snapshot-changed" });
+    }
+  });
+
+  const observePlacementRoot = Effect.fn("SkillInventory.observePlacementRoot")(function* (
+    target: PlacementTarget,
+  ) {
+    yield* verifyPlacementBoundary(target);
+    const agents = yield* observePlacementPath(path.join(target.cwd, ".agents"));
+    if (agents.kind !== "found") return agents.kind;
+    if (agents.type !== "Directory" || agents.identity.dev !== target.identity.dev)
+      return "conflict" as const;
+    const directory = yield* observePlacementPath(path.join(target.cwd, ".agents", "skills"));
+    if (directory.kind !== "found") return directory.kind;
+    if (directory.type !== "Directory" || directory.identity.dev !== target.identity.dev)
+      return "conflict" as const;
+    return [agents.identity, directory.identity] as const;
+  });
+
+  const observePlacement = Effect.fn("SkillInventory.observePlacement")(function* (input: {
+    readonly target: PlacementTarget;
+    readonly parentIdentities: Effect.Success<ReturnType<typeof observePlacementRoot>>;
+    readonly placement: PlacementStore.SkillPlacementRecord;
+    readonly realization: PlacementStore.SkillRealizationRecord | undefined;
+    readonly stateDirectory: string | null;
+    readonly resolveCached: (candidate: string) => Effect.Effect<BoundedPathResolution>;
+  }): Effect.fn.Return<{
+    readonly observation: PlacementObservation;
+    readonly definition?: {
+      readonly lexical: string;
+      readonly canonical: string;
+      readonly stat: FileStatId;
+    };
+  }> {
+    const { target, parentIdentities, placement, realization, stateDirectory, resolveCached } =
+      input;
+    if (typeof parentIdentities === "string") return { observation: parentIdentities };
+    const entryPath = path.join(target.cwd, placement.rootKind, placement.leaf);
+    if (!pathWithinByteCap(entryPath)) return { observation: "unverified" };
+    const entry = yield* observePlacementPath(entryPath);
+    if (entry.kind !== "found") return { observation: entry.kind };
+    const witness = realization?.checkoutLocator;
+    if (
+      placement.intent === "unlinked" ||
+      realization?.observedState !== "present" ||
+      realization.entryIdentity === null ||
+      witness === undefined ||
+      realization.leaf !== placement.leaf ||
+      realization.leafKey !== placement.leafKey ||
+      realization.ownedRootId !==
+        skillPhysicalRootKey({ boundaryIdentity: target.identity, rootFamily: "neutral" }) ||
+      witness.scope !== target.scope ||
+      witness.projectId !== target.projectId ||
+      witness.checkoutKey !== (target.scope === "environment" ? null : target.checkoutKey) ||
+      witness.boundaryPath !== target.cwd ||
+      !matchesSerializedSkillIdentity(target.identity, witness.boundaryIdentity) ||
+      !parentIdentities.every((identity, index) =>
+        matchesSerializedSkillIdentity(identity, witness.parentIdentities[index]!),
+      ) ||
+      !sameIdentity(entry.identity, realization.entryIdentity)
+    )
+      return { observation: "conflict" };
+
+    let expectedDirectory = entryPath;
+    if (placement.mode === "link") {
+      if (entry.type !== "SymbolicLink" || realization.literalTarget === null)
+        return { observation: "conflict" };
+      const literal = yield* fileSystem.readLink(entryPath).pipe(Effect.result);
+      if (literal._tag === "Failure") return { observation: "unverified" };
+      if (literal.success !== realization.literalTarget) return { observation: "conflict" };
+      if (stateDirectory === null) return { observation: "unverified" };
+      expectedDirectory = path.join(
+        stateDirectory,
+        "library",
+        "materialized",
+        "v1",
+        placement.packageId,
+        realization.revisionId.slice("sha256:".length),
+        placement.componentId,
+      );
+      if (literal.success !== expectedDirectory) return { observation: "conflict" };
+    } else if (entry.type !== "Directory" || realization.treeFingerprint === null) {
+      return { observation: "conflict" };
+    }
+
+    const lexical = path.join(entryPath, "SKILL.md");
+    const canonical = path.join(expectedDirectory, "SKILL.md");
+    const definition = yield* resolveCached(lexical);
+    if (definition.status === "not-found") {
+      return {
+        observation:
+          placement.mode === "link" && definition.canonicalLocation === canonical
+            ? "missing"
+            : "conflict",
+      };
+    }
+    if (definition.status !== "found")
+      return { observation: definition.status === "wrong-type" ? "conflict" : "unverified" };
+    const ino = Option.getOrUndefined(definition.info.ino);
+    if (ino === undefined || ino === 0n) return { observation: "unverified" };
+    if (
+      definition.canonicalPath !== canonical ||
+      definition.info.type !== "File" ||
+      definition.traversedLeafSymlink
+    ) {
+      return { observation: "conflict" };
+    }
+    const currentDefinition = yield* observePlacementPath(canonical);
+    if (currentDefinition.kind !== "found") {
+      return {
+        observation:
+          currentDefinition.kind === "missing" && placement.mode === "copy"
+            ? "conflict"
+            : currentDefinition.kind,
+      };
+    }
+    if (
+      currentDefinition.type !== "File" ||
+      !sameIdentity(currentDefinition.identity, { dev: definition.info.dev, ino })
+    ) {
+      return { observation: "conflict" };
+    }
+    return {
+      observation: placement.mode === "link" ? "present" : "unverified",
+      definition: { lexical, canonical, stat: { dev: definition.info.dev, ino } },
+    };
+  });
+
+  const withPlacements = Effect.fn("SkillInventory.withPlacements")(function* (input: {
+    readonly payload: SnapshotPayload;
+    readonly target: PlacementTarget;
+    readonly lineageHints: ReadonlyMap<SkillRowId, CopyLineageHint>;
+    readonly stateDirectory: string | null;
+    readonly resolveCached: (candidate: string) => Effect.Effect<BoundedPathResolution>;
+  }) {
+    const { payload, target } = input;
+    const envelopeBytes = jsonByteLength({ placements: [], placementsTruncated: false }) - 1;
+    if (payload.descriptors === null || payload.spareBytes < envelopeBytes) return payload;
+    if (placementStore === undefined) return yield* new SkillInventoryError({ reason: "io-error" });
+    const { entries, truncated } = yield* placementStore
+      .listPlacementsForCheckout(target)
+      .pipe(Effect.mapError(() => new SkillInventoryError({ reason: "io-error" })));
+    const parents = yield* observePlacementRoot(target);
+    const substantiatedRows = new Map<
+      SkillRowId,
+      {
+        readonly placement: SkillInventoryPlacementSummary;
+        readonly copyLineage?: SkillInventoryCopyLineage;
+      }
+    >();
+    const withoutRow: SkillInventoryPlacementSummary[] = [];
+    for (const { placement, realizations } of entries) {
+      const realization = realizations[0];
+      const observed = yield* observePlacement({
+        ...input,
+        parentIdentities: parents,
+        placement,
+        realization,
+      });
+      let copyId =
+        observed.definition === undefined
+          ? undefined
+          : hashId("t3-skill-copy:canonical:v1", observed.definition.canonical);
+      const descriptor = copyId === undefined ? undefined : payload.descriptors.get(copyId);
+      if (
+        observed.definition === undefined ||
+        descriptor === undefined ||
+        !sameIdentity(observed.definition.stat, descriptor.stat) ||
+        !descriptor.aliases.some((alias) => alias.lexicalPath === observed.definition?.lexical)
+      ) {
+        copyId = undefined;
+      }
+      const hint = copyId === undefined ? undefined : input.lineageHints.get(copyId);
+      const installedCopy = placement.mode === "copy" && observed.definition !== undefined;
+      const changed =
+        installedCopy &&
+        hint !== undefined &&
+        (hint.packageId !== placement.packageId ||
+          hint.componentId !== placement.componentId ||
+          hint.revisionId !== realization?.revisionId);
+      const summary: SkillInventoryPlacementSummary = {
+        placementId: placement.placementId,
+        mode: placement.mode,
+        intent: placement.intent,
+        observation: changed ? "conflict" : observed.observation,
+        desiredRevisionId: placement.revisionId,
+        realizedRevisionId:
+          observed.definition === undefined ? null : (realization?.revisionId ?? null),
+      };
+      if (copyId === undefined || substantiatedRows.has(copyId)) {
+        withoutRow.push(summary);
+        continue;
+      }
+      substantiatedRows.set(copyId, {
+        placement: summary,
+        ...(installedCopy && realization !== undefined
+          ? {
+              copyLineage: {
+                packageId: placement.packageId,
+                revisionId: realization.revisionId,
+                componentId: placement.componentId,
+                status: changed ? "changed" : "hint",
+              },
+            }
+          : {}),
+      });
+    }
+
+    const currentParents = yield* observePlacementRoot(target);
+    if (
+      typeof parents === "string" || typeof currentParents === "string"
+        ? parents !== currentParents
+        : parents.some((identity, index) => !sameIdentity(identity, currentParents[index]!))
+    ) {
+      return yield* new SkillInventoryError({ reason: "snapshot-changed" });
+    }
+    let spareBytes = payload.spareBytes - envelopeBytes;
+    let placementsTruncated = truncated;
+    const rowJsonBytes = [...payload.rowJsonBytes];
+    const rows = payload.rows.map((row, index) => {
+      const owned = substantiatedRows.get(row.copyId);
+      const hint = typeof parents === "string" ? undefined : input.lineageHints.get(row.copyId);
+      const copyLineage =
+        owned?.copyLineage ??
+        (owned === undefined && hint !== undefined
+          ? { ...hint, status: "hint" as const }
+          : undefined);
+      if (owned === undefined && copyLineage === undefined) return row;
+      const augmented = {
+        ...row,
+        ...(owned === undefined ? {} : { placement: owned.placement }),
+        ...(copyLineage === undefined ? {} : { copyLineage }),
+      };
+      const size = jsonByteLength(augmented);
+      const addedBytes = size - rowJsonBytes[index]!;
+      if (addedBytes > spareBytes) {
+        placementsTruncated = true;
+        if (owned !== undefined) withoutRow.push(owned.placement);
+        return row;
+      }
+      rowJsonBytes[index] = size;
+      spareBytes -= addedBytes;
+      return augmented;
+    });
+    const placements: SkillInventoryPlacementSummary[] = [];
+    for (const placement of withoutRow) {
+      const bytes = jsonByteLength(placement) + (placements.length === 0 ? 0 : 1);
+      if (placements.length >= MAX_NON_ROW_PLACEMENTS || bytes > spareBytes) {
+        placementsTruncated = true;
+        break;
+      }
+      placements.push(placement);
+      spareBytes -= bytes;
+    }
+    const fields = { placements, placementsTruncated };
+    return {
+      ...payload,
+      rows,
+      rowJsonBytes,
+      spareBytes,
+      placementInventory: { target, fields, envelopeBytes: jsonByteLength(fields) - 1 },
+    } satisfies SnapshotPayload;
+  });
+
   const runEnrichedScanJob = Effect.fn("SkillInventory.runEnrichedScanJob")(function* (
     target: ResolvedTarget,
+    includePlacements: boolean,
+    subject: InventorySubject,
   ): Effect.fn.Return<SnapshotPayload, SkillInventoryError> {
     const now = yield* Clock.currentTimeMillis;
     let verifiedCheckout: VerifiedCheckout | null = null;
@@ -1641,12 +2017,28 @@ const make = Effect.gen(function* () {
     if (target.kind === "checkout") {
       verifiedCheckout = yield* resolveVerifiedCheckout(target);
       const { resolved, cwd } = verifiedCheckout;
+      if (resolved.kind !== "worktree-missing") {
+        subject.logicalRootKey = skillLogicalRootKey({
+          scope: resolved.kind,
+          projectId: target.projectId,
+          checkoutKey: skillProjectCheckoutKey(resolved.kind, cwd),
+          rootFamily: "neutral",
+        });
+      }
       checkoutKind = resolved.kind;
       displayCwd = cwd;
       heldLexicalCwd =
         resolved.kind === "worktree-missing"
           ? target.workspaceRoot
           : (target.worktreePath ?? target.workspaceRoot);
+    }
+    if (target.target.kind === "environment") {
+      subject.logicalRootKey = skillLogicalRootKey({
+        scope: "environment",
+        projectId: null,
+        checkoutKey: null,
+        rootFamily: "neutral",
+      });
     }
 
     const pathCache = new Map<
@@ -1678,6 +2070,7 @@ const make = Effect.gen(function* () {
     let initialTruncated = protectedRes.truncated;
 
     const home = Option.getOrUndefined(homeDirectory);
+    let placementTarget: PlacementTarget | undefined;
     const supplementalSpecs: Array<{
       readonly directory: string;
       readonly boundary: string;
@@ -1691,11 +2084,57 @@ const make = Effect.gen(function* () {
       });
     if (home !== undefined) {
       const resolvedHome = yield* resolveCached(home);
-      if (resolvedHome.status === "found" && resolvedHome.info.type === "Directory")
+      if (resolvedHome.status === "found" && resolvedHome.info.type === "Directory") {
         pushSpec(resolvedHome.canonicalPath, "neutral");
+        const ino = Option.getOrUndefined(resolvedHome.info.ino);
+        if (
+          includePlacements &&
+          target.target.kind === "environment" &&
+          !resolvedHome.traversedLeafSymlink &&
+          ino !== undefined &&
+          ino !== 0n &&
+          pathWithinByteCap(resolvedHome.canonicalPath) &&
+          !isServerInternal(resolvedHome.canonicalPath)
+        ) {
+          placementTarget = {
+            scope: "environment",
+            projectId: null,
+            checkoutKey: "environment",
+            cwd: resolvedHome.canonicalPath,
+            identity: { dev: resolvedHome.info.dev, ino },
+          };
+        }
+      }
     }
     if (target.kind === "checkout" && displayCwd !== null && verifiedCheckout !== null) {
       pushSpec(displayCwd, "workspace");
+      const { resolved, identity, registration } = verifiedCheckout;
+      if (
+        includePlacements &&
+        registration !== undefined &&
+        resolved.kind !== "worktree-missing" &&
+        identity.ino !== undefined &&
+        identity.ino !== 0n &&
+        pathWithinByteCap(displayCwd) &&
+        !isServerInternal(displayCwd)
+      ) {
+        const worktree =
+          target.worktreePath === null ? null : yield* resolveCached(target.worktreePath);
+        if (
+          worktree === null ||
+          (worktree.status === "found" &&
+            !worktree.traversedLeafSymlink &&
+            worktree.canonicalPath === displayCwd)
+        ) {
+          placementTarget = {
+            scope: resolved.kind,
+            projectId: target.projectId,
+            checkoutKey: skillProjectCheckoutKey(resolved.kind, displayCwd),
+            cwd: displayCwd,
+            identity: { dev: identity.dev, ino: identity.ino },
+          };
+        }
+      }
       if (target.trackedFolders.length > 0) {
         const tracked = yield* resolveTrackedFolders({
           projectId: target.projectId,
@@ -1710,6 +2149,11 @@ const make = Effect.gen(function* () {
       }
     }
     if (supplementalSpecs.length > MAX_ROOTS) initialTruncated = true;
+    const placementRoot =
+      placementTarget === undefined
+        ? undefined
+        : path.join(placementTarget.cwd, ".agents", "skills");
+    const lineageHints = new Map<SkillRowId, CopyLineageHint>();
 
     const editCwdCache = new Map<string, string | null | undefined>();
     const editCwdForListing = Effect.fnUntraced(function* (
@@ -1921,10 +2365,15 @@ const make = Effect.gen(function* () {
               approvedBoundaryPath: spec.boundary,
             };
             const existing = drafts.get(copyId);
+            const readLineage =
+              spec.directory === placementRoot &&
+              cur.depth === 1 &&
+              entryLexical === canonicalFile &&
+              name === "SKILL.md";
             if (existing !== undefined) {
               existing.provenance = strongerProvenance(existing.provenance, fileProvenance);
               addAlias(existing, alias);
-              continue;
+              if (!readLineage) continue;
             }
 
             const fileStat: FileStatId = {
@@ -1944,17 +2393,28 @@ const make = Effect.gen(function* () {
               aggregateBytesRead += prefix.readLength;
               if (prefix.truncatedByBudget) suppTruncated = true;
               if (prefix.bytes !== null) {
-                const fm = parseSkillFrontmatter(
-                  new TextDecoder("utf-8", { ignoreBOM: true }).decode(prefix.bytes, {
-                    stream: true,
-                  }),
-                );
-                if (fm.kind === "parsed") {
-                  fallbackName = truncateLabel(fm.name ?? "") ?? fallbackName;
-                  description = truncateLabel(fm.description ?? "");
+                if (readLineage) {
+                  const hint = readCopyLineageHint(
+                    prefix.bytes,
+                    prefix.readLength < Math.min(MAX_PREFIX_BYTES, remainingBytes) &&
+                      BigInt(prefix.readLength) === BigInt(entry.info.size),
+                  );
+                  if (hint !== null) lineageHints.set(copyId, hint);
+                }
+                if (existing === undefined) {
+                  const fm = parseSkillFrontmatter(
+                    new TextDecoder("utf-8", { ignoreBOM: true }).decode(prefix.bytes, {
+                      stream: true,
+                    }),
+                  );
+                  if (fm.kind === "parsed") {
+                    fallbackName = truncateLabel(fm.name ?? "") ?? fallbackName;
+                    description = truncateLabel(fm.description ?? "");
+                  }
                 }
               }
             }
+            if (existing !== undefined) continue;
             const draft: RowDraft = {
               copyId,
               identityMode: "canonical",
@@ -1979,7 +2439,7 @@ const make = Effect.gen(function* () {
       return suppTruncated;
     });
 
-    return yield* buildInventoryPayload({
+    const payload = yield* buildInventoryPayload({
       mode: "canonical",
       checkout: checkoutKind,
       grantTier: "enriched",
@@ -1991,14 +2451,40 @@ const make = Effect.gen(function* () {
       enrichSkill,
       scanSupplementalInto,
     });
+    if (placementTarget === undefined || payload.coverage !== "held") return payload;
+    const augmented = yield* withPlacements({
+      payload,
+      target: placementTarget,
+      lineageHints,
+      stateDirectory,
+      resolveCached,
+    });
+    if (
+      target.kind === "checkout" &&
+      (yield* resolveProjectionTarget(target.target)).checkoutBinding !== target.checkoutBinding
+    ) {
+      return yield* new SkillInventoryError({ reason: "snapshot-changed" });
+    }
+    return augmented;
   });
 
   const executeJob = (job: ActiveJob): Effect.Effect<void> =>
-    job.runJob().pipe(
+    Effect.suspend(() =>
+      job.invalidated
+        ? Effect.fail(new SkillInventoryError({ reason: "snapshot-changed" }))
+        : job.runJob(job.subject),
+    ).pipe(
       Effect.flatMap((payload) =>
         Clock.currentTimeMillis.pipe(Effect.flatMap((at) => storeGeneration(job, at, payload))),
       ),
       Effect.exit,
+      // A caller can refresh again as soon as the deferred wakes it.
+      Effect.ensuring(
+        Effect.sync(() => {
+          job.state = "done";
+          runningJobs.delete(job.key);
+        }),
+      ),
       Effect.flatMap((exit) =>
         Exit.isSuccess(exit)
           ? Deferred.succeed(job.deferred, exit.value)
@@ -2010,13 +2496,7 @@ const make = Effect.gen(function* () {
               ),
             ),
       ),
-      Effect.ensuring(
-        Effect.suspend(() => {
-          job.state = "done";
-          runningJobs.delete(job.key);
-          return pumpQueue();
-        }),
-      ),
+      Effect.ensuring(Effect.suspend(() => pumpQueue())),
     );
 
   // Caller must insert `job` into `runningJobs` synchronously before yielding here.
@@ -2051,7 +2531,8 @@ const make = Effect.gen(function* () {
   const awaitEnrichedJob = Effect.fn("SkillInventory.awaitEnrichedJob")(function* (
     key: string,
     sessionId: AuthSessionId,
-    runJob: () => Effect.Effect<SnapshotPayload, SkillInventoryError>,
+    subject: InventorySubject,
+    runJob: ActiveJob["runJob"],
   ): Effect.fn.Return<Option.Option<GenerationEntry>, SkillInventoryError> {
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -2069,8 +2550,10 @@ const make = Effect.gen(function* () {
             key,
             deferred: Deferred.makeUnsafe(),
             runJob,
+            subject,
             sessions: new Set([sessionId]),
             waiters: 1,
+            invalidated: false,
             state: canRun ? "running" : "queued",
           };
           if (canRun) {
@@ -2156,6 +2639,7 @@ const make = Effect.gen(function* () {
     const grantTier: SkillGrantTier = context.scopes.includes(AuthFilesystemReadScope)
       ? "enriched"
       : "narrow";
+    const includePlacements = grantTier === "enriched" && input.includePlacements === true;
     const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
     const decodedCursor = input.cursor === undefined ? null : decodeCursor(input.cursor);
     if (
@@ -2185,6 +2669,8 @@ const make = Effect.gen(function* () {
         return yield* new SkillInventoryError({ reason: "snapshot-changed" });
       if (decodedCursor.offset > generation.payload.rows.length)
         return yield* new SkillInventoryError({ reason: "cursor-invalid" });
+      if (handle.includePlacements !== includePlacements)
+        return yield* new SkillInventoryError({ reason: "cursor-invalid" });
       if (
         grantTier === "enriched" &&
         generation.payload.descriptors !== null &&
@@ -2193,6 +2679,10 @@ const make = Effect.gen(function* () {
         yield* previewSemaphore.withPermits(1)(
           verifyLiveCheckoutForSnapshot(resolvedTarget, generation.payload.verifiedCheckout),
         );
+      }
+      const placementTarget = generation.payload.placementInventory?.target;
+      if (placementTarget?.scope === "environment") {
+        yield* previewSemaphore.withPermits(1)(verifyPlacementBoundary(placementTarget));
       }
       return sliceInventoryPage(
         decodedCursor.snapshotId,
@@ -2208,6 +2698,7 @@ const make = Effect.gen(function* () {
         context.sessionId,
         resolvedTarget,
         grantTier,
+        includePlacements,
         generation,
         at,
       );
@@ -2238,13 +2729,30 @@ const make = Effect.gen(function* () {
 
     if (grantTier === "narrow") return yield* respondLexical(false, now);
 
-    const jobKey = `${environmentId}\0${resolvedTarget.logicalKey}\0${resolvedTarget.checkoutBinding}\0${grantTier}`;
+    const jobKey = `${environmentId}\0${resolvedTarget.logicalKey}\0${resolvedTarget.checkoutBinding}\0${grantTier}${includePlacements ? "\0placements" : ""}`;
     if (input.refresh !== true) {
       const cached = getCanonicalGeneration(jobKey, now);
-      if (cached !== undefined) return yield* respond(cached, now);
+      if (cached !== undefined) {
+        const placementTarget = cached.payload.placementInventory?.target;
+        if (placementTarget !== undefined) {
+          yield* previewSemaphore.withPermits(1)(
+            placementTarget.scope === "environment"
+              ? verifyPlacementBoundary(placementTarget)
+              : verifyLiveCheckoutForSnapshot(resolvedTarget, cached.payload.verifiedCheckout),
+          );
+        }
+        return yield* respond(cached, now);
+      }
     }
-    const awaited = yield* awaitEnrichedJob(jobKey, context.sessionId, () =>
-      runEnrichedScanJob(resolvedTarget),
+    const awaited = yield* awaitEnrichedJob(
+      jobKey,
+      context.sessionId,
+      {
+        environmentId,
+        projectId: resolvedTarget.kind === "checkout" ? resolvedTarget.projectId : null,
+        logicalRootKey: null,
+      },
+      (subject) => runEnrichedScanJob(resolvedTarget, includePlacements, subject),
     );
     if (Option.isSome(awaited))
       return yield* respond(awaited.value, yield* Clock.currentTimeMillis);

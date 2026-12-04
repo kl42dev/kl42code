@@ -7,6 +7,7 @@ import type {
 
 import {
   prepareCopyProvenance,
+  readCopyLineageHint,
   verifyCopyProvenance,
   type CopyProvenanceFileInput,
 } from "./skillCopyProvenance.ts";
@@ -102,6 +103,16 @@ describe("skillCopyProvenance", () => {
     const echoText = Buffer.from(withEchoBody.skillMdBytes).toString("utf8");
     assert.include(echoText, 't3_space_hint: "team:alpha"');
     assert.isTrue(echoText.endsWith(bodyWithRealDigest));
+    const frontmatter = withEchoBody.skillMdBytes.subarray(
+      0,
+      withEchoBody.skillMdBytes.byteLength - Buffer.byteLength(bodyWithRealDigest),
+    );
+    assert.deepEqual(readCopyLineageHint(frontmatter, false), {
+      packageId,
+      revisionId,
+      componentId,
+    });
+    assert.isNull(readCopyLineageHint(frontmatter.subarray(0, -1), false));
 
     const verified = verifyCopyProvenance([
       { path: "SKILL.md", bytes: withEchoBody.skillMdBytes, executable: false },

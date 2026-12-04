@@ -457,6 +457,7 @@ const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.l
 
 const layerLowerSkillsCore = Layer.mergeAll(
   RuntimeLayer.layerSkillRetirementStores,
+  SkillOperationExecutor.layerPlacementChanges,
   SkillOperationReviews.layer,
   SkillMutationWorker.layer,
   SkillMutationTarget.layer,

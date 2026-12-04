@@ -31,6 +31,7 @@ import { skillLeafKey } from "./skillOperationClaims.ts";
 const OWNED_ROOT_ID_BYTES_LIMIT = 1024;
 const CHECKOUT_KEY_BYTES_LIMIT = 1024;
 const LIST_LIMIT = 4096;
+const INVENTORY_LIST_LIMIT = 1024;
 
 export { SkillPlacementId };
 
@@ -416,6 +417,7 @@ export interface SkillPlacementStoreShape {
   ) => Effect.Effect<void, SkillPlacementStoreError | SqlError.SqlError>;
   readonly retireProjectPlacements: (
     projectId: ProjectId,
+    afterCommit?: Effect.Effect<void>,
   ) => Effect.Effect<void, SkillPlacementStoreError | SqlError.SqlError>;
   readonly findPlacementById: (
     placementId: SkillPlacementId,
@@ -437,6 +439,16 @@ export interface SkillPlacementStoreShape {
   >;
   readonly listEnvironmentPlacements: () => Effect.Effect<
     ReadonlyArray<SkillPlacementWithRealizations>,
+    SkillPlacementStoreError | SqlError.SqlError
+  >;
+  readonly listPlacementsForCheckout: (input: {
+    readonly projectId: ProjectId | null;
+    readonly checkoutKey: string;
+  }) => Effect.Effect<
+    {
+      readonly entries: ReadonlyArray<SkillPlacementWithRealizations>;
+      readonly truncated: boolean;
+    },
     SkillPlacementStoreError | SqlError.SqlError
   >;
 }
@@ -880,16 +892,18 @@ const make = Effect.gen(function* () {
   });
 
   const retireProjectPlacements = Effect.fn("SkillPlacementStore.retireProjectPlacements")(
-    function* (projectId: ProjectId) {
+    function* (projectId: ProjectId, afterCommit?: Effect.Effect<void>) {
       if (Option.isNone(yield* Effect.serviceOption(sql.transactionService))) {
         return yield* storeError("invalid-input", "Project retirement requires a transaction.");
       }
       yield* sql`DELETE FROM skill_placements WHERE project_id = ${projectId}`;
+      if (afterCommit !== undefined) yield* sql.afterCommit(afterCommit);
     },
   );
 
   const hydratePlacements = Effect.fn("SkillPlacementStore.hydratePlacements")(function* (
     placementRows: ReadonlyArray<PlacementRow>,
+    checkoutKey?: string,
   ): Effect.fn.Return<
     ReadonlyArray<SkillPlacementWithRealizations>,
     SkillPlacementStoreError | SqlError.SqlError
@@ -902,6 +916,7 @@ const make = Effect.gen(function* () {
       SELECT ${realizationColumns}
       FROM skill_realizations
       WHERE ${sql.in("placement_id", placementIds)}
+        ${checkoutKey === undefined ? sql`` : sql`AND checkout_key = ${checkoutKey}`}
       ORDER BY placement_id, checkout_key, alias_kind
     `;
 
@@ -966,6 +981,29 @@ const make = Effect.gen(function* () {
       );
     });
 
+  const listPlacementsForCheckout: SkillPlacementStoreShape["listPlacementsForCheckout"] =
+    Effect.fn("SkillPlacementStore.listPlacementsForCheckout")(
+      function* ({ projectId, checkoutKey }) {
+        if (!validCheckoutKey(checkoutKey) || (projectId !== null && !isProjectId(projectId))) {
+          return yield* storeError("invalid-input", "Invalid placement checkout.");
+        }
+        const scope =
+          projectId === null
+            ? sql`project_id IS NULL`
+            : sql`project_id = ${projectId} AND (checkout_key = ${checkoutKey} OR checkout_key IS NULL)`;
+        const rows = yield* sql<PlacementRow>`
+          SELECT ${placementColumns} FROM skill_placements WHERE ${scope}
+          ORDER BY placement_id LIMIT ${INVENTORY_LIST_LIMIT + 1}
+        `;
+        return {
+          entries: yield* hydratePlacements(rows.slice(0, INVENTORY_LIST_LIMIT), checkoutKey),
+          truncated: rows.length > INVENTORY_LIST_LIMIT,
+        };
+      },
+      sql.withTransaction,
+      NodeSqlite.readOnly,
+    );
+
   return {
     checkFreshCopySlotVacant,
     validateCopyPlacementDraft,
@@ -979,6 +1017,7 @@ const make = Effect.gen(function* () {
     findPlacementByLastOperationId,
     listPlacementsByProject,
     listEnvironmentPlacements,
+    listPlacementsForCheckout,
   } satisfies SkillPlacementStoreShape;
 });
 

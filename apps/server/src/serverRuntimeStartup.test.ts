@@ -102,6 +102,7 @@ import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as PackageLibrary from "./library/PackageLibrary.ts";
+import { SkillPlacementChanges } from "./skills/SkillPlacementChanges.ts";
 import * as SkillPlacementStore from "./skills/SkillPlacementStore.ts";
 import * as SkillPlacements from "./skills/SkillPlacements.ts";
 import * as SkillSetup from "./skills/skillSetup.ts";
@@ -117,6 +118,7 @@ import { serializeSkillIdentity } from "./skills/skillCheckoutWitness.ts";
 import {
   buildSkillRootClaims,
   skillLeafKey,
+  skillLogicalRootKey,
   skillPhysicalRootKey,
 } from "./skills/skillOperationClaims.ts";
 import * as WorkerMain from "./skills/skillMutationWorkerMain.ts";
@@ -632,11 +634,13 @@ it.effect(
         const inventory = yield* SkillInventory.SkillInventory;
         const source = yield* SkillMutationSource.SkillMutationSource;
         const placements = yield* SkillPlacements.SkillPlacements;
+        const changes = yield* SkillPlacementChanges;
         const libraryManagement = yield* LibraryManagement.LibraryManagement;
         const page = yield* inventory.listInventory(
-          { target: { kind: "environment" }, refresh: true },
+          { target: { kind: "environment" }, includePlacements: true, refresh: true },
           session,
         );
+        assert.deepEqual(page.placements, []);
         const row = page.rows.find((candidate) => candidate.name === "example");
         assert.isDefined(row);
         const proved = yield* source.proveSource(
@@ -646,6 +650,25 @@ it.effect(
         );
         assert.strictEqual(proved.leaf, "example");
         assert.strictEqual(proved.entry.kind, "present");
+        yield* changes.notify({
+          kind: "operation",
+          environmentId: EnvironmentId.make("skills-layer-env"),
+          projectId: null,
+          logicalRootKeys: [
+            skillLogicalRootKey({
+              scope: "environment",
+              projectId: null,
+              checkoutKey: null,
+              rootFamily: "neutral",
+            }),
+          ],
+        });
+        const expired = yield* SkillInventory.readSkillMutationBinding(session, {
+          snapshotId: page.snapshotId,
+          copyId: row.copyId,
+          aliasId: row.aliases[0]!.aliasId,
+        }).pipe(Effect.flip);
+        assert.equal(expired.reason, "snapshot-expired");
 
         // Both production LibraryManagement and SkillPlacements share the single PackageLibrary instance.
         assert.deepStrictEqual(yield* libraryManagement.list(), []);
