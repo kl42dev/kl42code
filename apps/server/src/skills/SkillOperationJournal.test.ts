@@ -2462,7 +2462,10 @@ it.effect(
           assert.strictEqual(Number(rootStat.mode & 0o777n), 0o700);
           assert.strictEqual(slot.locator.directory.identity.dev, rootStat.dev);
           assert.strictEqual(slot.locator.directory.identity.ino, rootStat.ino);
-          if (slot.locator.directory.identity.birthtimeNs !== undefined) {
+          if (
+            rootStat.birthtimeNs !== 0n ||
+            slot.locator.directory.identity.birthtimeNs !== undefined
+          ) {
             assert.strictEqual(slot.locator.directory.identity.birthtimeNs, rootStat.birthtimeNs);
           }
           assert.isTrue(Object.isFrozen(slot));

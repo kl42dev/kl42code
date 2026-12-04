@@ -548,12 +548,15 @@ describe("SkillMutationWorker", () => {
           });
           assert.deepStrictEqual(slotsAfterQuarantine, [{ kind: "quarantine", operationId: OP_3 }]);
 
-          if (quarantined.identity.birthtimeNs !== undefined) {
+          const quarantinePath = fxWorker.path.join(fxWorker.root, `.t3-skill-quarantine-${OP_3}`);
+          const { birthtimeNs } = NodeFS.lstatSync(quarantinePath, { bigint: true });
+          if (birthtimeNs !== 0n || quarantined.identity.birthtimeNs !== undefined) {
+            assert.strictEqual(quarantined.identity.birthtimeNs, birthtimeNs);
             const wrongBirth = yield* Effect.flip(
               worker.restore(fxWorker.proof("second-copy"), ABSENT, OP_3, {
                 identity: {
                   ...quarantined.identity,
-                  birthtimeNs: quarantined.identity.birthtimeNs + 1n,
+                  birthtimeNs: birthtimeNs + 1n,
                 },
                 digest: quarantined.digest,
               }),

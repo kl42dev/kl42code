@@ -76,7 +76,10 @@ const directoryIdentity = Effect.fn("skillOperationRepair.test.directoryIdentity
   using lib = openSkillTreeNative(yield* HostProcess.Platform, yield* HostProcess.Architecture);
   const fd = lib.native.openRoot(path);
   try {
-    return pickSkillTreeIdentity(lib.native.stat(fd));
+    const identity = pickSkillTreeIdentity(lib.native.stat(fd));
+    const { birthtimeNs } = NodeFS.lstatSync(path, { bigint: true });
+    if (birthtimeNs !== 0n) assert.strictEqual(identity.birthtimeNs, birthtimeNs);
+    return identity;
   } finally {
     lib.native.close(fd);
   }
