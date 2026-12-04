@@ -154,6 +154,10 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
             VcsProcess.VcsProcess.of({
               run: (input) =>
                 Effect.sync(() => inspectGit(input)).pipe(Effect.andThen(vcs.run(input))),
+              runGit: (input) =>
+                Effect.sync(() => inspectGit({ ...input, command: "git" })).pipe(
+                  Effect.andThen(vcs.runGit(input)),
+                ),
             }),
           ),
         ).pipe(Layer.provide(VcsProcess.layer)),

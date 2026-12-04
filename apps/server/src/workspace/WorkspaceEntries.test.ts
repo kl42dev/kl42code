@@ -63,9 +63,9 @@ function writeTextFile(
 const git = (cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
   Effect.gen(function* () {
     const process = yield* VcsProcess.VcsProcess;
-    const result = yield* process.run({
+    const result = yield* process.runGit({
       operation: "WorkspaceEntries.test.git",
-      command: "git",
+      executionClass: "automatic",
       cwd,
       args,
       ...(env ? { env } : {}),

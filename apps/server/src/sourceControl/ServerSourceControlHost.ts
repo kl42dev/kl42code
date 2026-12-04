@@ -38,6 +38,19 @@ export const layer = Layer.effect(
       process: { run: process.run },
       git: {
         execute: git.execute,
+        executeExplicit: git.executeExplicit,
+        runAutomaticProcess: (input) =>
+          process.runGit({
+            ...input,
+            executionClass: "automatic",
+            checkout: input.cwd,
+          }),
+        runExplicitProcess: (input) =>
+          process.runGit({
+            ...input,
+            executionClass: "explicit",
+            checkout: input.cwd,
+          }),
         resolveCommit: git.resolveCommit,
         remotes: (cwd) =>
           vcsRegistry.resolve({ cwd }).pipe(Effect.map((handle) => handle.driver.listRemotes(cwd))),
@@ -47,9 +60,11 @@ export const layer = Layer.effect(
         listLocalBranchNames: git.listLocalBranchNames,
         fetchRemoteBranch: git.fetchRemoteBranch,
         fetchRemoteTrackingBranch: git.fetchRemoteTrackingBranch,
+        fetchRemoteTrackingBranchExplicit: git.fetchRemoteTrackingBranchExplicit,
         setBranchUpstream: git.setBranchUpstream,
         createBranch: git.createBranch,
         writeConfigValue: git.writeConfigValue,
+        writeConfigValueExplicit: git.writeConfigValueExplicit,
         switchRef: git.switchRef,
       },
     });

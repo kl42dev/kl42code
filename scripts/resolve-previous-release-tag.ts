@@ -243,6 +243,7 @@ export const listGitTags = Effect.fn("listGitTags")(function* (cwd = process.cwd
     argumentCount: args.length,
     cwd,
   } as const;
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Release tag lookup script outside T3 runtime.
   const child = yield* spawner.spawn(ChildProcess.make("git", args, { cwd })).pipe(
     Effect.mapError(
       (cause) =>

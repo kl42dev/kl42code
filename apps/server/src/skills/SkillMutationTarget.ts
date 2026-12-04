@@ -58,6 +58,7 @@ import {
   type SkillTreeNative,
 } from "./skillTreeNative.ts";
 import { holdDescriptor } from "./skillTreeObservation.ts";
+import { sameIdentity } from "./skillIdentity.ts";
 import { skillLeafKey } from "./skillOperationClaims.ts";
 
 export class SkillMutationTargetError extends Schema.TaggedError<
@@ -414,7 +415,6 @@ const digest = (value: unknown) =>
       ),
     )
     .digest("hex");
-const sameIdentity = (a: Identity, b: StatIdentity) => a.dev === b.dev && a.ino === b.ino;
 
 const sameTarget = <T extends Pick<ProvedTarget, "targetIdentity" | "observedAt">>(
   preview: T,

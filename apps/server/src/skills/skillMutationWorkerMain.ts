@@ -29,6 +29,7 @@ import {
   type ProvedTarget,
 } from "./SkillMutationTarget.ts";
 import { SkillCheckoutRequestedDestinationSchema } from "./skillCheckoutWitness.ts";
+import { SkillTreeIdentity, pickSkillTreeIdentity, sameIdentity } from "./skillIdentity.ts";
 import * as Tree from "./SkillMutationTree.ts";
 import {
   decodeSkillTreeArchive,
@@ -47,7 +48,6 @@ import {
 } from "./skillTreeNative.ts";
 import {
   holdDescriptor,
-  sameIdentity,
   SkillTreeObservationError,
   SkillTreeObservationLimitKindSchema,
   summarizeSkillTreeImage,
@@ -79,7 +79,7 @@ const { Struct, Union, Literal: Lit, Literals: Lits, optionalKey: opt, Array: Ar
 const { NullOr, String: Str, Int, BigInt: Big, decodeUnknownOption: dec } = Schema;
 const NonNeg = Int.check(Schema.isGreaterThanOrEqualTo(0));
 const Pos = Int.check(Schema.isGreaterThanOrEqualTo(1));
-const IdS = Struct({ dev: Big, ino: Big });
+const IdS = SkillTreeIdentity;
 const DirS = Struct({ path: Str.check(Schema.isPattern(/^\/[^\0]*$/u)), identity: IdS });
 const AbsentS = Struct({ kind: Lit("absent") });
 const RootSlotS = Struct({ operationId: OpId, kind: Lits(["stage", "quarantine"]) });
@@ -333,7 +333,7 @@ const SerializedErrorS = Struct({
   ),
   fileMayRemain: opt(Lit(true)),
 }).check(Schema.makeFilter((e) => !(e.native !== undefined && e.observation !== undefined)));
-const StatA = { path: Str, dev: Big, ino: Big, mode: Int };
+const StatA = { path: Str, ...IdS.fields, mode: Int };
 const StatB = { nlink: Int, size: Big, mtime: Big, ctime: Big };
 const TreeEntryS = Union([
   Struct({ ...StatA, ...StatB, kind: Lit("directory"), sha256: Schema.Null }),
@@ -580,12 +580,13 @@ function measureBytes(v: unknown, limit: number, stage = -1, depth = 0): number 
 
 function estimateCopyImageBytes(files: ReadonlyArray<{ readonly path: string }>): number {
   const dirs = new Set([""]);
-  let bytes = 796;
+  // Budget a birth time on every entry and on the root identity.
+  let bytes = 866;
   for (const { path } of files) {
-    bytes += 355 + Buffer.byteLength(path, "utf8");
+    bytes += 390 + Buffer.byteLength(path, "utf8");
     for (let s = path.indexOf("/"); s !== -1; s = path.indexOf("/", s + 1)) {
       const p = path.slice(0, s);
-      if (!dirs.has(p) && dirs.add(p)) bytes += 284 + Buffer.byteLength(p, "utf8");
+      if (!dirs.has(p) && dirs.add(p)) bytes += 319 + Buffer.byteLength(p, "utf8");
     }
   }
   return bytes;
@@ -958,7 +959,7 @@ const ZERO_SUMMARY_DIGEST = sha256Digest("");
 const TREE_SUMMARY_REPLY_BYTES = measureBytes(
   {
     kind: "tree-summary",
-    identity: { dev: 0n, ino: 0n },
+    identity: { dev: 0n, ino: 0n, birthtimeNs: 0n },
     digest: ZERO_SUMMARY_DIGEST,
     descriptorDigest: ZERO_SUMMARY_DIGEST,
     rawFingerprint: ZERO_SUMMARY_DIGEST,
@@ -1153,10 +1154,10 @@ function writeExclusiveArchiveFile(
   fileName: string,
   bytes: Uint8Array,
 ):
-  | { readonly ok: true; readonly identity: { readonly dev: bigint; readonly ino: bigint } }
+  | { readonly ok: true; readonly identity: SkillTreeIdentity }
   | { readonly ok: false; readonly error: ChildJobError } {
   let created = false;
-  let createdIdentity: { readonly dev: bigint; readonly ino: bigint } | null = null;
+  let createdIdentity: SkillTreeIdentity | null = null;
   try {
     {
       using fileScope = new DisposableStack();
@@ -1166,7 +1167,7 @@ function writeExclusiveArchiveFile(
       if (opened.kind !== "file" || opened.nlink !== 1 || opened.dev !== dirDev) {
         throw new SkillTreeNativeError({ call: "fstat", reason: "changed" });
       }
-      createdIdentity = { dev: opened.dev, ino: opened.ino };
+      createdIdentity = pickSkillTreeIdentity(opened);
       const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       for (let offset = 0; offset < buffer.byteLength;) {
         const written = native.write(fileFd, buffer.subarray(offset));
@@ -1185,11 +1186,7 @@ function writeExclusiveArchiveFile(
     if (createdIdentity !== null) {
       try {
         const current = native.statAt(dirFd, fileName);
-        if (
-          current?.kind === "file" &&
-          current.dev === createdIdentity.dev &&
-          current.ino === createdIdentity.ino
-        ) {
+        if (current?.kind === "file" && sameIdentity(current, createdIdentity)) {
           native.unlink(dirFd, fileName, "file");
           native.sync(dirFd);
           fileMayRemain = false;
@@ -1297,7 +1294,7 @@ const runJobInChild = (
               version: captured.archive.version,
               sha256: captured.archive.sha256,
               byteLength: captured.archive.byteLength,
-              fileIdentity: { dev: 0n, ino: 0n },
+              fileIdentity: { dev: 0n, ino: 0n, birthtimeNs: 0n },
               entryCount: captured.archive.entryCount,
               fileCount: captured.archive.fileCount,
               directoryCount: captured.archive.directoryCount,

@@ -26,6 +26,7 @@ import {
   type ProvedSetupParents,
   type ProvedTarget,
 } from "./SkillMutationTarget.ts";
+import { pickSkillTreeIdentity, sameIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
 import { skillLeafKey } from "./skillOperationClaims.ts";
 import {
   decodeSkillTreeArchive,
@@ -44,11 +45,9 @@ import {
   digestSkillTreeEntries,
   holdDescriptor,
   observeSkillTree,
-  sameIdentity,
   sameStat,
   SkillTreeObservationError,
   type SkillTreeCaptureResult,
-  type SkillTreeIdentity,
   type SkillTreeImage,
 } from "./skillTreeObservation.ts";
 
@@ -264,7 +263,7 @@ function failure(caught: unknown, changed = false): SkillMutationTreeError {
   return new SkillMutationTreeError({ reason, cause });
 }
 
-const identity = ({ dev, ino }: SkillTreeIdentity) => ({ dev, ino });
+const setupIdentity = ({ dev, ino }: SkillTreeIdentity) => ({ dev, ino });
 const setupNames = [".agents", "skills"] as const;
 const CLAUDE_DIRECTORY_NAME = ".claude";
 const CLAUDE_SKILLS_NAME = "skills";
@@ -328,7 +327,7 @@ function newDirectory(
   if (observed?.kind !== "directory" || (observed.mode & ~0o2000) !== 0o700) conflict();
   const { fd, stat: opened } = holdDirectoryWithStat(held, parent, name, observed, device, scope);
   if (opened.mode !== observed.mode) conflict();
-  return { fd, identity: identity(observed), inheritedSgid: opened.mode & 0o2000 };
+  return { fd, identity: pickSkillTreeIdentity(observed), inheritedSgid: opened.mode & 0o2000 };
 }
 
 function newSetupDirectory(
@@ -372,7 +371,7 @@ function newSetupDirectory(
     conflict();
   }
   rejectRepository(native, fd);
-  return { fd, identity: identity(observed) };
+  return { fd, identity: setupIdentity(observed) };
 }
 
 function verifyParentImage(parents: ProvedSetupParents["parents"], expected: SetupImage) {
@@ -417,7 +416,7 @@ function inspectSetupLeafDirectory(
   }
   return {
     kind: "directory",
-    identity: identity(observed),
+    identity: setupIdentity(observed),
     mode: observed.mode,
     empty,
     hasOtherEntries: !empty,
@@ -463,7 +462,7 @@ function inspectSetupParentAndChild<Child extends { readonly kind: string }>(
   return {
     parent: {
       kind: "directory",
-      identity: identity(observed),
+      identity: setupIdentity(observed),
       mode: observed.mode,
       empty: !hasOtherEntries && !childPresent,
       hasOtherEntries,
@@ -475,11 +474,11 @@ function inspectSetupParentAndChild<Child extends { readonly kind: string }>(
 function readEntry(native: SkillTreeNative, parent: number, leaf: string): Entry {
   const stat = native.statAt(parent, leaf);
   if (stat === null) return absent;
-  if (stat.kind !== "link") return { kind: stat.kind, identity: identity(stat) };
+  if (stat.kind !== "link") return { kind: stat.kind, identity: pickSkillTreeIdentity(stat) };
   if (stat.nlink !== 1) conflict();
   const target = native.readlink(parent, leaf);
   if (!sameStat(stat, native.statAt(parent, leaf))) conflict();
-  return { kind: "link", identity: identity(stat), target };
+  return { kind: "link", identity: pickSkillTreeIdentity(stat), target };
 }
 
 function sameEntry(left: Entry, right: Entry): boolean {
@@ -1212,7 +1211,7 @@ const make = Effect.gen(function* () {
         if (!sameEntry(created, after)) {
           conflict();
         }
-        return after;
+        return { ...after, identity: setupIdentity(after.identity) };
       };
     });
   });
@@ -1331,7 +1330,9 @@ const make = Effect.gen(function* () {
             if (entry.kind !== "absent" && entry.identity.dev !== device) {
               return { kind: "unexpected", entryKind: "cross-device" };
             }
-            return entry;
+            return entry.kind === "absent"
+              ? entry
+              : { ...entry, identity: setupIdentity(entry.identity) };
           },
           absent,
         );
@@ -1339,7 +1340,7 @@ const make = Effect.gen(function* () {
         claudeSkills = inspectedClaude.child;
       }
       return {
-        boundary: identity(proof.boundary.identity),
+        boundary: setupIdentity(proof.boundary.identity),
         agents: neutral.parent,
         agentsSkills: neutral.child,
         claude,

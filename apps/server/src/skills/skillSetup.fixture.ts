@@ -81,6 +81,7 @@ export const isSupportedPosixHost = Effect.all([
 );
 
 export function runFixtureGit(cwd: string, ...args: string[]): string {
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Test fixture helper for skill repository setup outside T3 runtime.
   return NodeChildProcess.execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
     cwd,
     encoding: "utf8",
@@ -182,6 +183,10 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
               run: Effect.fn("skillSetup.fixture.inspectGit")(function* (input) {
                 options.inspectGit?.(input);
                 return yield* vcs.run(input);
+              }),
+              runGit: Effect.fn("skillSetup.fixture.inspectGit")(function* (input) {
+                options.inspectGit?.({ ...input, command: "git" });
+                return yield* vcs.runGit(input);
               }),
             }),
           ),

@@ -33,12 +33,15 @@ import type * as SqlError from "effect/sql/SqlError";
 
 import { ensureProtectedDirectory } from "../auth/protectedDirectory.ts";
 import * as ServerConfig from "../config.ts";
+import { SkillSerializedIdentitySchema } from "./skillCheckoutWitness.ts";
+import { SkillTreeIdentity, pickSkillTreeIdentity, sameIdentity } from "./skillIdentity.ts";
 import {
   isSkillTreeNativeError,
   openSkillTreeNative,
   SkillTreeNativeError,
 } from "./skillTreeNative.ts";
-import { sameIdentity } from "./skillTreeObservation.ts";
+
+const isTreeIdentity = Schema.is(SkillTreeIdentity);
 
 const schemaVersion = 1;
 const undoBytesPerOperation = 16 * 1024 * 1024;
@@ -84,9 +87,9 @@ const SkillStepReceiptSchema = Schema.Union([
     parents: Schema.Array(NullOr(ReceiptIdentity)).check(Schema.isMaxLength(4)),
     alias: NullOr(Struct({ identity: ReceiptIdentity, targetDigest: ReceiptDigest })),
   }),
-  receipt("link", { identity: ReceiptIdentity, literalDigest: ReceiptDigest }),
+  receipt("link", { identity: SkillSerializedIdentitySchema, literalDigest: ReceiptDigest }),
   receipt("tree", {
-    identity: ReceiptIdentity,
+    identity: SkillSerializedIdentitySchema,
     contentModeDigest: ReceiptDigest,
     descriptorDigest: optionalKey(ReceiptDigest),
   }),
@@ -133,10 +136,7 @@ export type PreparedStepReceipt = { readonly [preparedReceiptTag]: string };
 /** @public Consumed by S2-C when the executor lands. */
 export type PreparedFinishDetails = { readonly [preparedFinishDetailsTag]: string };
 
-export type SkillOperationDirectoryIdentity = {
-  readonly dev: bigint;
-  readonly ino: bigint;
-};
+export type SkillOperationDirectoryIdentity = SkillTreeIdentity;
 
 export type SkillOperationCaptureSlotLocator = {
   readonly directory: {
@@ -539,7 +539,7 @@ const make = Effect.gen(function* () {
             if (rootStat.kind !== "directory") {
               throw new SkillTreeNativeError({ call: "fstat", reason: "changed" });
             }
-            const rootIdentity = Object.freeze({ dev: rootStat.dev, ino: rootStat.ino });
+            const rootIdentity = Object.freeze(pickSkillTreeIdentity(rootStat));
             return { held: { library, rootFd } satisfies HeldUndoRoot, rootIdentity };
           } catch (caught) {
             try {
@@ -642,20 +642,15 @@ const make = Effect.gen(function* () {
         if (slotState.status !== "allocated") {
           return yield* refuse("invalid-transition");
         }
-        if (
-          typeof identity.dev !== "bigint" ||
-          typeof identity.ino !== "bigint" ||
-          identity.dev !== slotState.rootIdentity.dev
-        ) {
+        if (!isTreeIdentity(identity) || identity.dev !== slotState.rootIdentity.dev) {
           return yield* refuse("undo-unavailable");
         }
         if (slotState.knownIdentity !== null) {
-          if (sameIdentity(slotState.knownIdentity, identity)) {
-            return;
-          }
-          return yield* refuse("invalid-transition");
+          if (!sameIdentity(slotState.knownIdentity, identity))
+            return yield* refuse("invalid-transition");
+          if (slotState.knownIdentity.birthtimeNs !== undefined) return;
         }
-        slotState.knownIdentity = Object.freeze({ dev: identity.dev, ino: identity.ino });
+        slotState.knownIdentity = Object.freeze(pickSkillTreeIdentity(identity));
       }),
       abort: (options?: { readonly fileMayRemain?: boolean }) =>
         abortCaptureSlotState(slotState, options),
@@ -1190,7 +1185,7 @@ const make = Effect.gen(function* () {
           }
           return {
             path: directoryFor(opId),
-            identity: { dev: opDirStat.dev, ino: opDirStat.ino },
+            identity: pickSkillTreeIdentity(opDirStat),
           };
         } finally {
           native.close(opDirFd);
@@ -1644,7 +1639,7 @@ const make = Effect.gen(function* () {
       for (const step of stagedSteps) {
         const slotState = step.slotState;
         if (!movedSet.has(slotState) && slotState.held !== null) {
-          const expectedIdentity = slotState.knownIdentity ?? step.fileIdentity;
+          const expectedIdentity = step.fileIdentity;
           yield* Effect.sync(() => {
             try {
               const held = slotState.held;
@@ -1960,21 +1955,8 @@ const make = Effect.gen(function* () {
       if (byteLength > slotState.maxBytes || byteLength > undoBytesPerOperation) {
         return yield* refuse("undo-capacity");
       }
-      const fileIdentity = step.undo.fileIdentity as unknown;
-      if (
-        typeof fileIdentity !== "object" ||
-        fileIdentity === null ||
-        !("dev" in fileIdentity) ||
-        !("ino" in fileIdentity) ||
-        typeof fileIdentity.dev !== "bigint" ||
-        typeof fileIdentity.ino !== "bigint"
-      ) {
-        return yield* refuse("invalid-plan");
-      }
-      const verifiedIdentity: SkillOperationDirectoryIdentity = {
-        dev: fileIdentity.dev,
-        ino: fileIdentity.ino,
-      };
+      if (!isTreeIdentity(step.undo.fileIdentity)) return yield* refuse("invalid-plan");
+      const verifiedIdentity = pickSkillTreeIdentity(step.undo.fileIdentity);
       if (verifiedIdentity.dev !== slotState.rootIdentity.dev) {
         return yield* refuse("undo-unavailable");
       }
@@ -1992,7 +1974,10 @@ const make = Effect.gen(function* () {
         slotState,
         storedSha256,
         byteLength,
-        fileIdentity: verifiedIdentity,
+        fileIdentity:
+          slotState.knownIdentity?.birthtimeNs !== undefined
+            ? slotState.knownIdentity
+            : verifiedIdentity,
       });
     }
 

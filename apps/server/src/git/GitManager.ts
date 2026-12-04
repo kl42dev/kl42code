@@ -147,6 +147,10 @@ export class GitManager extends Context.Service<
       input: VcsCreateWorktreeInput,
       options?: GitVcsDriver.CreateWorktreeOptions,
     ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
+    readonly createWorktreeExplicit: (
+      input: VcsCreateWorktreeInput,
+      options?: GitVcsDriver.CreateWorktreeOptions,
+    ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
     readonly status: (
       input: VcsStatusInput,
     ) => Effect.Effect<VcsStatusResult, GitManagerServiceError>;
@@ -870,16 +874,23 @@ export const make = Effect.gen(function* () {
   });
   // Publishing a branch that tracks its base records that base first, even when the push then
   // fails, so the host hears of it after every successful push rather than the first attempt.
-  const pushCurrentBranch = Effect.fn("GitManager.pushCurrentBranch")(function* (
+  const pushCurrentBranchCore = Effect.fn("GitManager.pushCurrentBranch")(function* (
     cwd: string,
     branch: string | null,
+    explicit: boolean,
   ) {
-    const result = yield* gitCore.pushCurrentBranch(cwd, branch);
+    const result = yield* explicit
+      ? gitCore.pushCurrentBranchExplicit(cwd, branch)
+      : gitCore.pushCurrentBranch(cwd, branch);
     if (result.status === "pushed" && result.branch) {
       yield* shareBranchBase(cwd, result.branch);
     }
     return result;
   });
+  const pushCurrentBranch = (cwd: string, branch: string | null) =>
+    pushCurrentBranchCore(cwd, branch, false);
+  const pushCurrentBranchExplicit = (cwd: string, branch: string | null) =>
+    pushCurrentBranchCore(cwd, branch, true);
   const createPrNeedsPush = Effect.fn("GitManager.createPrNeedsPush")(function* (
     cwd: string,
     status: {
@@ -911,9 +922,11 @@ export const make = Effect.gen(function* () {
     Stream.runForEach(() => gitCore.clearWorktreeCheckoutCache),
     Effect.forkScoped,
   );
-  const createWorktree: GitManager["Service"]["createWorktree"] = Effect.fn(
-    "GitManager.createWorktree",
-  )(function* (input, options) {
+  const createWorktreeCore = Effect.fn("GitManager.createWorktree")(function* (
+    input: VcsCreateWorktreeInput,
+    options: GitVcsDriver.CreateWorktreeOptions | undefined,
+    explicit: boolean,
+  ) {
     const submodules =
       options?.submodules !== undefined
         ? options.submodules
@@ -921,16 +934,25 @@ export const make = Effect.gen(function* () {
             Effect.map(({ settings }) => settings.worktreeSubmodules),
             Effect.orElseSucceed(() => null),
           );
-    const result = yield* gitCore.createWorktree(input, {
+    const createOptions = {
       ...(yield* readWorktreeCreationSettings),
       ...options,
       submodules,
-    });
+    };
+    const result = yield* explicit
+      ? gitCore.createWorktreeExplicit(input, createOptions)
+      : gitCore.createWorktree(input, createOptions);
     if (input.newRefName && input.baseRefName) {
       yield* shareBranchBase(input.cwd, input.newRefName);
     }
     return result;
   });
+  const createWorktree: GitManager["Service"]["createWorktree"] = (input, options) =>
+    createWorktreeCore(input, options, false);
+  const createWorktreeExplicit: GitManager["Service"]["createWorktreeExplicit"] = (
+    input,
+    options,
+  ) => createWorktreeCore(input, options, true);
 
   const readRepositoryInstructions = (cwd: string, fileName: "AGENTS.md" | "CLAUDE.md") =>
     readProjectInstructions(
@@ -1065,7 +1087,7 @@ export const make = Effect.gen(function* () {
       const repositoryNameWithOwner = resolveHeadRepositoryNameWithOwner(pullRequest) ?? "";
       if (repositoryNameWithOwner.length === 0 && pullRequest.isCrossRepository !== true) {
         const remoteName = yield* gitCore.resolvePrimaryRemoteName(cwd);
-        yield* gitCore.fetchRemoteTrackingBranch({
+        yield* gitCore.fetchRemoteTrackingBranchExplicit({
           cwd,
           remoteName,
           remoteBranch: pullRequest.headBranch,
@@ -1100,7 +1122,7 @@ export const make = Effect.gen(function* () {
         url: remoteUrl,
       });
 
-      yield* gitCore.fetchRemoteTrackingBranch({
+      yield* gitCore.fetchRemoteTrackingBranchExplicit({
         cwd,
         remoteName,
         remoteBranch: pullRequest.headBranch,
@@ -2431,7 +2453,7 @@ export const make = Effect.gen(function* () {
       settings: SourceControlTextGenerationSettings;
     }) {
       const customCommit = parseCustomCommitMessage(input.commitMessage ?? "");
-      const context = yield* gitCore.prepareCommitContext(input.cwd, input.filePaths, {
+      const context = yield* gitCore.prepareCommitContextExplicit(input.cwd, input.filePaths, {
         includePatch: customCommit === null,
       });
       if (!context) {
@@ -3675,7 +3697,7 @@ export const make = Effect.gen(function* () {
       const createPullRequestWorktree = Effect.fn("createPullRequestWorktree")(function* (
         onWorktreeClaimed?: (path: string) => Effect.Effect<void>,
       ) {
-        return yield* gitCore.createWorktree(
+        return yield* gitCore.createWorktreeExplicit(
           {
             cwd: input.cwd,
             refName: localPullRequestBranch,
@@ -3785,7 +3807,7 @@ export const make = Effect.gen(function* () {
     }).pipe(
       Effect.tap((result) =>
         gitCore
-          .writeConfigValue({
+          .writeConfigValueExplicit({
             cwd: input.cwd,
             key: checkedOutPullRequestKey(result.branch),
             value: result.pullRequest.url,
@@ -3989,7 +4011,7 @@ export const make = Effect.gen(function* () {
               })
               .pipe(
                 Effect.tap(() => Ref.set(currentPhase, Option.some("push"))),
-                Effect.flatMap(() => pushCurrentBranch(input.cwd, currentBranch)),
+                Effect.flatMap(() => pushCurrentBranchExplicit(input.cwd, currentBranch)),
               )
           : { status: "skipped_not_requested" as const };
 
@@ -4058,6 +4080,7 @@ export const make = Effect.gen(function* () {
 
   return GitManager.of({
     createWorktree,
+    createWorktreeExplicit,
     localStatus,
     remoteStatus,
     status,

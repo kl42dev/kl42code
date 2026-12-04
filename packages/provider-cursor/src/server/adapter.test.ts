@@ -3827,6 +3827,7 @@ describe("CursorAdapterV2", () => {
         const home = path.join(scratch, "home");
         const loadServers = () =>
           cursorWorkspaceMcpServers(cwd, { MCP_TYPE: "stdio" }).pipe(
+            Effect.provide(TestProviderHost.layer({ cwd })),
             Effect.provideService(HostProcess.HomeDirectory, home),
             Effect.provideService(HostProcess.Environment, {}),
           );

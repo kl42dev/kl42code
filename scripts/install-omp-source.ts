@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 
 function gitOutput(...args: ReadonlyArray<string>) {
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Maintainer OMP submodule installer outside T3 runtime.
   return NodeChildProcess.execFileSync("git", args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "inherit"],
@@ -10,6 +11,7 @@ function gitOutput(...args: ReadonlyArray<string>) {
 }
 
 function git(...args: ReadonlyArray<string>) {
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Maintainer OMP submodule installer outside T3 runtime.
   const result = NodeChildProcess.spawnSync("git", args, { stdio: "inherit" });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
@@ -29,6 +31,7 @@ const existingRepo = existingCheckout
     : undefined;
 
 if (existingRepo) {
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Maintainer OMP submodule installer outside T3 runtime.
   const check = NodeChildProcess.spawnSync(
     "git",
     [...existingRepo, "cat-file", "-e", `${pin}^{commit}`],
@@ -42,6 +45,7 @@ if (existingRepo) {
 }
 
 if (existingCheckout) {
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Maintainer OMP submodule installer outside T3 runtime.
   const head = NodeChildProcess.spawnSync(
     "git",
     ["-C", "omp", "rev-parse", "--quiet", "--verify", "HEAD"],

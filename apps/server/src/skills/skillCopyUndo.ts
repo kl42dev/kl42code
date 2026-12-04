@@ -89,11 +89,8 @@ import {
   SKILL_TREE_ARCHIVE_HEADER_BYTES,
   SKILL_TREE_ARCHIVE_MAX_BYTES,
 } from "./skillTreeArchive.ts";
-import {
-  isSkillTreeObservationError,
-  sameIdentity,
-  type SkillTreeSummary,
-} from "./skillTreeObservation.ts";
+import { preferKnownIdentity, sameIdentity } from "./skillIdentity.ts";
+import { isSkillTreeObservationError, type SkillTreeSummary } from "./skillTreeObservation.ts";
 
 const CopyUndoInstallReviewMetadataSchema = Schema.Struct({
   copyReviewVersion: Schema.Literal(1),
@@ -569,13 +566,14 @@ const proveAppliedAfterImageForPresentUndo = Effect.fn(
     return { ok: false, reason: "changed", guidance: COPY_REFUSAL_GUIDANCE.changed };
   }
 
+  const ownedIdentity = preferKnownIdentity(expectedIdentity, realization.entryIdentity);
   const witness = input.sourcePlan.witness;
   const provedResult = yield* Effect.result(
     deps.targets.proveOwnedDestination(
       input.session,
       witness,
       input.sourcePlan.leaf,
-      expectedIdentity,
+      ownedIdentity,
     ),
   );
   if (Result.isFailure(provedResult)) {
@@ -597,7 +595,7 @@ const proveAppliedAfterImageForPresentUndo = Effect.fn(
     proved.leaf !== input.sourcePlan.leaf ||
     proved.entry.kind !== "present" ||
     proved.entry.type !== "Directory" ||
-    !sameIdentity(proved.entry.identity, expectedIdentity) ||
+    !sameIdentity(proved.entry.identity, ownedIdentity) ||
     !proved.operationClasses.includes("filesystem")
   ) {
     return { ok: false, reason: "changed", guidance: COPY_REFUSAL_GUIDANCE.changed };
@@ -620,7 +618,7 @@ const proveAppliedAfterImageForPresentUndo = Effect.fn(
     input.sourcePlan.mode === "install-copy" || input.sourcePlan.mode === "update-copy";
   if (
     observed.kind !== "tree-summary" ||
-    !sameIdentity(observed.identity, expectedIdentity) ||
+    !sameIdentity(observed.identity, ownedIdentity) ||
     observed.digest !== publishReceipt.contentModeDigest ||
     observed.descriptorDigest !== publishReceipt.descriptorDigest
   ) {
@@ -660,7 +658,7 @@ const proveAppliedAfterImageForPresentUndo = Effect.fn(
     ownedRootId: realization.ownedRootId,
   };
   const beforeTree: CopyObservedTree = {
-    identity: serializeSkillIdentity(observed.identity),
+    identity: serializeSkillIdentity(preferKnownIdentity(observed.identity, ownedIdentity)),
     digest: observed.digest,
     descriptorDigest: observed.descriptorDigest,
     rawFingerprint: observed.rawFingerprint,

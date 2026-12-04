@@ -520,7 +520,7 @@ export const textOption = (option: string, value: string) =>
 
 /** @public */
 export const make = Effect.gen(function* () {
-  const { process } = yield* SourceControlHost.SourceControlHost;
+  const { git, process } = yield* SourceControlHost.SourceControlHost;
   const invocation = yield* azureCliInvocation();
 
   const execute: AzureDevOpsCli["Service"]["execute"] = Effect.fn("AzureDevOpsCli.execute")(
@@ -530,10 +530,9 @@ export const make = Effect.gen(function* () {
         // Windows az running in WSL cannot inspect the server's Linux checkout.
         const remoteUrl =
           input.remoteUrl ??
-          (yield* process
-            .run({
+          (yield* git
+            .runAutomaticProcess({
               operation: "AzureDevOpsCli.resolveScope",
-              command: "git",
               args: ["remote", "-v"],
               cwd: input.cwd,
               env: {

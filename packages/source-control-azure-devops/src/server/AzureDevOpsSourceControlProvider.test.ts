@@ -118,7 +118,11 @@ it.effect.each([
     [],
     ["fetchRemoteBranch:upstream/feature/x->feature/x"],
   ],
-  ["fetches without resetting an existing branch", ["feature/x"], ["fetchRemoteTrackingBranch"]],
+  [
+    "fetches without resetting an existing branch",
+    ["feature/x"],
+    ["fetchRemoteTrackingBranchExplicit"],
+  ],
 ] as const)("checks a pull request out with git and %s", ([, localBranches, fetches]) => {
   const calls: Array<string> = [];
   return Effect.gen(function* () {
@@ -166,6 +170,10 @@ it.effect.each([
             },
             fetchRemoteTrackingBranch: () => {
               calls.push("fetchRemoteTrackingBranch");
+              return Effect.void;
+            },
+            fetchRemoteTrackingBranchExplicit: () => {
+              calls.push("fetchRemoteTrackingBranchExplicit");
               return Effect.void;
             },
             switchRef: (input) => {

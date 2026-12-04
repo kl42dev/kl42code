@@ -164,7 +164,7 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const workspaceSearchIndexes = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
-  const vcsProcess = yield* VcsProcess.VcsProcess;
+  const vcsProcess = yield* VcsProcess.resolveOrMake;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const internalPathGuard = Option.isSome(serverConfig)
     ? yield* makeServerInternalPathGuardForDirs({
@@ -378,9 +378,10 @@ export const make = Effect.gen(function* () {
     }
     const listWorktrees = (args: ReadonlyArray<string>) =>
       vcsProcess
-        .run({
+        .runGit({
           operation: "WorkspaceEntries.listWorktrees",
-          command: "git",
+          executionClass: "automatic",
+          checkout: cwd,
           args: ["worktree", "list", "--porcelain", ...args],
           cwd,
           allowNonZeroExit: true,
@@ -582,19 +583,22 @@ export const make = Effect.gen(function* () {
         let gitRoot = "";
         let gitPrefix = "";
         // stdin avoids argument limits; ignore classification is optional without git/repositories.
-        const checkIgnore = (paths: ReadonlyArray<string>) =>
-          vcsProcess
-            .run({
+        const checkIgnore = (paths: ReadonlyArray<string>) => {
+          const gitCwd = path.join(normalizedCwd, gitRoot);
+          return vcsProcess
+            .runGit({
               operation: "WorkspaceEntries.list",
-              command: "git",
+              executionClass: "automatic",
+              checkout: gitCwd,
               args: ["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"],
-              cwd: path.join(normalizedCwd, gitRoot),
+              cwd: gitCwd,
               stdin: `${paths.map((entryPath) => entryPath.slice(gitPrefix.length)).join("\0")}\0`,
               allowNonZeroExit: true,
               timeoutMs: 10_000,
               maxOutputBytes: 16 * 1024 * 1024,
             })
             .pipe(Effect.orElseSucceed(() => undefined));
+        };
         // Git refuses paths inside a submodule (128) but still answers for nested clones.
         for (const nestedGitRoot of nestedGitRoots) {
           if ((yield* checkIgnore([`${nestedGitRoot}/.git`]))?.exitCode !== 128) continue;
@@ -647,9 +651,10 @@ export const make = Effect.gen(function* () {
     // `--directory` reports a folder holding nothing but ignored files as one
     // `name/` entry, which is how `node_modules` and build output drop out.
     const result = yield* vcsProcess
-      .run({
+      .runGit({
         operation: "WorkspaceEntries.listIgnoredFiles",
-        command: "git",
+        executionClass: "automatic",
+        checkout: normalizedCwd,
         args: [
           "-c",
           "core.fsmonitor=false",
@@ -698,5 +703,4 @@ export const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(WorkspaceEntries, make).pipe(
   Layer.provide(WorkspaceSearchIndex.WorkspaceSearchIndexMap.layer),
-  Layer.provide(VcsProcess.layer),
 );

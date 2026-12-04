@@ -15,7 +15,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
-import { ChildProcessSpawner } from "effect/process";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Metric from "effect/Metric";
 import { assert, it } from "@effect/vitest";
 
@@ -26,11 +28,31 @@ import * as ServerConfig from "../config.ts";
 import { gitCommandDuration, gitCommandsTotal } from "../observability/Metrics.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as GitProcess from "./GitProcess.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import type * as VcsDriver from "./VcsDriver.ts";
 import * as VcsDriverRegistry from "./VcsDriverRegistry.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 import { runVcsDriverContractSuite } from "./testing/VcsDriverContractHarness.ts";
+
+const makeStubHandle = (input: {
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}) =>
+  ChildProcessSpawner.makeHandle({
+    pid: ChildProcessSpawner.ProcessId(1),
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(input.code)),
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    unref: Effect.succeed(Effect.void),
+    stdin: Sink.drain,
+    stdout: input.stdout ? Stream.encodeText(Stream.make(input.stdout)) : Stream.empty,
+    stderr: input.stderr ? Stream.encodeText(Stream.make(input.stderr)) : Stream.empty,
+    all: Stream.empty,
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+  });
 
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-git-vcs-contract-",
@@ -127,8 +149,9 @@ it.effect.each([
       const process = yield* VcsProcess.VcsProcess;
       const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
         Effect.provideService(VcsProcess.VcsProcess, {
-          run: (input) =>
-            process.run(input).pipe(
+          ...process,
+          runGit: (input) =>
+            process.runGit(input).pipe(
               Effect.map((result) => ({
                 ...result,
                 stdout: result.stdout.replace(/\r?\n/g, lineEnding),
@@ -249,10 +272,11 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
       let objectDirectory = path.join(cwd, ".git/objects");
       const captureDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
         Effect.provideService(VcsProcess.VcsProcess, {
-          run: (input) => {
+          ...liveProcess,
+          runGit: (input) => {
             if (input.args.includes("add") && input.env?.GIT_OBJECT_DIRECTORY)
               objectDirectory = input.env.GIT_OBJECT_DIRECTORY;
-            return liveProcess.run(input);
+            return liveProcess.runGit(input);
           },
         }),
       );
@@ -284,8 +308,12 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
       const concurrentRef = CheckpointRef.make("refs/t3/checkpoints/concurrent");
       const concurrentDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
         Effect.provideService(VcsProcess.VcsProcess, {
-          run: (input) =>
-            liveProcess.run({ ...input, args: ["-c", "filter.barrier.clean=cat", ...input.args] }),
+          ...liveProcess,
+          runGit: (input) =>
+            liveProcess.runGit({
+              ...input,
+              args: ["-c", "filter.barrier.clean=cat", ...input.args],
+            }),
         }),
       );
       yield* concurrentDriver.checkpoints.captureCheckpoint({ cwd, checkpointRef: concurrentRef });
@@ -430,11 +458,12 @@ it.effect.each([
       const entered = yield* Deferred.make<void>();
       const gatedDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
         Effect.provideService(VcsProcess.VcsProcess, {
-          run: (input) =>
+          ...liveProcess,
+          runGit: (input) =>
             input.operation === "GitVcsDriver.checkpoints.restoreCheckpoint" &&
             input.args.includes(gate)
               ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
-              : liveProcess.run(input),
+              : liveProcess.runGit(input),
         }),
       );
       const fiber = yield* gatedDriver.checkpoints
@@ -624,15 +653,16 @@ it.effect.each([
       let afterPublish: Effect.Effect<void> = Effect.void;
       const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
         Effect.provideService(VcsProcess.VcsProcess, {
-          run: (input) => {
+          ...liveProcess,
+          runGit: (input) => {
             if (input.args.includes("core.ignorestat=true")) reused++;
             // Only a capture whose staging took real time looks for files to remember.
             if (input.args.includes("add"))
-              return liveProcess.run(input).pipe(Effect.tap(() => TestClock.adjust("1 second")));
+              return liveProcess.runGit(input).pipe(Effect.tap(() => TestClock.adjust("1 second")));
             // The files are hashed and published by now, but not yet remembered.
             return input.args.includes("update-ref")
-              ? liveProcess.run(input).pipe(Effect.tap(() => afterPublish))
-              : liveProcess.run(input);
+              ? liveProcess.runGit(input).pipe(Effect.tap(() => afterPublish))
+              : liveProcess.runGit(input);
           },
         }),
       );
@@ -793,14 +823,15 @@ it.effect.skipIf(!symlinksSupported)(
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const liveRunner = yield* ProcessRunner.ProcessRunner;
+      const liveGitProcess = yield* GitProcess.make;
       const indexFiles: string[] = [];
       const captureProcess = yield* VcsProcess.make.pipe(
-        Effect.provideService(ProcessRunner.ProcessRunner, {
-          run: (input) => {
+        Effect.provideService(GitProcess.GitProcess, {
+          ...liveGitProcess,
+          prepare: (input) => {
             const indexFile = input.env?.GIT_INDEX_FILE;
             if (indexFile !== undefined) indexFiles.push(indexFile);
-            return liveRunner.run(input);
+            return liveGitProcess.prepare(input);
           },
         }),
       );
@@ -933,9 +964,10 @@ it.effect("checkpoint capture refuses a truncated nested repository listing", ()
     yield* git(["init", "empty"]);
     const captureDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
       Effect.provideService(VcsProcess.VcsProcess, {
-        run: (input) =>
+        ...liveProcess,
+        runGit: (input) =>
           liveProcess
-            .run(input)
+            .runGit(input)
             .pipe(
               Effect.map((result) =>
                 input.args.includes("--others") ? { ...result, stdoutTruncated: true } : result,
@@ -1084,7 +1116,7 @@ it.effect.each([
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const liveRunner = yield* ProcessRunner.ProcessRunner;
+      const liveGitProcess = yield* GitProcess.make;
       const driver = yield* GitVcsDriver.makeVcsDriverShape();
       const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-checkpoint-ref-race-" });
       const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
@@ -1100,35 +1132,45 @@ it.effect.each([
       let discoveries = 0;
       let stageError: VcsProcessExitError | undefined;
       const captureProcess = yield* VcsProcess.make.pipe(
-        Effect.provideService(ProcessRunner.ProcessRunner, {
-          run: (input) => {
-            if (input.args.includes("--others")) discoveries += 1;
-            if (input.env?.GIT_INDEX_FILE) privateIndexes.add(input.env.GIT_INDEX_FILE);
-            const initialStage =
-              phase === "add" &&
-              nestedRecovery &&
-              !input.args.some((arg) => arg.startsWith(":(exclude,literal)"));
-            if (!input.args.includes(phase) || initialStage || ++racedAttempts !== 1) {
-              return liveRunner.run(input);
-            }
-            const lockPath = phase === "add" ? `${input.env!.GIT_INDEX_FILE!}.lock` : refLockPath;
-            return Effect.gen(function* () {
-              yield* fs
-                .makeDirectory(path.dirname(lockPath), { recursive: true })
-                .pipe(Effect.orDie);
-              yield* fs.writeFileString(lockPath, "concurrent ref writer").pipe(Effect.orDie);
-              return yield* liveRunner.run(input).pipe(
-                Effect.ensuring(fs.remove(lockPath).pipe(Effect.orDie)),
-                Effect.tap(() => Deferred.succeed(failed, undefined)),
-              );
-            });
-          },
+        Effect.provideService(GitProcess.GitProcess, {
+          ...liveGitProcess,
+          prepare: (input) =>
+            Effect.gen(function* () {
+              if (input.args.includes("--others")) discoveries += 1;
+              if (input.env?.GIT_INDEX_FILE) privateIndexes.add(input.env.GIT_INDEX_FILE);
+              const prepared = yield* liveGitProcess.prepare(input);
+              const initialStage =
+                phase === "add" &&
+                nestedRecovery &&
+                !input.args.some((arg) => arg.startsWith(":(exclude,literal)"));
+              if (!input.args.includes(phase) || initialStage || ++racedAttempts !== 1) {
+                return prepared;
+              }
+              const lockPath = phase === "add" ? `${input.env!.GIT_INDEX_FILE!}.lock` : refLockPath;
+              return {
+                ...prepared,
+                spawn: () =>
+                  Effect.gen(function* () {
+                    yield* fs
+                      .makeDirectory(path.dirname(lockPath), { recursive: true })
+                      .pipe(Effect.orDie);
+                    yield* fs.writeFileString(lockPath, "concurrent ref writer").pipe(Effect.orDie);
+                    yield* Effect.addFinalizer(() =>
+                      fs
+                        .remove(lockPath)
+                        .pipe(Effect.orDie, Effect.andThen(Deferred.succeed(failed, undefined))),
+                    );
+                    return yield* prepared.spawn();
+                  }),
+              };
+            }),
         }),
       );
       const captureDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
         Effect.provideService(VcsProcess.VcsProcess, {
-          run: (input) =>
-            captureProcess.run(input).pipe(
+          ...captureProcess,
+          runGit: (input) =>
+            captureProcess.runGit(input).pipe(
               Effect.tapError((error) => {
                 if (input.args.includes("add") && error._tag === "VcsProcessExitError")
                   stageError = error;
@@ -1190,12 +1232,13 @@ it.effect("checkpoint recovery preserves interruption and removes the private in
     let privateIndex: string | undefined;
     const captureDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
       Effect.provideService(VcsProcess.VcsProcess, {
-        run: (input) => {
+        ...liveProcess,
+        runGit: (input) => {
           if (input.args.includes("add") && input.args.includes("-A"))
             privateIndex = input.env?.GIT_INDEX_FILE;
           return input.args.includes("--others")
             ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
-            : liveProcess.run(input);
+            : liveProcess.runGit(input);
         },
       }),
     );
@@ -1228,10 +1271,11 @@ it.effect.each(
       let freshReadTrees = 0;
       const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
         Effect.provideService(VcsProcess.VcsProcess, {
-          run: (input) => {
+          ...liveProcess,
+          runGit: (input) => {
             if (input.args.includes("read-tree") && input.args.includes("index.sparse=true"))
               freshReadTrees++;
-            return liveProcess.run(input);
+            return liveProcess.runGit(input);
           },
         }),
       );
@@ -1367,10 +1411,11 @@ it.effect.each(
       let freshReadTrees = 0;
       const captureDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
         Effect.provideService(VcsProcess.VcsProcess, {
-          run: (input) => {
+          ...liveProcess,
+          runGit: (input) => {
             if (input.args.includes("read-tree") && !input.args.includes("--reset"))
               freshReadTrees++;
-            return liveProcess.run(
+            return liveProcess.runGit(
               input.args.includes("ls-files")
                 ? {
                     ...input,
@@ -1476,15 +1521,16 @@ it.effect.each(["local", "mixed", "exit"] as const)(
       const reflogScopes: string[] = [];
       const queryDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
         Effect.provideService(VcsProcess.VcsProcess, {
-          run: (input) => {
-            if (!input.args.includes("--walk-reflogs")) return liveProcess.run(input);
+          ...liveProcess,
+          runGit: (input) => {
+            if (!input.args.includes("--walk-reflogs")) return liveProcess.runGit(input);
             const scope = input.args.includes("--all") ? "--all" : "HEAD";
             reflogScopes.push(scope);
-            if (scope === "--all" || mode !== "exit") return liveProcess.run(input);
+            if (scope === "--all" || mode !== "exit") return liveProcess.runGit(input);
             return Effect.fail(
               new VcsProcessExitError({
                 operation: input.operation,
-                command: input.command,
+                command: "git",
                 cwd: input.cwd,
                 exitCode: 1,
                 detail: "HEAD reflog unavailable.",
@@ -1529,17 +1575,18 @@ it.effect("checkpoint authorship works with git that rejects --diff-merges=remer
     // Git before 2.36 (Ubuntu 22.04 ships 2.34.1) has no remerge diff mode.
     const oldGitDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
       Effect.provideService(VcsProcess.VcsProcess, {
-        run: (input) => {
+        ...liveProcess,
+        runGit: (input) => {
           if (input.args.at(-1) === "version" && input.args.length <= 3) {
             return liveProcess
-              .run(input)
+              .runGit(input)
               .pipe(Effect.map((result) => ({ ...result, stdout: "git version 2.34.1\n" })));
           }
-          if (!input.args.includes("--diff-merges=remerge")) return liveProcess.run(input);
+          if (!input.args.includes("--diff-merges=remerge")) return liveProcess.runGit(input);
           return Effect.fail(
             new VcsProcessExitError({
               operation: input.operation,
-              command: input.command,
+              command: "git",
               cwd: input.cwd,
               exitCode: 128,
               detail: "fatal: unknown value for --diff-merges: remerge",
@@ -1583,8 +1630,9 @@ it.effect("a branch switch landing after the snapshot belongs to the next checkp
     ) as [CheckpointRef, CheckpointRef, CheckpointRef];
     const racedDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
       Effect.provideService(VcsProcess.VcsProcess, {
-        run: Effect.fn(function* (input: VcsProcess.VcsProcessInput) {
-          const result = yield* liveProcess.run(input);
+        ...liveProcess,
+        runGit: Effect.fn(function* (input: VcsProcess.VcsProcessGitInput) {
+          const result = yield* liveProcess.runGit(input);
           if (input.args.includes("write-tree")) yield* git(["checkout", "b"]).pipe(Effect.orDie);
           return result;
         }),
@@ -1699,8 +1747,9 @@ it.effect("checkpoint capture preserves racy edits made after resetting the inde
     const originalIndexMtime = (yield* fileSystem.stat(indexPath)).mtime;
     const captureDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
       Effect.provideService(VcsProcess.VcsProcess, {
-        run: Effect.fn(function* (input: VcsProcess.VcsProcessInput) {
-          const result = yield* liveProcess.run(input);
+        ...liveProcess,
+        runGit: Effect.fn(function* (input: VcsProcess.VcsProcessGitInput) {
+          const result = yield* liveProcess.runGit(input);
           if (input.args.includes("read-tree") && input.args.includes("--reset")) {
             yield* fileSystem.writeFileString(racyPath, "after!\n").pipe(Effect.orDie);
             yield* fileSystem.utimes(racyPath, timestamp, timestamp).pipe(Effect.orDie);
@@ -1832,11 +1881,12 @@ const captureRecordingGitCommands = Effect.fn("test.captureRecordingGitCommands"
   const commands: Array<string | undefined> = [];
   const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
     Effect.provideService(VcsProcess.VcsProcess, {
-      run: (input) => {
+      ...liveProcess,
+      runGit: (input) => {
         let index = 0;
         while (input.args[index] === "-C" || input.args[index] === "-c") index += 2;
         commands.push(input.args[index]);
-        return liveProcess.run(input);
+        return liveProcess.runGit(input);
       },
     }),
   );
@@ -2122,9 +2172,10 @@ it.effect("sparse restore rewrites manual skip-worktree files and keeps exclusio
     // One byte per chunk, so the index listing splits inside every record.
     const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
       Effect.provideService(VcsProcess.VcsProcess, {
-        run: (input) => {
+        ...liveProcess,
+        runGit: (input) => {
           const onStdoutChunk = input.onStdoutChunk;
-          return liveProcess.run(
+          return liveProcess.runGit(
             onStdoutChunk === undefined
               ? input
               : {
@@ -2243,9 +2294,43 @@ it.effect("restores and deletes checkpoints inside populated submodules", () =>
 const vcsProcessSpawning = (command: string) =>
   Layer.effect(
     VcsProcess.VcsProcess,
-    Effect.map(VcsProcess.make, (vcsProcess) =>
-      VcsProcess.VcsProcess.of({ run: (input) => vcsProcess.run({ ...input, command }) }),
-    ),
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const customGitProcess = GitProcess.GitProcess.of({
+        prepare: (input) =>
+          Effect.succeed({
+            command: "git",
+            resolvedCommand: command,
+            resolvedArgs: input.args,
+            shell: false,
+            spawn: () =>
+              spawner.spawn(
+                ChildProcess.make(command, input.args, {
+                  ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+                  ...(input.env !== undefined ? { env: input.env } : {}),
+                  ...(input.extendEnv !== undefined ? { extendEnv: input.extendEnv } : {}),
+                  ...(input.forceKillAfter !== undefined
+                    ? { forceKillAfter: input.forceKillAfter }
+                    : {}),
+                }),
+              ),
+          }),
+        spawn: (input) =>
+          spawner.spawn(
+            ChildProcess.make(command, input.args, {
+              ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+              ...(input.env !== undefined ? { env: input.env } : {}),
+              ...(input.extendEnv !== undefined ? { extendEnv: input.extendEnv } : {}),
+              ...(input.forceKillAfter !== undefined
+                ? { forceKillAfter: input.forceKillAfter }
+                : {}),
+            }),
+          ),
+      });
+      return yield* VcsProcess.make.pipe(
+        Effect.provideService(GitProcess.GitProcess, customGitProcess),
+      );
+    }),
   ).pipe(
     Layer.provide(ProcessRunner.layer),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -2362,18 +2447,11 @@ const makeStubbedDriver = Effect.fn("test.makeStubbedDriver")(function* (output:
   readonly stderr: string;
 }) {
   const process = yield* VcsProcess.make.pipe(
-    Effect.provideService(ProcessRunner.ProcessRunner, {
-      run: () =>
-        Effect.succeed({
-          ...output,
-          code: ChildProcessSpawner.ExitCode(output.code),
-          timedOut: false,
-          stdoutTruncated: false,
-          stderrTruncated: false,
-          stdoutInvalidUtf8: false,
-          stderrInvalidUtf8: false,
-        }),
-    }),
+    Effect.provide(ProcessRunner.layer),
+    Effect.provideService(
+      ChildProcessSpawner.ChildProcessSpawner,
+      ChildProcessSpawner.make(() => Effect.succeed(makeStubHandle(output))),
+    ),
   );
   return yield* GitVcsDriver.makeVcsDriverShape().pipe(
     Effect.provideService(VcsProcess.VcsProcess, process),
@@ -2437,21 +2515,21 @@ const gitCommandTiming = (operation: string) =>
 // Keep VcsProcess's exit classification; replace only the subprocess and its clock.
 const makeMeteredDriver = Effect.fn("test.makeMeteredDriver")(function* (exitCode: number) {
   const process = yield* VcsProcess.make.pipe(
-    Effect.provideService(ProcessRunner.ProcessRunner, {
-      run: () =>
+    Effect.provide(ProcessRunner.layer),
+    Effect.provideService(
+      ChildProcessSpawner.ChildProcessSpawner,
+      ChildProcessSpawner.make(() =>
         TestClock.adjust("250 millis").pipe(
-          Effect.as({
-            code: ChildProcessSpawner.ExitCode(exitCode),
-            stdout: "git output",
-            stderr: exitCode === 0 ? "" : "fatal: test failure",
-            timedOut: false,
-            stdoutTruncated: false,
-            stderrTruncated: false,
-            stdoutInvalidUtf8: false,
-            stderrInvalidUtf8: false,
-          }),
+          Effect.as(
+            makeStubHandle({
+              code: exitCode,
+              stdout: "git output",
+              stderr: exitCode === 0 ? "" : "fatal: test failure",
+            }),
+          ),
         ),
-    }),
+      ),
+    ),
   );
   return yield* GitVcsDriver.makeVcsDriverShape().pipe(
     Effect.provideService(VcsProcess.VcsProcess, process),
@@ -2533,12 +2611,13 @@ it.effect("checkpoint capture meters every git process it starts, including stre
     const driver = yield* GitVcsDriver.makeVcsDriverShape();
     const captureDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
       Effect.provideService(VcsProcess.VcsProcess, {
-        run: (input) => {
+        ...liveProcess,
+        runGit: (input) => {
           if (input.operation === operation) {
             started++;
             if (input.onStdoutChunk !== undefined) streamed++;
           }
-          return liveProcess.run(input);
+          return liveProcess.runGit(input);
         },
       }),
     );
@@ -2562,9 +2641,13 @@ it.effect("git metrics finalize cancellation without exposing arbitrary operatio
   Effect.gen(function* () {
     const started = yield* Deferred.make<void>();
     const process = yield* VcsProcess.make.pipe(
-      Effect.provideService(ProcessRunner.ProcessRunner, {
-        run: () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
-      }),
+      Effect.provide(ProcessRunner.layer),
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() =>
+          Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+        ),
+      ),
     );
     const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
       Effect.provideService(VcsProcess.VcsProcess, process),
@@ -2595,31 +2678,35 @@ it.effect("git metrics count fsync fallback and transient retry subprocesses sep
     let attempts = 0;
     const process = yield* VcsProcess.make.pipe(
       Effect.provideService(HostProcess.Platform, "darwin"),
-      Effect.provideService(ProcessRunner.ProcessRunner, {
-        run: (input) =>
-          Effect.gen(function* () {
-            attempts++;
-            yield* TestClock.adjust("250 millis");
-            if (attempts === 2) {
-              assert.include(input.args, "core.fsyncMethod=writeout-only");
-              yield* Deferred.succeed(retryReady, undefined);
-            }
-            return {
-              code: ChildProcessSpawner.ExitCode(attempts < 3 ? 128 : 0),
-              stdout: "",
-              stderr:
-                attempts === 1
-                  ? "fatal: fsync error on '.git/objects/test': Operation not supported"
-                  : attempts === 2
-                    ? "fatal: Unable to create '/repo/.git/index.lock': File exists."
-                    : "",
-              timedOut: false,
-              stdoutTruncated: false,
-              stderrTruncated: false,
-              stdoutInvalidUtf8: false,
-              stderrInvalidUtf8: false,
-            };
+      Effect.provide(ProcessRunner.layer),
+      Effect.provideService(GitProcess.GitProcess, {
+        prepare: (input) =>
+          Effect.succeed({
+            command: "git",
+            resolvedCommand: "git",
+            resolvedArgs: input.args,
+            shell: false,
+            spawn: () =>
+              Effect.gen(function* () {
+                attempts++;
+                yield* TestClock.adjust("250 millis");
+                if (attempts === 2) {
+                  assert.include(input.args, "core.fsyncMethod=writeout-only");
+                  yield* Deferred.succeed(retryReady, undefined);
+                }
+                return makeStubHandle({
+                  code: attempts < 3 ? 128 : 0,
+                  stdout: "",
+                  stderr:
+                    attempts === 1
+                      ? "fatal: fsync error on '.git/objects/test': Operation not supported"
+                      : attempts === 2
+                        ? "fatal: Unable to create '/repo/.git/index.lock': File exists."
+                        : "",
+                });
+              }),
           }),
+        spawn: () => Effect.die("unused"),
       }),
     );
     const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(

@@ -544,15 +544,13 @@ const contextHost = (context: SourceControlProvider.SourceControlProviderContext
 export const make = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
   const sourceControlHost = yield* SourceControlHost.SourceControlHost;
-  const process = sourceControlHost.process;
   const environment = yield* HostProcess.Environment;
   const git = sourceControlHost.git;
   const fileSystem = yield* FileSystem.FileSystem;
 
   const gitRead = (cwd: string, args: ReadonlyArray<string>) =>
-    process.run({
+    git.runAutomaticProcess({
       operation: "GitHubSourceControlProvider.resolveRepository",
-      command: "git",
       args,
       cwd,
       allowNonZeroExit: true,
@@ -805,6 +803,13 @@ export const make = Effect.gen(function* () {
       args,
     });
 
+  const runGitExplicit = (cwd: string, operation: string, args: ReadonlyArray<string>) =>
+    git.executeExplicit({
+      operation: `GitHubSourceControlProvider.checkoutPullRequest.${operation}`,
+      cwd,
+      args,
+    });
+
   const checkoutPullRequest = Effect.fn("GitHubSourceControlProvider.checkoutPullRequest")(
     function* (input: {
       readonly cwd: string;
@@ -882,7 +887,7 @@ export const make = Effect.gen(function* () {
 
       const target = yield* Effect.gen(function* () {
         const remoteName = yield* headRemote;
-        yield* git.fetchRemoteTrackingBranch({
+        yield* git.fetchRemoteTrackingBranchExplicit({
           cwd: input.cwd,
           remoteName,
           remoteBranch: pullRequest.headRefName,
@@ -894,7 +899,7 @@ export const make = Effect.gen(function* () {
       }).pipe(
         Effect.catch(() =>
           Effect.gen(function* () {
-            yield* runGit(input.cwd, "fetchPullRef", [
+            yield* runGitExplicit(input.cwd, "fetchPullRef", [
               "fetch",
               "--quiet",
               "--no-tags",
@@ -918,7 +923,7 @@ export const make = Effect.gen(function* () {
         }
         yield* Effect.scoped(git.switchRef({ cwd: input.cwd, refName: localBranch }));
         if (exists) {
-          yield* runGit(
+          yield* runGitExplicit(
             input.cwd,
             "sync",
             input.force === true

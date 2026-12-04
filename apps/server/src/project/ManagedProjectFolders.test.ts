@@ -163,18 +163,18 @@ it.effect("offers a Scratch folder when Git is not installed", () =>
         assert.equal(yield* requireRoot, path.resolve(baseDir, "scratch"));
       }),
     {
-      vcsProcess: Layer.succeed(VcsProcess.VcsProcess, {
-        run: (input) =>
+      vcsProcess: Layer.mock(VcsProcess.VcsProcess)({
+        runGit: (input) =>
           Effect.fail(
             new VcsProcessSpawnError({
               operation: input.operation,
-              command: input.command,
+              command: "git",
               cwd: input.cwd,
               cause: PlatformError.systemError({
                 _tag: "NotFound",
                 module: "ChildProcess",
                 method: "spawn",
-                syscall: `spawn ${input.command}`,
+                syscall: "spawn git",
               }),
             }),
           ),
@@ -198,14 +198,15 @@ it.effect("offers the Scratch folder once a Git check that timed out is asked ag
         Effect.map(VcsProcess.make, (real) => {
           let timedOut = false;
           return VcsProcess.VcsProcess.of({
-            run: (input) =>
+            run: real.run,
+            runGit: (input) =>
               Effect.suspend(() => {
-                if (timedOut) return real.run(input);
+                if (timedOut) return real.runGit(input);
                 timedOut = true;
                 return Effect.fail(
                   new VcsProcessTimeoutError({
                     operation: input.operation,
-                    command: input.command,
+                    command: "git",
                     cwd: input.cwd,
                     timeoutMs: 5_000,
                   }),

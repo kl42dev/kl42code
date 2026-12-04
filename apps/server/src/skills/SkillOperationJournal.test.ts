@@ -34,8 +34,22 @@ import { runMigrations } from "../persistence/Migrations.ts";
 import type { ProvedTarget } from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as Journal from "./SkillOperationJournal.ts";
+import { pickSkillTreeIdentity } from "./skillIdentity.ts";
 import { encodeSkillTreeArchive } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
+
+const nativeEntryIdentity = Effect.fn("SkillOperationJournal.test.nativeEntryIdentity")(function* (
+  parentPath: string,
+  name: string,
+) {
+  using lib = openSkillTreeNative(yield* HostProcess.Platform, yield* HostProcess.Architecture);
+  const fd = lib.native.openRoot(parentPath);
+  try {
+    return pickSkillTreeIdentity(lib.native.statAt(fd, name)!);
+  } finally {
+    lib.native.close(fd);
+  }
+});
 
 const MiB = 1024 * 1024;
 const setup = Layer.provideMerge(
@@ -2446,10 +2460,14 @@ it.effect(
 
           const rootStat = NodeFS.lstatSync(root, { bigint: true });
           assert.strictEqual(Number(rootStat.mode & 0o777n), 0o700);
-          assert.deepStrictEqual(slot.locator.directory.identity, {
-            dev: rootStat.dev,
-            ino: rootStat.ino,
-          });
+          assert.strictEqual(slot.locator.directory.identity.dev, rootStat.dev);
+          assert.strictEqual(slot.locator.directory.identity.ino, rootStat.ino);
+          if (
+            rootStat.birthtimeNs !== 0n ||
+            slot.locator.directory.identity.birthtimeNs !== undefined
+          ) {
+            assert.strictEqual(slot.locator.directory.identity.birthtimeNs, rootStat.birthtimeNs);
+          }
           assert.isTrue(Object.isFrozen(slot));
           assert.isTrue(Object.isFrozen(slot.locator));
 
@@ -2745,11 +2763,10 @@ it.live(
           yield* slot.recordCaptured(captured.archive.fileIdentity);
 
           const stagedPath = path.join(root, slot.locator.fileName);
-          const stagedStat = NodeFS.lstatSync(stagedPath, { bigint: true });
-          assert.deepStrictEqual(captured.archive.fileIdentity, {
-            dev: stagedStat.dev,
-            ino: stagedStat.ino,
-          });
+          assert.deepStrictEqual(
+            captured.archive.fileIdentity,
+            yield* nativeEntryIdentity(root, slot.locator.fileName),
+          );
 
           // Digest spelling boundary: bare hex (missing "sha256:") is refused with invalid-plan.
           const bareHexRefusal = yield* journal
@@ -2809,8 +2826,10 @@ it.live(
           assert.isFalse(NodeFS.existsSync(stagedPath));
           const finalPath = path.join(root, reserved.operation.opId, "0.bin");
           const finalStat = NodeFS.lstatSync(finalPath, { bigint: true });
-          assert.strictEqual(finalStat.dev, stagedStat.dev);
-          assert.strictEqual(finalStat.ino, stagedStat.ino);
+          assert.deepStrictEqual(
+            yield* nativeEntryIdentity(path.dirname(finalPath), "0.bin"),
+            captured.archive.fileIdentity,
+          );
           assert.strictEqual(finalStat.size, BigInt(captured.archive.byteLength));
 
           // Reusing an already-adopted handle is refused; closing slotScope leaves the adopted file intact.
@@ -3900,11 +3919,10 @@ it.live(
               assert.strictEqual(located.operation.opId, opId);
               assert.lengthOf(located.locators, 2);
               const opDirPath = path.join(undoRoot, opId);
-              const opDirStat = NodeFS.lstatSync(opDirPath, { bigint: true });
               assert.deepStrictEqual(located.locators[0], {
                 directory: {
                   path: opDirPath,
-                  identity: { dev: opDirStat.dev, ino: opDirStat.ino },
+                  identity: yield* nativeEntryIdentity(undoRoot, opId),
                 },
                 fileName: "0.bin",
                 sha256: encoded.archive.sha256,

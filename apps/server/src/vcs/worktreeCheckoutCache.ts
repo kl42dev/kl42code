@@ -512,6 +512,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     readonly refName: string;
     readonly checkoutWorkers: string;
     readonly lockReason?: string | undefined;
+    readonly executeHook?: typeof execute | undefined;
   }) {
     if (!(yield* gitSupported)) return false;
     const worktreePath = path.resolve(input.cwd, input.worktreePath);
@@ -656,7 +657,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     if (target === null) return false;
 
     // `git worktree add --no-checkout` skips this hook; a normal add runs it.
-    const hook = yield* execute({
+    const hook = yield* (input.executeHook ?? execute)({
       operation: "GitVcsDriver.createWorktree.postCheckout",
       cwd: worktreePath,
       args: [

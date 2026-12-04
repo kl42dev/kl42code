@@ -56,9 +56,11 @@ import {
   SkillPlacementStoreError,
 } from "./SkillPlacementStore.ts";
 import { SkillPlacements } from "./SkillPlacements.ts";
+import { pickSkillTreeIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import { makeCombinedCopyStartupObserver } from "./skillOperationRepair.ts";
 import { openSkillTreeNative, SkillTreeNativeError } from "./skillTreeNative.ts";
+import type { SkillTreeSummary } from "./skillTreeObservation.ts";
 
 const ENV_ID = EnvironmentId.make("env-c4-repair-test");
 const PROJECT_1 = ProjectId.make("project-c4-repair-1");
@@ -68,6 +70,30 @@ const SESSION: Target.SkillMutationSession = {
   scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope],
   authority: "ordinary",
 };
+
+const directoryIdentity = Effect.fn("skillOperationRepair.test.directoryIdentity")(function* (
+  path: string,
+) {
+  using lib = openSkillTreeNative(yield* HostProcess.Platform, yield* HostProcess.Architecture);
+  const fd = lib.native.openRoot(path);
+  try {
+    const identity = pickSkillTreeIdentity(lib.native.stat(fd));
+    const { birthtimeNs } = NodeFS.lstatSync(path, { bigint: true });
+    if (birthtimeNs !== 0n) assert.strictEqual(identity.birthtimeNs, birthtimeNs);
+    return identity;
+  } finally {
+    lib.native.close(fd);
+  }
+});
+
+// Without kernel birth time, ext4 can give a new directory the deleted directory's identity.
+function reusedInodeWithUnknownBirthTime(recorded: SkillTreeIdentity, observed: SkillTreeIdentity) {
+  return (
+    (recorded.birthtimeNs === undefined || observed.birthtimeNs === undefined) &&
+    recorded.dev === observed.dev &&
+    recorded.ino === observed.ino
+  );
+}
 
 const runGit = (cwd: string, ...args: string[]): string =>
   NodeChildProcess.execFileSync(
@@ -402,6 +428,122 @@ const createRepairFixture = Effect.fn("SkillOperationRepairTest.createFixture")(
 );
 
 const runLayer = Layer.merge(NodeServices.layer, NodeCrypto.layer);
+
+it.live.each([
+  "reconcile-before-placement",
+  "reconcile-published-placement",
+  "repair-restore",
+] as const)("retains the recorded birth time in %s when Repair observes none", (mode) =>
+  Effect.gen(function* () {
+    if (!isSupportedWorkerHost(yield* HostProcess.Platform, yield* HostProcess.Architecture))
+      return;
+    const fx = yield* createRepairFixture();
+    const leaf = "birth-time-repair";
+    const leafPath = fx.path.join(fx.repo, ".agents", "skills", leaf);
+    const published: SkillTreeIdentity[] = [];
+    let repairing = false;
+    const withoutBirthTime = (tree: SkillTreeSummary): SkillTreeSummary => ({
+      ...tree,
+      identity: { dev: tree.identity.dev, ino: tree.identity.ino },
+    });
+    const runtime = fx.buildRuntimeLayer({
+      wrapWorker: (real) => ({
+        ...real,
+        publishCopy: (...args) =>
+          real.publishCopy(...args).pipe(
+            Effect.map((image) => {
+              const identity = {
+                ...image.identity,
+                birthtimeNs: image.identity.birthtimeNs ?? BigInt(published.length + 1),
+              };
+              published.push(identity);
+              return { ...image, identity };
+            }),
+          ),
+        dispatch: (job) =>
+          job.op === "discard"
+            ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+            : real.dispatch(job),
+        observe: (...args) =>
+          real
+            .observe(...args)
+            .pipe(
+              Effect.map((observed) =>
+                repairing && observed.kind === "tree-summary"
+                  ? withoutBirthTime(observed)
+                  : observed,
+              ),
+            ),
+        restore: (...args) => real.restore(...args).pipe(Effect.map(withoutBirthTime)),
+      }),
+    });
+    yield* Effect.gen(function* () {
+      const startup = yield* Startup.SkillOperationStartup;
+      assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+      const placements = yield* SkillPlacements;
+      const store = yield* SkillPlacementStore;
+      const ref = (version: string) =>
+        fx.importSkillPackage({
+          packageId: `pkg-repair-birth-${version}`,
+          componentId: leaf,
+          skillMd: `---\nname: ${leaf}\ndescription: ${version}\n---\n${version}\n`,
+        });
+      const installed = yield* fx.installSkillCopy({
+        leaf,
+        destination: { kind: "registered", projectId: PROJECT_1 },
+        ref: yield* ref("v1"),
+        requestId: "req-birth-install",
+      });
+      const update = yield* placements.previewCopyUpdate({
+        session: SESSION,
+        environmentId: ENV_ID,
+        placementId: installed.placementId,
+        ref: yield* ref("v2"),
+      });
+      assert.strictEqual(update.status, "ready");
+      if (update.status !== "ready") return;
+      const interrupted = yield* placements.applyCopyUpdate({
+        session: SESSION,
+        environmentId: ENV_ID,
+        reviewId: update.reviewId,
+        requestId: SkillOperationRequestId.make("req-birth-update"),
+      });
+      assert.strictEqual(interrupted.operation.status, "repair-required");
+      assert.lengthOf(published, 2);
+      const quarantine = fx.path.join(
+        fx.repo,
+        `.t3-skill-quarantine-${interrupted.operation.opId}`,
+      );
+      if (mode === "reconcile-published-placement") {
+        NodeFS.renameSync(quarantine, fx.path.join(fx.root, "old-tree"));
+      } else {
+        NodeFS.renameSync(leafPath, fx.path.join(fx.root, "published-tree"));
+        if (mode === "reconcile-before-placement") NodeFS.renameSync(quarantine, leafPath);
+      }
+      repairing = true;
+      const repair = yield* placements.previewCopyRepair({
+        session: SESSION,
+        environmentId: ENV_ID,
+        opId: interrupted.operation.opId,
+        disposition: mode === "repair-restore" ? "restore" : "acknowledge",
+      });
+      assert.strictEqual(repair.status, "ready");
+      if (repair.status !== "ready") return;
+      const applied = yield* placements.applyCopyRepair({
+        session: SESSION,
+        environmentId: ENV_ID,
+        reviewId: repair.reviewId,
+        requestId: SkillOperationRequestId.make("req-birth-repair"),
+      });
+      assert.strictEqual(applied.operation.status, "applied");
+      const record = Option.getOrThrow(yield* store.findPlacementById(installed.placementId));
+      assert.deepStrictEqual(
+        record.realizations[0]?.entryIdentity,
+        mode === "reconcile-published-placement" ? published[1] : published[0],
+      );
+    }).pipe(Effect.provide(runtime));
+  }).pipe(Effect.provide(runLayer)),
+);
 
 describe("skillOperationRepair — Repair 1 (Intact quarantine restore)", () => {
   it.live(
@@ -1682,25 +1824,19 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
             fx.repo,
             `.t3-skill-quarantine-${foreignOpId}`,
           );
-          const oldTreeIno = NodeFS.lstatSync(foreignQuarantinePath, { bigint: true }).ino;
-          // Create the foreign directory while the old tree's inode is still allocated so ext4
-          // cannot reuse the deleted quarantine's inode number for the new foreign leaf.
-          const leafForeignStaging = fx.path.join(
-            fx.repo,
-            ".agents",
-            "skills",
-            `${leafForeign}-staging`,
+          NodeFS.renameSync(foreignQuarantinePath, leafForeignPath);
+          const oldTree = yield* directoryIdentity(leafForeignPath);
+          assert.deepStrictEqual(
+            Option.getOrThrow(yield* store.findPlacementById(instForeign.placementId))
+              .realizations[0]?.entryIdentity,
+            oldTree,
           );
-          NodeFS.mkdirSync(leafForeignStaging, { recursive: true });
-          NodeFS.writeFileSync(fx.path.join(leafForeignStaging, "user.txt"), "unadopted-foreign\n");
-          NodeFS.rmSync(foreignQuarantinePath, {
-            recursive: true,
-            force: true,
-          });
-          NodeFS.renameSync(leafForeignStaging, leafForeignPath);
-          assert.notStrictEqual(
-            NodeFS.lstatSync(leafForeignPath, { bigint: true }).ino,
-            oldTreeIno,
+          NodeFS.rmSync(leafForeignPath, { recursive: true });
+          NodeFS.mkdirSync(leafForeignPath);
+          NodeFS.writeFileSync(fx.path.join(leafForeignPath, "user.txt"), "unadopted-foreign\n");
+          const legacyReuse = reusedInodeWithUnknownBirthTime(
+            oldTree,
+            yield* directoryIdentity(leafForeignPath),
           );
 
           const ackForeignPrev = yield* placements.previewCopyRepair({
@@ -1711,9 +1847,12 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           });
           assert.strictEqual(ackForeignPrev.status, "ready");
           if (ackForeignPrev.status !== "ready") return;
-          assert.isTrue(ackForeignPrev.disclosures.unadoptedLeafPreserved);
-          assert.isTrue(ackForeignPrev.disclosures.releasesOwnership);
-          assert.strictEqual(ackForeignPrev.disclosures.reconciledLeafState, "unadopted-occupant");
+          assert.strictEqual(ackForeignPrev.disclosures.unadoptedLeafPreserved, !legacyReuse);
+          assert.strictEqual(ackForeignPrev.disclosures.releasesOwnership, !legacyReuse);
+          assert.strictEqual(
+            ackForeignPrev.disclosures.reconciledLeafState,
+            legacyReuse ? "edited-before-tree" : "unadopted-occupant",
+          );
 
           const ackForeignRes = yield* placements.applyCopyRepair({
             session: SESSION,
@@ -1726,7 +1865,10 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
             NodeFS.readFileSync(fx.path.join(leafForeignPath, "user.txt"), "utf8"),
             "unadopted-foreign\n",
           );
-          assert.isTrue(Option.isNone(yield* store.findPlacementById(instForeign.placementId)));
+          assert.strictEqual(
+            Option.isNone(yield* store.findPlacementById(instForeign.placementId)),
+            !legacyReuse,
+          );
 
           // (b2) install-copy (no beforePlacement) with foreign occupant -> placementEffect "none", occupant preserved.
           const leafInstForeign = "ack-inst-foreign";
@@ -1787,9 +1929,50 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
             ref: v1Ref,
             requestId: "req-ack-inst-edited",
           });
+          const sql = yield* SqlClient.SqlClient;
+          const editedIdentity = yield* directoryIdentity(leafEditedPath);
+          const legacyEntry = `dev:${editedIdentity.dev}:ino:${editedIdentity.ino}`;
+          yield* sql`UPDATE skill_realizations SET entry_identity = ${legacyEntry} WHERE placement_id = ${instEdited.placementId}`;
+          const oldReceiptRows = yield* sql<{ receipt_json: string }>`
+            UPDATE skill_operation_steps SET receipt_json = json_remove(receipt_json, '$.identity.birthtimeNs')
+            WHERE op_id = ${instEdited.opId} AND json_extract(receipt_json, '$.kind') = 'tree' RETURNING receipt_json
+          `;
+          assert.lengthOf(oldReceiptRows, 1);
+          const storedRealization = sql<{ entry_identity: string; checkout_locator_json: string }>`
+            SELECT entry_identity, checkout_locator_json FROM skill_realizations WHERE placement_id = ${instEdited.placementId}
+          `;
+          const legacyRows = yield* storedRealization;
+          assert.strictEqual(legacyRows[0]?.entry_identity, legacyEntry);
+          yield* Effect.gen(function* () {
+            const restarted = yield* Startup.SkillOperationStartup;
+            assert.strictEqual((yield* restarted.classifyOnStart()).readiness, "ready");
+            const reopenedPlacements = yield* SkillPlacements;
+            const legacyUndo = yield* reopenedPlacements.previewCopyUndo({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: instEdited.opId,
+            });
+            assert.strictEqual(legacyUndo.status, "ready");
+          }).pipe(Effect.provide(Layer.fresh(fx.buildRuntimeLayer())));
           const beforeEditedRow = Option.getOrThrow(
             yield* store.findPlacementById(instEdited.placementId),
           );
+          assert.deepStrictEqual(beforeEditedRow.realizations[0]?.entryIdentity, {
+            dev: editedIdentity.dev,
+            ino: editedIdentity.ino,
+          });
+          const staleDelete = yield* store.validateCopyPlacementDeleteDraft({
+            placementId: instEdited.placementId,
+            expectedRowVersion: beforeEditedRow.placement.rowVersion + 1,
+            realizationCheckoutKey: beforeEditedRow.realizations[0]!.checkoutKey,
+            expectedOwnedRootId: beforeEditedRow.realizations[0]!.ownedRootId,
+            expectedEntryIdentity: editedIdentity,
+          });
+          assert.strictEqual(
+            (yield* Effect.flip(store.deleteCopyPlacementCas(staleDelete))).reason,
+            "version-conflict",
+          );
+          assert.deepStrictEqual(yield* storedRealization, legacyRows);
           const origInstalledFp = beforeEditedRow.placement.installedFingerprint!;
           const origTreeFp = beforeEditedRow.realizations[0]!.treeFingerprint!;
           blockDiscard = true;
@@ -1830,6 +2013,8 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           assert.isFalse(ackEditedPrev.disclosures.releasesOwnership);
           assert.strictEqual(ackEditedPrev.disclosures.reconciledLeafState, "edited-before-tree");
 
+          assert.deepStrictEqual(yield* storedRealization, legacyRows);
+
           const ackEditedRes = yield* placements.applyCopyRepair({
             session: SESSION,
             environmentId: ENV_ID,
@@ -1843,6 +2028,11 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           );
           const afterEditedRow = Option.getOrThrow(
             yield* store.findPlacementById(instEdited.placementId),
+          );
+          assert.deepStrictEqual(afterEditedRow.realizations[0]?.entryIdentity, editedIdentity);
+          assert.strictEqual(
+            (yield* storedRealization)[0]?.checkout_locator_json,
+            legacyRows[0]?.checkout_locator_json,
           );
           assert.strictEqual(afterEditedRow.placement.rowVersion, 2);
           assert.strictEqual(afterEditedRow.placement.installedFingerprint, origInstalledFp);
@@ -4425,10 +4615,10 @@ describe("skillOperationRepair — Repair cuts with real worker and journal rest
         .realizations[0]?.entryIdentity;
       assert.isNotNull(recordedIdentity);
       if (recordedIdentity === null || recordedIdentity === undefined) return;
-      const publishedStat = NodeFS.lstatSync(input.leafPath, { bigint: true });
-      // Branch on inode equality because inode numbers are reused on ext4.
-      const reusedRecordedIdentity =
-        publishedStat.dev === recordedIdentity.dev && publishedStat.ino === recordedIdentity.ino;
+      const publishedIdentity = yield* directoryIdentity(input.leafPath);
+      if (publishedIdentity.birthtimeNs !== undefined)
+        assert.isDefined(recordedIdentity.birthtimeNs);
+      const legacyReuse = reusedInodeWithUnknownBirthTime(recordedIdentity, publishedIdentity);
 
       const nextPrev = yield* placements.previewCopyRepair({
         session: SESSION,
@@ -4440,7 +4630,7 @@ describe("skillOperationRepair — Repair cuts with real worker and journal rest
       if (nextPrev.status !== "ready") return;
       assert.deepStrictEqual(nextPrev.offeredDispositions, ["acknowledge"]);
       assert.strictEqual(nextPrev.priorRepairId, input.repairOpId);
-      if (reusedRecordedIdentity) {
+      if (legacyReuse) {
         assert.isFalse(nextPrev.disclosures.unadoptedLeafPreserved);
         assert.isFalse(nextPrev.disclosures.releasesOwnership);
         assert.strictEqual(nextPrev.disclosures.reconciledLeafState, "before-tree");
@@ -4466,7 +4656,7 @@ describe("skillOperationRepair — Repair cuts with real worker and journal rest
         "retired",
       );
       const placementAfter = yield* store.findPlacementById(input.placementId);
-      if (reusedRecordedIdentity) {
+      if (legacyReuse) {
         assert.isTrue(Option.isSome(placementAfter));
       } else {
         assert.isTrue(Option.isNone(placementAfter));
@@ -5438,8 +5628,8 @@ await runSkillMutationWorker({
           ),
         );
 
-        // Phase 2: fresh journal restart -> startup settles repair-required;
-        // next Preview offers single acknowledge (row 6 if new inode, or row 4 if ext4 reused inode).
+        // After restart, Preview offers Acknowledge. A different inode or birth time selects row 6.
+        // A reused inode with either birth time unknown selects row 4.
         yield* Effect.gen(function* () {
           const startup = yield* Startup.SkillOperationStartup;
           const journal = yield* Journal.SkillOperationJournal;

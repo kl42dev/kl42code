@@ -2,6 +2,8 @@ import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { sameIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
+
 const SKILL_CHECKOUT_WITNESS_JSON_BYTES_LIMIT = 8192;
 export const SKILL_WITNESS_STRICT_SCHEMA = { onExcessProperty: "error" } as const;
 
@@ -9,9 +11,15 @@ const DecimalIdSchema = Schema.String.check(Schema.isPattern(/^-?(?:0|[1-9][0-9]
 const PathStringSchema = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096));
 const CheckoutKeySchema = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024));
 
-export const SkillSerializedIdentitySchema = Schema.Struct({
+const PathIdentitySchema = Schema.Struct({
   dev: DecimalIdSchema,
   ino: DecimalIdSchema,
+});
+export const SkillSerializedIdentitySchema = Schema.Struct({
+  ...PathIdentitySchema.fields,
+  birthtimeNs: Schema.optionalKey(
+    Schema.String.check(Schema.isPattern(/^-?(?:0|[1-9][0-9]{0,27})$/u)),
+  ),
 });
 export type SkillSerializedIdentity = typeof SkillSerializedIdentitySchema.Type;
 
@@ -30,9 +38,9 @@ export const SkillCheckoutWitnessGitSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("owned"),
     commonDirPath: PathStringSchema,
-    commonDirIdentity: SkillSerializedIdentitySchema,
+    commonDirIdentity: PathIdentitySchema,
     gitDirPath: PathStringSchema,
-    gitDirIdentity: SkillSerializedIdentitySchema,
+    gitDirIdentity: PathIdentitySchema,
   }),
   Schema.Struct({
     kind: Schema.Literal("none"),
@@ -50,8 +58,8 @@ export const SkillCheckoutWitnessSchema = Schema.Struct({
   workspaceRoot: Schema.NullOr(PathStringSchema),
   rootKind: Schema.Literal(".agents/skills"),
   boundaryPath: PathStringSchema,
-  boundaryIdentity: SkillSerializedIdentitySchema,
-  parentIdentities: Schema.Array(SkillSerializedIdentitySchema).check(
+  boundaryIdentity: PathIdentitySchema,
+  parentIdentities: Schema.Array(PathIdentitySchema).check(
     Schema.isMinLength(2),
     Schema.isMaxLength(2),
   ),
@@ -63,38 +71,27 @@ const StoredWitnessSchema = Schema.fromJsonString(SkillCheckoutWitnessSchema);
 const encodeStoredWitness = Schema.encodeEffect(StoredWitnessSchema);
 const decodeStoredWitness = Schema.decodeUnknownEffect(StoredWitnessSchema);
 
-export function serializeSkillIdentity(identity: {
-  readonly dev: bigint;
-  readonly ino: bigint;
-}): SkillSerializedIdentity {
+export function serializeSkillIdentity(identity: SkillTreeIdentity): SkillSerializedIdentity {
   return {
     dev: identity.dev.toString(),
     ino: identity.ino.toString(),
+    ...(identity.birthtimeNs === undefined ? {} : { birthtimeNs: identity.birthtimeNs.toString() }),
   };
 }
 
-export function parseSkillIdentity(identity: SkillSerializedIdentity): {
-  readonly dev: bigint;
-  readonly ino: bigint;
-} {
+export function parseSkillIdentity(identity: SkillSerializedIdentity): SkillTreeIdentity {
   return {
     dev: BigInt(identity.dev),
     ino: BigInt(identity.ino),
+    ...(identity.birthtimeNs === undefined ? {} : { birthtimeNs: BigInt(identity.birthtimeNs) }),
   };
 }
 
 export function matchesSerializedSkillIdentity(
-  actual: { readonly dev: bigint; readonly ino: bigint },
+  actual: SkillTreeIdentity,
   expected: SkillSerializedIdentity,
 ): boolean {
-  return actual.dev.toString() === expected.dev && actual.ino.toString() === expected.ino;
-}
-
-function sameSerializedIdentity(
-  left: SkillSerializedIdentity,
-  right: SkillSerializedIdentity,
-): boolean {
-  return left.dev === right.dev && left.ino === right.ino;
+  return sameIdentity(serializeSkillIdentity(actual), expected);
 }
 
 function sameRequestedDestination(
@@ -131,10 +128,10 @@ export function sameSkillCheckoutWitness(
     left.workspaceRoot !== right.workspaceRoot ||
     left.rootKind !== right.rootKind ||
     left.boundaryPath !== right.boundaryPath ||
-    !sameSerializedIdentity(left.boundaryIdentity, right.boundaryIdentity) ||
+    !sameIdentity(left.boundaryIdentity, right.boundaryIdentity) ||
     left.parentIdentities.length !== right.parentIdentities.length ||
     !left.parentIdentities.every((parent, index) =>
-      sameSerializedIdentity(parent, right.parentIdentities[index]!),
+      sameIdentity(parent, right.parentIdentities[index]!),
     ) ||
     left.git.kind !== right.git.kind
   ) {
@@ -143,9 +140,9 @@ export function sameSkillCheckoutWitness(
   if (left.git.kind === "owned" && right.git.kind === "owned") {
     return (
       left.git.commonDirPath === right.git.commonDirPath &&
-      sameSerializedIdentity(left.git.commonDirIdentity, right.git.commonDirIdentity) &&
+      sameIdentity(left.git.commonDirIdentity, right.git.commonDirIdentity) &&
       left.git.gitDirPath === right.git.gitDirPath &&
-      sameSerializedIdentity(left.git.gitDirIdentity, right.git.gitDirIdentity)
+      sameIdentity(left.git.gitDirIdentity, right.git.gitDirIdentity)
     );
   }
   return (

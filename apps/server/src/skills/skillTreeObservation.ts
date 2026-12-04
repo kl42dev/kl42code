@@ -18,6 +18,7 @@ import {
   type EncodedSkillTreeArchive,
   type SkillTreeArchiveEntry,
 } from "./skillTreeArchive.ts";
+import { pickSkillTreeIdentity, sameIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
 import type { SkillTreeNative, SkillTreeStat } from "./skillTreeNative.ts";
 
 export const SkillTreeObservationLimitKindSchema = Schema.Literals([
@@ -48,7 +49,6 @@ export class SkillTreeObservationError extends Schema.TaggedError<
 
 export const isSkillTreeObservationError = Schema.is(SkillTreeObservationError);
 
-export type SkillTreeIdentity = Pick<SkillTreeStat, "dev" | "ino">;
 type TreeEntry =
   | (SkillTreeStat & { readonly path: string; readonly kind: "directory"; readonly sha256: null })
   | (SkillTreeStat & {
@@ -105,8 +105,6 @@ export function summarizeSkillTreeImage(image: SkillTreeImage): SkillTreeSummary
 
 const limits = SKILL_MATERIALIZATION_LIMITS;
 const maxEntries = limits.maxFiles * (limits.maxDepth + 1);
-export const sameIdentity = (left: SkillTreeIdentity, right: SkillTreeIdentity) =>
-  left.dev === right.dev && left.ino === right.ino;
 export const sameStat = (left: SkillTreeStat, right: SkillTreeStat | null): boolean =>
   right !== null &&
   sameIdentity(left, right) &&
@@ -379,10 +377,9 @@ function walkSkillTree(
   const root = walk(parent, leaf, "", 0);
   recheck(parent, leaf, root);
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  const { dev, ino } = entries[0]!;
   const image: SkillTreeImage = {
     kind: "tree",
-    identity: { dev, ino },
+    identity: pickSkillTreeIdentity(entries[0]!),
     digest: digestSkillTreeEntries(entries, entries[0]!.mode),
     descriptorDigest: digestSkillFileDescriptors(
       entries.flatMap((entry) =>

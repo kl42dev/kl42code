@@ -35,6 +35,9 @@ const unexpectedGit = (operation: string) => () =>
 
 const failingGit: Git = {
   execute: unexpectedGit("execute"),
+  executeExplicit: unexpectedGit("executeExplicit"),
+  runAutomaticProcess: unexpectedGit("runAutomaticProcess"),
+  runExplicitProcess: unexpectedGit("runExplicitProcess"),
   resolveCommit: unexpectedGit("resolveCommit"),
   remotes: unexpectedGit("remotes"),
   readConfigValue: unexpectedGit("readConfigValue"),
@@ -43,9 +46,11 @@ const failingGit: Git = {
   listLocalBranchNames: unexpectedGit("listLocalBranchNames"),
   fetchRemoteBranch: unexpectedGit("fetchRemoteBranch"),
   fetchRemoteTrackingBranch: unexpectedGit("fetchRemoteTrackingBranch"),
+  fetchRemoteTrackingBranchExplicit: unexpectedGit("fetchRemoteTrackingBranchExplicit"),
   setBranchUpstream: unexpectedGit("setBranchUpstream"),
   createBranch: unexpectedGit("createBranch"),
   writeConfigValue: unexpectedGit("writeConfigValue"),
+  writeConfigValueExplicit: unexpectedGit("writeConfigValueExplicit"),
   switchRef: unexpectedGit("switchRef"),
 };
 
@@ -57,14 +62,25 @@ export const layer = (
       const settings = yield* Ref.make(options.settings ?? DEFAULT_SERVER_SETTINGS);
       const update = (patch: ServerSettingsPatch) =>
         Ref.updateAndGet(settings, (current) => applyServerSettingsPatch(current, patch));
+      const processRun: SourceControlHost.SourceControlHost["Service"]["process"]["run"] =
+        options.process?.run ??
+        ((input) => Effect.die(`Unexpected ${input.command} run in ${input.operation}.`));
+      const runGitProcess: Git["runAutomaticProcess"] = (input) =>
+        processRun({ ...input, command: "git" });
       const host = SourceControlHost.SourceControlHost.of({
         settings: { get: Ref.get(settings), getWithSecrets: () => Ref.get(settings), update },
-        process: {
-          run:
-            options.process?.run ??
-            ((input) => Effect.die(`Unexpected ${input.command} run in ${input.operation}.`)),
+        process: { run: processRun },
+        git: {
+          ...failingGit,
+          executeExplicit: options.git?.execute ?? failingGit.executeExplicit,
+          fetchRemoteTrackingBranchExplicit:
+            options.git?.fetchRemoteTrackingBranch ?? failingGit.fetchRemoteTrackingBranchExplicit,
+          writeConfigValueExplicit:
+            options.git?.writeConfigValue ?? failingGit.writeConfigValueExplicit,
+          runAutomaticProcess: runGitProcess,
+          runExplicitProcess: runGitProcess,
+          ...options.git,
         },
-        git: { ...failingGit, ...options.git },
       });
       return Context.make(SourceControlHost.SourceControlHost, host).pipe(
         Context.add(TestSourceControlHostSettings, {

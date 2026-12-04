@@ -187,8 +187,12 @@ describe("skillTreeArchive", () => {
     const encoded = encodeSkillTreeArchive([{ kind: "directory", path: "", mode: 0o500 }]);
     assert.isTrue(encoded.ok);
     if (!encoded.ok) return;
-    assert.strictEqual(encoded.archive.byteLength, 30);
-    const decoded = decodeSkillTreeArchive(encoded.archive.bytes);
+    const legacyV1 = Buffer.from(
+      "5433534b4152430000010000000000010000001e01000140000000000000",
+      "hex",
+    );
+    assert.deepStrictEqual(Buffer.from(encoded.archive.bytes), legacyV1);
+    const decoded = decodeSkillTreeArchive(legacyV1);
     assert.isTrue(decoded.ok);
     if (!decoded.ok) return;
     assert.deepStrictEqual(decoded.archive.entries, [{ kind: "directory", path: "", mode: 0o500 }]);

@@ -72,7 +72,7 @@ export const discovery = {
 
 export const makeDiscovery = Effect.gen(function* () {
   const cli = yield* ForgejoCli.ForgejoCli;
-  const { process } = yield* SourceControlHost.SourceControlHost;
+  const { git, process } = yield* SourceControlHost.SourceControlHost;
   const listLogins = cli.listLogins;
   if (!listLogins) return discovery;
   return {
@@ -81,10 +81,9 @@ export const makeDiscovery = Effect.gen(function* () {
     label: discovery.label,
     installHint: discovery.installHint,
     probe: Effect.fn("ForgejoSourceControlProvider.discovery")(function* (cwd: string) {
-      const remoteUrl = yield* process
-        .run({
+      const remoteUrl = yield* git
+        .runAutomaticProcess({
           operation: "source-control.discovery.remote",
-          command: "git",
           args: ["remote", "get-url", "origin"],
           cwd,
           allowNonZeroExit: true,
@@ -303,7 +302,7 @@ interface UnfilteredPulls {
 export const make = Effect.gen(function* () {
   const cli = yield* ForgejoCli.ForgejoCli;
   const fs = yield* FileSystem.FileSystem;
-  const { process } = yield* SourceControlHost.SourceControlHost;
+  const { git } = yield* SourceControlHost.SourceControlHost;
   const request = <S extends Schema.Codec<unknown, unknown, never, never>>(
     input: ForgejoCli.ForgejoApiInput,
     schema: S,
@@ -570,9 +569,8 @@ export const make = Effect.gen(function* () {
           );
           const remote = input.context?.remoteUrl;
           const useSsh = remote && ForgejoCli.parseForgejoRemote(remote)?.ssh;
-          yield* process.run({
+          yield* git.runExplicitProcess({
             operation: "ForgejoSourceControlProvider.checkoutChangeRequest",
-            command: "git",
             cwd: input.cwd,
             args: [
               "fetch",
@@ -582,16 +580,14 @@ export const make = Effect.gen(function* () {
             ],
           });
           const branch = `pulls/${pull.number}`;
-          const existing = yield* process.run({
+          const existing = yield* git.runAutomaticProcess({
             operation: "ForgejoSourceControlProvider.checkoutChangeRequest",
-            command: "git",
             cwd: input.cwd,
             args: ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
             allowNonZeroExit: true,
           });
-          yield* process.run({
+          yield* git.runExplicitProcess({
             operation: "ForgejoSourceControlProvider.checkoutChangeRequest",
-            command: "git",
             cwd: input.cwd,
             args:
               existing.exitCode === 0
@@ -622,9 +618,8 @@ export const make = Effect.gen(function* () {
               reason: "invalid-response",
             });
           // tea leaves PR branches stale; `--keep` updates them without discarding dirty files.
-          yield* process.run({
+          yield* git.runExplicitProcess({
             operation: "ForgejoSourceControlProvider.checkoutChangeRequest",
-            command: "git",
             cwd: input.cwd,
             args: ["reset", "--keep", pull.head.sha],
           });

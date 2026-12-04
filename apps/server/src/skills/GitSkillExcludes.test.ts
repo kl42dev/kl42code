@@ -177,6 +177,13 @@ const withVcsSpy = (
           const inner = yield* VcsProcess.VcsProcess;
           return VcsProcess.VcsProcess.of({
             run: (input) => spy(input, inner.run),
+            runGit: (input) =>
+              spy({ ...input, command: "git" }, (next) =>
+                inner.runGit({
+                  ...input,
+                  ...next,
+                }),
+              ),
           });
         }),
       ),

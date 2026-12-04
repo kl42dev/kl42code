@@ -156,6 +156,7 @@ import * as TaskFolderStore from "./workspace/TaskFolderStore.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
+import * as GitProcess from "./vcs/GitProcess.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as VcsAutomaticFetchInterval from "./vcs/VcsAutomaticFetchInterval.ts";
 import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
@@ -1615,13 +1616,14 @@ const layerMakeServer = Layer.unwrap(
       Layer.provide(layerApplicationObservability),
       Layer.provideMerge(FetchHttpClient.layer),
       Layer.provide(VcsProcess.layer),
+      Layer.provide(GitProcess.layerDefault),
       Layer.provideMerge(AgentScopeLive.layer),
       Layer.provideMerge(layerPlatformServices),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
       Layer.provide(Layer.succeed(SecretStoreAdmission.SecretStoreLayoutLease, layoutLease)),
     );
   }),
-).pipe(Layer.provide(layerDefaultProcessRunner));
+).pipe(Layer.provide(layerDefaultProcessRunner), Layer.provide(GitProcess.layerDefault));
 
 export const runServer = Layer.launch(
   // For the layers above whose spawner requirement is not met by one of them.

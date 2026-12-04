@@ -9,6 +9,8 @@ import * as NodeUtil from "node:util";
 import * as Schema from "effect/Schema";
 import type { DataType, FieldType } from "ffi-rs";
 
+import type { SkillTreeIdentity } from "./skillIdentity.ts";
+
 export class SkillTreeNativeError extends Schema.TaggedError<
   SkillTreeNativeError,
   { readonly brand: unique symbol }
@@ -93,10 +95,8 @@ function leaf(name: string) {
   return name;
 }
 
-export type SkillTreeStat = {
+export type SkillTreeStat = SkillTreeIdentity & {
   readonly kind: "directory" | "file" | "link" | "special";
-  readonly dev: bigint;
-  readonly ino: bigint;
   readonly mode: number;
   readonly nlink: number;
   readonly size: bigint;
@@ -104,7 +104,10 @@ export type SkillTreeStat = {
   readonly ctime: bigint;
 };
 
-function decodeStat(raw: Buffer, darwin: boolean): SkillTreeStat {
+const STATX_BASIC_STATS = 0x7ff;
+const STATX_BTIME = 0x800;
+
+export function decodeSkillTreeStat(raw: Buffer, darwin: boolean): SkillTreeStat {
   const mode = raw.readUInt16LE(darwin ? 4 : 28);
   const format = mode & 0o170000;
   const major = darwin ? 0n : BigInt(raw.readUInt32LE(136));
@@ -112,7 +115,10 @@ function decodeStat(raw: Buffer, darwin: boolean): SkillTreeStat {
   const timestamp = (offset: number) =>
     raw.readBigInt64LE(offset) * 1_000_000_000n +
     (darwin ? raw.readBigInt64LE(offset + 8) : BigInt(raw.readUInt32LE(offset + 8)));
+  const birthtimeNs =
+    darwin || (raw.readUInt32LE(0) & STATX_BTIME) !== 0 ? timestamp(80) : undefined;
   return {
+    ...(birthtimeNs === undefined || (darwin && birthtimeNs === 0n) ? {} : { birthtimeNs }),
     kind:
       format === 0o040000
         ? "directory"
@@ -195,14 +201,17 @@ export function openSkillTreeNative(
       if (name === undefined) call(`fstat${suffix}`, [I32, U8Array], [fd, raw]);
       else call(`fstatat${suffix}`, [I32, String, U8Array, I32], [fd, name, raw, 0x20]);
     } else {
-      const basicStats = 0x7ff;
       const flags = name === undefined ? 0x1000 : 0x900;
-      call("statx", [I32, String, I32, I32, U8Array], [fd, name ?? "", flags, basicStats, raw]);
-      if ((raw.readUInt32LE(0) & basicStats) !== basicStats) {
+      call(
+        "statx",
+        [I32, String, I32, I32, U8Array],
+        [fd, name ?? "", flags, STATX_BASIC_STATS | STATX_BTIME, raw],
+      );
+      if ((raw.readUInt32LE(0) & STATX_BASIC_STATS) !== STATX_BASIC_STATS) {
         throw new SkillTreeNativeError({ call: "statx", reason: "unsupported" });
       }
     }
-    return decodeStat(raw, darwin);
+    return decodeSkillTreeStat(raw, darwin);
   };
 
   function* names(fd: number, options?: { readonly asciiOnly: true }) {

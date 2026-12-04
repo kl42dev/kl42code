@@ -556,9 +556,10 @@ const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths"
   hostIsWindows: boolean,
 ) {
   const result = yield* vcsProcess
-    .run({
+    .runGit({
       operation: "WorkspaceSearchIndex.listGitIgnoredPaths",
-      command: "git",
+      executionClass: "automatic",
+      checkout: cwd,
       args: [
         "-c",
         "core.fsmonitor=false",
@@ -668,7 +669,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const hostIsWindows = yield* HostProcess.isWindows;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const vcsProcess = yield* VcsProcess.VcsProcess;
+  const vcsProcess = yield* VcsProcess.resolveOrMake;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const internalPathGuard = Option.isSome(serverConfig)
     ? yield* makeServerInternalPathGuardForConfig(serverConfig.value)
@@ -888,9 +889,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     },
   ) {
     return yield* vcsProcess
-      .run({
+      .runGit({
         operation: "WorkspaceSearchIndex.gitGrep",
-        command: "git",
+        executionClass: "automatic",
+        checkout: cwd,
         args: [
           "-c",
           "core.quotePath=false",
@@ -1371,9 +1373,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     );
     const repositoryCwd = path.join(cwd, repository);
     const result = yield* vcsProcess
-      .run({
+      .runGit({
         operation: "WorkspaceSearchIndex.listGitIgnored",
-        command: "git",
+        executionClass: "automatic",
+        checkout: repositoryCwd,
         // fff applies ignore rules to tracked paths too, so the index is not consulted.
         args: ["-c", "core.fsmonitor=false", "check-ignore", "--no-index", "-z", "--stdin"],
         cwd: repositoryCwd,
@@ -1389,9 +1392,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       // Outside git no rules apply (git exits before reading stdin, so the cause is lost).
       // Any other failure hides the repository's links rather than leaking ones it ignores.
       const insideRepository = yield* vcsProcess
-        .run({
+        .runGit({
           operation: "WorkspaceSearchIndex.listGitIgnored",
-          command: "git",
+          executionClass: "automatic",
+          checkout: repositoryCwd,
           args: ["rev-parse", "--git-dir"],
           cwd: repositoryCwd,
           timeoutMs: 10_000,

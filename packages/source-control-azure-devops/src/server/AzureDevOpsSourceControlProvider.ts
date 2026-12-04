@@ -303,7 +303,7 @@ export const make = Effect.gen(function* () {
         };
         // An existing branch is only switched to; the caller advances it without losing commits.
         if ((yield* git.listLocalBranchNames(input.cwd)).includes(branch))
-          yield* git.fetchRemoteTrackingBranch(remoteBranch);
+          yield* git.fetchRemoteTrackingBranchExplicit(remoteBranch);
         else yield* git.fetchRemoteBranch({ ...remoteBranch, localBranch: branch });
         yield* git.switchRef({ cwd: input.cwd, refName: branch });
       },
