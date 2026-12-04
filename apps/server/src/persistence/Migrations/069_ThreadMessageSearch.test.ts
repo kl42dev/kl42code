@@ -175,8 +175,8 @@ it.effect.each(["message", "thread"])(
             ('corrupt-user', 'thread-1', 'user', 0, ${timestamp}, ${timestamp}, '{not json')
         `;
       }
-      yield* runMigrations({ toMigrationInclusive: 99 });
-      // Migration 100's index still stops on a damaged user message, a separate fix.
+      yield* runMigrations({ toMigrationInclusive: 106 });
+      // Exercise the search triggers independently of migration 107's deferred-command index.
       yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'corrupt-user'`;
       yield* runMigrations();
       const indexed = () =>
