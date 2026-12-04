@@ -5628,8 +5628,8 @@ await runSkillMutationWorker({
           ),
         );
 
-        // Phase 2: fresh journal restart -> startup settles repair-required;
-        // next Preview offers single acknowledge (row 6 if new inode, or row 4 if ext4 reused inode).
+        // After restart, Preview offers Acknowledge. A different inode or birth time selects row 6.
+        // A reused inode with either birth time unknown selects row 4.
         yield* Effect.gen(function* () {
           const startup = yield* Startup.SkillOperationStartup;
           const journal = yield* Journal.SkillOperationJournal;
