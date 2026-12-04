@@ -40,6 +40,9 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { SkillPlacementChanges } from "../skills/SkillPlacementChanges.ts";
+import * as SkillOperationJournal from "../skills/SkillOperationJournal.ts";
+import * as SkillPlacementStore from "../skills/SkillPlacementStore.ts";
 import { makeIsT3CreatedWorktree } from "../worktreeOwnership.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
@@ -105,6 +108,21 @@ export class ProjectNotEmptyError extends Schema.TaggedError<ProjectNotEmptyErro
   }
 }
 
+export class ProjectSkillsRetirementBlockedError extends Schema.TaggedError<
+  ProjectSkillsRetirementBlockedError,
+  { readonly brand: unique symbol }
+>()("ProjectSkillsRetirementBlockedError", {
+  projectId: ProjectId,
+  reason: Schema.Literals(["pending", "repair-required"]),
+}) {
+  override get message(): string {
+    return this.reason === "pending"
+      ? "Wait for the project's pending Skills operation to finish, then retry deletion. If it was interrupted, restore access to its storage and start the owning server (or restart it once active work has finished) so startup can classify the operation, then retry deletion or follow the indicated repair action."
+      : "Open Skills operation history and repair or acknowledge the project's unresolved operation, then retry deletion. You can acknowledge after a checkout was deleted or moved.";
+  }
+}
+const isProjectSkillsRetirementBlockedError = Schema.is(ProjectSkillsRetirementBlockedError);
+
 /** A change the project's rules refuse, such as an invalid script ID: the caller's input is wrong, nothing failed. */
 export class ProjectInvalidError extends Schema.TaggedError<ProjectInvalidError>()(
   "ProjectInvalidError",
@@ -124,6 +142,7 @@ export class ProjectOperationError extends Schema.TaggedError<ProjectOperationEr
       "list-projects",
       "list-threads",
       "delete-thread",
+      "retire-project-skills",
       "dispatch-project-command",
     ]),
     projectId: Schema.optional(ProjectId),
@@ -140,6 +159,7 @@ export type ProjectServiceError =
   | ProjectNotFoundError
   | ProjectConflictError
   | ProjectNotEmptyError
+  | ProjectSkillsRetirementBlockedError
   | ProjectInvalidError
   | ProjectOperationError;
 
@@ -201,6 +221,11 @@ export const make = Effect.gen(function* () {
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const skillJournal = yield* SkillOperationJournal.SkillOperationJournal;
+  const skillPlacements = yield* SkillPlacementStore.SkillPlacementStore;
+  const skillPlacementChanges = Option.getOrUndefined(
+    yield* Effect.serviceOption(SkillPlacementChanges),
+  );
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const isT3CreatedWorktree = yield* makeIsT3CreatedWorktree;
@@ -383,6 +408,32 @@ export const make = Effect.gen(function* () {
     });
   });
 
+  const requireSkillsRetirementClear = Effect.fn("ProjectService.requireSkillsRetirementClear")(
+    function* (projectId: ProjectId) {
+      const state = yield* skillJournal
+        .checkProjectRetirement(projectId)
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectOperationError({ operation: "retire-project-skills", projectId, cause }),
+          ),
+        );
+      if (state !== "clear")
+        return yield* new ProjectSkillsRetirementBlockedError({ projectId, reason: state });
+    },
+  );
+
+  const retireProjectSkills = Effect.fn("ProjectService.retireProjectSkills")(function* (
+    projectId: ProjectId,
+  ) {
+    yield* requireSkillsRetirementClear(projectId);
+    yield* skillPlacements.retireProjectPlacements(
+      projectId,
+      skillPlacementChanges?.notify({ kind: "project-retired", projectId }),
+    );
+    return yield* skillJournal.retireProjectOperations(projectId);
+  });
+
   const commit = Effect.fn("ProjectService.commit")(function* (
     initial: ProjectCommand,
     // Decides the command from the row as it is under the project's lock; null commits nothing.
@@ -429,6 +480,9 @@ export const make = Effect.gen(function* () {
           commandType: command.type,
           acceptedAt: now,
           event: planned.success,
+          ...(command.type === "project.delete"
+            ? { retireProjectSkills: retireProjectSkills(projectId) }
+            : {}),
         });
         return { receipt };
       }
@@ -448,7 +502,13 @@ export const make = Effect.gen(function* () {
           ? planAndCommit
           : workspaceLocks.withLock(workspaceRoot, planAndCommit),
       )
-      .pipe(Effect.mapError(dispatchError));
+      .pipe(
+        Effect.mapError((cause) =>
+          cause._tag === "EventSinkWriteError" && isProjectSkillsRetirementBlockedError(cause.cause)
+            ? cause.cause
+            : dispatchError(cause),
+        ),
+      );
     if (outcome === null) return;
     if ("refused" in outcome) return yield* Effect.failCause(outcome.refused);
     const { receipt } = outcome;
@@ -757,22 +817,45 @@ export const make = Effect.gen(function* () {
   const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
     function* (input) {
       const { projectId } = input;
-      // Read deleted rows so retries replay receipts and other command ids fail as not found.
-      const existing = yield* readRow(projectId, { includeDeleted: true });
-      if (Option.isNone(existing)) {
-        return yield* new ProjectNotFoundError({ projectId });
-      }
+      return yield* skillJournal
+        .withProjectRetirementFence(
+          projectId,
+          Effect.gen(function* () {
+            // Read deleted rows so retries replay receipts and other command ids fail as not found.
+            const existing = yield* readRow(projectId, { includeDeleted: true });
+            if (Option.isNone(existing)) {
+              return yield* new ProjectNotFoundError({ projectId });
+            }
 
-      const isFirstDelete = existing.value.deletedAt === null;
-      if (isFirstDelete) {
-        yield* deleteChildThreads(input);
-      }
-      yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
-      if (isFirstDelete) {
-        yield* clearProjectSettingsOverrides(projectId);
-      }
-      yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
-      return yield* readCommitted(projectId);
+            const isFirstDelete = existing.value.deletedAt === null;
+            if (isFirstDelete) {
+              yield* requireSkillsRetirementClear(projectId);
+              yield* deleteChildThreads(input);
+            }
+            yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
+            if (isFirstDelete) {
+              yield* clearProjectSettingsOverrides(projectId);
+            }
+            yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
+            return yield* readCommitted(projectId);
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) => {
+            if (
+              cause._tag === "SkillOperationJournalRefused" &&
+              cause.reason === "target-conflict"
+            ) {
+              return new ProjectInvalidError({
+                projectId,
+                detail: "Another deletion of this project is in progress. Retry when it finishes.",
+              });
+            }
+            return cause._tag === "SkillOperationJournalRefused"
+              ? new ProjectOperationError({ operation: "retire-project-skills", projectId, cause })
+              : cause;
+          }),
+        );
     },
   );
 

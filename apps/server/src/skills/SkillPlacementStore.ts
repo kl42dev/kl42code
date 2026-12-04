@@ -9,7 +9,7 @@ import {
   LibraryRevisionId,
   isPortablePathSegment,
 } from "@t3tools/contracts/library";
-import { SkillOperationId } from "@t3tools/contracts/skillOperations";
+import { SkillOperationId, SkillPlacementId } from "@t3tools/contracts/skillOperations";
 import * as NodeSqlite from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -32,11 +32,9 @@ import { skillLeafKey } from "./skillOperationClaims.ts";
 const OWNED_ROOT_ID_BYTES_LIMIT = 1024;
 const CHECKOUT_KEY_BYTES_LIMIT = 1024;
 const LIST_LIMIT = 4096;
+const INVENTORY_LIST_LIMIT = 1024;
 
-export const SkillPlacementId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u)).pipe(
-  Schema.brand("SkillPlacementId"),
-);
-export type SkillPlacementId = typeof SkillPlacementId.Type;
+export { SkillPlacementId };
 
 export const SkillPlacementStoreErrorReason = Schema.Literals([
   "target-conflict",
@@ -416,6 +414,10 @@ export interface SkillPlacementStoreShape {
   readonly deleteCopyPlacementCas: (
     draft: ValidatedCopyPlacementDeleteDraft,
   ) => Effect.Effect<void, SkillPlacementStoreError | SqlError.SqlError>;
+  readonly retireProjectPlacements: (
+    projectId: ProjectId,
+    afterCommit?: Effect.Effect<void>,
+  ) => Effect.Effect<void, SkillPlacementStoreError | SqlError.SqlError>;
   readonly findPlacementById: (
     placementId: SkillPlacementId,
   ) => Effect.Effect<
@@ -436,6 +438,16 @@ export interface SkillPlacementStoreShape {
   >;
   readonly listEnvironmentPlacements: () => Effect.Effect<
     ReadonlyArray<SkillPlacementWithRealizations>,
+    SkillPlacementStoreError | SqlError.SqlError
+  >;
+  readonly listPlacementsForCheckout: (input: {
+    readonly projectId: ProjectId | null;
+    readonly checkoutKey: string;
+  }) => Effect.Effect<
+    {
+      readonly entries: ReadonlyArray<SkillPlacementWithRealizations>;
+      readonly truncated: boolean;
+    },
     SkillPlacementStoreError | SqlError.SqlError
   >;
 }
@@ -883,8 +895,19 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const retireProjectPlacements = Effect.fn("SkillPlacementStore.retireProjectPlacements")(
+    function* (projectId: ProjectId, afterCommit?: Effect.Effect<void>) {
+      if (Option.isNone(yield* Effect.serviceOption(sql.transactionService))) {
+        return yield* storeError("invalid-input", "Project retirement requires a transaction.");
+      }
+      yield* sql`DELETE FROM skill_placements WHERE project_id = ${projectId}`;
+      if (afterCommit !== undefined) yield* sql.afterCommit(afterCommit);
+    },
+  );
+
   const hydratePlacements = Effect.fn("SkillPlacementStore.hydratePlacements")(function* (
     placementRows: ReadonlyArray<PlacementRow>,
+    checkoutKey?: string,
   ): Effect.fn.Return<
     ReadonlyArray<SkillPlacementWithRealizations>,
     SkillPlacementStoreError | SqlError.SqlError
@@ -897,6 +920,7 @@ const make = Effect.gen(function* () {
       SELECT ${realizationColumns}
       FROM skill_realizations
       WHERE ${sql.in("placement_id", placementIds)}
+        ${checkoutKey === undefined ? sql`` : sql`AND checkout_key = ${checkoutKey}`}
       ORDER BY placement_id, checkout_key, alias_kind
     `;
 
@@ -961,6 +985,30 @@ const make = Effect.gen(function* () {
       );
     });
 
+  const listPlacementsForCheckout: SkillPlacementStoreShape["listPlacementsForCheckout"] =
+    Effect.fn("SkillPlacementStore.listPlacementsForCheckout")(
+      function* ({ projectId, checkoutKey }) {
+        if (!validCheckoutKey(checkoutKey) || (projectId !== null && !isProjectId(projectId))) {
+          return yield* storeError("invalid-input", "Invalid placement checkout.");
+        }
+        const scope =
+          projectId === null
+            ? sql`project_id IS NULL`
+            : sql`project_id = ${projectId} AND (checkout_key = ${checkoutKey} OR checkout_key IS NULL)`;
+        // The project index scan uses about 70,000 SQLite VM steps for 10,000 sibling placements.
+        const rows = yield* sql<PlacementRow>`
+          SELECT ${placementColumns} FROM skill_placements WHERE ${scope}
+          ORDER BY placement_id LIMIT ${INVENTORY_LIST_LIMIT + 1}
+        `;
+        return {
+          entries: yield* hydratePlacements(rows.slice(0, INVENTORY_LIST_LIMIT), checkoutKey),
+          truncated: rows.length > INVENTORY_LIST_LIMIT,
+        };
+      },
+      sql.withTransaction,
+      NodeSqlite.readOnly,
+    );
+
   return {
     checkFreshCopySlotVacant,
     validateCopyPlacementDraft,
@@ -969,10 +1017,12 @@ const make = Effect.gen(function* () {
     updateCopyPlacementCas,
     validateCopyPlacementDeleteDraft,
     deleteCopyPlacementCas,
+    retireProjectPlacements,
     findPlacementById,
     findPlacementByLastOperationId,
     listPlacementsByProject,
     listEnvironmentPlacements,
+    listPlacementsForCheckout,
   } satisfies SkillPlacementStoreShape;
 });
 

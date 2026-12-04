@@ -21,6 +21,10 @@ export function skillLeafKey(leaf: string): string {
   return leaf.normalize("NFC").toLowerCase().normalize("NFC");
 }
 
+export function skillProjectCheckoutKey(kind: "registered" | "worktree", canonicalCwd: string) {
+  return kind === "registered" ? "registered" : sha256Hex(JSON.stringify(canonicalCwd));
+}
+
 /** @public Canonical logical root claim key shared across Setup and leaf actions. */
 export function skillLogicalRootKey(input: {
   readonly scope: "environment" | "registered" | "worktree";

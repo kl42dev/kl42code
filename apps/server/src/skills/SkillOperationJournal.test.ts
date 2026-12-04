@@ -1000,6 +1000,285 @@ const claim = (
   leafKey: string | null,
 ): Journal.SkillOperationClaim => ({ logicalRootKey, physicalRootKey, leafKey });
 
+it.effect.each(["pending", "repair-required"] as const)(
+  "checks project retirement against a %s operation without changing its claim or archive",
+  (status) =>
+    Effect.gen(function* () {
+      const { fs, path, root, use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const durable = NodeSqliteClient.withDurableTransaction(sql);
+          const projectId = ProjectId.make("project-with-debt");
+          const admission = admissionOf([claim("logical:debt", "physical:1:2", "copy")], {
+            projectId,
+          });
+          const prepared = input();
+          const { operation } = yield* journal.reserve(prepared, admission);
+          if (status === "repair-required") {
+            yield* journal.finish(operation.opId, status);
+          }
+          assert.equal(yield* journal.checkProjectRetirement(projectId), status);
+          assert.equal(yield* journal.checkProjectRetirement(ProjectId.make("other")), "clear");
+          assert.propertyVal(
+            yield* durable(journal.retireProjectOperations(projectId)).pipe(
+              Effect.asVoid,
+              Effect.flip,
+            ),
+            "reason",
+            "target-conflict",
+          );
+          assert.equal(
+            (yield* journal.findByRequest(prepared.issuerSessionId, prepared.requestId))?.status,
+            status,
+          );
+          assert.lengthOf(yield* sql`SELECT 1 FROM skill_operation_claims`, 1);
+          assert.deepEqual(yield* fs.readFile(path.join(root, operation.opId, "0.bin")), payload);
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "retires only the project's eligible receipts and reclaims their archives after commit",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, root, use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const durable = NodeSqliteClient.withDurableTransaction(sql);
+          const projectId = ProjectId.make("retiring-project");
+          const otherProject = ProjectId.make("other-project");
+          const statuses = [
+            "applied",
+            "partial",
+            "conflict",
+            "retired",
+            "other",
+            "environment",
+          ] as const;
+          const records = yield* Effect.forEach(statuses, (status) =>
+            Effect.gen(function* () {
+              const prepared = input(status, `/target/${status}`);
+              const admission = admissionOf([], {
+                projectId:
+                  status === "other" ? otherProject : status === "environment" ? null : projectId,
+              });
+              const { operation } = yield* journal.reserve(prepared, admission);
+              if (status === "retired") {
+                yield* journal.finish(operation.opId, "repair-required");
+                yield* journal.retireRepair(operation.opId);
+              } else {
+                const marked =
+                  status === "applied" ? operation.steps.length : status === "partial" ? 1 : 0;
+                for (let ordinal = 0; ordinal < marked; ordinal++) {
+                  yield* journal.markStepDone(operation.opId, ordinal);
+                }
+                yield* journal.finish(
+                  operation.opId,
+                  status === "other" || status === "environment" ? "conflict" : status,
+                );
+              }
+              const finished = yield* journal.findByRequest(
+                prepared.issuerSessionId,
+                prepared.requestId,
+              );
+              assert.isDefined(finished);
+              return { prepared, admission, status, finished: finished! };
+            }),
+          );
+          const undoSource = records[0]!;
+          const restoreRequest = {
+            ...input("archive-free-restore", "/target/restore"),
+            steps: [{ preimage: "absent", postimage: "restored", undo: null }],
+          };
+          const restoreAdmission = admissionOf([], {
+            projectId,
+            related: { purpose: "undo", opId: undoSource.finished.opId },
+          });
+          const { operation: restored } = yield* journal.reserve(restoreRequest, restoreAdmission);
+          yield* journal.markStepDone(restored.opId, 0);
+          yield* journal.finish(restored.opId, "applied");
+          yield* journal.recordUndo(undoSource.finished.opId, restored.opId);
+          records[0] = {
+            ...undoSource,
+            finished: { ...undoSource.finished, undoneByOpId: restored.opId },
+          };
+          const before = yield* fs.readDirectory(root);
+          assert.lengthOf(before, 5);
+          assert.equal(yield* journal.checkProjectRetirement(projectId), "clear");
+          assert.propertyVal(
+            yield* journal.retireProjectOperations(projectId).pipe(Effect.asVoid, Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          const rollback = yield* durable(
+            Effect.gen(function* () {
+              yield* journal.retireProjectOperations(projectId);
+              return yield* Effect.fail("rollback retirement");
+            }),
+          ).pipe(Effect.flip);
+          assert.equal(rollback, "rollback retirement");
+          assert.sameMembers(yield* fs.readDirectory(root), before);
+          for (const { prepared, finished } of records) {
+            assert.deepEqual(
+              yield* journal.findByRequest(prepared.issuerSessionId, prepared.requestId),
+              finished,
+            );
+          }
+
+          yield* TestClock.adjust("1 second");
+          const cleanup = yield* durable(
+            Effect.gen(function* () {
+              const cleanup = yield* journal.retireProjectOperations(projectId);
+              assert.sameMembers(yield* fs.readDirectory(root), before);
+              return cleanup;
+            }),
+          );
+          assert.sameMembers(yield* fs.readDirectory(root), before);
+          if (cleanup === undefined) return assert.fail("Missing project archive cleanup");
+          yield* cleanup;
+          for (const { prepared, admission, status, finished } of records) {
+            const replay = yield* journal.reserve(prepared, admission);
+            assert.equal(replay.kind, "existing");
+            assert.deepEqual(
+              replay.operation,
+              status === "other" || status === "environment"
+                ? finished
+                : { ...finished, status: "retired", reservedBytes: 0, preimageRef: null },
+            );
+            assert.equal(
+              yield* fs.exists(path.join(root, finished.opId)),
+              status === "other" || status === "environment",
+            );
+          }
+          const replayedRestore = yield* journal.reserve(restoreRequest, restoreAdmission);
+          assert.equal(replayedRestore.kind, "existing");
+          assert.deepInclude(replayedRestore.operation, {
+            opId: restored.opId,
+            status: "retired",
+            preimageRef: null,
+            reservedBytes: 0,
+            undoOfOpId: undoSource.finished.opId,
+          });
+          assert.isFalse(yield* fs.exists(path.join(root, restored.opId)));
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "the nonwaiting project fence rejects a staged reserve at the writer and releases on failure",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, root, use: open } = yield* fixture();
+      const staging = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const fileSystem = FileSystem.make({
+        ...fs,
+        open: (file, options) =>
+          options?.flag === "wx" &&
+          path.basename(file) === "0.bin" &&
+          !Deferred.isDoneUnsafe(staging)
+            ? Deferred.succeed(staging, undefined).pipe(
+                Effect.andThen(Deferred.await(resume)),
+                Effect.andThen(fs.open(file, options)),
+              )
+            : fs.open(file, options),
+      });
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const projectId = ProjectId.make("project-fenced");
+          const admission = admissionOf([], { projectId });
+          const prepared = input();
+          const reserving = yield* journal
+            .reserve(prepared, admission)
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Deferred.await(staging);
+          assert.equal<unknown>(
+            yield* journal
+              .withProjectRetirementFence(
+                projectId,
+                Effect.gen(function* () {
+                  assert.equal(yield* journal.checkProjectRetirement(projectId), "clear");
+                  const competingDelete = yield* journal
+                    .withProjectRetirementFence(projectId, Effect.void)
+                    .pipe(Effect.flip);
+                  assert.propertyVal(competingDelete, "reason", "target-conflict");
+                  yield* Deferred.succeed(resume, undefined);
+                  const refused = yield* Fiber.join(reserving);
+                  assert.equal(refused._tag, "Failure");
+                  if (refused._tag === "Failure")
+                    assert.propertyVal(refused.failure, "reason", "target-conflict");
+                  assert.isUndefined(
+                    yield* journal.findByRequest(prepared.issuerSessionId, prepared.requestId),
+                  );
+                  assert.deepEqual(yield* fs.readDirectory(root), []);
+                  const unrelated = yield* journal.reserve(
+                    input("unrelated", "/another/target", "session-b"),
+                    admissionOf([], { projectId: ProjectId.make("unrelated") }),
+                  );
+                  assert.equal(unrelated.kind, "reserved");
+                  return yield* Effect.fail("delete failed");
+                }),
+              )
+              .pipe(Effect.flip),
+            "delete failed",
+          );
+          assert.equal((yield* journal.reserve(prepared, admission)).kind, "reserved");
+        }),
+        fileSystem,
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "checks retirement on the writer after a reservation that already entered its commit",
+  () =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture(false, "FULL", true);
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const committing = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          const reading = yield* Deferred.make<void>();
+          const projectId = ProjectId.make("project-committing");
+          let admissionChecks = 0;
+          const admission = admissionOf([], {
+            projectId,
+            checkLive: Effect.suspend(() =>
+              ++admissionChecks === 1
+                ? Effect.succeed(true)
+                : Deferred.succeed(committing, undefined).pipe(
+                    Effect.andThen(Deferred.await(resume)),
+                    Effect.as(true),
+                  ),
+            ),
+          });
+          const reserving = yield* journal.reserve(input(), admission).pipe(Effect.forkChild);
+          yield* Deferred.await(committing);
+          const checking = yield* journal
+            .withProjectRetirementFence(
+              projectId,
+              Deferred.succeed(reading, undefined).pipe(
+                Effect.andThen(journal.checkProjectRetirement(projectId)),
+              ),
+            )
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(reading);
+          yield* Deferred.succeed(resume, undefined);
+          assert.equal((yield* Fiber.join(reserving)).kind, "reserved");
+          assert.equal(yield* Fiber.join(checking), "pending");
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
 it.effect("reads, finishes, and retires rows migrated from 129 without claim metadata", () =>
   Effect.gen(function* () {
     const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;

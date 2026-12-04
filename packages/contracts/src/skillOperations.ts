@@ -4,6 +4,9 @@ const OpaqueId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u));
 export const SkillOperationId = OpaqueId.pipe(Schema.brand("SkillOperationId"));
 export type SkillOperationId = typeof SkillOperationId.Type;
 
+export const SkillPlacementId = OpaqueId.pipe(Schema.brand("SkillPlacementId"));
+export type SkillPlacementId = typeof SkillPlacementId.Type;
+
 /** @public */
 export const SkillOperationReviewId = OpaqueId.pipe(Schema.brand("SkillOperationReviewId"));
 export type SkillOperationReviewId = typeof SkillOperationReviewId.Type;

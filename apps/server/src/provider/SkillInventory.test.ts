@@ -22,8 +22,15 @@ import {
   type ServerProviderSkill,
   type TaskFolder,
 } from "@t3tools/contracts";
+import {
+  LibraryComponentId,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
+import { SkillPlacementId } from "@t3tools/contracts/skillOperations";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqlite from "@t3tools/shared/nodeSqliteClient";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -35,17 +42,30 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import inventoryFixture from "../../../../packages/contracts/src/__fixtures__/skillsS1Inventory.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as Executor from "../skills/SkillOperationExecutor.ts";
+import { SkillPlacementChanges } from "../skills/SkillPlacementChanges.ts";
+import { formatSkillEntryIdentity, SkillPlacementStore } from "../skills/SkillPlacementStore.ts";
+import { prepareCopyProvenance } from "../skills/skillCopyProvenance.ts";
+import {
+  skillLogicalRootKey,
+  skillPhysicalRootKey,
+  skillProjectCheckoutKey,
+} from "../skills/skillOperationClaims.ts";
 import { KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
@@ -278,7 +298,979 @@ const makeSkillInventoryHarness = (input: {
   );
 };
 
+const placementDatabase = SkillPlacementStore.layer.pipe(Layer.provideMerge(Sqlite.layerMemory));
+const placementPackage = LibraryPackageId.make("fixture-tools");
+const placementComponent = LibraryComponentId.make("fixture-skill");
+const placementRevision = LibraryRevisionId.make(`sha256:${"a".repeat(64)}`);
+const homeSkillsChange = {
+  kind: "operation",
+  environmentId: ENV_ID,
+  projectId: null,
+  logicalRootKeys: [
+    skillLogicalRootKey({
+      scope: "environment",
+      projectId: null,
+      checkoutKey: null,
+      rootFamily: "neutral",
+    }),
+  ],
+} as const;
+
+const writeCopyFixture = Effect.fn("SkillInventoryTest.writeCopyFixture")(function* (
+  skillsRoot: string,
+  leaf: string,
+  packageId = placementPackage,
+) {
+  const contents = `---\nname: ${leaf}\n---\nBody with a supporting file.\n`;
+  const { dir, file } = yield* writeSkillFile(skillsRoot, leaf, contents);
+  const support = new TextEncoder().encode("Support");
+  const packet = prepareCopyProvenance({
+    packageId,
+    revisionId: placementRevision,
+    componentId: placementComponent,
+    spaceHint: "team:private",
+    files: [
+      { path: "SKILL.md", bytes: new TextEncoder().encode(contents), executable: false },
+      { path: "support.txt", bytes: support, executable: false },
+    ],
+  });
+  if (!packet.ok) return assert.fail(packet.detail);
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  yield* fs.writeFile(file, packet.skillMdBytes);
+  yield* fs.writeFile(path.join(dir, "support.txt"), support);
+  return { dir, file };
+});
+
+const seedPlacement = Effect.fn("SkillInventoryTest.seedPlacement")(function* (input: {
+  readonly id: string;
+  readonly cwd: string;
+  readonly projectId: ProjectId | null;
+  readonly leaf: string;
+  readonly mode?: "copy" | "link";
+  readonly intent?: "active" | "unlinked";
+  readonly literalTarget?: string;
+  readonly noRealization?: boolean;
+  readonly otherCheckout?: string;
+}) {
+  const sql = yield* SqlClient.SqlClient;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const id = SkillPlacementId.make(input.id.padStart(32, "0"));
+  const mode = input.mode ?? "copy";
+  const placementCheckoutKey =
+    input.projectId === null || mode === "link" ? null : (input.otherCheckout ?? "registered");
+  const checkoutKey =
+    input.projectId === null ? "environment" : (input.otherCheckout ?? "registered");
+  yield* sql`
+    INSERT INTO skill_placements (placement_id, scope_kind, project_id, checkout_key, root_kind,
+      leaf, leaf_key, mode, package_id, revision_id, component_id, intent, installed_fingerprint,
+      materialized_tree_digest, row_version, created_at, updated_at)
+    VALUES (${id}, ${input.projectId === null ? "environment" : "project"}, ${input.projectId},
+      ${placementCheckoutKey}, '.agents/skills', ${input.leaf}, ${input.leaf}, ${mode}, ${placementPackage},
+      ${placementRevision}, ${placementComponent}, ${input.intent ?? "active"},
+      ${mode === "copy" ? placementRevision : null}, ${mode === "link" ? placementRevision : null}, 1, 0, 0)
+  `;
+  if (input.noRealization) return id;
+  const agents = path.join(input.cwd, ".agents");
+  const skills = path.join(agents, "skills");
+  const identity = Effect.fn("SkillInventoryTest.identity")(function* (candidate: string) {
+    const info = yield* fs.lstat(candidate);
+    return { dev: info.dev, ino: Option.getOrThrow(info.ino) };
+  });
+  const boundary = yield* identity(input.cwd);
+  const parentIdentities = [yield* identity(agents), yield* identity(skills)];
+  const entry = yield* identity(path.join(skills, input.leaf));
+  const locator = JSON.stringify(
+    {
+      version: 1,
+      requested:
+        input.projectId === null
+          ? { kind: "environment" }
+          : { kind: "registered", projectId: input.projectId },
+      scope:
+        checkoutKey === "environment"
+          ? "environment"
+          : checkoutKey === "registered"
+            ? "registered"
+            : "worktree",
+      projectId: input.projectId,
+      checkoutKey: input.projectId === null ? null : checkoutKey,
+      workspaceRoot: input.projectId === null ? null : input.cwd,
+      rootKind: ".agents/skills",
+      boundaryPath: input.cwd,
+      boundaryIdentity: boundary,
+      parentIdentities,
+      git: { kind: "none", reason: input.projectId === null ? "environment" : "no-repository" },
+    },
+    (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value),
+  );
+  yield* sql`
+    INSERT INTO skill_realizations (placement_id, checkout_key, alias_kind, checkout_locator_json,
+      owned_root_id, leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id, observed_state)
+    VALUES (${id}, ${checkoutKey}, 'neutral', ${locator},
+      ${skillPhysicalRootKey({ rootFamily: "neutral", boundaryIdentity: boundary })},
+      ${input.leaf}, ${input.leaf}, ${formatSkillEntryIdentity(entry)}, ${input.literalTarget ?? null},
+      ${mode === "copy" ? placementRevision : null}, ${placementRevision}, 'present')
+  `;
+  return id;
+});
+
 it.layer(NodeServices.layer)("SkillInventory", (it) => {
+  it.effect.each([true, false])(
+    "invalidates a project generation on personal Skills commit only if it read home (home present: %s)",
+    (hasHome) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "skills-home-inventory-" }),
+        );
+        const home = path.join(root, "home");
+        const workspaceRoot = path.join(root, "checkout");
+        if (hasHome) yield* fs.makeDirectory(home);
+        const projectSkills = path.join(workspaceRoot, ".agents", "skills");
+        yield* writeCopyFixture(projectSkills, "project-skill");
+        yield* writeCopyFixture(projectSkills, "second-project-skill");
+        const projectId = ProjectId.make("project-with-personal-inventory");
+        const harness = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot })],
+        });
+        yield* Effect.gen(function* () {
+          const inventory = yield* SkillInventory.SkillInventory;
+          const changes = yield* SkillPlacementChanges;
+          const sql = yield* SqlClient.SqlClient;
+          const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const request = {
+            target: { kind: "project" as const, projectId },
+            includePlacements: true,
+          };
+          const before = yield* inventory.listInventory({ ...request, limit: 1 }, context);
+          const cursor = before.nextCursor ?? assert.fail("Missing project inventory cursor");
+
+          yield* writeCopyFixture(path.join(home, ".agents", "skills"), "new-personal-skill");
+          yield* NodeSqlite.withDurableTransaction(sql)(
+            seedPlacement({ id: "1", cwd: home, projectId: null, leaf: "new-personal-skill" }).pipe(
+              Effect.andThen(sql.afterCommit(changes.notify(homeSkillsChange))),
+            ),
+          );
+
+          const after = yield* inventory.listInventory(request, context);
+          const expected = ["project-skill", "second-project-skill"];
+          if (hasHome) expected.push("new-personal-skill");
+          assert.sameMembers(
+            after.rows.map(({ name }) => name),
+            expected,
+          );
+          const continuation = inventory.listInventory({ ...request, cursor }, context);
+          if (hasHome) {
+            assert.propertyVal(yield* continuation.pipe(Effect.flip), "reason", "cursor-expired");
+          } else {
+            assert.equal((yield* continuation).snapshotId, before.snapshotId);
+          }
+        }).pipe(Effect.provide(harness));
+      }).pipe(Effect.provide(Layer.merge(placementDatabase, Executor.layerPlacementChanges))),
+  );
+
+  it.effect.each([
+    { target: "project", cut: "definition" },
+    { target: "project", cut: "home" },
+    { target: "environment", cut: "home" },
+  ] as const)(
+    "drops an in-flight $target scan after a home commit during the $cut lookup",
+    ({ target, cut }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "skills-home-scan-" }),
+        );
+        const home = path.join(root, "home");
+        const workspaceRoot = path.join(root, "checkout");
+        yield* fs.makeDirectory(workspaceRoot);
+        const personal = yield* writeCopyFixture(path.join(home, ".agents", "skills"), "personal");
+        const placementId = yield* seedPlacement({
+          id: "1",
+          cwd: home,
+          projectId: null,
+          leaf: "personal",
+        });
+        const lookupStarted = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const atCut = Deferred.succeed(lookupStarted, undefined).pipe(
+          Effect.andThen(Deferred.await(resume)),
+        );
+        let providerListed = false;
+        let providerSkills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "personal", path: personal.file, enabled: true, scope: "personal" },
+        ];
+        const projectId = ProjectId.make("project-scanning-personal-skills");
+        const harness = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot })],
+          providers: () => {
+            providerListed = true;
+            return [makeProvider({ instanceId: "codex", driver: "codex", skills: providerSkills })];
+          },
+          fileSystemLayer: Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.make({
+              ...fs,
+              lstat: (candidate) =>
+                Effect.suspend(() => {
+                  const stat = fs.lstat(candidate);
+                  if (!providerListed) return stat;
+                  if (cut === "home" && candidate === home) return atCut.pipe(Effect.andThen(stat));
+                  if (cut === "definition" && candidate === personal.file) {
+                    return stat.pipe(Effect.tap(() => atCut));
+                  }
+                  return stat;
+                }),
+            }),
+          ),
+        });
+        yield* Effect.gen(function* () {
+          const inventory = yield* SkillInventory.SkillInventory;
+          const changes = yield* SkillPlacementChanges;
+          const sql = yield* SqlClient.SqlClient;
+          const request = {
+            target:
+              target === "project"
+                ? { kind: "project" as const, projectId }
+                : { kind: "environment" as const },
+            includePlacements: true,
+          };
+          const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const scan = yield* inventory
+            .listInventory(request, context)
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Effect.gen(function* () {
+            yield* Deferred.await(lookupStarted);
+            yield* fs.rename(personal.dir, path.join(root, "removed-personal-skill"));
+            yield* NodeSqlite.withDurableTransaction(sql)(
+              sql`DELETE FROM skill_placements WHERE placement_id = ${placementId}`.pipe(
+                Effect.andThen(sql.afterCommit(changes.notify(homeSkillsChange))),
+              ),
+            );
+            providerSkills = [];
+          }).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+          const invalidated = yield* Fiber.join(scan);
+          const cached = yield* inventory.listInventory(request, context);
+          assert.notInclude(
+            cached.rows.map(({ name }) => name),
+            "personal",
+          );
+          assert.equal(invalidated._tag, "Failure");
+          if (invalidated._tag === "Failure") {
+            assert.propertyVal(invalidated.failure, "reason", "snapshot-changed");
+          }
+        }).pipe(Effect.provide(harness));
+      }).pipe(Effect.provide(Layer.merge(placementDatabase, Executor.layerPlacementChanges))),
+  );
+
+  it.effect.each(["PermissionDenied", "NotFound"] as const)(
+    "expires a personal provider row and its cursor after a home commit despite a %s home lookup",
+    (fault) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "skills-home-lookup-" }),
+        );
+        const home = path.join(root, "home");
+        const workspaceRoot = path.join(root, "checkout");
+        const personal = yield* writeCopyFixture(path.join(home, ".agents", "skills"), "personal");
+        yield* writeCopyFixture(path.join(workspaceRoot, ".agents", "skills"), "local");
+        const placementId = yield* seedPlacement({
+          id: "1",
+          cwd: home,
+          projectId: null,
+          leaf: "personal",
+        });
+        const projectId = ProjectId.make("project-reading-personal-skill");
+        let homeLookupFailed = false;
+        const harness = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot })],
+          providers: () => [
+            makeProvider({
+              instanceId: "codex",
+              driver: "codex",
+              skills: [{ name: "personal", path: personal.file, enabled: true, scope: "personal" }],
+            }),
+          ],
+          fileSystemLayer: Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.make({
+              ...fs,
+              lstat: (candidate) =>
+                Effect.suspend(() => {
+                  if (candidate !== home || homeLookupFailed) return fs.lstat(candidate);
+                  homeLookupFailed = true;
+                  return Effect.fail(
+                    PlatformError.systemError({
+                      _tag: fault,
+                      module: "FileSystem",
+                      method: "lstat",
+                      pathOrDescriptor: candidate,
+                    }),
+                  );
+                }),
+            }),
+          ),
+        });
+        yield* Effect.gen(function* () {
+          const inventory = yield* SkillInventory.SkillInventory;
+          const changes = yield* SkillPlacementChanges;
+          const sql = yield* SqlClient.SqlClient;
+          const request = {
+            target: { kind: "project" as const, projectId },
+            includePlacements: true,
+          };
+          const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const personalIdentity = (page: SkillInventoryPage) =>
+            page.rows.find(({ name }) => name === "personal")?.identityMode;
+          const before = yield* inventory.listInventory(request, context);
+          const first = yield* inventory.listInventory({ ...request, limit: 1 }, context);
+          const cursor = first.nextCursor ?? assert.fail("Missing inventory cursor");
+          assert.isTrue(homeLookupFailed);
+          assert.equal(personalIdentity(before), "canonical");
+
+          yield* fs.rename(personal.dir, path.join(root, "removed-personal-skill"));
+          yield* NodeSqlite.withDurableTransaction(sql)(
+            sql`DELETE FROM skill_placements WHERE placement_id = ${placementId}`.pipe(
+              Effect.andThen(sql.afterCommit(changes.notify(homeSkillsChange))),
+            ),
+          );
+          const after = yield* inventory.listInventory(request, context);
+          assert.equal(personalIdentity(after), "lexical");
+          const expired = yield* inventory
+            .listInventory({ ...request, cursor }, context)
+            .pipe(Effect.flip);
+          assert.propertyVal(expired, "reason", "cursor-expired");
+        }).pipe(Effect.provide(harness));
+      }).pipe(Effect.provide(Layer.merge(placementDatabase, Executor.layerPlacementChanges))),
+  );
+
+  it.effect("reserves first-page placement status at the retained inventory byte limit", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "skills-placement-budget-" }),
+      );
+      const home = path.join(root, "home");
+      yield* fs.makeDirectory(home);
+      yield* seedPlacement({
+        id: "6",
+        cwd: home,
+        projectId: null,
+        leaf: "unlinked-skill",
+        mode: "link",
+        intent: "unlinked",
+        noRealization: true,
+      });
+      const virtualSkill = (index: number, descriptionBytes = 660): ServerProviderSkill => ({
+        name: `${"例".repeat(215)}-${String(index).padStart(4, "0")}`,
+        displayName: "記".repeat(250),
+        description:
+          "語".repeat(Math.floor(descriptionBytes / 3)) + "x".repeat(descriptionBytes % 3),
+        path: `virtual-${String(index).padStart(4, "0")}`,
+        enabled: true,
+        scope: "personal",
+      });
+      let skills = [virtualSkill(0)];
+      const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+      const harness = makeSkillInventoryHarness({
+        root,
+        home,
+        path,
+        providers: () => [makeProvider({ instanceId: "provider", driver: "codex", skills })],
+      });
+      yield* Effect.gen(function* () {
+        const inventory = yield* SkillInventory.SkillInventory;
+        const request = { target: { kind: "environment" as const }, limit: 250 };
+        const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+        const sample = yield* inventory.listInventory(
+          { ...request, includePlacements: true },
+          context,
+        );
+        assert.lengthOf(sample.placements ?? [], 1);
+        assert.lengthOf(sample.rows, 1);
+
+        const catalogTarget = 2 * 1024 * 1024 - 8;
+        const firstRowCost = bytes(sample.rows[0]) + 64;
+        let estimatedBytes = bytes(sample.instances) + firstRowCost;
+        while (estimatedBytes < catalogTarget && skills.length < 1_024) {
+          const index = skills.length;
+          skills.push(virtualSkill(index));
+          estimatedBytes += firstRowCost + String(index).length - 1;
+        }
+        assert.isAtLeast(estimatedBytes, catalogTarget);
+        let excess = estimatedBytes - catalogTarget;
+        for (let index = 0; excess > 0; index++) {
+          const trim = Math.min(excess, 659);
+          skills[index] = virtualSkill(index, 660 - trim);
+          excess -= trim;
+        }
+
+        let legacy = yield* inventory.listInventory(
+          { ...request, includePlacements: false },
+          context,
+        );
+        assert.equal(legacy.coverage, "held");
+        let retainedBytes = bytes(legacy.instances);
+        let rowCount = 0;
+        while (true) {
+          assert.notProperty(legacy, "placements");
+          assert.notProperty(legacy, "placementsTruncated");
+          assert.isAtMost(bytes(legacy), SkillInventory.SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES);
+          for (const row of legacy.rows) {
+            assert.equal(row.kind, "virtual");
+            retainedBytes += bytes(row) + 64;
+            rowCount++;
+          }
+          if (legacy.nextCursor === null) break;
+          legacy = yield* inventory.listInventory(
+            { ...request, cursor: legacy.nextCursor },
+            context,
+          );
+        }
+        assert.equal(rowCount, skills.length);
+        assert.equal(retainedBytes, catalogTarget);
+
+        const optedIn = { ...request, includePlacements: true, refresh: true };
+        const full = yield* inventory.listInventory(optedIn, context);
+        if (full.coverage === "held") assert.isTrue(full.placementsTruncated);
+        else assert.equal(full.coverage, "partial-truncated");
+
+        const statusBytes = bytes({ placements: [], placementsTruncated: false }) - 1;
+        const lastIndex = skills.length - 1;
+        skills[lastIndex] = virtualSkill(lastIndex, 660 - (statusBytes - 8));
+        const tight = yield* inventory.listInventory(optedIn, context);
+        assert.equal(tight.coverage, "held");
+        assert.deepEqual(tight.placements, []);
+        assert.isTrue(tight.placementsTruncated);
+        assert.isAtMost(bytes(tight), SkillInventory.SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES);
+        const cursor = tight.nextCursor ?? assert.fail("Missing opted-in inventory cursor");
+        const continuation = yield* inventory.listInventory(
+          { ...request, includePlacements: true, cursor },
+          context,
+        );
+        assert.notProperty(continuation, "placements");
+        assert.notProperty(continuation, "placementsTruncated");
+      }).pipe(Effect.provide(harness));
+    }).pipe(Effect.provide(placementDatabase)),
+  );
+
+  it.effect("enriches only the opted-in verified checkout and never adopts portable lineage", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "skills-placement-inventory-" }),
+      );
+      const home = path.join(root, "home");
+      const workspaceRoot = path.join(root, "checkout");
+      const skills = path.join(workspaceRoot, ".agents", "skills");
+      yield* fs.makeDirectory(home);
+      const ownedCopy = yield* writeCopyFixture(skills, "owned");
+      yield* writeCopyFixture(skills, "cloned");
+      yield* writeCopyFixture(skills, "edited", LibraryPackageId.make("edited-tools"));
+      const missingCopy = yield* writeCopyFixture(skills, "missing");
+      const conflictingCopy = yield* writeCopyFixture(skills, "replaced");
+      const unreadableCopy = yield* writeCopyFixture(skills, "unreadable");
+      yield* writeCopyFixture(path.join(home, ".agents", "skills"), "environment-copy");
+      const projectId = ProjectId.make("checkout-inventory");
+      const project = makeProjectRow({ projectId, workspaceRoot });
+      const sql = yield* SqlClient.SqlClient;
+      const ids = yield* Effect.forEach(
+        ["owned", "edited", "missing", "replaced", "unreadable"] as const,
+        (leaf, index) =>
+          seedPlacement({ id: String(index + 1), cwd: workspaceRoot, projectId, leaf }),
+      );
+      yield* fs.rename(missingCopy.dir, path.join(root, "moved-copy"));
+      yield* fs.rename(conflictingCopy.dir, path.join(root, "old-replaced"));
+      yield* writeCopyFixture(skills, "replaced");
+      yield* fs.writeFileString(
+        path.join(ownedCopy.dir, "support.txt"),
+        "changed outside SKILL.md",
+      );
+      const unlinked = yield* seedPlacement({
+        id: "6",
+        cwd: workspaceRoot,
+        projectId,
+        leaf: "unlinked",
+        mode: "link",
+        intent: "unlinked",
+        noRealization: true,
+      });
+      const unrealized = yield* seedPlacement({
+        id: "7",
+        cwd: workspaceRoot,
+        projectId,
+        leaf: "unrealized",
+        mode: "link",
+        noRealization: true,
+      });
+      yield* seedPlacement({
+        id: "8",
+        cwd: workspaceRoot,
+        projectId,
+        leaf: "elsewhere",
+        otherCheckout: "other-worktree",
+        noRealization: true,
+      });
+      const personal = yield* seedPlacement({
+        id: "9",
+        cwd: home,
+        projectId: null,
+        leaf: "environment-copy",
+      });
+      yield* seedPlacement({
+        id: "10",
+        cwd: workspaceRoot,
+        projectId: ProjectId.make("unrelated"),
+        leaf: "other-project",
+        noRealization: true,
+      });
+      const reads: string[] = [];
+      const harness = makeSkillInventoryHarness({
+        root,
+        home,
+        path,
+        projects: [project],
+        providers: () => [
+          makeProvider({
+            instanceId: "codex",
+            driver: "codex",
+            skills: [{ name: "owned", path: ownedCopy.file, enabled: true, scope: "workspace" }],
+          }),
+        ],
+        fileSystemLayer: Layer.succeed(
+          FileSystem.FileSystem,
+          FileSystem.make({
+            ...fs,
+            lstat: (candidate) =>
+              candidate === unreadableCopy.dir
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "lstat",
+                      pathOrDescriptor: candidate,
+                    }),
+                  )
+                : fs.lstat(candidate),
+          }),
+        ),
+      });
+      yield* Effect.gen(function* () {
+        const inventory = yield* SkillInventory.SkillInventory;
+        const target = { kind: "project" as const, projectId };
+        const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+        const list = (input: Parameters<typeof inventory.listInventory>[0], owner = context) =>
+          inventory.listInventory(input, owner).pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) =>
+              Effect.sync(() => {
+                const [query] = statement.compile();
+                if (/\bskill_(placements|realizations)\b/u.test(query)) reads.push(query);
+                return statement;
+              }),
+            ),
+          );
+        const legacy = yield* list({ target });
+        const narrow = yield* inventory.listInventory(
+          { target, includePlacements: true },
+          { sessionId: SESSION_A, scopes: NARROW_SCOPES },
+        );
+        assert.isUndefined(legacy.placements);
+        assert.isUndefined(narrow.placements);
+        for (const row of [...legacy.rows, ...narrow.rows]) {
+          assert.isUndefined(row.placement);
+          assert.isUndefined(row.copyLineage);
+        }
+        assert.deepEqual(reads, []);
+        const page = decodePage(yield* list({ target, includePlacements: true, limit: 1 }));
+        const cursor = page.nextCursor ?? assert.fail("Expected a second page");
+        const rest = decodePage(yield* list({ target, includePlacements: true, cursor }));
+        const wrongCursor = yield* list({ target, cursor }).pipe(Effect.flip);
+        assert.propertyVal(wrongCursor, "reason", "cursor-invalid");
+        assert.isUndefined(rest.placements);
+        assert.lengthOf(reads, 2);
+        const rows = new Map([...page.rows, ...rest.rows].map((row) => [row.name, row]));
+        assert.deepInclude(rows.get("owned")?.placement ?? {}, {
+          placementId: ids[0],
+          observation: "unverified",
+          realizedRevisionId: placementRevision,
+        });
+        assert.deepEqual(rows.get("owned")?.copyLineage, {
+          packageId: placementPackage,
+          revisionId: placementRevision,
+          componentId: placementComponent,
+          status: "hint",
+        });
+        assert.deepEqual(rows.get("cloned")?.copyLineage, rows.get("owned")?.copyLineage);
+        assert.isUndefined(rows.get("cloned")?.placement);
+        assert.equal(rows.get("edited")?.copyLineage?.status, "changed");
+        assert.equal(rows.get("edited")?.placement?.observation, "conflict");
+        assert.isUndefined(rows.get("replaced")?.placement);
+        assert.isUndefined(rows.get("environment-copy")?.placement);
+        assert.isUndefined(rows.get("environment-copy")?.copyLineage);
+        assert.deepEqual(
+          page.placements?.map(({ placementId, observation, intent }) => [
+            placementId,
+            observation,
+            intent,
+          ]),
+          [
+            [ids[2], "missing", "active"],
+            [ids[3], "conflict", "active"],
+            [ids[4], "unverified", "active"],
+            [unlinked, "missing", "unlinked"],
+            [unrealized, "missing", "active"],
+          ],
+        );
+        assert.isFalse(page.placementsTruncated);
+        const cached = decodePage(
+          yield* list({ target, includePlacements: true }, { ...context, sessionId: SESSION_B }),
+        );
+        assert.deepEqual(cached.rows, [...page.rows, ...rest.rows]);
+        assert.lengthOf(reads, 2);
+        const env = decodePage(
+          yield* list({ target: { kind: "environment" }, includePlacements: true }),
+        );
+        assert.equal(
+          env.rows.find((row) => row.name === "environment-copy")?.placement?.placementId,
+          personal,
+        );
+        assert.lengthOf(reads, 4);
+        assert.lengthOf(yield* sql`SELECT 1 FROM skill_placements`, 10);
+        assert.lengthOf(yield* sql`SELECT 1 FROM skill_realizations`, 6);
+        yield* Effect.forEach(
+          Array.from({ length: 64 }, (_, index) => index + 11),
+          (index) =>
+            seedPlacement({
+              id: String(index),
+              cwd: workspaceRoot,
+              projectId,
+              leaf: `missing-${index}`,
+              mode: "link",
+              noRealization: true,
+            }),
+          { discard: true },
+        );
+        const capped = decodePage(yield* list({ target, includePlacements: true, refresh: true }));
+        assert.lengthOf(capped.placements ?? [], 64);
+        assert.isTrue(capped.placementsTruncated);
+        assert.isAtMost(
+          Buffer.byteLength(JSON.stringify(capped), "utf8"),
+          SkillInventory.SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES,
+        );
+        yield* sql`UPDATE skill_realizations SET checkout_locator_json = '{}' WHERE placement_id = ${ids[0]!}`;
+        const writesSeen = yield* sql<{ checkout_locator_json: string }>`
+          SELECT checkout_locator_json FROM skill_realizations WHERE placement_id = ${ids[0]!}
+        `;
+        assert.deepEqual(writesSeen, [{ checkout_locator_json: "{}" }]);
+        const beforeRefresh = reads.length;
+        const io = yield* list({ target, includePlacements: true, refresh: true }).pipe(
+          Effect.result,
+        );
+        assert.lengthOf(
+          reads,
+          beforeRefresh + 2,
+          "Refresh must read the current placement snapshot",
+        );
+        assert.equal(io._tag, "Failure");
+        if (io._tag === "Failure") assert.propertyVal(io.failure, "reason", "io-error");
+      }).pipe(Effect.provide(harness));
+    }).pipe(Effect.provide(placementDatabase)),
+  );
+
+  it.effect("matches an exact published Link for display and keeps its S1 protections", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "skills-link-inventory-" }),
+      );
+      const home = path.join(root, "home");
+      const workspaceRoot = path.join(root, "checkout");
+      const skills = path.join(workspaceRoot, ".agents", "skills");
+      const materialized = path.join(
+        root,
+        ".t3",
+        "userdata",
+        "library",
+        "materialized",
+        "v1",
+        placementPackage,
+        placementRevision.slice(7),
+      );
+      const cached = yield* writeSkillFile(
+        materialized,
+        placementComponent,
+        "---\nname: Link\n---\nProtected body\n",
+      );
+      yield* fs.makeDirectory(home);
+      yield* fs.makeDirectory(skills, { recursive: true });
+      const link = path.join(skills, "linked");
+      const file = path.join(link, "SKILL.md");
+      yield* fs.symlink(cached.dir, link);
+      const projectId = ProjectId.make("owned-link-project");
+      const placementId = yield* seedPlacement({
+        id: "1",
+        cwd: workspaceRoot,
+        projectId,
+        leaf: "linked",
+        mode: "link",
+        literalTarget: cached.dir,
+      });
+      const scope = makeSkillInventoryHarness({
+        root,
+        home,
+        path,
+        projects: [makeProjectRow({ projectId, workspaceRoot })],
+        providers: () => [
+          makeProvider({
+            instanceId: "codex",
+            driver: "codex",
+            workspaceSnapshots: [
+              {
+                cwd: workspaceRoot,
+                skills: [{ name: "linked", path: file, enabled: true, scope: "project" }],
+              },
+            ],
+          }),
+        ],
+      });
+      yield* Effect.gen(function* () {
+        const inventory = yield* SkillInventory.SkillInventory;
+        const target = { kind: "project" as const, projectId };
+        const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+        const first = decodePage(
+          yield* inventory.listInventory({ target, includePlacements: true }, context),
+        );
+        const row =
+          first.rows.find(({ name }) => name === "linked") ?? assert.fail("Missing held Link row");
+        assert.deepEqual(row.placement, {
+          placementId,
+          mode: "link",
+          intent: "active",
+          observation: "present",
+          desiredRevisionId: placementRevision,
+          realizedRevisionId: placementRevision,
+        });
+        assert.isTrue(row.protected);
+        assert.isUndefined(row.copyLineage);
+        assert.deepEqual(first.placements, []);
+        const binding = yield* SkillInventory.readSkillMutationBinding(context, {
+          snapshotId: first.snapshotId,
+          copyId: row.copyId,
+          aliasId: row.aliases[0]!.aliasId,
+        }).pipe(Effect.flip);
+        assert.propertyVal(binding, "reason", "protected");
+        const preview = yield* inventory.readFile(
+          { target, snapshotId: first.snapshotId, copyId: row.copyId },
+          context,
+        );
+        assert.equal(preview.status, "found");
+        if (preview.status === "found") assert.isUndefined(preview.s0EditContext);
+        assert.isFalse(JSON.stringify(first).includes(cached.dir));
+
+        yield* fs.rename(cached.dir, path.join(root, "moved-cache"));
+        const dangling = decodePage(
+          yield* inventory.listInventory(
+            { target, includePlacements: true, refresh: true },
+            context,
+          ),
+        );
+        assert.deepInclude(dangling.placements?.[0] ?? {}, {
+          placementId,
+          observation: "missing",
+          realizedRevisionId: null,
+        });
+        assert.isUndefined(dangling.rows.find(({ name }) => name === "linked")?.placement);
+        assert.equal(yield* fs.readLink(link), cached.dir);
+        assert.isFalse(yield* fs.exists(cached.dir));
+
+        yield* fs.rename(link, path.join(skills, "old-link"));
+        yield* fs.symlink(path.join(root, "elsewhere"), link);
+        const replaced = decodePage(
+          yield* inventory.listInventory(
+            { target, includePlacements: true, refresh: true },
+            context,
+          ),
+        );
+        assert.deepInclude(replaced.placements?.[0] ?? {}, {
+          placementId,
+          observation: "conflict",
+        });
+        assert.equal(yield* fs.readLink(link), path.join(root, "elsewhere"));
+      }).pipe(Effect.provide(scope));
+    }).pipe(Effect.provide(placementDatabase)),
+  );
+
+  it.effect(
+    "drops only affected checkout generations after commit, including an in-flight scan",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "skills-invalidation-" }),
+        );
+        const home = path.join(root, "home");
+        const workspaceRoot = path.join(root, "checkout");
+        const taskRoot = path.join(root, "task");
+        const taskCheckout = path.join(taskRoot, "checkout");
+        yield* fs.makeDirectory(home);
+        const skills = path.join(workspaceRoot, ".agents", "skills");
+        const worktreeSkills = path.join(taskCheckout, ".agents", "skills");
+        yield* writeCopyFixture(skills, "owned");
+        yield* writeCopyFixture(skills, "second");
+        yield* writeCopyFixture(worktreeSkills, "worktree");
+        yield* writeCopyFixture(worktreeSkills, "worktree-second");
+        const projectId = ProjectId.make("invalidated-project");
+        const threadId = ThreadId.make("worktree-thread");
+        const taskFolder: TaskFolder = {
+          root: taskRoot,
+          projectId,
+          projectRoot: workspaceRoot,
+          anchor: root,
+          projectPath: taskCheckout,
+          projectIsWorktree: false,
+          repositories: [],
+        };
+        const worktreeKey = skillProjectCheckoutKey("worktree", taskCheckout);
+        const own = yield* seedPlacement({ id: "1", cwd: workspaceRoot, projectId, leaf: "owned" });
+        const other = yield* seedPlacement({
+          id: "2",
+          cwd: taskCheckout,
+          projectId,
+          leaf: "worktree",
+          otherCheckout: worktreeKey,
+        });
+        const sql = yield* SqlClient.SqlClient;
+        const durable = NodeSqlite.withDurableTransaction(sql);
+        const changes = yield* SkillPlacementChanges;
+        const scanning = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        let pauseNextScan = false;
+        let environmentId = ENV_ID;
+        const harness = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          environmentId: () => environmentId,
+          projects: [makeProjectRow({ projectId, workspaceRoot })],
+          threads: [makeThreadRow({ id: threadId, projectId, worktreePath: taskCheckout })],
+          taskFolderStore: {
+            findContaining: (cwd) => Effect.succeed(cwd === taskCheckout ? taskFolder : null),
+          },
+          beforeReadingProviders: Effect.suspend(() => {
+            if (!pauseNextScan) return Effect.void;
+            pauseNextScan = false;
+            return Deferred.succeed(scanning, undefined).pipe(
+              Effect.andThen(Deferred.await(resume)),
+            );
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const inventory = yield* SkillInventory.SkillInventory;
+          const context = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const registered = {
+            target: { kind: "project" as const, projectId },
+            includePlacements: true,
+            limit: 1,
+          };
+          const worktree = { ...registered, target: { kind: "thread" as const, threadId } };
+          const page = yield* inventory.listInventory(registered, context);
+          const worktreePage = yield* inventory.listInventory(worktree, context);
+          assert.equal(worktreePage.checkout, "worktree");
+          const worktreeCursor = worktreePage.nextCursor ?? assert.fail("Missing worktree cursor");
+          const registeredCursor = page.nextCursor ?? assert.fail("Missing registered cursor");
+          const worktreeRest = yield* inventory.listInventory(
+            { ...worktree, cursor: worktreeCursor },
+            context,
+          );
+          assert.deepEqual(
+            [...worktreePage.rows, ...worktreeRest.rows].flatMap(
+              (row) => row.placement?.placementId ?? [],
+            ),
+            [other],
+          );
+
+          environmentId = OTHER_ENV_ID;
+          const parallelPage = yield* inventory.listInventory(registered, context);
+          const parallelCursor =
+            parallelPage.nextCursor ?? assert.fail("Missing other environment cursor");
+          environmentId = ENV_ID;
+          const change = changes.notify({
+            kind: "operation",
+            environmentId: ENV_ID,
+            projectId,
+            logicalRootKeys: [
+              skillLogicalRootKey({
+                scope: "registered",
+                projectId,
+                checkoutKey: "registered",
+                rootFamily: "neutral",
+              }),
+            ],
+          });
+          yield* durable(
+            sql.afterCommit(change).pipe(Effect.andThen(Effect.fail("rollback"))),
+          ).pipe(Effect.flip);
+          yield* inventory.listInventory({ ...registered, cursor: registeredCursor }, context);
+          pauseNextScan = true;
+          const inFlight = yield* inventory
+            .listInventory({ ...registered, refresh: true }, context)
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Deferred.await(scanning);
+          yield* durable(
+            sql`DELETE FROM skill_placements WHERE placement_id = ${own}`.pipe(
+              Effect.andThen(sql.afterCommit(change)),
+            ),
+          );
+          yield* Deferred.succeed(resume, undefined);
+          const staleScan = yield* Fiber.join(inFlight);
+          assert.equal(staleScan._tag, "Failure");
+          if (staleScan._tag === "Failure")
+            assert.propertyVal(staleScan.failure, "reason", "snapshot-changed");
+          const stale = yield* inventory
+            .listInventory({ ...registered, cursor: registeredCursor }, context)
+            .pipe(Effect.flip);
+          assert.propertyVal(stale, "reason", "cursor-expired");
+          yield* inventory.listInventory({ ...worktree, cursor: worktreeCursor }, context);
+          environmentId = OTHER_ENV_ID;
+          yield* inventory.listInventory({ ...registered, cursor: parallelCursor }, context);
+          environmentId = ENV_ID;
+          const refreshed = yield* inventory.listInventory({ ...registered, limit: 10 }, context);
+          assert.isFalse(refreshed.rows.some((row) => row.placement !== undefined));
+
+          const store = yield* SkillPlacementStore;
+          yield* durable(
+            store.retireProjectPlacements(
+              projectId,
+              changes.notify({ kind: "project-retired", projectId }),
+            ),
+          );
+          const retired = yield* inventory
+            .listInventory({ ...worktree, cursor: worktreeCursor }, context)
+            .pipe(Effect.flip);
+          assert.propertyVal(retired, "reason", "cursor-expired");
+        }).pipe(Effect.provide(harness));
+      }).pipe(Effect.provide(Layer.merge(placementDatabase, Executor.layerPlacementChanges))),
+  );
+
   it.effect("exposes write evidence only for an exact live enriched snapshot reference", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -768,9 +1760,16 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           assert.isFalse(yield* Deferred.isDone(started.get(threads[4]!.worktreePath!)!));
 
           // 21st target (index 20) is unadmitted and returns held partial-pending immediately.
-          const unadmitted = yield* req(20);
+          const unadmitted = yield* service.listInventory(
+            {
+              target: { kind: "thread", threadId: ThreadId.make("thread-20") },
+              includePlacements: true,
+            },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
           assert.strictEqual(unadmitted.coverage, "partial-pending");
           assert.strictEqual(unadmitted.checkout, "held");
+          assert.isUndefined(unadmitted.placements);
           assert.strictEqual(callsByTarget.get(threads[20]!.worktreePath!) ?? 0, 0);
 
           // Dropping the only waiter on queued target 19 removes it from the pending queue.
@@ -925,11 +1924,12 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           const service = yield* SkillInventory.SkillInventory;
           const first = decodePage(
             yield* service.listInventory(
-              { target: { kind: "project", projectId }, limit: 250 },
+              { target: { kind: "project", projectId }, includePlacements: true, limit: 250 },
               { sessionId: SESSION_A, scopes: FULL_SCOPES },
             ),
           );
           assert.strictEqual(first.coverage, "partial-truncated");
+          assert.isUndefined(first.placements);
           assert.isTrue(first.instancesTruncated);
           assert.strictEqual(first.instances.length, SkillInventory.SKILL_INVENTORY_MAX_INSTANCES);
           assert.isBelow(
@@ -943,7 +1943,12 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           while (cursor !== null) {
             const nextPage = decodePage(
               yield* service.listInventory(
-                { target: { kind: "project", projectId }, cursor, limit: 250 },
+                {
+                  target: { kind: "project", projectId },
+                  includePlacements: true,
+                  cursor,
+                  limit: 250,
+                },
                 { sessionId: SESSION_A, scopes: FULL_SCOPES },
               ),
             );
@@ -1771,12 +2776,13 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           // Verified missing worktree displays registered checkout and withholds s0EditContext.
           const missingPage = decodePage(
             yield* service.listInventory(
-              { target: { kind: "thread", threadId: missingThreadId } },
+              { target: { kind: "thread", threadId: missingThreadId }, includePlacements: true },
               { sessionId: SESSION_A, scopes: FULL_SCOPES },
             ),
           );
           assert.strictEqual(missingPage.checkout, "worktree-missing");
           assert.strictEqual(missingPage.coverage, "held");
+          assert.isUndefined(missingPage.placements);
           const deployProjectRow = missingPage.rows.find((row) =>
             row.observations.some(
               (obs) => obs.instanceId === "codex" && obs.resolution === "winner",

@@ -96,6 +96,126 @@ const decodeLegacyNotice = Schema.decodeUnknownEffect(
 );
 
 it.effect(
+  "runs retirement work only for an accepted project deletion in its outer transaction",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const events = yield* EventStore.EventStoreV2;
+      const projects = yield* ProjectStore.ProjectStoreV2;
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const projectId = ProjectId.make("project-with-retirement");
+      const now = DateTime.makeUnsafe("2026-12-01T10:00:00Z");
+      const timestamp = DateTime.formatIso(now);
+      const createId = CommandId.make("create-for-retirement");
+      const deleteId = CommandId.make("delete-with-retirement");
+      const base = {
+        aggregateKind: "project" as const,
+        aggregateId: projectId,
+        occurredAt: timestamp,
+        causationEventId: null,
+        metadata: {},
+      };
+      yield* sink.commitProjectCommand({
+        commandId: createId,
+        projectId,
+        commandType: "project.create",
+        acceptedAt: now,
+        event: {
+          ...base,
+          commandId: createId,
+          eventId: EventId.make("project-created-for-retirement"),
+          correlationId: createId,
+          type: "project.created",
+          payload: {
+            projectId,
+            title: "Retirement",
+            workspaceRoot: "/workspace/retirement",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        },
+      });
+      const input = {
+        commandId: deleteId,
+        projectId,
+        commandType: "project.delete",
+        acceptedAt: now,
+        event: {
+          ...base,
+          commandId: deleteId,
+          eventId: EventId.make("project-deleted-with-retirement"),
+          correlationId: deleteId,
+          type: "project.deleted" as const,
+          payload: { projectId, deletedAt: timestamp },
+        },
+      };
+      yield* sql`CREATE TABLE fixture_retirement (id TEXT PRIMARY KEY)`;
+      yield* sql`INSERT INTO fixture_retirement VALUES (${projectId})`;
+      let callbacks = 0;
+      const retirement = Effect.gen(function* () {
+        assert.isTrue(Option.isSome(yield* Effect.serviceOption(sql.transactionService)));
+        yield* sql`DELETE FROM fixture_retirement WHERE id = ${projectId}`;
+        yield* sql.afterCommit(
+          Effect.sync(() => {
+            callbacks++;
+          }),
+        );
+      });
+      using publish = vi.spyOn(events, "publishCommitted");
+      publish.mockImplementation(() =>
+        Effect.gen(function* () {
+          assert.isTrue(Option.isNone(yield* Effect.serviceOption(sql.transactionService)));
+          assert.deepEqual(yield* sql`SELECT id FROM fixture_retirement`, []);
+          assert.equal(callbacks, 1);
+        }).pipe(Effect.orDie),
+      );
+
+      const refused = yield* sink
+        .commitProjectCommand({
+          ...input,
+          retireProjectSkills: retirement.pipe(
+            Effect.andThen(Effect.fail("cut before project COMMIT")),
+          ),
+        })
+        .pipe(Effect.result);
+      assert.equal(refused._tag, "Failure");
+      assert.isNull(Option.getOrThrow(yield* projects.get(projectId)).deletedAt);
+      assert.isTrue(Option.isNone(yield* receipts.getProjectByCommandId(deleteId)));
+      assert.deepEqual(yield* sql`SELECT id FROM fixture_retirement`, [{ id: projectId }]);
+      assert.equal(callbacks, 0);
+      assert.equal(publish.mock.calls.length, 0);
+
+      const deleteCommand = sink.commitProjectCommand({
+        ...input,
+        retireProjectSkills: retirement,
+      });
+      const nestedSql = yield* sql.withTransaction(deleteCommand).pipe(Effect.result);
+      const nestedBatch = yield* sink.withProviderBatch(deleteCommand).pipe(Effect.result);
+      for (const nested of [nestedSql, nestedBatch]) {
+        assert.equal(nested._tag, "Failure");
+        if (nested._tag === "Failure")
+          assert.instanceOf(nested.failure, EventSink.EventSinkWriteError);
+      }
+      assert.isTrue(Option.isNone(yield* receipts.getProjectByCommandId(deleteId)));
+      assert.deepEqual(yield* sql`SELECT id FROM fixture_retirement`, [{ id: projectId }]);
+
+      const committed = yield* deleteCommand;
+      assert.isTrue(committed.committed);
+      assert.equal(publish.mock.calls.length, 1);
+      assert.equal(callbacks, 1);
+      assert.isNotNull(
+        Option.getOrThrow(yield* projects.get(projectId, { includeDeleted: true })).deletedAt,
+      );
+      assert.deepEqual(yield* deleteCommand, { committed: false, receipt: committed.receipt });
+      assert.equal(publish.mock.calls.length, 1);
+      assert.equal(callbacks, 1);
+    }).pipe(Effect.provide(sharedLayer)),
+);
+
+it.effect(
   "replays recovery notices and a queued steer handoff with their original item identities",
   () =>
     Effect.gen(function* () {

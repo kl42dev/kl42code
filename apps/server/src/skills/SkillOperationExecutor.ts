@@ -38,6 +38,7 @@ import {
   type SkillOperationWorkerProof,
 } from "./SkillOperationObservation.ts";
 import * as Reviews from "./SkillOperationReviews.ts";
+import { SkillPlacementChanges, type SkillPlacementChange } from "./SkillPlacementChanges.ts";
 import {
   SkillOperationExecutorConfig,
   SkillOperationReadiness,
@@ -60,6 +61,30 @@ export {
 };
 
 type JournalReserveMethod = Journal.SkillOperationJournal["Service"]["reserve"];
+
+export const layerPlacementChanges = Layer.sync(SkillPlacementChanges, () => {
+  const listeners = new Set<(change: SkillPlacementChange) => void>();
+  const subscribe = Effect.fn("SkillPlacementChanges.subscribe")(function* (
+    listener: (change: SkillPlacementChange) => void,
+  ) {
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        listeners.add(listener);
+      }),
+      () =>
+        Effect.sync(() => {
+          listeners.delete(listener);
+        }),
+    );
+  });
+  const notify = Effect.fn("SkillPlacementChanges.notify")(function* (
+    change: SkillPlacementChange,
+  ) {
+    for (const listener of listeners)
+      yield* Effect.sync(() => listener(change)).pipe(Effect.ignoreCause);
+  });
+  return SkillPlacementChanges.of({ subscribe, notify });
+});
 
 export type SkillOperationStepResult =
   | { readonly kind: "done"; readonly receipt?: Journal.SkillStepReceipt }
@@ -391,6 +416,9 @@ function isPlanValidForReview(
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const journal = yield* Journal.SkillOperationJournal;
+  const placementChanges = Option.getOrUndefined(
+    yield* Effect.serviceOption(SkillPlacementChanges),
+  );
   const reviews = yield* Reviews.SkillOperationReviews;
   const worker = yield* Worker.SkillMutationWorker;
   const startup = yield* SkillOperationStartup;
@@ -481,9 +509,11 @@ const make = Effect.gen(function* () {
     preparedDetails: Journal.PreparedFinishDetails | undefined,
     warningMessage: string,
     sqlOnlyWarning: boolean,
+    notify?: Effect.Effect<void>,
   ) {
+    const finish = Effect.suspend(() => journal.finish(opId, status, preparedDetails));
     const exit = yield* Effect.exit(
-      Effect.suspend(() => journal.finish(opId, status, preparedDetails)),
+      notify === undefined ? finish : durable(finish.pipe(Effect.andThen(sql.afterCommit(notify)))),
     );
     yield* warnExit(exit, opId, warningMessage, sqlOnlyWarning);
     return exit;
@@ -540,6 +570,15 @@ const make = Effect.gen(function* () {
     context: ExecutionRequestContext,
   ) {
     const { opId } = reservedOperation;
+    const notify =
+      placementChanges === undefined || sealedPlan.claims.length === 0
+        ? undefined
+        : placementChanges.notify({
+            kind: "operation",
+            environmentId: context.request.environmentId,
+            projectId: sealedPlan.projectId,
+            logicalRootKeys: [...new Set(sealedPlan.claims.map((claim) => claim.logicalRootKey))],
+          });
 
     const runForward = Effect.fnUntraced(function* () {
       const observer = sealedPlan.observer ?? config.startupInspectors?.[sealedPlan.kind];
@@ -610,6 +649,7 @@ const make = Effect.gen(function* () {
                 yield* journal.recordUndo(sealedPlan.related.opId, opId);
               }
             }
+            if (notify !== undefined) yield* sql.afterCommit(notify);
           }),
         );
         currentOperation = candidateOperation;
@@ -649,6 +689,7 @@ const make = Effect.gen(function* () {
         preparedDetails,
         "Settlement SQL failed",
         true,
+        observedStatus === "conflict" ? undefined : notify,
       );
       // 4. Read the receipt again, bound, whether or not the finish reported success.
       const settled = yield* readBoundReceipt(context.request, opId);
