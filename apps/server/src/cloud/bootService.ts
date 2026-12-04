@@ -2350,6 +2350,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const pendingLayoutBlocked =
       pending !== undefined &&
       pending.kind !== "unreadable_state" &&
+      (parkReason === undefined || parkReason === "layout_recovery") &&
       readServiceLayout(maintenanceStateDir) === "unproved";
     const acceptUnprovedSnapshot =
       fenceRecord !== undefined &&
@@ -2362,10 +2363,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const maintenanceReason =
       fence._tag === "Failure"
         ? (unreadableFence?.reason ?? "database-target-unproved")
-        : (parkReason ??
-          (pendingLayoutBlocked
-            ? "secret-store-maintenance"
-            : acceptUnprovedSnapshot
+        : pendingLayoutBlocked
+          ? "secret-store-maintenance"
+          : (parkReason ??
+            (acceptUnprovedSnapshot
               ? "snapshot-unproved"
               : restorePending
                 ? "rollback-interrupted"

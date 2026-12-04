@@ -3891,6 +3891,7 @@ if (process.argv.includes("--live-database-path")) {
     ["accepted before publishing a fence", "upgrade", undefined, "accepted"],
     ["sealed with the update fence", "upgrade", undefined, "fenced"],
     ["upgrade prepare", "upgrade", "upgrade_prepare:after-rename", "accepted"],
+    ["upgrade prepare with its own fence", "upgrade", "upgrade_prepare:after-rename", "fenced"],
     ["upgrade commit", "upgrade", "upgrade_commit:after-rename", "accepted"],
     ["sealed cleanup", "upgrade", "v2_cleanup:after-rename", "accepted"],
     ["downgrade prepare", "downgrade", "downgrade_prepare:after-rename", "accepted"],
@@ -4050,7 +4051,17 @@ process.exit(79);`;
         }
         expect.soft(yield* Effect.promise(() => readServiceState(statePath))).toEqual(state);
 
-        if (updateStage === "rollback" || (updateStage === "accepted" && boundary === undefined)) {
+        const checkAbandon = Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await launcher.stop("SIGTERM");
+            await running;
+          });
+          return yield* Effect.tryPromise({
+            try: () => Launcher.abandonStoppedUpdate(baseDir),
+            catch: (cause) => String(cause),
+          }).pipe(Effect.flip);
+        });
+        if (parkReason === "secret-store-maintenance") {
           const service = yield* makeBootService({
             baseDir,
             logsDir: path.join(stateDir, "logs"),
@@ -4062,13 +4073,39 @@ process.exit(79);`;
             }),
             Effect.provide(FetchHttpClient.layer),
           );
+          if (updateStage === "fenced" && boundary !== undefined) {
+            yield* fs.writeFileString(
+              path.join(runtimeDir, ".service-maintenance-parked"),
+              "layout_recovery\n",
+              { mode: 0o600 },
+            );
+          }
           const status = yield* service.status;
           const lines = yield* serviceMaintenanceLines(status, baseDir).pipe(
             Effect.provide(fixture.hostLayer),
           );
-          expect(status.maintenanceReason).toBe("secret-store-maintenance");
-          expect(lines[0]).toContain("cannot finish the pending update");
+          const recover = `t3 secrets-store recover --base-dir ${baseDir}`;
+          const checkRecovery = (text: string) => {
+            expect.soft(text).toContain(fencePath);
+            expect.soft(text).toContain("Removing it by hand releases the database for use");
+            expect.soft(text).toContain(recover);
+            expect.soft(text).not.toMatch(/\((layout_recovery|secret-store-maintenance)\)/);
+          };
+          expect.soft(status.maintenanceReason).toBe("secret-store-maintenance");
+          expect.soft(lines[0]).toContain("cannot finish the pending update");
+          expect.soft(lines.join("\n")).not.toContain("abandon-update");
+          checkRecovery(lines.join("\n"));
+          checkRecovery(yield* checkAbandon);
+        } else {
+          const refused = yield* checkAbandon;
+          expect.soft(refused).not.toContain(`(${parkReason})`);
+          expect.soft(refused).not.toContain("Removing it by hand");
+          if (updateStage === "unreadable") expect.soft(refused).toContain(fencePath);
+          if (updateStage === "restore") expect.soft(refused).toContain("t3 backup recover");
+          if (updateStage === "foreign") expect.soft(refused).toContain("t3 service status");
         }
+        expect.soft(probe).not.toHaveBeenCalled();
+        expect(yield* fs.readFileString(fencePath).pipe(Effect.option)).toEqual(fenceBefore);
       }),
   );
 

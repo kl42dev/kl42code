@@ -17,6 +17,7 @@ import { localServiceDefaults, upsertServiceEnv } from "../cloud/serviceEnv.ts";
 import { probeUntouchedSecretStore } from "../auth/secretStoreQuickProbe.ts";
 import {
   SERVICE_PENDING_LAYOUT_MESSAGE,
+  serviceConversionRecoveryMessage,
   serviceLayoutMessage,
 } from "../cloud/serviceLayoutAdmission.ts";
 import * as ServiceProtection from "../cloud/serviceProtection.ts";
@@ -258,6 +259,7 @@ function formatServiceStatus(
 function formatServiceMaintenance(
   status: BootService.BootServiceStatus,
   commands: { readonly restart: string; readonly launcher: string; readonly abandon?: string },
+  baseDirArgument: string,
 ): ReadonlyArray<string> {
   if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
     return [];
@@ -267,6 +269,16 @@ function formatServiceMaintenance(
       ...(status.maintenancePath === undefined
         ? []
         : [`  ${describeServiceUpdateFenceRemoval(status.maintenancePath)}`]),
+      `  ${serviceConversionRecoveryMessage(baseDirArgument)}`,
+      `  Logs: ${status.logPath}`,
+    ];
+  }
+  if (
+    status.maintenanceReason === "restore_journal" ||
+    status.maintenanceReason === "update-fence-unreadable"
+  ) {
+    return [
+      `  ${serviceLayoutMessage(status.maintenanceReason, status.maintenancePath, baseDirArgument)}`,
       `  Logs: ${status.logPath}`,
     ];
   }
@@ -299,10 +311,7 @@ function formatServiceMaintenance(
         return "Stop the other T3 Code server for this database.";
       case "selection-unreadable":
         return "Restore a valid runtime/service-state.json from the service installation or a backup.";
-      case "update-fence-unreadable":
-        return `Stop the launcher and check the permissions and contents of ${status.maintenancePath ?? ".service-update-pending beside the database"}.`;
       case "child-exit-79":
-      case "restore_journal":
       case "layout_recovery":
         return "Read the log and finish the maintenance it names.";
       case "snapshot-unproved":
@@ -342,16 +351,21 @@ export const serviceMaintenanceLines = Effect.fn("cli.service.maintenance_lines"
 ) {
   if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
     return [];
-  const launcherBase = Option.some(status.pendingUpdateBaseDir ?? baseDir);
-  return formatServiceMaintenance(status, {
-    restart: yield* resolveHostCliHint("service restart", launcherBase),
-    launcher: yield* resolveHostCliHint("__service-launcher", launcherBase),
-    ...(status.pendingUpdateBaseDir === undefined
-      ? {}
-      : {
-          abandon: yield* resolveHostCliHint("service abandon-update", launcherBase),
-        }),
-  });
+  const home = status.pendingUpdateBaseDir ?? baseDir;
+  const launcherBase = Option.some(home);
+  return formatServiceMaintenance(
+    status,
+    {
+      restart: yield* resolveHostCliHint("service restart", launcherBase),
+      launcher: yield* resolveHostCliHint("__service-launcher", launcherBase),
+      ...(status.pendingUpdateBaseDir === undefined
+        ? {}
+        : {
+            abandon: yield* resolveHostCliHint("service abandon-update", launcherBase),
+          }),
+    },
+    hostShellWord(yield* HostProcess.Platform, home),
+  );
 });
 
 const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(

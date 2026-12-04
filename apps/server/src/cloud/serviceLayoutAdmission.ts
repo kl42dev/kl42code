@@ -158,6 +158,9 @@ export function acquireServiceLayout(
 export const SERVICE_PENDING_LAYOUT_MESSAGE =
   "This launcher cannot finish the pending update with the current secret-store layout.";
 
+export const serviceConversionRecoveryMessage = (baseDirArgument: string) =>
+  `For an unfinished secret-store conversion, run \`t3 secrets-store recover --base-dir ${baseDirArgument}\` once T3 Code is stopped and the service update is settled.`;
+
 export const sealedServiceUpdateMessage = (baseDirArgument: string) =>
   `Update a home with a sealed secret store on the server machine with \`t3 update --base-dir ${baseDirArgument}\`.`;
 

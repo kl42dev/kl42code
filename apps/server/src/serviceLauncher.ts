@@ -37,6 +37,7 @@ import {
   acquireServiceLayout,
   physicalServiceDatabaseDirectory,
   readServiceLayout,
+  serviceConversionRecoveryMessage,
   serviceHomePathBlocker,
   serviceLayoutMessage,
   SERVICE_PENDING_LAYOUT_MESSAGE,
@@ -1984,7 +1985,20 @@ export class Launcher {
               ? expectedServiceUpdateFencePath(stateDir, pending.dbPath)
               : serviceUpdateFencePath(directory);
           throw new Error(
-            `${SERVICE_PENDING_LAYOUT_MESSAGE} ${describeServiceUpdateFenceRemoval(fencePath)}`,
+            `${SERVICE_PENDING_LAYOUT_MESSAGE} ${describeServiceUpdateFenceRemoval(fencePath)} ${serviceConversionRecoveryMessage(serviceHomeArgument(baseDir))}`,
+          );
+        }
+        if (
+          reason === "service_update_pending" ||
+          reason === "update-fence-unreadable" ||
+          reason === "restore_journal"
+        ) {
+          throw new Error(
+            serviceLayoutMessage(
+              reason,
+              outcome?.action === "park" ? outcome.path : undefined,
+              serviceHomeArgument(baseDir),
+            ),
           );
         }
         const recovery =
