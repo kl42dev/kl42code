@@ -10500,8 +10500,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             providerInstanceId: queued.providerInstanceId,
             occurredAt: now,
             payload: {
-              ...queued,
-              ...(heldRunsToRelease.includes(queued) ? { queueHeld: false } : {}),
+              ...(heldRunsToRelease.includes(queued)
+                ? removeQueueHolds(queued, ["automatic", "tasks_stop"])
+                : queued),
               queuePosition: (queued.queuePosition ?? queued.ordinal) + 1,
             },
           });

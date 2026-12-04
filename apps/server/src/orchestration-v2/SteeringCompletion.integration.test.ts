@@ -1578,6 +1578,8 @@ it.effect.each(["complete", "stop-before-end"] as const)(
               [MessageId.make("message:queued-later"), false],
             ],
           );
+          assert.isUndefined(queued[1]!.queueHoldReason);
+          assert.isUndefined(queued[1]!.queueHoldReasons);
           return;
         }
         yield* orchestrator.resumeQueuedRuns;
