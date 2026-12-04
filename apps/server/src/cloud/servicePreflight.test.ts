@@ -241,10 +241,10 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
         };
         const before = yield* fs.readDirectory(stateDir);
         const command = {
-          "restore journal": "t3 backup recover",
+          "restore journal": "compatible maintenance build",
           "invalid marker": "t3 secrets-store status",
           "linked base": "t3 secrets-store status",
-          "linked state": "t3 backup recover",
+          "linked state": "compatible maintenance build",
         }[blocker];
         const direct = runServicePreflight({ ...input, platform });
         expect.soft(direct.status).toBe("blocked");

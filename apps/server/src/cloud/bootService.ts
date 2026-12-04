@@ -24,6 +24,7 @@ import { defaultNewServiceEnv } from "./serviceEnv.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import {
   acquireLiveServiceLayout,
+  hasSelectedRestoreJournal,
   readServiceLayout,
   serviceHomePathBlocker,
   serviceLayoutMessage,
@@ -2343,6 +2344,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const pending = yield* Effect.promise(() =>
       readPendingServiceUpdateState(maintenanceBaseDir, fenceRecord?.updateId),
     );
+    const update =
+      pending === undefined
+        ? undefined
+        : yield* Effect.promise(() =>
+            readServiceState(path.join(maintenanceBaseDir, "runtime", SERVICE_STATE_FILE)).then(
+              (selection) => selection.update,
+              () => undefined,
+            ),
+          );
+    const restoreJournal =
+      update?.status === "pending" && hasSelectedRestoreJournal(maintenanceStateDir, update.dbPath);
     const restorePending = pending?.kind === "rollback_pending";
     const pendingLayoutBlocked =
       pending !== undefined &&
@@ -2360,14 +2372,16 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const maintenanceReason =
       fence._tag === "Failure"
         ? (unreadableFence?.reason ?? "database-target-unproved")
-        : pendingLayoutBlocked
-          ? "secret-store-maintenance"
-          : (parkReason ??
-            (acceptUnprovedSnapshot
-              ? "snapshot-unproved"
-              : restorePending
-                ? "rollback-interrupted"
-                : undefined));
+        : restoreJournal
+          ? "restore_journal"
+          : pendingLayoutBlocked
+            ? "secret-store-maintenance"
+            : (parkReason ??
+              (acceptUnprovedSnapshot
+                ? "snapshot-unproved"
+                : restorePending
+                  ? "rollback-interrupted"
+                  : undefined));
     const pendingUpdateBaseDir =
       fenceRecord?.launcherBaseDir ??
       (pending !== undefined && pending.kind !== "unreadable_state" ? input.baseDir : undefined);
@@ -2376,12 +2390,6 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       if (foundFence !== undefined) {
         maintenancePath = serviceUpdateFencePath(foundFence.directory);
       } else {
-        const update = yield* Effect.promise(() =>
-          readServiceState(statePath).then(
-            (selection) => selection.update,
-            () => undefined,
-          ),
-        );
         maintenancePath = expectedServiceUpdateFencePath(
           stateDir,
           update?.status === "pending" ? update.dbPath : databasePath,

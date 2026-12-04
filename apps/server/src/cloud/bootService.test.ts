@@ -942,17 +942,21 @@ process.exit(child.status ?? 1);
           yield* fs.rename(stateDir, target);
           yield* fs.symlink(target, stateDir);
         }
-        const marker =
-          blocker === "restore journal" || blocker === "linked state"
-            ? "environment-restore-journal.json"
-            : "secret-store-layout.json";
+        const restore = blocker === "restore journal" || blocker === "linked state";
+        const marker = restore ? "environment-restore-journal.json" : "secret-store-layout.json";
         yield* fs.writeFileString(path.join(stateDir, marker), "invalid image", { mode: 0o600 });
         const before = yield* fs.readDirectory(stateDir);
         commands.length = 0;
         const restart = yield* service.restart.pipe(Effect.result);
         expect.soft(restart._tag).toBe("Failure");
         if (restart._tag === "Failure") {
-          expect.soft(restart.failure.message).toContain(`--base-dir ${baseDir}`);
+          if (restore) {
+            expect.soft(restart.failure.message).toContain(baseDir);
+            expect.soft(restart.failure.message).toContain("compatible maintenance build");
+            expect.soft(restart.failure.message).not.toContain("t3 backup recover");
+          } else {
+            expect.soft(restart.failure.message).toContain(`--base-dir ${baseDir}`);
+          }
         }
         expect(
           commands.filter((command) =>

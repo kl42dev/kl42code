@@ -4021,6 +4021,43 @@ process.exit(79);`;
           yield* fs.writeFileString(restoreJournal, "unfinished", { mode: 0o600 });
         }
         const fenceBefore = yield* fs.readFileString(fencePath).pipe(Effect.option);
+        const service = yield* makeBootService({
+          baseDir,
+          logsDir: path.join(stateDir, "logs"),
+          cliVersion: state.activeVersion,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(ProcessRunner.ProcessRunner, {
+            run: () => Effect.die("unexpected service manager process"),
+          }),
+          Effect.provide(FetchHttpClient.layer),
+        );
+        const statusText = Effect.gen(function* () {
+          const status = yield* service.status;
+          return (yield* serviceMaintenanceLines(status, baseDir).pipe(
+            Effect.provide(fixture.hostLayer),
+          )).join("\n");
+        });
+        const checkSpecificStatus = (text: string) => {
+          if (updateStage === "restore") {
+            expect.soft(text).toContain("compatible maintenance build");
+            expect.soft(text).toContain(baseDir);
+            expect.soft(text).not.toContain("t3 backup recover");
+          }
+          if (updateStage === "foreign")
+            expect.soft(text).toContain(path.join(fixture.fixtureRoot, "owner"));
+          if (updateStage === "unreadable") expect.soft(text).toContain(fencePath);
+          expect
+            .soft(text)
+            .not.toMatch(/\((restore_journal|update-fence-unreadable|service_update_pending)\)/);
+        };
+        if (
+          updateStage === "restore" ||
+          updateStage === "unreadable" ||
+          updateStage === "foreign"
+        ) {
+          checkSpecificStatus(yield* statusText);
+        }
 
         const parked = Promise.withResolvers<string>();
         yield* Effect.acquireRelease(
@@ -4076,17 +4113,6 @@ process.exit(79);`;
           }).pipe(Effect.flip);
         });
         if (parkReason === "secret-store-maintenance") {
-          const service = yield* makeBootService({
-            baseDir,
-            logsDir: path.join(stateDir, "logs"),
-            cliVersion: state.activeVersion,
-          }).pipe(
-            Effect.provideService(HostProcess.Platform, "darwin"),
-            Effect.provideService(ProcessRunner.ProcessRunner, {
-              run: () => Effect.die("unexpected service manager process"),
-            }),
-            Effect.provide(FetchHttpClient.layer),
-          );
           if (updateStage === "fenced" && boundary !== undefined) {
             yield* fs.writeFileString(
               path.join(runtimeDir, ".service-maintenance-parked"),
@@ -4111,11 +4137,12 @@ process.exit(79);`;
           checkRecovery(lines.join("\n"));
           checkRecovery(yield* checkAbandon);
         } else {
+          checkSpecificStatus(yield* statusText);
           const refused = yield* checkAbandon;
           expect.soft(refused).not.toContain(`(${parkReason})`);
           expect.soft(refused).not.toContain("Removing it by hand");
           if (updateStage === "unreadable") expect.soft(refused).toContain(fencePath);
-          if (updateStage === "restore") expect.soft(refused).toContain("t3 backup recover");
+          if (updateStage === "restore") checkSpecificStatus(refused);
           if (updateStage === "foreign") expect.soft(refused).toContain("t3 service status");
         }
         expect.soft(probe).not.toHaveBeenCalled();

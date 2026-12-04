@@ -595,7 +595,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
           Effect.flip,
         );
         expect(failure._tag).toBe("BootServiceAdmissionError");
-        expect(failure.message).toContain("t3 backup recover");
+        expect(failure.message).toContain("compatible maintenance build");
         expect(installCalled).toBe(false);
         expect(yield* fs.exists(serviceEnv)).toBe(false);
 

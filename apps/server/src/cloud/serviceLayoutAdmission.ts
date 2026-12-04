@@ -189,7 +189,7 @@ export function serviceLayoutMessage(reason: string, home: string, path?: string
     case "self-update-layout-blocked":
       return `The secret-store layout cannot be verified for a self-update. ${sealedServiceUpdateMessage(home)} Run \`t3 secrets-store status --base-dir ${home}\` to see its state and recovery steps.`;
     case "restore_journal":
-      return `A backup restore is unfinished. Stop T3 Code for this home and run \`t3 backup recover --base-dir ${home}\`.`;
+      return `The T3 home at ${home} has an unfinished backup restore. Keep T3 Code stopped and finish the restore with a compatible maintenance build before accessing it.`;
     case "layout_recovery":
     case "legacy_cleanup":
     case "v2_cleanup":
