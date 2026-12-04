@@ -75,6 +75,7 @@ import * as SkillTarget from "./skills/SkillMutationTarget.ts";
 import * as SkillWorker from "./skills/SkillMutationWorker.ts";
 import * as SkillExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillJournal from "./skills/SkillOperationJournal.ts";
+import { observeBoundarySlots } from "./skills/SkillOperationObservation.ts";
 import * as SkillReviews from "./skills/SkillOperationReviews.ts";
 import * as SkillStartup from "./skills/SkillOperationStartup.ts";
 import { SkillPlacementStore } from "./skills/SkillPlacementStore.ts";
@@ -8260,6 +8261,125 @@ await runSkillMutationWorker({
                 }),
               ),
             );
+          }
+
+          // 7. dot-prefixed child inside: .agents/skills -> external/hop -> wt/..shared (isInside must not reject "..shared").
+          {
+            const fx = yield* createSkillsMaintenanceFixture();
+            fx.setPolicy("tracked-changes");
+            const { wtPath } = yield* fx.addWorktree(
+              `r96c-dotdot-child-${mode.label}`,
+              ThreadId.make(`th-r96c-dotdot-child-${mode.label}`),
+            );
+            const canonicalWt = NodeFS.realpathSync(wtPath);
+            const dotShared = fx.path.join(wtPath, "..shared");
+            const external = fx.path.join(fx.root, `ext-dotdot-child-${mode.label}`);
+            const hop = fx.path.join(external, "hop");
+            const dotSwapId = "0123456789abcdef0123456789abcdef";
+            const dotSwapDir = fx.path.join(dotShared, `.t3-skill-swap-${dotSwapId}`);
+            const dotPayload = fx.path.join(dotSwapDir, "payload.txt");
+            NodeFS.mkdirSync(dotSwapDir, { recursive: true });
+            NodeFS.writeFileSync(dotPayload, "dot-shared-payload\n", "utf8");
+            NodeFS.mkdirSync(external, { recursive: true });
+            NodeFS.symlinkSync(dotShared, hop, "dir");
+            NodeFS.mkdirSync(fx.path.join(wtPath, ".agents"), { recursive: true });
+            NodeFS.symlinkSync(hop, fx.path.join(wtPath, ".agents", "skills"), "dir");
+
+            yield* Effect.gen(function* () {
+              const startup = yield* SkillStartup.SkillOperationStartup;
+              const cleanup = yield* StorageCleanup.StorageCleanup;
+              const fs = yield* FileSystem.FileSystem;
+              const worker = yield* SkillWorker.SkillMutationWorker;
+              expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+              const wtStat = yield* fs.lstat(canonicalWt);
+              const observed = yield* observeBoundarySlots({
+                boundary: {
+                  path: canonicalWt,
+                  identity: { dev: wtStat.dev, ino: Option.getOrThrow(wtStat.ino) },
+                },
+                fs,
+                path: fx.path,
+                hostPlatform,
+                hostArchitecture: mode.architecture,
+                worker,
+              });
+              expect(observed.kind).toBe("ok");
+              if (observed.kind === "ok") {
+                expect(observed.slots.map((slot) => slot.path)).toEqual([
+                  fx.path.join(canonicalWt, "..shared", `.t3-skill-swap-${dotSwapId}`),
+                ]);
+              }
+
+              const kept = yield* cleanup.runNow;
+              expect(kept.counts.removed).toBe(0);
+              expect(kept.entries.find((e) => e.path === wtPath)).toMatchObject({
+                outcome: "kept",
+                reason: "Leftover Skills operation files remain in this checkout",
+              });
+              expect(NodeFS.readFileSync(dotPayload, "utf8")).toBe("dot-shared-payload\n");
+
+              NodeFS.rmSync(dotSwapDir, { recursive: true, force: true });
+              const removed = yield* cleanup.runNow;
+              expect(removed.counts.removed).toBe(1);
+              expect(NodeFS.existsSync(wtPath)).toBe(false);
+              expect(NodeFS.existsSync(external)).toBe(true);
+            }).pipe(Effect.provide(fx.buildRuntimeLayer({ architecture: mode.architecture })));
+          }
+
+          // 8. real parent traversal (../sibling) stays outside: skipped, wtPath removed, sibling untouched.
+          {
+            const fx = yield* createSkillsMaintenanceFixture();
+            fx.setPolicy("tracked-changes");
+            const { wtPath } = yield* fx.addWorktree(
+              `r96c-parent-traversal-${mode.label}`,
+              ThreadId.make(`th-r96c-parent-traversal-${mode.label}`),
+            );
+            const canonicalWt = NodeFS.realpathSync(wtPath);
+            const sibling = fx.path.join(fx.path.dirname(wtPath), `r96c-sibling-${mode.label}`);
+            const external = fx.path.join(fx.root, `ext-parent-traversal-${mode.label}`);
+            const hop = fx.path.join(external, "hop");
+            const sibSwapId = "0123456789abcdef0123456789abcdef";
+            const sibSwapDir = fx.path.join(sibling, `.t3-skill-swap-${sibSwapId}`);
+            const sibPayload = fx.path.join(sibSwapDir, "payload.txt");
+            NodeFS.mkdirSync(sibSwapDir, { recursive: true });
+            NodeFS.writeFileSync(sibPayload, "sibling-payload\n", "utf8");
+            NodeFS.mkdirSync(external, { recursive: true });
+            NodeFS.symlinkSync(sibling, hop, "dir");
+            NodeFS.mkdirSync(fx.path.join(wtPath, ".agents"), { recursive: true });
+            NodeFS.symlinkSync(hop, fx.path.join(wtPath, ".agents", "skills"), "dir");
+
+            yield* Effect.gen(function* () {
+              const startup = yield* SkillStartup.SkillOperationStartup;
+              const cleanup = yield* StorageCleanup.StorageCleanup;
+              const fs = yield* FileSystem.FileSystem;
+              const worker = yield* SkillWorker.SkillMutationWorker;
+              expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+              const canonicalSibling = NodeFS.realpathSync(sibling);
+              expect(
+                fx.path.relative(canonicalWt, canonicalSibling).startsWith(`..${fx.path.sep}`),
+              ).toBe(true);
+
+              const wtStat = yield* fs.lstat(canonicalWt);
+              const observed = yield* observeBoundarySlots({
+                boundary: {
+                  path: canonicalWt,
+                  identity: { dev: wtStat.dev, ino: Option.getOrThrow(wtStat.ino) },
+                },
+                fs,
+                path: fx.path,
+                hostPlatform,
+                hostArchitecture: mode.architecture,
+                worker,
+              });
+              expect(observed).toEqual({ kind: "ok", slots: [] });
+
+              const removed = yield* cleanup.runNow;
+              expect(removed.counts.removed).toBe(1);
+              expect(NodeFS.existsSync(wtPath)).toBe(false);
+              expect(NodeFS.readFileSync(sibPayload, "utf8")).toBe("sibling-payload\n");
+            }).pipe(Effect.provide(fx.buildRuntimeLayer({ architecture: mode.architecture })));
           }
         }
       }).pipe(Effect.provide(skillsTestBaseLayer)),

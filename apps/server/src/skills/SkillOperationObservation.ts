@@ -371,7 +371,7 @@ export const observeBoundarySlots = Effect.fnUntraced(function* ({
     const targetKey = windows ? targetPath.toLowerCase() : targetPath;
     if (rootKey === targetKey) return true;
     const rel = path.relative(rootKey, targetKey);
-    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
   };
   const optionalFs = <A>(ef: Effect.Effect<A, PlatformError.PlatformError>) =>
     Effect.result(
