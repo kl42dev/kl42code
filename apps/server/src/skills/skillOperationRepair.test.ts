@@ -60,6 +60,7 @@ import { pickSkillTreeIdentity, type SkillTreeIdentity } from "./skillIdentity.t
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import { makeCombinedCopyStartupObserver } from "./skillOperationRepair.ts";
 import { openSkillTreeNative, SkillTreeNativeError } from "./skillTreeNative.ts";
+import type { SkillTreeSummary } from "./skillTreeObservation.ts";
 
 const ENV_ID = EnvironmentId.make("env-c4-repair-test");
 const PROJECT_1 = ProjectId.make("project-c4-repair-1");
@@ -427,6 +428,122 @@ const createRepairFixture = Effect.fn("SkillOperationRepairTest.createFixture")(
 );
 
 const runLayer = Layer.merge(NodeServices.layer, NodeCrypto.layer);
+
+it.live.each([
+  "reconcile-before-placement",
+  "reconcile-published-placement",
+  "repair-restore",
+] as const)("retains the recorded birth time in %s when Repair observes none", (mode) =>
+  Effect.gen(function* () {
+    if (!isSupportedWorkerHost(yield* HostProcess.Platform, yield* HostProcess.Architecture))
+      return;
+    const fx = yield* createRepairFixture();
+    const leaf = "birth-time-repair";
+    const leafPath = fx.path.join(fx.repo, ".agents", "skills", leaf);
+    const published: SkillTreeIdentity[] = [];
+    let repairing = false;
+    const withoutBirthTime = (tree: SkillTreeSummary): SkillTreeSummary => ({
+      ...tree,
+      identity: { dev: tree.identity.dev, ino: tree.identity.ino },
+    });
+    const runtime = fx.buildRuntimeLayer({
+      wrapWorker: (real) => ({
+        ...real,
+        publishCopy: (...args) =>
+          real.publishCopy(...args).pipe(
+            Effect.map((image) => {
+              const identity = {
+                ...image.identity,
+                birthtimeNs: image.identity.birthtimeNs ?? BigInt(published.length + 1),
+              };
+              published.push(identity);
+              return { ...image, identity };
+            }),
+          ),
+        dispatch: (job) =>
+          job.op === "discard"
+            ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }))
+            : real.dispatch(job),
+        observe: (...args) =>
+          real
+            .observe(...args)
+            .pipe(
+              Effect.map((observed) =>
+                repairing && observed.kind === "tree-summary"
+                  ? withoutBirthTime(observed)
+                  : observed,
+              ),
+            ),
+        restore: (...args) => real.restore(...args).pipe(Effect.map(withoutBirthTime)),
+      }),
+    });
+    yield* Effect.gen(function* () {
+      const startup = yield* Startup.SkillOperationStartup;
+      assert.strictEqual((yield* startup.classifyOnStart()).readiness, "ready");
+      const placements = yield* SkillPlacements;
+      const store = yield* SkillPlacementStore;
+      const ref = (version: string) =>
+        fx.importSkillPackage({
+          packageId: `pkg-repair-birth-${version}`,
+          componentId: leaf,
+          skillMd: `---\nname: ${leaf}\ndescription: ${version}\n---\n${version}\n`,
+        });
+      const installed = yield* fx.installSkillCopy({
+        leaf,
+        destination: { kind: "registered", projectId: PROJECT_1 },
+        ref: yield* ref("v1"),
+        requestId: "req-birth-install",
+      });
+      const update = yield* placements.previewCopyUpdate({
+        session: SESSION,
+        environmentId: ENV_ID,
+        placementId: installed.placementId,
+        ref: yield* ref("v2"),
+      });
+      assert.strictEqual(update.status, "ready");
+      if (update.status !== "ready") return;
+      const interrupted = yield* placements.applyCopyUpdate({
+        session: SESSION,
+        environmentId: ENV_ID,
+        reviewId: update.reviewId,
+        requestId: SkillOperationRequestId.make("req-birth-update"),
+      });
+      assert.strictEqual(interrupted.operation.status, "repair-required");
+      assert.lengthOf(published, 2);
+      const quarantine = fx.path.join(
+        fx.repo,
+        `.t3-skill-quarantine-${interrupted.operation.opId}`,
+      );
+      if (mode === "reconcile-published-placement") {
+        NodeFS.renameSync(quarantine, fx.path.join(fx.root, "old-tree"));
+      } else {
+        NodeFS.renameSync(leafPath, fx.path.join(fx.root, "published-tree"));
+        if (mode === "reconcile-before-placement") NodeFS.renameSync(quarantine, leafPath);
+      }
+      repairing = true;
+      const repair = yield* placements.previewCopyRepair({
+        session: SESSION,
+        environmentId: ENV_ID,
+        opId: interrupted.operation.opId,
+        disposition: mode === "repair-restore" ? "restore" : "acknowledge",
+      });
+      assert.strictEqual(repair.status, "ready");
+      if (repair.status !== "ready") return;
+      const applied = yield* placements.applyCopyRepair({
+        session: SESSION,
+        environmentId: ENV_ID,
+        reviewId: repair.reviewId,
+        requestId: SkillOperationRequestId.make("req-birth-repair"),
+      });
+      assert.strictEqual(applied.operation.status, "applied");
+      const record = Option.getOrThrow(yield* store.findPlacementById(installed.placementId));
+      assert.deepStrictEqual(
+        record.realizations[0]?.entryIdentity,
+        mode === "reconcile-published-placement" ? published[1] : published[0],
+      );
+    }).pipe(Effect.provide(runtime));
+  }).pipe(Effect.provide(runLayer)),
+);
 
 describe("skillOperationRepair — Repair 1 (Intact quarantine restore)", () => {
   it.live(

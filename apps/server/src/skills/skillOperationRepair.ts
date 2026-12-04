@@ -1467,6 +1467,7 @@ interface InspectedCopyRepairState {
   readonly checkoutState: CopyRepairCheckoutState;
   readonly destinationProof: Target.RepairDestinationProof | null;
   readonly observedLeafSummary: SkillTreeSummary | null;
+  readonly publishedReceiptIdentity: SkillSerializedIdentity | null;
   readonly savedArchiveState: CopyRepairSavedArchiveState;
   readonly verifiedArchive: VerifiedSavedArchiveInfo | null;
   readonly gitPlan: CopyInstallGitPlan | null;
@@ -1716,6 +1717,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
   let checkoutState: CopyRepairCheckoutState;
   let destinationProof: Target.RepairDestinationProof | null = null;
   let observedLeafSummary: SkillTreeSummary | null = null;
+  let publishedReceiptIdentity: SkillSerializedIdentity | null = null;
   let gitPlan: CopyInstallGitPlan | null = null;
   let needsOwnedGitExclude = false;
   let gitPlanError: "git-exclude-unavailable" | "git-exclude-ineffective" | null = null;
@@ -1879,6 +1881,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
               summary.descriptorDigest === expectedPublishedDesc
             ) {
               leafState = "published-marked-tree";
+              publishedReceiptIdentity = publishStep.receipt.identity;
             } else {
               leafState = "other-tree";
             }
@@ -2032,6 +2035,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
       checkoutState,
       destinationProof,
       observedLeafSummary,
+      publishedReceiptIdentity,
       savedArchiveState,
       verifiedArchive,
       gitPlan,
@@ -3138,7 +3142,10 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
                   .updateCopyPlacementCas(validatedUpdateDraft, {
                     installedFingerprint: meta.beforePlacement.installedFingerprint,
                     treeFingerprint: meta.observedLeafSummary.digest,
-                    entryIdentity: parseSkillIdentity(meta.observedLeafSummary.identity),
+                    entryIdentity: preferKnownIdentity(
+                      parseSkillIdentity(meta.observedLeafSummary.identity),
+                      validatedUpdateDraft.expectedEntryIdentity,
+                    ),
                     lastOperationId: opId,
                   })
                   .pipe(
@@ -3153,7 +3160,8 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
                 if (
                   validatedUpdateDraft === null ||
                   meta.publishedTarget === null ||
-                  meta.observedLeafSummary === null
+                  meta.observedLeafSummary === null ||
+                  inspected.publishedReceiptIdentity === null
                 ) {
                   return yield* new SkillOperationSettlementError({
                     reason: "invalid-settlement",
@@ -3163,7 +3171,12 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
                   .updateCopyPlacementCas(validatedUpdateDraft, {
                     installedFingerprint: meta.publishedTarget.installedFingerprint,
                     treeFingerprint: meta.observedLeafSummary.digest,
-                    entryIdentity: parseSkillIdentity(meta.observedLeafSummary.identity),
+                    entryIdentity: parseSkillIdentity(
+                      preferKnownIdentity(
+                        meta.observedLeafSummary.identity,
+                        inspected.publishedReceiptIdentity,
+                      ),
+                    ),
                     lastOperationId: opId,
                   })
                   .pipe(
@@ -3425,7 +3438,10 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
               .updateCopyPlacementCas(validatedUpdateDraft, {
                 installedFingerprint: meta.beforePlacement.installedFingerprint,
                 treeFingerprint: summary.digest,
-                entryIdentity: summary.identity,
+                entryIdentity: preferKnownIdentity(
+                  summary.identity,
+                  validatedUpdateDraft.expectedEntryIdentity,
+                ),
                 lastOperationId: opId,
               })
               .pipe(
