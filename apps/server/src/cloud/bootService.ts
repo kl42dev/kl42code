@@ -2361,13 +2361,13 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         : undefined;
     const update = selection?.update;
     const restoreJournal =
-      pending !== undefined &&
-      update?.status === "pending" &&
-      fence._tag === "Success" &&
-      (yield* Effect.try({
-        try: () => hasServiceRestoreJournal(maintenanceStateDir),
-        catch: () => admissionFailure("Could not verify the physical database for service status."),
-      }));
+      pending !== undefined && update?.status === "pending" && fence._tag === "Success"
+        ? yield* Effect.try({
+            try: () => hasServiceRestoreJournal(maintenanceStateDir),
+            catch: () =>
+              admissionFailure("Could not verify the physical database for service status."),
+          }).pipe(Effect.result)
+        : undefined;
     const restorePending = pending?.kind === "rollback_pending";
     const pendingLayoutBlocked =
       pending !== undefined &&
@@ -2385,16 +2385,18 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const maintenanceReason =
       fence._tag === "Failure"
         ? (unreadableFence?.reason ?? "database-target-unproved")
-        : restoreJournal
-          ? "restore_journal"
-          : pendingLayoutBlocked
-            ? "secret-store-maintenance"
-            : (parkReason ??
-              (acceptUnprovedSnapshot
-                ? "snapshot-unproved"
-                : restorePending
-                  ? "rollback-interrupted"
-                  : undefined));
+        : restoreJournal?._tag === "Failure"
+          ? "database-target-unproved"
+          : restoreJournal?.success
+            ? "restore_journal"
+            : pendingLayoutBlocked
+              ? "secret-store-maintenance"
+              : (parkReason ??
+                (acceptUnprovedSnapshot
+                  ? "snapshot-unproved"
+                  : restorePending
+                    ? "rollback-interrupted"
+                    : undefined));
     const pendingUpdateBaseDir =
       fenceRecord?.launcherBaseDir ??
       (pending !== undefined && pending.kind !== "unreadable_state" ? input.baseDir : undefined);

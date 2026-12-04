@@ -287,7 +287,13 @@ const checkLayoutReadOnly = Effect.fn("SecretStoreAdmission.checkLayoutReadOnly"
     trialUpdateId,
   );
   yield* checkLayoutClassification(baseDir, stateDir, purpose);
-  yield* checkDatabaseAliasLayouts(baseDir, canonical, directories, purpose);
+  // Startup can finish cleanup only in the home whose ownership it acquires.
+  yield* checkDatabaseAliasLayouts(
+    baseDir,
+    canonical,
+    directories,
+    purpose === "startup" ? "stable" : purpose,
+  );
 });
 
 export const checkLegacyLayoutReadOnly = (baseDir: string, stateDir: string) =>

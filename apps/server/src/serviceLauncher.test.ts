@@ -27,6 +27,7 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import { vi } from "vite-plus/test";
 
 import packageJson from "../package.json" with { type: "json" };
+import { checkStartupLayoutReadOnly } from "./auth/SecretStoreAdmission.ts";
 import { acquireLayoutLock } from "./auth/SecretStoreLock.ts";
 import { runSecretStoreTransition } from "./auth/SecretStoreMigration.ts";
 import { acquireIsolatedHomeFixture } from "./auth/secretStoreIsolation.testkit.ts";
@@ -4004,9 +4005,23 @@ if (process.argv.includes("--live-database-path")) {
     }),
   );
 
-  it.effect.each([WS_METHODS.serverUpdateServer, WS_METHODS.serverUpdateServerWithProgress])(
-    "refuses %s with an inactive archive restore journal and keeps serving",
-    (method) =>
+  it.effect.each([
+    ["no archive", true],
+    ["legacy", true],
+    ["sealed", true],
+    ["upgrade_prepare", false],
+    ["upgrade_prepare", false, WS_METHODS.serverUpdateServerWithProgress],
+    ["upgrade_commit", false],
+    ["v2_cleanup", false],
+    ["downgrade_prepare", false],
+    ["downgrade_commit", false],
+    ["legacy_cleanup", false],
+    ["restore journal", false],
+    ["restore journal", false, WS_METHODS.serverUpdateServerWithProgress],
+    ["unreadable directory", false],
+  ] as const)(
+    "matches native startup and update acceptance for %s (ready: %s, streaming method: %s)",
+    ([image, expectedReady, method = WS_METHODS.serverUpdateServer]) =>
       Effect.gen(function* () {
         const fixture = yield* acquireIsolatedHomeFixture("t3-live-archive-update-", {
           createStateDir: true,
@@ -4031,12 +4046,13 @@ if (process.argv.includes("--live-database-path")) {
         const runtimeRecord = path.join(stateDir, "server-runtime.json");
         const version = packageJson.version;
         const target = "99.0.0";
+        const runCli = `void import(${JSON.stringify(new URL("./binMain.ts", import.meta.url).href)}).then(({ runCliCommand }) => runCliCommand());`;
         const entry = yield* writeFakeRuntime(
           fs,
           path,
           path.join(runtimeDir, "versions", version),
-          `void import(${JSON.stringify(new URL("./binMain.ts", import.meta.url).href)}).then(({ runCliCommand }) => runCliCommand());`,
-          "",
+          runCli,
+          `if (process.argv.includes("--startup-layout-only")) { ${runCli} return; }`,
           [1, 2],
         );
         const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: version };
@@ -4104,19 +4120,58 @@ if (process.argv.includes("--live-database-path")) {
           [1, 2],
         );
 
-        const archive = path.join(baseDir, "archive");
+        const archiveBase = path.join(fixtureRoot, "retired");
+        const archive =
+          image === "restore journal"
+            ? path.join(baseDir, "archive")
+            : path.join(archiveBase, "userdata");
         const archivedDb = path.join(archive, "state.sqlite");
-        yield* fs.makeDirectory(archive);
-        yield* Effect.sync(() => {
-          using db = new NodeSqlite.DatabaseSync(archivedDb);
-          db.exec("CREATE TABLE fixture (id INTEGER)");
-        });
-        yield* fs.writeFileString(
-          path.join(archive, "environment-restore-journal.json"),
-          '{"version":1}\n',
-          { mode: 0o600 },
-        );
-        yield* fs.symlink(archivedDb, path.join(stateDir, "state.sqlite"));
+        if (image !== "no archive") {
+          if (image !== "unreadable directory") {
+            yield* fs.makeDirectory(archive, { recursive: true, mode: 0o700 });
+            yield* Effect.sync(() => {
+              using db = new NodeSqlite.DatabaseSync(archivedDb);
+              db.exec("CREATE TABLE fixture (id INTEGER)");
+            });
+            if (image === "restore journal") {
+              yield* fs.writeFileString(
+                path.join(archive, "environment-restore-journal.json"),
+                '{"version":1}\n',
+                { mode: 0o600 },
+              );
+            } else if (image !== "legacy") {
+              yield* Effect.promise(async () => {
+                const lease = acquireLayoutLock(archive, {
+                  mode: "exclusive",
+                  busyTimeoutMs: 0,
+                  createIfMissing: true,
+                });
+                const cut = new Error("fixture conversion cut");
+                const paths = { baseDir: archiveBase, stateDir: archive, lease } as const;
+                try {
+                  const downgrade = image.startsWith("downgrade") || image === "legacy_cleanup";
+                  if (downgrade) await runSecretStoreTransition({ ...paths, command: "upgrade" });
+                  await runSecretStoreTransition({
+                    ...paths,
+                    command: downgrade ? "downgrade" : "upgrade",
+                    fault: (boundary) => {
+                      if (boundary === `${image}:after-rename`) throw cut;
+                    },
+                  });
+                  expect(image).toBe("sealed");
+                } catch (cause) {
+                  if (cause !== cut) throw cause;
+                } finally {
+                  lease.release();
+                }
+              });
+            }
+          }
+          yield* fs.symlink(archivedDb, path.join(stateDir, "state.sqlite"));
+        }
+        const startup = yield* checkStartupLayoutReadOnly(baseDir, stateDir).pipe(Effect.result);
+        const startupReady = startup._tag === "Success";
+        expect.soft(startupReady).toBe(expectedReady);
         const ticketReply = yield* HttpClient.post(`${origin}/api/auth/websocket-ticket/rpc`, {
           headers: { authorization: `Bearer ${issued.stdout.trim()}` },
         });
@@ -4131,6 +4186,7 @@ if (process.argv.includes("--live-database-path")) {
         url.searchParams.set("wsTicket", ticket);
         const before = (yield* fs.readDirectory(runtimeDir, { recursive: true })).toSorted();
         const selection = yield* fs.readFileString(statePath);
+        const selectionStat = NodeFS.statSync(statePath, { bigint: true });
         const socket = yield* Effect.acquireRelease(
           Effect.sync(() => new WebSocket(url)),
           (socket) => Effect.sync(() => socket.close()),
@@ -4169,14 +4225,22 @@ if (process.argv.includes("--live-database-path")) {
             }),
         );
 
-        expect.soft(exit).toMatchObject({ _tag: "Failure" });
-        expect.soft(JSON.stringify(exit)).toContain("unfinished backup restore");
+        expect.soft(exit).toMatchObject({ _tag: startupReady ? "Success" : "Failure" });
+        expect.soft(exit).toMatchObject({ _tag: expectedReady ? "Success" : "Failure" });
+        if (expectedReady) return;
+        if (image === "restore journal")
+          expect.soft(JSON.stringify(exit)).toContain("unfinished backup restore");
         expect.soft(progress).not.toContain("complete");
         expect.soft(yield* health.pipe(Effect.orElseSucceed(() => undefined))).toBe(200);
         expect
           .soft(yield* fs.readFileString(runtimeRecord).pipe(Effect.orElseSucceed(() => "")))
           .toBe(serving);
         expect.soft(yield* fs.readFileString(statePath)).toBe(selection);
+        expect.soft(NodeFS.statSync(statePath, { bigint: true })).toMatchObject({
+          ino: selectionStat.ino,
+          mtimeNs: selectionStat.mtimeNs,
+          ctimeNs: selectionStat.ctimeNs,
+        });
         expect.soft(yield* fs.exists(serviceUpdateFencePath(stateDir))).toBe(false);
         expect.soft(yield* fs.exists(serviceUpdateFencePath(archive))).toBe(false);
         expect((yield* fs.readDirectory(runtimeDir, { recursive: true })).toSorted()).toEqual(

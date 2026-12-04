@@ -1559,6 +1559,7 @@ export class Launcher {
     stateDir: string,
     updateId?: string,
     storeVersion = 1,
+    startupLayout?: { readonly signal: AbortSignal },
   ): Promise<RuntimeProof> {
     const paths = runtimePaths(this.#baseDir, version);
     const { entryPath } = paths;
@@ -1566,9 +1567,13 @@ export class Launcher {
       command: entryPath,
       args: [],
       entryPath,
-      env: { ...this.#environment, [SERVICE_PREFLIGHT_UPDATE_ID_ENV]: updateId },
+      env: {
+        ...this.#environment,
+        [SERVICE_PREFLIGHT_UPDATE_ID_ENV]: updateId,
+        ...(startupLayout === undefined ? {} : { NODE_DISABLE_COMPILE_CACHE: "1" }),
+      },
     };
-    const signal = this.#stopSignal.signal;
+    const signal = startupLayout?.signal ?? this.#stopSignal.signal;
     try {
       const sentinel = readSmallServiceFile(paths.sentinelPath, 1024);
       if (sentinel === undefined) return { status: "missing" };
@@ -1605,27 +1610,29 @@ export class Launcher {
           ? { status: "ready", stillInstalled }
           : { status: "blocked" };
       }
+      const args = servicePreflightArgs({
+        databasePath,
+        stateDir,
+        launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+        supportsStateDir: capabilities.status === "ready",
+      });
       const result = await runServiceArtifactProbe(
         artifact,
-        servicePreflightArgs({
-          databasePath,
-          stateDir,
-          launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
-          supportsStateDir: capabilities.status === "ready",
-        }),
+        startupLayout === undefined ? args : [...args, "--startup-layout-only"],
         SERVICE_PREFLIGHT_TIMEOUT_MS,
         signal,
         updateId !== undefined,
       );
-      if (
-        readServicePreflightResult(result, SERVICE_LAUNCHER_PROTOCOL, version)?.status !==
-          "ready" ||
-        !(await stillInstalled())
-      ) {
+      const reply = readServicePreflightResult(result, SERVICE_LAUNCHER_PROTOCOL, version);
+      if (startupLayout !== undefined && reply?.status === "blocked") {
+        throw new PendingUpdateBlocked(reply.reason);
+      }
+      if (reply?.status !== "ready" || !(await stillInstalled())) {
         return { status: "blocked" };
       }
       return { status: "ready", stillInstalled };
     } catch (cause) {
+      if (cause instanceof PendingUpdateBlocked) throw cause;
       return { status: (cause as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "blocked" };
     }
   }
@@ -1697,8 +1704,17 @@ export class Launcher {
         updateId: pending.id,
         launcherBaseDir: NodeFS.realpathSync(this.#baseDir),
       };
+      const acceptanceDirectories =
+        phase === "accept" ? serviceDatabaseDirectories(stateDir) : undefined;
       const assertFenceOwner = () => {
-        for (const candidate of serviceDatabaseDirectories(stateDir)) {
+        const directories = serviceDatabaseDirectories(stateDir);
+        if (
+          acceptanceDirectories !== undefined &&
+          directories.join("\0") !== acceptanceDirectories.join("\0")
+        ) {
+          throw new PendingUpdateBlocked("database-admission-changed");
+        }
+        for (const candidate of directories) {
           const existing = readServiceUpdateFence(candidate);
           if (existing !== undefined && !sameServiceUpdateFence(existing, fence)) {
             throw new PendingUpdateBlocked("service_update_pending");
@@ -1715,6 +1731,17 @@ export class Launcher {
         phase === "operator-abandon" ? pending.dbPath : undefined,
       );
       if (gate.action === "park" || gate.action === "stop") return await perform(gate);
+      if (acceptanceDirectories?.some((directory) => readServiceLayout(directory) === "unproved")) {
+        const witness = await this.#probeRuntime(
+          pending.fromVersion,
+          pending.dbPath,
+          stateDir,
+          undefined,
+          1,
+          { signal },
+        );
+        if (witness.status !== "ready") throw new PendingUpdateBlocked("database-target-unproved");
+      }
       let target: ServiceDatabaseTarget;
       try {
         target = inspectServiceDatabase(this.#baseDir, pending.dbPath);

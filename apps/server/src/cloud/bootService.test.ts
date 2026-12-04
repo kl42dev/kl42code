@@ -1933,39 +1933,64 @@ process.disconnect();
       }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
   );
 
-  it.effect("reports the owning service and log when status is read through a database alias", () =>
-    Effect.gen(function* () {
-      const { baseDir, fs, service, makeService } = yield* makeHarness();
-      const path = yield* Path.Path;
-      const plan = yield* service.install();
-      const ownerDir = yield* fs.realPath(baseDir);
-      const stateDir = path.join(ownerDir, "userdata");
-      const database = path.join(stateDir, "statev2.sqlite");
-      const alias = yield* fs.makeTempDirectoryScoped({ prefix: "t3-status-alias-" });
-      yield* fs.makeDirectory(path.join(alias, "userdata"));
-      yield* fs.writeFileString(database, "live image");
-      yield* fs.symlink(database, path.join(alias, "userdata", "statev2.sqlite"));
-      yield* fs.writeFileString(
-        path.join(stateDir, ".service-update-pending"),
-        JSON.stringify({ launcherBaseDir: ownerDir, updateId: "pending" }),
-      );
+  it.effect.each(["online", "offline"] as const)(
+    "reports the owning service and log through a database alias (%s owner archive)",
+    (archive) =>
+      Effect.gen(function* () {
+        const { baseDir, fs, service, makeService } = yield* makeHarness();
+        const path = yield* Path.Path;
+        const plan = yield* service.install();
+        const ownerDir = yield* fs.realPath(baseDir);
+        const stateDir = path.join(ownerDir, "userdata");
+        const database = path.join(stateDir, "statev2.sqlite");
+        const alias = yield* fs.makeTempDirectoryScoped({ prefix: "t3-status-alias-" });
+        yield* fs.makeDirectory(path.join(alias, "userdata"));
+        yield* fs.writeFileString(database, "live image");
+        yield* fs.symlink(database, path.join(alias, "userdata", "statev2.sqlite"));
+        yield* fs.writeFileString(
+          path.join(stateDir, ".service-update-pending"),
+          JSON.stringify({ launcherBaseDir: ownerDir, updateId: "pending" }),
+        );
 
-      const aliasedService = yield* makeService(undefined, "1.2.3", alias);
-      const status = yield* aliasedService.status;
-      expect(status.pendingUpdateBaseDir).toBe(ownerDir);
-      expect(status.logPath).toBe(plan.logPath);
-      const lines = (yield* serviceMaintenanceLines(status, alias)).join("\n");
-      const ownerArgument = hostShellWord(yield* HostProcess.Platform, ownerDir);
-      expect(lines).toContain(`t3 service restart --base-dir ${ownerArgument}`);
-      expect(lines).not.toContain("__service-launcher");
+        const aliasedService = yield* makeService(undefined, "1.2.3", alias);
+        if (archive === "offline") {
+          yield* fs.symlink(
+            path.join(ownerDir, "offline-volume", "state.sqlite"),
+            path.join(stateDir, "state.sqlite"),
+          );
+          yield* Effect.promise(() =>
+            writeServiceState(path.join(ownerDir, "runtime", "service-state.json"), {
+              protocol: SERVICE_LAUNCHER_PROTOCOL,
+              activeVersion: "1.2.3",
+              update: {
+                id: "pending",
+                status: "pending",
+                fromVersion: "1.2.3",
+                targetVersion: "1.2.4",
+                dbPath: database,
+              },
+            }),
+          );
+        }
+        const status = yield* aliasedService.status;
+        expect(status.pendingUpdateBaseDir).toBe(ownerDir);
+        expect(status.logPath).toBe(plan.logPath);
+        if (archive === "offline") {
+          expect(status.maintenanceReason).toBe("database-target-unproved");
+          return;
+        }
+        const lines = (yield* serviceMaintenanceLines(status, alias)).join("\n");
+        const ownerArgument = hostShellWord(yield* HostProcess.Platform, ownerDir);
+        expect(lines).toContain(`t3 service restart --base-dir ${ownerArgument}`);
+        expect(lines).not.toContain("__service-launcher");
 
-      yield* service.uninstall;
-      const standalone = yield* aliasedService.status;
-      expect(yield* fs.exists(path.join(stateDir, ".service-update-pending"))).toBe(true);
-      expect((yield* serviceMaintenanceLines(standalone, alias)).join("\n")).toContain(
-        `t3 __service-launcher --base-dir ${ownerArgument}`,
-      );
-    }).pipe(Effect.provideService(HostProcess.IsExecutable, false)),
+        yield* service.uninstall;
+        const standalone = yield* aliasedService.status;
+        expect(yield* fs.exists(path.join(stateDir, ".service-update-pending"))).toBe(true);
+        expect((yield* serviceMaintenanceLines(standalone, alias)).join("\n")).toContain(
+          `t3 __service-launcher --base-dir ${ownerArgument}`,
+        );
+      }).pipe(Effect.provideService(HostProcess.IsExecutable, false)),
   );
 
   it.effect.each([false, true])(
