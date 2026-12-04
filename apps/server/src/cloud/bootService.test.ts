@@ -35,6 +35,7 @@ import * as ServerOwnership from "../serverOwnership.ts";
 import { serviceLauncherLockPath } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
+import { runStagedServicePreflight } from "./servicePreflight.ts";
 import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
 import { serviceLauncherPaths } from "./wsServiceLauncher.ts";
 import {
@@ -536,6 +537,107 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     runner,
   };
 });
+
+it.live.each(["home", "physical database"] as const)(
+  "refuses sealed preflight and install before side effects while the %s layout lock is busy",
+  (locked) =>
+    Effect.gen(function* () {
+      const { baseDir, home, fs, service, runtime, runner, control, commands } =
+        yield* makeHarness();
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      const databasePath = path.join(stateDir, "statev2.sqlite");
+      yield* fs.makeDirectory(stateDir);
+      yield* Effect.promise(async () => {
+        const lease = acquireLayoutLock(stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        try {
+          await runSecretStoreTransition({ baseDir, stateDir, command: "upgrade", lease });
+        } finally {
+          lease.release();
+        }
+      });
+      const otherStateDir = path.join(home, "database-target");
+      if (locked === "physical database") {
+        yield* fs.remove(secretStoreLockPath(stateDir));
+        yield* fs.makeDirectory(otherStateDir);
+        const physicalDb = path.join(otherStateDir, "statev2.sqlite");
+        yield* fs.writeFileString(physicalDb, "");
+        yield* fs.symlink(physicalDb, databasePath);
+      }
+      const lockedDirectory = locked === "home" ? stateDir : otherStateDir;
+      const script = path.join(home, "hold-layout.mjs");
+      yield* fs.writeFileString(
+        script,
+        `
+import { acquireLayoutLock } from ${JSON.stringify(import.meta.resolve("../auth/SecretStoreLock.ts"))};
+const lease = acquireLayoutLock(${JSON.stringify(lockedDirectory)}, {
+  mode: "exclusive", busyTimeoutMs: 0, createIfMissing: true,
+});
+process.on("disconnect", () => { lease.release(); process.exit(0); });
+process.on("SIGTERM", () => { lease.release(); process.exit(0); });
+process.send("held");
+`,
+      );
+      const holder = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const child = NodeChildProcess.fork(script, [], {
+            execArgv: [],
+            stdio: ["ignore", "ignore", "inherit", "ipc"],
+            env: buildSanitizedChildEnv({ fixtureRoot: home, baseDir }),
+          });
+          const held = Promise.withResolvers<boolean>();
+          const exited = Promise.withResolvers<void>();
+          child.once("message", (value) => held.resolve(value === "held"));
+          const finished = () => {
+            held.resolve(false);
+            exited.resolve();
+          };
+          child.once("error", finished);
+          child.once("exit", finished);
+          return { child, held: held.promise, exited: exited.promise };
+        }),
+        ({ child, exited }) =>
+          Effect.promise(async () => {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+            await exited;
+          }),
+      );
+      expect(yield* Effect.promise(() => holder.held)).toBe(true);
+      expect(() => {
+        acquireLayoutLock(lockedDirectory, { mode: "shared", busyTimeoutMs: 0 }).release();
+      }).toThrow(expect.objectContaining({ reason: "busy" }));
+      const before = (yield* fs.readDirectory(baseDir, { recursive: true })).toSorted();
+      control.runtimeReadVersions = [1, 2];
+      control.linger = "no";
+      commands.length = 0;
+      const preflight = yield* runStagedServicePreflight({
+        runner,
+        runtime,
+        targetVersion: "1.2.3",
+        stateDir,
+        databasePath,
+        baseDir,
+        launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+      }).pipe(Effect.result, Effect.provideService(HostProcess.Platform, "linux"));
+      expect.soft(preflight._tag).toBe("Failure");
+      if (preflight._tag === "Failure") {
+        expect.soft(preflight.failure.message).toContain("The secret store is busy");
+      }
+      const install = yield* service.install({ start: false }).pipe(Effect.result);
+      expect.soft(install._tag).toBe("Failure");
+      if (install._tag === "Failure") {
+        expect.soft(install.failure.message).toContain("The secret store is busy");
+      }
+      expect.soft(commands.some((line) => line.startsWith("loginctl enable-linger"))).toBe(false);
+      expect.soft(yield* fs.exists(path.join(stateDir, "logs"))).toBe(false);
+      expect.soft(yield* fs.exists(secretStoreLockPath(stateDir))).toBe(locked === "home");
+      expect((yield* fs.readDirectory(baseDir, { recursive: true })).toSorted()).toEqual(before);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.layer(NodeServices.layer)("boot service install", (it) => {
   it.effect("rejects staged preflight with invalid UTF-8 even when decoded JSON looks ready", () =>

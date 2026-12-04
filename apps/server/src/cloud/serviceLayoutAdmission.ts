@@ -2,7 +2,11 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import { acquireLayoutLocks, SecretStoreLockError } from "../auth/SecretStoreLock.ts";
+import {
+  acquireLayoutLocks,
+  SecretStoreLockError,
+  secretStoreLockPath,
+} from "../auth/SecretStoreLock.ts";
 import { probeUntouchedSecretStore, resolveStateDirectory } from "../auth/secretStoreQuickProbe.ts";
 import {
   readServiceUpdateFence,
@@ -93,6 +97,7 @@ export function acquireServiceLayout(
   directories: ReadonlyArray<string>,
   mode: "shared" | "exclusive",
   use: ServiceLayoutUse = "legacy",
+  createIfMissing = true,
 ) {
   const initial = inspectServiceLayout(stateDir, directories, use);
   if (!initial.ok) return initial;
@@ -107,24 +112,40 @@ export function acquireServiceLayout(
     return { ...initial, assertHeld: assertLayout, release: () => undefined };
   }
   try {
-    const lease = acquireLayoutLocks(stateDir, directories, {
-      mode,
-      busyTimeoutMs: 0,
-      createIfMissing: true,
-    });
-    try {
+    const lockExists = (directory: string) =>
+      NodeFS.lstatSync(secretStoreLockPath(directory), { throwIfNoEntry: false }) !== undefined;
+    const lockedDirectories = createIfMissing ? directories : directories.filter(lockExists);
+    const first = lockedDirectories[0];
+    const lease =
+      first === undefined
+        ? undefined
+        : acquireLayoutLocks(createIfMissing ? stateDir : first, lockedDirectories, {
+            mode,
+            busyTimeoutMs: 0,
+            createIfMissing,
+          });
+    const assertHeld = () => {
+      lease?.assertHeld();
+      if (
+        !createIfMissing &&
+        directories.some(
+          (directory) => !lockedDirectories.includes(directory) && lockExists(directory),
+        )
+      ) {
+        throw new Error("A layout lock appeared during service admission.");
+      }
       assertLayout();
+    };
+    try {
+      assertHeld();
     } catch (cause) {
-      lease.release();
+      lease?.release();
       throw cause;
     }
     return {
       ...initial,
-      assertHeld: () => {
-        lease.assertHeld();
-        assertLayout();
-      },
-      release: lease.release,
+      assertHeld,
+      release: () => lease?.release(),
     } as const;
   } catch (cause) {
     return {
@@ -157,6 +178,8 @@ export function serviceLayoutMessage(
   }
   const home = baseDirArgument ?? "<home>";
   switch (reason) {
+    case "busy":
+      return "The secret store is busy because another operation holds its layout lock. Wait for it to finish, then retry.";
     case "update-already-pending":
       return "Another server update is already pending.";
     case "self-update-layout-blocked":
@@ -183,6 +206,7 @@ export function acquireLiveServiceLayout(
   databasePath: string,
   launcherBaseDir?: string,
   use: ServiceLayoutUse = "legacy",
+  createIfMissing = true,
 ) {
   const assertFenceAbsent = () => {
     if (findBlockingServiceUpdateFence(stateDir, undefined, launcherBaseDir) !== undefined) {
@@ -240,6 +264,7 @@ export function acquireLiveServiceLayout(
       canonical === physical ? [canonical] : [canonical, physical],
       "shared",
       use,
+      createIfMissing,
     );
     if (!layout.ok) return layout;
     return {

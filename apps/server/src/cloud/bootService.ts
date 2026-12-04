@@ -1179,6 +1179,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     launcherBaseDir?: string,
     allowOwnedStart = false,
     sealedKeyId?: string,
+    createIfMissing = true,
   ) =>
     Effect.acquireUseRelease(
       Effect.sync(() =>
@@ -1195,6 +1196,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                   sealedKeyId,
                 )
             : "legacy",
+          createIfMissing,
         ),
       ),
       (admission): Effect.Effect<A, E | BootServiceAdmissionError, R> =>
@@ -1547,6 +1549,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         return yield* admissionFailure(
           serviceLayoutMessage("layout-changed", undefined, hostShellWord(platform, input.baseDir)),
         );
+      yield* withLayout(() => Effect.void, undefined, false, sealedKeyId, false);
     } else {
       yield* checkLayout;
     }
@@ -1637,7 +1640,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       ),
     );
     yield* targetPreflight(runtimePaths, input.cliVersion, false, sealedKeyId).pipe(Effect.asVoid);
-    if (sealed) yield* prepareManager;
+    if (sealed) yield* withLayout(() => prepareManager, undefined, false, sealedKeyId);
     const installed = yield* fs
       .exists(unitPath)
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));

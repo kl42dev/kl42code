@@ -239,10 +239,16 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         directory === input.stateDir ? input.baseDir : undefined,
         sealedKeyId,
       );
-    const acquire = (use: "launcher" | typeof checkLayout) =>
+    const acquire = (use: "launcher" | typeof checkLayout, createIfMissing = true) =>
       Effect.acquireRelease(
         Effect.sync(() =>
-          acquireLiveServiceLayout(input.stateDir, input.databasePath, undefined, use),
+          acquireLiveServiceLayout(
+            input.stateDir,
+            input.databasePath,
+            undefined,
+            use,
+            createIfMissing,
+          ),
         ),
         (admission) =>
           Effect.sync(() => {
@@ -279,6 +285,10 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
       }
     }
 
+    const sealedAdmission = proveSealed ? yield* acquire(checkLayout, false) : undefined;
+    if (sealedAdmission?.ok === false) {
+      return yield* blocked(layoutRefusal(sealedAdmission, platform, baseDir));
+    }
     const command = pinnedRuntimeCommand(input.runtime);
     const executable = yield* Effect.tryPromise({
       try: () => inspectPinnedServiceExecutable(input.runtime),
@@ -315,7 +325,8 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
       }
       guardVersion = witness.version;
     }
-    const admission = initial.version === 2 && !proveSealed ? yield* acquire(checkLayout) : initial;
+    const admission =
+      sealedAdmission ?? (initial.version === 2 ? yield* acquire(checkLayout) : initial);
     if (!admission.ok) return yield* blocked(layoutRefusal(admission, platform, baseDir));
     if (admission.version !== initial.version) {
       return yield* blocked(
