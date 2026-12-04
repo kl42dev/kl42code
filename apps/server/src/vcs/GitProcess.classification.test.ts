@@ -1188,5 +1188,110 @@ describe("GitProcess execution classification", () => {
           }).pipe(Effect.provide(stackLayer), Effect.withTracer(recorder.tracer));
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     );
+
+    it.effect(
+      "carries preflight executionClass into both conflict-marker diffs for resolved merge conflicts",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const recorder = makeRecorder();
+          const root = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "t3-git-class-conflict-" }),
+          );
+          const stackLayer = makeGitStackLayer(root, recorder.gitProcessLayer);
+
+          yield* Effect.gen(function* () {
+            const { clone } = yield* makeRemoteAndClone;
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            const gitManager = yield* GitManager.GitManager;
+            const vcsProcess = yield* VcsProcess.VcsProcess;
+
+            // Create a merge conflict on README.md, then resolve it with a Markdown heading underline
+            // ("=======") so git diff --check reports a candidate marker and triggers the second verification diff.
+            yield* runFixtureGit(clone, ["checkout", "-b", "conflict-side"]);
+            yield* fs.writeFileString(path.join(clone, "README.md"), "side\n");
+            yield* runFixtureGit(clone, ["add", "README.md"]);
+            yield* runFixtureGit(clone, ["commit", "-m", "side change"]);
+            yield* runFixtureGit(clone, ["checkout", "main"]);
+            yield* fs.writeFileString(path.join(clone, "README.md"), "main\n");
+            yield* runFixtureGit(clone, ["add", "README.md"]);
+            yield* runFixtureGit(clone, ["commit", "-m", "main change"]);
+            const mergeResult = yield* vcsProcess.runGit({
+              operation: "classification.fixture.merge",
+              executionClass: "automatic",
+              checkout: clone,
+              cwd: clone,
+              args: ["merge", "conflict-side"],
+              timeoutMs: 10_000,
+              allowNonZeroExit: true,
+            });
+            expect(mergeResult.exitCode).not.toBe(0);
+            yield* fs.writeFileString(
+              path.join(clone, "README.md"),
+              "Resolved Heading\n=======\nboth sides\n",
+            );
+
+            // 1) Automatic draft preflight runs both conflict-marker diffs and scratch add as automatic.
+            recorder.clear();
+            const draftContext = yield* driver.prepareCommitContext(clone);
+            expect(draftContext).not.toBeNull();
+            const draftCheckDiff = recorder.events.filter(
+              (event) =>
+                event.operation === "GitVcsDriver.commit.conflictMarkers" &&
+                event.args.includes("--check") &&
+                event.hasScratchIndex,
+            );
+            const draftVerifyDiff = recorder.events.filter(
+              (event) =>
+                event.operation === "GitVcsDriver.commit.conflictMarkers" &&
+                event.args.includes("--text") &&
+                event.hasScratchIndex,
+            );
+            expect(draftCheckDiff.length).toBeGreaterThan(0);
+            expect(draftVerifyDiff.length).toBeGreaterThan(0);
+            expect(draftCheckDiff.every((event) => event.executionClass === "automatic")).toBe(
+              true,
+            );
+            expect(draftVerifyDiff.every((event) => event.executionClass === "automatic")).toBe(
+              true,
+            );
+
+            // 2) Live commit runs both scratch-preflight conflict-marker diffs (and live staging diffs) as explicit.
+            recorder.clear();
+            yield* gitManager.runStackedAction({
+              actionId: "commit-resolved-conflict-test",
+              cwd: clone,
+              action: "commit",
+            });
+            const liveScratchCheckDiff = recorder.events.filter(
+              (event) =>
+                event.operation === "GitVcsDriver.commit.conflictMarkers" &&
+                event.args.includes("--check") &&
+                event.hasScratchIndex,
+            );
+            const liveScratchVerifyDiff = recorder.events.filter(
+              (event) =>
+                event.operation === "GitVcsDriver.commit.conflictMarkers" &&
+                event.args.includes("--text") &&
+                event.hasScratchIndex,
+            );
+            const allLiveConflictDiffs = recorder.events.filter(
+              (event) => event.operation === "GitVcsDriver.commit.conflictMarkers",
+            );
+            expect(liveScratchCheckDiff.length).toBeGreaterThan(0);
+            expect(liveScratchVerifyDiff.length).toBeGreaterThan(0);
+            expect(liveScratchCheckDiff.every((event) => event.executionClass === "explicit")).toBe(
+              true,
+            );
+            expect(
+              liveScratchVerifyDiff.every((event) => event.executionClass === "explicit"),
+            ).toBe(true);
+            expect(allLiveConflictDiffs.every((event) => event.executionClass === "explicit")).toBe(
+              true,
+            );
+          }).pipe(Effect.provide(stackLayer), Effect.withTracer(recorder.tracer));
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
   });
 });

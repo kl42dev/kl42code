@@ -3383,6 +3383,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ],
           {
             ...(env ? { env } : {}),
+            executionClass,
             allowNonZeroExit: true,
             maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
             appendTruncationMarker: true,
@@ -3419,7 +3420,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "--",
               `:(top,literal)${file}`,
             ],
-            { ...(env ? { env } : {}), maxOutputBytes: Number.POSITIVE_INFINITY },
+            {
+              ...(env ? { env } : {}),
+              executionClass,
+              maxOutputBytes: Number.POSITIVE_INFINITY,
+            },
           ).pipe(
             Effect.mapError(
               (cause) =>
