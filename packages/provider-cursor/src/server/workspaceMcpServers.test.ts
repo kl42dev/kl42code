@@ -14,6 +14,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
+import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { cursorWorkspaceMcpServers } from "./workspaceMcpServers.ts";
@@ -203,55 +204,100 @@ describe("cursorWorkspaceMcpServers Git-root probe", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("drains both streams concurrently past 8 MiB before failing over to cwd", () =>
+    Effect.gen(function* () {
+      const { home, cwd } = yield* makeWorkspace;
+      const stderrDrained = yield* Deferred.make<void>();
+      const oversizedChunk = new Uint8Array(9 * 1024 * 1024);
+      oversizedChunk.fill(65);
+
+      const overflowServers = yield* cursorWorkspaceMcpServers(
+        cwd,
+        {},
+        {
+          spawnGit: () =>
+            Effect.succeed(
+              makeHandle({
+                code: 0,
+                stdout: Stream.make(oversizedChunk),
+                stderr: Stream.unwrap(
+                  Deferred.succeed(stderrDrained, undefined).pipe(
+                    Effect.as(Stream.encodeText(Stream.make("warning\n"))),
+                  ),
+                ),
+              }),
+            ),
+        },
+      ).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Environment, {}),
+      );
+      expect(yield* Deferred.isDone(stderrDrained)).toBe(true);
+      expect(overflowServers.probe).toMatchObject({ args: [`${cwd}/server.mjs`, "cwd"], cwd });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
-    "drains both streams concurrently past 8 MiB before failing over to cwd and skips the probe when host omits spawnGit",
+    "resolves repository root through the Git owner when host omits spawnGit but a spawner is present",
     () =>
       Effect.gen(function* () {
-        const { home, cwd } = yield* makeWorkspace;
-        const stderrDrained = yield* Deferred.make<void>();
-        const oversizedChunk = new Uint8Array(9 * 1024 * 1024);
-        oversizedChunk.fill(65);
-
-        const overflowServers = yield* cursorWorkspaceMcpServers(
-          cwd,
-          {},
-          {
-            spawnGit: () =>
-              Effect.succeed(
-                makeHandle({
-                  code: 0,
-                  stdout: Stream.make(oversizedChunk),
-                  stderr: Stream.unwrap(
-                    Deferred.succeed(stderrDrained, undefined).pipe(
-                      Effect.as(Stream.encodeText(Stream.make("warning\n"))),
-                    ),
-                  ),
-                }),
-              ),
+        const { home, repoRoot, cwd } = yield* makeWorkspace;
+        const commands: Array<ChildProcess.StandardCommand> = [];
+        const recordedSpans: Array<{
+          readonly name: string;
+          readonly attributes: ReadonlyMap<string, unknown>;
+        }> = [];
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              recordedSpans.push({ name: span.name, attributes: new Map(span.attributes) });
+              end(endTime, exit);
+            };
+            return span;
           },
-        ).pipe(
-          Effect.provideService(HostProcess.HomeDirectory, home),
-          Effect.provideService(HostProcess.Environment, {}),
-        );
-        expect(yield* Deferred.isDone(stderrDrained)).toBe(true);
-        expect(overflowServers.probe).toMatchObject({ args: [`${cwd}/server.mjs`, "cwd"], cwd });
+        });
 
-        // A host without the optional spawnGit callback skips the probe cleanly and falls back to cwd.
-        let ambientSpawnCalled = false;
         const noCallbackServers = yield* cursorWorkspaceMcpServers(cwd, {}).pipe(
           Effect.provide(TestProviderHost.layer({ cwd, spawnGit: undefined })),
           Effect.provideService(
             ChildProcessSpawner.ChildProcessSpawner,
-            ChildProcessSpawner.make(() => {
-              ambientSpawnCalled = true;
-              return Effect.die("ambient spawner must not run when host omits spawnGit");
+            ChildProcessSpawner.make((command) => {
+              if (!ChildProcess.isStandardCommand(command)) {
+                return Effect.die("expected standard command");
+              }
+              commands.push(command);
+              return Effect.succeed(
+                makeHandle({
+                  code: 0,
+                  stdout: Stream.encodeText(Stream.make(`${repoRoot}\n`)),
+                }),
+              );
             }),
           ),
           Effect.provideService(HostProcess.HomeDirectory, home),
           Effect.provideService(HostProcess.Environment, {}),
+          Effect.withTracer(tracer),
         );
-        expect(ambientSpawnCalled).toBe(false);
-        expect(noCallbackServers.probe).toMatchObject({ args: [`${cwd}/server.mjs`, "cwd"], cwd });
+
+        expect(commands).toHaveLength(1);
+        expect(commands[0]?.command).toBe("git");
+        expect(commands[0]?.args).toEqual(["rev-parse", "--show-toplevel"]);
+        expect(commands[0]?.options.cwd).toBe(cwd);
+        expect(commands[0]?.options.forceKillAfter).toBe(PROBE_FORCE_KILL_AFTER);
+        expect(noCallbackServers.probe).toMatchObject({
+          args: [`${repoRoot}/server.mjs`, "repo"],
+          cwd: repoRoot,
+        });
+        const probeSpan = recordedSpans.find(
+          (span) => span.name === "snapshotProbe.spawnAndCollect",
+        );
+        expect(probeSpan?.attributes.get("git.execution_class")).toBe("automatic");
+        expect(probeSpan?.attributes.get("git.operation")).toBe(
+          "cursorWorkspaceMcpServers.resolveGitTopLevel",
+        );
+        expect(probeSpan?.attributes.get("git.checkout")).toBe(cwd);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

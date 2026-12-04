@@ -406,7 +406,7 @@ export default defineConfig({
       {
         // GitProcess is the sole owner of production Git process starts; only real test paths are excluded here.
         files: [
-          "apps/server/src/vcs/GitProcess.ts",
+          "packages/shared/src/GitProcess.ts",
           "**/*.{test,spec,e2e,testkit}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
           "**/{test,tests,testkit,testing,integration}/**",
           "packages/*-testing/**",

@@ -10,7 +10,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
+import * as GitProcess from "@t3tools/shared/GitProcess";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 // The SDK's own placeholder grammar: `${env:NAME}`, `${NAME}` and `${NAME:-default}`.
@@ -106,13 +108,42 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
     );
 
   const hostEnvironment = yield* HostProcess.Environment;
-  const spawnGit =
+  const hostSpawnGit =
     options?.spawnGit ??
     Option.getOrUndefined(
       Option.flatMap(yield* Effect.serviceOption(ProviderHost.ProviderHost), (host) =>
         Option.fromUndefinedOr(host.spawnGit),
       ),
     );
+  const spawnGit: ProviderHost.ProviderHostSpawnGit | undefined =
+    hostSpawnGit ??
+    (yield* Effect.gen(function* () {
+      const gitProcessOption = yield* Effect.serviceOption(GitProcess.GitProcess);
+      const gitProcess = Option.isSome(gitProcessOption)
+        ? Option.some(gitProcessOption.value)
+        : yield* Option.match(
+            yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner),
+            {
+              onNone: () => Effect.succeed(Option.none<GitProcess.GitProcessShape>()),
+              onSome: (spawner) =>
+                GitProcess.make.pipe(
+                  Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                  Effect.asSome,
+                ),
+            },
+          );
+      return Option.match(gitProcess, {
+        onNone: () => undefined,
+        onSome:
+          (service): ProviderHost.ProviderHostSpawnGit =>
+          (input) =>
+            service.spawn({
+              ...input,
+              executionClass: "automatic",
+              resolveExecutable: false,
+            }),
+      });
+    }));
   const root = spawnGit
     ? yield* collectSpawnedCommand(
         "git",

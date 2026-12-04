@@ -83,6 +83,10 @@
       "types": "./src/git.ts",
       "import": "./src/git.ts"
     },
+    "./GitProcess": {
+      "types": "./src/GitProcess.ts",
+      "import": "./src/GitProcess.ts"
+    },
     "./gitMetadataPath": {
       "types": "./src/gitMetadataPath.ts",
       "import": "./src/gitMetadataPath.ts"

@@ -48,6 +48,7 @@ import * as Stream from "effect/Stream";
 
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as GitProcess from "@t3tools/shared/GitProcess";
 import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import { stripProviderMediaText } from "@t3tools/provider-core/server/providerMediaText";
@@ -1180,6 +1181,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
   options: CursorAdapterV2Options,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const gitProcessOption = yield* Effect.serviceOption(GitProcess.GitProcess);
   const path = yield* Path.Path;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const runner = yield* CursorAgentSdk.CursorAgentSdkRunner;
@@ -3013,6 +3016,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               ).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
                 Effect.provideService(Path.Path, path),
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                Option.isSome(gitProcessOption)
+                  ? Effect.provideService(GitProcess.GitProcess, gitProcessOption.value)
+                  : (effect) => effect,
                 // Unreadable Cursor state leaves startup to the SDK rather than failing the turn.
                 Effect.catch((cause) =>
                   Effect.logWarning("orchestration-v2.cursor-workspace-mcp-unresolved", {
