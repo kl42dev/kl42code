@@ -134,6 +134,20 @@ const requireSeaBuild = Effect.fn("test.requireSeaBuild")(function* (
   assert.include(stderr, "Cannot read single executable configuration", stderr);
 }, Effect.scoped);
 
+// Node's recursive readdir follows the runtime's node_modules link into the whole workspace install.
+function homeEntries(baseDir: string) {
+  const entries: Array<string> = [];
+  const walk = (dir: string) => {
+    for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
+      const file = NodePath.join(dir, entry.name);
+      entries.push(NodePath.relative(baseDir, file));
+      if (entry.isDirectory()) walk(file);
+    }
+  };
+  walk(baseDir);
+  return entries.toSorted();
+}
+
 it.live.runIf(HostProcess.Platform.defaultValue() !== "win32")(
   "runs CLI commands from the active runtime after installation, upgrade, and rollback",
   (context) =>
@@ -727,7 +741,7 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
               const original = sealedStoreBytes(baseDir);
               const selectionPath = path.join(baseDir, "runtime", "service-state.json");
               const selection = yield* fs.readFileString(selectionPath);
-              const entries = (yield* fs.readDirectory(baseDir, { recursive: true })).toSorted();
+              const entries = homeEntries(baseDir);
               const reply = yield* requestPackedSelfUpdate(
                 origin,
                 issued.stdout.trim(),
@@ -739,9 +753,7 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
               expect
                 .soft(yield* fs.readFileString(path.join(stateDir, "server-runtime.json")))
                 .toBe(state);
-              expect
-                .soft((yield* fs.readDirectory(baseDir, { recursive: true })).toSorted())
-                .toEqual(entries);
+              expect.soft(homeEntries(baseDir)).toEqual(entries);
               const current = sealedStoreBytes(baseDir);
               expect(current.size).toBe(original.size);
               expect([...original].every(([file, bytes]) => current.get(file)?.equals(bytes))).toBe(
