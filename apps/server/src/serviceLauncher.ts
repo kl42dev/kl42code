@@ -35,6 +35,7 @@ import {
 import {
   acquireLiveServiceLayout,
   acquireServiceLayout,
+  hasSelectedRestoreJournal,
   physicalServiceDatabaseDirectory,
   readServiceLayout,
   serviceConversionRecoveryMessage,
@@ -1668,9 +1669,15 @@ export class Launcher {
       };
       const observedFence = observeFence();
       const quick = probeUntouchedSecretStore(stateDir);
-      const blockage = [stateDir, ...serviceDatabaseDirectories(stateDir)]
-        .map((directory) => (directory === stateDir ? quick : probeUntouchedSecretStore(directory)))
-        .find((layout) => layout === "restore_journal" || layout === "unsafe_layout");
+      const blockage = hasSelectedRestoreJournal(stateDir, pending.dbPath)
+        ? "restore_journal"
+        : [stateDir, ...serviceDatabaseDirectories(stateDir)].some(
+              (directory) =>
+                (directory === stateDir ? quick : probeUntouchedSecretStore(directory)) ===
+                "unsafe_layout",
+            )
+          ? "unsafe_layout"
+          : undefined;
       const gate = decidePendingServiceUpdate({
         phase: "start",
         stopped: stopped(),

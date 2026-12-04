@@ -566,11 +566,12 @@ it.effect.each([
   { snapshot: "different-image", live: "ready", flagRefusal: "database-image-changed" },
   { snapshot: "different-image", live: "missing-runtime", flagRefusal: "database-image-changed" },
   { snapshot: "absent", live: "ready", flagRefusal: "snapshot-not-eligible" },
+  { snapshot: "absent", live: "ready", flagRefusal: "snapshot-not-eligible", archive: true },
   { snapshot: "missing", live: "ready", flagRefusal: "live-database-compatible" },
   { snapshot: "irregular", live: "ready", flagRefusal: "live-database-compatible" },
 ] as const)(
-  "abandon-update with a $snapshot snapshot and $live live preflight",
-  ({ snapshot, live, flagRefusal }) =>
+  "abandon-update with a $snapshot snapshot and $live live preflight (archive: $archive)",
+  ({ snapshot, live, flagRefusal, ...options }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -584,6 +585,14 @@ it.effect.each([
       const fence = path.join(stateDir, ".service-update-pending");
       if (snapshot !== "absent") yield* fs.makeDirectory(snapshotDir, { recursive: true });
       yield* fs.writeFileString(dbPath, "unrelated live image");
+      const archivedJournal = path.join(baseDir, "archive", "environment-restore-journal.json");
+      if ("archive" in options) {
+        const archivedDb = path.join(baseDir, "archive", "state.sqlite");
+        yield* fs.makeDirectory(path.dirname(archivedDb));
+        yield* fs.writeFileString(archivedDb, "archived V1 database");
+        yield* fs.symlink(archivedDb, path.join(stateDir, "state.sqlite"));
+        yield* fs.writeFileString(archivedJournal, '{"version":1}\n', { mode: 0o600 });
+      }
       if (snapshot === "irregular") yield* fs.makeDirectory(snapshotPath);
       else if (snapshot !== "missing" && snapshot !== "absent")
         yield* fs.writeFileString(snapshotPath, "previous image");
@@ -665,6 +674,9 @@ it.effect.each([
       const selected = yield* Effect.promise(() => readServiceState(statePath));
       assert.equal(selected.update?.status, abandoned ? "failed" : "pending");
       if (abandoned) assert.propertyVal(selected.update, "reason", "update-abandoned");
+      if ("archive" in options) {
+        assert.equal(yield* fs.readFileString(archivedJournal), '{"version":1}\n');
+      }
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

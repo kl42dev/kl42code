@@ -9,6 +9,7 @@ import {
 } from "../auth/SecretStoreLock.ts";
 import { probeUntouchedSecretStore, resolveStateDirectory } from "../auth/secretStoreQuickProbe.ts";
 import {
+  expectedServiceUpdateFencePath,
   readServiceUpdateFence,
   resolveDatabasePath,
   serviceDatabaseDirectories,
@@ -22,6 +23,15 @@ export function physicalServiceDatabaseDirectory(stateDir: string, databasePath:
     if ((cause as NodeJS.ErrnoException).code === "ENOENT") return stateDir;
     throw cause;
   }
+}
+
+export function hasSelectedRestoreJournal(stateDir: string, databasePath: string) {
+  return (
+    probeUntouchedSecretStore(stateDir) === "restore_journal" ||
+    probeUntouchedSecretStore(
+      NodePath.dirname(expectedServiceUpdateFencePath(stateDir, databasePath)),
+    ) === "restore_journal"
+  );
 }
 
 export function findBlockingServiceUpdateFence(
