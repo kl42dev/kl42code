@@ -17093,6 +17093,41 @@ describe("ACP context policy negotiation and measurement", () => {
           ProviderAdapter.ProviderCompactionUnsupportedError,
         );
         assert.lengthOf(createdRuntimes[1]!.prompts, 0);
+
+        // A late available_commands_update after a settled turn must not revive active status.
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: {
+              ...forked,
+              nativeThreadRef: {
+                driver: ACP_TEST_DRIVER,
+                nativeId: "sess-restarted",
+                strength: "strong",
+              },
+            },
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            messageText: "settle-before-late-commands",
+          }),
+        );
+        yield* collectTurnEvents(eventQueue);
+        yield* createdRuntimes[1]!.sendUpdate("sess-restarted", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "compact" }],
+        });
+        const lateNegotiationEvent = yield* Queue.take(eventQueue);
+        assert.equal(lateNegotiationEvent.type, "provider_thread.updated");
+        if (lateNegotiationEvent.type === "provider_thread.updated") {
+          assert.isTrue(lateNegotiationEvent.sessionScoped);
+          assert.equal(lateNegotiationEvent.providerThread.status, "idle");
+          assert.equal(
+            lateNegotiationEvent.providerThread.contextPolicyNegotiation?.canCompact,
+            true,
+          );
+        }
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
@@ -18082,7 +18117,7 @@ describe("ACP context policy negotiation and measurement", () => {
       const usageRow = (used: number | null, sessionScoped = false) => [
         "provider_thread.updated",
         sessionScoped,
-        "active",
+        sessionScoped ? "idle" : "active",
         used,
         null,
         null,

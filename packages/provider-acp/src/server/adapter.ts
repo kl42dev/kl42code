@@ -2879,6 +2879,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           const providerThread: OrchestrationV2ProviderThread = {
             ...updated,
+            // The settled turn's snapshot is still cached as active; no turn runs now.
+            ...(context === null && updated.status === "active" ? { status: "idle" as const } : {}),
             contextUsage: stripAcpContextPolicyMeasurement(updated.contextUsage ?? null),
             updatedAt: yield* DateTime.now,
           };
