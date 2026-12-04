@@ -36,7 +36,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
-import type { PlatformError } from "effect/PlatformError";
+import { systemError, type PlatformError } from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -1123,8 +1123,21 @@ const make = Effect.gen(function* () {
   // metadata then cannot be deleted, no checkout is left for a sweep to find and Git may no longer
   // list the worktree, so the leftover is written down here and retried until it is gone.
   const leftoversPath = path.join(config.stateDir, "storage-cleanup-leftovers.json");
-  // Only a missing file is empty: an unreadable one may hold records a write would replace.
-  const readLeftovers = fs.readFileString(leftoversPath).pipe(
+  // Only a missing file is empty. A linked file may belong to another server's state directory.
+  const readLeftovers = fs.lstat(leftoversPath).pipe(
+    Effect.flatMap((info) =>
+      info.type === "File"
+        ? fs.readFileString(leftoversPath)
+        : Effect.fail(
+            systemError({
+              _tag: "BadResource",
+              module: "FileSystem",
+              method: "readFileString",
+              pathOrDescriptor: leftoversPath,
+              description: "Storage cleanup record must be a regular file",
+            }),
+          ),
+    ),
     Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("[]")),
     Effect.flatMap(decodeWorktreeLeftovers),
   );
@@ -1139,6 +1152,7 @@ const make = Effect.gen(function* () {
       : writeFileStringAtomically({
           filePath: leftoversPath,
           contents: `${JSON.stringify(leftovers, null, 2)}\n`,
+          followSymlinks: false,
         });
   const worktreeAdminDir = Effect.fn("StorageCleanup.worktreeAdminDir")(function* (
     worktreePath: string,

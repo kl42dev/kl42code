@@ -60,7 +60,7 @@ it.layer(NodeServices.layer)("writeFileStringAtomically", (it) => {
     }),
   );
 
-  it.effect("keeps a symlinked file linked and rewrites its destination", () =>
+  it.effect.each([true, false])("writes a symlinked file (followSymlinks=%s)", (followSymlinks) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -72,10 +72,19 @@ it.layer(NodeServices.layer)("writeFileStringAtomically", (it) => {
       yield* fs.writeFileString(destination, "before");
       yield* fs.symlink(destination, link);
 
-      yield* writeFileStringAtomically({ filePath: link, contents: "after" });
+      yield* writeFileStringAtomically({
+        filePath: link,
+        contents: "after",
+        ...(followSymlinks ? {} : { followSymlinks: false }),
+      });
 
-      assert.strictEqual(yield* fs.readLink(link), destination);
-      assert.strictEqual(yield* fs.readFileString(destination), "after");
+      assert.strictEqual(yield* fs.readFileString(link), "after");
+      assert.strictEqual(
+        yield* fs.readFileString(destination),
+        followSymlinks ? "after" : "before",
+      );
+      if (followSymlinks) assert.strictEqual(yield* fs.readLink(link), destination);
+      else assert.strictEqual((yield* fs.lstat(link)).type, "File");
     }),
   );
 

@@ -20,8 +20,8 @@ const CHUNK_WRITE_LENGTH = 1 << 20;
 
 // Saves keep the replaced file's mode and create new files owner-only; chmod, since the umask narrows an open mode.
 const replacedMode = (fs: FileSystem.FileSystem, targetPath: string) =>
-  fs.stat(targetPath).pipe(
-    Effect.map((info) => info.mode & 0o777),
+  fs.lstat(targetPath).pipe(
+    Effect.map((info) => (info.type === "SymbolicLink" ? 0o600 : info.mode & 0o777)),
     Effect.catchIf(
       (error) => error.reason._tag === "NotFound",
       () => Effect.succeed(0o600),
@@ -33,17 +33,21 @@ const isUnsupportedSync = (error: PlatformError.PlatformError) => {
   return code === "EINVAL" || code === "ENOTSUP" || code === "ENOSYS";
 };
 
-/** Resolves symlink targets before renaming so writes preserve the link. Iterable contents stream in bounded batches. */
+/** Preserves symlinks by default. Iterable contents stream in bounded batches. */
 export const writeFileStringAtomically = (input: {
   readonly filePath: string;
   readonly contents: string | Iterable<string>;
+  readonly followSymlinks?: boolean;
 }) =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const platform = yield* HostProcess.Platform;
-      const targetPath = yield* resolveSymlinkTarget(input.filePath);
+      const targetPath =
+        input.followSymlinks === false
+          ? path.resolve(input.filePath)
+          : yield* resolveSymlinkTarget(input.filePath);
       const targetDirectory = path.dirname(targetPath);
 
       yield* fs.makeDirectory(targetDirectory, { recursive: true });
