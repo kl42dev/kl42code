@@ -5,10 +5,12 @@ import { LibraryContentDigest } from "@t3tools/contracts/library";
 import {
   SkillOperationFinishedStatus,
   SkillOperationId,
+  SkillOperationHistoryLimit,
   SkillOperationKind,
   SkillOperationRefusalReason,
   SkillOperationRequestId,
   SkillOperationTargetIdentity,
+  SkillPlacementActionKind,
   skillOperationClass,
   type SkillOperationClass,
   type SkillOperationStatus,
@@ -34,6 +36,11 @@ import type * as SqlError from "effect/sql/SqlError";
 import { ensureProtectedDirectory } from "../auth/protectedDirectory.ts";
 import * as ServerConfig from "../config.ts";
 import { SkillSerializedIdentitySchema } from "./skillCheckoutWitness.ts";
+import {
+  toSkillOperationHistoryEntry,
+  type SkillHistoryCursor,
+  type SkillOperationHistoryEntry,
+} from "./skillOperationHistory.ts";
 import { SkillTreeIdentity, pickSkillTreeIdentity, sameIdentity } from "./skillIdentity.ts";
 import {
   isSkillTreeNativeError,
@@ -357,6 +364,21 @@ type Operation = Omit<OperationRow, "finishDetailsJson"> & {
   readonly finishDetails: SkillFinishDetails | null;
   readonly steps: ReadonlyArray<JournalStep>;
 };
+type HistoryPageRow = Pick<
+  OperationHistoryRow,
+  | "opId"
+  | "status"
+  | "targetIdentity"
+  | "createdAt"
+  | "finishedAt"
+  | "undoOfOpId"
+  | "repairsOpId"
+  | "finishDetailsJson"
+> & {
+  readonly kind: SkillPlacementActionKind;
+  readonly planJson: string | null;
+};
+export type SkillHistoryMarker = Pick<JournalStep, "ordinal" | "state" | "receipt">;
 type HistoryOptions = { readonly includePaths: boolean };
 type UndoPurpose = "undo" | "continuation" | "repair";
 type StartClassification =
@@ -396,6 +418,16 @@ const boundedJsonCodec = <A>(schema: Schema.Codec<A, Schema.Json>, maxBytes: num
 };
 const receiptCodec = boundedJsonCodec(SkillStepReceiptSchema, receiptBytesLimit);
 const finishDetailsCodec = boundedJsonCodec(SkillFinishDetailsSchema, finishDetailsBytesLimit);
+const historyMarkersCodec = boundedJsonCodec(
+  Schema.Array(
+    Struct({
+      ordinal: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: stepLimit - 1 })),
+      state: Literals(["done", "pending"]),
+      receiptJson: NullOr(Schema.String),
+    }),
+  ).check(Schema.isMaxLength(stepLimit)),
+  stepLimit * (2 * receiptBytesLimit + 64),
+);
 
 const validImages = (preimage: string, postimage: string) =>
   preimage !== postimage &&
@@ -2616,6 +2648,77 @@ const make = Effect.gen(function* () {
     return yield* Effect.forEach(rows, (row) => toHistory(row, includePaths));
   });
 
+  const isHistoryLimit = Schema.is(SkillOperationHistoryLimit);
+  const historyTime = sql`COALESCE(finished_at, created_at)`;
+  const listHistoryPage = Effect.fn("SkillOperationJournal.listHistoryPage")(function* ({
+    includePaths,
+    limit,
+    before,
+    onlyOpId,
+  }: HistoryOptions & {
+    readonly limit: number;
+    readonly before?: SkillHistoryCursor;
+    readonly onlyOpId?: SkillOperationId;
+  }): Effect.fn.Return<ReadonlyArray<SkillOperationHistoryEntry>, Failure> {
+    if (
+      !isHistoryLimit(limit) ||
+      (onlyOpId !== undefined && (!isOpId(onlyOpId) || before !== undefined)) ||
+      (before !== undefined &&
+        (!isOpId(before.opId) || !Number.isSafeInteger(before.time) || before.time < 0))
+    )
+      return yield* refuse("invalid-plan");
+
+    const cutoff = (yield* Clock.currentTimeMillis) - historyAgeMs;
+    // One SELECT keeps receipts on the page snapshot even when no reader worker is available.
+    const rows = yield* NodeSqlite.readOnly(sql<
+      HistoryPageRow & { readonly markersJson: string | null }
+    >`
+      WITH page AS MATERIALIZED (
+        SELECT op_id AS pageId, ${historyTime} AS pageTime FROM skill_operations
+        WHERE ${sql.in("operation_kind", SkillPlacementActionKind.literals)}
+          AND (${activeStatus} OR finished_at > ${cutoff})
+          AND ${
+            onlyOpId !== undefined
+              ? sql`op_id = ${onlyOpId}`
+              : before !== undefined
+                ? sql`(${historyTime}, op_id) < (${before.time}, ${before.opId})`
+                : sql`1`
+          }
+        ORDER BY ${historyTime} DESC, op_id DESC
+        LIMIT ${onlyOpId === undefined ? limit + 1 : 1}
+      )
+      SELECT ${historyColumns},
+        ${includePaths ? sql`target_identity` : sql`NULL`} AS targetIdentity,
+        ${includePaths ? sql`CASE WHEN length(CAST(plan_json AS BLOB)) <= ${planBytesLimit} THEN plan_json END` : sql`NULL`} AS planJson,
+        ${
+          includePaths
+            ? sql`(
+        SELECT json_group_array(json_object('ordinal', ordinal, 'state', state,
+          'receiptJson', CASE WHEN length(CAST(receipt_json AS BLOB)) > ${receiptBytesLimit}
+            THEN '' ELSE receipt_json END) ORDER BY ordinal)
+        FROM skill_operation_steps WHERE op_id = page.pageId AND ordinal <= ${stepLimit}
+      )`
+            : sql`NULL`
+        } AS markersJson
+      FROM page JOIN skill_operations ON op_id = pageId
+      ORDER BY pageTime DESC, pageId DESC
+    `);
+    return yield* Effect.forEach(rows, (row) =>
+      Effect.gen(function* () {
+        const finish = yield* finishDetailsCodec.decodeOrNull(row.finishDetailsJson);
+        const records = yield* historyMarkersCodec.decodeOrNull(row.markersJson);
+        const steps = yield* Effect.forEach(records ?? [], ({ ordinal, state, receiptJson }) =>
+          Effect.map(receiptCodec.decodeOrNull(receiptJson), (receipt) => ({
+            ordinal,
+            state,
+            receipt,
+          })),
+        );
+        return toSkillOperationHistoryEntry(row, steps, finish);
+      }),
+    );
+  });
+
   const findActiveClaimForRoots = Effect.fn("SkillOperationJournal.findActiveClaimForRoots")(
     function* ({
       logicalRootKeys,
@@ -2923,6 +3026,7 @@ const make = Effect.gen(function* () {
     finish,
     recordUndo,
     listHistory,
+    listHistoryPage,
     findActiveClaimForRoots,
     readUndo,
     locateUndo,
