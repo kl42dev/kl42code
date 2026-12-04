@@ -3914,6 +3914,8 @@ if (process.argv.includes("--live-database-path")) {
     ["legacy with a noncanonical marker", "downgrade", undefined, "accepted"],
     ["sealed with a foreign fence", "upgrade", undefined, "foreign"],
     ["sealed with an unreadable fence", "upgrade", undefined, "unreadable"],
+    ["sealed with an orphaned fence", "upgrade", undefined, "orphan"],
+    ["sealed with a mismatched fence", "upgrade", undefined, "mismatch"],
     ["sealed with a restore journal", "upgrade", undefined, "restore"],
   ] as const)(
     "parks a pending update on %s before probing a runtime",
@@ -3974,7 +3976,7 @@ if (process.argv.includes("--live-database-path")) {
         const state = {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: update.fromVersion,
-          update,
+          ...(updateStage === "orphan" ? {} : { update }),
         } as const;
         const runtimeDir = path.join(baseDir, "runtime");
         const statePath = path.join(runtimeDir, "service-state.json");
@@ -4001,14 +4003,19 @@ process.exit(79);`;
           yield* fs.writeFileString(path.join(rollbackDir, "rollback-pending"), "interrupted");
         }
         const fencePath = serviceUpdateFencePath(stateDir);
-        if (updateStage === "fenced" || updateStage === "foreign") {
+        const orphanFence = updateStage === "orphan" || updateStage === "mismatch";
+        const hasFence = updateStage === "fenced" || updateStage === "foreign" || orphanFence;
+        if (hasFence) {
           const owner =
             updateStage === "foreign" ? path.join(fixture.fixtureRoot, "owner") : baseDir;
           if (updateStage === "foreign") yield* fs.makeDirectory(owner);
           yield* Effect.promise(() =>
             publishServiceUpdateFence(
               stateDir,
-              { updateId: update.id, launcherBaseDir: owner },
+              {
+                updateId: updateStage === "mismatch" ? "another-update" : update.id,
+                launcherBaseDir: owner,
+              },
               () => {},
             ),
           );
@@ -4038,6 +4045,25 @@ process.exit(79);`;
             Effect.provide(fixture.hostLayer),
           )).join("\n");
         });
+        const checkBlockedUpdate = (text: string) => {
+          expect.soft(text).toContain(fencePath);
+          expect.soft(text).not.toContain("abandon-update");
+          expect.soft(text).not.toContain("t3 secrets-store recover");
+          expect
+            .soft(text)
+            .not.toMatch(/\((layout_recovery|secret-store-maintenance|service_update_pending)\)/);
+          if (orphanFence) {
+            expect.soft(text).toContain("no update is recorded as pending for it");
+            expect.soft(text).toContain("gives up");
+          } else {
+            expect.soft(text).toContain(statePath);
+            expect.soft(text).toContain("compatible maintenance build");
+            expect.soft(text).not.toContain("Removing it by hand");
+            if (!hasFence) expect.soft(text).toContain("No update fence is present at");
+            if (boundary !== undefined)
+              expect.soft(text).toContain("unfinished secret-store conversion");
+          }
+        };
         const checkSpecificStatus = (text: string) => {
           if (updateStage === "restore") {
             expect.soft(text).toContain("compatible maintenance build");
@@ -4057,6 +4083,8 @@ process.exit(79);`;
           updateStage === "foreign"
         ) {
           checkSpecificStatus(yield* statusText);
+        } else {
+          checkBlockedUpdate(yield* statusText);
         }
 
         const parked = Promise.withResolvers<string>();
@@ -4083,7 +4111,7 @@ process.exit(79);`;
         );
         const line = yield* Effect.promise(() => Promise.race([parked.promise, running]));
         const parkReason =
-          updateStage === "foreign"
+          updateStage === "foreign" || orphanFence
             ? "service_update_pending"
             : updateStage === "unreadable"
               ? "update-fence-unreadable"
@@ -4124,18 +4152,12 @@ process.exit(79);`;
           const lines = yield* serviceMaintenanceLines(status, baseDir).pipe(
             Effect.provide(fixture.hostLayer),
           );
-          const recover = `t3 secrets-store recover --base-dir ${baseDir}`;
-          const checkRecovery = (text: string) => {
-            expect.soft(text).toContain(fencePath);
-            expect.soft(text).toContain("Removing it by hand releases the database for use");
-            expect.soft(text).toContain(recover);
-            expect.soft(text).not.toMatch(/\((layout_recovery|secret-store-maintenance)\)/);
-          };
           expect.soft(status.maintenanceReason).toBe("secret-store-maintenance");
-          expect.soft(lines[0]).toContain("cannot finish the pending update");
-          expect.soft(lines.join("\n")).not.toContain("abandon-update");
-          checkRecovery(lines.join("\n"));
-          checkRecovery(yield* checkAbandon);
+          checkBlockedUpdate(lines.join("\n"));
+          checkBlockedUpdate(yield* checkAbandon);
+        } else if (orphanFence) {
+          checkBlockedUpdate(yield* statusText);
+          checkBlockedUpdate(yield* checkAbandon);
         } else {
           checkSpecificStatus(yield* statusText);
           const refused = yield* checkAbandon;

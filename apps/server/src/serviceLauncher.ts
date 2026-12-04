@@ -38,10 +38,10 @@ import {
   hasSelectedRestoreJournal,
   physicalServiceDatabaseDirectory,
   readServiceLayout,
-  serviceConversionRecoveryMessage,
+  blockedStoreUpdateMessage,
+  orphanServiceUpdateMessage,
   serviceHomePathBlocker,
   serviceLayoutMessage,
-  SERVICE_PENDING_LAYOUT_MESSAGE,
 } from "./cloud/serviceLayoutAdmission.ts";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import {
@@ -75,6 +75,7 @@ import {
   sameServiceUpdateFence,
   serviceDatabaseDirectories,
   ServiceUpdateFenceReadError,
+  type ServiceUpdateFence,
   serviceUpdateFencePath,
   SERVICE_PREFLIGHT_UPDATE_ID_ENV,
 } from "./cloud/serviceUpdateFence.ts";
@@ -1938,19 +1939,24 @@ export class Launcher {
       if (acceptUnprovedSnapshot) throw new Error("This T3 home has no pending service update.");
       return "none" as const;
     };
-    const findFenceDirectory = () =>
+    const findFence = (matches: (record: ServiceUpdateFence) => boolean = () => true) =>
       serviceDatabaseDirectories(stateDir)
-        .map((directory) =>
-          readServiceUpdateFence(directory) === undefined ? undefined : directory,
-        )
-        .find((directory) => directory !== undefined);
+        .map((directory) => ({ directory, record: readServiceUpdateFence(directory) }))
+        .find(({ record }) => record !== undefined && matches(record));
+    const ownTouchedFence = (found: ReturnType<typeof findFence>) =>
+      found?.record?.launcherBaseDir === NodeFS.realpathSync(baseDir) &&
+      (readServiceLayout(stateDir) === "unproved" ||
+        readServiceLayout(found.directory) === "unproved");
     // A corrupt fence is actionable even when the launcher is still running.
-    findFenceDirectory();
+    findFence();
     const explainUnavailableSelection = (cause?: unknown) => {
-      const directory = findFenceDirectory();
-      if (directory !== undefined) {
+      const found = findFence();
+      if (found !== undefined) {
+        const path = serviceUpdateFencePath(found.directory);
         throw new Error(
-          `Recover the service selection at ${statePath} before abandoning the update. ${describeServiceUpdateFenceRemoval(serviceUpdateFencePath(directory))}`,
+          cause === undefined && ownTouchedFence(found)
+            ? orphanServiceUpdateMessage(path)
+            : `Recover the service selection at ${statePath} before abandoning the update. ${describeServiceUpdateFenceRemoval(path)}`,
           { cause },
         );
       }
@@ -2005,14 +2011,26 @@ export class Launcher {
       if (outcome?.action !== "fallback") {
         const reason = outcome?.action === "park" ? outcome.reason : "database-admission-changed";
         if (reason === "secret-store-maintenance") {
-          const directory = findFenceDirectory();
-          const fencePath =
-            directory === undefined
-              ? expectedServiceUpdateFencePath(stateDir, pending.dbPath)
-              : serviceUpdateFencePath(directory);
+          const found = findFence();
           throw new Error(
-            `${SERVICE_PENDING_LAYOUT_MESSAGE} ${describeServiceUpdateFenceRemoval(fencePath)} ${serviceConversionRecoveryMessage(serviceHomeArgument(baseDir))}`,
+            blockedStoreUpdateMessage(
+              stateDir,
+              statePath,
+              found === undefined
+                ? expectedServiceUpdateFencePath(stateDir, pending.dbPath)
+                : serviceUpdateFencePath(found.directory),
+              found !== undefined,
+            ),
           );
+        }
+        if (reason === "service_update_pending") {
+          const owner = NodeFS.realpathSync(baseDir);
+          const found = findFence(
+            (record) => record.launcherBaseDir !== owner || record.updateId !== pending.id,
+          );
+          if (found !== undefined && ownTouchedFence(found)) {
+            throw new Error(orphanServiceUpdateMessage(serviceUpdateFencePath(found.directory)));
+          }
         }
         if (
           reason === "service_update_pending" ||
@@ -2482,11 +2500,7 @@ export class Launcher {
       });
       if (decision.action === "stop") return;
       const fencePath = serviceUpdateFencePath(directory);
-      if (decision.action === "refuse") {
-        throw new Error(
-          `The update fence at ${fencePath} does not match the settled service update.`,
-        );
-      }
+      if (decision.action === "refuse") throw new Error(orphanServiceUpdateMessage(fencePath));
       if (decision.action !== "clear") continue;
       const databasePath = ["statev2.sqlite", "state.sqlite"]
         .map((file) => NodePath.join(stateDir, file))

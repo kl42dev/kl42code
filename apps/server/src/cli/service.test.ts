@@ -215,23 +215,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
     "explains a pending update on a sealed home %s",
     (scenario) =>
       Effect.gen(function* () {
+        const hasFence = scenario === "with a fence";
         const fixture = yield* sealedUpdateFixture(
           "pending",
-          scenario === "with a fence" ? "fixture-update" : undefined,
+          hasFence ? "fixture-update" : undefined,
         );
         const run = Command.runWith(serviceCommand, { version: packageJson.version });
         const error = yield* run(["abandon-update", "--base-dir", fixture.baseDir]).pipe(
           Effect.provide(fixture.hostLayer),
           Effect.flip,
         );
-        const message =
-          "This launcher cannot finish the pending update with the current secret-store layout.";
-        const consequence =
-          "Removing it by hand releases the database for use and accepts that the unfinished update cannot safely roll back.";
-        expect.soft(error.message).toContain(message);
-        expect.soft(error.message).toContain(fixture.fence);
-        expect.soft(error.message).toContain(consequence);
-        expect.soft(error.message).not.toContain("secret-store-maintenance");
         const lines = yield* run(["status", "--base-dir", fixture.baseDir]).pipe(
           Effect.andThen(TestConsole.logLines),
           Effect.provideService(HostProcess.Platform, "darwin"),
@@ -243,13 +236,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
             ),
           ),
         );
-        expect.soft(lines.join("\n")).toContain(message);
-        expect.soft(lines.join("\n")).toContain(fixture.fence);
-        expect.soft(lines.join("\n")).toContain(consequence);
-        expect.soft(lines.join("\n")).not.toContain("abandon-update");
-        expect.soft(lines.join("\n")).not.toContain("secret-store-maintenance");
+        for (const message of [error.message, lines.join("\n")]) {
+          expect.soft(message).toContain(fixture.selection);
+          expect
+            .soft(message)
+            .toContain(
+              `${hasFence ? "Its update fence is at" : "No update fence is present at"} ${fixture.fence}`,
+            );
+          expect.soft(message).toContain("cannot settle it with the current secret-store layout");
+          expect.soft(message).toContain("compatible maintenance build for offline recovery");
+          expect.soft(message).not.toContain("Removing it by hand");
+          expect.soft(message).not.toContain("abandon-update");
+          expect.soft(message).not.toContain("secret-store-maintenance");
+        }
         const fs = yield* FileSystem.FileSystem;
-        expect(yield* fs.exists(fixture.fence)).toBe(scenario === "with a fence");
+        expect(yield* fs.exists(fixture.fence)).toBe(hasFence);
       }),
   );
 

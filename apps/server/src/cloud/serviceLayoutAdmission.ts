@@ -7,7 +7,13 @@ import {
   SecretStoreLockError,
   secretStoreLockPath,
 } from "../auth/SecretStoreLock.ts";
+import {
+  decodeSecretStoreJournal,
+  MAX_LAYOUT_MARKER_BYTES,
+  SECRET_STORE_LAYOUT_FILENAME,
+} from "../auth/secretStoreJournal.ts";
 import { probeUntouchedSecretStore, resolveStateDirectory } from "../auth/secretStoreQuickProbe.ts";
+import { readSmallServiceFile } from "./serviceFiles.ts";
 import {
   expectedServiceUpdateFencePath,
   readServiceUpdateFence,
@@ -168,8 +174,31 @@ export function acquireServiceLayout(
 export const SERVICE_PENDING_LAYOUT_MESSAGE =
   "This launcher cannot finish the pending update with the current secret-store layout.";
 
-export const serviceConversionRecoveryMessage = (baseDirArgument: string) =>
-  `For an unfinished secret-store conversion, run \`t3 secrets-store recover --base-dir ${baseDirArgument}\` once T3 Code is stopped and the service update is settled.`;
+export const orphanServiceUpdateMessage = (fencePath: string) =>
+  `The update fence at ${fencePath} belongs to this home, but no update is recorded as pending for it. Removing it by hand gives up any rollback protection this fence still provides.`;
+
+export function blockedStoreUpdateMessage(
+  stateDir: string,
+  selectionPath: string,
+  fencePath: string,
+  hasFence: boolean,
+) {
+  const marker = NodePath.join(stateDir, SECRET_STORE_LAYOUT_FILENAME);
+  let conversion = "";
+  try {
+    const raw = readSmallServiceFile(marker, MAX_LAYOUT_MARKER_BYTES);
+    const journal = raw === undefined ? null : decodeSecretStoreJournal(Buffer.from(raw));
+    if (journal && ("operationId" in journal || "cleanupOperationId" in journal)) {
+      conversion = ` An unfinished secret-store conversion is recorded at ${marker}.`;
+    }
+  } catch {
+    // Guidance cannot assume a conversion when the marker cannot be read.
+  }
+  const fence = hasFence
+    ? `Its update fence is at ${fencePath}.`
+    : `No update fence is present at ${fencePath}.`;
+  return `A pending service update is recorded at ${selectionPath}. ${fence}${conversion} This build cannot settle it with the current secret-store layout. Keep T3 Code stopped and use a compatible maintenance build for offline recovery, or restore a verified pre-update backup.`;
+}
 
 export const sealedServiceUpdateMessage = (baseDirArgument: string) =>
   `Update a home with a sealed secret store on the server machine with \`t3 update --base-dir ${baseDirArgument}\`.`;

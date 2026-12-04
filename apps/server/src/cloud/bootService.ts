@@ -24,6 +24,8 @@ import { defaultNewServiceEnv } from "./serviceEnv.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import {
   acquireLiveServiceLayout,
+  blockedStoreUpdateMessage,
+  orphanServiceUpdateMessage,
   hasSelectedRestoreJournal,
   readServiceLayout,
   serviceHomePathBlocker,
@@ -888,6 +890,7 @@ export interface BootServiceStatus {
   readonly problems?: ReadonlyArray<BootServiceProblem>;
   readonly maintenanceReason?: string;
   readonly maintenancePath?: string;
+  readonly maintenanceMessage?: string;
   readonly maintenanceManaged?: boolean;
   readonly pendingUpdateBaseDir?: string;
   readonly restorePending?: true;
@@ -2344,17 +2347,23 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const pending = yield* Effect.promise(() =>
       readPendingServiceUpdateState(maintenanceBaseDir, fenceRecord?.updateId),
     );
-    const update =
-      pending === undefined
-        ? undefined
-        : yield* Effect.promise(() =>
-            readServiceState(path.join(maintenanceBaseDir, "runtime", SERVICE_STATE_FILE)).then(
-              (selection) => selection.update,
-              () => undefined,
+    const maintenanceSelectionPath = path.join(maintenanceBaseDir, "runtime", SERVICE_STATE_FILE);
+    const ownFence =
+      fenceRecord !== undefined &&
+      fenceRecord.launcherBaseDir === (yield* canonicalizePath(input.baseDir));
+    const selection =
+      pending !== undefined || ownFence
+        ? yield* Effect.promise(() =>
+            readServiceState(maintenanceSelectionPath).catch((cause: unknown) =>
+              (cause as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined,
             ),
-          );
+          )
+        : undefined;
+    const update = selection?.update;
     const restoreJournal =
-      update?.status === "pending" && hasSelectedRestoreJournal(maintenanceStateDir, update.dbPath);
+      pending !== undefined &&
+      update?.status === "pending" &&
+      hasSelectedRestoreJournal(maintenanceStateDir, update.dbPath);
     const restorePending = pending?.kind === "rollback_pending";
     const pendingLayoutBlocked =
       pending !== undefined &&
@@ -2385,20 +2394,39 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const pendingUpdateBaseDir =
       fenceRecord?.launcherBaseDir ??
       (pending !== undefined && pending.kind !== "unreadable_state" ? input.baseDir : undefined);
-    let maintenancePath = unreadableFence?.path;
-    if (maintenanceReason === "secret-store-maintenance") {
-      if (foundFence !== undefined) {
-        maintenancePath = serviceUpdateFencePath(foundFence.directory);
-      } else {
-        maintenancePath = expectedServiceUpdateFencePath(
-          stateDir,
-          update?.status === "pending" ? update.dbPath : databasePath,
-        );
-      }
-    }
+    const fencePath =
+      foundFence === undefined ? undefined : serviceUpdateFencePath(foundFence.directory);
+    const maintenancePath =
+      maintenanceReason === "secret-store-maintenance"
+        ? (fencePath ??
+          expectedServiceUpdateFencePath(
+            maintenanceStateDir,
+            update?.status === "pending" ? update.dbPath : databasePath,
+          ))
+        : unreadableFence?.path;
+    const maintenanceMessage =
+      ownFence &&
+      foundFence !== undefined &&
+      fencePath !== undefined &&
+      selection !== undefined &&
+      fenceRecord.updateId !== update?.id &&
+      (readServiceLayout(stateDir) === "unproved" ||
+        readServiceLayout(foundFence.directory) === "unproved")
+        ? orphanServiceUpdateMessage(fencePath)
+        : maintenanceReason === "secret-store-maintenance" &&
+            maintenancePath !== undefined &&
+            update?.status === "pending"
+          ? blockedStoreUpdateMessage(
+              maintenanceStateDir,
+              maintenanceSelectionPath,
+              maintenancePath,
+              fencePath !== undefined,
+            )
+          : undefined;
     const maintenance = {
       ...(maintenanceReason === undefined ? {} : { maintenanceReason }),
       ...(maintenancePath === undefined ? {} : { maintenancePath }),
+      ...(maintenanceMessage === undefined ? {} : { maintenanceMessage }),
       ...(pendingUpdateBaseDir === undefined ? {} : { pendingUpdateBaseDir }),
       ...(restorePending ? { restorePending: true as const } : {}),
       ...(acceptUnprovedSnapshot ? { acceptUnprovedSnapshot: true as const } : {}),

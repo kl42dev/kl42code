@@ -17,15 +17,11 @@ import { localServiceDefaults, upsertServiceEnv } from "../cloud/serviceEnv.ts";
 import { probeUntouchedSecretStore } from "../auth/secretStoreQuickProbe.ts";
 import {
   SERVICE_PENDING_LAYOUT_MESSAGE,
-  serviceConversionRecoveryMessage,
   serviceLayoutMessage,
 } from "../cloud/serviceLayoutAdmission.ts";
 import * as ServiceProtection from "../cloud/serviceProtection.ts";
 import { compareExactServiceVersions, SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
-import {
-  describeServiceUpdateFenceRemoval,
-  ServiceUpdateFenceReadError,
-} from "../cloud/serviceUpdateFence.ts";
+import { ServiceUpdateFenceReadError } from "../cloud/serviceUpdateFence.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { Launcher } from "../serviceLauncher.ts";
@@ -262,13 +258,12 @@ function formatServiceMaintenance(
 ): ReadonlyArray<string> {
   if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
     return [];
-  if (status.maintenanceReason === "secret-store-maintenance") {
+  if (
+    status.maintenanceMessage !== undefined ||
+    status.maintenanceReason === "secret-store-maintenance"
+  ) {
     return [
-      `  ${SERVICE_PENDING_LAYOUT_MESSAGE}`,
-      ...(status.maintenancePath === undefined
-        ? []
-        : [`  ${describeServiceUpdateFenceRemoval(status.maintenancePath)}`]),
-      `  ${serviceConversionRecoveryMessage(baseDirArgument)}`,
+      `  ${status.maintenanceMessage ?? SERVICE_PENDING_LAYOUT_MESSAGE}`,
       `  Logs: ${status.logPath}`,
     ];
   }
