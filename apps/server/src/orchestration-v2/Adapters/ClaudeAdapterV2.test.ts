@@ -137,6 +137,7 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import {
   knownProviderFailureMessage,
   makeProviderFailure,
+  PROVIDER_RETRY_BUDGET_MS,
 } from "@t3tools/provider-core/server/failure";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -366,6 +367,17 @@ describe("ClaudeAdapterV2 native resume history", () => {
     {
       name: "completed tool results",
       messages: [prompt, completed, entry("stop", "user", "[Request interrupted by user]")],
+      head: "completed-tool",
+    },
+    {
+      name: "a stopped turn that absorbed a steer",
+      messages: [
+        prompt,
+        call,
+        completed,
+        { ...entry("steer", "user", "Also tell me what 2+2 is."), isQueuedCommand: true },
+        entry("stop", "user", [{ type: "text", text: "[Request interrupted by user]" }]),
+      ],
       head: "completed-tool",
     },
     { name: "an explicit refusal", messages: [prompt, call, interrupted], head: undefined },
@@ -23075,6 +23087,87 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+  );
+
+  it.effect("releases the silence watch once Claude answers each request", () =>
+    Effect.gen(function* () {
+      // Counts pending sleeps of the silence budget: each one holds the whole turn context.
+      const clock = yield* Clock.Clock;
+      const watchStarted = yield* Queue.unbounded<void>();
+      let pendingWatches = 0;
+      const countingClock: Clock.Clock = {
+        currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+        currentTimeMillis: clock.currentTimeMillis,
+        currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+        currentTimeNanos: clock.currentTimeNanos,
+        monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+        monotonicTimeNanos: clock.monotonicTimeNanos,
+        sleep: (duration) =>
+          Duration.toMillis(duration) === PROVIDER_RETRY_BUDGET_MS
+            ? Effect.suspend(() => {
+                pendingWatches += 1;
+                return Queue.offer(watchStarted, undefined).pipe(
+                  Effect.andThen(clock.sleep(duration)),
+                );
+              }).pipe(Effect.ensuring(Effect.sync(() => (pendingWatches -= 1))))
+            : clock.sleep(duration),
+      };
+      yield* Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const now = yield* DateTime.now;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-silence-watch-released"),
+            text: "start again",
+            attachments: [],
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "command_lifecycle",
+            command_uuid: harness.promptUuid(0),
+            state: "started",
+            uuid: "00000000-0000-4000-8000-0000000007a0",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* Queue.take(watchStarted);
+        for (let index = 1; index <= 5; index++) {
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "status",
+              status: "requesting",
+              uuid: `00000000-0000-4000-8000-0000000007a${index}`,
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          yield* Queue.take(watchStarted);
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "stream_event",
+              event: { type: "message_start", message: { id: `msg_watch_${index}` } },
+              parent_tool_use_id: null,
+              session_id: WAKE_NATIVE_SESSION,
+              uuid: `00000000-0000-4000-8000-0000000007b${index}`,
+            }),
+          );
+        }
+        assert.strictEqual(pendingWatches, 0, "answered requests left silence watches running");
+      }).pipe(Effect.provideService(Clock.Clock, countingClock));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          ClaudeTestNodeServicesLayer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
   );
 
   // regression: #17531 a mod that holds a tool behind a focused pane must fail the turn, not hang it
