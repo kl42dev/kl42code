@@ -99,6 +99,7 @@ import {
   verifyGitStateForSeal,
   type CopyStepPublishSource,
 } from "./skillCopySteps.ts";
+import { preferKnownIdentity, sameIdentity } from "./skillIdentity.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import {
   buildSkillRootClaims,
@@ -109,7 +110,6 @@ import {
 import { WORKTREE_PARENT_MISSING_GUIDANCE } from "./skillSetupForward.ts";
 import {
   isSkillTreeObservationError,
-  sameIdentity,
   type SkillTreeImage,
   type SkillTreeSummary,
 } from "./skillTreeObservation.ts";
@@ -553,7 +553,7 @@ const verifyOptionalSourceWitness = Effect.fn("skillCopy.verifyOptionalSourceWit
     readonly witness: SkillCheckoutWitness;
     readonly proved: ProvedTarget;
     readonly leaf: string;
-    readonly entryIdentity: { readonly dev: bigint; readonly ino: bigint };
+    readonly entryIdentity: SkillTreeSummary["identity"];
   },
 ): Effect.fn.Return<
   | { readonly ok: true; readonly generation: Reviews.SkillReviewGenerationBinding | null }
@@ -807,7 +807,9 @@ const proveAndClassifyOwnedCopyForPreview = Effect.fn(
     ownedRootId: realization.ownedRootId,
   };
   const beforeTree: CopyObservedTree = {
-    identity: serializeSkillIdentity(observed.identity),
+    identity: serializeSkillIdentity(
+      preferKnownIdentity(observed.identity, realization.entryIdentity),
+    ),
     digest: observed.digest,
     descriptorDigest: observed.descriptorDigest,
     rawFingerprint: observed.rawFingerprint,
@@ -923,6 +925,7 @@ const proveOwnedCopyForSeal = Effect.fn("skillCopy.proveOwnedCopyForSeal")(funct
   );
   if (
     observed.kind !== "tree-summary" ||
+    !sameIdentity(observed.identity, realization.entryIdentity) ||
     !matchesSerializedSkillIdentity(observed.identity, input.beforeTree.identity) ||
     observed.digest !== input.beforeTree.digest ||
     observed.descriptorDigest !== input.beforeTree.descriptorDigest ||

@@ -15,6 +15,7 @@ import {
   type SkillOperationObserver,
 } from "./SkillOperationObservation.ts";
 import type * as Reviews from "./SkillOperationReviews.ts";
+import { sameIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
 import { buildSetupClaims, composeProjectLiveCheck } from "./skillOperationClaims.ts";
 import {
   CLAUDE_TARGET_DIGEST,
@@ -39,7 +40,6 @@ import {
   type SetupForwardPlan,
   type SetupForwardStepKind,
 } from "./skillSetupRecovery.ts";
-import type { SkillTreeIdentity } from "./skillTreeObservation.ts";
 
 /** @public User-facing guidance when a worktree lacks `.agents/skills`. */
 export const WORKTREE_PARENT_MISSING_GUIDANCE =
@@ -406,11 +406,7 @@ function matchesReviewedClaudePrecondition(input: {
   if (createdClaude === null) {
     return fresh.claude.parent === null;
   }
-  return (
-    fresh.claude.parent !== null &&
-    fresh.claude.parent.identity.dev === createdClaude.dev &&
-    fresh.claude.parent.identity.ino === createdClaude.ino
-  );
+  return fresh.claude.parent !== null && sameIdentity(fresh.claude.parent.identity, createdClaude);
 }
 
 export const sealForwardSetupPlan = Effect.fn("SkillSetup.applySetup.seal")(function* (
@@ -504,8 +500,7 @@ export const sealForwardSetupPlan = Effect.fn("SkillSetup.applySetup.seal")(func
             createdState.agents === null ||
             fresh.parents[0] === null ||
             fresh.parents[1] !== null ||
-            fresh.parents[0].identity.dev !== createdState.agents.dev ||
-            fresh.parents[0].identity.ino !== createdState.agents.ino
+            !sameIdentity(fresh.parents[0].identity, createdState.agents)
           ) {
             return {
               kind: "conflict",
@@ -540,10 +535,8 @@ export const sealForwardSetupPlan = Effect.fn("SkillSetup.applySetup.seal")(func
             createdState.agentsSkills === null ||
             fresh.parents[0] === null ||
             fresh.parents[1] === null ||
-            fresh.parents[0].identity.dev !== createdState.agents.dev ||
-            fresh.parents[0].identity.ino !== createdState.agents.ino ||
-            fresh.parents[1].identity.dev !== createdState.agentsSkills.dev ||
-            fresh.parents[1].identity.ino !== createdState.agentsSkills.ino
+            !sameIdentity(fresh.parents[0].identity, createdState.agents) ||
+            !sameIdentity(fresh.parents[1].identity, createdState.agentsSkills)
           ) {
             return {
               kind: "conflict",
@@ -577,10 +570,8 @@ export const sealForwardSetupPlan = Effect.fn("SkillSetup.applySetup.seal")(func
           createdState.claude === null ||
           fresh.parents[0] === null ||
           fresh.parents[1] === null ||
-          fresh.parents[0].identity.dev !== createdState.agents.dev ||
-          fresh.parents[0].identity.ino !== createdState.agents.ino ||
-          fresh.parents[1].identity.dev !== createdState.agentsSkills.dev ||
-          fresh.parents[1].identity.ino !== createdState.agentsSkills.ino
+          !sameIdentity(fresh.parents[0].identity, createdState.agents) ||
+          !sameIdentity(fresh.parents[1].identity, createdState.agentsSkills)
         ) {
           return {
             kind: "conflict",

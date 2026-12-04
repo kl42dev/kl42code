@@ -53,6 +53,7 @@ import {
   decodeCopyPersistedPlan,
   hasExactNeutralParentPath,
   makeCopyStartupObserver,
+  treeFromMatchingReceipt,
   type CopyBeforePlacement,
   type CopyInstallGitPlan,
   type CopyObservedTree,
@@ -66,6 +67,7 @@ import {
   verifyGitStateForSeal,
   verifyOwnedGitExcludeSlot,
 } from "./skillCopySteps.ts";
+import { preferKnownIdentity, sameIdentity } from "./skillIdentity.ts";
 import {
   isSupportedWorkerHost,
   type ObserveSummaryWorkerResult,
@@ -755,8 +757,7 @@ function sameObservedLeafSummary(
     return left === right;
   }
   return (
-    left.identity.dev === right.identity.dev &&
-    left.identity.ino === right.identity.ino &&
+    sameIdentity(left.identity, right.identity) &&
     left.digest === right.digest &&
     left.descriptorDigest === right.descriptorDigest &&
     left.rawFingerprint === right.rawFingerprint
@@ -923,24 +924,6 @@ function matchesTreeSummary(
     observed.digest === expected.digest &&
     observed.descriptorDigest === expected.descriptorDigest &&
     (expected.rawFingerprint === undefined || observed.rawFingerprint === expected.rawFingerprint)
-  );
-}
-
-function matchesExpectedTreeReceipt(
-  receipt: Journal.SkillStepReceipt | null,
-  expected: {
-    readonly identity: SkillSerializedIdentity;
-    readonly digest: LibraryContentDigest;
-    readonly descriptorDigest: LibraryContentDigest;
-  },
-): boolean {
-  return (
-    receipt !== null &&
-    receipt.kind === "tree" &&
-    receipt.identity.dev === expected.identity.dev &&
-    receipt.identity.ino === expected.identity.ino &&
-    receipt.contentModeDigest === expected.digest &&
-    receipt.descriptorDigest === expected.descriptorDigest
   );
 }
 
@@ -1231,8 +1214,9 @@ function makeCopyRepairOperationObserver(deps: {
         return observed;
       }
 
+      const restoredTree = treeFromMatchingReceipt(plan.beforeTree, restoreStep.receipt);
       if (
-        !matchesExpectedTreeReceipt(restoreStep.receipt, plan.beforeTree) ||
+        restoredTree === null ||
         slotResult.success.kind !== "absent" ||
         target.leaf !== plan.leaf ||
         target.entry.kind !== "present" ||
@@ -1242,10 +1226,7 @@ function makeCopyRepairOperationObserver(deps: {
         return null;
       }
       const leafResult = yield* Effect.result(deps.worker.observe(target));
-      if (
-        Result.isFailure(leafResult) ||
-        !matchesTreeSummary(leafResult.success, plan.beforeTree)
-      ) {
+      if (Result.isFailure(leafResult) || !matchesTreeSummary(leafResult.success, restoredTree)) {
         return null;
       }
       observed.push(restoreImage.postimage);
@@ -1427,12 +1408,12 @@ function getBeforeTreeFromPlan(plan: CopyPersistedPlan): CopyObservedTree | null
   }
 }
 
-function matchesBeforePlacementRecord(
+function treeMatchingBeforePlacement(
   record: SkillPlacementWithRealizations,
   expected: CopyBeforePlacement,
   beforeTree: CopyObservedTree,
   leaf: string,
-): boolean {
+): CopyObservedTree | null {
   const { placement, realizations } = record;
   if (
     placement.placementId !== expected.placementId ||
@@ -1445,20 +1426,29 @@ function matchesBeforePlacementRecord(
     placement.installedFingerprint !== expected.installedFingerprint ||
     placement.leaf !== leaf
   ) {
-    return false;
+    return null;
   }
   const realization = realizations.find(
     (entry) =>
       entry.checkoutKey === expected.realizationCheckoutKey && entry.aliasKind === "neutral",
   );
-  return (
+  if (
     realization !== undefined &&
     realization.observedState === "present" &&
     realization.ownedRootId === expected.ownedRootId &&
     realization.leaf === leaf &&
     realization.entryIdentity !== null &&
     matchesSerializedSkillIdentity(realization.entryIdentity, beforeTree.identity)
-  );
+  ) {
+    return {
+      ...beforeTree,
+      identity: preferKnownIdentity(
+        beforeTree.identity,
+        serializeSkillIdentity(realization.entryIdentity),
+      ),
+    };
+  }
+  return null;
 }
 
 interface VerifiedSavedArchiveInfo {
@@ -1471,6 +1461,7 @@ interface VerifiedSavedArchiveInfo {
 interface InspectedCopyRepairState {
   readonly originalOp: SkillJournalOperation;
   readonly originalPlan: CopyPersistedPlan;
+  readonly beforeTree: CopyObservedTree | null;
   readonly activeRepairChild: CopyRepairActiveChildState;
   readonly placementState: CopyRepairPlacementState;
   readonly checkoutState: CopyRepairCheckoutState;
@@ -1640,7 +1631,21 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
   }
 
   const beforePlacement = getBeforePlacementFromPlan(originalPlan);
-  const beforeTree = getBeforeTreeFromPlan(originalPlan);
+  let beforeTree = getBeforeTreeFromPlan(originalPlan);
+  const quarantineReceipt =
+    originalOp.steps[originalPlan.steps.findIndex((kind) => kind === "quarantine-copy")]?.receipt;
+  if (
+    beforeTree !== null &&
+    quarantineReceipt?.kind === "tree" &&
+    quarantineReceipt.identity.birthtimeNs !== undefined
+  ) {
+    beforeTree = treeFromMatchingReceipt(beforeTree, quarantineReceipt);
+    if (beforeTree === null)
+      return {
+        ok: false,
+        failure: { reason: "changed", guidance: COPY_REPAIR_REFUSAL_GUIDANCE.changed },
+      };
+  }
 
   let placementState: CopyRepairPlacementState;
   if (beforePlacement !== null && beforeTree !== null) {
@@ -1657,11 +1662,18 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
       };
     }
     const existing = existingResult.success;
-    placementState = Option.isNone(existing)
-      ? "absent"
-      : matchesBeforePlacementRecord(existing.value, beforePlacement, beforeTree, originalPlan.leaf)
-        ? "matches-before"
-        : "drifted";
+    if (Option.isNone(existing)) {
+      placementState = "absent";
+    } else {
+      const matched = treeMatchingBeforePlacement(
+        existing.value,
+        beforePlacement,
+        beforeTree,
+        originalPlan.leaf,
+      );
+      placementState = matched === null ? "drifted" : "matches-before";
+      beforeTree = matched ?? beforeTree;
+    }
   } else {
     const ownedRootId = skillPhysicalRootKey({
       boundaryIdentity: parseSkillIdentity(originalPlan.witness.boundaryIdentity),
@@ -1784,6 +1796,12 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
           quarantineState = "foreign";
         } else if (matchesTreeSummary(observedQ, beforeTree)) {
           quarantineState = "intact";
+          if (
+            beforeTree.identity.birthtimeNs === undefined &&
+            observedQ.identity.birthtimeNs !== undefined
+          ) {
+            beforeTree = { ...beforeTree, identity: serializeSkillIdentity(observedQ.identity) };
+          }
         } else if (matchesSerializedSkillIdentity(observedQ.identity, beforeTree.identity)) {
           quarantineState = "partial";
         } else {
@@ -2008,6 +2026,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
     inspected: {
       originalOp,
       originalPlan,
+      beforeTree,
       activeRepairChild,
       placementState,
       checkoutState,
@@ -2147,7 +2166,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
 
   if (chosen.disposition === "restore") {
     const beforePlacement = getBeforePlacementFromPlan(inspected.originalPlan);
-    const beforeTree = getBeforeTreeFromPlan(inspected.originalPlan);
+    const beforeTree = inspected.beforeTree;
     if (
       beforePlacement === null ||
       beforeTree === null ||
@@ -2292,7 +2311,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
     const witness = inspected.originalPlan.witness;
     const leaf = inspected.originalPlan.leaf;
     const beforePlacement = getBeforePlacementFromPlan(inspected.originalPlan);
-    const beforeTree = getBeforeTreeFromPlan(inspected.originalPlan);
+    const beforeTree = inspected.beforeTree;
     const restorePlacement =
       inspected.originalPlan.mode === "undo-remove-copy"
         ? inspected.originalPlan.restorePlacement
@@ -2497,7 +2516,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
   const witness = inspected.originalPlan.witness;
   const leaf = inspected.originalPlan.leaf;
   const beforePlacement = getBeforePlacementFromPlan(inspected.originalPlan);
-  const beforeTree = getBeforeTreeFromPlan(inspected.originalPlan);
+  const beforeTree = inspected.beforeTree;
   const priorRepairId = chosen.priorRepairId as SkillOps.SkillOperationId | null;
   const observedLeafKind: CopyRepairAcknowledgeObservedLeafKind =
     inspected.checkoutState.kind === "verified-gone"
@@ -3314,6 +3333,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
               );
               if (
                 Result.isFailure(quarantineObs) ||
+                quarantineObs.success.kind !== "tree-summary" ||
                 !matchesTreeSummary(quarantineObs.success, meta.beforeTree)
               ) {
                 return { kind: "conflict" as const, reason: "changed" };
@@ -3336,7 +3356,10 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
                 { kind: "absent" },
                 meta.originalOpId,
                 {
-                  identity: parseSkillIdentity(meta.beforeTree.identity),
+                  identity: preferKnownIdentity(
+                    quarantineObs.success.identity,
+                    parseSkillIdentity(meta.beforeTree.identity),
+                  ),
                   digest: meta.beforeTree.digest,
                 },
               );

@@ -20,7 +20,28 @@ import {
   skillTreeArchiveRecordByteLength,
 } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
+import { sameIdentity } from "./skillIdentity.ts";
 import { captureSkillTree, observeSkillTree } from "./skillTreeObservation.ts";
+
+const legacyIdentity = { dev: 1n, ino: 2n };
+const knownIdentity = { ...legacyIdentity, birthtimeNs: 10_000_000_001n };
+
+it.each([
+  ["equal birth times", knownIdentity, { ...knownIdentity }, true],
+  [
+    "different birth times",
+    knownIdentity,
+    { ...knownIdentity, birthtimeNs: 10_000_000_002n },
+    false,
+  ],
+  ["unknown recorded birth time", legacyIdentity, knownIdentity, true],
+  ["unknown observed birth time", knownIdentity, legacyIdentity, true],
+  ["both birth times unknown", legacyIdentity, { ...legacyIdentity }, true],
+  ["different devices", knownIdentity, { ...knownIdentity, dev: 3n }, false],
+  ["different inodes", legacyIdentity, { ...legacyIdentity, ino: 4n }, false],
+] as const)("compares identities with %s", (_label, recorded, observed, matches) => {
+  expect(sameIdentity(recorded, observed)).toBe(matches);
+});
 
 it.effect("records exact files and refuses symlinks inside a skill", () =>
   Effect.gen(function* () {

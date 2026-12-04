@@ -31,6 +31,7 @@ import {
   matchesSerializedSkillIdentity,
   type SkillSerializedIdentity,
 } from "./skillCheckoutWitness.ts";
+import { preferKnownIdentity, sameIdentity } from "./skillIdentity.ts";
 import type { ObserveSummaryWorkerResult } from "./skillMutationWorkerMain.ts";
 import {
   SKILL_TREE_ARCHIVE_HEADER_BYTES,
@@ -504,22 +505,18 @@ function hasContiguousDonePrefix(
   return true;
 }
 
-function matchesExpectedTreeReceipt(
+export function treeFromMatchingReceipt(
+  expected: CopyObservedTree,
   receipt: Journal.SkillStepReceipt | null,
-  expected: {
-    readonly identity: SkillSerializedIdentity;
-    readonly digest: LibraryContentDigest;
-    readonly descriptorDigest: LibraryContentDigest;
-  },
-): boolean {
-  return (
-    receipt !== null &&
-    receipt.kind === "tree" &&
-    receipt.identity.dev === expected.identity.dev &&
-    receipt.identity.ino === expected.identity.ino &&
-    receipt.contentModeDigest === expected.digest &&
-    receipt.descriptorDigest === expected.descriptorDigest
-  );
+): CopyObservedTree | null {
+  if (
+    receipt?.kind !== "tree" ||
+    !sameIdentity(receipt.identity, expected.identity) ||
+    receipt.contentModeDigest !== expected.digest ||
+    receipt.descriptorDigest !== expected.descriptorDigest
+  )
+    return null;
+  return { ...expected, identity: preferKnownIdentity(expected.identity, receipt.identity) };
 }
 
 function matchesTreeSummary(
@@ -729,7 +726,8 @@ export function makeCopyOperationObserver(deps: {
         : [quarantineImage.preimage, discardImage.preimage];
     }
 
-    if (!matchesExpectedTreeReceipt(quarantineStep.receipt, plan.beforeTree)) {
+    const quarantinedTree = treeFromMatchingReceipt(plan.beforeTree, quarantineStep.receipt);
+    if (quarantinedTree === null) {
       return null;
     }
 
@@ -742,7 +740,7 @@ export function makeCopyOperationObserver(deps: {
         return null;
       }
       const slotState = yield* observeQuarantineSlot();
-      if (slotState === null || !matchesTreeSummary(slotState, plan.beforeTree)) {
+      if (slotState === null || !matchesTreeSummary(slotState, quarantinedTree)) {
         return null;
       }
       return hasPublishStep
@@ -753,7 +751,7 @@ export function makeCopyOperationObserver(deps: {
     // State C (update / undo-update only): quarantine done, publish done, discard pending.
     if (discardStep.state === "pending" && publishStep !== null && publishStep.state === "done") {
       const slotState = yield* observeQuarantineSlot();
-      if (slotState === null || !matchesTreeSummary(slotState, plan.beforeTree)) {
+      if (slotState === null || !matchesTreeSummary(slotState, quarantinedTree)) {
         return null;
       }
       if (!(yield* verifyPublishedLeaf(publishStep))) {

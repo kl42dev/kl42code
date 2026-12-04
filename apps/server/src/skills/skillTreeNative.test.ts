@@ -5,7 +5,24 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import { openSkillTreeNative } from "./skillTreeNative.ts";
+import { pickSkillTreeIdentity } from "./skillIdentity.ts";
+import { decodeSkillTreeStat, openSkillTreeNative } from "./skillTreeNative.ts";
+
+it("uses the returned statx birth-time mask and Darwin's zero sentinel with nanosecond precision", () => {
+  const stat = Buffer.alloc(256);
+  stat.writeBigInt64LE(1_750_000_000n, 80);
+  stat.writeUInt32LE(123_456_789, 88);
+  stat.writeUInt32LE(0x7ff, 0);
+  expect(decodeSkillTreeStat(stat, false)).not.toHaveProperty("birthtimeNs");
+  stat.writeUInt32LE(0xfff, 0);
+  expect(decodeSkillTreeStat(stat, false).birthtimeNs).toBe(1_750_000_000_123_456_789n);
+  expect(decodeSkillTreeStat(stat, true).birthtimeNs).toBe(1_750_000_000_123_456_789n);
+  stat.writeBigInt64LE(0n, 80);
+  expect(decodeSkillTreeStat(stat, true).birthtimeNs).toBe(123_456_789n);
+  stat.writeBigInt64LE(0n, 88);
+  expect(decodeSkillTreeStat(stat, true)).not.toHaveProperty("birthtimeNs");
+  expect(decodeSkillTreeStat(stat, false).birthtimeNs).toBe(0n);
+});
 
 it.effect("uses no-follow lookup and exclusive creation and renames", () =>
   Effect.gen(function* () {
@@ -33,17 +50,25 @@ it.effect("uses no-follow lookup and exclusive creation and renames", () =>
       );
       native.symlink("../second", first, "item");
       native.symlink("../first", second, "item");
+      const identityAt = (parent: number, name: string) =>
+        pickSkillTreeIdentity(native.statAt(parent, name)!);
+      const firstLink = identityAt(first, "item");
+      const secondLink = identityAt(second, "item");
       expect(() => native.rename(first, "item", second, "item", "exclusive")).toThrow(
         expect.objectContaining({ code: "EEXIST" }),
       );
       native.rename(first, "item", second, "item", "exchange");
+      expect(identityAt(first, "item")).toEqual(secondLink);
+      expect(identityAt(second, "item")).toEqual(firstLink);
       expect(native.readlink(first, "item")).toBe("../first");
       expect(native.readlink(second, "item")).toBe("../second");
       native.rename(first, "item", second, "moved", "exclusive");
+      expect(identityAt(second, "moved")).toEqual(secondLink);
       expect(native.statAt(first, "item")).toBeNull();
       expect([...native.names(second)].sort()).toEqual(["item", "moved"]);
       native.unlink(second, "moved", "file");
       native.rename(second, "item", first, "plain", "plain");
+      expect(identityAt(first, "plain")).toEqual(firstLink);
       expect(native.readlink(first, "plain")).toBe("../second");
       native.mkdir(second, "empty");
       native.unlink(second, "empty", "directory");

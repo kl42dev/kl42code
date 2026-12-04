@@ -26,6 +26,7 @@ import {
   encodeSkillCheckoutWitnessJson,
   type SkillCheckoutWitness,
 } from "./skillCheckoutWitness.ts";
+import { pickSkillTreeIdentity, sameIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
 import { skillLeafKey } from "./skillOperationClaims.ts";
 
 const OWNED_ROOT_ID_BYTES_LIMIT = 1024;
@@ -72,19 +73,16 @@ const isDigest = Schema.is(LibraryContentDigest);
 const isOperationId = Schema.is(SkillOperationId);
 const isProjectId = Schema.is(ProjectId);
 
-const ENTRY_IDENTITY_PATTERN = /^dev:(-?(?:0|[1-9][0-9]{0,20})):ino:(-?(?:0|[1-9][0-9]{0,20}))$/u;
+const ENTRY_IDENTITY_PATTERN =
+  /^dev:(-?(?:0|[1-9][0-9]{0,20})):ino:(-?(?:0|[1-9][0-9]{0,20}))(?::birth:(-?(?:0|[1-9][0-9]{0,27})))?$/u;
 const ASCII_TOKEN_PATTERN = /^[!-~]+$/u;
 
-export function formatSkillEntryIdentity(identity: {
-  readonly dev: bigint;
-  readonly ino: bigint;
-}): string {
-  return `dev:${identity.dev.toString()}:ino:${identity.ino.toString()}`;
+export function formatSkillEntryIdentity(identity: SkillTreeIdentity): string {
+  const pair = `dev:${identity.dev}:ino:${identity.ino}`;
+  return identity.birthtimeNs === undefined ? pair : `${pair}:birth:${identity.birthtimeNs}`;
 }
 
-export function parseSkillEntryIdentity(
-  value: string,
-): { readonly dev: bigint; readonly ino: bigint } | null {
+export function parseSkillEntryIdentity(value: string): SkillTreeIdentity | null {
   const match = ENTRY_IDENTITY_PATTERN.exec(value);
   if (match === null) {
     return null;
@@ -92,6 +90,7 @@ export function parseSkillEntryIdentity(
   return {
     dev: BigInt(match[1]!),
     ino: BigInt(match[2]!),
+    ...(match[3] === undefined ? {} : { birthtimeNs: BigInt(match[3]) }),
   };
 }
 
@@ -125,7 +124,7 @@ export interface SkillRealizationRecord {
   readonly ownedRootId: string;
   readonly leaf: string;
   readonly leafKey: string;
-  readonly entryIdentity: { readonly dev: bigint; readonly ino: bigint } | null;
+  readonly entryIdentity: SkillTreeIdentity | null;
   readonly literalTarget: string | null;
   readonly treeFingerprint: LibraryContentDigest | null;
   readonly revisionId: LibraryRevisionId;
@@ -193,7 +192,7 @@ export interface ValidatedCopyPlacementDraft {
 export interface CopyPlacementInsertReceipt {
   readonly installedFingerprint: LibraryContentDigest;
   readonly treeFingerprint: LibraryContentDigest;
-  readonly entryIdentity: { readonly dev: bigint; readonly ino: bigint };
+  readonly entryIdentity: SkillTreeIdentity;
   readonly lastOperationId: SkillOperationId | null;
 }
 
@@ -202,7 +201,7 @@ export interface CopyPlacementUpdateDraft {
   readonly expectedRowVersion: number;
   readonly realizationCheckoutKey: string;
   readonly expectedOwnedRootId: string;
-  readonly expectedEntryIdentity: { readonly dev: bigint; readonly ino: bigint };
+  readonly expectedEntryIdentity: SkillTreeIdentity;
   readonly packageId: LibraryPackageId;
   readonly revisionId: LibraryRevisionId;
   readonly componentId: LibraryComponentId;
@@ -213,7 +212,7 @@ export interface ValidatedCopyPlacementUpdateDraft {
   readonly expectedRowVersion: number;
   readonly realizationCheckoutKey: string;
   readonly expectedOwnedRootId: string;
-  readonly expectedEntryIdentityText: string;
+  readonly expectedEntryIdentity: SkillTreeIdentity;
   readonly packageId: LibraryPackageId;
   readonly revisionId: LibraryRevisionId;
   readonly componentId: LibraryComponentId;
@@ -222,7 +221,7 @@ export interface ValidatedCopyPlacementUpdateDraft {
 export interface CopyPlacementUpdateReceipt {
   readonly installedFingerprint: LibraryContentDigest;
   readonly treeFingerprint: LibraryContentDigest;
-  readonly entryIdentity: { readonly dev: bigint; readonly ino: bigint };
+  readonly entryIdentity: SkillTreeIdentity;
   readonly lastOperationId: SkillOperationId | null;
 }
 
@@ -231,7 +230,7 @@ export interface CopyPlacementDeleteDraft {
   readonly expectedRowVersion: number;
   readonly realizationCheckoutKey: string;
   readonly expectedOwnedRootId: string;
-  readonly expectedEntryIdentity: { readonly dev: bigint; readonly ino: bigint };
+  readonly expectedEntryIdentity: SkillTreeIdentity;
 }
 
 export interface ValidatedCopyPlacementDeleteDraft {
@@ -239,7 +238,7 @@ export interface ValidatedCopyPlacementDeleteDraft {
   readonly expectedRowVersion: number;
   readonly realizationCheckoutKey: string;
   readonly expectedOwnedRootId: string;
-  readonly expectedEntryIdentityText: string;
+  readonly expectedEntryIdentity: SkillTreeIdentity;
 }
 
 interface PlacementRow {
@@ -709,7 +708,7 @@ const make = Effect.gen(function* () {
         expectedRowVersion: draft.expectedRowVersion,
         realizationCheckoutKey: draft.realizationCheckoutKey,
         expectedOwnedRootId: draft.expectedOwnedRootId,
-        expectedEntryIdentityText: formatSkillEntryIdentity(draft.expectedEntryIdentity),
+        expectedEntryIdentity: pickSkillTreeIdentity(draft.expectedEntryIdentity),
         packageId: draft.packageId,
         revisionId: draft.revisionId,
         componentId: draft.componentId,
@@ -732,7 +731,7 @@ const make = Effect.gen(function* () {
         expectedRowVersion: draft.expectedRowVersion,
         realizationCheckoutKey: draft.realizationCheckoutKey,
         expectedOwnedRootId: draft.expectedOwnedRootId,
-        expectedEntryIdentityText: formatSkillEntryIdentity(draft.expectedEntryIdentity),
+        expectedEntryIdentity: pickSkillTreeIdentity(draft.expectedEntryIdentity),
       } satisfies ValidatedCopyPlacementDeleteDraft;
     });
 
@@ -741,7 +740,7 @@ const make = Effect.gen(function* () {
     readonly expectedRowVersion: number;
     readonly realizationCheckoutKey: string;
     readonly expectedOwnedRootId: string;
-    readonly expectedEntryIdentityText: string;
+    readonly expectedEntryIdentity: SkillTreeIdentity;
   }) {
     const [placementRow] = yield* sql<PlacementRow>`
       SELECT ${placementColumns}
@@ -769,11 +768,16 @@ const make = Effect.gen(function* () {
         AND alias_kind = 'neutral'
       LIMIT 1
     `;
+    const storedIdentity =
+      realizationRow?.entry_identity == null
+        ? null
+        : parseSkillEntryIdentity(realizationRow.entry_identity);
     if (
       realizationRow === undefined ||
       realizationRow.observed_state !== "present" ||
       realizationRow.owned_root_id !== input.expectedOwnedRootId ||
-      realizationRow.entry_identity !== input.expectedEntryIdentityText
+      storedIdentity === null ||
+      !sameIdentity(storedIdentity, input.expectedEntryIdentity)
     ) {
       return yield* storeError(
         "version-conflict",
