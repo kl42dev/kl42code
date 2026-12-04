@@ -23,6 +23,7 @@ import {
   type DispatchGuardedRemoteComposerStopInput,
   type OrchestrationV2ThreadLaunchInput,
   type OrchestrationV2ThreadProjection,
+  type ProviderInteractionMode,
   type ProjectMutation,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
@@ -588,6 +589,61 @@ describe("V2 environment commands", () => {
       }).pipe(Effect.provide(layerTestRandom)),
   );
 
+  it.effect.each(["thread.interaction-mode.set", "message.dispatch"] as const)(
+    "returns an unconfirmed Plan send on an older host after losing the %s reply",
+    (lostReply) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const receipts = new Set<CommandId>();
+        const runModes: ProviderInteractionMode[] = [];
+        let threadMode: ProviderInteractionMode = "default";
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          advertiseMessageInteractionMode: false,
+          onDispatch(command) {
+            if (receipts.has(command.commandId)) return;
+            receipts.add(command.commandId);
+            if (command.type === "thread.interaction-mode.set")
+              threadMode = command.interactionMode;
+            if (command.type === "message.dispatch") runModes.push(threadMode);
+          },
+        });
+        yield* loseDispatchReply(supervisor, lostReply, () => {
+          expect(threadMode).toBe("plan");
+          // Another client switches the thread to Build while the sender is offline.
+          threadMode = "default";
+        });
+        const exit = yield* startThreadTurn({
+          commandId: CommandId.make("send-plan"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("plan-message"),
+            role: "user",
+            text: "Make a plan",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+        }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.exit,
+        );
+
+        const modeWriteLost = lostReply === "thread.interaction-mode.set";
+        expect({
+          attempts: commands.map((command) => command.commandId),
+          runModes,
+        }).toEqual({
+          attempts: modeWriteLost
+            ? ["send-plan:interaction-mode"]
+            : ["send-plan:interaction-mode", "send-plan"],
+          runModes: modeWriteLost ? [] : ["plan"],
+        });
+        expect(Exit.hasInterrupts(exit)).toBe(true);
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
   it.effect(
     "sends fallback text only on empty manual continuations for servers without native resume",
     () =>
@@ -1035,28 +1091,6 @@ describe("V2 environment commands", () => {
         }),
     },
     {
-      name: "message after saving an older server's interaction mode",
-      method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
-      expectedAttempts: [
-        "command-turn-send:interaction-mode",
-        "command-turn-send:interaction-mode",
-        "command-turn-send",
-      ],
-      send: (commandId: CommandId) =>
-        startThreadTurn({
-          commandId,
-          threadId: v2ThreadId,
-          message: {
-            messageId: MessageId.make(commandId),
-            role: "user",
-            text: "hi",
-            attachments: [],
-          },
-          runtimeMode: "full-access",
-          interactionMode: "plan",
-        }),
-    },
-    {
       name: "queued message sent now",
       method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
       send: (commandId: CommandId) =>
@@ -1129,11 +1163,7 @@ describe("V2 environment commands", () => {
         Effect.failCause(Cause.interrupt()),
       );
 
-      expect(attempts).toEqual(
-        "expectedAttempts" in turnSend
-          ? turnSend.expectedAttempts
-          : ["command-turn-send", "command-turn-send"],
-      );
+      expect(attempts).toEqual(["command-turn-send", "command-turn-send"]);
       expect(Exit.isSuccess(exit)).toBe(true);
     }).pipe(Effect.provide(layerTestRandom)),
   );

@@ -885,20 +885,6 @@ export const setThreadActivePrompts = Effect.fn("EnvironmentCommands.setThreadAc
   },
 );
 
-// A server that drops a dispatch's mode would run the turn in the thread's old one.
-const saveInteractionModeForOlderServer = Effect.fn(
-  "EnvironmentCommands.saveInteractionModeForOlderServer",
-)(function* (input: StartThreadTurnInput, commandId: CommandId) {
-  const config = yield* getInitialServerConfig();
-  if (config.environment.capabilities.messageInteractionMode === true) return;
-  yield* dispatch({
-    type: "thread.interaction-mode.set",
-    commandId: CommandId.make(`${commandId}:interaction-mode`),
-    threadId: input.threadId,
-    interactionMode: input.interactionMode,
-  });
-});
-
 // Servers without native resume dispatch command.text verbatim; newer ones clear
 // it when manualContinuationOfRunId is set.
 const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
@@ -917,13 +903,22 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     input.message.attachments,
     attachments,
   );
-  const resend = input.resendAfterSocketLoss ?? true;
   const bootstrap = input.bootstrap?.createThread;
   const prepareWorktree = input.bootstrap?.prepareWorktree;
+  let resend = input.resendAfterSocketLoss ?? true;
   // A created thread starts in the launch's mode; an existing one may not have it yet.
   if (bootstrap === undefined) {
-    const saveMode = saveInteractionModeForOlderServer(input, commandId);
-    yield* resend ? resendAfterSocketLoss(saveMode) : saveMode;
+    const readConfig = getInitialServerConfig();
+    const config = yield* resend ? resendAfterSocketLoss(readConfig) : readConfig;
+    if (config.environment.capabilities.messageInteractionMode !== true) {
+      // The write's receipt cannot restore the mode if another client changed it during an outage.
+      resend = false;
+      yield* setThreadInteractionMode({
+        commandId: CommandId.make(`${commandId}:interaction-mode`),
+        threadId: input.threadId,
+        interactionMode: input.interactionMode,
+      });
+    }
   }
   if (bootstrap !== undefined || prepareWorktree !== undefined) {
     const existingProjection =
