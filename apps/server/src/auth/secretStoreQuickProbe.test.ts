@@ -20,7 +20,8 @@ it.layer(NodeServices.layer)("settled legacy quick probe", (it) => {
         });
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        if (legacy === "directory") yield* fs.makeDirectory(path.join(fixture.stateDir, "secrets"));
+        if (legacy === "directory")
+          yield* fs.makeDirectory(path.join(fixture.stateDir, "secrets"), { mode: 0o700 });
         yield* fs.writeFileString(
           path.join(fixture.stateDir, SECRET_STORE_LAYOUT_FILENAME),
           settledLegacy,
@@ -79,7 +80,7 @@ it.layer(NodeServices.layer)("settled legacy quick probe", (it) => {
       );
       const directory =
         location === "state" ? fixture.stateDir : path.join(fixture.baseDir, "private-keys");
-      if (location === "key") yield* fs.makeDirectory(directory);
+      if (location === "key") yield* fs.makeDirectory(directory, { mode: 0o700 });
       yield* fs.writeFileString(path.join(directory, name), "fixture");
       expect(probeUntouchedSecretStore(fixture.stateDir)).toBeUndefined();
     }),
