@@ -431,7 +431,7 @@ export const make = Effect.gen(function* () {
       projectId,
       skillPlacementChanges?.notify({ kind: "project-retired", projectId }),
     );
-    yield* skillJournal.retireProjectOperations(projectId);
+    return yield* skillJournal.retireProjectOperations(projectId);
   });
 
   const commit = Effect.fn("ProjectService.commit")(function* (

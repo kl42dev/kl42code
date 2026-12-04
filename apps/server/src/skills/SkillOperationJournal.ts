@@ -1368,9 +1368,7 @@ const make = Effect.gen(function* () {
           WHERE project_id = ${projectId} AND ${retirableStatus}
         `;
       }
-      yield* sql.afterCommit(
-        Effect.forEach(rows, ({ opId }) => removeUndo(opId), { discard: true }),
-      );
+      return Effect.forEach(rows, ({ opId }) => removeUndo(opId), { discard: true });
     },
   );
 

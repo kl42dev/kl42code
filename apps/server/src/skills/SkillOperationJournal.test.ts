@@ -1008,7 +1008,10 @@ it.effect.each(["pending", "repair-required"] as const)(
           assert.equal(yield* journal.checkProjectRetirement(projectId), status);
           assert.equal(yield* journal.checkProjectRetirement(ProjectId.make("other")), "clear");
           assert.propertyVal(
-            yield* durable(journal.retireProjectOperations(projectId)).pipe(Effect.flip),
+            yield* durable(journal.retireProjectOperations(projectId)).pipe(
+              Effect.asVoid,
+              Effect.flip,
+            ),
             "reason",
             "target-conflict",
           );
@@ -1094,7 +1097,7 @@ it.effect(
           assert.lengthOf(before, 5);
           assert.equal(yield* journal.checkProjectRetirement(projectId), "clear");
           assert.propertyVal(
-            yield* journal.retireProjectOperations(projectId).pipe(Effect.flip),
+            yield* journal.retireProjectOperations(projectId).pipe(Effect.asVoid, Effect.flip),
             "reason",
             "invalid-transition",
           );
@@ -1114,12 +1117,16 @@ it.effect(
           }
 
           yield* TestClock.adjust("1 second");
-          yield* durable(
+          const cleanup = yield* durable(
             Effect.gen(function* () {
-              yield* journal.retireProjectOperations(projectId);
+              const cleanup = yield* journal.retireProjectOperations(projectId);
               assert.sameMembers(yield* fs.readDirectory(root), before);
+              return cleanup;
             }),
           );
+          assert.sameMembers(yield* fs.readDirectory(root), before);
+          if (cleanup === undefined) return assert.fail("Missing project archive cleanup");
+          yield* cleanup;
           for (const { prepared, admission, status, finished } of records) {
             const replay = yield* journal.reserve(prepared, admission);
             assert.equal(replay.kind, "existing");

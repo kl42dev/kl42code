@@ -31,6 +31,7 @@ import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as Tracer from "effect/Tracer";
+import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import { OrchestrationEffectRequestV2 } from "../orchestration-v2/EffectOutbox.ts";
@@ -646,6 +647,95 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect("publishes another project's title change while private archive removal is paused", () =>
+  Effect.gen(function* () {
+    const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const undoRoot = path.join(stateDir, "library", "undo", "v1");
+    const removalStarted = yield* Deferred.make<void>();
+    const releaseRemoval = yield* Deferred.make<void>();
+    const pausedCleanup = FileSystem.make({
+      ...fs,
+      remove: (target, options) =>
+        path.dirname(target) === undoRoot
+          ? Deferred.succeed(removalStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseRemoval)),
+              Effect.andThen(fs.remove(target, options)),
+            )
+          : fs.remove(target, options),
+    });
+    const runtime = layerServices.pipe(Layer.provideMerge(SqlitePersistence.layerFromPath(dbPath)));
+    yield* Effect.gen(function* () {
+      const service = yield* ProjectService.make;
+      const journal = yield* Journal.SkillOperationJournal;
+      const store = yield* EventStore.EventStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("remove-archive");
+      const other = ProjectId.make("update-during-removal");
+      yield* seedProject(projectId);
+      yield* seedProject(other);
+      const { operation } = yield* journal.reserve(
+        skillReservation("archive", "skills-client", inverseBytes),
+        skillAdmission(projectId, "archive"),
+      );
+      yield* journal.markStepDone(operation.opId, 0);
+      yield* journal.finish(operation.opId, "applied");
+      const published: string[] = [];
+      const publishCommitted = store.publishCommitted;
+      using publish = vi.spyOn(store, "publishCommitted");
+      publish.mockImplementation((events) =>
+        publishCommitted(events).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              for (const event of events) {
+                if ("aggregateKind" in event) published.push(event.type);
+              }
+            }),
+          ),
+        ),
+      );
+      const commandId = CommandId.make("delete-with-paused-removal");
+      const deleting = yield* service.delete({ commandId, projectId }).pipe(Effect.forkChild);
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(removalStarted);
+        assert.deepEqual(
+          yield* sql`SELECT status FROM orchestration_command_receipts WHERE command_id = ${commandId}`,
+          [{ status: "accepted" }],
+        );
+        assert.equal(
+          (yield* journal.findById(operation.opId, { includePaths: false }))?.status,
+          "retired",
+        );
+        const writingTitleReceipt = yield* Deferred.make<void>();
+        const updating = yield* service
+          .update({
+            commandId: CommandId.make("title-while-removing-archive"),
+            projectId: other,
+            title: "Updated",
+          })
+          .pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) => {
+              const [query] = statement.compile();
+              return query.includes("orchestration_command_receipts") && /DO UPDATE/i.test(query)
+                ? Deferred.succeed(writingTitleReceipt, undefined).pipe(Effect.as(statement))
+                : Effect.succeed(statement);
+            }),
+            Effect.forkChild,
+          );
+        yield* Deferred.await(writingTitleReceipt);
+        assert.equal(published[0], "project.deleted");
+        const updated = yield* Fiber.join(updating);
+        assert.equal(updated.title, "Updated");
+        assert.deepEqual(published, ["project.deleted", "project.meta-updated"]);
+        assert.isTrue(yield* fs.exists(path.join(undoRoot, operation.opId, "0.bin")));
+      }).pipe(Effect.ensuring(Deferred.succeed(releaseRemoval, undefined)));
+      assert.isNotNull((yield* Fiber.join(deleting)).deletedAt);
+      assert.isFalse(yield* fs.exists(path.join(undoRoot, operation.opId)));
+    }).pipe(Effect.provide(runtime), Effect.provideService(FileSystem.FileSystem, pausedCleanup));
+  }).pipe(Effect.provide(layerTestConfig)),
 );
 
 it.effect("counts indexed retirement probes on an ordinary project deletion", () =>

@@ -751,7 +751,8 @@ export interface EventSinkV2Shape {
     readonly commandType: string;
     readonly acceptedAt: DateTime.Utc;
     readonly event: UnsequencedProjectEvent;
-    readonly retireProjectSkills?: Effect.Effect<void, unknown>;
+    /** Retirement may return private cleanup to run after committed events publish. */
+    readonly retireProjectSkills?: Effect.Effect<Effect.Effect<void> | void, unknown>;
   }) => Effect.Effect<
     { readonly receipt: CommandReceiptStore.ProjectCommandReceiptV2; readonly committed: boolean },
     EventSinkV2Error
@@ -3222,14 +3223,18 @@ const layerBase: Layer.Layer<
               error: null,
             };
             if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
-              return { receipt: yield* existingProjectReceipt(input.commandId), event: undefined };
+              return {
+                receipt: yield* existingProjectReceipt(input.commandId),
+                event: undefined,
+                cleanup: undefined,
+              };
             }
             const event = yield* eventStore.appendProjectEvent(input.event);
             yield* projectStore.apply(event);
-            if (retirement !== undefined) yield* retirement;
+            const cleanup = yield* retirement ?? Effect.void;
             const receipt = { ...reserved, resultSequence: event.sequence };
             yield* commandReceipts.upsert(receipt);
-            return { receipt, event };
+            return { receipt, event, cleanup };
           }),
           (result) =>
             result.event === undefined
@@ -3240,6 +3245,7 @@ const layerBase: Layer.Layer<
           undefined,
           retirement !== undefined,
         );
+        if (result.cleanup !== undefined) yield* result.cleanup;
         return { receipt: result.receipt, committed: result.event !== undefined };
       },
     );
