@@ -258,12 +258,23 @@ export type SkillOperationClaim = {
   readonly physicalRootKey: string;
   readonly leafKey: string | null;
 };
+/** @public Consumed by automated maintenance gating (S2-C4 part 4 / R-96b). */
+export type ActiveCopyClaimBoundary = {
+  readonly opId: SkillOperationId;
+  readonly kind: SkillOperationKind;
+  readonly status: "pending" | "repair-required";
+  readonly repairsOpId: SkillOperationId | null;
+  readonly boundaryPath: string | null;
+};
 /** @public Consumed by automated maintenance gating (S2-C4 part 4). */
 export type ActiveRootClaimMatch = {
-  readonly opId: SkillOperationId;
+  readonly opId: SkillOperationId | null;
   readonly kind: SkillOperationKind | null;
   readonly status: SkillOperationStatus | null;
   readonly repairsOpId: SkillOperationId | null;
+  readonly activeCopyClaims?: ReadonlyArray<ActiveCopyClaimBoundary>;
+  readonly activeCopyClaimsTruncated?: boolean;
+  readonly overflowClaimPath?: string | null;
 };
 /** @public Consumed by S2-C repair admission. */
 export type SkillOperationRepairMode = "filesystem" | "acknowledge";
@@ -391,35 +402,6 @@ const validImages = (preimage: string, postimage: string) =>
   [preimage, postimage].every((s) => s.length > 0 && Buffer.byteLength(s) <= imageBytesLimit);
 const validRootKey = (v: unknown): v is string =>
   typeof v === "string" && /^[!-~]+$/u.test(v) && Buffer.byteLength(v) <= claimKeyBytesLimit;
-const validCheckoutPath = (v: unknown): v is string =>
-  typeof v === "string" &&
-  v.length > 0 &&
-  v.length <= 4096 &&
-  !v.includes("\0") &&
-  (v.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(v));
-function normalizeCheckoutPrefix(
-  checkoutPath: string,
-  windows: boolean,
-): { readonly exactRoot: string; readonly childPrefix: string } {
-  if (windows) {
-    let normalized = checkoutPath.replace(/\\/gu, "/").toLowerCase();
-    while (normalized.length > 1 && normalized.endsWith("/") && !/^[a-z]:\/$/u.test(normalized)) {
-      normalized = normalized.slice(0, -1);
-    }
-    return {
-      exactRoot: normalized,
-      childPrefix: normalized.endsWith("/") ? normalized : `${normalized}/`,
-    };
-  }
-  let normalized = checkoutPath;
-  while (normalized.length > 1 && normalized.endsWith("/")) {
-    normalized = normalized.slice(0, -1);
-  }
-  return {
-    exactRoot: normalized,
-    childPrefix: normalized === "/" ? "/" : `${normalized}/`,
-  };
-}
 const validLeafKey = (v: unknown): v is string | null =>
   v === null ||
   (typeof v === "string" &&
@@ -2578,11 +2560,11 @@ const make = Effect.gen(function* () {
     function* ({
       logicalRootKeys,
       physicalRootKeys,
-      canonicalCheckoutPath,
+      activeCopyLimit,
     }: {
       readonly logicalRootKeys: ReadonlyArray<string>;
       readonly physicalRootKeys: ReadonlyArray<string>;
-      readonly canonicalCheckoutPath?: string | null;
+      readonly activeCopyLimit?: number;
     }): Effect.fn.Return<ActiveRootClaimMatch | null, Failure> {
       if (
         !Array.isArray(logicalRootKeys) ||
@@ -2591,81 +2573,83 @@ const make = Effect.gen(function* () {
         physicalRootKeys.length > claimLimit ||
         !logicalRootKeys.every(validRootKey) ||
         !physicalRootKeys.every(validRootKey) ||
-        (canonicalCheckoutPath !== undefined &&
-          canonicalCheckoutPath !== null &&
-          !validCheckoutPath(canonicalCheckoutPath))
+        (activeCopyLimit !== undefined &&
+          (!Number.isInteger(activeCopyLimit) ||
+            activeCopyLimit < 1 ||
+            activeCopyLimit > claimLimit))
       ) {
         return yield* refuse("invalid-plan");
       }
       const logical = [...new Set(logicalRootKeys)];
       const physical = [...new Set(physicalRootKeys)];
-      const checkoutPath =
-        canonicalCheckoutPath !== undefined && canonicalCheckoutPath !== null
-          ? canonicalCheckoutPath
-          : null;
-      if (logical.length === 0 && physical.length === 0 && checkoutPath === null) {
+      if (logical.length === 0 && physical.length === 0 && activeCopyLimit === undefined) {
         return yield* refuse("invalid-plan");
       }
-      const windows = yield* HostProcess.isWindows;
-      const branches = [];
-      if (logical.length > 0) {
-        branches.push(
-          sql`SELECT op_id FROM skill_operation_claims WHERE ${sql.in("logical_root_key", logical)}`,
-        );
+      const logicalSql =
+        logical.length > 0
+          ? sql`SELECT op_id FROM skill_operation_claims WHERE ${sql.in("logical_root_key", logical)}`
+          : null;
+      const physicalSql =
+        physical.length > 0
+          ? sql`SELECT op_id FROM skill_operation_claims WHERE ${sql.in("physical_root_key", physical)}`
+          : null;
+      const exactIds =
+        logicalSql && physicalSql
+          ? sql`${logicalSql} UNION ${physicalSql}`
+          : (logicalSql ?? physicalSql);
+      const exactSelect =
+        exactIds === null
+          ? null
+          : sql`SELECT 'exact' AS source, c.op_id AS opId, op.operation_kind AS kind, op.status AS status, op.repairs_op_id AS repairsOpId, NULL AS boundaryPath
+            FROM (${logicalSql && physicalSql ? exactIds : sql`SELECT DISTINCT op_id FROM (${exactIds})`}) c
+            LEFT JOIN skill_operations op ON op.op_id = c.op_id
+            ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' AND op.operation_kind <> 'setup' THEN 1 WHEN op.status = 'repair-required' AND op.operation_kind = 'setup' THEN 3 ELSE 2 END, c.op_id LIMIT 1`;
+      type CombinedRow = ActiveRootClaimMatch & {
+        readonly source: "exact" | "copy";
+        readonly opId: SkillOperationId;
+        readonly boundaryPath: unknown;
+      };
+      if (activeCopyLimit === undefined) {
+        const [row] = yield* NodeSqlite.readOnly(sql<CombinedRow>`${exactSelect!}`);
+        return row
+          ? { opId: row.opId, kind: row.kind, status: row.status, repairsOpId: row.repairsOpId }
+          : null;
       }
-      if (physical.length > 0) {
-        branches.push(
-          sql`SELECT op_id FROM skill_operation_claims WHERE ${sql.in("physical_root_key", physical)}`,
-        );
-      }
-      if (checkoutPath !== null) {
-        const { exactRoot, childPrefix } = normalizeCheckoutPrefix(checkoutPath, windows);
-        const recordedPath = sql`COALESCE(
-          json_extract(op.plan_json, '$.plan.witness.boundaryPath'),
-          json_extract(op.plan_json, '$.witness.boundaryPath'),
-          CASE WHEN op.operation_kind = 'setup' THEN p.workspace_root END
-        )`;
-        const normalizedRecordedPath = windows
-          ? sql`CASE
-              WHEN lower(replace(${recordedPath}, '\\', '/')) GLOB '[a-z]:/'
-                THEN lower(replace(${recordedPath}, '\\', '/'))
-              ELSE rtrim(lower(replace(${recordedPath}, '\\', '/')), '/')
-            END`
-          : sql`CASE
-              WHEN ${recordedPath} = '/' THEN '/'
-              ELSE rtrim(${recordedPath}, '/')
-            END`;
-        branches.push(sql`
-          SELECT sc.op_id
-          FROM (SELECT DISTINCT op_id FROM skill_operation_claims) sc
-          CROSS JOIN skill_operations op ON op.op_id = sc.op_id
-          LEFT JOIN projection_projects p ON p.project_id = op.project_id
-          WHERE op.status IN ('pending', 'repair-required')
-            AND typeof(${recordedPath}) = 'text'
-            AND (
-              ${normalizedRecordedPath} = ${exactRoot}
-              OR substr(${normalizedRecordedPath}, 1, ${childPrefix.length}) = ${childPrefix}
-            )
-        `);
-      }
-      const candidateIds =
-        branches.length === 1
-          ? sql`SELECT DISTINCT op_id FROM (${branches[0]!})`
-          : branches.reduce((acc, next) => sql`${acc} UNION ${next}`);
-      const query = sql<ActiveRootClaimMatch>`
-        SELECT c.op_id AS opId, op.operation_kind AS kind, op.status AS status, op.repairs_op_id AS repairsOpId
-        FROM (${candidateIds}) c
-        LEFT JOIN skill_operations op ON op.op_id = c.op_id
-        ORDER BY CASE
-          WHEN op.status = 'pending' THEN 0
-          WHEN op.status = 'repair-required' AND op.operation_kind <> 'setup' THEN 1
-          WHEN op.status = 'repair-required' AND op.operation_kind = 'setup' THEN 3
-          ELSE 2
-        END, c.op_id
-        LIMIT 1
-      `;
-      const [row] = yield* NodeSqlite.readOnly(query);
-      return row ?? null;
+      const copySelect = sql`SELECT 'copy' AS source, sc.op_id AS opId, op.operation_kind AS kind, op.status AS status, op.repairs_op_id AS repairsOpId,
+        COALESCE(json_extract(op.plan_json, '$.plan.witness.boundaryPath'), json_extract(op.plan_json, '$.witness.boundaryPath')) AS boundaryPath
+        FROM (SELECT DISTINCT op_id FROM skill_operation_claims) sc
+        CROSS JOIN skill_operations op ON op.op_id = sc.op_id
+        WHERE op.status IN ('pending', 'repair-required') AND op.operation_kind <> 'setup'
+        ORDER BY CASE WHEN op.status = 'pending' THEN 0 ELSE 1 END, sc.op_id LIMIT ${activeCopyLimit + 1}`;
+      const rows = yield* NodeSqlite.readOnly(
+        exactSelect === null
+          ? sql<CombinedRow>`${copySelect}`
+          : sql<CombinedRow>`SELECT * FROM (${exactSelect}) UNION ALL SELECT * FROM (${copySelect})`,
+      );
+      if (rows.length === 0) return null;
+      const exactRow = rows.find((row) => row.source === "exact");
+      const copyRows = rows.filter((row) => row.source === "copy");
+      const overflow = copyRows[activeCopyLimit];
+      return {
+        opId: exactRow?.opId ?? null,
+        kind: exactRow?.kind ?? null,
+        status: exactRow?.status ?? null,
+        repairsOpId: exactRow?.repairsOpId ?? null,
+        activeCopyClaims: copyRows.slice(0, activeCopyLimit).map((row) => ({
+          opId: row.opId,
+          kind: row.kind!,
+          status: row.status as "pending" | "repair-required",
+          repairsOpId: row.repairsOpId,
+          boundaryPath: typeof row.boundaryPath === "string" ? row.boundaryPath : null,
+        })),
+        activeCopyClaimsTruncated: overflow !== undefined,
+        ...(overflow === undefined
+          ? {}
+          : {
+              overflowClaimPath:
+                typeof overflow.boundaryPath === "string" ? overflow.boundaryPath : overflow.opId,
+            }),
+      };
     },
   );
 

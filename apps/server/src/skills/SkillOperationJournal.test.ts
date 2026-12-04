@@ -5314,210 +5314,6 @@ it.effect(
 );
 
 it.effect(
-  "findActiveClaimForRoots matches active claims at or below canonicalCheckoutPath without matching sibling prefixes (R-94a)",
-  () =>
-    Effect.gen(function* () {
-      const { use: open } = yield* fixture();
-      yield* open(
-        Effect.gen(function* () {
-          const journal = yield* SkillOperationJournal;
-          const sql = yield* SqlClient.SqlClient;
-          const outerProjectId = ProjectId.make("project-maint-outer");
-          const nestedProjectId = ProjectId.make("project-maint-nested");
-          const outerPath = "/maint/wt-outer";
-          const nestedPath = "/maint/wt-outer/registered-child";
-          const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
-
-          const nestedOp = yield* journal.reserve(
-            {
-              ...input("maint-nested-copy", "/maint/wt-outer/registered-child/leaf-a"),
-              kind: "remove-copy",
-              plan: {
-                executorVersion: 1,
-                plan: {
-                  copyVersion: 1,
-                  mode: "remove-copy",
-                  witness: { boundaryPath: nestedPath },
-                },
-              },
-              steps: noUndoStep,
-            },
-            admissionOf(
-              [
-                claim(
-                  "logical:v1:neutral:registered:nested",
-                  "physical:v1:neutral:dev:505:ino:606",
-                  "leaf-a",
-                ),
-              ],
-              { projectId: nestedProjectId },
-            ),
-          );
-          yield* journal.finish(nestedOp.operation.opId, "repair-required");
-
-          // Verify SQLite drives the nested path branch from skill_operation_claims (0 rows when idle),
-          // never scanning finished history in skill_operations.
-          const explainRows = yield* sql<{ detail: string }>`
-            EXPLAIN QUERY PLAN
-            SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
-            FROM (
-              SELECT op_id FROM skill_operation_claims WHERE logical_root_key IN (${"logical:v1:neutral:outer"})
-              UNION
-              SELECT op_id FROM skill_operation_claims WHERE physical_root_key IN (${"physical:v1:neutral:dev:1:ino:2"})
-              UNION
-              SELECT sc.op_id
-              FROM (SELECT DISTINCT op_id FROM skill_operation_claims) sc
-              CROSS JOIN skill_operations op ON op.op_id = sc.op_id
-              LEFT JOIN projection_projects p ON p.project_id = op.project_id
-              WHERE op.status IN ('pending', 'repair-required')
-                AND typeof(
-                  COALESCE(
-                    json_extract(op.plan_json, '$.plan.witness.boundaryPath'),
-                    json_extract(op.plan_json, '$.witness.boundaryPath'),
-                    CASE WHEN op.operation_kind = 'setup' THEN p.workspace_root END
-                  )
-                ) = 'text'
-                AND (
-                  COALESCE(
-                    json_extract(op.plan_json, '$.plan.witness.boundaryPath'),
-                    json_extract(op.plan_json, '$.witness.boundaryPath'),
-                    CASE WHEN op.operation_kind = 'setup' THEN p.workspace_root END
-                  ) = ${outerPath}
-                  OR substr(
-                    COALESCE(
-                      json_extract(op.plan_json, '$.plan.witness.boundaryPath'),
-                      json_extract(op.plan_json, '$.witness.boundaryPath'),
-                      CASE WHEN op.operation_kind = 'setup' THEN p.workspace_root END
-                    ),
-                    1,
-                    ${`${outerPath}/`.length}
-                  ) = ${`${outerPath}/`}
-                )
-            ) c
-            LEFT JOIN skill_operations op ON op.op_id = c.op_id
-            ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
-            LIMIT 1
-          `;
-          const planText = explainRows.map((row) => row.detail).join("\n");
-          assert.include(planText, "skill_operation_claims_logical_idx");
-          assert.include(planText, "skill_operation_claims_physical_idx");
-          assert.include(planText, "sqlite_autoindex_skill_operation_claims_1");
-          assert.notInclude(planText, "SCAN op");
-          assert.notInclude(planText, "SCAN skill_operations");
-
-          // Outer root finds the nested repair-required claim by recorded boundaryPath.
-          assert.deepStrictEqual(
-            yield* journal.findActiveClaimForRoots({
-              logicalRootKeys: [`logical:v1:neutral:worktree:${outerProjectId}:outer`],
-              physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
-              canonicalCheckoutPath: outerPath,
-            }),
-            {
-              opId: nestedOp.operation.opId,
-              kind: "remove-copy",
-              status: "repair-required",
-              repairsOpId: null,
-            },
-          );
-
-          // Exact-root match by canonicalCheckoutPath works even when logical/physical keys are empty.
-          assert.deepStrictEqual(
-            yield* journal.findActiveClaimForRoots({
-              logicalRootKeys: [],
-              physicalRootKeys: [],
-              canonicalCheckoutPath: nestedPath,
-            }),
-            {
-              opId: nestedOp.operation.opId,
-              kind: "remove-copy",
-              status: "repair-required",
-              repairsOpId: null,
-            },
-          );
-
-          // Invalid canonicalCheckoutPath is rejected.
-          assert.propertyVal(
-            yield* journal
-              .findActiveClaimForRoots({
-                logicalRootKeys: [],
-                physicalRootKeys: [],
-                canonicalCheckoutPath: "relative/path",
-              })
-              .pipe(Effect.flip),
-            "reason",
-            "invalid-plan",
-          );
-
-          // Sibling prefixes must NOT match.
-          assert.isNull(
-            yield* journal.findActiveClaimForRoots({
-              logicalRootKeys: ["logical:v1:neutral:sibling"],
-              physicalRootKeys: ["physical:v1:neutral:dev:3:ino:4"],
-              canonicalCheckoutPath: "/maint/wt-out",
-            }),
-          );
-          assert.isNull(
-            yield* journal.findActiveClaimForRoots({
-              logicalRootKeys: ["logical:v1:neutral:sibling-2"],
-              physicalRootKeys: ["physical:v1:neutral:dev:3:ino:5"],
-              canonicalCheckoutPath: "/maint/wt-outer-2",
-            }),
-          );
-
-          // Once retired/finished (claims deleted), outer root no longer matches.
-          yield* journal.retireRepair(nestedOp.operation.opId);
-          assert.isNull(
-            yield* journal.findActiveClaimForRoots({
-              logicalRootKeys: [`logical:v1:neutral:worktree:${outerProjectId}:outer`],
-              physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
-              canonicalCheckoutPath: outerPath,
-            }),
-          );
-
-          // Pending Setup on a nested registered project (resolved via projection_projects.workspace_root) also matches.
-          yield* sql`
-            INSERT INTO projection_projects (
-              project_id, title, workspace_root, scripts_json, created_at, updated_at
-            ) VALUES (
-              ${nestedProjectId}, 'Nested Setup', ${nestedPath}, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
-            )
-          `;
-          const nestedSetup = yield* journal.reserve(
-            {
-              ...input("maint-nested-setup", "/maint/wt-outer/registered-child/setup"),
-              kind: "setup",
-              steps: noUndoStep,
-            },
-            admissionOf(
-              [
-                claim(
-                  "logical:v1:neutral:registered:nested-setup",
-                  "physical:v1:neutral:dev:505:ino:606",
-                  null,
-                ),
-              ],
-              { projectId: nestedProjectId },
-            ),
-          );
-          assert.deepStrictEqual(
-            yield* journal.findActiveClaimForRoots({
-              logicalRootKeys: [`logical:v1:neutral:worktree:${outerProjectId}:outer`],
-              physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
-              canonicalCheckoutPath: outerPath,
-            }),
-            {
-              opId: nestedSetup.operation.opId,
-              kind: "setup",
-              status: "pending",
-              repairsOpId: null,
-            },
-          );
-        }),
-      );
-    }).pipe(Effect.provide(setup)),
-);
-
-it.effect(
   "findActiveClaimForRoots returns operation kind and ranks pending and Copy repair-required claims above Setup repair-required (R-94d)",
   () =>
     Effect.gen(function* () {
@@ -5527,7 +5323,6 @@ it.effect(
           const journal = yield* SkillOperationJournal;
           const outerProjectId = ProjectId.make("project-r94d-outer");
           const nestedProjectId = ProjectId.make("project-r94d-nested");
-          const outerPath = "/maint/r94d-outer";
           const nestedPath = "/maint/r94d-outer/nested";
           const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
 
@@ -5551,7 +5346,6 @@ it.effect(
             yield* journal.findActiveClaimForRoots({
               logicalRootKeys: [logicalOuterNeutral, logicalOuterClaude],
               physicalRootKeys: [physicalOuterNeutral, physicalOuterClaude],
-              canonicalCheckoutPath: outerPath,
             }),
             {
               opId: setupOp.operation.opId,
@@ -5565,7 +5359,6 @@ it.effect(
             yield* journal.findActiveClaimForRoots({
               logicalRootKeys: [logicalOuterNeutral, logicalOuterClaude],
               physicalRootKeys: [physicalOuterNeutral, physicalOuterClaude],
-              canonicalCheckoutPath: outerPath,
             }),
             {
               opId: setupOp.operation.opId,
@@ -5575,7 +5368,41 @@ it.effect(
             },
           );
 
-          // 2. A Copy repair-required claim strictly outranks Setup repair-required on the same candidate tree.
+          // 2a. An exact-root Copy repair-required claim strictly outranks Setup repair-required on the same root.
+          const sameRootCopyOp = yield* journal.reserve(
+            {
+              ...input("r94d-same-copy", "/maint/r94d-outer/leaf-same"),
+              kind: "remove-copy",
+              plan: {
+                executorVersion: 1,
+                plan: {
+                  copyVersion: 1,
+                  mode: "remove-copy",
+                  witness: { boundaryPath: "/maint/r94d-outer" },
+                },
+              },
+              steps: noUndoStep,
+            },
+            admissionOf([claim(logicalOuterNeutral, physicalOuterNeutral, "leaf-same")], {
+              projectId: outerProjectId,
+            }),
+          );
+          yield* journal.finish(sameRootCopyOp.operation.opId, "repair-required");
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalOuterNeutral, logicalOuterClaude],
+              physicalRootKeys: [physicalOuterNeutral, physicalOuterClaude],
+            }),
+            {
+              opId: sameRootCopyOp.operation.opId,
+              kind: "remove-copy",
+              status: "repair-required",
+              repairsOpId: null,
+            },
+          );
+          yield* journal.retireRepair(sameRootCopyOp.operation.opId);
+
+          // 2b. With activeCopyLimit, a nested Copy repair-required claim is returned alongside exact Setup repair-required.
           const copyOp = yield* journal.reserve(
             {
               ...input("r94d-copy", "/maint/r94d-outer/nested/leaf"),
@@ -5606,17 +5433,27 @@ it.effect(
             yield* journal.findActiveClaimForRoots({
               logicalRootKeys: [logicalOuterNeutral, logicalOuterClaude],
               physicalRootKeys: [physicalOuterNeutral, physicalOuterClaude],
-              canonicalCheckoutPath: outerPath,
+              activeCopyLimit: 8,
             }),
             {
-              opId: copyOp.operation.opId,
-              kind: "remove-copy",
+              opId: setupOp.operation.opId,
+              kind: "setup",
               status: "repair-required",
               repairsOpId: null,
+              activeCopyClaims: [
+                {
+                  opId: copyOp.operation.opId,
+                  kind: "remove-copy",
+                  status: "repair-required",
+                  repairsOpId: null,
+                  boundaryPath: nestedPath,
+                },
+              ],
+              activeCopyClaimsTruncated: false,
             },
           );
 
-          // 3. A pending Setup claim on a sibling root strictly outranks Copy repair-required.
+          // 3. A pending Setup claim on a sibling root strictly outranks repair-required.
           const pendingSetup = yield* journal.reserve(
             {
               ...input("r94d-pending-setup", "/maint/r94d-outer/pending-setup"),
@@ -5631,7 +5468,6 @@ it.effect(
             yield* journal.findActiveClaimForRoots({
               logicalRootKeys: [logicalOuterNeutral, logicalOuterClaude],
               physicalRootKeys: [physicalOuterNeutral, physicalOuterClaude],
-              canonicalCheckoutPath: outerPath,
             }),
             {
               opId: pendingSetup.operation.opId,
@@ -5639,6 +5475,182 @@ it.effect(
               status: "pending",
               repairsOpId: null,
             },
+          );
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "findActiveClaimForRoots lists active Copy claim boundaries in one indexed SQL statement without path string matching or projection_projects (R-96b)",
+  () =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.make("project-r96b");
+          const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
+
+          const copyNested = yield* journal.reserve(
+            {
+              ...input("r96b-copy-nested", "/r96b/outer/child/leaf-a"),
+              kind: "remove-copy",
+              plan: {
+                executorVersion: 1,
+                plan: {
+                  copyVersion: 1,
+                  mode: "remove-copy",
+                  witness: { boundaryPath: "/r96b/outer-📚/child" },
+                },
+              },
+              steps: noUndoStep,
+            },
+            admissionOf(
+              [
+                claim(
+                  "logical:v1:neutral:registered:r96b-child",
+                  "physical:v1:neutral:dev:901:ino:902",
+                  "leaf-a",
+                ),
+              ],
+              { projectId },
+            ),
+          );
+          yield* journal.finish(copyNested.operation.opId, "repair-required");
+
+          const copyUnc = yield* journal.reserve(
+            {
+              ...input("r96b-copy-unc", "/r96b/unc/leaf-b"),
+              kind: "update",
+              plan: {
+                witness: { boundaryPath: "\\\\server\\share\\repo\\child" },
+              },
+              steps: noUndoStep,
+            },
+            admissionOf(
+              [
+                claim(
+                  "logical:v1:neutral:registered:r96b-unc",
+                  "physical:v1:neutral:dev:903:ino:904",
+                  "leaf-b",
+                ),
+              ],
+              { projectId },
+            ),
+          );
+
+          // Pending Setup on a registered project must NOT appear in activeCopyClaims (exact keys only).
+          yield* sql`
+            INSERT INTO projection_projects (
+              project_id, title, workspace_root, scripts_json, created_at, updated_at
+            ) VALUES (
+              ${projectId}, 'R96b Setup', '/r96b/wrong-sibling/child', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+            )
+          `;
+          const pendingSetup = yield* journal.reserve(
+            {
+              ...input("r96b-setup-pending", "/r96b/setup"),
+              kind: "setup",
+              steps: noUndoStep,
+            },
+            admissionOf(
+              [
+                claim(
+                  "logical:v1:neutral:registered:r96b-setup",
+                  "physical:v1:neutral:dev:905:ino:906",
+                  null,
+                ),
+              ],
+              { projectId },
+            ),
+          );
+
+          // Capture the REAL SQL emitted by findActiveClaimForRoots and verify 1 statement + EXPLAIN QUERY PLAN.
+          const captured: Array<{ sql: string; params: ReadonlyArray<unknown> }> = [];
+          const recordSql: Statement.Transformer = (statement) => {
+            const [text, params] = statement.compile();
+            captured.push({ sql: text, params });
+            return Effect.succeed(statement);
+          };
+
+          const result = yield* journal
+            .findActiveClaimForRoots({
+              logicalRootKeys: ["logical:v1:neutral:worktree:outer"],
+              physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
+              activeCopyLimit: 4,
+            })
+            .pipe(Effect.provideService(Statement.CurrentTransformer, recordSql));
+
+          assert.strictEqual(captured.length, 1);
+          const emittedSql = captured[0]!.sql;
+          assert.notInclude(emittedSql, "projection_projects");
+          assert.notInclude(emittedSql, "substr(");
+          const explainRows = yield* sql.unsafe<{ detail: string }>(
+            `EXPLAIN QUERY PLAN ${emittedSql}`,
+            captured[0]!.params,
+          );
+          const planText = explainRows.map((row) => row.detail).join("\n");
+          assert.include(planText, "skill_operation_claims_logical_idx");
+          assert.include(planText, "skill_operation_claims_physical_idx");
+          assert.include(planText, "sqlite_autoindex_skill_operation_claims_1");
+          assert.notInclude(planText, "SCAN op");
+          assert.notInclude(planText, "SCAN skill_operations");
+
+          // Returns both active Copy boundaries (pending first, then repair-required) and excludes Setup!
+          assert.isNotNull(result);
+          assert.isNull(result!.opId);
+          assert.strictEqual(result!.activeCopyClaimsTruncated, false);
+          assert.deepStrictEqual(
+            result!.activeCopyClaims?.map((c) => ({
+              opId: c.opId,
+              status: c.status,
+              boundaryPath: c.boundaryPath,
+            })),
+            [
+              {
+                opId: copyUnc.operation.opId,
+                status: "pending",
+                boundaryPath: "\\\\server\\share\\repo\\child",
+              },
+              {
+                opId: copyNested.operation.opId,
+                status: "repair-required",
+                boundaryPath: "/r96b/outer-📚/child",
+              },
+            ],
+          );
+
+          // Exact-key lookup still matches pending Setup by its own root keys.
+          const setupExact = yield* journal.findActiveClaimForRoots({
+            logicalRootKeys: ["logical:v1:neutral:registered:r96b-setup"],
+            physicalRootKeys: ["physical:v1:neutral:dev:905:ino:906"],
+            activeCopyLimit: 4,
+          });
+          assert.strictEqual(setupExact?.opId, pendingSetup.operation.opId);
+          assert.strictEqual(setupExact?.kind, "setup");
+
+          // activeCopyLimit=1 truncates and reports overflowClaimPath.
+          const truncated = yield* journal.findActiveClaimForRoots({
+            logicalRootKeys: ["logical:v1:neutral:worktree:outer"],
+            physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
+            activeCopyLimit: 1,
+          });
+          assert.strictEqual(truncated?.activeCopyClaims?.length, 1);
+          assert.strictEqual(truncated?.activeCopyClaimsTruncated, true);
+          assert.strictEqual(truncated?.overflowClaimPath, "/r96b/outer-📚/child");
+
+          // Once all claims are cleared, returns null in 1 SQL statement.
+          yield* journal.retireRepair(copyNested.operation.opId);
+          yield* journal.finish(copyUnc.operation.opId, "conflict");
+          yield* journal.finish(pendingSetup.operation.opId, "conflict");
+          assert.isNull(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: ["logical:v1:neutral:worktree:outer"],
+              physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
+              activeCopyLimit: 4,
+            }),
           );
         }),
       );

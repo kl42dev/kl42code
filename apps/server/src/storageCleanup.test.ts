@@ -7566,4 +7566,384 @@ await runSkillMutationWorker({
         }).pipe(Effect.provide(fx.buildRuntimeLayer()));
       }).pipe(Effect.provide(skillsTestBaseLayer)),
   );
+
+  it.live(
+    "matches nested Copy claims by bounded filesystem identity walk across astral, rename, symlink, gone, bound, error, and Setup-exact cases (R-96b)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+        if (!isSupportedWorkerHost(hostPlatform, hostArch)) return;
+
+        const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
+        const reserveCopyClaim = (
+          journal: SkillJournal.SkillOperationJournal["Service"],
+          tag: string,
+          boundaryPath: string,
+          status: "pending" | "repair-required" = "repair-required",
+        ) =>
+          Effect.gen(function* () {
+            const res = yield* journal.reserve(
+              {
+                kind: "remove-copy",
+                targetIdentity: SkillOperationTargetIdentity.make(`${boundaryPath}/leaf-${tag}`),
+                issuerSessionId: SKILLS_SESSION.sessionId,
+                requestId: SkillOperationRequestId.make(`req-r96b-${tag}`),
+                preconditionDigest: "a".repeat(64),
+                plan: {
+                  executorVersion: 1,
+                  plan: { copyVersion: 1, mode: "remove-copy", witness: { boundaryPath } },
+                },
+                steps: noUndoStep,
+              },
+              {
+                projectId: SKILLS_PROJECT_ID,
+                claims: [
+                  {
+                    logicalRootKey: `logical:v1:neutral:registered:r96b-${tag}`,
+                    physicalRootKey: `physical:v1:neutral:dev:999:ino:${tag}`,
+                    leafKey: `leaf-${tag}`,
+                  },
+                ],
+                checkLive: Effect.succeed(true),
+              },
+            );
+            expect(res.kind).toBe("reserved");
+            if (status === "repair-required") {
+              yield* journal.finish(res.operation.opId, "repair-required");
+            }
+            return res.operation.opId;
+          });
+
+        // Probe volume case-sensitivity and NFC/NFD normalization behavior once.
+        const probeFx = yield* createSkillsMaintenanceFixture();
+        const probeCaseUpper = probeFx.path.join(probeFx.root, "Probe-Case");
+        const probeCaseLower = probeFx.path.join(probeFx.root, "probe-case");
+        NodeFS.mkdirSync(probeCaseUpper);
+        const caseInsensitiveVolume =
+          NodeFS.existsSync(probeCaseLower) &&
+          NodeFS.lstatSync(probeCaseUpper).ino === NodeFS.lstatSync(probeCaseLower).ino;
+        const probeNfc = probeFx.path.join(probeFx.root, "Probe-Caf\u00e9");
+        const probeNfd = probeFx.path.join(probeFx.root, "Probe-Cafe\u0301");
+        NodeFS.mkdirSync(probeNfc);
+        const normalizingVolume =
+          NodeFS.existsSync(probeNfd) &&
+          NodeFS.lstatSync(probeNfc).ino === NodeFS.lstatSync(probeNfd).ino;
+
+        type RowName =
+          | "astral"
+          | "case-rename"
+          | "form-rename"
+          | "case-distinct-siblings"
+          | "via-link"
+          | "string-prefix-sibling"
+          | "claim-above"
+          | "gone-boundary-inside"
+          | "gone-boundary-outside"
+          | "bound-exceeded-claims"
+          | "bound-exceeded-depth"
+          | "non-notfound-error"
+          | "pending-setup-wrong-sibling";
+
+        const rows: ReadonlyArray<RowName> = [
+          "astral",
+          "case-rename",
+          "form-rename",
+          "case-distinct-siblings",
+          "via-link",
+          "string-prefix-sibling",
+          "claim-above",
+          "gone-boundary-inside",
+          "gone-boundary-outside",
+          "bound-exceeded-claims",
+          "bound-exceeded-depth",
+          "non-notfound-error",
+          "pending-setup-wrong-sibling",
+        ];
+
+        for (const row of rows) {
+          if (row === "case-rename" && !caseInsensitiveVolume) {
+            yield* Effect.logInfo("R-96b: skipping case-rename on case-sensitive volume");
+            continue;
+          }
+          if (row === "form-rename" && !normalizingVolume) {
+            yield* Effect.logInfo("R-96b: skipping form-rename on normalization-sensitive volume");
+            continue;
+          }
+          if (row === "case-distinct-siblings" && caseInsensitiveVolume) {
+            yield* Effect.logInfo(
+              "R-96b: skipping case-distinct-siblings on case-insensitive volume",
+            );
+            continue;
+          }
+
+          const fx = yield* createSkillsMaintenanceFixture();
+          fx.setPolicy("tracked-changes");
+
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const journal = yield* SkillJournal.SkillOperationJournal;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            const sql = yield* SqlClient.SqlClient;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            if (row === "astral") {
+              const { wtPath } = yield* fx.addWorktree(
+                "r96b-\u{1f4da}",
+                ThreadId.make("th-r96b-astral"),
+              );
+              const nested = fx.path.join(wtPath, "child");
+              NodeFS.mkdirSync(nested, { recursive: true });
+              yield* reserveCopyClaim(journal, "astral", nested);
+              const report = yield* cleanup.runNow;
+              expect(report.counts.removed).toBe(0);
+              expect(report.entries.find((e) => e.path === wtPath)).toMatchObject({
+                outcome: "kept",
+                reason: "A Skills operation requires repair in this checkout",
+              });
+              expect(NodeFS.existsSync(wtPath)).toBe(true);
+            } else if (row === "case-rename") {
+              const { wtPath, threadShell } = yield* fx.addWorktree(
+                "r96b-Outer",
+                ThreadId.make("th-r96b-case"),
+              );
+              const nestedBefore = fx.path.join(wtPath, "child");
+              NodeFS.mkdirSync(nestedBefore, { recursive: true });
+              yield* reserveCopyClaim(journal, "case-rename", nestedBefore);
+              const renamed = fx.path.join(fx.worktreesDir, "r96b-outer");
+              NodeFS.renameSync(wtPath, renamed);
+              yield* fx.runGit(fx.repo, ["worktree", "repair", renamed]);
+              fx.setThreads([{ ...threadShell, worktreePath: renamed }]);
+              const report = yield* cleanup.runNow;
+              expect(report.counts.removed).toBe(0);
+              expect(report.entries.find((e) => e.path === renamed)).toMatchObject({
+                outcome: "kept",
+                reason: "A Skills operation requires repair in this checkout",
+              });
+            } else if (row === "form-rename") {
+              const { wtPath, threadShell } = yield* fx.addWorktree(
+                "r96b-Caf\u00e9",
+                ThreadId.make("th-r96b-form"),
+              );
+              const nestedBefore = fx.path.join(wtPath, "child");
+              NodeFS.mkdirSync(nestedBefore, { recursive: true });
+              yield* reserveCopyClaim(journal, "form-rename", nestedBefore);
+              const renamed = fx.path.join(fx.worktreesDir, "r96b-Cafe\u0301");
+              NodeFS.renameSync(wtPath, renamed);
+              yield* fx.runGit(fx.repo, ["worktree", "repair", renamed]);
+              fx.setThreads([{ ...threadShell, worktreePath: renamed }]);
+              const report = yield* cleanup.runNow;
+              expect(report.counts.removed).toBe(0);
+              expect(report.entries.find((e) => e.path === renamed)).toMatchObject({
+                outcome: "kept",
+                reason: "A Skills operation requires repair in this checkout",
+              });
+            } else if (row === "case-distinct-siblings") {
+              const { wtPath: wtUpper } = yield* fx.addWorktree(
+                "r96b-Upper",
+                ThreadId.make("th-r96b-upper"),
+              );
+              const { wtPath: wtLower } = yield* fx.addWorktree(
+                "r96b-upper",
+                ThreadId.make("th-r96b-lower"),
+              );
+              const nested = fx.path.join(wtUpper, "child");
+              NodeFS.mkdirSync(nested, { recursive: true });
+              yield* reserveCopyClaim(journal, "case-upper", nested);
+              const report = yield* cleanup.runNow;
+              expect(report.entries.find((e) => e.path === wtUpper)).toMatchObject({
+                outcome: "kept",
+                reason: "A Skills operation requires repair in this checkout",
+              });
+              expect(report.entries.find((e) => e.path === wtLower)).toMatchObject({
+                outcome: "removed",
+              });
+            } else if (row === "via-link") {
+              const { wtPath } = yield* fx.addWorktree(
+                "r96b-vialink",
+                ThreadId.make("th-r96b-vialink"),
+              );
+              const nested = fx.path.join(wtPath, "child");
+              NodeFS.mkdirSync(nested, { recursive: true });
+              const alias = fx.path.join(fx.root, "alias-to-vialink");
+              NodeFS.symlinkSync(wtPath, alias, "dir");
+              yield* reserveCopyClaim(journal, "via-link", fx.path.join(alias, "child"));
+              const report = yield* cleanup.runNow;
+              expect(report.counts.removed).toBe(0);
+              expect(report.entries.find((e) => e.path === wtPath)).toMatchObject({
+                outcome: "kept",
+                reason: "A Skills operation requires repair in this checkout",
+              });
+            } else if (row === "string-prefix-sibling") {
+              const { wtPath: wtShort } = yield* fx.addWorktree(
+                "r96b-pref",
+                ThreadId.make("th-r96b-pref"),
+              );
+              const { wtPath: wtLong } = yield* fx.addWorktree(
+                "r96b-pref-2",
+                ThreadId.make("th-r96b-pref2"),
+              );
+              const nested = fx.path.join(wtLong, "child");
+              NodeFS.mkdirSync(nested, { recursive: true });
+              yield* reserveCopyClaim(journal, "prefix-sibling", nested);
+              const report = yield* cleanup.runNow;
+              expect(report.entries.find((e) => e.path === wtShort)).toMatchObject({
+                outcome: "removed",
+              });
+              expect(report.entries.find((e) => e.path === wtLong)).toMatchObject({
+                outcome: "kept",
+                reason: "A Skills operation requires repair in this checkout",
+              });
+            } else if (row === "claim-above") {
+              const { wtPath } = yield* fx.addWorktree(
+                "r96b-child-clean",
+                ThreadId.make("th-r96b-above"),
+              );
+              yield* reserveCopyClaim(journal, "above", fx.worktreesDir);
+              const report = yield* cleanup.runNow;
+              expect(report.entries.find((e) => e.path === wtPath)).toMatchObject({
+                outcome: "removed",
+              });
+            } else if (row === "gone-boundary-inside") {
+              const { wtPath } = yield* fx.addWorktree(
+                "r96b-gone-in",
+                ThreadId.make("th-r96b-gone-in"),
+              );
+              yield* reserveCopyClaim(
+                journal,
+                "gone-in",
+                fx.path.join(wtPath, "missing-dir", "gone-child"),
+              );
+              const report = yield* cleanup.runNow;
+              expect(report.counts.removed).toBe(0);
+              expect(report.entries.find((e) => e.path === wtPath)).toMatchObject({
+                outcome: "kept",
+                reason: "A Skills operation requires repair in this checkout",
+              });
+            } else if (row === "gone-boundary-outside") {
+              const { wtPath } = yield* fx.addWorktree(
+                "r96b-gone-out",
+                ThreadId.make("th-r96b-gone-out"),
+              );
+              yield* reserveCopyClaim(
+                journal,
+                "gone-out",
+                fx.path.join(fx.root, "deleted-sibling", "gone-child"),
+              );
+              const report = yield* cleanup.runNow;
+              expect(report.entries.find((e) => e.path === wtPath)).toMatchObject({
+                outcome: "removed",
+              });
+            } else if (row === "bound-exceeded-claims") {
+              const { wtPath } = yield* fx.addWorktree(
+                "r96b-overflow",
+                ThreadId.make("th-r96b-overflow"),
+              );
+              const claimPaths: string[] = [];
+              for (let i = 0; i < 65; i += 1) {
+                const p = fx.path.join(fx.root, `unrelated-claim-${String(i).padStart(3, "0")}`);
+                NodeFS.mkdirSync(p, { recursive: true });
+                claimPaths.push(p);
+                yield* reserveCopyClaim(journal, `ov-${String(i).padStart(3, "0")}`, p);
+              }
+              const report = yield* cleanup.runNow;
+              expect(report.counts.removed).toBe(0);
+              const entry = report.entries.find((e) => e.path === wtPath);
+              expect(entry?.outcome).toBe("kept");
+              expect(entry?.reason).toContain("Skills safety state could not be verified");
+              expect(claimPaths.some((p) => entry?.reason?.includes(p) ?? false)).toBe(true);
+            } else if (row === "bound-exceeded-depth") {
+              const { wtPath } = yield* fx.addWorktree("r96b-deep", ThreadId.make("th-r96b-deep"));
+              let deepDir = fx.path.join(fx.root, "deep");
+              for (let i = 0; i < 50; i += 1) {
+                deepDir = fx.path.join(deepDir, "a");
+              }
+              NodeFS.mkdirSync(deepDir, { recursive: true });
+              yield* reserveCopyClaim(journal, "deep", deepDir);
+              const report = yield* cleanup.runNow;
+              expect(report.counts.removed).toBe(0);
+              const entry = report.entries.find((e) => e.path === wtPath);
+              expect(entry?.outcome).toBe("kept");
+              expect(entry?.reason).toContain("Skills safety state could not be verified");
+              expect(entry?.reason).toContain(deepDir);
+            } else if (row === "non-notfound-error") {
+              const { wtPath } = yield* fx.addWorktree(
+                "r96b-eacces",
+                ThreadId.make("th-r96b-eacces"),
+              );
+              const lockedParent = fx.path.join(fx.root, "locked-claim-parent");
+              const lockedChild = fx.path.join(lockedParent, "child");
+              NodeFS.mkdirSync(lockedChild, { recursive: true });
+              yield* reserveCopyClaim(journal, "eacces", lockedChild);
+              yield* Effect.acquireUseRelease(
+                Effect.sync(() => NodeFS.chmodSync(lockedParent, 0o000)),
+                () =>
+                  Effect.gen(function* () {
+                    const report = yield* cleanup.runNow;
+                    expect(report.counts.removed).toBe(0);
+                    const entry = report.entries.find((e) => e.path === wtPath);
+                    expect(entry?.outcome).toBe("kept");
+                    expect(entry?.reason).toContain("Skills safety state could not be verified");
+                    expect(entry?.reason).toContain(lockedChild);
+                  }),
+                () => Effect.sync(() => NodeFS.chmodSync(lockedParent, 0o755)),
+              );
+            } else if (row === "pending-setup-wrong-sibling") {
+              const { wtPath: wtSetupOrig } = yield* fx.addWorktree(
+                "r96b-setup-orig",
+                ThreadId.make("th-r96b-setup-orig"),
+              );
+              const { wtPath: wtWrongSibling } = yield* fx.addWorktree(
+                "r96b-wrong-sibling",
+                ThreadId.make("th-r96b-wrong-sibling"),
+              );
+              const setupProjectId = ProjectId.make("project-r96b-setup");
+              const wrongChild = fx.path.join(wtWrongSibling, "child");
+              NodeFS.mkdirSync(wrongChild, { recursive: true });
+              const origStat = NodeFS.lstatSync(wtSetupOrig, { bigint: true });
+              // Insert project initially repointed to wtWrongSibling/child while Setup claim belongs to wtSetupOrig's exact keys!
+              yield* sql`
+                INSERT INTO projection_projects (
+                  project_id, title, workspace_root, scripts_json, created_at, updated_at
+                ) VALUES (
+                  ${setupProjectId}, 'Repointed Setup', ${wrongChild}, '[]', ${SKILLS_AT}, ${SKILLS_AT}
+                )
+              `;
+              const setupRes = yield* journal.reserve(
+                {
+                  kind: "setup",
+                  targetIdentity: SkillOperationTargetIdentity.make(`${wtSetupOrig}/setup`),
+                  issuerSessionId: SKILLS_SESSION.sessionId,
+                  requestId: SkillOperationRequestId.make("req-r96b-setup"),
+                  preconditionDigest: "b".repeat(64),
+                  plan: { executorVersion: 1, mode: "setup" },
+                  steps: noUndoStep,
+                },
+                {
+                  projectId: setupProjectId,
+                  claims: [
+                    {
+                      logicalRootKey: `logical:v1:neutral:registered:${setupProjectId}`,
+                      physicalRootKey: `physical:v1:neutral:dev:${origStat.dev}:ino:${origStat.ino}`,
+                      leafKey: null,
+                    },
+                  ],
+                  checkLive: Effect.succeed(true),
+                },
+              );
+              expect(setupRes.kind).toBe("reserved");
+
+              const report = yield* cleanup.runNow;
+              expect(report.entries.find((e) => e.path === wtSetupOrig)).toMatchObject({
+                outcome: "kept",
+                reason: "A Skills operation is active in this checkout",
+              });
+              expect(report.entries.find((e) => e.path === wtWrongSibling)).toMatchObject({
+                outcome: "removed",
+              });
+            }
+          }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+        }
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
 });

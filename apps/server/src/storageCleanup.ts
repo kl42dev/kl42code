@@ -36,6 +36,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import type { PlatformError } from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
@@ -1136,19 +1137,54 @@ const make = Effect.gen(function* () {
       });
   });
 
-  const observeMaintenanceSlots = Effect.fnUntraced(function* (
-    boundary: ObservedBoundaryDirectory,
-  ): Effect.fn.Return<SkillsMaintenanceSlotState, never> {
-    const observation = yield* observeBoundarySlots({
-      boundary,
-      fs,
-      path,
-      hostPlatform,
-      hostArchitecture,
-      worker: skillWorker,
-    });
-    if (observation.kind === "unobservable") return "unobservable";
-    return observation.slots.length > 0 ? "present" : "none";
+  const MAX_ACTIVE_COPY_CLAIMS = 64;
+  const MAX_CLAIM_ANCESTOR_DEPTH = 48;
+  type ResolvedClaimAncestors = ReadonlySet<string> | null;
+  type SkillsCheckoutKeepResult = SkillsMaintenanceDecision & { readonly detail?: string };
+  const formatSkillsKeepMessage = (
+    decision: Extract<SkillsCheckoutKeepResult, { readonly kind: "keep" }>,
+  ) =>
+    decision.detail
+      ? `${SKILLS_MAINTENANCE_KEEP_MESSAGES[decision.reason]} (${decision.detail})`
+      : SKILLS_MAINTENANCE_KEEP_MESSAGES[decision.reason];
+
+  const resolveClaimAncestors = Effect.fnUntraced(function* (
+    boundaryPath: string,
+    cache: Map<string, ResolvedClaimAncestors>,
+  ): Effect.fn.Return<ResolvedClaimAncestors, never> {
+    if (cache.has(boundaryPath)) return cache.get(boundaryPath)!;
+    const store = (result: ResolvedClaimAncestors) => (cache.set(boundaryPath, result), result);
+    const resolved = yield* resolvePathBounded(boundaryPath).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
+    if (resolved.status !== "found" && resolved.status !== "not-found") return store(null);
+    const ancestorKeys = new Set<string>();
+    let current = resolved.status === "found" ? resolved.canonicalPath : resolved.canonicalLocation;
+    let foundExisting = false;
+    for (let steps = 0; ; steps += 1) {
+      if (steps > MAX_CLAIM_ANCESTOR_DEPTH) return store(null);
+      const statResult = yield* Effect.result(
+        fs
+          .lstat(current)
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null))),
+      );
+      if (Result.isFailure(statResult)) return store(null);
+      const info = statResult.success;
+      if (info === null) {
+        if (foundExisting) return store(null);
+      } else {
+        if (Option.isNone(info.ino) || (foundExisting && info.type !== "Directory")) {
+          return store(null);
+        }
+        foundExisting = true;
+        if (info.type === "Directory") ancestorKeys.add(`${info.dev}:${info.ino.value}`);
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    return store(foundExisting ? ancestorKeys : null);
   });
 
   // Evaluated under the held Skills maintenance permit: guarantees exclusion against claims and
@@ -1159,56 +1195,37 @@ const make = Effect.gen(function* () {
     function* ({
       checkoutPath,
       projectId,
+      claimAncestorCache,
     }: {
       readonly checkoutPath: string;
       readonly projectId: ProjectId | null;
-    }): Effect.fn.Return<SkillsMaintenanceDecision, never> {
-      const resolvedExit = yield* Effect.exit(
-        resolvePathBounded(path.resolve(checkoutPath), { allowLink: (_, leaf) => !leaf }).pipe(
-          Effect.provideService(FileSystem.FileSystem, fs),
-          Effect.provideService(Path.Path, path),
-        ),
+      readonly claimAncestorCache: Map<string, ResolvedClaimAncestors>;
+    }): Effect.fn.Return<SkillsCheckoutKeepResult, never> {
+      const resolved = yield* resolvePathBounded(path.resolve(checkoutPath), {
+        allowLink: (_, leaf) => !leaf,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
       );
-      if (Exit.isFailure(resolvedExit)) {
-        if (Cause.hasInterruptsOnly(resolvedExit.cause)) {
-          return yield* Effect.failCause(resolvedExit.cause);
-        }
-        return decideSkillsMaintenanceKeep({
-          permit: "obtained",
-          checkout: "unobservable",
-          claims: "not-checked",
-          slots: "not-checked",
-        });
-      }
-      const resolved = resolvedExit.value;
-      let checkoutState: SkillsMaintenanceCheckoutState;
+      let checkoutState: SkillsMaintenanceCheckoutState = "unobservable";
       let canonicalCheckoutPath: string | null = null;
       let boundary: ObservedBoundaryDirectory | null = null;
 
-      if (resolved.status === "found") {
-        if (
-          resolved.traversedLeafSymlink ||
-          resolved.info.type !== "Directory" ||
-          Option.isNone(resolved.info.ino)
-        ) {
-          checkoutState = "unobservable";
-        } else {
-          checkoutState = "present";
-          canonicalCheckoutPath = resolved.canonicalPath;
-          boundary = {
-            path: resolved.canonicalPath,
-            identity: { dev: resolved.info.dev, ino: resolved.info.ino.value },
-          };
-        }
-      } else if (resolved.status === "not-found") {
-        if (resolved.traversedLeafSymlink) {
-          checkoutState = "unobservable";
-        } else {
-          checkoutState = "gone";
-          canonicalCheckoutPath = resolved.canonicalLocation;
-        }
-      } else {
-        checkoutState = "unobservable";
+      if (
+        resolved.status === "found" &&
+        !resolved.traversedLeafSymlink &&
+        resolved.info.type === "Directory" &&
+        Option.isSome(resolved.info.ino)
+      ) {
+        checkoutState = "present";
+        canonicalCheckoutPath = resolved.canonicalPath;
+        boundary = {
+          path: resolved.canonicalPath,
+          identity: { dev: resolved.info.dev, ino: resolved.info.ino.value },
+        };
+      } else if (resolved.status === "not-found" && !resolved.traversedLeafSymlink) {
+        checkoutState = "gone";
+        canonicalCheckoutPath = resolved.canonicalLocation;
       }
 
       if (checkoutState === "unobservable") {
@@ -1225,54 +1242,105 @@ const make = Effect.gen(function* () {
         canonicalCheckoutPath,
         boundaryIdentity: boundary?.identity ?? null,
       });
-      let claimsState: SkillsMaintenanceClaimState;
-      if (
-        rootKeys.logicalRootKeys.length === 0 &&
-        rootKeys.physicalRootKeys.length === 0 &&
-        canonicalCheckoutPath === null
-      ) {
+      let claimsState: SkillsMaintenanceClaimState = "none";
+      let unobservableClaimPath: string | null = null;
+      const claimsExit = yield* Effect.exit(
+        skillJournal.findActiveClaimForRoots({
+          ...rootKeys,
+          activeCopyLimit: MAX_ACTIVE_COPY_CLAIMS,
+        }),
+      );
+      if (Exit.isFailure(claimsExit)) {
+        if (Cause.hasInterruptsOnly(claimsExit.cause)) {
+          return yield* Effect.failCause(claimsExit.cause as Cause.Cause<never>);
+        }
         claimsState = "unobservable";
-      } else {
-        const claimsExit = yield* Effect.exit(
-          skillJournal.findActiveClaimForRoots({
-            ...rootKeys,
-            ...(canonicalCheckoutPath !== null ? { canonicalCheckoutPath } : {}),
-          }),
-        );
-        if (Exit.isFailure(claimsExit)) {
-          if (Cause.hasInterruptsOnly(claimsExit.cause)) {
-            return yield* Effect.failCause(claimsExit.cause as Cause.Cause<never>);
-          }
-          claimsState = "unobservable";
-        } else if (claimsExit.value === null) {
-          claimsState = "none";
-        } else if (claimsExit.value.status === "pending") {
-          claimsState = "pending";
-        } else if (claimsExit.value.status === "repair-required") {
-          // Setup creates only empty directories and one fixed alias, creates no slot, and holds
-          // no user bytes, so a repair-required Setup claim does not keep a checkout (R-94d).
+      } else if (claimsExit.value !== null) {
+        const match = claimsExit.value;
+        if (match.opId !== null) {
+          // Setup creates no slot and holds no user bytes, so repair-required Setup does not keep (R-94d).
           claimsState =
-            claimsExit.value.kind === "setup"
-              ? "none"
-              : claimsExit.value.kind !== null
-                ? "repair-required"
+            match.status === "pending"
+              ? "pending"
+              : match.status === "repair-required"
+                ? match.kind === "setup"
+                  ? "none"
+                  : match.kind !== null
+                    ? "repair-required"
+                    : "unobservable"
                 : "unobservable";
-        } else {
-          claimsState = "unobservable";
+        }
+        if (claimsState === "none" && boundary !== null) {
+          const activeCopyClaims = match.activeCopyClaims ?? [];
+          if (match.activeCopyClaimsTruncated === true) {
+            claimsState = "unobservable";
+            unobservableClaimPath =
+              match.overflowClaimPath ??
+              activeCopyClaims[activeCopyClaims.length - 1]?.boundaryPath ??
+              null;
+          } else if (activeCopyClaims.length > 0) {
+            const candidateKey = `${boundary.identity.dev}:${boundary.identity.ino}`;
+            let matchedRepair = false;
+            for (const copyClaim of activeCopyClaims) {
+              const ancestors =
+                copyClaim.boundaryPath === null
+                  ? null
+                  : yield* resolveClaimAncestors(copyClaim.boundaryPath, claimAncestorCache);
+              if (ancestors === null) {
+                unobservableClaimPath ??= copyClaim.boundaryPath ?? copyClaim.opId;
+                continue;
+              }
+              if (ancestors.has(candidateKey)) {
+                if (copyClaim.status === "pending") {
+                  claimsState = "pending";
+                  break;
+                }
+                matchedRepair = true;
+              }
+            }
+            if (claimsState === "none") {
+              claimsState = matchedRepair
+                ? "repair-required"
+                : unobservableClaimPath !== null
+                  ? "unobservable"
+                  : "none";
+            }
+          }
         }
       }
 
       if (claimsState !== "none") {
-        return decideSkillsMaintenanceKeep({
+        const claimDetail = claimsState === "unobservable" ? unobservableClaimPath : null;
+        if (claimDetail !== null) {
+          yield* Effect.logWarning(
+            "storage cleanup kept checkout because Skills claim boundary could not be verified",
+            { checkoutPath, claimPath: claimDetail },
+          );
+        }
+        const decision = decideSkillsMaintenanceKeep({
           permit: "obtained",
           checkout: checkoutState,
           claims: claimsState,
           slots: "not-checked",
         });
+        return decision.kind === "keep" && claimDetail !== null
+          ? { ...decision, detail: claimDetail }
+          : decision;
       }
 
-      const slotsState: SkillsMaintenanceSlotState =
-        boundary === null ? "not-checked" : yield* observeMaintenanceSlots(boundary);
+      let slotsState: SkillsMaintenanceSlotState = "not-checked";
+      if (boundary !== null) {
+        const obs = yield* observeBoundarySlots({
+          boundary,
+          fs,
+          path,
+          hostPlatform,
+          hostArchitecture,
+          worker: skillWorker,
+        });
+        slotsState =
+          obs.kind === "unobservable" ? "unobservable" : obs.slots.length > 0 ? "present" : "none";
+      }
 
       return decideSkillsMaintenanceKeep({
         permit: "obtained",
@@ -1306,6 +1374,7 @@ const make = Effect.gen(function* () {
     let waiting = false;
     const kept: string[] = [];
     const roots: Array<string> = [];
+    const claimAncestorCache = new Map<string, ResolvedClaimAncestors>();
     // A git worktree's dev home is seeded from real data, so its threads and any
     // copied settings can point at the developer's real worktrees.
     const isWorktreeDevHome =
@@ -1381,10 +1450,11 @@ const make = Effect.gen(function* () {
         const skillsDecision = yield* evaluateSkillsKeepForCheckout({
           checkoutPath,
           projectId,
+          claimAncestorCache,
         });
         if (skillsDecision.kind === "keep") {
           return {
-            keep: SKILLS_MAINTENANCE_KEEP_MESSAGES[skillsDecision.reason],
+            keep: formatSkillsKeepMessage(skillsDecision),
             force: false,
             bytes: null,
           };
@@ -1800,6 +1870,7 @@ const make = Effect.gen(function* () {
                     const decision = yield* evaluateSkillsKeepForCheckout({
                       checkoutPath: targetPath,
                       projectId: thread.projectId,
+                      claimAncestorCache,
                     });
                     if (decision.kind === "keep") {
                       return {
@@ -1807,7 +1878,7 @@ const make = Effect.gen(function* () {
                         kept: [
                           {
                             path: targetPath,
-                            reason: SKILLS_MAINTENANCE_KEEP_MESSAGES[decision.reason],
+                            reason: formatSkillsKeepMessage(decision),
                           },
                         ],
                       };
@@ -1999,9 +2070,10 @@ const make = Effect.gen(function* () {
                 const skillsDecision = yield* evaluateSkillsKeepForCheckout({
                   checkoutPath: worktreePath,
                   projectId: thread.projectId,
+                  claimAncestorCache,
                 });
                 if (skillsDecision.kind === "keep") {
-                  return keep(SKILLS_MAINTENANCE_KEEP_MESSAGES[skillsDecision.reason]);
+                  return keep(formatSkillsKeepMessage(skillsDecision));
                 }
                 const pathReason = yield* worktreePathReason(worktreePath);
                 if (pathReason !== null) return keep(pathReason);
