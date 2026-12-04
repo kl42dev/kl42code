@@ -18,7 +18,7 @@ import type {
   SkillOperationObserver,
   SkillOperationWorkerProof,
 } from "./SkillOperationObservation.ts";
-import type { SkillTreeIdentity } from "./skillTreeObservation.ts";
+import { sameIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
 
 export const SKILL_SETUP_CLAUDE_ALIAS_TARGET = "../.agents/skills" as const;
 export const CLAUDE_TARGET_DIGEST = sha256Digest(SKILL_SETUP_CLAUDE_ALIAS_TARGET);
@@ -168,14 +168,14 @@ export function sameSerializedIdentity(
   if (left === null || right === null) {
     return left === right;
   }
-  return left.dev === right.dev && left.ino === right.ino;
+  return sameIdentity(left, right);
 }
 
 export function matchesSerializedIdentity(
   actual: SkillTreeIdentity,
   expected: SerializedIdentity,
 ): boolean {
-  return actual.dev.toString() === expected.dev && actual.ino.toString() === expected.ino;
+  return sameIdentity(serializeIdentity(actual), expected);
 }
 
 export function toWorkerSetupProof(proved: Target.ProvedSetupTarget): Target.ProvedSetupParents {

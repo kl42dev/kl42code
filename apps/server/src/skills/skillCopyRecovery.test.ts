@@ -717,9 +717,14 @@ describe("skillCopyRecovery", () => {
         assert.isTrue(Option.isSome(decodeCopyPersistedPlan(removePlan)));
 
         const stepImages = copyPersistedStepImages(removePlan);
+        // Persisted v1 markers from the device/inode-only plan.
+        assert.deepStrictEqual(stepImages[1], {
+          preimage: "e9045df8be3ac5d1bb3b828ab32c0520e434cc6971b4f6c58fc4359bba13b81e",
+          postimage: "0f9bdb3d70ed059fa3d096f713c445a9ebb74726e58b7a5cbf2671b141b1f133",
+        });
         const beforeSummary: SkillTreeSummary = {
           kind: "tree-summary",
-          identity: { dev: 1n, ino: 77n },
+          identity: { dev: 1n, ino: 77n, birthtimeNs: 123n },
           digest: beforeTreeDigest,
           descriptorDigest: beforeDescDigest,
           rawFingerprint: beforeRawFingerprint,
@@ -864,6 +869,23 @@ describe("skillCopyRecovery", () => {
           allowExpectedLiveSlots: true,
         });
         assert.strictEqual(obs2Live.kind, "proved");
+        const mixedOp = makeRemoveOp([
+          { state: "done", receipt: excludeReceipt },
+          {
+            state: "done",
+            receipt: {
+              ...beforeReceipt,
+              identity: { ...beforeReceipt.identity, birthtimeNs: "124" },
+            },
+          },
+          { state: "pending", receipt: null },
+        ]);
+        assert.deepStrictEqual(
+          yield* observeOperationOutcome(worker, mixedOp, observer, undefined, {
+            allowExpectedLiveSlots: true,
+          }),
+          { kind: "inconclusive" },
+        );
         assert.isFalse(observer.isSafePartialPrefix?.(op2, 2, removePlan));
         assert.deepStrictEqual(yield* observeOperationOutcome(worker, op2, observer), {
           kind: "inconclusive",

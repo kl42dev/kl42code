@@ -548,6 +548,22 @@ describe("SkillMutationWorker", () => {
           });
           assert.deepStrictEqual(slotsAfterQuarantine, [{ kind: "quarantine", operationId: OP_3 }]);
 
+          const quarantinePath = fxWorker.path.join(fxWorker.root, `.t3-skill-quarantine-${OP_3}`);
+          const { birthtimeNs } = NodeFS.lstatSync(quarantinePath, { bigint: true });
+          if (birthtimeNs !== 0n || quarantined.identity.birthtimeNs !== undefined) {
+            assert.strictEqual(quarantined.identity.birthtimeNs, birthtimeNs);
+            const wrongBirth = yield* Effect.flip(
+              worker.restore(fxWorker.proof("second-copy"), ABSENT, OP_3, {
+                identity: {
+                  ...quarantined.identity,
+                  birthtimeNs: birthtimeNs + 1n,
+                },
+                digest: quarantined.digest,
+              }),
+            );
+            assert.strictEqual(wrongBirth.reason, "conflict");
+          }
+
           const restored = yield* worker.restore(fxWorker.proof("second-copy"), ABSENT, OP_3, {
             identity: quarantined.identity,
             digest: quarantined.digest,
@@ -2670,7 +2686,8 @@ describe("SkillMutationWorker", () => {
             const ok = yield* worker.verifyArchive({
               directory: archiveDirLoc,
               fileName: "valid.bin",
-              sha256: encoded.archive.sha256,
+              // Digest issued by the pre-birth-time v1 encoder for this fixture.
+              sha256: "sha256:27835c8707e0108311213878f90dc2f3b4ce0861fb1bea8df56e805af1d516bb",
               byteLength: encoded.archive.byteLength,
             });
             assert.deepStrictEqual(ok, {

@@ -51,6 +51,7 @@ import {
   makeReadSkillGitHead,
   makeReadSkillGitIndex,
 } from "./skillGitIndex.ts";
+import { sameIdentity } from "./skillIdentity.ts";
 import { skillLeafKey } from "./skillOperationClaims.ts";
 
 export class SkillMutationTargetError extends Schema.TaggedError<
@@ -342,7 +343,6 @@ const digest = (value: unknown) =>
       ),
     )
     .digest("hex");
-const sameIdentity = (a: Identity, b: StatIdentity) => a.dev === b.dev && a.ino === b.ino;
 
 const sameTarget: SkillMutationTarget["Service"]["sameTarget"] = (preview, current) => {
   const proved = "_tag" in current ? (Result.isSuccess(current) ? current.success : null) : current;

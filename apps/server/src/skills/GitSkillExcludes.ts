@@ -42,7 +42,8 @@ import {
   type SkillTreeNative,
   type SkillTreeStat,
 } from "./skillTreeNative.ts";
-import { holdDescriptor, sameIdentity, sameStat } from "./skillTreeObservation.ts";
+import { sameIdentity } from "./skillIdentity.ts";
+import { holdDescriptor, sameStat } from "./skillTreeObservation.ts";
 
 /** @public Consumed by S2-C when the operation handlers land. */
 export class GitSkillExcludeInvalidRuleError extends Schema.TaggedError<
