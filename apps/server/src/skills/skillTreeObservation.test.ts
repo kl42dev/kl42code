@@ -39,6 +39,7 @@ it.each([
   ["both birth times unknown", legacyIdentity, { ...legacyIdentity }, true],
   ["different devices", knownIdentity, { ...knownIdentity, dev: 3n }, false],
   ["different inodes", legacyIdentity, { ...legacyIdentity, ino: 4n }, false],
+  ["both inodes missing", { dev: 1n, ino: undefined }, { dev: 1n, ino: undefined }, false],
 ] as const)("compares identities with %s", (_label, recorded, observed, matches) => {
   expect(sameIdentity(recorded, observed)).toBe(matches);
 });

@@ -35,6 +35,7 @@ export function sameIdentity<T extends bigint | string>(
 ): boolean {
   return (
     left.dev === right.dev &&
+    left.ino !== undefined &&
     left.ino === right.ino &&
     (left.birthtimeNs === undefined ||
       right.birthtimeNs === undefined ||
