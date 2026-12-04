@@ -1477,10 +1477,17 @@ const make = Effect.gen(function* () {
           claimsState = "unobservable";
         } else if (claimsExit.value === null) {
           claimsState = "none";
-        } else if (claimsExit.value.status === "repair-required") {
-          claimsState = "repair-required";
         } else if (claimsExit.value.status === "pending") {
           claimsState = "pending";
+        } else if (claimsExit.value.status === "repair-required") {
+          // Setup creates only empty directories and one fixed alias, creates no slot, and holds
+          // no user bytes, so a repair-required Setup claim does not keep a checkout (R-94d).
+          claimsState =
+            claimsExit.value.kind === "setup"
+              ? "none"
+              : claimsExit.value.kind !== null
+                ? "repair-required"
+                : "unobservable";
         } else {
           claimsState = "unobservable";
         }

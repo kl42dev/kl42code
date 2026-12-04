@@ -82,6 +82,7 @@ import { SkillPlacements } from "./skills/SkillPlacements.ts";
 import { isSupportedWorkerHost } from "./skills/skillMutationWorkerMain.ts";
 import { buildMaintenanceRootKeys } from "./skills/skillOperationClaims.ts";
 import { makeCombinedCopyStartupObserver } from "./skills/skillOperationRepair.ts";
+import * as SkillSetup from "./skills/skillSetup.ts";
 import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ServerActivation } from "./serverActivation.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
@@ -7048,6 +7049,285 @@ await runSkillMutationWorker({
               }),
             ),
           );
+        }
+      }).pipe(Effect.provide(skillsTestBaseLayer)),
+  );
+
+  it.live(
+    "does not keep a checkout for a repair-required Setup claim while still keeping pending Setup and Copy claims (R-94d)",
+    () =>
+      Effect.gen(function* () {
+        const hostPlatform = yield* HostProcess.Platform;
+        const hostArch = yield* HostProcess.Architecture;
+
+        // 1. Review's exact real SkillSetup sequence on a non-Git task folder: worker lost after
+        //    createSetupParent -> repair-required Setup -> delete project registration -> move
+        //    empty .agents aside -> cleanup removes the checkout instead of keeping forever.
+        if (isSupportedWorkerHost(hostPlatform, hostArch)) {
+          const fx = yield* createSkillsMaintenanceFixture();
+          const threadId = ThreadId.make("thread-r94d-setup-task");
+          const plain = fx.path.join(fx.root, "r94d-plain-project");
+          yield* fx.fs.makeDirectory(plain);
+          yield* fx.fs.writeFileString(
+            fx.path.join(plain, "t3.json"),
+            JSON.stringify({
+              worktreeLayout: { create: 'mkdir -p "$T3_WORKTREE_PROJECT_PATH"' },
+            }),
+          );
+          const tfCtx = yield* Layer.build(
+            layerTaskFoldersWithGit({
+              workspaceRoot: plain,
+              trackedFolders: [],
+              thread: null,
+            }).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  ServerConfig.layerTest(fx.repo, fx.path.join(fx.root, "t3")),
+                  NodeCrypto.layer,
+                ).pipe(Layer.provideMerge(NodeServices.layer)),
+              ),
+            ),
+          );
+          const tfSvc = Context.get(tfCtx, TaskFolders.TaskFolders);
+          const plan = yield* tfSvc.plan({ projectId: SKILLS_PROJECT_ID });
+          const { taskFolder } = yield* tfSvc.create({
+            plan: plan!,
+            branch: "r94d-setup-task",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+          });
+          const wtPath = taskFolder.projectPath;
+          expect(taskFolder.projectIsWorktree).toBe(false);
+          fx.setThreads([
+            shell({
+              id: threadId,
+              projectId: SKILLS_PROJECT_ID,
+              branch: "r94d-setup-task",
+              worktreePath: wtPath,
+              settledAt: DateTime.makeUnsafe(Date.parse(SKILLS_AT)),
+            }),
+          ]);
+          fx.setTaskFolders({ find: tfSvc.find, remove: tfSvc.remove });
+          const temporaryId = ProjectId.make("project-r94d-temp-setup");
+          const projectTemplate = fx.projects.get(SKILLS_PROJECT_ID)!;
+          fx.projects.set(temporaryId, {
+            ...projectTemplate,
+            projectId: temporaryId,
+            workspaceRoot: wtPath,
+          });
+          fx.setPolicy("tracked-changes");
+
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            const setup = yield* SkillSetup.SkillSetup;
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              INSERT INTO projection_projects (
+                project_id, title, workspace_root, scripts_json, created_at, updated_at
+              ) VALUES (
+                ${temporaryId}, 'R-94d Setup Project', ${wtPath}, '[]', ${SKILLS_AT}, ${SKILLS_AT}
+              )
+            `;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            const authority = { session: SKILLS_SESSION, environmentId: SKILLS_ENV_ID };
+            const preview = yield* setup.previewSetup({
+              ...authority,
+              destination: { kind: "registered", projectId: temporaryId },
+              includeClaudeAlias: false,
+            });
+            expect(preview.status).toBe("ready");
+            if (preview.status !== "ready") return;
+            const setupResult = yield* setup.applySetup({
+              ...authority,
+              requestId: SkillOperationRequestId.make("req-r94d-setup"),
+              reviewId: preview.reviewId,
+            });
+            expect(setupResult.operation.status).toBe("repair-required");
+
+            fx.projects.set(temporaryId, {
+              ...projectTemplate,
+              projectId: temporaryId,
+              workspaceRoot: wtPath,
+              deletedAt: SKILLS_AT,
+            });
+            yield* sql`UPDATE projection_projects SET deleted_at = ${SKILLS_AT} WHERE project_id = ${temporaryId}`;
+            NodeFS.renameSync(
+              fx.path.join(wtPath, ".agents"),
+              fx.path.join(fx.root, "saved-agents"),
+            );
+
+            // Repair-required Setup claim does NOT keep the checkout.
+            const report = yield* cleanup.runNow;
+            expect(report.counts.removed).toBe(1);
+            expect(report.entries.find((e) => e.path === wtPath)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(NodeFS.existsSync(wtPath)).toBe(false);
+          }).pipe(
+            Effect.provide(
+              SkillSetup.layer.pipe(
+                Layer.provideMerge(
+                  fx.buildRuntimeLayer({
+                    wrapWorker: (base) => ({
+                      ...base,
+                      createSetupParent: (proof, expected) =>
+                        base
+                          .createSetupParent(proof, expected)
+                          .pipe(
+                            Effect.andThen(
+                              Effect.fail(
+                                new SkillWorker.SkillMutationWorkerError({ reason: "worker-lost" }),
+                              ),
+                            ),
+                          ),
+                    }),
+                  }),
+                ),
+              ),
+            ),
+          );
+        }
+
+        // 2. Single worktree: pending Setup STILL keeps; once it becomes repair-required (without
+        //    any Copy claim or slot) cleanup removes; but a nested Copy repair-required claim
+        //    alongside a Setup repair-required claim STILL keeps!
+        {
+          const fx = yield* createSkillsMaintenanceFixture();
+          fx.setPolicy("tracked-changes");
+          const { wtPath: wtSetupOnly, threadShell: shellOnly } = yield* fx.addWorktree(
+            "r94d-setup-only",
+            ThreadId.make("thread-r94d-setup-only"),
+          );
+          const { wtPath: wtSetupPlusCopy, threadShell: shellPlusCopy } = yield* fx.addWorktree(
+            "r94d-setup-plus-copy",
+            ThreadId.make("thread-r94d-setup-plus-copy"),
+          );
+          fx.setThreads([shellOnly, shellPlusCopy]);
+
+          yield* Effect.gen(function* () {
+            const startup = yield* SkillStartup.SkillOperationStartup;
+            const journal = yield* SkillJournal.SkillOperationJournal;
+            const cleanup = yield* StorageCleanup.StorageCleanup;
+            expect((yield* startup.classifyOnStart()).readiness).toBe("ready");
+
+            const statOnly = NodeFS.lstatSync(wtSetupOnly, { bigint: true });
+            const keysOnly = buildMaintenanceRootKeys({
+              projectId: SKILLS_PROJECT_ID,
+              canonicalCheckoutPath: NodeFS.realpathSync(wtSetupOnly),
+              boundaryIdentity: { dev: statOnly.dev, ino: statOnly.ino },
+            });
+            const pendingSetup = yield* journal.reserve(
+              {
+                issuerSessionId: SKILLS_SESSION.sessionId,
+                requestId: SkillOperationRequestId.make("req-r94d-pending-setup"),
+                targetIdentity: SkillOperationTargetIdentity.make("skill:v1:r94d-pending-setup"),
+                kind: "setup",
+                preconditionDigest: "d".repeat(64),
+                plan: { setupVersion: 1 },
+                steps: [{ preimage: "before", postimage: "after", undo: null }],
+              },
+              {
+                projectId: SKILLS_PROJECT_ID,
+                claims: [
+                  {
+                    logicalRootKey: keysOnly.logicalRootKeys[0]!,
+                    physicalRootKey: keysOnly.physicalRootKeys[0]!,
+                    leafKey: null,
+                  },
+                ],
+                checkLive: Effect.succeed(true),
+              },
+            );
+
+            const statPlus = NodeFS.lstatSync(wtSetupPlusCopy, { bigint: true });
+            const canonicalPlus = NodeFS.realpathSync(wtSetupPlusCopy);
+            const keysPlus = buildMaintenanceRootKeys({
+              projectId: SKILLS_PROJECT_ID,
+              canonicalCheckoutPath: canonicalPlus,
+              boundaryIdentity: { dev: statPlus.dev, ino: statPlus.ino },
+            });
+            const setupRepair = yield* journal.reserve(
+              {
+                issuerSessionId: SKILLS_SESSION.sessionId,
+                requestId: SkillOperationRequestId.make("req-r94d-setup-repair-coexist"),
+                targetIdentity: SkillOperationTargetIdentity.make("skill:v1:r94d-setup-coexist"),
+                kind: "setup",
+                preconditionDigest: "e".repeat(64),
+                plan: { setupVersion: 1 },
+                steps: [{ preimage: "before", postimage: "after", undo: null }],
+              },
+              {
+                projectId: SKILLS_PROJECT_ID,
+                claims: [
+                  {
+                    logicalRootKey: keysPlus.logicalRootKeys[1]!,
+                    physicalRootKey: keysPlus.physicalRootKeys[1]!,
+                    leafKey: null,
+                  },
+                ],
+                checkLive: Effect.succeed(true),
+              },
+            );
+            yield* journal.finish(setupRepair.operation.opId, "repair-required");
+
+            const copyRepair = yield* journal.reserve(
+              {
+                issuerSessionId: SKILLS_SESSION.sessionId,
+                requestId: SkillOperationRequestId.make("req-r94d-copy-repair-coexist"),
+                targetIdentity: SkillOperationTargetIdentity.make("skill:v1:r94d-copy-coexist"),
+                kind: "remove-copy",
+                preconditionDigest: "f".repeat(64),
+                plan: {
+                  executorVersion: 1,
+                  plan: {
+                    copyVersion: 1,
+                    witness: { boundaryPath: fx.path.join(canonicalPlus, "nested") },
+                  },
+                },
+                steps: [{ preimage: "before", postimage: "after", undo: null }],
+              },
+              {
+                projectId: ProjectId.make("project-r94d-nested-copy"),
+                claims: [
+                  {
+                    logicalRootKey: "logical:v1:neutral:registered:r94d-nested-copy",
+                    physicalRootKey: "physical:v1:neutral:dev:909:ino:910",
+                    leafKey: "leaf-copy",
+                  },
+                ],
+                checkLive: Effect.succeed(true),
+              },
+            );
+            yield* journal.finish(copyRepair.operation.opId, "repair-required");
+
+            // Pass 1: pending Setup keeps wtSetupOnly; Copy repair keeps wtSetupPlusCopy despite Setup repair.
+            const pass1 = yield* cleanup.runNow;
+            expect(pass1.counts.removed).toBe(0);
+            expect(pass1.entries.find((e) => e.path === wtSetupOnly)).toMatchObject({
+              outcome: "kept",
+              reason: "A Skills operation is active in this checkout",
+            });
+            expect(pass1.entries.find((e) => e.path === wtSetupPlusCopy)).toMatchObject({
+              outcome: "kept",
+              reason: "A Skills operation requires repair in this checkout",
+            });
+
+            // Pass 2: once pendingSetup becomes repair-required, wtSetupOnly is removed while
+            // wtSetupPlusCopy stays kept for its Copy repair claim.
+            yield* journal.finish(pendingSetup.operation.opId, "repair-required");
+            const pass2 = yield* cleanup.runNow;
+            expect(pass2.counts.removed).toBe(1);
+            expect(pass2.entries.find((e) => e.path === wtSetupOnly)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(NodeFS.existsSync(wtSetupOnly)).toBe(false);
+            expect(pass2.entries.find((e) => e.path === wtSetupPlusCopy)).toMatchObject({
+              outcome: "kept",
+              reason: "A Skills operation requires repair in this checkout",
+            });
+          }).pipe(Effect.provide(fx.buildRuntimeLayer()));
         }
       }).pipe(Effect.provide(skillsTestBaseLayer)),
   );

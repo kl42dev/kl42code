@@ -261,6 +261,7 @@ export type SkillOperationClaim = {
 /** @public Consumed by automated maintenance gating (S2-C4 part 4). */
 export type ActiveRootClaimMatch = {
   readonly opId: SkillOperationId;
+  readonly kind: SkillOperationKind | null;
   readonly status: SkillOperationStatus | null;
   readonly repairsOpId: SkillOperationId | null;
 };
@@ -2652,10 +2653,15 @@ const make = Effect.gen(function* () {
           ? sql`SELECT DISTINCT op_id FROM (${branches[0]!})`
           : branches.reduce((acc, next) => sql`${acc} UNION ${next}`);
       const query = sql<ActiveRootClaimMatch>`
-        SELECT c.op_id AS opId, op.status AS status, op.repairs_op_id AS repairsOpId
+        SELECT c.op_id AS opId, op.operation_kind AS kind, op.status AS status, op.repairs_op_id AS repairsOpId
         FROM (${candidateIds}) c
         LEFT JOIN skill_operations op ON op.op_id = c.op_id
-        ORDER BY CASE WHEN op.status = 'pending' THEN 0 WHEN op.status = 'repair-required' THEN 1 ELSE 2 END, c.op_id
+        ORDER BY CASE
+          WHEN op.status = 'pending' THEN 0
+          WHEN op.status = 'repair-required' AND op.operation_kind <> 'setup' THEN 1
+          WHEN op.status = 'repair-required' AND op.operation_kind = 'setup' THEN 3
+          ELSE 2
+        END, c.op_id
         LIMIT 1
       `;
       const [row] = yield* NodeSqlite.readOnly(query);

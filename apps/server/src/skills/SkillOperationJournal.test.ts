@@ -5190,21 +5190,36 @@ it.effect(
               logicalRootKeys: [logicalNeutral, logicalClaude],
               physicalRootKeys: [physicalNeutral, physicalClaude],
             }),
-            { opId: pendingOp.operation.opId, status: "pending", repairsOpId: null },
+            {
+              opId: pendingOp.operation.opId,
+              kind: "update",
+              status: "pending",
+              repairsOpId: null,
+            },
           );
           assert.deepStrictEqual(
             yield* journal.findActiveClaimForRoots({
               logicalRootKeys: [logicalNeutral],
               physicalRootKeys: [remountedPhysicalNeutral],
             }),
-            { opId: pendingOp.operation.opId, status: "pending", repairsOpId: null },
+            {
+              opId: pendingOp.operation.opId,
+              kind: "update",
+              status: "pending",
+              repairsOpId: null,
+            },
           );
           assert.deepStrictEqual(
             yield* journal.findActiveClaimForRoots({
               logicalRootKeys: [logicalNeutral],
               physicalRootKeys: [],
             }),
-            { opId: pendingOp.operation.opId, status: "pending", repairsOpId: null },
+            {
+              opId: pendingOp.operation.opId,
+              kind: "update",
+              status: "pending",
+              repairsOpId: null,
+            },
           );
 
           // 4. Transition to repair-required keeps the claim and reports status = repair-required.
@@ -5214,7 +5229,12 @@ it.effect(
               logicalRootKeys: [logicalNeutral],
               physicalRootKeys: [physicalNeutral],
             }),
-            { opId: pendingOp.operation.opId, status: "repair-required", repairsOpId: null },
+            {
+              opId: pendingOp.operation.opId,
+              kind: "update",
+              status: "repair-required",
+              repairsOpId: null,
+            },
           );
 
           // 5. Pending repair child takes precedence over repair-required parent and reports repairsOpId.
@@ -5232,6 +5252,7 @@ it.effect(
             }),
             {
               opId: repairChild.operation.opId,
+              kind: "update",
               status: "pending",
               repairsOpId: pendingOp.operation.opId,
             },
@@ -5245,6 +5266,7 @@ it.effect(
             }),
             {
               opId: repairChild.operation.opId,
+              kind: "update",
               status: "pending",
               repairsOpId: pendingOp.operation.opId,
             },
@@ -5276,7 +5298,7 @@ it.effect(
               logicalRootKeys: [logicalNeutral, logicalClaude],
               physicalRootKeys: [physicalNeutral, physicalClaude],
             }),
-            { opId: setupOp.operation.opId, status: "pending", repairsOpId: null },
+            { opId: setupOp.operation.opId, kind: "setup", status: "pending", repairsOpId: null },
           );
           yield* journal.markStepDone(setupOp.operation.opId, 0);
           yield* journal.finish(setupOp.operation.opId, "applied");
@@ -5390,7 +5412,12 @@ it.effect(
               physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
               canonicalCheckoutPath: outerPath,
             }),
-            { opId: nestedOp.operation.opId, status: "repair-required", repairsOpId: null },
+            {
+              opId: nestedOp.operation.opId,
+              kind: "remove-copy",
+              status: "repair-required",
+              repairsOpId: null,
+            },
           );
 
           // Exact-root match by canonicalCheckoutPath works even when logical/physical keys are empty.
@@ -5400,7 +5427,12 @@ it.effect(
               physicalRootKeys: [],
               canonicalCheckoutPath: nestedPath,
             }),
-            { opId: nestedOp.operation.opId, status: "repair-required", repairsOpId: null },
+            {
+              opId: nestedOp.operation.opId,
+              kind: "remove-copy",
+              status: "repair-required",
+              repairsOpId: null,
+            },
           );
 
           // Invalid canonicalCheckoutPath is rejected.
@@ -5473,7 +5505,140 @@ it.effect(
               physicalRootKeys: ["physical:v1:neutral:dev:1:ino:2"],
               canonicalCheckoutPath: outerPath,
             }),
-            { opId: nestedSetup.operation.opId, status: "pending", repairsOpId: null },
+            {
+              opId: nestedSetup.operation.opId,
+              kind: "setup",
+              status: "pending",
+              repairsOpId: null,
+            },
+          );
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "findActiveClaimForRoots returns operation kind and ranks pending and Copy repair-required claims above Setup repair-required (R-94d)",
+  () =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const outerProjectId = ProjectId.make("project-r94d-outer");
+          const nestedProjectId = ProjectId.make("project-r94d-nested");
+          const outerPath = "/maint/r94d-outer";
+          const nestedPath = "/maint/r94d-outer/nested";
+          const noUndoStep = [{ preimage: "before:0", postimage: "after:0", undo: null }];
+
+          const logicalOuterNeutral = `logical:v1:neutral:worktree:${outerProjectId}:outer`;
+          const physicalOuterNeutral = "physical:v1:neutral:dev:701:ino:801";
+          const logicalOuterClaude = `logical:v1:claude:worktree:${outerProjectId}:outer`;
+          const physicalOuterClaude = "physical:v1:claude:dev:701:ino:801";
+
+          // 1. Setup claim reports kind = "setup" for both pending and repair-required.
+          const setupOp = yield* journal.reserve(
+            {
+              ...input("r94d-setup", "/maint/r94d-outer/setup"),
+              kind: "setup",
+              steps: noUndoStep,
+            },
+            admissionOf([claim(logicalOuterClaude, physicalOuterClaude, null)], {
+              projectId: outerProjectId,
+            }),
+          );
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalOuterNeutral, logicalOuterClaude],
+              physicalRootKeys: [physicalOuterNeutral, physicalOuterClaude],
+              canonicalCheckoutPath: outerPath,
+            }),
+            {
+              opId: setupOp.operation.opId,
+              kind: "setup",
+              status: "pending",
+              repairsOpId: null,
+            },
+          );
+          yield* journal.finish(setupOp.operation.opId, "repair-required");
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalOuterNeutral, logicalOuterClaude],
+              physicalRootKeys: [physicalOuterNeutral, physicalOuterClaude],
+              canonicalCheckoutPath: outerPath,
+            }),
+            {
+              opId: setupOp.operation.opId,
+              kind: "setup",
+              status: "repair-required",
+              repairsOpId: null,
+            },
+          );
+
+          // 2. A Copy repair-required claim strictly outranks Setup repair-required on the same candidate tree.
+          const copyOp = yield* journal.reserve(
+            {
+              ...input("r94d-copy", "/maint/r94d-outer/nested/leaf"),
+              kind: "remove-copy",
+              plan: {
+                executorVersion: 1,
+                plan: {
+                  copyVersion: 1,
+                  mode: "remove-copy",
+                  witness: { boundaryPath: nestedPath },
+                },
+              },
+              steps: noUndoStep,
+            },
+            admissionOf(
+              [
+                claim(
+                  "logical:v1:neutral:registered:r94d-nested",
+                  "physical:v1:neutral:dev:702:ino:802",
+                  "leaf",
+                ),
+              ],
+              { projectId: nestedProjectId },
+            ),
+          );
+          yield* journal.finish(copyOp.operation.opId, "repair-required");
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalOuterNeutral, logicalOuterClaude],
+              physicalRootKeys: [physicalOuterNeutral, physicalOuterClaude],
+              canonicalCheckoutPath: outerPath,
+            }),
+            {
+              opId: copyOp.operation.opId,
+              kind: "remove-copy",
+              status: "repair-required",
+              repairsOpId: null,
+            },
+          );
+
+          // 3. A pending Setup claim on a sibling root strictly outranks Copy repair-required.
+          const pendingSetup = yield* journal.reserve(
+            {
+              ...input("r94d-pending-setup", "/maint/r94d-outer/pending-setup"),
+              kind: "setup",
+              steps: noUndoStep,
+            },
+            admissionOf([claim(logicalOuterNeutral, physicalOuterNeutral, null)], {
+              projectId: outerProjectId,
+            }),
+          );
+          assert.deepStrictEqual(
+            yield* journal.findActiveClaimForRoots({
+              logicalRootKeys: [logicalOuterNeutral, logicalOuterClaude],
+              physicalRootKeys: [physicalOuterNeutral, physicalOuterClaude],
+              canonicalCheckoutPath: outerPath,
+            }),
+            {
+              opId: pendingSetup.operation.opId,
+              kind: "setup",
+              status: "pending",
+              repairsOpId: null,
+            },
           );
         }),
       );
