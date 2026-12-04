@@ -3373,6 +3373,7 @@ describe("storage cleanup reports and local file policies", () => {
         yield* TestClock.setTime(NOW_MS);
         const fs = yield* FileSystem.FileSystem;
         const walking = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
         let slowPath: string | undefined;
         // Stands in for a flat Bun or npm node_modules with hundreds of thousands of files.
         const fixture = yield* cleanupFixture().pipe(
@@ -3382,7 +3383,7 @@ describe("storage cleanup reports and local file policies", () => {
               Effect.gen(function* () {
                 if (target === slowPath) {
                   yield* Deferred.succeed(walking, undefined);
-                  yield* Effect.sleep("31 seconds");
+                  yield* Deferred.await(release);
                 }
                 return yield* fs.lstat(target);
               }),
@@ -3394,6 +3395,7 @@ describe("storage cleanup reports and local file policies", () => {
         const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
         yield* Deferred.await(walking);
         yield* TestClock.adjust("31 seconds");
+        yield* Deferred.succeed(release, undefined);
         expect((yield* Fiber.join(run)).entries[0]).toMatchObject({ outcome: "removed" });
         expect(yield* fs.exists(fixture.worktree)).toBe(false);
       }),
