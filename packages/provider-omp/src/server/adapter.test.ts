@@ -28,6 +28,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
@@ -93,6 +94,7 @@ const makeFakeOmp = Effect.gen(function* () {
   const emit = (record: OmpRpcRecord) =>
     Queue.offer(stdout, new TextEncoder().encode(`${encodeJsonLine(record)}\n`));
   const startup = yield* Deferred.make<void>();
+  const processExit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
   let slowStartup = false;
   let slowSessionStart = false;
   const startupResponses: OmpRpcRecord[] = [];
@@ -114,6 +116,7 @@ const makeFakeOmp = Effect.gen(function* () {
   let extraState: OmpRpcRecord = {};
   let settings: ReadonlyArray<OmpRpcRecord> = [];
   let subagents: ReadonlyArray<OmpRpcRecord> = [];
+  let cancelSubagentResult = false;
   let entries: unknown = { entries: [], leafId: null };
   let nextIdentity:
     | {
@@ -124,6 +127,7 @@ const makeFakeOmp = Effect.gen(function* () {
       }
     | undefined;
   let vetoCommand: string | undefined;
+  let dropNextCommand: string | undefined;
   let nextStats: "timeout" | "error" | undefined;
   let confirmationCommand: { command: string; id: string; showImmediately: boolean } | undefined;
   let waitingForConfirmation: string | undefined;
@@ -139,7 +143,7 @@ const makeFakeOmp = Effect.gen(function* () {
       }
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(FAKE_PID),
-        exitCode: Effect.never,
+        exitCode: Deferred.await(processExit),
         isRunning: Effect.succeed(true),
         kill: () => Effect.void,
         unref: Effect.succeed(Effect.void),
@@ -210,7 +214,7 @@ const makeFakeOmp = Effect.gen(function* () {
                   : record["type"] === "get_session_lease"
                     ? { held: sessionClaimed ? [nativeSessionId] : [], unknown: [] }
                     : record["type"] === "cancel_subagent"
-                      ? { cancelled: false }
+                      ? { cancelled: cancelSubagentResult }
                       : record["type"] === "resolve_plan_review"
                         ? { accepted: true }
                         : record["type"] === "get_pending_plan_review"
@@ -249,6 +253,10 @@ const makeFakeOmp = Effect.gen(function* () {
               const stats = record["type"] === "get_session_stats" ? nextStats : undefined;
               if (stats !== undefined) nextStats = undefined;
               if (stats === "timeout") continue;
+              if (dropNextCommand !== undefined && record["type"] === dropNextCommand) {
+                dropNextCommand = undefined;
+                continue;
+              }
               const success =
                 stats !== "error" && (record["type"] !== "set_ask_dialog" || askDialogSupported);
               const response = {
@@ -352,6 +360,9 @@ const makeFakeOmp = Effect.gen(function* () {
     setSubagents: (value: ReadonlyArray<OmpRpcRecord>) => {
       subagents = value;
     },
+    setCancelSubagentResult: (value: boolean) => {
+      cancelSubagentResult = value;
+    },
     restoreModelOnSwitch: (value: unknown) => {
       modelAfterSwitch = value;
       claimOnTitle = true;
@@ -385,7 +396,12 @@ const makeFakeOmp = Effect.gen(function* () {
     setTodoPhases: (phases: unknown) => {
       todoPhases = phases;
     },
+    dropNext: (command: string) => {
+      dropNextCommand = command;
+    },
     closeStdout: Queue.end(stdout),
+    publishExit: (code: number) =>
+      Deferred.succeed(processExit, ChildProcessSpawner.ExitCode(code)).pipe(Effect.asVoid),
   };
 });
 type FakeOmp = Effect.Success<typeof makeFakeOmp>;
@@ -3672,6 +3688,13 @@ describe("OmpAdapterV2", () => {
         modelSelection: modelSelection("default"),
         runtimePolicy,
       });
+      const otherThread = { ...providerThread, id: ProviderThreadId.make("other-provider-thread") };
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
       yield* startTurn(runtime, providerThread);
       yield* fake.takeRequest("prompt");
       yield* fake.emit({ type: "agent_start" });
@@ -3709,6 +3732,17 @@ describe("OmpAdapterV2", () => {
       }
       yield* fake.emit({ type: "session_settled" });
       yield* takeEvent((event) => event.type === "turn.terminal");
+      // The live child dies with the OMP process, so idle release and replacement checks must wait for it.
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      assert.isTrue(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(otherThread, { includeSubagents: true }),
+      );
+      assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(providerThread));
       yield* startTurn(runtime, providerThread, "default", [], "Next turn", undefined, 2);
       yield* fake.takeRequest("prompt");
       yield* fake.emit({
@@ -3728,6 +3762,12 @@ describe("OmpAdapterV2", () => {
         assert.equal(completedChild.subagent.parentNodeId, child.subagent.parentNodeId);
         assert.deepEqual(completedChild.subagent.startedAt, child.subagent.startedAt);
       }
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
       assert.isDefined(runtime.stopSubagent);
       if (runtime.stopSubagent !== undefined) {
         const failure = yield* runtime
@@ -3758,6 +3798,550 @@ describe("OmpAdapterV2", () => {
       yield* fake.emit({ type: "session_settled" });
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  const watchSessionEvents = Effect.fnUntraced(function* (
+    runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+  ) {
+    const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    const statuses: Array<{ status: string; lastError: string | null | undefined }> = [];
+    const drained = yield* runtime.events.pipe(
+      Stream.runForEach((event) =>
+        Effect.gen(function* () {
+          events.push(event);
+          if (event.type === "provider_session.updated")
+            statuses.push({
+              status: event.providerSession.status,
+              lastError: event.providerSession.lastError,
+            });
+          yield* Queue.offer(emitted, event);
+        }),
+      ),
+      Effect.exit,
+      Effect.forkScoped,
+    );
+    const takeEvent = (predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean) =>
+      Effect.gen(function* () {
+        while (true) {
+          const event = yield* Queue.take(emitted);
+          if (predicate(event)) return event;
+        }
+      });
+    const barrier = (fake: FakeOmp, key: string) =>
+      fake
+        .emit({
+          type: "extension_ui_request",
+          method: "setStatus",
+          statusKey: key,
+          statusText: key,
+        })
+        .pipe(
+          Effect.andThen(
+            takeEvent(
+              (event) =>
+                event.type === "provider_session.updated" &&
+                event.providerSession.extensionStatuses?.some((status) => status.key === key) ===
+                  true,
+            ),
+          ),
+        );
+    const outcome = Effect.map(Fiber.join(drained), (exit) => ({
+      stream: exit._tag,
+      status: runtime.providerSession.status,
+      lastError: runtime.providerSession.lastError,
+    }));
+    return { events, statuses, drained, takeEvent, barrier, outcome };
+  });
+
+  const childLifecycle = (id: string, status: "started" | "completed" | "failed" | "aborted") => ({
+    type: "subagent_lifecycle",
+    payload: { id, agent: "explore", description: "Inspect files", status, parentToolCallId: id },
+  });
+
+  const startSettledTurnWithLiveChild = Effect.fnUntraced(function* (
+    fake: FakeOmp,
+    runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+    takeEvent: (
+      predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean,
+    ) => Effect.Effect<ProviderAdapter.ProviderAdapterV2Event>,
+  ) {
+    const providerThread = yield* runtime.ensureThread({
+      threadId: THREAD_ID,
+      modelSelection: modelSelection("default"),
+      runtimePolicy,
+    });
+    yield* startTurn(runtime, providerThread);
+    yield* fake.takeRequest("prompt");
+    const turnUpdated = yield* takeEvent((event) => event.type === "provider_turn.updated");
+    if (turnUpdated.type !== "provider_turn.updated")
+      return yield* Effect.die("Expected provider_turn.updated");
+    yield* fake.emit({ type: "agent_start" });
+    yield* fake.emit({ type: "agent_end", isTerminal: false, messages: [] });
+    yield* fake.emit({ type: "prompt_result", status: "completed", sessionSettled: false });
+    yield* fake.emit(childLifecycle("native-child", "started"));
+    yield* takeEvent((event) => event.type === "subagent.updated");
+    yield* fake.emit({ type: "session_settled" });
+    yield* takeEvent((event) => event.type === "turn.terminal");
+    return { providerThread, providerTurnId: turnUpdated.providerTurn.id };
+  });
+
+  it.effect.each(["newer", "earlier"] as const)(
+    "keeps the %s run's child alive when a different same-thread interrupt is delivered",
+    (childOwner) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeOmp;
+        const adapter = yield* makeAdapter(fake);
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const { events, takeEvent, barrier, outcome } = yield* watchSessionEvents(runtime);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const runSettled = Effect.fnUntraced(function* (ordinal: number, childId?: string) {
+          yield* startTurn(runtime, providerThread, "default", [], "Turn", undefined, ordinal);
+          yield* fake.takeRequest("prompt");
+          const started = yield* takeEvent(
+            (event) =>
+              event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+          );
+          if (started.type !== "provider_turn.updated")
+            return yield* Effect.die("Missing running turn");
+          yield* fake.emit({ type: "agent_start" });
+          if (childId !== undefined) {
+            yield* fake.emit(childLifecycle(childId, "started"));
+            yield* takeEvent((event) => event.type === "subagent.updated");
+          }
+          yield* fake.emit({ type: "agent_end", isTerminal: false, messages: [] });
+          yield* fake.emit({ type: "prompt_result", status: "completed", sessionSettled: false });
+          yield* fake.emit({ type: "session_settled" });
+          yield* takeEvent((event) => event.type === "turn.terminal");
+          return started.providerTurn.id;
+        });
+        const firstTurn = yield* runSettled(
+          1,
+          childOwner === "earlier" ? "unrelated-child" : undefined,
+        );
+        const laterTurn = yield* runSettled(
+          2,
+          childOwner === "newer" ? "unrelated-child" : undefined,
+        );
+        assert.notEqual(firstTurn, laterTurn);
+        yield* runtime.interruptTurn({
+          providerThread,
+          providerTurnId: childOwner === "newer" ? firstTurn : laterTurn,
+          requestRuntimeRestart: true,
+        });
+        assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+        assert.isTrue(
+          yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+            includeSubagents: true,
+          }),
+        );
+        yield* fake.emit(childLifecycle("unrelated-child", "completed"));
+        const observed = yield* Effect.raceFirst(
+          barrier(fake, "unrelated-child-processed").pipe(Effect.as("processed" as const)),
+          outcome,
+        );
+        assert.deepEqual(observed, "processed");
+        assert.deepEqual(
+          events.flatMap((event) =>
+            event.type === "subagent.updated" ? [event.subagent.status] : [],
+          ),
+          ["running", "completed"],
+        );
+        assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+        assert.isFalse(
+          yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+            includeSubagents: true,
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "keeps an unwitnessed child stoppable and routes its terminal after a soft parent abort",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeOmp;
+        const adapter = yield* makeAdapter(fake);
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const { events, takeEvent, barrier } = yield* watchSessionEvents(runtime);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        yield* startTurn(runtime, providerThread);
+        yield* fake.takeRequest("prompt");
+        const turnUpdated = yield* takeEvent((event) => event.type === "provider_turn.updated");
+        if (turnUpdated.type !== "provider_turn.updated")
+          return assert.fail("expected provider_turn.updated");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit(childLifecycle("survivor", "started"));
+        yield* takeEvent((event) => event.type === "subagent.updated");
+        yield* runtime.interruptTurn({
+          providerThread,
+          providerTurnId: turnUpdated.providerTurn.id,
+        });
+        yield* fake.takeRequest("abort");
+        yield* fake.emit({ type: "agent_end", isTerminal: false, messages: [] });
+        yield* fake.emit({ type: "prompt_result", status: "aborted", sessionSettled: false });
+        yield* fake.emit({ type: "session_settled", aborted: true });
+        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+        assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "interrupted");
+        assert.equal(runtime.providerSession.status, "ready");
+        assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+        assert.isTrue(
+          yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+            includeSubagents: true,
+          }),
+        );
+        assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(providerThread));
+        const refused = yield* runtime.stopSubagent!({
+          providerThread,
+          nativeTaskId: "survivor",
+        }).pipe(Effect.flip);
+        yield* fake.emit(childLifecycle("survivor", "completed"));
+        yield* barrier(fake, "after-survivor");
+        assert.deepEqual(
+          {
+            childCancelRequests: fake.receivedRequests.filter(
+              (record) => record["type"] === "cancel_subagent",
+            ).length,
+            childStates: events.flatMap((event) =>
+              event.type === "subagent.updated" ? [event.subagent.status] : [],
+            ),
+            acceptedChildStopLookup: String(refused).includes("or no longer exists"),
+          },
+          {
+            childCancelRequests: 1,
+            childStates: ["running", "completed"],
+            acceptedChildStopLookup: true,
+          },
+        );
+        assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+        assert.isFalse(
+          yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+            includeSubagents: true,
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("stops counting a live native child when stopSubagent cancels it", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setCancelSubagentResult(true);
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const { providerThread } = yield* startSettledTurnWithLiveChild(fake, runtime, takeEvent);
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      assert.isTrue(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+      const stopped = yield* runtime.stopSubagent!({
+        providerThread,
+        nativeTaskId: "native-child",
+      });
+      assert.isDefined(stopped);
+      assert.equal(stopped?.status, "cancelled");
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "stops counting a live native child when the OMP process exits and keeps the exit an error",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeOmp;
+        const adapter = yield* makeAdapter(fake);
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const { statuses, drained, takeEvent } = yield* watchSessionEvents(runtime);
+        const { providerThread } = yield* startSettledTurnWithLiveChild(fake, runtime, takeEvent);
+        assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+        assert.isTrue(
+          yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+            includeSubagents: true,
+          }),
+        );
+        assert.isTrue(
+          runtime.canReadSubagentWork!({ providerThread, nativeTaskId: "native-child" }),
+        );
+        yield* fake.closeStdout;
+        const exit = yield* Fiber.join(drained);
+        assert.isTrue(Exit.isFailure(exit));
+        assert.deepEqual(statuses.at(-1), {
+          status: "error",
+          lastError: "Omp process exited unexpectedly.",
+        });
+        assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+        assert.isFalse(
+          yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+            includeSubagents: true,
+          }),
+        );
+        assert.isFalse(
+          runtime.canReadSubagentWork!({ providerThread, nativeTaskId: "native-child" }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("drops both native child probes on session scope close", () =>
+    Effect.gen(function* () {
+      const { runtime, providerThread, before } = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const fake = yield* makeFakeOmp;
+          const { runtime, takeEvent } = yield* openRuntime(fake);
+          const { providerThread } = yield* startSettledTurnWithLiveChild(fake, runtime, takeEvent);
+          const before = yield* Effect.all([
+            runtime.hasPendingBackgroundWork!,
+            runtime.hasPendingBackgroundWorkForThread!(providerThread, { includeSubagents: true }),
+          ]);
+          return { runtime, providerThread, before };
+        }),
+      );
+      assert.deepEqual(before, [true, true]);
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["identity notification", "thread registration", "forking rollback"] as const)(
+    "drops the old native child on %s",
+    (transition) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeOmp;
+        const adapter = yield* makeAdapter(fake);
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const { events, takeEvent, barrier } = yield* watchSessionEvents(runtime);
+        const { providerThread } = yield* startSettledTurnWithLiveChild(fake, runtime, takeEvent);
+        assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+        const replacementFile = "/fake/fixture-replacement.jsonl";
+        if (transition === "identity notification") {
+          fake.setNativeSession("fixture-replacement", replacementFile);
+          yield* fake.emit({
+            type: "session_identity_changed",
+            sessionId: "fixture-replacement",
+            sessionFile: replacementFile,
+          });
+          yield* barrier(fake, "after-identity-change");
+        } else if (transition === "thread registration") {
+          fake.changeIdentityOn("new_session", "fixture-replacement", replacementFile, false);
+          const registered = yield* runtime.ensureThread({
+            threadId: ThreadId.make("replacement-thread"),
+            modelSelection: modelSelection("default"),
+            runtimePolicy,
+          });
+          assert.equal(registered.nativeThreadRef?.nativeId, replacementFile);
+        } else {
+          const terminal = events.find(
+            (event) =>
+              event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+          );
+          if (
+            terminal?.type !== "provider_turn.updated" ||
+            terminal.providerTurn.startedAt === null
+          )
+            return assert.fail("Missing completed turn");
+          fake.setEntries({
+            leafId: "entry-1",
+            entries: [
+              {
+                id: "entry-1",
+                parentId: null,
+                type: "message",
+                message: { role: "user" },
+                timestamp: DateTime.formatIso(terminal.providerTurn.startedAt),
+              },
+            ],
+          });
+          fake.changeIdentityOn("new_session", "fixture-replacement", replacementFile, false);
+          const rolled = yield* runtime.rollbackThread({
+            providerThread,
+            target: {
+              type: "thread_start",
+              checkpointId: CheckpointId.make("fixture-start"),
+              appRunOrdinal: 0,
+            },
+            providerThreadTurns: [
+              {
+                ...terminal.providerTurn,
+                nativeTurnRef: {
+                  driver: ProviderDriverKind.make("omp"),
+                  nativeId: "entry-1",
+                  strength: "strong",
+                },
+              },
+            ],
+          });
+          assert.equal(rolled.providerThread.nativeThreadRef?.nativeId, replacementFile);
+        }
+        assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+        assert.isFalse(
+          yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+            includeSubagents: true,
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps a surviving child pinned after a failed hard Stop on a later turn", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const adapter = yield* makeAdapter(fake);
+      const runtime = yield* adapter.openSession({
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const { events, takeEvent } = yield* watchSessionEvents(runtime);
+      const { providerThread } = yield* startSettledTurnWithLiveChild(fake, runtime, takeEvent);
+
+      yield* startTurn(runtime, providerThread, "default", [], "Later turn", undefined, 2);
+      yield* fake.takeRequest("prompt");
+      const secondStarted = yield* takeEvent(
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+      );
+      if (secondStarted.type !== "provider_turn.updated")
+        return assert.fail("expected second running turn");
+      yield* fake.emit({ type: "agent_start" });
+
+      yield* fake.clearRequests;
+      const requestsBeforeStop = fake.receivedRequests.length;
+      fake.dropNext("get_state");
+      const attempt = yield* runtime
+        .interruptTurn({
+          providerThread,
+          providerTurnId: secondStarted.providerTurn.id,
+          requestRuntimeRestart: true,
+        })
+        .pipe(Effect.exit, Effect.forkScoped);
+      yield* fake.takeRequest("get_state");
+      yield* TestClock.adjust("2 seconds");
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(attempt)));
+      assert.isFalse(
+        fake.receivedRequests
+          .slice(requestsBeforeStop)
+          .some((request) => request["type"] === "abort"),
+      );
+
+      yield* fake.emit({ type: "agent_end", isTerminal: false, messages: [] });
+      yield* fake.emit({ type: "prompt_result", status: "completed", sessionSettled: false });
+      yield* fake.emit({ type: "session_settled" });
+      yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.equal(runtime.providerSession.status, "ready");
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      assert.isTrue(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+      assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(providerThread));
+
+      const refused = yield* runtime.stopSubagent!({
+        providerThread,
+        nativeTaskId: "native-child",
+      }).pipe(Effect.flip);
+      yield* fake.takeRequest("cancel_subagent");
+      assert.include(String(refused), "already finished or no longer exists");
+
+      yield* fake.emit(childLifecycle("native-child", "completed"));
+      yield* takeEvent(
+        (event) => event.type === "subagent.updated" && event.subagent.status === "completed",
+      );
+      const childUpdates = events.filter((event) => event.type === "subagent.updated");
+      assert.deepEqual(
+        childUpdates.map((event) => event.subagent.status),
+        ["running", "completed"],
+      );
+      assert.equal(childUpdates[1]?.subagent.runId, childUpdates[0]?.subagent.runId);
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("drops native child probes when process exit is observed while stdout stays open", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const adapter = yield* makeAdapter(fake);
+      const runtime = yield* adapter.openSession({
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const { drained, takeEvent, outcome } = yield* watchSessionEvents(runtime);
+      const { providerThread } = yield* startSettledTurnWithLiveChild(fake, runtime, takeEvent);
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+      assert.isTrue(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+
+      yield* fake.publishExit(7);
+      yield* TestClock.adjust("10 minutes");
+      assert.equal(runtime.providerSession.status, "ready");
+      assert.isUndefined(drained.pollUnsafe());
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
+      assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(providerThread));
+
+      yield* fake.closeStdout;
+      assert.deepEqual(yield* outcome, {
+        stream: "Failure",
+        status: "error",
+        lastError: "Omp process exited unexpectedly.",
+      });
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      assert.isFalse(
+        yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+          includeSubagents: true,
+        }),
+      );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
