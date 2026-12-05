@@ -34,8 +34,7 @@ const decodeCursor = Schema.decodeUnknownOption(
 const isCursor = Schema.is(SkillCursor);
 const digest = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 
-/** @public Cursor for Skills history, distinct from inventory cursors. */
-export function encodeSkillHistoryCursor(
+function encodeSkillHistoryCursor(
   environmentId: EnvironmentId,
   { time, opId }: SkillHistoryCursor,
 ): string {
@@ -59,26 +58,7 @@ export function decodeSkillHistoryCursor(
   return encodeSkillHistoryCursor(environmentId, before) === cursor ? before : null;
 }
 
-const decodePlan = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      executorVersion: Schema.Literal(1),
-      direction: Schema.Literals(["forward", "undo", "repair"]),
-      plan: Schema.Struct({
-        mode: Schema.optionalKey(Schema.String),
-        originalTargetIdentity: Schema.optionalKey(SkillOperationTargetIdentity),
-        targets: Schema.optionalKey(
-          Schema.Array(
-            Schema.Struct({
-              targetIdentity: SkillOperationTargetIdentity,
-              stepOrdinal: NonNegativeInt,
-            }),
-          ).check(Schema.isMinLength(1), Schema.isMaxLength(64)),
-        ),
-      }),
-    }),
-  ),
-);
+const isTargetIdentity = Schema.is(SkillOperationTargetIdentity);
 const isReason = Schema.is(SkillOperationReason);
 const isWireIdentity = Schema.is(SkillOperationWireTargetIdentity);
 
@@ -99,7 +79,9 @@ type HistoryRow = Pick<
   readonly kind: SkillPlacementActionKind;
   readonly undoOfOpId: SkillOperationId | null;
   readonly repairsOpId: SkillOperationId | null;
-  readonly planJson: string | null;
+  readonly mode: unknown;
+  readonly direction: unknown;
+  readonly originalTargetIdentity: unknown;
 };
 
 function donePrefix(steps: ReadonlyArray<SkillHistoryMarker>): number | null {
@@ -117,63 +99,39 @@ function donePrefix(steps: ReadonlyArray<SkillHistoryMarker>): number | null {
 
 export function toSkillOperationHistoryEntry(
   row: HistoryRow,
-  steps: ReadonlyArray<SkillHistoryMarker>,
-  finish: SkillFinishDetails | null,
+  evidence?: {
+    readonly steps: ReadonlyArray<SkillHistoryMarker>;
+    readonly finish: SkillFinishDetails | null;
+  } | null,
 ): SkillOperationHistoryEntry {
-  const envelope =
-    row.planJson === null ? undefined : Option.getOrUndefined(decodePlan(row.planJson));
-  const plan = envelope?.plan;
-  const { opId, status, createdAt, finishedAt } = row;
-  const identity = row.targetIdentity;
+  const { opId, status, createdAt, finishedAt, targetIdentity: identity, direction } = row;
   const targets: SkillOperationTargetOutcome[] = [];
-  if (identity !== null) {
-    const planned = plan?.targets;
-    const targetPlans = planned ?? [
-      {
-        targetIdentity: plan?.originalTargetIdentity ?? identity,
-        stepOrdinal: steps.length - 1,
-      },
-    ];
-    const done = donePrefix(steps);
-    const settled = new Map(finish?.targets.map((target) => [target.ordinal, target]));
-    let stopped = false;
-    for (const [ordinal, target] of targetPlans.entries()) {
-      const firstStep = planned === undefined ? 0 : target.stepOrdinal;
-      const valid =
+  if (identity !== null && evidence !== undefined) {
+    const targetIdentity = toSkillWireTargetIdentity(
+      isTargetIdentity(row.originalTargetIdentity) ? row.originalTargetIdentity : identity,
+    );
+    const done = evidence === null ? null : donePrefix(evidence.steps);
+    const complete =
+      evidence !== null && evidence.steps.length > 0 && done === evidence.steps.length;
+    if (status !== "pending" || complete || done === null) {
+      const expected = complete ? "applied" : done === 0 ? "conflict" : "partial";
+      const outcome = evidence?.finish?.targets.find(({ ordinal }) => ordinal === 0);
+      const proved =
         done !== null &&
-        target.stepOrdinal < steps.length &&
-        firstStep <= target.stepOrdinal &&
-        (ordinal === 0 || targetPlans[ordinal - 1]!.stepOrdinal < firstStep);
-      const marked = valid && done > firstStep;
-      const complete = marked && done > target.stepOrdinal;
-      const expected = complete ? "applied" : marked ? "partial" : "conflict";
-      const outcome = settled.get(ordinal);
-      if (status === "pending" && !complete) continue;
-      let targetStatus: SkillOperationTargetOutcome["status"] = "repair-required";
-      if (valid) {
-        const settledStatus = outcome?.status;
-        if (settledStatus === "not-attempted" && stopped && !marked) {
-          targetStatus = "not-attempted";
-        } else if (
-          settledStatus === expected ||
-          (settledStatus === undefined &&
-            (status === expected || (planned !== undefined && complete) || status === "pending"))
-        ) {
-          targetStatus = expected;
-        }
-        if (
-          done <= target.stepOrdinal + 1 &&
-          (settledStatus === "repair-required" || (settledStatus === expected && !complete))
-        ) {
-          stopped = true;
-        }
-      }
-      const receipt = complete ? steps[target.stepOrdinal]?.receipt : undefined;
+        evidence !== null &&
+        evidence.steps.length > 0 &&
+        (outcome === undefined
+          ? status === expected || status === "pending"
+          : outcome.status === expected);
+      const receipt = complete ? evidence.steps.at(-1)?.receipt : undefined;
       const reason =
-        outcome?.reason ?? (receipt?.kind === "repair-ack" ? receipt.disposition : finish?.reason);
+        done === null
+          ? undefined
+          : (outcome?.reason ??
+            (receipt?.kind === "repair-ack" ? receipt.disposition : evidence?.finish?.reason));
       targets.push({
-        targetIdentity: toSkillWireTargetIdentity(target.targetIdentity),
-        status: targetStatus,
+        targetIdentity,
+        status: proved ? expected : "repair-required",
         ...(isReason(reason) ? { reason } : {}),
       });
     }
@@ -186,11 +144,16 @@ export function toSkillOperationHistoryEntry(
     operationClass: skillOperationClass(row.kind),
     action:
       row.kind === "update"
-        ? { kind: "update", mode: plan?.mode === "link" ? "link" : "copy" }
+        ? { kind: "update", mode: row.mode === "link" ? "link" : "copy" }
         : { kind: row.kind },
     direction:
-      envelope?.direction ??
-      (row.repairsOpId !== null ? "repair" : row.undoOfOpId !== null ? "undo" : "forward"),
+      direction === "forward" || direction === "undo" || direction === "repair"
+        ? direction
+        : row.repairsOpId !== null
+          ? "repair"
+          : row.undoOfOpId !== null
+            ? "undo"
+            : "forward",
     targetIdentity: identity === null ? null : toSkillWireTargetIdentity(identity),
     targets,
   };

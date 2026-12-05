@@ -376,7 +376,9 @@ type HistoryPageRow = Pick<
   | "finishDetailsJson"
 > & {
   readonly kind: SkillPlacementActionKind;
-  readonly planJson: string | null;
+  readonly mode: unknown;
+  readonly direction: unknown;
+  readonly originalTargetIdentity: unknown;
 };
 export type SkillHistoryMarker = Pick<JournalStep, "ordinal" | "state" | "receipt">;
 type HistoryOptions = { readonly includePaths: boolean };
@@ -2649,7 +2651,11 @@ const make = Effect.gen(function* () {
   });
 
   const isHistoryLimit = Schema.is(SkillOperationHistoryLimit);
-  const historyTime = sql`COALESCE(finished_at, created_at)`;
+  const historyPlanField = (path: string) => sql`
+    CASE WHEN length(CAST(plan_json AS BLOB)) <= ${planBytesLimit}
+      AND json_extract(plan_json, '$.executorVersion') = 1
+      THEN json_extract(plan_json, ${path}) END
+  `;
   const listHistoryPage = Effect.fn("SkillOperationJournal.listHistoryPage")(function* ({
     includePaths,
     limit,
@@ -2669,52 +2675,65 @@ const make = Effect.gen(function* () {
       return yield* refuse("invalid-plan");
 
     const cutoff = (yield* Clock.currentTimeMillis) - historyAgeMs;
-    // One SELECT keeps receipts on the page snapshot even when no reader worker is available.
+    const table =
+      onlyOpId === undefined
+        ? sql`skill_operations INDEXED BY skill_operations_history_page_idx`
+        : sql`skill_operations`;
+    const inRange =
+      onlyOpId !== undefined
+        ? sql`AND op_id = ${onlyOpId}`
+        : before !== undefined
+          ? sql`AND (history_time, op_id) < (${before.time}, ${before.opId})`
+          : sql``;
+    // A single read keeps settlement and markers in the same SQLite snapshot, even without a reader worker.
     const rows = yield* NodeSqlite.readOnly(sql<
       HistoryPageRow & { readonly markersJson: string | null }
     >`
-      WITH page AS MATERIALIZED (
-        SELECT op_id AS pageId, ${historyTime} AS pageTime FROM skill_operations
-        WHERE ${sql.in("operation_kind", SkillPlacementActionKind.literals)}
-          AND (${activeStatus} OR finished_at > ${cutoff})
-          AND ${
-            onlyOpId !== undefined
-              ? sql`op_id = ${onlyOpId}`
-              : before !== undefined
-                ? sql`(${historyTime}, op_id) < (${before.time}, ${before.opId})`
-                : sql`1`
-          }
-        ORDER BY ${historyTime} DESC, op_id DESC
-        LIMIT ${onlyOpId === undefined ? limit + 1 : 1}
-      )
-      SELECT ${historyColumns},
+      SELECT op_id AS opId, operation_kind AS kind, status, created_at AS createdAt, finished_at AS finishedAt,
+        undo_of_op_id AS undoOfOpId, repairs_op_id AS repairsOpId,
+        ${historyPlanField("$.direction")} AS direction,
+        ${historyPlanField("$.plan.mode")} AS mode,
+        ${includePaths ? historyPlanField("$.plan.originalTargetIdentity") : sql`NULL`} AS originalTargetIdentity,
         ${includePaths ? sql`target_identity` : sql`NULL`} AS targetIdentity,
-        ${includePaths ? sql`CASE WHEN length(CAST(plan_json AS BLOB)) <= ${planBytesLimit} THEN plan_json END` : sql`NULL`} AS planJson,
+        ${includePaths ? sql`finish_details_json` : sql`NULL`} AS finishDetailsJson,
         ${
           includePaths
             ? sql`(
-        SELECT json_group_array(json_object('ordinal', ordinal, 'state', state,
-          'receiptJson', CASE WHEN length(CAST(receipt_json AS BLOB)) > ${receiptBytesLimit}
-            THEN '' ELSE receipt_json END) ORDER BY ordinal)
-        FROM skill_operation_steps WHERE op_id = page.pageId AND ordinal <= ${stepLimit}
-      )`
+          SELECT json_group_array(json_object('ordinal', ordinal, 'state', state,
+            'receiptJson', CASE
+              WHEN receipt_json IS NULL THEN NULL
+              WHEN typeof(receipt_json) = 'text' AND length(CAST(receipt_json AS BLOB)) <= ${receiptBytesLimit}
+                THEN receipt_json
+              ELSE '' END) ORDER BY ordinal)
+          FROM skill_operation_steps WHERE op_id = skill_operations.op_id AND ordinal <= ${stepLimit}
+        )`
             : sql`NULL`
         } AS markersJson
-      FROM page JOIN skill_operations ON op_id = pageId
-      ORDER BY pageTime DESC, pageId DESC
+      FROM ${table}
+      WHERE ${sql.in("operation_kind", SkillPlacementActionKind.literals)}
+        AND (${activeStatus} OR finished_at > ${cutoff})
+        ${inRange}
+      ${onlyOpId === undefined ? sql`ORDER BY history_time DESC, op_id DESC` : sql``}
+      LIMIT ${onlyOpId === undefined ? limit + 1 : 1}
     `);
-    return yield* Effect.forEach(rows, (row) =>
+    return yield* Effect.forEach(rows, (row, index) =>
       Effect.gen(function* () {
-        const finish = yield* finishDetailsCodec.decodeOrNull(row.finishDetailsJson);
-        const records = yield* historyMarkersCodec.decodeOrNull(row.markersJson);
-        const steps = yield* Effect.forEach(records ?? [], ({ ordinal, state, receiptJson }) =>
-          Effect.map(receiptCodec.decodeOrNull(receiptJson), (receipt) => ({
-            ordinal,
-            state,
-            receipt,
-          })),
+        if (!includePaths || index === limit) return toSkillOperationHistoryEntry(row);
+        const evidence = yield* Effect.option(
+          Effect.gen(function* () {
+            const finish = yield* finishDetailsCodec.decodeOrNull(row.finishDetailsJson);
+            const records = yield* historyMarkersCodec.decodeOrNull(row.markersJson);
+            const steps = yield* Effect.forEach(records ?? [], ({ ordinal, state, receiptJson }) =>
+              Effect.map(receiptCodec.decodeOrNull(receiptJson), (receipt) => ({
+                ordinal,
+                state,
+                receipt,
+              })),
+            );
+            return { steps, finish };
+          }),
         );
-        return toSkillOperationHistoryEntry(row, steps, finish);
+        return toSkillOperationHistoryEntry(row, Option.getOrNull(evidence));
       }),
     );
   });

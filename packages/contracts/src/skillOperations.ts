@@ -1,10 +1,12 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 
 import { NonNegativeInt, PositiveInt, ProjectId, ThreadId } from "./baseSchemas.ts";
 import {
   isPortablePathSegment,
   LibraryComponentId,
+  LibraryContentDigest,
   LibraryPackageId,
   LibraryRevisionId,
 } from "./library.ts";
@@ -369,19 +371,17 @@ const boundedText = (maxBytes: number) =>
   );
 const PathText = boundedText(4096);
 const RelativePath = PathText.check(
-  Schema.makeFilter((path) =>
-    path.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
-  ),
+  Schema.makeFilter((path) => path.split("/").every(isPortablePathSegment)),
 );
 const boundedTargets = <S extends Schema.Top>(schema: S) =>
   Schema.Array(schema).check(Schema.isMaxLength(64));
 
 export const SKILL_OPERATION_RESULT_MAX_BYTES = 256 * 1024;
-const withinResultBudget = Schema.makeFilter(
-  (value: object) =>
-    encoder.encode(JSON.stringify(value)).byteLength <= SKILL_OPERATION_RESULT_MAX_BYTES,
-  { expected: "a serialized result up to 256 KiB" },
-);
+const fitsResultBudget = (value: object) =>
+  encoder.encode(JSON.stringify(value)).byteLength <= SKILL_OPERATION_RESULT_MAX_BYTES;
+const withinResultBudget = Schema.makeFilter(fitsResultBudget, {
+  expected: "a serialized result up to 256 KiB",
+});
 
 export const SkillOperationWireTargetIdentity = SkillOperationTargetIdentity.check(
   Schema.isPattern(
@@ -390,6 +390,7 @@ export const SkillOperationWireTargetIdentity = SkillOperationTargetIdentity.che
 );
 const ImageSummary = exactStruct({
   entryKind: Literals(["absent", "directory", "file", "link", "other"]),
+  treeFingerprint: NullOr(LibraryContentDigest),
   revisionId: optionalKey(LibraryRevisionId),
   files: optionalKey(
     Schema.Array(
@@ -467,8 +468,7 @@ const previewFields = {
   offeredDispositions: optionalKey(Schema.Array(RepairDisposition).check(Schema.isMaxLength(3))),
 };
 
-/** @public */
-export const SkillOperationPreviewResult = Union([
+const PreviewResult = Union([
   exactStruct({
     kind: Literal("ready"),
     ...previewFields,
@@ -489,9 +489,16 @@ export const SkillOperationPreviewResult = Union([
     correctiveAction: optionalKey(PathText),
   }),
 ]).check(withinResultBudget);
-export type SkillOperationPreviewResult = typeof SkillOperationPreviewResult.Type;
 
 /** @public */
+export const SkillOperationPreviewResult = PreviewResult.pipe(
+  Schema.encode<typeof PreviewResult>({
+    decode: SchemaGetter.checkEffect((value) => Effect.succeed(fitsResultBudget(value))),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
+export type SkillOperationPreviewResult = typeof SkillOperationPreviewResult.Type;
+
 const outcomeFields = {
   status: Literals([...SkillOperationFinishedStatus.literals, "not-attempted"]),
   reason: optionalKey(SkillOperationReason),
@@ -514,7 +521,7 @@ export const SkillOperationApplyResult = Union([
   exactStruct({
     ...applyResult,
     receipt: Literal("reserved"),
-    status: SkillOperationFinishedStatus,
+    status: Literals([...SkillOperationFinishedStatus.literals, "retired"]),
   }),
   exactStruct({ ...applyResult, receipt: Literal("existing"), status: SkillOperationStatus }),
 ]);
@@ -561,6 +568,7 @@ export class SkillOperationError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("SkillOperationError", {
   reason: SkillOperationReason,
+  opId: optionalKey(SkillOperationId),
   targetIdentity: optionalKey(SkillOperationWireTargetIdentity),
   correctiveAction: optionalKey(PathText),
 }) {

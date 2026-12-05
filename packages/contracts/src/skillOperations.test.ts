@@ -159,8 +159,13 @@ const target = {
   targetIdentity,
   label: "Project",
   path: "/workspace/my-skill",
-  before: { entryKind: "absent" },
-  after: { entryKind: "directory", revisionId: source.revisionId, files: [file] },
+  before: { entryKind: "absent", treeFingerprint: null },
+  after: {
+    entryKind: "directory",
+    treeFingerprint: source.revisionId,
+    revisionId: source.revisionId,
+    files: [file],
+  },
   gitEffect: "stageable-copy",
   inverse: { available: true },
 };
@@ -176,11 +181,35 @@ const ready = {
   readiness: [],
 };
 
+const decodePreview = Schema.decodeUnknownOption(Skills.SkillOperationPreviewResult);
+const encodePreview = Schema.encodeUnknownOption(Skills.SkillOperationPreviewResult);
+const decodeWireError = Schema.decodeUnknownSync(Skills.SkillOperationError);
+const encodeWireError = Schema.encodeSync(Skills.SkillOperationError);
+
+it("round-trips the reserved operation id on a post-admission error", () => {
+  const wire = { _tag: "SkillOperationError", reason: "storage-error", opId } as const;
+  assert.deepEqual(encodeWireError(decodeWireError(wire)), wire);
+});
+
+it("carries distinct descriptor fingerprints for the reviewed and prepared Copy trees", () => {
+  const valid = Schema.is(Skills.SkillOperationTargetPreview);
+  const before = { ...target.after, treeFingerprint: "sha256:" + "a".repeat(64) };
+  const after = { ...target.after, treeFingerprint: "sha256:" + "b".repeat(64) };
+  assert.isTrue(valid({ ...target, before, after }));
+  assert.isTrue(valid({ ...target, before: { ...target.before, treeFingerprint: null }, after }));
+  assert.isFalse(
+    valid({ ...target, before, after: { ...after, treeFingerprint: after.treeFingerprint + "0" } }),
+  );
+});
+
+const portablePathWithBytes = (size: number) =>
+  ("é".repeat(127) + "/").repeat(Math.floor((size - 1) / 255)) + "a".repeat(((size - 1) % 255) + 1);
+
 it("bounds preview paths by UTF-8 bytes and files per image and requires opaque target identities", () => {
   const valid = Schema.is(Skills.SkillOperationTargetPreview);
   const files = Array.from({ length: 512 }, () => file);
   const path = "/" + "é".repeat(2047) + "a";
-  const relativePath = path.slice(1) + "a";
+  const relativePath = portablePathWithBytes(4096);
   assert.isTrue(valid({ ...target, path, after: { ...target.after, files } }));
   assert.isFalse(valid({ ...target, path: path + "a" }));
   assert.isFalse(valid({ ...target, after: { ...target.after, files: [...files, file] } }));
@@ -191,6 +220,9 @@ it("bounds preview paths by UTF-8 bytes and files per image and requires opaque 
     { ...file, relativePath: relativePath + "a" },
     { ...file, relativePath: "/workspace/file" },
     { ...file, relativePath: "../file" },
+    { ...file, relativePath: "C:\\project\\file" },
+    { ...file, relativePath: "..\\file" },
+    { ...file, relativePath: "C:/file" },
     { ...file, bytes: -1 },
     { ...file, bytes: Number.MAX_SAFE_INTEGER + 1 },
   ]) {
@@ -225,7 +257,7 @@ it("bounds ready targets, readiness entries and the full UTF-8 preview envelope"
           ...target.after,
           files: Array.from({ length: 64 }, (_, i) => ({
             ...file,
-            relativePath: i === 0 ? fill : "é".repeat(2020),
+            relativePath: i === 0 ? fill : portablePathWithBytes(4040),
           })),
         },
       },
@@ -235,8 +267,24 @@ it("bounds ready targets, readiness entries and the full UTF-8 preview envelope"
   const remaining = 256 * 1024 - encoder.encode(JSON.stringify(withFilePaths("a"))).length + 1;
   assert.isAbove(remaining, 0);
   assert.isAtMost(remaining, 4095);
-  assert.isTrue(valid(withFilePaths("a".repeat(remaining))));
-  assert.isFalse(valid(withFilePaths("a".repeat(remaining + 1))));
+  assert.isTrue(valid(withFilePaths(portablePathWithBytes(remaining))));
+  assert.isFalse(valid(withFilePaths(portablePathWithBytes(remaining + 1))));
+  const withReadiness = { ...withFilePaths("a"), readiness: [readiness[0]!] };
+  const rawRemaining = 256 * 1024 - encoder.encode(JSON.stringify(withReadiness)).length + 1;
+  const exact = {
+    ...withFilePaths(portablePathWithBytes(rawRemaining)),
+    readiness: withReadiness.readiness,
+  };
+  assert.equal(decodePreview(exact)._tag, "Some");
+  assert.equal(encodePreview(exact)._tag, "Some");
+  assert.equal(encodePreview(withFilePaths(portablePathWithBytes(remaining + 1)))._tag, "None");
+  assert.equal(
+    decodePreview({
+      ...exact,
+      readiness: [{ ...readiness[0]!, instanceId: readiness[0]!.instanceId + " " }],
+    })._tag,
+    "None",
+  );
 });
 
 it("keeps repair acknowledgement disclosures and alternate dispositions in the review envelope", () => {
@@ -280,6 +328,7 @@ it("bounds Apply outcomes and history pages and keeps journal-only fields off th
   assert.isTrue(validApply(apply));
   assert.isTrue(validApply({ ...apply, status: "retired" }));
   assert.isTrue(validApply({ ...apply, receipt: "reserved", status: "applied" }));
+  assert.isTrue(validApply({ ...apply, receipt: "reserved", status: "retired" }));
   assert.isFalse(validApply({ ...apply, receipt: "reserved" }));
   assert.isFalse(validApply({ ...apply, targets: [...targets, outcome] }));
 

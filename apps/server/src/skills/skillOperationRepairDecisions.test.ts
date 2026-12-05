@@ -9,6 +9,7 @@ import type {
   SkillOperationExecutorError,
   SkillOperationJournalFailure,
 } from "./SkillOperationObservation.ts";
+import type { SkillOperationReviewIssueError } from "./SkillOperationReviews.ts";
 import type { SkillRepairFinishDisposition } from "./SkillOperationJournal.ts";
 import type { CopyUpdateRefusalReason } from "./skillCopy.ts";
 import type { CopyUndoRefusalReason } from "./skillCopyUndo.ts";
@@ -1012,6 +1013,7 @@ it("fits all current placement, binding, journal and materializer refusals into 
     | CopyRepairRefusalReason
     | CopyRepairPreviewRefusalReason
     | SkillRepairFinishDisposition
+    | SkillOperationReviewIssueError["reason"]
     | SkillOperationExecutorError["reason"]
     | Extract<SkillOperationJournalFailure, { _tag: "SkillOperationJournalRefused" }>["reason"]
     | Effect.Error<ReturnType<typeof readSkillMutationBinding>>["reason"]

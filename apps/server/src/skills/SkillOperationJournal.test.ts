@@ -37,11 +37,7 @@ import type { ProvedTarget } from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import { pickSkillTreeIdentity } from "./skillIdentity.ts";
-import {
-  decodeSkillHistoryCursor,
-  encodeSkillHistoryCursor,
-  toSkillHistoryResult,
-} from "./skillOperationHistory.ts";
+import { decodeSkillHistoryCursor, toSkillHistoryResult } from "./skillOperationHistory.ts";
 import { encodeSkillTreeArchive } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
 
@@ -5971,7 +5967,23 @@ const decodeHistoryResult = Schema.decodeUnknownSync(SkillListOperationsResult);
 
 it("round-trips an opaque history cursor and rejects malformed and foreign cursors", () => {
   const before = { time: 23, opId: historyOpId };
-  const cursor = encodeSkillHistoryCursor(historyEnvironment, before);
+  const entry = decodeHistoryResult({
+    operations: [
+      {
+        opId: historyOpId,
+        action: { kind: "setup" },
+        direction: "forward",
+        operationClass: "filesystem",
+        status: "pending",
+        createdAt: before.time,
+        finishedAt: null,
+        targetIdentity: null,
+        targets: [],
+      },
+    ],
+    nextCursor: null,
+  }).operations[0]!;
+  const cursor = toSkillHistoryResult(historyEnvironment, [entry, entry], 1).nextCursor!;
   assert.deepEqual(decodeSkillHistoryCursor(historyEnvironment, cursor), before);
   assert.isNull(decodeSkillHistoryCursor(EnvironmentId.make("other-environment"), cursor));
   for (const invalid of [
@@ -6094,10 +6106,7 @@ it.effect(
         },
       });
 
-      const targets = ["a", "b", "c", "d"].map((char, stepOrdinal) => ({
-        targetIdentity: SkillOperationTargetIdentity.make(`skill:v1:${char.repeat(64)}`),
-        stepOrdinal,
-      }));
+      const targetIdentity = SkillOperationTargetIdentity.make(`skill:v1:${"a".repeat(64)}`);
       const opId = yield* open(
         Effect.gen(function* () {
           const journal = yield* SkillOperationJournal;
@@ -6106,18 +6115,18 @@ it.effect(
             plan: {
               executorVersion: 1,
               direction: "undo",
-              plan: { mode: "link", targets, witness: { path: "/private/checkout" } },
+              plan: {
+                mode: "link",
+                originalTargetIdentity: targetIdentity,
+                witness: { path: "/private/checkout" },
+              },
             },
-            steps: [...threeSteps, { preimage: "before:3", postimage: "after:3", undo: null }],
+            steps: threeSteps,
           });
           yield* journal.markStepDone(operation.opId, 0, { version: 1, kind: "absent" });
           yield* journal.finish(operation.opId, "partial", {
             version: 1,
-            targets: [
-              { ordinal: 0, status: "applied" },
-              { ordinal: 1, status: "conflict", reason: "changed-copy" },
-              { ordinal: 2, status: "not-attempted" },
-            ],
+            targets: [{ ordinal: 0, status: "partial", reason: "changed-copy" }],
           });
           yield* fs.remove(path.join(root, operation.opId), { recursive: true });
           return operation.opId;
@@ -6137,10 +6146,7 @@ it.effect(
       assert.equal(result.operations[0]?.direction, "undo");
       assert.equal(result.operations[0]?.opId, opId);
       assert.deepEqual(result.operations[0]?.targets, [
-        { targetIdentity: targets[0]!.targetIdentity, status: "applied" },
-        { targetIdentity: targets[1]!.targetIdentity, status: "conflict", reason: "changed-copy" },
-        { targetIdentity: targets[2]!.targetIdentity, status: "not-attempted" },
-        { targetIdentity: targets[3]!.targetIdentity, status: "repair-required" },
+        { targetIdentity, status: "partial", reason: "changed-copy" },
       ]);
       const wire = JSON.stringify(result);
       for (const privateValue of [
@@ -6154,6 +6160,150 @@ it.effect(
         assert.notInclude(wire, privateValue);
       }
     }).pipe(Effect.provide(setup)),
+);
+
+it.effect.each(["settlement", "marker", "marker blob", "redacted direction"] as const)(
+  "preserves history metadata with %s evidence",
+  (scenario) =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const journal = yield* SkillOperationJournal;
+          const old = yield* journal.reserve({
+            ...input("evidence-old", "/private/old"),
+            plan: {
+              executorVersion: 1,
+              direction: "undo",
+              plan: { mode: "link", witness: { path: "/private/old" } },
+            },
+            steps: [{ preimage: "before", postimage: "after", undo: null }],
+          });
+          const { opId } = old.operation;
+          yield* journal.markStepDone(opId, 0, { version: 1, kind: "absent" });
+          yield* journal.finish(opId, "applied", {
+            version: 1,
+            reason: "resolved",
+            targets: [{ ordinal: 0, status: "applied" }],
+          });
+          yield* TestClock.setTime(1);
+          const healthy = yield* journal.reserve(input("evidence-new", "/private/new"));
+          if (scenario === "redacted direction") {
+            const [detail] = yield* journal.listHistoryPage({
+              includePaths: true,
+              limit: 1,
+              onlyOpId: opId,
+            });
+            const [redacted] = yield* journal.listHistoryPage({
+              includePaths: false,
+              limit: 1,
+              onlyOpId: opId,
+            });
+            assert.deepEqual(redacted, { ...detail!, targetIdentity: null, targets: [] });
+            return;
+          }
+
+          if (scenario === "settlement") {
+            yield* sql`UPDATE skill_operations SET finish_details_json = '{"version":2}' WHERE op_id = ${opId}`;
+          } else {
+            const receipt = '{"version":2,"kind":"absent"}';
+            yield* sql`UPDATE skill_operation_steps SET receipt_json =
+              ${scenario === "marker blob" ? sql`CAST(${receipt} AS BLOB)` : sql`${receipt}`}
+              WHERE op_id = ${opId}`;
+          }
+          const page = yield* journal.listHistoryPage({ includePaths: true, limit: 1 });
+          assert.deepEqual(
+            page.map((item) => item.opId),
+            [healthy.operation.opId, opId],
+          );
+          assert.deepEqual(page[1]?.targets, []);
+          assert.isNotNull(toSkillHistoryResult(historyEnvironment, page, 1).nextCursor);
+          const both = yield* journal.listHistoryPage({ includePaths: true, limit: 2 });
+          assert.deepEqual(
+            both.map((item) => item.opId),
+            [healthy.operation.opId, opId],
+          );
+          assert.equal(both[1]?.targets[0]?.status, "repair-required");
+          const [entry] = yield* journal.listHistoryPage({
+            includePaths: true,
+            limit: 1,
+            onlyOpId: opId,
+          });
+          assert.include(entry, {
+            opId,
+            status: "applied",
+            operationClass: "filesystem",
+            createdAt: 0,
+            finishedAt: 0,
+          });
+          assert.deepEqual(entry?.targets, [
+            { targetIdentity: entry!.targetIdentity!, status: "repair-required" },
+          ]);
+          const [redacted] = yield* journal.listHistoryPage({
+            includePaths: false,
+            limit: 1,
+            onlyOpId: opId,
+          });
+          assert.deepEqual(redacted, { ...entry!, targetIdentity: null, targets: [] });
+          assert.equal(
+            (yield* Effect.flip(journal.findById(opId, { includePaths: true })))._tag,
+            "SkillOperationJournalRefused",
+          );
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect("uses the history index for the first page and a deep seek", () =>
+  Effect.gen(function* () {
+    const { dbPath, use: open } = yield* fixture();
+    yield* open(
+      Effect.gen(function* () {
+        const journal = yield* SkillOperationJournal;
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<1000)
+            INSERT INTO skill_operations(op_id,issuer_session_id,request_id,target_identity,operation_kind,schema_version,status,precondition_digest,plan_json,reserved_bytes,created_at,finished_at)
+            SELECT printf('%032x',i),'qa',printf('r%d',i),printf('target%d',i),CASE WHEN i%12=0 THEN 'move' ELSE 'setup' END,1,
+              CASE WHEN i<=50 THEN 'conflict' WHEN i<=52 THEN 'pending' ELSE 'repair-required' END,
+              'qa','{}',0,i,CASE WHEN i NOT IN (51,52) THEN i ELSE NULL END FROM seq`);
+          db.exec(`INSERT INTO skill_operation_steps(op_id,ordinal,expected_preimage,expected_postimage,state)
+            SELECT op_id,0,'{}','after','pending' FROM skill_operations`);
+          const opId = SkillOperationId.make((100).toString(16).padStart(32, "0"));
+          for (const filter of [{}, { before: { time: 100, opId } }, { onlyOpId: opId }]) {
+            const captured: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+            const observer: Statement.Transformer = (statement) => {
+              captured.push(statement.compile());
+              return Effect.succeed(statement);
+            };
+            yield* journal
+              .listHistoryPage({ includePaths: true, limit: 20, ...filter })
+              .pipe(Effect.provideService(Statement.CurrentTransformer, observer));
+            assert.lengthOf(captured, 1);
+            const [query, parameters] = captured[0]!;
+            const args = parameters as ReadonlyArray<NodeSqlite.SQLInputValue>;
+            const explain = db
+              .prepare("EXPLAIN QUERY PLAN " + query)
+              .all(...args)
+              .map((row) => String(row.detail));
+            const diagnostic = explain.join("\n");
+            if (filter.onlyOpId !== undefined) {
+              assert.match(diagnostic, /sqlite_autoindex_skill_operations_1.*op_id=/);
+            } else {
+              assert.include(diagnostic, "skill_operations_history_page_idx");
+              assert.notMatch(diagnostic, /^SCAN skill_operations$/m);
+              assert.notMatch(diagnostic, /TEMP B-TREE FOR (?:.* )?ORDER BY/);
+              if (filter.before !== undefined)
+                assert.match(diagnostic, /SEARCH.*history_time,op_id/);
+            }
+          }
+        } finally {
+          db.close();
+        }
+      }),
+    );
+  }).pipe(Effect.provide(setup)),
 );
 
 it("truncates the serialized page at the last encoded item and retains its cursor", () => {
