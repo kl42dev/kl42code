@@ -5,11 +5,18 @@ export function allFilesBinary(files: ReadonlyArray<{ readonly binary?: boolean 
 export function binaryGitPatchFileIndices(patch: string, fileCount: number): ReadonlySet<number> {
   const indices = new Set<number>();
   let index = -1;
-  for (const [line] of patch.matchAll(
-    /^diff --git |^Binary files .+ differ\r?$|^GIT binary patch\r?$/gm,
+  let inHeader = false;
+  for (const [, line] of patch.matchAll(
+    /(?:^|\n)(diff --git |@@|Binary files [^\n]+ differ(?=\r?\n|\r?$)|GIT binary patch(?=\r?\n|\r?$))/g,
   )) {
-    if (line === "diff --git ") index++;
-    else if (index >= 0) indices.add(index);
+    if (line === "diff --git ") {
+      index++;
+      inHeader = true;
+    } else if (line === "@@") {
+      inHeader = false;
+    } else if (inHeader) {
+      indices.add(index);
+    }
   }
   // Only align by index when the renderer accounted for every Git file header.
   return index + 1 === fileCount ? indices : new Set();
