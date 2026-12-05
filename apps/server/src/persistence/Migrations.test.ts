@@ -142,7 +142,7 @@ describe("runMigrations", () => {
           );
           assert.deepStrictEqual(yield* history, migrationManifest);
           assert.deepStrictEqual(
-            (yield* history).filter(([id]) => id >= 99 && id <= 131),
+            (yield* history).filter(([id]) => id >= 99),
             [
               [99, "AuthTeamHostAccess"],
               [106, "BackgroundRecoveryIndexes"],
@@ -165,6 +165,7 @@ describe("runMigrations", () => {
               [129, "SkillOperationJournal"],
               [130, "SkillOperationClaims"],
               [131, "SkillPlacements"],
+              [132, "SkillOperationHistoryIndex"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {
