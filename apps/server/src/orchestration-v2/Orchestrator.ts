@@ -10405,7 +10405,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
-        interactionMode,
+        interactionMode:
+          (command.holdMissedSteer === true ? steerFollowUpSource?.interactionMode : undefined) ??
+          interactionMode,
         ...output,
       };
       const heldEntry = automaticHold ? addQueueHold(queuedEntry, "automatic") : queuedEntry;

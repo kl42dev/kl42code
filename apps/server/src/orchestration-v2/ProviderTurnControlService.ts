@@ -177,7 +177,7 @@ export const layer: Layer.Layer<
       readonly messageId?: MessageId;
     }) {
       const context = yield* projections.getProviderControlContext(input.threadId, input);
-      const { providerThread, providerTurn } = context;
+      const { providerThread, providerTurn, message } = context;
       const targetsRecordedSession = providerThread?.providerSessionId === input.providerSessionId;
       const targetsCommittedReplacement =
         input.operation === "restart" &&
@@ -216,7 +216,12 @@ export const layer: Layer.Layer<
             turnCompleted: providerTurn.status === "completed",
             ...(providerThread.driver === PI_DURABLE_DRIVER
               ? { steerDeclined: true }
-              : providerTurn.status !== "completed" && providerTurn.status !== "pending"
+              : providerTurn.status !== "completed" &&
+                  providerTurn.status !== "pending" &&
+                  message?.createdBy === "user" &&
+                  message.scheduledTaskId === undefined &&
+                  message.notification === undefined &&
+                  message.delegatedCompletion === undefined
                 ? { turnEndedBeforeSteer: true }
                 : {}),
             cause: "The provider turn ended before the steering message was delivered.",
