@@ -3559,6 +3559,9 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const cwd = yield* makeTmpDir();
         const { initialBranch } = yield* initRepoWithCommit(cwd);
         const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* writeTextFile(cwd, "src/ordinary.txt", "ordinary\n");
+        yield* git(cwd, ["add", "src/ordinary.txt"]);
+        yield* git(cwd, ["commit", "-m", "Add source fixture"]);
         yield* git(cwd, ["checkout", "-b", "feature/merge-preview"]);
         yield* git(cwd, ["checkout", "-b", "feature/side"]);
         yield* writeTextFile(cwd, "README.md", "# side commit\n");
@@ -3624,6 +3627,18 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           oldContents: "# test\n",
           newContents: "# side commit\n",
         });
+        const error = yield* driver
+          .getReviewDiffFileContents(
+            makeReviewDiffFileContentsInput(cwd, {
+              sourceKind: "commit",
+              baseRef: source.baseRef,
+              headRef: source.headRef,
+              oldPath: "src",
+              newPath: "src",
+            }),
+          )
+          .pipe(Effect.flip);
+        assert.include(error.detail, "is not a file");
       }),
     );
 
