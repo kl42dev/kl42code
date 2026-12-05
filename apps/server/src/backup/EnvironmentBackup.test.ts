@@ -899,6 +899,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         yield* store.set("second", Buffer.from([2, 3]));
         const source = yield* ServerSecretStore.acquireBackupSecretStore(fixture);
         if (source.version !== 2) throw new Error("Expected sealed backup admission.");
+        const maxClearBytes = 16 * 1024 ** 2;
         const oversized = yield* Effect.scoped(source.capture(1)).pipe(Effect.flip);
         assert.propertyVal(oversized, "reason", "record_size");
 
@@ -927,7 +928,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
               if (pinned.includes(this)) closed.add(this.fd);
               dispose.call(this);
             });
-          const exhausted = yield* Effect.scoped(source.capture(16 * 1024 ** 2)).pipe(Effect.flip);
+          const exhausted = yield* Effect.scoped(source.capture(maxClearBytes)).pipe(Effect.flip);
           assert.propertyVal(exhausted, "reason", "descriptor_budget");
           assert.deepEqual(
             [...closed],
@@ -935,20 +936,39 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           );
         }
 
-        yield* Effect.scoped(source.capture(16 * 1024 ** 2));
+        yield* Effect.scoped(source.capture(maxClearBytes));
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const sealed = path.join(fixture.stateDir, "secrets-v2");
         yield* Effect.forEach(
-          Array.from({ length: 513 }, (_, index) => index),
+          Array.from({ length: 510 }, (_, index) => index),
           (index) =>
             fs.writeFile(path.join(sealed, `budget-${index}.bin`), Buffer.alloc(57), {
               mode: 0o600,
             }),
           { discard: true },
         );
-        const capped = yield* Effect.scoped(source.capture(16 * 1024 ** 2)).pipe(Effect.flip);
-        assert.propertyVal(capped, "reason", "descriptor_budget");
+        const otherFixture = yield* acquireIsolatedHomeFixture("t3-backup-pin-compete-", {
+          createStateDir: true,
+        });
+        const otherStore = yield* seedSealedStore(otherFixture);
+        yield* otherStore.set("one", Buffer.alloc(1));
+        const otherSource = yield* ServerSecretStore.acquireBackupSecretStore(otherFixture);
+        if (otherSource.version !== 2) throw new Error("Expected sealed backup admission.");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const full = yield* source.capture(maxClearBytes);
+            assert.lengthOf(full.records, 512);
+            const contended = yield* otherSource.capture(maxClearBytes).pipe(Effect.flip);
+            assert.propertyVal(contended, "reason", "descriptor_budget");
+          }),
+        );
+        yield* Effect.scoped(otherSource.capture(maxClearBytes));
+        yield* store.set("one-over", Buffer.alloc(1));
+        const capped = yield* Effect.scoped(source.capture(maxClearBytes)).pipe(Effect.flip);
+        assert.propertyVal(capped, "reason", "record_count");
+        assert.include(capped.message, "512");
+        assert.notInclude(capped.message, "retry");
         yield* store.set("first", Buffer.from([4]));
       }),
   );

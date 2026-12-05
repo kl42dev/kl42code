@@ -581,6 +581,7 @@ export class BackupSecretStoreError extends Schema.TaggedError<
     "layout_changed",
     "writer_busy",
     "descriptor_budget",
+    "record_count",
     "record_size",
     "record_unreadable",
   ]),
@@ -598,6 +599,8 @@ export class BackupSecretStoreError extends Schema.TaggedError<
         return "The secret-store writer is busy. Wait for it to finish, then rerun `t3 backup create`.";
       case "descriptor_budget":
         return "The sealed secret store exceeds the backup's open-file budget. Finish other backups and check available file descriptors before retrying `t3 backup create`.";
+      case "record_count":
+        return `This build cannot back up sealed stores with more than ${MAX_BACKUP_RECORD_DESCRIPTORS} records.`;
       case "record_size":
         return "A secret record exceeds the 16 MiB backup limit. Inspect the sealed store with `t3 secrets-store status --base-dir <dir>` before retrying.";
       case "record_unreadable":
@@ -714,16 +717,23 @@ const captureBackupRecords = Effect.fn("ServerSecretStore.captureBackupRecords")
       try: () => {
         writer.assertHeld(layout.stateDir);
         directory.assertAttached();
+        const basenames: string[] = [];
+        for (const basename of directory.native.names(directory.fd)) {
+          if (!isRecordBasename(basename)) continue;
+          if (basenames.length === MAX_BACKUP_RECORD_DESCRIPTORS) {
+            throw new BackupSecretStoreError({ reason: "record_count" });
+          }
+          basenames.push(basename);
+        }
+        if (basenames.length + pinnedBackupDescriptors > MAX_BACKUP_RECORD_DESCRIPTORS) {
+          throw new BackupSecretStoreError({ reason: "descriptor_budget" });
+        }
         using pins = new DisposableStack();
         const records: Array<ReturnType<typeof capturedBackupRecord>> = [];
         pins.defer(() => {
           pinnedBackupDescriptors -= records.length;
         });
-        for (const basename of directory.native.names(directory.fd)) {
-          if (!isRecordBasename(basename)) continue;
-          if (pinnedBackupDescriptors >= MAX_BACKUP_RECORD_DESCRIPTORS) {
-            throw new BackupSecretStoreError({ reason: "descriptor_budget" });
-          }
+        for (const basename of basenames) {
           const stat = directory.statAt(basename);
           if (stat === null) throw new BackupSecretStoreError({ reason: "record_unreadable" });
           const file = pins.use(openSealedStoreRecord(directory, basename, stat));
