@@ -64,6 +64,9 @@ function getCachedReviewFiles(
   const matchingBlocks =
     parsed?.kind === "files" ? parsed.files.filter((file) => file.path === stat.path) : [];
   if (matchingBlocks.length > 1) {
+    matchingBlocks.forEach((file, index) => {
+      matchingBlocks[index] = { ...file, id: index === 0 ? stat.path : `${stat.path}\0${index}` };
+    });
     if (patch?._tag === "Success" && patch.value.source.truncated) {
       const last = matchingBlocks.length - 1;
       matchingBlocks[last] = {

@@ -13,7 +13,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vite-plus/test";
 
 import { reviewEnvironment } from "../../state/review";
+import { useReviewFileVisibility } from "./reviewFileVisibility";
 import { buildReviewSectionItems } from "./reviewModel";
+import { resolveSelectedReviewFileId } from "./reviewPaneSelection";
 import { useReviewDiffData } from "./useReviewDiffData";
 
 vi.mock("../../state/review", () => ({ reviewEnvironment: { diffFilePatch: vi.fn() } }));
@@ -28,13 +30,16 @@ const splitBinaryPatch =
 function renderDiff(
   input: Partial<Parameters<typeof useReviewDiffData>[0]>,
   patch?: ReviewDiffPreviewSource,
-): ReturnType<typeof useReviewDiffData> {
+  viewed?: ReadonlyArray<string>,
+) {
   vi.mocked(reviewEnvironment.diffFilePatch).mockReturnValue(
     Atom.make(patch ? AsyncResult.success(patch) : AsyncResult.initial()),
   );
-  let result: ReturnType<typeof useReviewDiffData> | undefined;
-  function Probe() {
-    result = useReviewDiffData({
+  let result:
+    | (ReturnType<typeof useReviewDiffData> & { viewedFileIds: ReadonlyArray<string> })
+    | undefined;
+  function Probe({ report }: { report: (value: NonNullable<typeof result>) => void }) {
+    const data = useReviewDiffData({
       threadKey: null,
       environmentId: undefined,
       cwd: null,
@@ -44,13 +49,22 @@ function renderDiff(
       repositoryFilter: null,
       ...input,
     });
+    const { viewedFileIds } = useReviewFileVisibility({
+      threadKey: null,
+      sectionId: input.selectedSection?.id ?? null,
+      files: data.allFiles,
+      sectionFiles: data.sectionFiles,
+      cachedExpandedFileIds: undefined,
+      cachedViewedFileIds: viewed,
+    });
+    report({ ...data, viewedFileIds });
     return null;
   }
   const registry = AtomRegistry.make();
   try {
     renderToStaticMarkup(
       <RegistryContext value={registry}>
-        <Probe />
+        <Probe report={(value) => (result = value)} />
       </RegistryContext>,
     );
     return result!;
@@ -59,7 +73,11 @@ function renderDiff(
   }
 }
 
-function deferredFile(stat: ReviewDiffFileStat, patch?: { diff: string; truncated: boolean }) {
+function deferredFile(
+  stat: ReviewDiffFileStat,
+  patch?: { diff: string; truncated: boolean; diffHash?: string },
+  viewed?: ReadonlyArray<string>,
+) {
   const source = {
     id: "branch-range",
     kind: "branch-range",
@@ -79,7 +97,8 @@ function deferredFile(stat: ReviewDiffFileStat, patch?: { diff: string; truncate
   });
   return renderDiff(
     { selectedSection: selectedSection!, environmentId: EnvironmentId.make("local"), cwd: "/repo" },
-    patch ? { ...source, ...patch, diffHash: "file" } : undefined,
+    patch ? { ...source, diffHash: "file", ...patch } : undefined,
+    viewed,
   );
 }
 
@@ -173,4 +192,29 @@ it("shows the size notice once after the last block of a truncated split file", 
   expect(
     diff.nativeReviewDiffData.rows.filter((row) => row.kind === "notice").map((row) => row.text),
   ).toContain(notice);
+});
+
+it("keeps a pending file's selection and viewed marker when a split patch arrives", () => {
+  const stat = { path: "asset.png", previousPath: null, additions: 0, deletions: 0, binary: true };
+  const pending = deferredFile(stat);
+  const pendingId = pending.allFiles[0]!.id;
+  const reply = { diff: splitBinaryPatch, truncated: false };
+  const loaded = deferredFile(stat, reply, [pendingId]);
+  const ids = loaded.nativeReviewDiffData.files.map((file) => file.id);
+  expect(ids[0]).toBe(pendingId);
+  expect(new Set(ids).size).toBe(2);
+  expect(
+    resolveSelectedReviewFileId({
+      selection: { sectionId: "git:branch-range", fileId: pendingId },
+      sectionId: "git:branch-range",
+      availableFileIds: ids,
+    }),
+  ).toBe(pendingId);
+  expect(loaded.viewedFileIds).toEqual([pendingId]);
+  const refreshed = deferredFile(stat, {
+    diff: splitBinaryPatch.replace("-old-target", "-other-target"),
+    truncated: false,
+    diffHash: "new-file",
+  });
+  expect(refreshed.nativeReviewDiffData.files.map((file) => file.id)).toEqual(ids);
 });

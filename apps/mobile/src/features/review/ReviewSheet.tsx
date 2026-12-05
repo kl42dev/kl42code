@@ -370,7 +370,7 @@ function ReviewFileNavigator({ files, sectionId, onSelectFile, ref }: ReviewFile
       <AppBar
         title={gt("Changed files")}
         subtitle={gt("{count, plural, one {{count} file} other {{count} files}}", {
-          count: files.length,
+          count: new Set(files.map((file) => file.path)).size,
         })}
         hideBottomBorder
       />
