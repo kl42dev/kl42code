@@ -6,14 +6,19 @@ import * as NodePath from "node:path";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeZlib from "node:zlib";
 
-import { checkLibraryFileNamespace } from "@t3tools/contracts/library";
 import * as Schema from "effect/Schema";
 
+import { type AuthenticatedBackupArchive, BackupCryptoError } from "./backupCrypto.ts";
 import {
   BACKUP_DATABASE,
   BACKUP_IDENTITY,
   backupMemberTotal,
+  type BackupArchiveVersion,
   isBackupMemberName,
+  isBackupSecretMember,
+  makeBackupNamespace,
+  MAX_BACKUP_RECORD_BYTES,
+  PORTABLE_BACKUP_RECORD_OVERHEAD,
 } from "./backupLayout.ts";
 
 const BLOCK_SIZE = 512;
@@ -24,8 +29,7 @@ const PAX_FILE_NAME = "PaxPath";
 const USTAR = Buffer.from("ustar\x0000");
 const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-const BackupManifest = Schema.Struct({
-  formatVersion: Schema.Literal(1),
+const manifestFields = {
   serverVersion: Schema.String,
   environmentId: Schema.String,
   maxMigrationId: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -41,10 +45,20 @@ const BackupManifest = Schema.Struct({
       digest: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
     }),
   ),
+};
+const LegacyBackupManifest = Schema.Struct({ formatVersion: Schema.Literal(1), ...manifestFields });
+const PortableBackupManifest = Schema.Struct({
+  formatVersion: Schema.Literal(2),
+  secretStoreFormat: Schema.Literal(2),
+  ...manifestFields,
 });
-export type BackupManifest = typeof BackupManifest.Type;
+export type BackupManifest = typeof LegacyBackupManifest.Type | typeof PortableBackupManifest.Type;
+type BackupMetadata =
+  | Omit<typeof LegacyBackupManifest.Type, "sha256">
+  | Omit<typeof PortableBackupManifest.Type, "sha256">;
 
-const decodeManifest = Schema.decodeUnknownSync(Schema.fromJsonString(BackupManifest));
+const legacyManifest = Schema.decodeUnknownSync(Schema.fromJsonString(LegacyBackupManifest));
+const portableManifest = Schema.decodeUnknownSync(Schema.fromJsonString(PortableBackupManifest));
 
 export class BackupTarError extends Schema.TaggedError<
   BackupTarError,
@@ -68,11 +82,23 @@ export class BackupTarError extends Schema.TaggedError<
 }
 
 const isBackupTarError = Schema.is(BackupTarError);
+const isBackupCryptoError = Schema.is(BackupCryptoError);
 
-function checkMemberNamespace(members: ReadonlyArray<{ readonly name: string }>) {
-  if (checkLibraryFileNamespace(members.map(({ name }) => ({ path: name }))) !== null) {
-    throw new BackupTarError({ reason: "entry" });
+function checkedMemberTotal(
+  name: string,
+  size: number,
+  total: number,
+  version: BackupArchiveVersion,
+) {
+  if (
+    isBackupSecretMember(name, version) &&
+    size > MAX_BACKUP_RECORD_BYTES + (version === 2 ? PORTABLE_BACKUP_RECORD_OVERHEAD : 0)
+  ) {
+    throw new BackupCryptoError({ reason: "record_size" });
   }
+  const next = backupMemberTotal(name, size, total, version);
+  if (next === undefined) throw new BackupTarError({ reason: "entry" });
+  return next;
 }
 
 function padding(size: number) {
@@ -131,44 +157,52 @@ function* fileHeaders(name: string, size: number) {
   yield tarHeader(PAX_FILE_NAME, size, "0");
 }
 
+export type BackupTarEntry = { readonly name: string } & (
+  | { readonly path: string }
+  | { readonly size: number; readonly stream: () => AsyncIterable<Buffer> }
+);
+
 export async function* packBackupTar(
-  entries: ReadonlyArray<{ readonly name: string; readonly path: string }>,
-  metadata: Omit<BackupManifest, "sha256">,
+  entries: ReadonlyArray<BackupTarEntry>,
+  metadata: BackupMetadata,
 ): AsyncGenerator<Buffer> {
-  checkMemberNamespace(entries);
+  const { formatVersion: version } = metadata;
+  const admit = makeBackupNamespace(version);
+  for (const { name } of entries) {
+    if (!admit(name)) throw new BackupTarError({ reason: "entry" });
+  }
   const sha256: Array<BackupManifest["sha256"][number]> = [];
   let total = 0;
-  for (const { name, path } of entries) {
-    if (!isBackupMemberName(name)) throw new BackupTarError({ reason: "entry" });
+  for (const entry of entries) {
+    const secret = isBackupSecretMember(entry.name, version);
     try {
       const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = NodeFS.constants;
-      const file = await NodeFSP.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-      try {
-        const stat = await file.stat();
-        if (!stat.isFile()) throw new BackupTarError({ reason: "source" });
-        const size = stat.size;
-        const next = backupMemberTotal(name, size, total);
-        if (next === undefined) throw new BackupTarError({ reason: "entry" });
-        total = next;
-        yield* fileHeaders(name, size);
-        const hash = NodeCrypto.createHash("sha256");
-        let length = 0;
-        const stream: AsyncIterable<Buffer> = file.createReadStream({ end: size });
-        for await (const bytes of stream) {
-          length += bytes.length;
-          if (length > size) throw new BackupTarError({ reason: "source" });
-          hash.update(bytes);
-          yield bytes;
-        }
-        if (length !== size) throw new BackupTarError({ reason: "source" });
-        sha256.push({ name, digest: hash.digest("hex") });
-        yield Buffer.alloc(padding(size));
-      } finally {
-        await file.close();
+      if (version === 2 && secret && "path" in entry)
+        throw new BackupTarError({ reason: "source" });
+      await using file =
+        "path" in entry
+          ? await NodeFSP.open(entry.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+          : undefined;
+      const stat = await file?.stat();
+      if (stat !== undefined && !stat.isFile()) throw new BackupTarError({ reason: "source" });
+      const size = "size" in entry ? entry.size : stat!.size;
+      total = checkedMemberTotal(entry.name, size, total, version);
+      yield* fileHeaders(entry.name, size);
+      const hash = NodeCrypto.createHash("sha256");
+      let length = 0;
+      const stream = "stream" in entry ? entry.stream() : file!.createReadStream({ end: size });
+      for await (const bytes of stream) {
+        length += bytes.length;
+        if (length > size) throw new BackupTarError({ reason: "source" });
+        hash.update(bytes);
+        yield bytes;
       }
+      if (length !== size) throw new BackupTarError({ reason: "source" });
+      sha256.push({ name: entry.name, digest: hash.digest("hex") });
+      yield Buffer.alloc(padding(size));
     } catch (cause) {
-      if (isBackupTarError(cause)) throw cause;
-      throw new BackupTarError({ reason: "source", cause });
+      if (isBackupTarError(cause) || isBackupCryptoError(cause)) throw cause;
+      throw new BackupTarError({ reason: "source", ...(secret ? {} : { cause }) });
     }
   }
   const manifest = Buffer.from(JSON.stringify({ ...metadata, sha256 }));
@@ -246,25 +280,31 @@ function tarReader(source: AsyncIterable<Buffer>) {
   };
 }
 
-async function readPaxPath(reader: ReturnType<typeof tarReader>, size: number) {
+async function readPaxPath(
+  reader: ReturnType<typeof tarReader>,
+  size: number,
+  version: BackupArchiveVersion,
+) {
   if (size > 2048) throw new BackupTarError({ reason: "entry" });
   const record = textDecoder.decode(await reader.read(size));
   const match = /^([1-9][0-9]*) path=([^\n]+)\n$/.exec(record);
-  if (match === null || Number(match[1]) !== size || !isBackupMemberName(match[2]!)) {
+  if (match === null || Number(match[1]) !== size || !isBackupMemberName(match[2]!, version)) {
     throw new BackupTarError({ reason: "entry" });
   }
   await reader.read(padding(size));
   return match[2]!;
 }
 
+type BackupMemberSink = (name: string, size: number, body: AsyncIterable<Buffer>) => Promise<void>;
+
 async function readTar(
   source: AsyncIterable<Buffer>,
-  destination: string | undefined,
-  signal?: AbortSignal,
+  version: BackupArchiveVersion,
+  consume?: BackupMemberSink,
 ): Promise<BackupManifest> {
   const reader = tarReader(source);
   const digests = new Map<string, string | undefined>();
-  // The authenticated V1 manifest is last and lists digests without sizes.
+  const admit = makeBackupNamespace(version);
   let total = 0;
   let extendedPath: string | undefined;
   let manifest: BackupManifest | undefined;
@@ -277,7 +317,7 @@ async function readTar(
       if (extendedPath !== undefined || header.name !== PAX_HEADER_NAME) {
         throw new BackupTarError({ reason: "entry" });
       }
-      extendedPath = await readPaxPath(reader, header.size);
+      extendedPath = await readPaxPath(reader, header.size, version);
       continue;
     }
     if (extendedPath !== undefined && header.name !== PAX_FILE_NAME) {
@@ -287,35 +327,30 @@ async function readTar(
     extendedPath = undefined;
     if (name === MANIFEST_NAME) {
       if (header.size > MAX_MANIFEST_BYTES) throw new BackupTarError({ reason: "manifest" });
-      manifest = decodeManifest(textDecoder.decode(await reader.read(header.size)));
+      const decode = version === 1 ? legacyManifest : portableManifest;
+      manifest = decode(textDecoder.decode(await reader.read(header.size)), {
+        onExcessProperty: "error",
+      });
     } else {
-      if (!isBackupMemberName(name) || digests.has(name)) {
+      if (!admit(name)) {
         throw new BackupTarError({ reason: "entry" });
       }
       if (digests.size >= MAX_MANIFEST_BYTES / 86) {
         throw new BackupTarError({ reason: "manifest" });
       }
-      const next = backupMemberTotal(name, header.size, total);
-      if (next === undefined) throw new BackupTarError({ reason: "entry" });
-      total = next;
-      if (destination === undefined) {
+      total = checkedMemberTotal(name, header.size, total, version);
+      if (consume === undefined) {
         await reader.skip(header.size);
         digests.set(name, undefined);
       } else {
-        const file = NodePath.join(destination, name);
-        await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true, mode: 0o700 });
         const hash = NodeCrypto.createHash("sha256");
-        await NodeStreamPromises.pipeline(
-          reader.take(header.size),
-          async function* (chunks: AsyncIterable<Buffer>) {
-            for await (const chunk of chunks) {
-              hash.update(chunk);
-              yield chunk;
-            }
-          },
-          NodeFS.createWriteStream(file, { flags: "wx", mode: 0o600 }),
-          { signal },
-        );
+        const body = async function* () {
+          for await (const chunk of reader.take(header.size)) {
+            hash.update(chunk);
+            yield chunk;
+          }
+        };
+        await consume(name, header.size, body());
         digests.set(name, hash.digest("hex"));
       }
     }
@@ -332,13 +367,67 @@ async function readTar(
     manifest.sha256.length !== digests.size ||
     manifest.sha256.some(
       ({ name, digest }) =>
-        (destination !== undefined && digests.get(name) !== digest) || !digests.delete(name),
+        (consume !== undefined && digests.get(name) !== digest) || !digests.delete(name),
     )
   ) {
     throw new BackupTarError({ reason: "manifest" });
   }
-  if (destination === undefined) checkMemberNamespace(manifest.sha256);
   return manifest;
+}
+
+function writeMember(destination: string, signal?: AbortSignal): BackupMemberSink {
+  return async (name, _size, body) => {
+    const file = NodePath.join(destination, name);
+    try {
+      await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true, mode: 0o700 });
+      await NodeStreamPromises.pipeline(
+        body,
+        NodeFS.createWriteStream(file, { flags: "wx", mode: 0o600 }),
+        { signal },
+      );
+    } catch (cause) {
+      if (isBackupSecretMember(name, 1)) throw new BackupTarError({ reason: "tar" });
+      throw cause;
+    }
+  };
+}
+
+async function readCompressedTar(
+  compressed: AsyncIterable<Buffer>,
+  version: BackupArchiveVersion,
+  consume?: BackupMemberSink,
+  signal?: AbortSignal,
+) {
+  try {
+    return await NodeStreamPromises.pipeline(
+      compressed,
+      NodeZlib.createGunzip(),
+      (source: AsyncIterable<Buffer>) => readTar(source, version, consume),
+      { signal },
+    );
+  } catch (cause) {
+    if (isBackupTarError(cause) || isBackupCryptoError(cause)) throw cause;
+    if (cause instanceof Schema.SchemaError) throw new BackupTarError({ reason: "manifest" });
+    throw new BackupTarError({ reason: "tar", cause });
+  }
+}
+
+export function verifyBackupTar(
+  archive: AuthenticatedBackupArchive,
+  destination: string,
+  signal?: AbortSignal,
+): Promise<BackupManifest> {
+  const write = writeMember(destination, signal);
+  return readCompressedTar(
+    archive.compressed,
+    archive.version,
+    async (name, size, body) => {
+      if (!isBackupSecretMember(name, archive.version)) return write(name, size, body);
+      if (archive.version === 2) return archive.verifyRecord(name, size, body);
+      for await (const chunk of body) chunk.fill(0);
+    },
+    signal,
+  );
 }
 
 export async function extractBackupTar(
@@ -346,21 +435,12 @@ export async function extractBackupTar(
   destination: string,
   signal?: AbortSignal,
 ): Promise<BackupManifest> {
-  const read = (output: string | undefined) =>
-    NodeStreamPromises.pipeline(
-      NodeFS.createReadStream(compressedPath),
-      NodeZlib.createGunzip(),
-      (source: AsyncIterable<Buffer>) => readTar(source, output, signal),
-      { signal },
-    );
-  try {
-    // The manifest follows the files. Check the whole namespace before materializing any of it.
-    await read(undefined);
-    return await read(destination);
-  } catch (cause) {
-    if (isBackupTarError(cause)) throw cause;
-    if (cause instanceof Schema.SchemaError)
-      throw new BackupTarError({ reason: "manifest", cause });
-    throw new BackupTarError({ reason: "tar", cause });
-  }
+  // The legacy restore must prove the whole namespace before staging any members.
+  await readCompressedTar(NodeFS.createReadStream(compressedPath), 1, undefined, signal);
+  return readCompressedTar(
+    NodeFS.createReadStream(compressedPath),
+    1,
+    writeMember(destination, signal),
+    signal,
+  );
 }
