@@ -50,7 +50,7 @@ import {
 } from "../diffPanelStore";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { isTestChangedFile } from "@t3tools/shared/changedFileKind";
-import { allFilesBinary } from "@t3tools/shared/gitDiffStats";
+import { allFilesBinary, splitDiffPaths } from "@t3tools/shared/gitDiffStats";
 import { useHideTestFiles } from "./diffs/useHideTestFiles";
 import { useRenderedAppearance } from "../hooks/useTheme";
 import { useStableCallback } from "../hooks/useStableCallback";
@@ -634,14 +634,6 @@ export default function DiffPanel({
   const gitStats = isGitSelection ? selectedGitSource?.files : undefined;
   const fileStats = new Map(gitStats?.map((file) => [file.path, file]));
   const checkpointLineCount = selectedTurn ? turnCheckpointLineCount(selectedTurn) : undefined;
-  const checkpointAvailability = (file: FileDiffMetadata) =>
-    file.hunks.length === 0 ? checkpointLineCount?.(resolveFileDiffPath(file)) : undefined;
-  const isBinaryFile = (file: FileDiffMetadata) =>
-    ("binary" in file && file.binary === true) ||
-    fileStats.get(resolveFileDiffPath(file))?.binary === true ||
-    checkpointAvailability(file) === "binary";
-  const suppressFileCounts = (file: FileDiffMetadata) =>
-    isBinaryFile(file) || checkpointAvailability(file) === "unavailable";
   const sourceLineStat =
     isGitSelection && selectedGitSource?.files
       ? selectedGitSource.files.reduce(
@@ -810,6 +802,18 @@ export default function DiffPanel({
   );
   const allDiffFilesCollapsed = areAllDiffFilesCollapsed(shownFileKeys, collapsedDiffFileKeys);
   const diffLineStat = sourceLineStat ?? getDiffLineStat(renderableFiles);
+  const splitPaths = splitDiffPaths(renderableFiles.map(resolveFileDiffPath));
+  const checkpointAvailability = (file: FileDiffMetadata) =>
+    file.hunks.length === 0 && !splitPaths.has(resolveFileDiffPath(file))
+      ? checkpointLineCount?.(resolveFileDiffPath(file))
+      : undefined;
+  const isBinaryFile = (file: FileDiffMetadata) =>
+    ("binary" in file && file.binary === true) ||
+    (!splitPaths.has(resolveFileDiffPath(file)) &&
+      fileStats.get(resolveFileDiffPath(file))?.binary === true) ||
+    checkpointAvailability(file) === "binary";
+  const suppressFileCounts = (file: FileDiffMetadata) =>
+    isBinaryFile(file) || checkpointAvailability(file) === "unavailable";
   const allBinary = gitStats
     ? allFilesBinary(gitStats)
     : renderableFiles.length > 0 && renderableFiles.every(suppressFileCounts);
@@ -1765,12 +1769,14 @@ export default function DiffPanel({
                             if (isBinaryFile(fileDiff))
                               return gt("This file contains binary data.");
                             if (suppressFileCounts(fileDiff)) return null;
-                            const stat =
-                              fileStats.get(resolveFileDiffPath(fileDiff)) ??
-                              (!lazySource &&
-                              (fileDiff.type !== "new" || fileDiff.additionCharacterCount > 0)
-                                ? getDiffLineStat([fileDiff])
-                                : null);
+                            const path = resolveFileDiffPath(fileDiff);
+                            const stat = splitPaths.has(path)
+                              ? getDiffLineStat([fileDiff])
+                              : (fileStats.get(path) ??
+                                (!lazySource &&
+                                (fileDiff.type !== "new" || fileDiff.additionCharacterCount > 0)
+                                  ? getDiffLineStat([fileDiff])
+                                  : null));
                             return stat ? (
                               <DiffStatLabel
                                 additions={stat.additions}

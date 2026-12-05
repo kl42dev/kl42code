@@ -457,6 +457,33 @@ describe("buildReviewSectionItems", () => {
 });
 
 describe("applyReviewDiffMetadata", () => {
+  it("keeps the text deletion when a symlink is replaced by a binary file", () => {
+    const patch = [
+      "diff --git a/type-change b/type-change",
+      "deleted file mode 120000",
+      "--- a/type-change",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-target",
+      "diff --git a/type-change b/type-change",
+      "new file mode 100644",
+      "Binary files /dev/null and b/type-change differ",
+      "",
+    ].join("\n");
+    const result = applyReviewDiffMetadata(buildReviewParsedDiff(patch, "type-change"), {
+      files: [
+        { path: "type-change", previousPath: null, binary: true, additions: 0, deletions: 0 },
+      ],
+    });
+    if (result.kind !== "files") throw new Error("Expected both patch blocks");
+    expect(result.files).toHaveLength(2);
+    expect(result.files[0]).toMatchObject({ additions: 0, deletions: 1 });
+    expect(result.files[0]).not.toHaveProperty("binary");
+    expect(result.files[0]?.deletionLines).toEqual(["target\n"]);
+    expect(result.files[1]).toMatchObject({ binary: true });
+    expect(result).toMatchObject({ additions: 0, deletions: 0, fileCount: 1 });
+  });
+
   it("uses the checkpoint summary when a pure rename has no binary patch marker", () => {
     const parsed = buildReviewParsedDiff(
       "diff --git a/report.doc b/renamed.doc\nsimilarity index 100%\nrename from report.doc\nrename to renamed.doc\n",

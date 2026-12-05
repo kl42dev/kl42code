@@ -44,25 +44,31 @@ const normalizedFiles = new WeakMap<
     stat: ReviewDiffFileStat;
     diffHash: string;
     locale: string;
-    file: ReviewRenderableFile;
+    files: ReadonlyArray<ReviewRenderableFile>;
   }
 >();
 
-function getCachedReviewFile(
+function getCachedReviewFiles(
   stat: ReviewDiffFileStat,
   diffHash: string,
   patch: ParsedFilePatch | null | undefined,
   resolve: MessageResolver,
   locale: string,
-): ReviewRenderableFile {
+): ReadonlyArray<ReviewRenderableFile> {
   const cached = patch && normalizedFiles.get(patch);
   if (cached && cached.stat === stat && cached.diffHash === diffHash && cached.locale === locale)
-    return cached.file;
+    return cached.files;
   const parsed = patch?._tag === "Success" ? patch.value.parsed : null;
   const sourceFiles = patch?._tag === "Success" ? patch.value.source.files : undefined;
+  const matchingBlocks =
+    parsed?.kind === "files" ? parsed.files.filter((file) => file.path === stat.path) : [];
+  if (matchingBlocks.length > 1) {
+    if (patch) normalizedFiles.set(patch, { stat, diffHash, locale, files: matchingBlocks });
+    return matchingBlocks;
+  }
   const loaded =
     parsed?.kind === "files"
-      ? (parsed.files.find((file) => file.path === stat.path) ??
+      ? (matchingBlocks[0] ??
         (parsed.files.length === 1 &&
         sourceFiles?.length === 1 &&
         sourceFiles[0]?.path === stat.path
@@ -103,8 +109,9 @@ function getCachedReviewFile(
               : resolve(msg("Loading diff…")),
         }),
   };
-  if (patch) normalizedFiles.set(patch, { stat, diffHash, locale, file });
-  return file;
+  const files = [file];
+  if (patch) normalizedFiles.set(patch, { stat, diffHash, locale, files });
+  return files;
 }
 
 function isReviewDiffDebugLoggingEnabled(): boolean {
@@ -257,12 +264,30 @@ export function useReviewDiffData(input: {
       [queries, parsedQuery],
     ),
   );
+  const parsedDiff = useMemo<ReviewParsedDiff>(() => {
+    if (!lazySource?.files) return applyReviewDiffMetadata(previewDiff, selectedSection, messages);
+    const files = lazySource.files.flatMap((stat, index) =>
+      getCachedReviewFiles(stat, lazySource.diffHash, patches[index], messages, locale),
+    );
+    return {
+      kind: "files",
+      files,
+      fileCount: lazySource.files.length,
+      additions: lazySource.files.reduce((total, file) => total + file.additions, 0),
+      deletions: lazySource.files.reduce((total, file) => total + file.deletions, 0),
+      notice: null,
+    };
+  }, [lazySource, previewDiff, selectedSection, patches, messages, locale]);
   const loadVisibleFile = useCallback(
     (fileId: string | null, retry = false) => {
+      const path =
+        parsedDiff.kind === "files"
+          ? (parsedDiff.files.find((file) => file.id === fileId)?.path ?? fileId)
+          : fileId;
       const index =
         fileId === null
           ? (seedIndices[0] ?? -1)
-          : (lazySource?.files?.findIndex((file) => file.path === fileId) ?? -1);
+          : (lazySource?.files?.findIndex((file) => file.path === path) ?? -1);
       if (index < 0) return;
       setRequested((current) => {
         const previous = current.scope === scope ? current.indices : [];
@@ -273,22 +298,18 @@ export function useReviewDiffData(input: {
       if (retry && patches[index]?._tag === "Failure" && queries[index])
         registry.refresh(queries[index]);
     },
-    [lazySource, lazyFiles, scope, patches, queries, registry, seedIndices, hideTestFiles],
+    [
+      parsedDiff,
+      lazySource,
+      lazyFiles,
+      scope,
+      patches,
+      queries,
+      registry,
+      seedIndices,
+      hideTestFiles,
+    ],
   );
-  const parsedDiff = useMemo<ReviewParsedDiff>(() => {
-    if (!lazySource?.files) return applyReviewDiffMetadata(previewDiff, selectedSection, messages);
-    const files = lazySource.files.map((stat, index) =>
-      getCachedReviewFile(stat, lazySource.diffHash, patches[index], messages, locale),
-    );
-    return {
-      kind: "files",
-      files,
-      fileCount: files.length,
-      additions: files.reduce((total, file) => total + file.additions, 0),
-      deletions: files.reduce((total, file) => total + file.deletions, 0),
-      notice: null,
-    };
-  }, [lazySource, previewDiff, selectedSection, patches, messages, locale]);
   const headerDiffSummary = useMemo(
     () => formatHeaderDiffSummary(parsedDiff, selectedSection?.files),
     [parsedDiff, selectedSection?.files],

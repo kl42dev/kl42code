@@ -21,3 +21,13 @@ export function binaryGitPatchFileIndices(patch: string, fileCount: number): Rea
   // Only align by index when the renderer accounted for every Git file header.
   return index + 1 === fileCount ? indices : new Set();
 }
+
+export function splitDiffPaths(paths: Iterable<string>): ReadonlySet<string> {
+  const seen = new Set<string>();
+  const split = new Set<string>();
+  for (const path of paths) {
+    if (seen.has(path)) split.add(path);
+    else seen.add(path);
+  }
+  return split;
+}

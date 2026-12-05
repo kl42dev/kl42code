@@ -8,7 +8,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-repositories";
 import type { ReviewDiffPreviewSource } from "@t3tools/contracts";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
-import { binaryGitPatchFileIndices } from "@t3tools/shared/gitDiffStats";
+import { binaryGitPatchFileIndices, splitDiffPaths } from "@t3tools/shared/gitDiffStats";
 import * as Arr from "effect/Array";
 import { pipe } from "effect/Function";
 import * as Order from "effect/Order";
@@ -767,11 +767,12 @@ export function applyReviewDiffMetadata(
       : resolve(msg("This preview exceeds the size limit. Changes shown are incomplete."))
     : previewDiff.notice;
   if (previewDiff.kind !== "files") return { ...previewDiff, notice };
+  const splitPaths = splitDiffPaths(previewDiff.files.map((file) => file.path));
   if (!selectedSection?.files) {
     const lineCount = selectedSection?.checkpointLineCount;
     const files = lineCount
       ? previewDiff.files.map((file) => {
-          if (file.binary || file.rows.length > 0) return file;
+          if (file.binary || file.rows.length > 0 || splitPaths.has(file.path)) return file;
           const availability = lineCount(file.path);
           if (availability === "binary") return { ...file, binary: true };
           if (availability === "unavailable") return { ...file, lineCountUnavailable: true };
@@ -790,7 +791,7 @@ export function applyReviewDiffMetadata(
   const stats = new Map(selectedSection.files.map((file) => [file.path, file]));
   const files = previewDiff.files.map((file) => {
     const stat = stats.get(file.path);
-    if (!stat) return file;
+    if (!stat || splitPaths.has(file.path)) return file;
     const { additions, deletions, binary } = stat;
     return { ...file, additions, deletions, ...(binary ? { binary: true } : {}) };
   });
