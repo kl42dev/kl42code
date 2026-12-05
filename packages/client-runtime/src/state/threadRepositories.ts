@@ -315,21 +315,6 @@ export function turnChanges(turn: TurnChangesSource): TurnChanges {
   return { rootFiles: turn.files, repositories, totals };
 }
 
-export function turnDiffHeaderTotals(turn: TurnChangesSource | undefined, sectionKey?: string) {
-  const scope =
-    sectionKey === undefined || sectionKey === ROOT_SECTION_KEY
-      ? turn
-      : turn?.repositories?.find((repository) => repository.repositoryPath === sectionKey);
-  if (!scope) return undefined;
-  const totals = sectionKey === undefined ? turnChanges(scope).totals : changedFileTotals(scope);
-  if (totals.additions || totals.deletions || totals.allBinary) return totals;
-  const scopes = sectionKey === undefined ? [scope, ...(turn?.repositories ?? [])] : [scope];
-  const reported = scopes.some(
-    ({ files, filesTotal }) => filesTotal || files.some(({ binary }) => binary !== undefined),
-  );
-  return reported ? totals : undefined;
-}
-
 /**
  * Whether a turn has changes to show. The thread folder's own checkpoint need not be ready: a
  * plain folder holding repositories never has one, and its turns still change those repositories.

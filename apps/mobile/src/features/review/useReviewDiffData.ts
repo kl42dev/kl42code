@@ -1,8 +1,7 @@
 import { msg, useLocale, useMessages } from "gt-react-native";
 import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
-import { turnDiffHeaderTotals } from "@t3tools/client-runtime/state/thread-repositories";
-import { allFilesBinary } from "@t3tools/shared/gitDiffStats";
+import { sumDisplayedDiffCounts } from "@t3tools/shared/gitDiffStats";
 
 import { parseReviewInlineComments } from "./reviewCommentSelection";
 import { getCachedNativeReviewDiffData } from "./nativeReviewDiffAdapter";
@@ -72,7 +71,7 @@ function getCachedReviewFiles(
       const last = matchingBlocks.length - 1;
       matchingBlocks[last] = {
         ...matchingBlocks[last]!,
-        notice: resolve(msg("File preview exceeds the size limit. Counts include all changes.")),
+        notice: resolve(msg("This preview exceeds the size limit. Changes shown are incomplete.")),
       };
     }
     if (patch) normalizedFiles.set(patch, { stat, diffHash, locale, files: matchingBlocks });
@@ -143,41 +142,6 @@ function logReviewDiffDiagnostic(message: string, details?: Record<string, unkno
   console.log(`[review-sheet] ${message}`);
 }
 
-function formatHeaderDiffSummary(
-  parsedDiff: ReviewParsedDiff,
-  files?: ReviewSectionItem["files"],
-  checkpointTotals?: ReturnType<typeof turnDiffHeaderTotals>,
-): {
-  readonly additions: string | null;
-  readonly deletions: string | null;
-} {
-  if (checkpointTotals) {
-    if (checkpointTotals.allBinary) return { additions: null, deletions: null };
-    const additions = formatDiffCount(checkpointTotals.additions);
-    const deletions = formatDiffCount(checkpointTotals.deletions);
-    return { additions: `+${additions}`, deletions: `-${deletions}` };
-  }
-  if (files && allFilesBinary(files, parsedDiff.kind === "files" ? parsedDiff.files : undefined)) {
-    return { additions: null, deletions: null };
-  }
-  if (files) {
-    return {
-      additions: `+${formatDiffCount(files.reduce((total, file) => total + file.additions, 0))}`,
-      deletions: `-${formatDiffCount(files.reduce((total, file) => total + file.deletions, 0))}`,
-    };
-  }
-  if (
-    parsedDiff.kind !== "files" ||
-    (parsedDiff.files.length > 0 &&
-      parsedDiff.files.every((file) => file.binary || file.lineCountUnavailable))
-  )
-    return { additions: null, deletions: null };
-  return {
-    additions: `+${formatDiffCount(parsedDiff.additions)}`,
-    deletions: `-${formatDiffCount(parsedDiff.deletions)}`,
-  };
-}
-
 const EMPTY_REVIEW_FILES: ReadonlyArray<ReviewRenderableFile> = [];
 
 export function useReviewDiffData(input: {
@@ -188,7 +152,7 @@ export function useReviewDiffData(input: {
   readonly draftMessage: string;
   readonly draftContext: OrchestrationMessageContext | undefined;
   /** Shows one folder of a turn's patch; `folders` lists every folder, NUL-separated. */
-  readonly repositoryFilter: Readonly<{ key: string; folder: string; folders: string }> | null;
+  readonly repositoryFilter: Readonly<{ folder: string; folders: string }> | null;
 }) {
   const { draftMessage, draftContext, selectedSection, threadKey } = input;
   const messages = useMessages();
@@ -330,11 +294,6 @@ export function useReviewDiffData(input: {
       hideTestFiles,
     ],
   );
-  const repositoryKey = input.repositoryFilter?.key;
-  const headerDiffSummary = useMemo(() => {
-    const totals = turnDiffHeaderTotals(selectedSection?.checkpoint, repositoryKey);
-    return formatHeaderDiffSummary(parsedDiff, selectedSection?.files, totals);
-  }, [parsedDiff, selectedSection?.files, selectedSection?.checkpoint, repositoryKey]);
   const inlineReviewComments = parseReviewInlineComments(draftMessage, draftContext, messages);
   const selectedSectionInlineComments = useMemo(() => {
     if (!selectedSectionId || inlineReviewComments.length === 0) {
@@ -358,6 +317,17 @@ export function useReviewDiffData(input: {
     parsedDiff: fileFilter.parsed,
     comments: selectedSectionInlineComments,
   });
+  const headerDiffSummary = useMemo(() => {
+    const totals = sumDisplayedDiffCounts(
+      nativeReviewDiffData.files.map((file) =>
+        file.binary || file.lineCountUnavailable ? null : file,
+      ),
+    );
+    return {
+      additions: totals === null ? null : `+${formatDiffCount(totals.additions)}`,
+      deletions: totals === null ? null : `-${formatDiffCount(totals.deletions)}`,
+    };
+  }, [nativeReviewDiffData.files]);
   const pendingReviewCommentCount = inlineReviewComments.length;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records review perf marks and diagnostic logs once a parsed diff has committed

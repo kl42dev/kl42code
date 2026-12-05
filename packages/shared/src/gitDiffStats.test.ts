@@ -1,6 +1,7 @@
 import { expect, it } from "vite-plus/test";
 
-import { allFilesBinary, binaryGitPatchFileIndices } from "./gitDiffStats.ts";
+import { binaryGitPatchFileIndices, sumDisplayedDiffCounts } from "./gitDiffStats.ts";
+import reviewHeaderFixtures from "./testing/reviewHeaderFixtures.json" with { type: "json" };
 
 it("classifies only LF-delimited patch headers before the first hunk", () => {
   const patch = [
@@ -14,14 +15,22 @@ it("classifies only LF-delimited patch headers before the first hunk", () => {
   expect([...binaryGitPatchFileIndices(patch, 2)]).toEqual([1]);
 });
 
-it("combines legacy path statistics with positive evidence from loaded patches", () => {
-  const stat = { path: "report.doc", additions: 0, deletions: 0 };
-  const binary = { path: stat.path, binary: true };
-  expect(allFilesBinary([stat], [binary])).toBe(true);
-  expect(allFilesBinary([stat, { ...stat, path: "pending.doc" }], [binary])).toBe(false);
-  expect(allFilesBinary([stat], [binary, { path: stat.path }])).toBe(false);
-  expect(allFilesBinary([stat], [{ ...binary, path: "other.doc" }])).toBe(false);
-  const refreshed = { path: "-leading.txt", additions: 2, deletions: 1 };
-  expect(allFilesBinary([refreshed], [{ path: refreshed.path, binary: true }])).toBe(false);
-  expect(allFilesBinary([{ ...stat, binary: false }], [binary])).toBe(false);
+it.each([
+  ...reviewHeaderFixtures.cases,
+  { name: "no displayed rows", webRows: [], web: null, mobileRows: null, mobile: null },
+])("sums the recorded file rows for $name", (example) => {
+  for (const [runs, expected] of [
+    [example.webRows, example.web],
+    [example.mobileRows, example.mobile],
+  ] as const) {
+    if (runs === null) continue;
+    const rows = runs.flatMap(({ count, counts }) =>
+      Array.from({ length: count }, () =>
+        counts === null ? null : { additions: counts[0]!, deletions: counts[1]! },
+      ),
+    );
+    const total = sumDisplayedDiffCounts(rows);
+    expect(total === null).toBe(rows.every((row) => row === null));
+    expect(total === null ? null : [total.additions, total.deletions]).toEqual(expected);
+  }
 });

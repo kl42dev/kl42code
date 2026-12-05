@@ -1,19 +1,18 @@
-export function allFilesBinary(
-  files: readonly { path?: string; binary?: boolean; additions?: number; deletions?: number }[],
-  loadedFiles?: ReadonlyArray<{ readonly path: string; readonly binary?: boolean }>,
-): boolean {
-  if (!loadedFiles?.length) return files.length > 0 && files.every((file) => file.binary === true);
-  const loaded = new Map<string | undefined, boolean>();
-  for (const { path, binary } of loadedFiles) {
-    loaded.set(path, binary === true && loaded.get(path) !== false);
+export function allFilesBinary(files: ReadonlyArray<{ readonly binary?: boolean }>): boolean {
+  return files.length > 0 && files.every((file) => file.binary === true);
+}
+
+export function sumDisplayedDiffCounts(
+  rows: Iterable<{ readonly additions: number; readonly deletions: number } | null>,
+) {
+  let total: { additions: number; deletions: number } | null = null;
+  for (const row of rows) {
+    if (row === null) continue;
+    total ??= { additions: 0, deletions: 0 };
+    total.additions += row.additions;
+    total.deletions += row.deletions;
   }
-  return (
-    files.length > 0 &&
-    files.every(
-      ({ path, binary, additions, deletions }) =>
-        binary ?? (additions === 0 && deletions === 0 && loaded.get(path) === true),
-    )
-  );
+  return total;
 }
 
 export function binaryGitPatchFileIndices(patch: string, fileCount: number): ReadonlySet<number> {

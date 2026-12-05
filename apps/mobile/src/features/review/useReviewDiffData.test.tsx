@@ -1,8 +1,11 @@
+import * as NodeZlib from "node:zlib";
 import { RegistryContext } from "@effect/atom-react";
+import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
 import {
   CHECKPOINT_DIFF_TRUNCATED_MARKER,
   CheckpointRef,
+  CheckpointScopeId,
   EnvironmentId,
   type ReviewDiffFileStat,
   type ReviewDiffPreviewSource,
@@ -12,7 +15,9 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vite-plus/test";
 
+import reviewHeaderFixtures from "../../../../../packages/shared/src/testing/reviewHeaderFixtures.json";
 import { reviewEnvironment } from "../../state/review";
+import { reviewTurnDiffText } from "../../state/reviewTurnDiffs";
 import { useReviewFileVisibility } from "./reviewFileVisibility";
 import { buildReviewSectionItems } from "./reviewModel";
 import { resolveSelectedReviewFileId } from "./reviewPaneSelection";
@@ -103,7 +108,7 @@ function deferredFile(
 }
 
 function turnSection(
-  checkpoint: Pick<ThreadCheckpointSummary, "files" | "filesTotal">,
+  checkpoint: Pick<ThreadCheckpointSummary, "files" | "filesTotal" | "repositories">,
   diff: string,
 ) {
   return buildReviewSectionItems({
@@ -124,17 +129,77 @@ function turnSection(
   })[0]!;
 }
 
-it("uses the checkpoint stat for the Turn header and keeps the text block's own count", () => {
+it.each(reviewHeaderFixtures.cases)("matches the displayed mobile rows for $name", (example) => {
+  const fixture =
+    reviewHeaderFixtures.fixtures[example.fixture as keyof typeof reviewHeaderFixtures.fixtures];
+  const diff =
+    fixture.diff ?? NodeZlib.gunzipSync(Buffer.from(fixture.diffGzip!, "base64")).toString();
+  const files = (
+    fixture.filesGzip
+      ? JSON.parse(NodeZlib.gunzipSync(Buffer.from(fixture.filesGzip, "base64")).toString())
+      : fixture.files
+  ) as ReadonlyArray<ReviewDiffFileStat & { readonly kind: string }>;
+  const repositories = fixture.repositories.map((repository) => ({
+    scopeId: CheckpointScopeId.make(repository.repositoryPath),
+    name: repository.name,
+    repositoryPath: repository.repositoryPath,
+    cwd: repository.repositoryPath,
+    files: repository.files,
+    baselineMissing: false,
+    ...(repository.checkpointRelativePath === null
+      ? {}
+      : { relativePath: repository.checkpointRelativePath }),
+  }));
+  const section = turnSection(
+    {
+      files,
+      repositories,
+      ...(fixture.filesTotal === null ? {} : { filesTotal: fixture.filesTotal }),
+    },
+    reviewTurnDiffText({ diff, repositories: fixture.repositories }),
+  );
+  const group = section.repositoryGroups?.find((candidate) => candidate.key === example.folder);
+  if (example.folder !== null) expect(Boolean(group)).toBe(example.mobilePickerAvailable);
+  if (!example.mobilePickerAvailable) return;
+
+  const data = fixture.deferred
+    ? deferredFile(files[0]!, diff === "" ? undefined : { diff, truncated: fixture.truncated })
+    : renderDiff({
+        selectedSection: section,
+        repositoryFilter: group
+          ? {
+              folder: group.relativePath,
+              folders: section.repositoryGroups!.map(({ relativePath }) => relativePath).join("\0"),
+            }
+          : null,
+      });
+  const displayed = data.nativeReviewDiffData.rows.filter(
+    (row) => row.kind === "file" && !row.binary,
+  );
+  const rowTotal = displayed.length
+    ? [
+        displayed.reduce((total, row) => total + (row.additions ?? 0), 0),
+        displayed.reduce((total, row) => total + (row.deletions ?? 0), 0),
+      ]
+    : null;
+  expect(rowTotal).toEqual(example.mobile);
+  expect(data.headerDiffSummary).toEqual({
+    additions: rowTotal ? `+${formatDiffCount(rowTotal[0]!)}` : null,
+    deletions: rowTotal ? `-${formatDiffCount(rowTotal[1]!)}` : null,
+  });
+});
+
+it("keeps the text block's own count in a split Turn header", () => {
   const section = turnSection(
     { files: [{ path: "asset.png", kind: "modified", additions: 0, deletions: 0, binary: true }] },
     splitBinaryPatch,
   );
   const diff = renderDiff({ selectedSection: section });
   expect(diff.allFiles).toMatchObject([{ deletions: 1 }, { binary: true }]);
-  expect(diff.headerDiffSummary).toEqual({ additions: null, deletions: null });
+  expect(diff.headerDiffSummary).toEqual({ additions: "+0", deletions: "-1" });
 });
 
-it("retains a measured addition outside a bounded checkpoint patch", () => {
+it("hides the counters when every listed block in a bounded checkpoint lacks counts", () => {
   const paths = Array.from({ length: 201 }, (_, index) => `after/${index}.dat`);
   const renames = paths
     .map(
@@ -153,7 +218,7 @@ it("retains a measured addition outside a bounded checkpoint patch", () => {
   );
   const diff = renderDiff({ selectedSection: section });
   expect(diff.allFiles).toHaveLength(201);
-  expect(diff.headerDiffSummary).toEqual({ additions: "+1", deletions: "-0" });
+  expect(diff.headerDiffSummary).toEqual({ additions: null, deletions: null });
 });
 
 it("uses patch evidence for a legacy checkpoint with an unflagged zero count", () => {
@@ -186,8 +251,8 @@ it("shows the size notice once after the last block of a truncated split file", 
     { diff: patch, truncated: true },
   );
   expect(diff.allFiles).toMatchObject([{ deletions: 1 }, { additions: lines }]);
-  expect(diff.headerDiffSummary).toEqual({ additions: "+5,250", deletions: "-1" });
-  const notice = "File preview exceeds the size limit. Counts include all changes.";
+  expect(diff.headerDiffSummary).toEqual({ additions: "+4,744", deletions: "-1" });
+  const notice = "This preview exceeds the size limit. Changes shown are incomplete.";
   expect(diff.allFiles.map((file) => file.notice)).toEqual([undefined, notice]);
   expect(
     diff.nativeReviewDiffData.rows.filter((row) => row.kind === "notice").map((row) => row.text),

@@ -1,0 +1,991 @@
+{
+  "fixtures": {
+    "text": {
+      "diff": "diff --git a/notes.txt b/notes.txt\nindex e79c5e8..6d0e1cf 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1,2 @@\n initial\n+one more\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "notes.txt",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 1,
+          "deletions": 0
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "empty": {
+      "diff": "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "empty.txt",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 0,
+          "deletions": 0
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "rename": {
+      "diff": "diff --git a/old name.md b/renamed.md\nsimilarity index 100%\nrename from old name.md\nrename to renamed.md\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "renamed.md",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 0,
+          "deletions": 0
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "mode": {
+      "diff": "diff --git a/script.sh b/script.sh\nold mode 100644\nnew mode 100755\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "script.sh",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 0,
+          "deletions": 0
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "binary": {
+      "diff": "diff --git a/file-000.dat b/file-000.dat\nindex a053896..adb39b7 100644\nBinary files a/file-000.dat and b/file-000.dat differ\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "file-000.dat",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "binary": true
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "renamesCurrent": {
+      "diff": null,
+      "diffGzip": "H4sIAAAAAAAC/5XaMY4YuQFE0XxPMYnDtfTZJJt9nFloxhjAWgFjBd7bO1KwBVcBFZIEWNmP3reP9/eX33//18fPl9cvf7y9//h8+/L169d/fnv9+fLHl9f3n2+fv86//efj+8e/Xz8/fv718vHnt7f/vvD16z9++3z78/X728v754/vL3//4NfTzx8vf//o2/8dRUZpRzGjhNEho6MdHWZ0hNFLRq929DKjVxidMjrb0WlGZxhdMrra0WVGVxjdMrrb0W1Gdxi9ZfRuR28zeofRI6OnHT1m9ITRR0afdvQxo48fRYpEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFGlKk0RZpmCKNUKQhRRptkYYp0ghFGlKk0RZpmCKNUKQhRRptkYYp0ghFGlKk0RZpmCKNUKQhRRptkYYp0ghFGlKk0RZpmCKNUKQhRRptkYYp0ghFGlKk0RZpmCKNUKQhRRptkYYp0ghFuqRIV1ukyxTpCkW6pEhXW6TLFOkKRbqkSFdbpMsU6QpFuqRIV1ukyxTpCkW6pEhXW6TLFOkKRbqkSFdbpMsU6QpFuqRIV1ukyxTpCkW6pEhXW6TLFOkKRbqkSFdbpMsU6QpFuqRIV1ukyxTpCkWaUqTZFmmaIs1QpClFmm2RpinSDEWaUqTZFmmaIs1QpClFmm2RpinSDEWaUqTZFmmaIs1QpClFmm2RpinSDEWaUqTZFmmaIs1QpClFmm2RpinSDEWaUqTZFmmaIs1QpClFmm2RpinSDEVaUqTVFmmZIq1QpCVFWm2RlinSCkVaUqTVFmmZIq1QpCVFWm2RlinSCkVaUqTVFmmZIq1QpCVFWm2RlinSCkVaUqTVFmmZIq1QpCVFWm2RlinSCkVaUqTVFmmZIq1QpCVFWm2RlinSCkXaUqTdFmmbIu1QpC1F2m2RtinSDkXaUqTdFmmbIu1QpC1F2m2RtinSDkXaUqTdFmmbIu1QpC1F2m2RtinSDkXaUqTdFmmbIu1QpC1F2m2RtinSDkXaUqTdFmmbIu1QpC1F2m2RtinSDkW6pUh3W6TbFOkORbqlSHdbpNsU6Q5FuqVId1uk2xTpDkW6pUh3W6TbFOkORbqlSHdbpNsU6Q5FuqVId1uk2xTpDkW6pUh3W6TbFOkORbqlSHdbpNsU6Q5FuqVId1uk2xTpDkW6pUh3W6TbFOkORTpSpNMW6ZginVCkI0U6bZGOKdIJRTpSpNMW6ZginVCkI0U6bZGOKdIJRTpSpNMW6ZginVCkI0U6bZGOKdIJRTpSpNMW6ZginVCkI0U6bZGOKdIJRTpSpNMW6ZginVCkI0U6bZGOKdIJRXqkSE9bpMcU6QlFeqRIT1ukxxTpCUV6pEhPW6THFOkJRXqkSE9bpMcU6QlFeqRIT1ukxxTpCUV6pEhPW6THFOkJRXqkSE9bpMcU6QlFeqRIT1ukxxTpCUV6pEhPW6THFOkJRXqkSE9bpMcU6fFFQsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2R5itkdrtocx27/u/wccpUZp3VsAAA==",
+      "files": [],
+      "filesGzip": "H4sIAAAAAAAC/73avWpcVxiG0Xs5tbD1nP+jq3BvXEyYERkiS0IeBYLxvcekSeHaq9zsD97uqdbn78Pr6fbn8DCcHm+Xt4/39/cfzqfbcDe8vl3+vr68f/v03/fz+9PT3fDX9fn88/Try/n6eL2cf16dzufr7fry/G14uL8bzpeny/+vP67Pp7d/hofb2/vlx90vQ6mhUQ1NamhWQ4saWtXQpoZ2NXSgoVQZUmVIlSFVhlQZUmVIlSFVhlQZUmUYVRlGVYZRlWFUZRhVGUZVhlGVYVRlGFUZRlWGSZVhUmWYVBkmVYZJlWFSZZhUGSZVhkmVYVJlmFUZZlWGWZVhVmWYVRlmVYZZlWFWZZhVGWZVhkWVYVFlWFQZFlWGRZVhUWVYVBkWVYZFlWFRZVhVGVZVhlWVYVVlWFUZVlWGVZVhVWVYVRlWVYZNlWFTZdhUGTZVhk2VYVNl2FQZNlWGTZVhU2XYVRl2VYZdlWFXZdhVGXZVhl2VYVdl2FUZdlWGQ5XhUGU4VBkOVYZDleFQZThUGQ5VhkOV4UBlSBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGch+l4H88i/V3IyqCVIAAA==",
+      "filesTotal": {
+        "count": 201,
+        "additions": 0,
+        "deletions": 0,
+        "allBinary": true
+      },
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "renamesLegacy": {
+      "diff": null,
+      "diffGzip": "H4sIAAAAAAAC/5XaMY4YuQFE0XxPMYnDtfTZJJt9nFloxhjAWgFjBd7bO1KwBVcBFZIEWNmP3reP9/eX33//18fPl9cvf7y9//h8+/L169d/fnv9+fLHl9f3n2+fv86//efj+8e/Xz8/fv718vHnt7f/vvD16z9++3z78/X728v754/vL3//4NfTzx8vf//o2/8dRUZpRzGjhNEho6MdHWZ0hNFLRq929DKjVxidMjrb0WlGZxhdMrra0WVGVxjdMrrb0W1Gdxi9ZfRuR28zeofRI6OnHT1m9ITRR0afdvQxo48fRYpEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFQopEWyRMkQhFGlKk0RZpmCKNUKQhRRptkYYp0ghFGlKk0RZpmCKNUKQhRRptkYYp0ghFGlKk0RZpmCKNUKQhRRptkYYp0ghFGlKk0RZpmCKNUKQhRRptkYYp0ghFGlKk0RZpmCKNUKQhRRptkYYp0ghFuqRIV1ukyxTpCkW6pEhXW6TLFOkKRbqkSFdbpMsU6QpFuqRIV1ukyxTpCkW6pEhXW6TLFOkKRbqkSFdbpMsU6QpFuqRIV1ukyxTpCkW6pEhXW6TLFOkKRbqkSFdbpMsU6QpFuqRIV1ukyxTpCkWaUqTZFmmaIs1QpClFmm2RpinSDEWaUqTZFmmaIs1QpClFmm2RpinSDEWaUqTZFmmaIs1QpClFmm2RpinSDEWaUqTZFmmaIs1QpClFmm2RpinSDEWaUqTZFmmaIs1QpClFmm2RpinSDEVaUqTVFmmZIq1QpCVFWm2RlinSCkVaUqTVFmmZIq1QpCVFWm2RlinSCkVaUqTVFmmZIq1QpCVFWm2RlinSCkVaUqTVFmmZIq1QpCVFWm2RlinSCkVaUqTVFmmZIq1QpCVFWm2RlinSCkXaUqTdFmmbIu1QpC1F2m2RtinSDkXaUqTdFmmbIu1QpC1F2m2RtinSDkXaUqTdFmmbIu1QpC1F2m2RtinSDkXaUqTdFmmbIu1QpC1F2m2RtinSDkXaUqTdFmmbIu1QpC1F2m2RtinSDkW6pUh3W6TbFOkORbqlSHdbpNsU6Q5FuqVId1uk2xTpDkW6pUh3W6TbFOkORbqlSHdbpNsU6Q5FuqVId1uk2xTpDkW6pUh3W6TbFOkORbqlSHdbpNsU6Q5FuqVId1uk2xTpDkW6pUh3W6TbFOkORTpSpNMW6ZginVCkI0U6bZGOKdIJRTpSpNMW6ZginVCkI0U6bZGOKdIJRTpSpNMW6ZginVCkI0U6bZGOKdIJRTpSpNMW6ZginVCkI0U6bZGOKdIJRTpSpNMW6ZginVCkI0U6bZGOKdIJRXqkSE9bpMcU6QlFeqRIT1ukxxTpCUV6pEhPW6THFOkJRXqkSE9bpMcU6QlFeqRIT1ukxxTpCUV6pEhPW6THFOkJRXqkSE9bpMcU6QlFeqRIT1ukxxTpCUV6pEhPW6THFOkJRXqkSE9bpMcU6fFFQsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2UbMNq3ZxphtgtlGzDat2caYbYLZRsw2rdnGmG2C2R5itkdrtocx27/u/wccpUZp3VsAAA==",
+      "files": [],
+      "filesGzip": "H4sIAAAAAAAC/7XaO25TURhG0bm4tsD7vm9GQY8oItkRFiGJ8qBBzJ0IiYqWVR6dX1+3u/X55+Hp9vXr4eZwe/d6ef54Op0+nG9fD8fD0/Plx/Xx7eXTn++Ht/v74+Hb9eH8fvr98Xy9u17O71e35/P19fr48HK4OR0P58v95e/r1/Gf6dz04KZHNz256dlNL256ddObm97ZdK7GXI25GnM15mrM1ZirMVdjrsZcjYOrcXA1Dq7GwdU4uBoHV+PgahxcjYOrcXA1jq7G0dU4uhpHV+PoahxdjaOrcXQ1jq7G0dU4uRonV+PkapxcjZOrcXI1Tq7GydU4uRonV+PsapxdjbOrcXY1zq7G2dU4uxpnV+PsapxdjYurcXE1Lq7GxdW4uBoXV+PialxcjYurcXE1rq7G1dW4uhpXV+PqalxdjaurcXU1rq7G1dW4uRo3V+PmatxcjZurcXM1bq7GzdW4uRo3V+PuatxdjburcXc17q7G3dW4uxp3V+PuatxZjTmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYuTszg5i5OzODmLk7M4OYvT/7M4X34D/aAM4hlHAAA=",
+      "filesTotal": {
+        "count": 201,
+        "additions": 0,
+        "deletions": 0
+      },
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "boundedTurn": {
+      "diff": null,
+      "diffGzip": "H4sIAAAAAAAC/5XaMY4YuQFE0VynmMThWvokm+w+i+FAa40MAZYEzI4B+/aOFGzBVUCFJAFW9qP35dvXry+//fbPb+8vnz/+/vr159vrx0+fPv31y+f3l98/fv76/vr26/zhj2/fv/3r89u39/++fPvx5fU/L3z69JcPb68/Pn9/ffn69vP7y58/+PX0/vPlzx99+b+jyCjtKGaUMDpkdLSjw4yOMDpldLaj04zOMLpkdLWjy4yuMHrJ6NWOXmb0CqNbRnc7us3oDqNHRk87eszoCaO3jN7t6G1G7zD6yOjTjj5m9PGjSJFoi4QpEqFISJFoi4QpEqFISJFoi4QpEqFISJFoi4QpEqFISJFoi4QpEqFISJFoi4QpEqFISJFoi4QpEqFISJFoi4QpEqFISJFoi4QpEqFISJFoi4QpEqFIQ4o02iINU6QRijSkSKMt0jBFGqFIQ4o02iINU6QRijSkSKMt0jBFGqFIQ4o02iINU6QRijSkSKMt0jBFGqFIQ4o02iINU6QRijSkSKMt0jBFGqFIQ4o02iINU6QRijSkSKMt0jBFGqFIU4o02yJNU6QZijSlSLMt0jRFmqFIU4o02yJNU6QZijSlSLMt0jRFmqFIU4o02yJNU6QZijSlSLMt0jRFmqFIU4o02yJNU6QZijSlSLMt0jRFmqFIU4o02yJNU6QZijSlSLMt0jRFmqFIS4q02iItU6QVirSkSKst0jJFWqFIS4q02iItU6QVirSkSKst0jJFWqFIS4q02iItU6QVirSkSKst0jJFWqFIS4q02iItU6QVirSkSKst0jJFWqFIS4q02iItU6QVirSkSKst0jJFWqFIlxTpaot0mSJdoUiXFOlqi3SZIl2hSJcU6WqLdJkiXaFIlxTpaot0mSJdoUiXFOlqi3SZIl2hSJcU6WqLdJkiXaFIlxTpaot0mSJdoUiXFOlqi3SZIl2hSJcU6WqLdJkiXaFIlxTpaot0mSJdoUhbirTbIm1TpB2KtKVIuy3SNkXaoUhbirTbIm1TpB2KtKVIuy3SNkXaoUhbirTbIm1TpB2KtKVIuy3SNkXaoUhbirTbIm1TpB2KtKVIuy3SNkXaoUhbirTbIm1TpB2KtKVIuy3SNkXaoUhHinTaIh1TpBOKdKRIpy3SMUU6oUhHinTaIh1TpBOKdKRIpy3SMUU6oUhHinTaIh1TpBOKdKRIpy3SMUU6oUhHinTaIh1TpBOKdKRIpy3SMUU6oUhHinTaIh1TpBOKdKRIpy3SMUU6oUi3FOlui3SbIt2hSLcU6W6LdJsi3aFItxTpbot0myLdoUi3FOlui3SbIt2hSLcU6W6LdJsi3aFItxTpbot0myLdoUi3FOlui3SbIt2hSLcU6W6LdJsi3aFItxTpbot0myLdoUi3FOlui3SbIt2hSI8U6WmL9JgiPaFIjxTpaYv0mCI9oUiPFOlpi/SYIj2hSI8U6WmL9JgiPaFIjxTpaYv0mCI9oUiPFOlpi/SYIj2hSI8U6WmL9JgiPaFIjxTpaYv0mCI9oUiPFOlpi/SYIj2hSI8U6WmL9JgiPb5IiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w24jZpjXbGLNNMNuI2aY12xizTTDbiNmmNdsYs00w20PM9mjN9jBm+9f9hw9/e3/7949/fH5//fL3/wGESpLT6lsAAA==",
+      "files": [],
+      "filesGzip": "H4sIAAAAAAAC/73avWpcVxiG0Xs5tbD1nP+jq3BvXEyYERkiS0IeBYLxvcekSeHaq9zsD97uqdbn78Pr6fbn8DCcHm+Xt4/39/cfzqfbcDe8vl3+vr68f/v03/fz+9PT3fDX9fn88/Try/n6eL2cf16dzufr7fry/G14uL8bzpeny/+vP67Pp7d/hofb2/vlx90vQ6mhUQ1NamhWQ4saWtXQpoZ2NXSgoVQZUmVIlSFVhlQZUmVIlSFVhlQZUmUYVRlGVYZRlWFUZRhVGUZVhlGVYVRlGFUZRlWGSZVhUmWYVBkmVYZJlWFSZZhUGSZVhkmVYVJlmFUZZlWGWZVhVmWYVRlmVYZZlWFWZZhVGWZVhkWVYVFlWFQZFlWGRZVhUWVYVBkWVYZFlWFRZVhVGVZVhlWVYVVlWFUZVlWGVZVhVWVYVRlWVYZNlWFTZdhUGTZVhk2VYVNl2FQZNlWGTZVhU2XYVRl2VYZdlWFXZdhVGXZVhl2VYVdl2FUZdlWGQ5XhUGU4VBkOVYZDleFQZThUGQ5VhkOV4UBlSBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGciUgUwZyJSBTBnIlIFMGch+l4H88i/V3IyqCVIAAA==",
+      "filesTotal": {
+        "count": 202,
+        "additions": 1,
+        "deletions": 0
+      },
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "binaryLegacy": {
+      "diff": null,
+      "diffGzip": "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",
+      "files": [],
+      "filesGzip": "H4sIAAAAAAAC/7XaPW5TURhF0bm4Nsj7/T9GQY8oItkRFiaJSEKDmDsREg01q7y6n063u/Xp5+Hp7uXL4cPh/nq7vDudTu/Pdy+H4+Hp++XH9fH1+eOf34fX2+14+Hp9OL9dfns8X++vl/Pb1d35fH25Pj48Hz6cjofz5Xb5+/p1/Hc5tjyw5ZEtT2x5ZssLW17Z8saWd7UcazDWYKzBWIOxBmMNxhqMNRhrMNbgwBocWIMDa3BgDQ6swYE1OLAGB9bgwBocWIMja3BkDY6swZE1OLIGR9bgyBocWYMja3BkDU6swYk1OLEGJ9bgxBqcWIMTa3BiDU6swYk1OLMGZ9bgzBqcWYMza3BmDc6swZk1OLMGZ9bgwhpcWIMLa3BhDS6swYU1uLAGF9bgwhpcWIMra3BlDa6swZU1uLIGV9bgyhpcWYMra3BlDW6swY01uLEGN9bgxhrcWIMba3BjDW6swY01uLMGd9bgzhrcWYM7a3BnDe6swZ01uLMGd9VgzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMycScTMzJxJxMzMnEnEzMyfT/nMzn3/GQ2kVRRgAA",
+      "filesTotal": {
+        "count": 201,
+        "additions": 0,
+        "deletions": 0
+      },
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "split": {
+      "diff": "diff --git a/asset.png b/asset.png\ndeleted file mode 120000\nindex 3defea2..0000000\n--- a/asset.png\n+++ /dev/null\n@@ -1 +0,0 @@\n-old-target\n\\ No newline at end of file\ndiff --git a/asset.png b/asset.png\nnew file mode 100644\nindex 0000000..da49f40\nBinary files /dev/null and b/asset.png differ\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "asset.png",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "binary": true
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "legacyMixed": {
+      "diff": "diff --git a/asset.png b/asset.png\ndeleted file mode 120000\nindex 3defea2..0000000\n--- a/asset.png\n+++ /dev/null\n@@ -1 +0,0 @@\n-old-target\n\\ No newline at end of file\ndiff --git a/asset.png b/asset.png\nnew file mode 100644\nindex 0000000..da49f40\nBinary files /dev/null and b/asset.png differ\ndiff --git a/ui.test.ts b/ui.test.ts\nnew file mode 100644\nindex 0000000..bd23433\n--- /dev/null\n+++ b/ui.test.ts\n@@ -0,0 +1 @@\n+assert(1)\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "asset.png",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 0,
+          "deletions": 0
+        },
+        {
+          "path": "ui.test.ts",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 1,
+          "deletions": 0
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "identicalBytes": {
+      "diff": "diff --git a/asset.txt b/asset.txt\ndeleted file mode 120000\nindex 1de5659..0000000\n--- a/asset.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n\\ No newline at end of file\ndiff --git a/asset.txt b/asset.txt\nnew file mode 100644\nindex 0000000..1de5659\n--- /dev/null\n+++ b/asset.txt\n@@ -0,0 +1 @@\n+target\n\\ No newline at end of file\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "asset.txt",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 0,
+          "deletions": 0
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "unicodeLine": {
+      "diff": "diff --git a/format-notes.txt b/format-notes.txt\nindex 9cb7c3a..fecb4cd 100644\n--- a/format-notes.txt\n+++ b/format-notes.txt\n@@ -1 +1,2 @@\n Output examples\n+Heading\u2028GIT binary patch\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "format-notes.txt",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 1,
+          "deletions": 0
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    },
+    "stalePatch": {
+      "diff": "diff --git a/-leading.txt b/-leading.txt\nindex e019be0..2e355f9 100644\nBinary files a/-leading.txt and b/-leading.txt differ\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "-leading.txt",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 2,
+          "deletions": 1
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": true,
+      "truncated": false
+    },
+    "pendingStalePatch": {
+      "diff": "",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "-leading.txt",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 2,
+          "deletions": 1
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": true,
+      "truncated": false
+    },
+    "boundedSplit": {
+      "diff": null,
+      "diffGzip": "H4sIAAAAAAAC/+3PwW7TQBSG0b2f4u7dSRyTQmGVJ+AJ2JjOpLXk2lUy0Dw+TagEomLRZaVzl6PRr+/kcb+PlO7GGsP6+DiNNU3D4a6s6qnG939fmlymUkuO/TiVeFhyiU3fPV8zzrmcIpdtf5PLatX9vial9Hq3ads21rn8XM8/pqnZ7SJtou2uutjtmrRMOdVyqqme/9fmW3xdYi5P0ziXGGqUOceyvxQ0+W31zyt/l3fdx+32pfwleLX6MAybTzefL+V/Gs/Fr/fO5efsdnN13V9f8ttL5tNY76Pvu3g8lGOZ61DHZY7b++Ew3NZyOH6J0zs8ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODi4/+F+AZQKHhAAABAA",
+      "files": [
+        {
+          "path": "split-large.txt",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 5250,
+          "deletions": 1
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": true,
+      "truncated": true
+    },
+    "missingRoot": {
+      "diff": "diff --git a/notes.txt b/notes.txt\nnew file mode 100644\nindex 0000000..512aaa3\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1,3 @@\n+before\rdiff --git a/body b/body\u2028GIT binary patch\n+Binary files a/no and b/no differ\n+@@ header-like\n",
+      "diffGzip": null,
+      "files": [],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [
+        {
+          "name": "src",
+          "repositoryPath": "/work/src",
+          "relativePath": "src",
+          "checkpointRelativePath": "src",
+          "diff": "diff --git a/mode.txt b/mode.txt\nold mode 100644\nnew mode 100755\nindex 42959db..3455ecf\n--- a/mode.txt\n+++ b/mode.txt\n@@ -1 +1,2 @@\n-mode-old\n+mode-new\n+another\n",
+          "files": [
+            {
+              "path": "mode.txt",
+              "previousPath": null,
+              "kind": "modified",
+              "additions": 2,
+              "deletions": 1
+            }
+          ]
+        }
+      ],
+      "deferred": false,
+      "truncated": false
+    },
+    "windows": {
+      "diff": "diff --git a/root.txt b/root.txt\nnew file mode 100644\n--- /dev/null\n+++ b/root.txt\n@@ -0,0 +1,1 @@\n+new0\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "root.txt",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 1,
+          "deletions": 0
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [
+        {
+          "name": "D:\\assets",
+          "repositoryPath": "D:\\assets",
+          "relativePath": "D:/assets",
+          "checkpointRelativePath": null,
+          "diff": "diff --git a/same.txt b/same.txt\nnew file mode 100644\n--- /dev/null\n+++ b/same.txt\n@@ -0,0 +1,7 @@\n+new0\n+new1\n+new2\n+new3\n+new4\n+new5\n+new6\n",
+          "files": [
+            {
+              "path": "same.txt",
+              "previousPath": null,
+              "kind": "modified",
+              "additions": 7,
+              "deletions": 0
+            }
+          ]
+        },
+        {
+          "name": "E:\\assets",
+          "repositoryPath": "E:\\assets",
+          "relativePath": "E:/assets",
+          "checkpointRelativePath": null,
+          "diff": "diff --git a/same.txt b/same.txt\nnew file mode 100644\n--- /dev/null\n+++ b/same.txt\n@@ -0,0 +1,5 @@\n+new0\n+new1\n+new2\n+new3\n+new4\n",
+          "files": [
+            {
+              "path": "same.txt",
+              "previousPath": null,
+              "kind": "modified",
+              "additions": 5,
+              "deletions": 0
+            }
+          ]
+        },
+        {
+          "name": "C:\\work\\lib",
+          "repositoryPath": "C:\\work\\lib",
+          "relativePath": "lib",
+          "checkpointRelativePath": "lib",
+          "diff": "diff --git a/same.txt b/same.txt\nnew file mode 100644\n--- /dev/null\n+++ b/same.txt\n@@ -0,0 +1,2 @@\n+new0\n+new1\n",
+          "files": [
+            {
+              "path": "same.txt",
+              "previousPath": null,
+              "kind": "modified",
+              "additions": 2,
+              "deletions": 0
+            }
+          ]
+        },
+        {
+          "name": "C:\\work\\library",
+          "repositoryPath": "C:\\work\\library",
+          "relativePath": "library",
+          "checkpointRelativePath": "library",
+          "diff": "diff --git a/same.txt b/same.txt\nnew file mode 100644\n--- /dev/null\n+++ b/same.txt\n@@ -0,0 +1,4 @@\n+new0\n+new1\n+new2\n+new3\n",
+          "files": [
+            {
+              "path": "same.txt",
+              "previousPath": null,
+              "kind": "modified",
+              "additions": 4,
+              "deletions": 0
+            }
+          ]
+        }
+      ],
+      "deferred": false,
+      "truncated": false
+    },
+    "hiddenWhitespace": {
+      "diff": "diff --git a/asset.png b/asset.png\ndeleted file mode 120000\nindex 3defea2..0000000\n--- a/asset.png\n+++ /dev/null\n@@ -1 +0,0 @@\n-old-target\n\\ No newline at end of file\ndiff --git a/asset.png b/asset.png\nnew file mode 100644\nindex 0000000..da49f40\nBinary files /dev/null and b/asset.png differ\n",
+      "diffGzip": null,
+      "files": [
+        {
+          "path": "asset.png",
+          "previousPath": null,
+          "kind": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "binary": true
+        }
+      ],
+      "filesGzip": null,
+      "filesTotal": null,
+      "repositories": [],
+      "deferred": false,
+      "truncated": false
+    }
+  },
+  "cases": [
+    {
+      "name": "ordinary text",
+      "fixture": "text",
+      "web": [1, 0],
+      "mobile": [1, 0],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [1, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [1, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "empty text file",
+      "fixture": "empty",
+      "web": null,
+      "mobile": [0, 0],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": null,
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [0, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "pure text rename",
+      "fixture": "rename",
+      "web": [0, 0],
+      "mobile": [0, 0],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [0, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [0, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "mode-only change",
+      "fixture": "mode",
+      "web": [0, 0],
+      "mobile": [0, 0],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [0, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [0, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "all-binary patch",
+      "fixture": "binary",
+      "web": null,
+      "mobile": null,
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": null,
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": null,
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "201 binary renames from current server",
+      "fixture": "renamesCurrent",
+      "web": null,
+      "mobile": null,
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": null,
+          "count": 201
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": null,
+          "count": 201
+        }
+      ]
+    },
+    {
+      "name": "201 binary renames from legacy server",
+      "fixture": "renamesLegacy",
+      "web": [0, 0],
+      "mobile": [0, 0],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [0, 0],
+          "count": 200
+        },
+        {
+          "counts": null,
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [0, 0],
+          "count": 200
+        },
+        {
+          "counts": null,
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "bounded mixed Turn with only binary renames listed",
+      "fixture": "boundedTurn",
+      "web": null,
+      "mobile": null,
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": null,
+          "count": 201
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": null,
+          "count": 201
+        }
+      ]
+    },
+    {
+      "name": "201 legacy binary modifications with patch markers",
+      "fixture": "binaryLegacy",
+      "web": null,
+      "mobile": null,
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": null,
+          "count": 201
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": null,
+          "count": 201
+        }
+      ]
+    },
+    {
+      "name": "symlink replaced by binary content",
+      "fixture": "split",
+      "web": [0, 1],
+      "mobile": [0, 1],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [0, 1],
+          "count": 1
+        },
+        {
+          "counts": null,
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [0, 1],
+          "count": 1
+        },
+        {
+          "counts": null,
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "legacy mixed Turn with split binary and text files",
+      "fixture": "legacyMixed",
+      "web": [1, 1],
+      "mobile": [1, 1],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [0, 1],
+          "count": 1
+        },
+        {
+          "counts": null,
+          "count": 1
+        },
+        {
+          "counts": [1, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [0, 1],
+          "count": 1
+        },
+        {
+          "counts": null,
+          "count": 1
+        },
+        {
+          "counts": [1, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "symlink replaced by identical regular file",
+      "fixture": "identicalBytes",
+      "web": [1, 1],
+      "mobile": [1, 1],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [0, 1],
+          "count": 1
+        },
+        {
+          "counts": [1, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [0, 1],
+          "count": 1
+        },
+        {
+          "counts": [1, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "U+2028 in an added line",
+      "fixture": "unicodeLine",
+      "web": [1, 0],
+      "mobile": [1, 0],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [1, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [1, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "older binary patch held during text statistic refresh",
+      "fixture": "stalePatch",
+      "web": null,
+      "mobile": null,
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": null,
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": null,
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "deferred row before the patch is loaded",
+      "fixture": "pendingStalePatch",
+      "web": [2, 1],
+      "mobile": [2, 1],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [2, 1],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [2, 1],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "one MiB truncated split file",
+      "fixture": "boundedSplit",
+      "web": [4744, 1],
+      "mobile": [4744, 1],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [0, 1],
+          "count": 1
+        },
+        {
+          "counts": [4744, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [0, 1],
+          "count": 1
+        },
+        {
+          "counts": [4744, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "root summary missing beside a child summary",
+      "fixture": "missingRoot",
+      "web": [5, 1],
+      "mobile": [5, 1],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [3, 0],
+          "count": 1
+        },
+        {
+          "counts": [2, 1],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [3, 0],
+          "count": 1
+        },
+        {
+          "counts": [2, 1],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "Windows whole Turn",
+      "fixture": "windows",
+      "web": [19, 0],
+      "mobile": [19, 0],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [1, 0],
+          "count": 1
+        },
+        {
+          "counts": [7, 0],
+          "count": 1
+        },
+        {
+          "counts": [5, 0],
+          "count": 1
+        },
+        {
+          "counts": [2, 0],
+          "count": 1
+        },
+        {
+          "counts": [4, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [1, 0],
+          "count": 1
+        },
+        {
+          "counts": [7, 0],
+          "count": 1
+        },
+        {
+          "counts": [5, 0],
+          "count": 1
+        },
+        {
+          "counts": [2, 0],
+          "count": 1
+        },
+        {
+          "counts": [4, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "Windows root selected",
+      "fixture": "windows",
+      "web": [1, 0],
+      "mobile": [13, 0],
+      "folder": ".",
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [1, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [1, 0],
+          "count": 1
+        },
+        {
+          "counts": [7, 0],
+          "count": 1
+        },
+        {
+          "counts": [5, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "Windows D drive selected",
+      "fixture": "windows",
+      "web": [7, 0],
+      "mobile": null,
+      "folder": "D:\\assets",
+      "mobilePickerAvailable": false,
+      "webRows": [
+        {
+          "counts": [7, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": null
+    },
+    {
+      "name": "Windows E drive selected",
+      "fixture": "windows",
+      "web": [5, 0],
+      "mobile": null,
+      "folder": "E:\\assets",
+      "mobilePickerAvailable": false,
+      "webRows": [
+        {
+          "counts": [5, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": null
+    },
+    {
+      "name": "Windows lib selected",
+      "fixture": "windows",
+      "web": [2, 0],
+      "mobile": [2, 0],
+      "folder": "C:\\work\\lib",
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [2, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [2, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "Windows library selected",
+      "fixture": "windows",
+      "web": [4, 0],
+      "mobile": [4, 0],
+      "folder": "C:\\work\\library",
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [4, 0],
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [4, 0],
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "Turn patch requested with whitespace hidden on web",
+      "fixture": "hiddenWhitespace",
+      "web": [0, 1],
+      "mobile": [0, 1],
+      "folder": null,
+      "mobilePickerAvailable": true,
+      "webRows": [
+        {
+          "counts": [0, 1],
+          "count": 1
+        },
+        {
+          "counts": null,
+          "count": 1
+        }
+      ],
+      "mobileRows": [
+        {
+          "counts": [0, 1],
+          "count": 1
+        },
+        {
+          "counts": null,
+          "count": 1
+        }
+      ]
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
 import { parseDiffFromFile } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
-import { binaryGitPatchFileIndices } from "@t3tools/shared/gitDiffStats";
+import { binaryGitPatchFileIndices, splitDiffPaths } from "@t3tools/shared/gitDiffStats";
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../i18n/messages";
@@ -74,6 +74,37 @@ export function getDiffLineStat(files: ReadonlyArray<FileDiffMetadata>): DiffLin
     },
     { additions: 0, deletions: 0 },
   );
+}
+
+export function diffFileHeaderDisplay(
+  files: ReadonlyArray<FileDiffMetadata>,
+  fileStats: ReadonlyMap<string, DiffLineStat & { readonly binary?: boolean }>,
+  checkpointLineCount: ((path: string) => "binary" | "unavailable" | undefined) | undefined,
+  deferred: boolean,
+) {
+  const splitPaths = splitDiffPaths(files.map(resolveFileDiffPath));
+  const checkpointAvailability = (file: FileDiffMetadata) =>
+    file.hunks.length === 0 && !splitPaths.has(resolveFileDiffPath(file))
+      ? checkpointLineCount?.(resolveFileDiffPath(file))
+      : undefined;
+  const isBinaryFile = (file: FileDiffMetadata) =>
+    ("binary" in file && file.binary === true) ||
+    (!splitPaths.has(resolveFileDiffPath(file)) &&
+      fileStats.get(resolveFileDiffPath(file))?.binary === true) ||
+    checkpointAvailability(file) === "binary";
+  const suppressFileCounts = (file: FileDiffMetadata) =>
+    isBinaryFile(file) || checkpointAvailability(file) === "unavailable";
+  const custom = deferred || files.some(suppressFileCounts);
+  const counts = (file: FileDiffMetadata): DiffLineStat | null => {
+    if (suppressFileCounts(file)) return null;
+    // Match Pierre's default file header when it owns the counters.
+    const hasPatchCounts = file.type !== "new" || file.additionCharacterCount > 0;
+    if (!custom) return hasPatchCounts ? getDiffLineStat([file]) : null;
+    const path = resolveFileDiffPath(file);
+    if (splitPaths.has(path)) return getDiffLineStat([file]);
+    return fileStats.get(path) ?? (!deferred && hasPatchCounts ? getDiffLineStat([file]) : null);
+  };
+  return { custom, isBinaryFile, counts };
 }
 
 interface RenderablePatchOptions {

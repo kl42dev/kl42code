@@ -50,13 +50,13 @@ import {
 } from "../diffPanelStore";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { isTestChangedFile } from "@t3tools/shared/changedFileKind";
-import { allFilesBinary, splitDiffPaths } from "@t3tools/shared/gitDiffStats";
+import { sumDisplayedDiffCounts } from "@t3tools/shared/gitDiffStats";
 import { useHideTestFiles } from "./diffs/useHideTestFiles";
 import { useRenderedAppearance } from "../hooks/useTheme";
 import { useStableCallback } from "../hooks/useStableCallback";
 import {
   buildFileDiffEntries,
-  getDiffLineStat,
+  diffFileHeaderDisplay,
   getRenderablePatch,
   getRenderablePatchSections,
   resolveDiffThemeName,
@@ -126,7 +126,6 @@ import {
   repositorySectionForPath,
   threadChangedRepositories,
   threadGitRepositories,
-  turnDiffHeaderTotals,
   turnDiffSections,
   turnCheckpointLineCount,
   type TurnDiffSection,
@@ -632,23 +631,10 @@ export default function DiffPanel({
     renderablePatch?.kind === "files"
       ? Math.max(0, recordedToolCallFileCount - renderablePatch.files.length)
       : 0;
-  const gitStats = isGitSelection ? selectedGitSource?.files : undefined;
-  // Capture counts whitespace changes; the filtered patch has no matching checkpoint stat.
-  const checkpointTotals = diffIgnoreWhitespace
-    ? undefined
-    : turnDiffHeaderTotals(selectedTurn, selectedSection?.key);
-  const fileStats = new Map(gitStats?.map((file) => [file.path, file]));
+  const fileStats = new Map(
+    (isGitSelection ? selectedGitSource?.files : undefined)?.map((file) => [file.path, file]),
+  );
   const checkpointLineCount = selectedTurn ? turnCheckpointLineCount(selectedTurn) : undefined;
-  const sourceLineStat =
-    isGitSelection && selectedGitSource?.files
-      ? selectedGitSource.files.reduce(
-          (total, file) => ({
-            additions: total.additions + file.additions,
-            deletions: total.deletions + file.deletions,
-          }),
-          { additions: 0, deletions: 0 },
-        )
-      : null;
   const currentLoadDiffFiles =
     isGitSelection && activeThread && preview && selectedGitSource && canReadFiles
       ? createGitDiffFileContentsLoader(getDiffFileContents, {
@@ -806,30 +792,15 @@ export default function DiffPanel({
     (file) => file.cacheKey?.endsWith(":pending") && isFileShown(file),
   );
   const allDiffFilesCollapsed = areAllDiffFilesCollapsed(shownFileKeys, collapsedDiffFileKeys);
-  const diffLineStat = sourceLineStat ?? checkpointTotals ?? getDiffLineStat(renderableFiles);
-  const splitPaths = splitDiffPaths(renderableFiles.map(resolveFileDiffPath));
-  const checkpointAvailability = (file: FileDiffMetadata) =>
-    file.hunks.length === 0 && !splitPaths.has(resolveFileDiffPath(file))
-      ? checkpointLineCount?.(resolveFileDiffPath(file))
-      : undefined;
-  const isBinaryFile = (file: FileDiffMetadata) =>
-    ("binary" in file && file.binary === true) ||
-    (!splitPaths.has(resolveFileDiffPath(file)) &&
-      fileStats.get(resolveFileDiffPath(file))?.binary === true) ||
-    checkpointAvailability(file) === "binary";
-  const suppressFileCounts = (file: FileDiffMetadata) =>
-    isBinaryFile(file) || checkpointAvailability(file) === "unavailable";
-  const allBinary = gitStats
-    ? allFilesBinary(
-        gitStats,
-        renderableFiles.map((file) => ({
-          path: resolveFileDiffPath(file),
-          binary: "binary" in file && file.binary === true,
-        })),
-      )
-    : checkpointTotals
-      ? checkpointTotals.allBinary === true
-      : renderableFiles.length > 0 && renderableFiles.every(suppressFileCounts);
+  const fileHeader = diffFileHeaderDisplay(
+    renderableFiles,
+    fileStats,
+    checkpointLineCount,
+    lazySource !== null,
+  );
+  const diffLineStat = sumDisplayedDiffCounts(
+    codeViewFiles.map(({ fileDiff }) => fileHeader.counts(fileDiff)),
+  );
   const fileTreeEntries = diffFileTreeEntries(renderableFiles.filter(isFileShown));
   const codeViewReveal = useCodeViewFileReveal();
   // Lazy files that sat above the saved position load again only when asked for.
@@ -877,7 +848,13 @@ export default function DiffPanel({
     if (revealDiffFile(selectedFilePath)) {
       externalRevealRef.current = key;
     }
-  }, [collapseScopeKey, selectedFilePath, selectedFileRevealRequestId, revealDiffFile]);
+  }, [
+    collapseScopeKey,
+    selectedFilePath,
+    selectedFileRevealRequestId,
+    revealDiffFile,
+    externalRevealRef,
+  ]);
 
   // A tracked repository's file is named from the thread's folder; on disk it belongs to the
   // repository's own folder, which may sit outside the thread's.
@@ -1436,7 +1413,7 @@ export default function DiffPanel({
           headerCommitSha !== null && "gap-0",
         )}
       >
-        {!allBinary && (codeViewFiles.length > 0 || gitStats?.length || checkpointTotals?.count) ? (
+        {diffLineStat ? (
           <span className={cn("contents", narrowHeaderHidden)}>
             <DiffStatLabel
               additions={diffLineStat.additions}
@@ -1774,22 +1751,14 @@ export default function DiffPanel({
                         />
                       );
                     }}
-                    {...(lazySource || renderableFiles.some(suppressFileCounts)
+                    {...(fileHeader.custom
                       ? {
                           unsafeCSSExtra:
                             "[data-additions-count], [data-deletions-count] { display: none; }",
                           renderHeaderMetadata: (fileDiff: FileDiffMetadata) => {
-                            if (isBinaryFile(fileDiff))
+                            if (fileHeader.isBinaryFile(fileDiff))
                               return gt("This file contains binary data.");
-                            if (suppressFileCounts(fileDiff)) return null;
-                            const path = resolveFileDiffPath(fileDiff);
-                            const stat = splitPaths.has(path)
-                              ? getDiffLineStat([fileDiff])
-                              : (fileStats.get(path) ??
-                                (!lazySource &&
-                                (fileDiff.type !== "new" || fileDiff.additionCharacterCount > 0)
-                                  ? getDiffLineStat([fileDiff])
-                                  : null));
+                            const stat = fileHeader.counts(fileDiff);
                             return stat ? (
                               <DiffStatLabel
                                 additions={stat.additions}
