@@ -65,7 +65,8 @@ const VCS_PROBES: ReadonlyArray<VcsProbe> = [
 ];
 
 function gitLacksSettingsChannel(version: string): boolean {
-  const match = /^git version (\d+)\.(\d+)(?:\.\d+(?:\.[\w.-]+)?)?(?=$|[\s+-])/.exec(version);
+  const match =
+    /^git version (\d+)\.(\d+)(?:\.\d+(?:\.\w+)*)?(?:[+-]\w+(?:[.+-]\w+)*)?(?:\s|$)/.exec(version);
   if (!match) return false;
   const major = Number(match[1]);
   return major < 2 || (major === 2 && Number(match[2]) < 31);

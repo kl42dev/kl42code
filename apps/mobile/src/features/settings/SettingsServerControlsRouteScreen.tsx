@@ -41,6 +41,7 @@ import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 import { useSettingsWriter } from "./useSettingsWriter";
 import {
   managedSettingReason,
+  mobileSettingsTargetEnvironments,
   mobileTargetEnvironmentIdsKey,
   planMobileProjectContextPolicyPatch,
   planMobileProjectContextPolicyWarningCheckouts,
@@ -618,7 +619,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
             {props.page === "source-control" ? (
               <>
                 <SourceControlProvidersSection
-                  environments={selectedTargets}
+                  environments={mobileSettingsTargetEnvironments(selectedTargets, targets)}
                   canWrite={(environmentId) => writableEnvironments.has(environmentId)}
                   showProviders={!projectSelected}
                 />

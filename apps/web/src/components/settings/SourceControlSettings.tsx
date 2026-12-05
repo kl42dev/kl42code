@@ -2,6 +2,7 @@ import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { ChevronDownIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
+import { Atom } from "effect/reactivity";
 import { useState, type ReactNode } from "react";
 import type {
   SourceControlDiscoveryResult,
@@ -11,10 +12,11 @@ import type {
   VcsDiscoveryItem,
 } from "@t3tools/contracts";
 import { useSettingsScope } from "./SettingsScopeContext";
+import { gitAdvisoryEnvironments } from "./SourceControlSettings.logic";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { useLiveRefresh } from "../../hooks/useLiveRefresh";
 import { cn } from "../../lib/utils";
-import { useEnvironmentQuery } from "../../state/query";
+import { environmentQueryDataAtom, useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { sourceControlEnvironment } from "../../state/sourceControl";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -467,6 +469,24 @@ export function SourceControlSettingsPanel() {
     environment?.connection.phase === "connected" ? environment.environmentId : null;
   const aggregate = scope.environmentIds.length !== 1 && connectedEnvironments.length > 1;
   const environmentSuffix = aggregate && environment ? ` · ${environment.label}` : "";
+  const advisoryAtom = Atom.make((get) =>
+    gitAdvisoryEnvironments(connectedEnvironments, (environmentId) =>
+      get(
+        environmentQueryDataAtom(sourceControlEnvironment.discovery({ environmentId, input: {} })),
+      ),
+    ),
+  );
+  const gitAdvisories = useAtomValue(advisoryAtom).map((environment) => (
+    <p
+      key={environment.environmentId}
+      className="px-3 py-3 text-xs leading-normal text-warning-foreground sm:px-4"
+    >
+      {aggregate ? `${environment.label} · ` : ""}
+      {gt(
+        "Upgrade Git on this server. This version ignores T3's automatic hook, file-monitor and signature-display settings. Automatic Git work will continue.",
+      )}
+    </p>
+  ));
   const discovery = useEnvironmentQuery(
     environmentId === null
       ? null
@@ -613,13 +633,7 @@ export function SourceControlSettingsPanel() {
               {result.versionControlSystems.map((item) => (
                 <DiscoveryItemRow key={`vcs:${item.kind}`} item={item} />
               ))}
-              {result.gitAdvisory === "settings-channel-unavailable" ? (
-                <p className="px-3 py-3 text-xs leading-normal text-warning-foreground sm:px-4">
-                  {gt(
-                    "Upgrade Git on this server. This version ignores T3's automatic hook, file-monitor and signature-display settings. Automatic Git work will continue.",
-                  )}
-                </p>
-              ) : null}
+              {!aggregate && gitAdvisories}
             </SettingsSection>
           ) : null}
 
@@ -662,6 +676,7 @@ export function SourceControlSettingsPanel() {
           onScan={handleScan}
         />
       )}
+      {(aggregate || !hasVersionControlSystems) && gitAdvisories}
       {environmentId === null ? null : (
         <IssueTrackerSettings key={environmentId} environmentId={environmentId} />
       )}

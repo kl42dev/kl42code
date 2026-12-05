@@ -229,6 +229,10 @@ it.effect.each([
   ["git version 2.30", true],
   ["git version 2.30.0 (Apple Git-123)", true],
   ["git version 2.30.2.windows.1", true],
+  ["git version 2.30.0.rc2", true],
+  ["git version 2.30.0-rc2", true],
+  ["git version 2.30.2-1+deb11u2", true],
+  ["git version 2.30.9+vendor.1", true],
   ["git version 2.31.0", false],
   ["git version 2.35.1", false],
   ["git version 2.54.0 (Apple Git-157)", false],
@@ -238,6 +242,9 @@ it.effect.each([
   ["git version unknown", false],
   ["git version 2.30.invalid", false],
   ["git version 2.30.0oops", false],
+  ["git version 2.30.0..", false],
+  ["git version 2.30.0-", false],
+  ["git version 2.30.0+", false],
   ["", false],
 ] as const)("derives the Git settings advisory from %j", ([version, warn]) =>
   Effect.gen(function* () {

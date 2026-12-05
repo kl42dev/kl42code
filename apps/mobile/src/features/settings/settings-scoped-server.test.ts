@@ -11,6 +11,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { SettingsTarget } from "./settings-environment-filter";
 import {
   managedSettingReason,
+  mobileSettingsTargetEnvironments,
   mobileTargetEnvironmentIdsKey,
   planMobileProjectContextPolicyPatch,
   planMobileProjectContextPolicyWarningCheckouts,
@@ -26,6 +27,26 @@ const firstId = "first" as EnvironmentId;
 const secondId = "second" as EnvironmentId;
 const firstProject = "first-project" as ProjectId;
 const secondProject = "second-project" as ProjectId;
+
+it.each([
+  ["a project on another host", [firstId], [firstId]],
+  ["two project checkouts on the old host", [secondId, secondId], [secondId]],
+] as const)("selects only the checkout environments for %s", (_name, memberHosts, expected) => {
+  const connected = [
+    environment(firstId, DEFAULT_SERVER_SETTINGS),
+    environment(secondId, DEFAULT_SERVER_SETTINGS),
+  ];
+  const targets = resolveMobileSettingsTargets(
+    connected,
+    memberHosts.map((environmentId, index) => ({
+      environmentId,
+      id: index === 0 ? firstProject : secondProject,
+    })),
+  );
+  expect(
+    mobileSettingsTargetEnvironments(connected, targets).map((target) => target.environmentId),
+  ).toEqual(expected);
+});
 
 describe("mobile usage-limit settings across environments", () => {
   it.each(["autoResumeLimitedThreads", "snoozeLimitedThreads"] as const)(
