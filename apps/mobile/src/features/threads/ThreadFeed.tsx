@@ -2786,7 +2786,8 @@ function TurnDiffStat(props: {
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={
-        changedIn === null
+        (totals.allBinary && gt("Review changes")) ||
+        (changedIn === null
           ? gt(
               "{files, plural, one {Review {files} file changed, {additions} additions, {deletions} deletions} other {Review {files} files changed, {additions} additions, {deletions} deletions}}",
               { files: totals.count, additions, deletions },
@@ -2794,7 +2795,7 @@ function TurnDiffStat(props: {
           : gt(
               "{files, plural, one {Review {files} file changed in {folders}, {additions} additions, {deletions} deletions} other {Review {files} files changed in {folders}, {additions} additions, {deletions} deletions}}",
               { files: totals.count, folders: changedIn, additions, deletions },
-            )
+            ))
       }
       onPress={() => props.onOpenTurnDiff(props.checkpoint)}
       className="min-h-11 shrink-0 flex-row items-center gap-2 px-2 active:bg-subtle"
@@ -2804,12 +2805,22 @@ function TurnDiffStat(props: {
           {repositoriesLabel}
         </Text>
       ) : null}
-      <Text className="font-t3-medium text-xs tabular-nums text-adaptive-emerald-700-300">
-        +{formatDiffCount(additions)}
-      </Text>
-      <Text className="font-t3-medium text-xs tabular-nums text-adaptive-rose-700-300">
-        −{formatDiffCount(deletions)}
-      </Text>
+      {totals.allBinary ? (
+        <Text className="text-xs text-foreground-muted">
+          {gt("{count, plural, one {{count} changed file} other {{count} changed files}}", {
+            count: totals.count,
+          })}
+        </Text>
+      ) : (
+        <>
+          <Text className="font-t3-medium text-xs tabular-nums text-adaptive-emerald-700-300">
+            +{formatDiffCount(additions)}
+          </Text>
+          <Text className="font-t3-medium text-xs tabular-nums text-adaptive-rose-700-300">
+            −{formatDiffCount(deletions)}
+          </Text>
+        </>
+      )}
       <SymbolView name="chevron.right" size={12} tintColorClassName="accent-foreground-muted" />
     </Pressable>
   );

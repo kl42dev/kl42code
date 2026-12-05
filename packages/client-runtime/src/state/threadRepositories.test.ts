@@ -581,6 +581,21 @@ describe("turn changes", () => {
       repositories: [],
       totals: { count: 1, additions: 1, deletions: 0 },
     });
+    const binary = { ...file("report.doc", 0, 0), binary: true };
+    const binaryRepository = {
+      ...summaries[1]!.repositories![0]!,
+      files: [binary],
+      filesTotal: { count: 201, additions: 0, deletions: 0, allBinary: true },
+    };
+    expect(turnChanges({ files: [binary], repositories: [binaryRepository] }).totals).toEqual({
+      count: 202,
+      additions: 0,
+      deletions: 0,
+      allBinary: true,
+    });
+    expect(
+      turnChanges({ files: [file("empty.txt", 0, 0)], repositories: [binaryRepository] }).totals,
+    ).toEqual({ count: 202, additions: 0, deletions: 0 });
   });
 });
 

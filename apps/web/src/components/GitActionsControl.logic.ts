@@ -7,6 +7,7 @@ import type {
 } from "@t3tools/contracts";
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
 import { isTemporaryWorktreeBranch } from "@t3tools/shared/git";
+import { allFilesBinary } from "@t3tools/shared/gitDiffStats";
 import { msg } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
 import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
@@ -644,6 +645,7 @@ export function resolveLiveThreadBranchUpdate(input: {
 export type ChangesLineTotals = {
   readonly insertions: number;
   readonly deletions: number;
+  readonly allBinary?: boolean;
   /** Ref the counts compare against; `null` means they are uncommitted changes against HEAD. */
   readonly baseRef: string | null;
   /** `null` when the selected totals carry no per-file stats. */
@@ -670,13 +672,14 @@ export function resolveChangesTotals(
       deletions,
       baseRef: branchPreview.baseRef,
       breakdown: summarizeChangedFiles(branchPreview.files),
+      ...(allFilesBinary(branchPreview.files) ? { allBinary: true } : {}),
     };
   }
   if (!status) return null;
   const branch = status.branchChanges;
   const tree = { ...status.workingTree, baseRef: null };
   const selected =
-    branch && (branch.insertions > 0 || branch.deletions > 0)
+    branch && (branch.allBinary || branch.insertions > 0 || branch.deletions > 0)
       ? branch
       : tree.insertions > 0 || tree.deletions > 0
         ? tree
@@ -685,6 +688,9 @@ export function resolveChangesTotals(
     insertions: selected.insertions,
     deletions: selected.deletions,
     baseRef: selected.baseRef,
+    ...((selected === tree ? allFilesBinary(tree.files) : branch?.allBinary)
+      ? { allBinary: true }
+      : {}),
     breakdown:
       selected === tree
         ? summarizeChangedFiles(

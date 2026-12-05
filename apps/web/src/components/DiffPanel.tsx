@@ -50,6 +50,7 @@ import {
 } from "../diffPanelStore";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { isTestChangedFile } from "@t3tools/shared/changedFileKind";
+import { allFilesBinary } from "@t3tools/shared/gitDiffStats";
 import { useHideTestFiles } from "./diffs/useHideTestFiles";
 import { useRenderedAppearance } from "../hooks/useTheme";
 import { useStableCallback } from "../hooks/useStableCallback";
@@ -126,6 +127,7 @@ import {
   threadChangedRepositories,
   threadGitRepositories,
   turnDiffSections,
+  turnBinaryPaths,
   type TurnDiffSection,
 } from "@t3tools/client-runtime/state/thread-repositories";
 import { useOpenLink } from "../browser/useOpenLink";
@@ -629,7 +631,13 @@ export default function DiffPanel({
     renderablePatch?.kind === "files"
       ? Math.max(0, recordedToolCallFileCount - renderablePatch.files.length)
       : 0;
-  const fileStats = new Map(lazySource?.files?.map((file) => [file.path, file]));
+  const gitStats = isGitSelection ? selectedGitSource?.files : undefined;
+  const fileStats = new Map(gitStats?.map((file) => [file.path, file]));
+  const checkpointBinaryPaths = selectedTurn ? turnBinaryPaths(selectedTurn) : undefined;
+  const isBinaryFile = (file: FileDiffMetadata) =>
+    ("binary" in file && file.binary === true) ||
+    fileStats.get(resolveFileDiffPath(file))?.binary === true ||
+    (file.hunks.length === 0 && checkpointBinaryPaths?.has(resolveFileDiffPath(file)) === true);
   const sourceLineStat =
     isGitSelection && selectedGitSource?.files
       ? selectedGitSource.files.reduce(
@@ -798,6 +806,9 @@ export default function DiffPanel({
   );
   const allDiffFilesCollapsed = areAllDiffFilesCollapsed(shownFileKeys, collapsedDiffFileKeys);
   const diffLineStat = sourceLineStat ?? getDiffLineStat(renderableFiles);
+  const allBinary = gitStats
+    ? allFilesBinary(gitStats)
+    : renderableFiles.length > 0 && renderableFiles.every(isBinaryFile);
   const fileTreeEntries = diffFileTreeEntries(renderableFiles.filter(isFileShown));
   const codeViewReveal = useCodeViewFileReveal();
   // Lazy files that sat above the saved position load again only when asked for.
@@ -1404,7 +1415,7 @@ export default function DiffPanel({
           headerCommitSha !== null && "gap-0",
         )}
       >
-        {codeViewFiles.length > 0 || (isGitSelection && selectedGitSource?.files?.length) ? (
+        {!allBinary && (codeViewFiles.length > 0 || gitStats?.length) ? (
           <span className={cn("contents", narrowHeaderHidden)}>
             <DiffStatLabel
               additions={diffLineStat.additions}
@@ -1735,19 +1746,26 @@ export default function DiffPanel({
                         <DiffFileHeaderSuffix
                           filePath={path}
                           workspaceRoot={activeCwd}
-                          hasStat={fileStats.has(path)}
+                          hasStat={lazySource !== null && fileStats.has(path)}
                           error={state?.error ?? false}
                           truncated={state?.truncated ?? false}
                           onRetry={retry}
                         />
                       );
                     }}
-                    {...(lazySource
+                    {...(lazySource || renderableFiles.some(isBinaryFile)
                       ? {
                           unsafeCSSExtra:
                             "[data-additions-count], [data-deletions-count] { display: none; }",
                           renderHeaderMetadata: (fileDiff: FileDiffMetadata) => {
-                            const stat = fileStats.get(resolveFileDiffPath(fileDiff));
+                            if (isBinaryFile(fileDiff))
+                              return gt("This file contains binary data.");
+                            const stat =
+                              fileStats.get(resolveFileDiffPath(fileDiff)) ??
+                              (!lazySource &&
+                              (fileDiff.type !== "new" || fileDiff.additionCharacterCount > 0)
+                                ? getDiffLineStat([fileDiff])
+                                : null);
                             return stat ? (
                               <DiffStatLabel
                                 additions={stat.additions}

@@ -7167,6 +7167,7 @@
   "7842a9e016fbdf50": "Du är på standardgrenen. Du kan skapa en ny gren när du committar.",
   "2e463c1f880b8d56": "Commit-meddelande",
   "9370fdce25dca815": "Lämna tomt för att generera ett meddelande automatiskt.",
+  "34c42871f8582aea": "{selected} av {total} valda",
   "038a39e5c34e979a": [
     {
       "i": 1,

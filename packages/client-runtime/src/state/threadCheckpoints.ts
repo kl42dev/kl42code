@@ -28,6 +28,7 @@ export interface ThreadCheckpointSummary {
     readonly kind: string;
     readonly additions: number;
     readonly deletions: number;
+    readonly binary?: boolean;
   }>;
   readonly filesTotal?: OrchestrationV2CheckpointFileTotals;
   /**

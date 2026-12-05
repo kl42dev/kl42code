@@ -17,6 +17,7 @@ import type {
   WorkspaceFolder,
 } from "@t3tools/contracts";
 import { isAbsolutePath } from "@t3tools/shared/path";
+import { allFilesBinary } from "@t3tools/shared/gitDiffStats";
 
 type ChangedFiles = OrchestrationV2Checkpoint["files"];
 
@@ -289,19 +290,28 @@ export function changedFileTotals(list: ChangedFileList): OrchestrationV2Checkpo
     additions += file.additions;
     deletions += file.deletions;
   }
-  return { count: list.files.length, additions, deletions };
+  return {
+    count: list.files.length,
+    additions,
+    deletions,
+    ...(allFilesBinary(list.files) ? { allBinary: true } : {}),
+  };
 }
 
 /** A turn's changed files: the thread folder's own, then each repository's, with totals. */
 export function turnChanges(turn: TurnChangesSource): TurnChanges {
   const repositories = turn.repositories ?? NO_REPOSITORY_CHANGES;
   const totals = { ...changedFileTotals(turn) };
+  let allBinary = totals.count === 0 || totals.allBinary === true;
   for (const repository of repositories) {
     const repositoryTotals = changedFileTotals(repository);
     totals.count += repositoryTotals.count;
     totals.additions += repositoryTotals.additions;
     totals.deletions += repositoryTotals.deletions;
+    allBinary &&= repositoryTotals.count === 0 || repositoryTotals.allBinary === true;
   }
+  if (allBinary && totals.count > 0) totals.allBinary = true;
+  else delete totals.allBinary;
   return { rootFiles: turn.files, repositories, totals };
 }
 
@@ -316,6 +326,17 @@ export function turnHasChanges(turn: TurnChangesSource): boolean {
 /** A repository file's path from the thread's folder, as the turn diff sections name it. */
 export function repositoryFilePath(relativePath: string, filePath: string): string {
   return relativePath === "" || relativePath === "." ? filePath : `${relativePath}/${filePath}`;
+}
+
+export function turnBinaryPaths(turn: TurnChangesSource): ReadonlySet<string> {
+  const paths = new Set(turn.files.filter((file) => file.binary).map((file) => file.path));
+  for (const { relativePath, files } of turn.repositories ?? []) {
+    if (relativePath === undefined) continue;
+    for (const file of files) {
+      if (file.binary) paths.add(repositoryFilePath(relativePath, file.path));
+    }
+  }
+  return paths;
 }
 
 /**
@@ -718,6 +739,7 @@ export interface RepositorySectionSummary {
   readonly branch: string | null;
   readonly isRepository: boolean;
   readonly changedFiles: number;
+  readonly allBinary?: boolean;
   readonly insertions: number;
   readonly deletions: number;
   /** The branch's pull request, from the last remote read anyone made of this folder. */
@@ -732,6 +754,7 @@ export function repositorySectionSummary(
     branch: status.refName,
     isRepository: status.isRepo,
     changedFiles: status.workingTree.files.length,
+    ...(allFilesBinary(status.workingTree.files) ? { allBinary: true } : {}),
     insertions: status.workingTree.insertions,
     deletions: status.workingTree.deletions,
     pullRequest: status.pr,

@@ -1,6 +1,7 @@
 import { msg, useLocale, useMessages } from "gt-react-native";
 import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
+import { allFilesBinary } from "@t3tools/shared/gitDiffStats";
 
 import { parseReviewInlineComments } from "./reviewCommentSelection";
 import { getCachedNativeReviewDiffData } from "./nativeReviewDiffAdapter";
@@ -84,6 +85,7 @@ function getCachedReviewFile(
     previousPath: stat.previousPath,
     additions: stat.additions,
     deletions: stat.deletions,
+    ...(stat.binary ? { binary: true } : {}),
     ...(patch?._tag === "Success"
       ? patch.value.source.truncated
         ? {
@@ -129,6 +131,9 @@ function formatHeaderDiffSummary(
   readonly additions: string | null;
   readonly deletions: string | null;
 } {
+  if (allFilesBinary(files ?? (parsedDiff.kind === "files" ? parsedDiff.files : []))) {
+    return { additions: null, deletions: null };
+  }
   if (files) {
     return {
       additions: `+${formatDiffCount(files.reduce((total, file) => total + file.additions, 0))}`,

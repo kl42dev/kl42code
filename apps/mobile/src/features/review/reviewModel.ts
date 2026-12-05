@@ -1,9 +1,14 @@
 import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
 import type { ChangeTypes, FileDiffMetadata } from "@pierre/diffs/types";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { turnChanges, turnHasChanges } from "@t3tools/client-runtime/state/thread-repositories";
+import {
+  turnBinaryPaths,
+  turnChanges,
+  turnHasChanges,
+} from "@t3tools/client-runtime/state/thread-repositories";
 import type { ReviewDiffPreviewSource } from "@t3tools/contracts";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import { binaryGitPatchFileIndices } from "@t3tools/shared/gitDiffStats";
 import * as Arr from "effect/Array";
 import { pipe } from "effect/Function";
 import * as Order from "effect/Order";
@@ -38,6 +43,7 @@ export interface ReviewSectionItem {
   readonly diff: string | null;
   readonly isLoading: boolean;
   readonly files?: ReviewDiffPreviewSource["files"];
+  readonly binaryPaths?: ReadonlySet<string>;
   readonly truncated?: boolean;
   readonly source?: ReviewGitSource;
   /** Set when a turn's patch spans more than one folder. */
@@ -84,6 +90,7 @@ export interface ReviewRenderableFile {
   readonly changeType: ChangeTypes;
   readonly additions: number;
   readonly deletions: number;
+  readonly binary?: boolean;
   readonly languageHint: string | null;
   readonly additionLines: ReadonlyArray<string>;
   readonly deletionLines: ReadonlyArray<string>;
@@ -321,7 +328,7 @@ export function getReviewFilePreviewState(
   resolve: MessageResolver = m,
 ): ReviewFilePreviewState {
   const extension = getFileExtension(file.path);
-  if (extension && NON_TEXT_FILE_EXTENSIONS.has(extension)) {
+  if (file.binary || (extension && NON_TEXT_FILE_EXTENSIONS.has(extension))) {
     return {
       kind: "suppressed",
       reason: "non-text",
@@ -516,6 +523,7 @@ function mapRenderableFile(
   file: FileDiffMetadata,
   id: string,
   rawPatch?: string | null,
+  binary?: boolean,
 ): ReviewRenderableFile {
   const path = file.name || file.prevName || "";
   const previousPath = file.prevName || null;
@@ -531,6 +539,7 @@ function mapRenderableFile(
     changeType: file.type,
     additions,
     deletions,
+    ...(binary ? { binary: true } : {}),
     languageHint: file.lang ?? null,
     additionLines: file.additionLines,
     deletionLines: file.deletionLines,
@@ -594,6 +603,7 @@ export function buildReviewSectionItems(input: {
         subtitle: checkpointSubtitle(checkpoint, resolve),
         diff: input.turnDiffById[id] ?? null,
         isLoading: false,
+        binaryPaths: turnBinaryPaths(checkpoint),
         ...(repositoryGroups.length === 0 ? {} : { repositoryGroups }),
         ...(unlistedRepositories.length === 0 ? {} : { unlistedRepositories }),
       };
@@ -688,17 +698,16 @@ export function buildReviewParsedDiff(
         rawFiles.set(header, rawFiles.has(header) ? null : rawFile);
       }
     }
-    const files = pipe(
-      parsedPatches,
-      Arr.flatMap((patch) => patch.files),
-      Arr.map((file, index) =>
-        mapRenderableFile(
-          file,
-          `${patchId}:f${index.toString(36)}`,
-          rawFiles.get(
-            `diff --git ${quoteGitPatchPath(`a/${file.name}`)} ${quoteGitPatchPath(`b/${file.name}`)}`,
-          ),
+    const parsedFiles = parsedPatches.flatMap((patch) => patch.files);
+    const binary = binaryGitPatchFileIndices(text, parsedFiles.length);
+    const files = parsedFiles.map((file, index) =>
+      mapRenderableFile(
+        file,
+        `${patchId}:f${index.toString(36)}`,
+        rawFiles.get(
+          `diff --git ${quoteGitPatchPath(`a/${file.name}`)} ${quoteGitPatchPath(`b/${file.name}`)}`,
         ),
+        binary.has(index),
       ),
     );
 
@@ -743,7 +752,7 @@ export function buildReviewParsedDiff(
 
 export function applyReviewDiffMetadata(
   previewDiff: ReviewParsedDiff,
-  selectedSection: Pick<ReviewSectionItem, "files" | "truncated"> | null,
+  selectedSection: Pick<ReviewSectionItem, "files" | "truncated" | "binaryPaths"> | null,
   resolve: MessageResolver = m,
 ): ReviewParsedDiff {
   if (previewDiff.kind === "empty") return previewDiff;
@@ -756,7 +765,16 @@ export function applyReviewDiffMetadata(
         )
       : resolve(msg("This preview exceeds the size limit. Changes shown are incomplete."))
     : previewDiff.notice;
-  if (previewDiff.kind !== "files" || !selectedSection?.files) return { ...previewDiff, notice };
+  if (previewDiff.kind !== "files") return { ...previewDiff, notice };
+  if (!selectedSection?.files) {
+    const binaryPaths = selectedSection?.binaryPaths;
+    const files = binaryPaths?.size
+      ? previewDiff.files.map((file) =>
+          file.rows.length === 0 && binaryPaths.has(file.path) ? { ...file, binary: true } : file,
+        )
+      : previewDiff.files;
+    return { ...previewDiff, files, notice };
+  }
   const totals = selectedSection.files.reduce(
     (total, file) => ({
       additions: total.additions + file.additions,
@@ -767,7 +785,9 @@ export function applyReviewDiffMetadata(
   const stats = new Map(selectedSection.files.map((file) => [file.path, file]));
   const files = previewDiff.files.map((file) => {
     const stat = stats.get(file.path);
-    return stat ? { ...file, additions: stat.additions, deletions: stat.deletions } : file;
+    if (!stat) return file;
+    const { additions, deletions, binary } = stat;
+    return { ...file, additions, deletions, ...(binary ? { binary: true } : {}) };
   });
   return { ...previewDiff, ...totals, files, fileCount: selectedSection.files.length, notice };
 }

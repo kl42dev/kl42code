@@ -14,6 +14,16 @@ import {
 } from "./diffRendering";
 
 describe("getRenderablePatch", () => {
+  it("distinguishes built-in binary patch headers from a zero-line text change", () => {
+    const patch = getRenderablePatch(
+      "diff --git a/report.doc b/report.doc\nBinary files a/report.doc and b/report.doc differ\n" +
+        "diff --git a/empty b/empty\nnew file mode 100644\n",
+    );
+    if (patch?.kind !== "files") throw new Error("Expected structured diff files");
+    expect(patch.files[0]).toMatchObject({ name: "report.doc", binary: true });
+    expect(patch.files[1]).not.toHaveProperty("binary");
+  });
+
   it("hides indentation changes around inserted JSX without moving review lines", () => {
     const patch = [
       "diff --git a/item.tsx b/item.tsx",

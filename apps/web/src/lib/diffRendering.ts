@@ -1,6 +1,7 @@
 import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
 import { parseDiffFromFile } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
+import { binaryGitPatchFileIndices } from "@t3tools/shared/gitDiffStats";
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../i18n/messages";
@@ -42,11 +43,13 @@ function buildPatchCacheKey(patch: string, scope = "diff-panel"): string {
   return `${scope}:${patch.length}:${primary}:${secondary}`;
 }
 
+type RenderableDiffFile = FileDiffMetadata & { readonly binary?: boolean };
+
 export type RenderablePatch =
   | {
       kind: "files";
-      files: FileDiffMetadata[];
-      sourceFiles: FileDiffMetadata[];
+      files: RenderableDiffFile[];
+      sourceFiles: RenderableDiffFile[];
     }
   | {
       kind: "raw";
@@ -169,7 +172,11 @@ export function getRenderablePatch(
     const parsedPatches = parsePatchFiles(patch, {
       cacheKeyPrefix: buildPatchCacheKey(patch, cacheScope),
     });
-    const sourceFiles = parsedPatches.flatMap((parsedPatch) => parsedPatch.files);
+    const parsedFiles = parsedPatches.flatMap((parsedPatch) => parsedPatch.files);
+    const binary = binaryGitPatchFileIndices(patch, parsedFiles.length);
+    const sourceFiles = parsedFiles.map((file, index) =>
+      binary.has(index) ? { ...file, binary: true } : file,
+    );
     const files = sourceFiles.map((file) => {
       const filtered = options.ignoreWhitespace ? hideWhitespaceChanges(file) : file;
       return options.compactPartialHunkOffsets ? compactPartialHunkOffsets(filtered) : filtered;
@@ -205,8 +212,8 @@ export function getRenderablePatchSections(
   cacheScope = "diff-panel",
   options: RenderablePatchOptions = {},
 ): RenderablePatch | null {
-  const files: FileDiffMetadata[] = [];
-  const sourceFiles: FileDiffMetadata[] = [];
+  const files: RenderableDiffFile[] = [];
+  const sourceFiles: RenderableDiffFile[] = [];
   for (const section of sections) {
     const patch = getRenderablePatch(section.diff, `${cacheScope}:${section.key}`, options);
     if (patch === null) continue;
@@ -214,7 +221,7 @@ export function getRenderablePatchSections(
       return { ...patch, text: sections.map((entry) => entry.diff).join("\n") };
     }
     const prefix = section.relativePath === "" ? "" : `${section.relativePath}/`;
-    const inFolder = (file: FileDiffMetadata): FileDiffMetadata =>
+    const inFolder = (file: RenderableDiffFile): RenderableDiffFile =>
       prefix === ""
         ? file
         : {

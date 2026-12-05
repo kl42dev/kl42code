@@ -7169,6 +7169,7 @@
   "7842a9e016fbdf50": "You’re on the default branch. You can create a new branch when committing.",
   "2e463c1f880b8d56": "Commit message",
   "9370fdce25dca815": "Leave empty to generate a message automatically.",
+  "34c42871f8582aea": "{selected} of {total} selected",
   "038a39e5c34e979a": [
     {
       "i": 1,

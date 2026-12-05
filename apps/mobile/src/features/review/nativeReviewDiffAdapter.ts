@@ -437,6 +437,7 @@ function prepareFileRows(file: ReviewRenderableFile): PreparedNativeReviewFileRo
       changeType: mapChangeType(file),
       additions: file.additions,
       deletions: file.deletions,
+      ...(file.binary ? { binary: true } : {}),
     },
   ];
 
@@ -560,6 +561,7 @@ function prepareNativeReviewDiffData(parsedDiff: ReviewParsedDiff): PreparedNati
     language: resolveHighlightLanguage({ language: file.languageHint, path: file.path }),
     additions: file.additions,
     deletions: file.deletions,
+    ...(file.binary ? { binary: true } : {}),
   }));
   const commentTargetsByRowId = new Map<string, NativeReviewDiffCommentTarget>();
   const rowIdByCommentLineId = new Map<string, string>();

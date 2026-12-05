@@ -272,6 +272,7 @@ interface ReviewNavigatorFile {
   readonly path: string;
   readonly additions: number;
   readonly deletions: number;
+  readonly binary?: boolean;
 }
 
 const ReviewFileNavigatorRow = function ReviewFileNavigatorRow(props: {
@@ -296,7 +297,7 @@ const ReviewFileNavigatorRow = function ReviewFileNavigatorRow(props: {
       >
         {file.path}
       </Text>
-      <View className="mt-1 flex-row gap-2">
+      <View className={file.binary ? "hidden" : "mt-1 flex-row gap-2"}>
         <Text className="text-2xs font-t3-bold text-adaptive-emerald-700-300">
           +{formatDiffCount(file.additions)}
         </Text>

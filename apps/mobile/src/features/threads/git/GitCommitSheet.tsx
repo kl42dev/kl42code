@@ -6,6 +6,7 @@ import { T, useGT, Var } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
+import { allFilesBinary } from "@t3tools/shared/gitDiffStats";
 
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput as TextInput } from "../../../components/ui/AppText";
@@ -119,11 +120,18 @@ export function GitCommitSheet(props: GitCommitSheetProps) {
               <T>Changed files</T>
             </Text>
             <Text className="text-xs text-foreground-muted">
-              <T>
-                <Var>{selectedFiles.length}</Var> of <Var>{allFiles.length}</Var> selected · +
-                <Var>{formatDiffCount(selectedInsertions)}</Var> −
-                <Var>{formatDiffCount(selectedDeletions)}</Var>
-              </T>
+              {allFilesBinary(selectedFiles) ? (
+                gt("{selected} of {total} selected", {
+                  selected: selectedFiles.length,
+                  total: allFiles.length,
+                })
+              ) : (
+                <T>
+                  <Var>{selectedFiles.length}</Var> of <Var>{allFiles.length}</Var> selected · +
+                  <Var>{formatDiffCount(selectedInsertions)}</Var> −
+                  <Var>{formatDiffCount(selectedDeletions)}</Var>
+                </T>
+              )}
             </Text>
           </View>
           {allFiles.length > 0 ? (
@@ -200,7 +208,7 @@ export function GitCommitSheet(props: GitCommitSheetProps) {
                     </Text>
                   ) : null}
                 </View>
-                <View className="flex-row gap-2">
+                <View className={file.binary ? "hidden" : "flex-row gap-2"}>
                   <Text className="text-xs text-adaptive-emerald-700-300">
                     +{formatDiffCount(file.insertions)}
                   </Text>

@@ -115,6 +115,17 @@ describe("filterReviewParsedDiffToFolder", () => {
 });
 
 describe("buildReviewParsedDiff", () => {
+  it("recognizes binary files in checkpoint patches alongside empty text files", () => {
+    const parsed = buildReviewParsedDiff(
+      "diff --git a/report.doc b/report.doc\nBinary files a/report.doc and b/report.doc differ\n" +
+        "diff --git a/empty b/empty\nnew file mode 100644\n",
+      "checkpoint",
+    );
+    if (parsed.kind !== "files") throw new Error("Expected structured diff files");
+    expect(parsed.files[0]).toMatchObject({ path: "report.doc", binary: true, additions: 0 });
+    expect(parsed.files[1]).not.toHaveProperty("binary");
+  });
+
   it("keeps UI identities compact, stable, and isolated from parser cache keys", () => {
     const patch =
       "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-before\n+after\n";
@@ -395,6 +406,19 @@ describe("buildReviewSectionItems", () => {
 });
 
 describe("applyReviewDiffMetadata", () => {
+  it("uses the checkpoint summary when a pure rename has no binary patch marker", () => {
+    const parsed = buildReviewParsedDiff(
+      "diff --git a/report.doc b/renamed.doc\nsimilarity index 100%\nrename from report.doc\nrename to renamed.doc\n",
+      "binary-rename",
+    );
+    const result = applyReviewDiffMetadata(parsed, {
+      binaryPaths: new Set(["renamed.doc"]),
+    });
+    expect(result).toMatchObject({
+      files: [{ path: "renamed.doc", changeType: "rename-pure", binary: true }],
+    });
+  });
+
   it("uses complete counts even when the preview contains only part of one file", () => {
     const parsed = buildReviewParsedDiff(
       [
@@ -411,12 +435,13 @@ describe("applyReviewDiffMetadata", () => {
       truncated: true,
       files: [
         { path: "large.txt", previousPath: null, additions: 4000, deletions: 3000 },
+        { path: "report.doc", previousPath: null, additions: 0, deletions: 0, binary: true },
         { path: "unseen.txt", previousPath: null, additions: 100, deletions: 20 },
       ],
     });
     expect(result.kind).toBe("files");
     if (result.kind !== "files") return;
-    expect(result.fileCount).toBe(2);
+    expect(result.fileCount).toBe(3);
     expect(result.additions).toBe(4100);
     expect(result.deletions).toBe(3020);
     expect(result.files[0]?.additions).toBe(4000);
