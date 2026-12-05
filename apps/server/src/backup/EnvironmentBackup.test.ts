@@ -1902,7 +1902,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           "keep-me",
         );
 
-        // 2. Settled V2 target refuses --replace with unsupported_layout before replacing target.
+        // 2. Settled V2 target refuses --replace before staging legacy plaintext.
         const v2Target = yield* acquireIsolatedHomeFixture("t3-backup-restore-v2-", {
           createStateDir: true,
         });
@@ -1917,11 +1917,15 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           '{"version":1,"phase":"v2","keyId":"01234567-89ab-4cde-8123-456789abcdef"}\n',
           { mode: 0o600 },
         );
+        using stage = vi.spyOn(fs, "makeTempDirectoryScoped");
+        using authenticate = vi.spyOn(BackupCrypto, "authenticateBackupArchive");
         const v2Err = yield* backup
           .restore({ ...archive, baseDir: v2Target.baseDir, replace: true, newIdentity: false })
           .pipe(Effect.provide(v2Target.hostLayer), Effect.flip);
         assert.equal(v2Err._tag, "SecretStoreAdmissionError");
         assert.propertyVal(v2Err, "reason", "unsupported_layout");
+        expect.soft(stage.mock.calls.length).toBe(0);
+        expect.soft(authenticate.mock.calls.length).toBe(0);
         assert.equal(
           yield* fs.readFileString(path.join(v2Target.baseDir, "userdata/settings.json")),
           "v2-keep",

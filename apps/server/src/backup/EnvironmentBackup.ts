@@ -750,7 +750,7 @@ const make = Effect.gen(function* () {
         yield* ServerOwnership.probeExistingOwnershipLock(stateDir).pipe(mapOwnershipError);
       }
 
-      // Archive preparation is independent of the target and runs before target locks.
+      yield* SecretStoreAdmission.checkLegacyLayoutReadOnly(baseDir, stateDir);
       const { manifest, stage } = yield* readLegacyArchive(input).pipe(
         Effect.catchTags({
           BackupCryptoError: (cause) =>
