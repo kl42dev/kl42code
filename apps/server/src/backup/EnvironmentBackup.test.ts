@@ -10,6 +10,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
 import { Command } from "effect/cli";
 import * as Console from "effect/Console";
 import * as Digest from "effect/crypto/Digest";
@@ -24,6 +25,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
 
 import {
@@ -748,6 +750,58 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         assert.deepEqual(yield* fs.readDirectory(fixture.tmpDir), []);
         assert.isTrue(yield* fs.exists(archive.archivePath));
       }),
+  );
+
+  it.effect("redacts a V1 record name from inventory errors and traces", () =>
+    Effect.gen(function* () {
+      const { fixture, archive } = yield* setupArchiveHome();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const basename = "synthetic-record.bin";
+      const directory = path.join(fixture.stateDir, "secrets");
+      const record = path.join(directory, basename);
+      yield* fs.makeDirectory(directory, { mode: 0o700 });
+      yield* fs.writeFile(record, Buffer.alloc(1), { mode: 0o600 });
+      const backup = yield* EnvironmentBackup.EnvironmentBackup.pipe(
+        Effect.provide(Layer.fresh(EnvironmentBackup.layer)),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...useFixtureScratch(fs, fixture.tmpDir),
+          lstat: (target) =>
+            target === record
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "lstat",
+                    pathOrDescriptor: target,
+                  }),
+                )
+              : fs.lstat(target),
+        }),
+        Effect.provide(fixture.hostLayer),
+      );
+      const spans: Tracer.NativeSpan[] = [];
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      const error = yield* backup.create(archive).pipe(Effect.withTracer(tracer), Effect.flip);
+      assert.propertyVal(error, "reason", "source");
+      const span = spans.find(({ name }) => name === "EnvironmentBackup.collectEntries");
+      if (span?.status._tag !== "Ended" || span.status.exit._tag !== "Failure") {
+        return assert.fail("Expected the inventory span to record the failure.");
+      }
+      assert.deepEqual(
+        {
+          errorContainsBasename: NodeUtil.inspect(error, { depth: 12 }).includes(basename),
+          traceContainsBasename: Cause.pretty(span.status.exit.cause).includes(basename),
+        },
+        { errorContainsBasename: false, traceContainsBasename: false },
+      );
+    }),
   );
 
   it.effect("a corrupt host record leaves no published archive or record scratch", () =>

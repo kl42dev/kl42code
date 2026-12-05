@@ -316,7 +316,10 @@ const make = Effect.gen(function* () {
         if (directory === BACKUP_ATTACHMENTS && child.endsWith(".part")) continue;
         const name = `${directory}/${child}`;
         const childPath = path.join(target, child);
-        const childType = yield* entryType(childPath);
+        const probe = entryType(childPath);
+        const childType = yield* directory === BACKUP_SECRETS
+          ? probe.pipe(Effect.mapError(() => new EnvironmentBackupError({ reason: "source" })))
+          : probe;
         if (childType === "File") entries.push({ name, path: childPath });
         else if (childType === "Directory" && directory !== BACKUP_SECRETS) pending.push(name);
         else if (childType !== undefined)
