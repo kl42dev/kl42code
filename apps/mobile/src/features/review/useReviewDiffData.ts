@@ -138,7 +138,7 @@ function formatHeaderDiffSummary(
   readonly additions: string | null;
   readonly deletions: string | null;
 } {
-  if (allFilesBinary(files ?? (parsedDiff.kind === "files" ? parsedDiff.files : []))) {
+  if (files && allFilesBinary(files, parsedDiff.kind === "files" ? parsedDiff.files : undefined)) {
     return { additions: null, deletions: null };
   }
   if (files) {

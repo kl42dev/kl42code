@@ -1,6 +1,6 @@
 import { expect, it } from "vite-plus/test";
 
-import { binaryGitPatchFileIndices } from "./gitDiffStats.ts";
+import { allFilesBinary, binaryGitPatchFileIndices } from "./gitDiffStats.ts";
 
 it("classifies only LF-delimited patch headers before the first hunk", () => {
   const patch = [
@@ -12,4 +12,13 @@ it("classifies only LF-delimited patch headers before the first hunk", () => {
   ].join("\n");
 
   expect([...binaryGitPatchFileIndices(patch, 2)]).toEqual([1]);
+});
+
+it("combines legacy path statistics with positive evidence from loaded patches", () => {
+  const stat = { path: "report.doc", additions: 0, deletions: 0 };
+  const binary = { path: stat.path, binary: true };
+  expect(allFilesBinary([stat], [binary])).toBe(true);
+  expect(allFilesBinary([stat, { ...stat, path: "pending.doc" }], [binary])).toBe(false);
+  expect(allFilesBinary([stat], [binary, { path: stat.path }])).toBe(false);
+  expect(allFilesBinary([stat], [{ ...binary, path: "other.doc" }])).toBe(false);
 });

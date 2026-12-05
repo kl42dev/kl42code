@@ -815,7 +815,13 @@ export default function DiffPanel({
   const suppressFileCounts = (file: FileDiffMetadata) =>
     isBinaryFile(file) || checkpointAvailability(file) === "unavailable";
   const allBinary = gitStats
-    ? allFilesBinary(gitStats)
+    ? allFilesBinary(
+        gitStats,
+        renderableFiles.map((file) => ({
+          path: resolveFileDiffPath(file),
+          binary: "binary" in file && file.binary === true,
+        })),
+      )
     : renderableFiles.length > 0 && renderableFiles.every(suppressFileCounts);
   const fileTreeEntries = diffFileTreeEntries(renderableFiles.filter(isFileShown));
   const codeViewReveal = useCodeViewFileReveal();
