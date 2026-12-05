@@ -178,6 +178,7 @@ export const make = Effect.gen(function* () {
     const baseEnv = extendEnv ? { ...globalThis.process.env, ...input.env } : (input.env ?? {});
     const config = gitMaintenanceEnv(baseEnv, hostPlatform);
     // An invalid inherited count leaves the overlay empty so Git can diagnose it.
+    // Git before 2.31 ignores these entries; Git 2.54 still runs hooks defined in config.
     if (input.executionClass === "automatic" && Object.keys(config).length > 0) {
       for (const [key, value] of [
         ["core.hooksPath", hostPlatform === "win32" ? "NUL" : "/dev/null"],

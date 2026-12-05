@@ -346,6 +346,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     {
       // Git would run this hook during its own checkout, with its own environment.
       name: "the move adds a post-index-change hook",
+      explicit: true,
       change: (fixture: { cacheDir: string; repo: string; root: string }) => {
         const hook = NodePath.join(fixture.repo, ".hooks", "post-index-change");
         NodeFS.mkdirSync(NodePath.dirname(hook));
@@ -364,13 +365,13 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
         sh(fixture.repo, ["commit", "-qm", "generated asset"]);
       },
     },
-  ])("checks out with Git when $name", ({ change }) =>
+  ])("checks out with Git when $name", ({ change, explicit }) =>
     Effect.gen(function* () {
       const fixture = yield* setup;
       yield* fixture.build(yield* fixture.create("base", "main", false));
       change(fixture);
 
-      const created = yield* fixture.createExplicit("fallback");
+      const created = yield* (explicit ? fixture.createExplicit : fixture.create)("fallback");
       assert.isTrue(fixture.checkedOutWithGit("fallback"));
       const stock = yield* fixture.create("stock", "main", false);
       assert.deepStrictEqual(snapshot(created), snapshot(stock));
