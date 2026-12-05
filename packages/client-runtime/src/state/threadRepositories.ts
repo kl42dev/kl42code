@@ -328,15 +328,33 @@ export function repositoryFilePath(relativePath: string, filePath: string): stri
   return relativePath === "" || relativePath === "." ? filePath : `${relativePath}/${filePath}`;
 }
 
-export function turnBinaryPaths(turn: TurnChangesSource): ReadonlySet<string> {
-  const paths = new Set(turn.files.filter((file) => file.binary).map((file) => file.path));
-  for (const { relativePath, files } of turn.repositories ?? []) {
-    if (relativePath === undefined) continue;
-    for (const file of files) {
-      if (file.binary) paths.add(repositoryFilePath(relativePath, file.path));
-    }
+export function turnCheckpointLineCount(turn: TurnChangesSource) {
+  const paths = new Map<string, boolean>();
+  const scopes = [
+    { prefix: "", summary: turn },
+    ...(turn.repositories ?? []).flatMap((repository) =>
+      repository.relativePath === undefined
+        ? []
+        : [
+            {
+              prefix: repositoryFilePath(repository.relativePath, ""),
+              summary: repository,
+            },
+          ],
+    ),
+  ].sort((left, right) => right.prefix.length - left.prefix.length);
+
+  for (const { prefix, summary } of scopes) {
+    for (const file of summary.files) paths.set(prefix + file.path, file.binary === true);
   }
-  return paths;
+  return (path: string): "binary" | "unavailable" | undefined => {
+    const binary = paths.get(path);
+    if (binary !== undefined) return binary ? "binary" : undefined;
+    const scope = scopes.find(({ prefix }) => path.startsWith(prefix))?.summary;
+    const totals = scope?.filesTotal;
+    if (scope && totals?.allBinary && totals.count > scope.files.length) return "binary";
+    return "unavailable";
+  };
 }
 
 /**

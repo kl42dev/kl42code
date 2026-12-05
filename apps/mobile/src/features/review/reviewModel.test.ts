@@ -59,6 +59,57 @@ describe("buildReviewSectionItems", () => {
     baselineMissing: paths.length === 0,
   });
 
+  it.each(["binary", "mixed", "legacy"] as const)(
+    "classifies a capped checkpoint within its repository (%s)",
+    (scenario) => {
+      const allBinary = scenario === "binary";
+      const binary = {
+        ...repository("docs", []),
+        baselineMissing: false,
+        files: Array.from({ length: 200 }, (_, index) => ({
+          path: `after/${index}.dat`,
+          kind: "modified",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+        })),
+        ...(scenario === "legacy"
+          ? {}
+          : {
+              filesTotal: {
+                count: allBinary ? 201 : 202,
+                additions: allBinary ? 0 : 1,
+                deletions: 0,
+                ...(allBinary ? { allBinary: true } : {}),
+              },
+            }),
+      };
+      const [section] = buildReviewSectionItems({
+        checkpoints: [checkpoint(1, [binary, repository("text", ["another.txt"])])],
+        gitSections: [],
+        turnDiffById: {},
+        gitSectionStates: { "working-tree": null, "branch-range": null },
+      });
+      const renames = Array.from(
+        { length: 201 },
+        (_, index) =>
+          `diff --git a/docs/before/${index}.dat b/docs/after/${index}.dat\nsimilarity index 100%\nrename from docs/before/${index}.dat\nrename to docs/after/${index}.dat\n`,
+      ).join("");
+      const text =
+        "diff --git a/docs/normal.txt b/docs/normal.txt\n--- a/docs/normal.txt\n+++ b/docs/normal.txt\n@@ -0,0 +1 @@\n+plain\n";
+      const parsed = applyReviewDiffMetadata(
+        buildReviewParsedDiff(renames + (allBinary ? "" : text), "capped"),
+        section!,
+      );
+      if (parsed.kind !== "files") throw new Error("Expected checkpoint file blocks");
+      expect(parsed.files[199]).toMatchObject({ binary: true });
+      expect(parsed.files[200]).toMatchObject(
+        allBinary ? { binary: true } : { lineCountUnavailable: true },
+      );
+      expect(parsed).toMatchObject({ additions: allBinary ? 0 : 1, deletions: 0 });
+    },
+  );
+
   it("offers a plain folder's turns that changed its repositories", () => {
     const sections = buildReviewSectionItems({
       checkpoints: [
@@ -412,7 +463,7 @@ describe("applyReviewDiffMetadata", () => {
       "binary-rename",
     );
     const result = applyReviewDiffMetadata(parsed, {
-      binaryPaths: new Set(["renamed.doc"]),
+      checkpointLineCount: (path) => (path === "renamed.doc" ? "binary" : undefined),
     });
     expect(result).toMatchObject({
       files: [{ path: "renamed.doc", changeType: "rename-pure", binary: true }],

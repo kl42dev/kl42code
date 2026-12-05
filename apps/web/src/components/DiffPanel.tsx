@@ -127,7 +127,7 @@ import {
   threadChangedRepositories,
   threadGitRepositories,
   turnDiffSections,
-  turnBinaryPaths,
+  turnCheckpointLineCount,
   type TurnDiffSection,
 } from "@t3tools/client-runtime/state/thread-repositories";
 import { useOpenLink } from "../browser/useOpenLink";
@@ -633,11 +633,15 @@ export default function DiffPanel({
       : 0;
   const gitStats = isGitSelection ? selectedGitSource?.files : undefined;
   const fileStats = new Map(gitStats?.map((file) => [file.path, file]));
-  const checkpointBinaryPaths = selectedTurn ? turnBinaryPaths(selectedTurn) : undefined;
+  const checkpointLineCount = selectedTurn ? turnCheckpointLineCount(selectedTurn) : undefined;
+  const checkpointAvailability = (file: FileDiffMetadata) =>
+    file.hunks.length === 0 ? checkpointLineCount?.(resolveFileDiffPath(file)) : undefined;
   const isBinaryFile = (file: FileDiffMetadata) =>
     ("binary" in file && file.binary === true) ||
     fileStats.get(resolveFileDiffPath(file))?.binary === true ||
-    (file.hunks.length === 0 && checkpointBinaryPaths?.has(resolveFileDiffPath(file)) === true);
+    checkpointAvailability(file) === "binary";
+  const suppressFileCounts = (file: FileDiffMetadata) =>
+    isBinaryFile(file) || checkpointAvailability(file) === "unavailable";
   const sourceLineStat =
     isGitSelection && selectedGitSource?.files
       ? selectedGitSource.files.reduce(
@@ -808,7 +812,7 @@ export default function DiffPanel({
   const diffLineStat = sourceLineStat ?? getDiffLineStat(renderableFiles);
   const allBinary = gitStats
     ? allFilesBinary(gitStats)
-    : renderableFiles.length > 0 && renderableFiles.every(isBinaryFile);
+    : renderableFiles.length > 0 && renderableFiles.every(suppressFileCounts);
   const fileTreeEntries = diffFileTreeEntries(renderableFiles.filter(isFileShown));
   const codeViewReveal = useCodeViewFileReveal();
   // Lazy files that sat above the saved position load again only when asked for.
@@ -1753,13 +1757,14 @@ export default function DiffPanel({
                         />
                       );
                     }}
-                    {...(lazySource || renderableFiles.some(isBinaryFile)
+                    {...(lazySource || renderableFiles.some(suppressFileCounts)
                       ? {
                           unsafeCSSExtra:
                             "[data-additions-count], [data-deletions-count] { display: none; }",
                           renderHeaderMetadata: (fileDiff: FileDiffMetadata) => {
                             if (isBinaryFile(fileDiff))
                               return gt("This file contains binary data.");
+                            if (suppressFileCounts(fileDiff)) return null;
                             const stat =
                               fileStats.get(resolveFileDiffPath(fileDiff)) ??
                               (!lazySource &&

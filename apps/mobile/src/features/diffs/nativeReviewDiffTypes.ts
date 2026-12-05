@@ -11,5 +11,6 @@ export interface NativeReviewDiffFile {
   readonly additions: number;
   readonly deletions: number;
   readonly binary?: boolean;
+  readonly lineCountUnavailable?: boolean;
   readonly loadContents?: (signal?: AbortSignal) => Promise<NativeReviewDiffSource | null>;
 }

@@ -140,7 +140,12 @@ function formatHeaderDiffSummary(
       deletions: `-${formatDiffCount(files.reduce((total, file) => total + file.deletions, 0))}`,
     };
   }
-  if (parsedDiff.kind !== "files") return { additions: null, deletions: null };
+  if (
+    parsedDiff.kind !== "files" ||
+    (parsedDiff.files.length > 0 &&
+      parsedDiff.files.every((file) => file.binary || file.lineCountUnavailable))
+  )
+    return { additions: null, deletions: null };
   return {
     additions: `+${formatDiffCount(parsedDiff.additions)}`,
     deletions: `-${formatDiffCount(parsedDiff.deletions)}`,

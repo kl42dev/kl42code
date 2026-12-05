@@ -2,7 +2,7 @@ import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
 import type { ChangeTypes, FileDiffMetadata } from "@pierre/diffs/types";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
 import {
-  turnBinaryPaths,
+  turnCheckpointLineCount,
   turnChanges,
   turnHasChanges,
 } from "@t3tools/client-runtime/state/thread-repositories";
@@ -43,7 +43,7 @@ export interface ReviewSectionItem {
   readonly diff: string | null;
   readonly isLoading: boolean;
   readonly files?: ReviewDiffPreviewSource["files"];
-  readonly binaryPaths?: ReadonlySet<string>;
+  readonly checkpointLineCount?: ReturnType<typeof turnCheckpointLineCount>;
   readonly truncated?: boolean;
   readonly source?: ReviewGitSource;
   /** Set when a turn's patch spans more than one folder. */
@@ -91,6 +91,7 @@ export interface ReviewRenderableFile {
   readonly additions: number;
   readonly deletions: number;
   readonly binary?: boolean;
+  readonly lineCountUnavailable?: boolean;
   readonly languageHint: string | null;
   readonly additionLines: ReadonlyArray<string>;
   readonly deletionLines: ReadonlyArray<string>;
@@ -603,7 +604,7 @@ export function buildReviewSectionItems(input: {
         subtitle: checkpointSubtitle(checkpoint, resolve),
         diff: input.turnDiffById[id] ?? null,
         isLoading: false,
-        binaryPaths: turnBinaryPaths(checkpoint),
+        checkpointLineCount: turnCheckpointLineCount(checkpoint),
         ...(repositoryGroups.length === 0 ? {} : { repositoryGroups }),
         ...(unlistedRepositories.length === 0 ? {} : { unlistedRepositories }),
       };
@@ -752,7 +753,7 @@ export function buildReviewParsedDiff(
 
 export function applyReviewDiffMetadata(
   previewDiff: ReviewParsedDiff,
-  selectedSection: Pick<ReviewSectionItem, "files" | "truncated" | "binaryPaths"> | null,
+  selectedSection: Pick<ReviewSectionItem, "files" | "truncated" | "checkpointLineCount"> | null,
   resolve: MessageResolver = m,
 ): ReviewParsedDiff {
   if (previewDiff.kind === "empty") return previewDiff;
@@ -767,11 +768,15 @@ export function applyReviewDiffMetadata(
     : previewDiff.notice;
   if (previewDiff.kind !== "files") return { ...previewDiff, notice };
   if (!selectedSection?.files) {
-    const binaryPaths = selectedSection?.binaryPaths;
-    const files = binaryPaths?.size
-      ? previewDiff.files.map((file) =>
-          file.rows.length === 0 && binaryPaths.has(file.path) ? { ...file, binary: true } : file,
-        )
+    const lineCount = selectedSection?.checkpointLineCount;
+    const files = lineCount
+      ? previewDiff.files.map((file) => {
+          if (file.binary || file.rows.length > 0) return file;
+          const availability = lineCount(file.path);
+          if (availability === "binary") return { ...file, binary: true };
+          if (availability === "unavailable") return { ...file, lineCountUnavailable: true };
+          return file;
+        })
       : previewDiff.files;
     return { ...previewDiff, files, notice };
   }
