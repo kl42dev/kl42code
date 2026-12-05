@@ -4300,6 +4300,7 @@ export type LegacyIdleCompactionFence = {
 
 type ServerMessageDispatch = Extract<OrchestrationV2Command, { type: "message.dispatch" }> & {
   readonly legacyIdleCompactionFence?: LegacyIdleCompactionFence;
+  readonly holdMissedSteer?: true;
 };
 
 export type OrchestrationV2ServerCommand =

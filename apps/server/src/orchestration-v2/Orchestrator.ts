@@ -9173,7 +9173,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
-        (yield* stopReachedRun(command, command.threadId, source.id))
+        (command.holdMissedSteer !== true &&
+          (yield* stopReachedRun(command, command.threadId, source.id)))
       ) {
         yield* emit(
           events,
@@ -10355,6 +10356,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       // A restart can leave a steer unread, so the next entry waits for review.
       const automaticHold =
+        command.holdMissedSteer === true ||
         worktreeMissingRun !== undefined ||
         protectedWakeStopped ||
         (localSteer !== undefined &&
@@ -19644,7 +19646,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.parentThreadId));
     }
 
-    if (command.type === "message.dispatch" && command.steerFollowUpOfRunId !== undefined) {
+    if (
+      command.type === "message.dispatch" &&
+      command.steerFollowUpOfRunId !== undefined &&
+      command.holdMissedSteer !== true
+    ) {
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, { latestRunEnded: true }),
       );

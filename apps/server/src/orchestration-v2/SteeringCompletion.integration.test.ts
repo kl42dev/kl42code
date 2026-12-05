@@ -12,6 +12,7 @@ import {
   MessageId,
   EventId,
   NodeId,
+  OrchestrationV2RpcSchemas,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -41,6 +42,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -1494,10 +1496,308 @@ it.effect("restarts the turn for an image when native steering takes text only",
   }),
 );
 
-it.effect.each(["complete", "stop-before-end"] as const)(
+const decodeDispatchPayload = Schema.decodeUnknownSync(
+  OrchestrationV2RpcSchemas.dispatchCommand.input,
+);
+
+it("keeps held steer placement out of the dispatch RPC payload", () => {
+  const request = {
+    type: "message.dispatch",
+    commandId: "command:client",
+    threadId: "thread:client",
+    messageId: "message:client",
+    text: "Client message",
+    attachments: [],
+    dispatchMode: { type: "queue_after_active" },
+    createdBy: "user",
+    creationSource: "web",
+    steerFollowUpOfRunId: "run:stopped",
+    holdMissedSteer: true,
+  };
+  const decoded = decodeDispatchPayload(request);
+  assert.notProperty(decoded, "holdMissedSteer");
+});
+
+const missedSteerCases = [
+  "interrupted after Stop",
+  "interrupted without Stop",
+  "failed before delivery",
+  "ambiguous first offer is never requeued on retry",
+  "new Send waits behind the existing queue",
+  "scheduled hold releases on natural completion",
+  "R-Q-D: a prompt returned after Resume arrives held",
+] as const;
+
+const checkMissedSteer = Effect.fn("test.checkMissedSteer")(function* (
+  timing: (typeof missedSteerCases)[number],
+) {
+  const ambiguous = timing === "ambiguous first offer is never requeued on retry";
+  const newSend = timing === "new Send waits behind the existing queue";
+  const earlyResume = timing === "R-Q-D: a prompt returned after Resume arrives held";
+  const stopped = timing === "interrupted after Stop" || earlyResume;
+  const scheduled = timing === "scheduled hold releases on natural completion";
+  const { events, started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+    "missed-steer",
+    false,
+    true,
+    Effect.void,
+    true,
+    undefined,
+    (input) =>
+      ambiguous
+        ? Effect.fail(
+            new ProviderAdapter.ProviderAdapterSteerRunError({
+              driver,
+              providerThreadId: input.providerThread.id,
+              providerTurnId: input.providerTurnId,
+              cause: "Fixture lost the reply after accepting the steer.",
+            }),
+          )
+        : Effect.void,
+  );
+  yield* Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const store = yield* ThreadTaskStopStore;
+    const threadId = yield* startFirstTurn;
+    const first = started[0]!;
+    const steerId = MessageId.make("message:missed");
+    const laterId = MessageId.make("message:later");
+    const newId = MessageId.make("message:new");
+    const taskId = ScheduledTaskId.make("task:missed");
+    const projection = orchestrator.getThreadProjection(threadId);
+    const send = (id: MessageId, startImmediately = false) =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(id),
+        threadId,
+        messageId: id,
+        text: id,
+        attachments: [],
+        ...(id === steerId && !scheduled ? { modelSelection: composerSelection } : {}),
+        ...(id === steerId && scheduled ? { scheduledTaskId: taskId } : {}),
+        dispatchMode: { type: startImmediately ? "start_immediately" : "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+    const resume = (id: string) =>
+      orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(id),
+        threadId,
+      });
+    const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+      orchestrator.streamDomainEvents.pipe(
+        Stream.filter(predicate),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+    const running = () =>
+      watch(
+        (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+      );
+    const finish = Effect.fn("test.finishMissedSteerTurn")(function* (
+      input: ProviderAdapter.ProviderAdapterV2TurnInput,
+      status: "completed" | "interrupted" | "failed",
+    ) {
+      const turn = (yield* projection).providerTurns.find(
+        (candidate) => candidate.runAttemptId === input.attemptId,
+      )!;
+      const persisted = yield* watch(
+        (event) =>
+          event.type === "run.updated" &&
+          event.payload.id === input.runId &&
+          event.payload.status === (status === "completed" ? "waiting" : status),
+      );
+      yield* Queue.offer(events, {
+        type: "provider_turn.updated",
+        driver,
+        providerTurn: { ...turn, status, completedAt: yield* DateTime.now },
+      });
+      yield* Queue.offer(events, {
+        type: "turn.terminal",
+        driver,
+        providerTurnId: turn.id,
+        providerThreadId: turn.providerThreadId,
+        runOrdinal: input.runOrdinal,
+        ...(status === "failed"
+          ? {
+              status,
+              failureItemOrdinal: input.providerTurnOrdinal,
+              failure: {
+                class: "provider_error",
+                message: "Fixture failure",
+                code: null,
+                retryable: null,
+              },
+            }
+          : { status, failure: null }),
+        threadDisposition: "reusable",
+      });
+      yield* Fiber.join(persisted);
+    });
+    const row = (id: MessageId) =>
+      projection.pipe(
+        Effect.map(({ runs }) =>
+          runs.find((run) => run.userMessageId === id && run.status === "queued"),
+        ),
+      );
+    const effect = outbox.firstSteer(threadId, steerId).pipe(Effect.map(Option.getOrThrow));
+
+    yield* send(steerId);
+    const original = (yield* row(steerId))!;
+    yield* orchestrator.dispatch({
+      type: "queued-message.promote-to-steer",
+      commandId: CommandId.make("promote"),
+      threadId,
+      queuedRunId: original.id,
+      targetRunId: first.runId,
+    });
+    if (stopped || scheduled || newSend) yield* send(laterId);
+    if (stopped) {
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("stop"),
+        threadId,
+      });
+    }
+    const later = yield* row(laterId);
+    const generation =
+      later === undefined
+        ? Effect.succeedNone
+        : store.getRunQueueGeneration({ threadId, runId: later.id });
+    const generationBefore = yield* generation;
+    if (ambiguous) {
+      yield* worker.drain();
+      assert.equal((yield* effect).attemptCount, 1);
+    }
+    yield* finish(first, timing === "failed before delivery" ? "failed" : "interrupted");
+    if (ambiguous) {
+      yield* TestClock.adjust(100);
+      yield* worker.drain();
+      assert.deepEqual(steered, [steerId]);
+      assert.lengthOf(started, 1);
+      const retried = yield* effect;
+      assert.deepEqual([retried.attemptCount, retried.status], [2, "pending"]);
+      assert.isUndefined(yield* row(steerId));
+      return;
+    }
+    if (newSend) {
+      yield* send(newId, true);
+      assert.equal((yield* row(newId))?.status, "queued");
+      assert.equal(
+        (yield* projection).runs.find((run) => run.id === later?.id)?.status,
+        "starting",
+      );
+      return;
+    }
+    if (earlyResume) yield* resume("early-resume");
+    if (!scheduled) {
+      yield* orchestrator.dispatch({
+        type: "thread.model-selection.set",
+        commandId: CommandId.make("change-model"),
+        threadId,
+        modelSelection: { ...runSelection, model: "later-model" },
+      });
+    }
+    yield* worker.drain(1);
+
+    const returned = yield* row(steerId);
+    assert.deepEqual(steered, []);
+    assert.lengthOf(started, 1);
+    assert.equal(returned?.queueHoldReason, "automatic");
+    assert.isTrue(returned?.queueHeld);
+    const after = yield* projection;
+    assert.equal(after.runs.find((run) => run.id === original.id)?.queuePosition, null);
+    assert.lengthOf(
+      after.runs.filter((run) => run.userMessageId === steerId && run.status === "queued"),
+      1,
+    );
+    assert.isFalse(
+      after.visibleTurnItems.some(
+        ({ item }) =>
+          item.type === "user_message" && item.messageId === steerId && item.runId === first.runId,
+      ),
+    );
+    assert.deepEqual(returned?.modelSelection, scheduled ? runSelection : composerSelection);
+    assert.equal(
+      after.messages.find(({ id }) => id === steerId)?.scheduledTaskId,
+      scheduled ? taskId : undefined,
+    );
+    const placed = yield* effect;
+    assert.deepEqual([placed.attemptCount, placed.status], [1, "succeeded"]);
+
+    if (stopped && !earlyResume) {
+      assert.equal((yield* row(laterId))?.queueHoldReason, "automatic");
+      assert.isTrue(Option.isSome(generationBefore));
+      assert.deepEqual(yield* generation, generationBefore);
+      assert.isAbove(returned!.queuePosition!, later!.queuePosition!);
+    }
+    if (scheduled || earlyResume) {
+      const laterRunning = yield* running();
+      yield* orchestrator.resumeQueuedRuns;
+      yield* worker.drain();
+      assert.equal(started[1]?.message.messageId, laterId);
+      yield* Fiber.join(laterRunning);
+      if (scheduled) {
+        const released = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.userMessageId === steerId &&
+            event.payload.status === "starting",
+        );
+        yield* finish(started[1]!, "completed");
+        yield* worker.drain();
+        yield* Fiber.join(released);
+        yield* worker.drain();
+      } else {
+        yield* finish(started[1]!, "completed");
+        yield* worker.drain();
+        assert.equal((yield* row(steerId))?.queueHoldReason, "automatic");
+        assert.lengthOf(started, 2);
+        yield* resume("resume-returned");
+        yield* worker.drain();
+      }
+    } else {
+      yield* worker.drain();
+      yield* orchestrator.resumeQueuedRuns;
+      yield* worker.drain();
+      assert.lengthOf(started, 1);
+      const resumed = yield* running();
+      yield* resume("resume");
+      yield* worker.drain();
+      assert.equal(started[1]?.message.messageId, stopped ? laterId : steerId);
+      yield* Fiber.join(resumed);
+      if (stopped) {
+        yield* finish(started[1]!, "completed");
+        yield* worker.drain();
+        yield* orchestrator.resumeQueuedRuns;
+        yield* worker.drain();
+      }
+    }
+    const expected =
+      stopped || scheduled
+        ? [first.message.messageId, laterId, steerId]
+        : [first.message.messageId, steerId];
+    assert.deepEqual(
+      started.map((input) => input.message.messageId),
+      expected,
+    );
+    assert.deepEqual(started.at(-1)?.modelSelection, scheduled ? runSelection : composerSelection);
+    assert.equal(started.at(-1)?.message.scheduledTaskId, scheduled ? taskId : undefined);
+    assert.deepEqual(steered, []);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each(["complete", "stop-before-end", ...missedSteerCases] as const)(
   "starts a steer that missed the turn in its place on the saved next-turn selection: %s",
   (timing) =>
     Effect.gen(function* () {
+      if (timing !== "complete" && timing !== "stop-before-end") {
+        return yield* checkMissedSteer(timing);
+      }
       const { events, started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
         `steering-selection-follow-up-${timing}`,
       );
