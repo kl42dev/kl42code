@@ -958,8 +958,32 @@ function permissionRuleEquals(
 }
 
 /**
+ * Separates the parent rules T3 writes into a child from the child's own rules, so a restarted
+ * server can drop stale parent rules. OpenCode names tools with `[A-Za-z0-9_-]` only, so no tool
+ * has this permission, and an `ask` is neither forwarded to grandchildren nor an allow config adds.
+ */
+const OPENCODE_CHILD_RULES_MARKER = {
+  permission: "t3code/child-rules",
+  pattern: "*",
+  action: "ask",
+} as const;
+
+/** The denies T3 writes for any policy below full access; in a child they came from its parent. */
+const OPENCODE_POLICY_DENIES: PermissionRuleset = [
+  { permission: "*", pattern: "*", action: "deny" },
+  ...OPENCODE_RESTRICTED_PERMISSIONS.map((permission) => ({
+    permission,
+    pattern: "*",
+    action: "deny" as const,
+  })),
+  { permission: "read", pattern: "*.env", action: "deny" },
+  { permission: "read", pattern: "*.env.*", action: "deny" },
+];
+
+/**
  * Children inherit only deny/external-directory rules; restore parent policy while retaining agent restrictions.
- * `previousParentRules` are the parent rules already written into `childRules`.
+ * `previousParentRules` are the parent rules already written into `childRules` by a T3 that wrote no marker.
+ * The last matching rule wins, so a child keeps only its own denies: anything else could widen the parent policy.
  */
 export function openCodeChildPermissionRules(
   runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
@@ -967,17 +991,23 @@ export function openCodeChildPermissionRules(
   previousParentRules: PermissionRuleset = [],
 ): PermissionRuleset {
   const parentRules = openCodePermissionRules(runtimePolicy);
+  const marker = childRules.findLastIndex((rule) =>
+    permissionRuleEquals(rule, OPENCODE_CHILD_RULES_MARKER),
+  );
   const inheritedRules = [
     ...parentRules.filter(
       (rule) => rule.permission === "external_directory" || rule.action === "deny",
     ),
-    ...previousParentRules,
+    ...(marker === -1 ? previousParentRules : []),
   ];
-  const childSpecificRules = childRules.filter(
-    (childRule) =>
-      !inheritedRules.some((inheritedRule) => permissionRuleEquals(childRule, inheritedRule)),
-  );
-  return [...parentRules, ...childSpecificRules];
+  const childSpecificRules = childRules
+    .slice(marker + 1)
+    .filter(
+      (childRule) =>
+        childRule.action === "deny" &&
+        !inheritedRules.some((inheritedRule) => permissionRuleEquals(childRule, inheritedRule)),
+    );
+  return [...parentRules, OPENCODE_CHILD_RULES_MARKER, ...childSpecificRules];
 }
 
 const gitMetadataEditRules: PermissionRuleset = GIT_METADATA_GLOB_PATTERNS.map((pattern) => ({
@@ -998,22 +1028,6 @@ function withGitMetadataEditRules(
 ): PermissionRuleset {
   const index = automaticEditAllowIndex(parentRules);
   return index < 0 ? rules : rules.toSpliced(index + 1, 0, ...gitMetadataEditRules);
-}
-
-function withoutInheritedGitMetadataEditRules(
-  rules: PermissionRuleset,
-  previousParentRules: PermissionRuleset,
-): PermissionRuleset {
-  const index = automaticEditAllowIndex(previousParentRules);
-  if (index < 0) return rules;
-  const installedPrefix = [...previousParentRules.slice(0, index + 1), ...gitMetadataEditRules];
-  // Only remove the inherited block, even if a reported child rule has the same pattern.
-  return installedPrefix.every((rule, position) => {
-    const installed = rules[position];
-    return installed !== undefined && permissionRuleEquals(rule, installed);
-  })
-    ? rules.toSpliced(index + 1, gitMetadataEditRules.length)
-    : rules;
 }
 
 /** Boundaries are exclusive: use the next user message, or omit at head to retain the selected turn. */
@@ -1838,14 +1852,18 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               () => client.session.get({ sessionID: childSessionId }),
             );
             const nativeChildSession = unwrapData("session.get", childSessionResponse);
-            const previousInherited = threads.get(childSessionId)?.inheritedPermission ?? [];
+            const knownChild = threads.get(childSessionId);
+            const resumedChild = knownChild?.parentSubagent == null ? undefined : knownChild;
+            const resumingUnknownChild =
+              resumedChild === undefined && recordString(input, "task_id") === childSessionId;
+            // A child T3 wrote before the marker existed holds parent rules T3 no longer knows.
+            const previousInherited =
+              resumedChild?.inheritedPermission ??
+              (resumingUnknownChild ? OPENCODE_POLICY_DENIES : []);
             const childPermission = withGitMetadataEditRules(
               openCodeChildPermissionRules(
                 turn.runtimePolicy,
-                withoutInheritedGitMetadataEditRules(
-                  nativeChildSession.permission ?? [],
-                  previousInherited,
-                ),
+                nativeChildSession.permission ?? [],
                 previousInherited,
               ),
               openCodePermissionRules(turn.runtimePolicy),
@@ -1860,11 +1878,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 }),
             );
             // A Task call with task_id resumes the child, whose earlier turns already hold ordinals.
-            const knownChild = threads.get(childSessionId);
-            const resumedChild = knownChild?.parentSubagent == null ? undefined : knownChild;
             const nextChildTurnOrdinal =
               resumedChild === undefined
-                ? recordString(input, "task_id") === childSessionId
+                ? resumingUnknownChild
                   ? null
                   : 1
                 : resumedChild.nextChildTurnOrdinal;
@@ -4079,10 +4095,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             wake: null,
             lifecyclePermit: Semaphore.makeUnsafe(1),
             permission: nativeSession.permission ?? [],
-            inheritedPermission: withoutInheritedGitMetadataEditRules(
-              parentPermission,
-              parentPermission,
-            ),
+            inheritedPermission: parentPermission,
           };
           threads.set(nativeSession.id, state);
           return state;
@@ -4101,11 +4114,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               target.parentSubagent === null
                 ? withGitMetadataEditRules(parentRules)
                 : withGitMetadataEditRules(
-                    openCodeChildPermissionRules(
-                      policy,
-                      withoutInheritedGitMetadataEditRules(previous, target.inheritedPermission),
-                      target.inheritedPermission,
-                    ),
+                    openCodeChildPermissionRules(policy, previous, target.inheritedPermission),
                     parentRules,
                   );
             if (
