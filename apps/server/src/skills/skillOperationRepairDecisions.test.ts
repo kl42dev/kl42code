@@ -1023,6 +1023,13 @@ describe("decideCopyRepair", () => {
     assert.isTrue(isWirePreview(several));
     assert.notInclude(several.correctiveAction ?? "", path);
     assert.include(several.correctiveAction ?? "", "manually");
+    assert.include(
+      several.correctiveAction,
+      "storage cleanup may delete that folder together with the worktree that contains it",
+    );
+    assert.include(several.correctiveAction, "keep anything you want from it somewhere else first");
+    assert.notInclude(several.correctiveAction, "ownership is released");
+    assert.notInclude(several.correctiveAction, "slots remain,");
     const over = build([path, "/" + "é".repeat(2048)]);
     assert.deepStrictEqual(over, { ...several, targets: [] });
     assert.isTrue(isWirePreview(over));

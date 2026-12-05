@@ -213,8 +213,10 @@ export interface CopyRepairDecisionSnapshot {
 const COPY_REPAIR_CHECKOUT_GONE_DISCLOSURE =
   "Nothing exists at the recorded checkout location: the checkout was deleted or moved. If it was moved, its contents are untouched, T3 no longer manages the skill there, ownership is released, and the saved Undo copy is deleted.";
 
-const COPY_REPAIR_CHECKOUT_UNREGISTERED_DISCLOSURE =
-  "The checkout folder is still there. T3 no longer manages this checkout and cannot restore into it; none of this operation's .t3-skill-* slots remain, ownership is released, and the saved Undo copy is deleted. Anything left in the skill folder stays as it is and is yours to keep or delete. After this acknowledgement, T3 no longer protects this checkout: if a .t3-skill-* folder is moved back into it later, storage cleanup may delete that folder together with the worktree that contains it, so keep anything you want from it somewhere else first.";
+const CHECKOUT_CLEANUP_CONSEQUENCE =
+  "After this acknowledgement, T3 no longer protects this checkout: if a .t3-skill-* folder is moved back into it later, storage cleanup may delete that folder together with the worktree that contains it, so keep anything you want from it somewhere else first.";
+const COPY_REPAIR_CHECKOUT_UNREGISTERED_DISCLOSURE = `The checkout folder is still there. T3 no longer manages this checkout and cannot restore into it; none of this operation's .t3-skill-* slots remain, ownership is released, and the saved Undo copy is deleted. Anything left in the skill folder stays as it is and is yours to keep or delete. ${CHECKOUT_CLEANUP_CONSEQUENCE}`;
+export const COPY_REPAIR_UNREGISTERED_SLOT_GUIDANCE = `Temporary operation slots remain in the unregistered checkout. Move or delete them manually, then re-run Preview to acknowledge the repair. ${CHECKOUT_CLEANUP_CONSEQUENCE}`;
 
 export const COPY_REPAIR_REFUSAL_GUIDANCE: Readonly<Record<CopyRepairRefusalReason, string>> = {
   "invalid-transition":
@@ -231,8 +233,7 @@ export const COPY_REPAIR_REFUSAL_GUIDANCE: Readonly<Record<CopyRepairRefusalReas
     "Temporary operation slot directories (.t3-skill-*) still remain in the checkout. Move the remaining slot aside in the checkout and re-run Preview to reach the intact-quarantine restore row, the partial-quarantine restore-saved row, or the cleared-slots rows (restore-saved or acknowledge).",
   "checkout-gone":
     "Nothing exists at the recorded checkout location: the checkout was deleted or moved. Filesystem restore is unavailable; acknowledge the repair (checkout-gone row) so ownership is released and the saved Undo copy is deleted. If it was moved, its contents are untouched and T3 no longer manages the skill there.",
-  "checkout-unregistered":
-    "The checkout folder is still there, but T3 no longer manages this checkout, so it cannot restore into it. Clear any remaining .t3-skill-* slot for this operation and acknowledge the repair (checkout-unregistered row) to release ownership and delete the saved Undo copy; anything else in the skill folder stays as it is and is yours to keep or delete. After this acknowledgement, T3 no longer protects this checkout: if a .t3-skill-* folder is moved back into it later, storage cleanup may delete that folder together with the worktree that contains it, so keep anything you want from it somewhere else first.",
+  "checkout-unregistered": `The checkout folder is still there, but T3 no longer manages this checkout, so it cannot restore into it. Clear any remaining .t3-skill-* slot for this operation and acknowledge the repair (checkout-unregistered row) to release ownership and delete the saved Undo copy; anything else in the skill folder stays as it is and is yours to keep or delete. ${CHECKOUT_CLEANUP_CONSEQUENCE}`,
   "target-unavailable":
     "The recorded checkout volume or project registration could not be verified (such as a detached volume or a repointed project whose old directory is gone). Remount the volume or restore the project registration and re-run Preview to reach a present, checkout-gone, or checkout-unregistered row.",
   "wrong-checkout":

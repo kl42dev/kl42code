@@ -8,9 +8,10 @@ import type { ProvedSetupTarget, ProvedTarget } from "./SkillMutationTarget.ts";
 import type { PreparedCopyPacket } from "./skillCopyPacket.ts";
 import type { CopyObservedTree, CopyPersistedPlan } from "./skillCopyRecovery.ts";
 import { toSkillWireTargetIdentity } from "./skillOperationHistory.ts";
-import type {
-  CopyRepairDispositionKind as Disposition,
-  CopyRepairObservedLeaf,
+import {
+  COPY_REPAIR_UNREGISTERED_SLOT_GUIDANCE,
+  type CopyRepairDispositionKind as Disposition,
+  type CopyRepairObservedLeaf,
 } from "./skillOperationRepairDecisions.ts";
 import type { SetupForwardStepKind, SetupUndoStepKind } from "./skillSetupRecovery.ts";
 import { SKILL_TREE_ARCHIVE_MAX_BYTES } from "./skillTreeArchive.ts";
@@ -160,8 +161,7 @@ export function refusedRepairSlots(action: Action, identity: TargetId, paths: re
     direction: "repair",
     targets,
     reason: "repair-manual-clear",
-    correctiveAction:
-      "Temporary operation slots remain in the unregistered checkout. Move or delete them manually, then re-run Preview to acknowledge the repair.",
+    correctiveAction: COPY_REPAIR_UNREGISTERED_SLOT_GUIDANCE,
   } as const;
   return isValidPlacementPreview(refusal) ? refusal : { ...refusal, targets: [] };
 }
