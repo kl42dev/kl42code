@@ -600,6 +600,29 @@ describe("SkillPlacements (C3 Copy install)", () => {
             assert.deepStrictEqual(regPreview.steps, ["ensure-git-exclude", "publish-copy"]);
             assert.strictEqual(regPreview.gitEffect.kind, "write-exclude-block");
             assert.strictEqual(regPreview.provenance.kind, "frontmatter");
+            const reviewed = regPreview.wirePreview;
+            assert.strictEqual(reviewed.reviewId, regPreview.reviewId);
+            assert.strictEqual(reviewed.expiresAt, regPreview.expiresAt);
+            assert.deepStrictEqual(reviewed.action, { kind: "install-copy" });
+            assert.deepStrictEqual(reviewed.undo, { available: true });
+            assert.deepStrictEqual(reviewed.readiness, []);
+            const target = reviewed.targets[0]!;
+            assert.strictEqual(
+              target.path,
+              fx.path.join(fx.repo, ".agents", "skills", "Review-Tool"),
+            );
+            assert.strictEqual(target.gitEffect, "stageable-copy");
+            assert.deepStrictEqual(target.before, { entryKind: "absent", treeFingerprint: null });
+            assert.strictEqual(
+              target.after.treeFingerprint,
+              regPreview.provenance.descriptorDigest,
+            );
+            assert.strictEqual(target.after.revisionId, ref.revisionId);
+            assert.deepInclude(target.after.files!, {
+              relativePath: "scripts/run.sh",
+              bytes: Buffer.byteLength("#!/bin/sh\necho hi\n"),
+              executable: true,
+            });
 
             const regApplied = yield* placements.applyCopyInstall({
               session: SESSION,
@@ -631,6 +654,10 @@ describe("SkillPlacements (C3 Copy install)", () => {
 
             // Check checkout umask modes and executable bits on disk.
             const installedDir = fx.path.join(fx.repo, ".agents", "skills", "Review-Tool");
+            assert.strictEqual(
+              target.after.files?.find((file) => file.relativePath === "SKILL.md")?.bytes,
+              NodeFS.statSync(fx.path.join(installedDir, "SKILL.md")).size,
+            );
             const scriptMode =
               NodeFS.lstatSync(fx.path.join(installedDir, "scripts", "run.sh")).mode & 0o777;
             const docMode =
@@ -3422,6 +3449,7 @@ describe("SkillPlacements (C4 Copy update)", () => {
             if (alreadyCurrent.status === "unchanged") {
               assert.strictEqual(alreadyCurrent.reason, "already-current");
               assert.isTrue(alreadyCurrent.guidance.length > 0);
+              assert.notProperty(alreadyCurrent, "reviewId");
             }
 
             // 1. Registered Git 3-step update (exclude block already present from install).
@@ -3434,6 +3462,20 @@ describe("SkillPlacements (C4 Copy update)", () => {
             assert.strictEqual(regPreview.status, "ready");
             if (regPreview.status !== "ready") return;
             assert.strictEqual(regPreview.classification, "unchanged");
+            assert.deepStrictEqual(regPreview.wirePreview.action, { kind: "update", mode: "copy" });
+            const updatedTarget = regPreview.wirePreview.targets[0]!;
+            assert.strictEqual(
+              updatedTarget.before.treeFingerprint,
+              regPreview.beforeTree.descriptorDigest,
+            );
+            assert.strictEqual(
+              updatedTarget.after.treeFingerprint,
+              regPreview.provenance.descriptorDigest,
+            );
+            assert.notStrictEqual(
+              updatedTarget.before.treeFingerprint,
+              updatedTarget.after.treeFingerprint,
+            );
             assert.deepStrictEqual(regPreview.steps, [
               "quarantine-copy",
               "publish-copy",
@@ -3658,12 +3700,23 @@ describe("SkillPlacements (C4 Copy update)", () => {
               copyId: matchingRow!.copyId,
               aliasId: matchingRow!.aliases[0]!.aliasId,
             };
+            const wrongCheckout = yield* placements.previewCopyUpdate({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              ref: refV2,
+              sourceWitness: { ...matchingWitness, checkoutIntent: { kind: "environment" } },
+            });
+            assert.strictEqual(wrongCheckout.status, "refused");
             const witnessedPreview = yield* placements.previewCopyUpdate({
               session: SESSION,
               environmentId: ENV_ID,
               placementId,
               ref: refV2,
-              sourceWitness: matchingWitness,
+              sourceWitness: {
+                ...matchingWitness,
+                checkoutIntent: { kind: "registered", projectId: PROJECT_1 },
+              },
             });
             assert.strictEqual(witnessedPreview.status, "ready", JSON.stringify(witnessedPreview));
             // End the session's inventory generation -> Apply refuses generation-ended.
@@ -3711,7 +3764,7 @@ describe("SkillPlacements (C4 Copy update)", () => {
             NodeFS.rmSync(otherLeafDir, { recursive: true, force: true });
 
             // Local edit refused by default.
-            NodeFS.writeFileSync(fx.path.join(leafDir, "local-note.txt"), "user edit 1\n");
+            NodeFS.writeFileSync(fx.path.join(leafDir, "local-note."), "user edit 1\n");
             const refusedEdit = yield* placements.previewCopyUpdate({
               session: SESSION,
               environmentId: ENV_ID,
@@ -3736,11 +3789,14 @@ describe("SkillPlacements (C4 Copy update)", () => {
             assert.strictEqual(editedPreview.status, "ready");
             if (editedPreview.status !== "ready") return;
             assert.strictEqual(editedPreview.classification, "edited");
-
-            NodeFS.writeFileSync(
-              fx.path.join(leafDir, "local-note.txt"),
-              "user edit 2 after preview\n",
+            const reviewedEdit = editedPreview.wirePreview.targets[0]!.before;
+            assert.strictEqual(
+              reviewedEdit.treeFingerprint,
+              editedPreview.beforeTree.rawFingerprint,
             );
+            assert.isUndefined(reviewedEdit.files);
+
+            NodeFS.writeFileSync(fx.path.join(leafDir, "local-note."), "user edit 2\n");
             const editAfterPreviewReq = SkillOperationRequestId.make("upd-edit-after-preview");
             const editAfterPreviewErr = yield* Effect.flip(
               placements.applyCopyUpdate({
@@ -3769,6 +3825,10 @@ describe("SkillPlacements (C4 Copy update)", () => {
             });
             assert.strictEqual(editedPreview2.status, "ready");
             if (editedPreview2.status !== "ready") return;
+            assert.notStrictEqual(
+              editedPreview2.wirePreview.targets[0]!.before.treeFingerprint,
+              reviewedEdit.treeFingerprint,
+            );
             const editedApplied = yield* placements.applyCopyUpdate({
               session: SESSION,
               environmentId: ENV_ID,
@@ -4798,6 +4858,17 @@ describe("SkillPlacements (C4 Copy removal)", () => {
             if (regP1.status !== "ready") return;
             assert.strictEqual(regP1.classification, "unchanged");
             assert.deepStrictEqual(regP1.steps, ["quarantine-copy", "discard-quarantine"]);
+            const removedTarget = regP1.wirePreview.targets[0]!;
+            assert.strictEqual(
+              removedTarget.path,
+              fx.path.join(fx.repo, ".agents", "skills", "RmReg1"),
+            );
+            assert.strictEqual(removedTarget.gitEffect, "stageable-copy");
+            assert.deepStrictEqual(removedTarget.after, {
+              entryKind: "absent",
+              treeFingerprint: null,
+            });
+            assert.deepStrictEqual(removedTarget.inverse, { available: true });
 
             const regRes1 = yield* placements.applyCopyRemove({
               session: SESSION,
@@ -5478,6 +5549,9 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
             assert.strictEqual(undoPreview.status, "ready");
             if (undoPreview.status !== "ready") return;
             assert.strictEqual(undoPreview.undoMode, "undo-install-copy");
+            assert.strictEqual(undoPreview.wirePreview.direction, "undo");
+            assert.deepStrictEqual(undoPreview.wirePreview.action, { kind: "remove-copy" });
+            assert.strictEqual(undoPreview.wirePreview.targets[0]!.after.entryKind, "absent");
             assert.strictEqual(undoPreview.capturesOwnPreimage, true);
             assert.deepStrictEqual(undoPreview.steps, ["quarantine-copy", "discard-quarantine"]);
 
@@ -5577,6 +5651,11 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
             });
             assert.strictEqual(p3.status, "ready");
             if (p3.status !== "ready") return;
+            assert.deepStrictEqual(p3.wirePreview.undo, {
+              available: false,
+              reason: "preimage-too-large",
+            });
+            assert.deepStrictEqual(p3.wirePreview.targets[0]!.inverse, p3.wirePreview.undo);
             const instBig = yield* placements.applyCopyInstall({
               session: SESSION,
               environmentId: ENV_ID,
@@ -5684,6 +5763,11 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
             assert.strictEqual(undoP.status, "ready");
             if (undoP.status !== "ready") return;
             assert.strictEqual(undoP.undoMode, "undo-update-copy");
+            assert.deepStrictEqual(undoP.wirePreview.action, { kind: "update", mode: "copy" });
+            assert.strictEqual(
+              undoP.wirePreview.targets[0]!.after.treeFingerprint,
+              updP.beforeTree.descriptorDigest,
+            );
             assert.strictEqual(undoP.capturesOwnPreimage, true);
             assert.deepStrictEqual(undoP.steps, [
               "quarantine-copy",
@@ -5893,6 +5977,8 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
             assert.strictEqual(undoP.status, "ready");
             if (undoP.status !== "ready") return;
             assert.strictEqual(undoP.undoMode, "undo-remove-copy");
+            assert.deepStrictEqual(undoP.wirePreview.action, { kind: "install-copy" });
+            assert.strictEqual(undoP.wirePreview.targets[0]!.before.entryKind, "absent");
             assert.strictEqual(undoP.capturesOwnPreimage, false);
             assert.deepStrictEqual(undoP.steps, ["publish-archive"]);
 

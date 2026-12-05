@@ -14,6 +14,7 @@ import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import * as Executor from "./SkillOperationExecutor.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import * as Reviews from "./SkillOperationReviews.ts";
+import { setupPreview } from "./skillPlacementPreview.ts";
 import {
   buildForwardReviewMetadata,
   evaluateForwardTarget,
@@ -109,8 +110,10 @@ const make = Effect.gen(function* () {
     }
 
     const reviewMetadata = buildForwardReviewMetadata(evaluated, input.includeClaudeAlias);
+    const preview = setupPreview(evaluated.proved, evaluated.steps, "forward");
     const issuedResult = yield* Effect.result(
       reviews.issue({
+        preview,
         environmentId: input.environmentId,
         sessionId: input.session.sessionId,
         authority: input.session.authority,
@@ -131,6 +134,7 @@ const make = Effect.gen(function* () {
 
     return {
       status: "ready",
+      wirePreview: preview(issuedResult.success),
       reviewId: issuedResult.success.reviewId,
       expiresAt: issuedResult.success.expiresAt,
       targetIdentity: evaluated.proved.targetIdentity,
@@ -170,8 +174,11 @@ const make = Effect.gen(function* () {
     }
 
     const reviewMetadata = buildUndoReviewMetadata(input.opId, evaluated);
+    const steps = evaluated.steps.map((step) => step.kind);
+    const preview = setupPreview(evaluated.proved, steps, "undo");
     const issuedResult = yield* Effect.result(
       reviews.issue({
+        preview,
         environmentId: input.environmentId,
         sessionId: input.session.sessionId,
         authority: input.session.authority,
@@ -192,12 +199,13 @@ const make = Effect.gen(function* () {
 
     return {
       status: "ready",
+      wirePreview: preview(issuedResult.success),
       reviewId: issuedResult.success.reviewId,
       expiresAt: issuedResult.success.expiresAt,
       originalOpId: input.opId,
       targetIdentity: evaluated.proved.targetIdentity,
       projectId: evaluated.proved.projectId,
-      steps: evaluated.steps.map((step) => step.kind),
+      steps,
       preconditionDigest: evaluated.preconditionDigest,
     };
   });

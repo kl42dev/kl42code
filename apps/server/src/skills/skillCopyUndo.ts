@@ -85,6 +85,7 @@ import {
   skillPhysicalRootKey,
 } from "./skillOperationClaims.ts";
 import { WORKTREE_PARENT_MISSING_GUIDANCE } from "./skillSetupForward.ts";
+import * as Preview from "./skillPlacementPreview.ts";
 import {
   SKILL_TREE_ARCHIVE_HEADER_BYTES,
   SKILL_TREE_ARCHIVE_MAX_BYTES,
@@ -189,6 +190,7 @@ export type CopyUndoRefusalReason =
   | "invalid-evidence"
   | "expired"
   | "generation-ended"
+  | "preview-too-large"
   | "storage-error";
 
 export interface CopyUndoPreviewInput {
@@ -200,6 +202,7 @@ export interface CopyUndoPreviewInput {
 export type CopyUndoPreviewResult =
   | {
       readonly status: "ready";
+      readonly wirePreview: Preview.ReadyPlacementPreview;
       readonly reviewId: SkillOps.SkillOperationReviewId;
       readonly expiresAt: number;
       readonly undoOfOpId: SkillOps.SkillOperationId;
@@ -778,8 +781,10 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
         preconditionDigest,
       };
 
+      const preview = Preview.copyPreview(decision.undoMode, afterImage);
       const issued = yield* Effect.result(
         deps.reviews.issue({
+          preview,
           environmentId: input.environmentId,
           sessionId: input.session.sessionId,
           authority: input.session.authority,
@@ -799,6 +804,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
 
       return {
         status: "ready",
+        wirePreview: preview(issued.success),
         reviewId: issued.success.reviewId,
         expiresAt: issued.success.expiresAt,
         undoOfOpId: sourceOp.opId,
@@ -916,8 +922,10 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
       preconditionDigest,
     };
 
+    const preview = Preview.copyPreview(metadata.mode, afterImage, expectedArchiveDescriptorDigest);
     const issued = yield* Effect.result(
       deps.reviews.issue({
+        preview,
         environmentId: input.environmentId,
         sessionId: input.session.sessionId,
         authority: input.session.authority,
@@ -937,6 +945,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
 
     return {
       status: "ready",
+      wirePreview: preview(issued.success),
       reviewId: issued.success.reviewId,
       expiresAt: issued.success.expiresAt,
       undoOfOpId: sourceOp.opId,
@@ -1103,8 +1112,10 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
     preconditionDigest,
   };
 
+  const preview = Preview.copyPreview(decision.undoMode, proved, expectedArchiveDescriptorDigest);
   const issued = yield* Effect.result(
     deps.reviews.issue({
+      preview,
       environmentId: input.environmentId,
       sessionId: input.session.sessionId,
       authority: input.session.authority,
@@ -1124,6 +1135,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
 
   return {
     status: "ready",
+    wirePreview: preview(issued.success),
     reviewId: issued.success.reviewId,
     expiresAt: issued.success.expiresAt,
     undoOfOpId: sourceOp.opId,

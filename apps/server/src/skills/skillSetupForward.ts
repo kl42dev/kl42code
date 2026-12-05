@@ -17,6 +17,7 @@ import {
 import type * as Reviews from "./SkillOperationReviews.ts";
 import { sameIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
 import { buildSetupClaims, composeProjectLiveCheck } from "./skillOperationClaims.ts";
+import type { ReadyPlacementPreview } from "./skillPlacementPreview.ts";
 import {
   CLAUDE_TARGET_DIGEST,
   forwardStepImages,
@@ -88,7 +89,8 @@ export type SetupRefusalReason =
   | "total-capacity"
   | "invalid-evidence"
   | "expired"
-  | "generation-ended";
+  | "generation-ended"
+  | "preview-too-large";
 
 export type SkillSetupPreviewInput = {
   readonly session: Target.SkillMutationSession;
@@ -100,6 +102,7 @@ export type SkillSetupPreviewInput = {
 export type SkillSetupPreviewResult =
   | {
       readonly status: "ready";
+      readonly wirePreview: ReadyPlacementPreview;
       readonly reviewId: SkillOps.SkillOperationReviewId;
       readonly expiresAt: number;
       readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;

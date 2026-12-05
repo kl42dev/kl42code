@@ -9,6 +9,8 @@ import {
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
 import {
+  SKILL_OPERATION_RESULT_MAX_BYTES,
+  SkillOperationPreviewResult,
   SkillOperationRequestId,
   SkillOperationReviewId,
   SkillOperationTargetIdentity,
@@ -23,6 +25,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Scheduler from "effect/Scheduler";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -35,6 +38,7 @@ const ENV_A = EnvironmentId.make("env-a");
 const ENV_B = EnvironmentId.make("env-b");
 const SESSION_A = AuthSessionId.make("session-a");
 const SESSION_B = AuthSessionId.make("session-b");
+const isWirePreview = Schema.is(SkillOperationPreviewResult);
 const TARGET = SkillOperationTargetIdentity.make("skill:v1:target-a");
 const REQ_1 = SkillOperationRequestId.make("request-1");
 const REQ_2 = SkillOperationRequestId.make("request-2");
@@ -568,6 +572,97 @@ it.effect(
         yield* store.claim(firstSessionIds[0]!, REQ_1, baseContext());
         const replacement = yield* store.issue(baseIssue({ sessionId: overflowSession }));
         assert.strictEqual(replacement.sessionId, overflowSession);
+      }),
+    ),
+);
+
+it.effect(
+  "checks the complete encoded preview with the issued token before using a review slot",
+  () =>
+    withReviews(
+      Effect.gen(function* () {
+        const store = yield* Reviews.SkillOperationReviews;
+        const expiresAt = 12_345;
+        const issue = baseIssue({
+          operationClass: "filesystem",
+          sourceGeneration: { generationId: "budget-test", expiresAt, isCurrent: () => true },
+        });
+        type Ready = Extract<SkillOperationPreviewResult, { kind: "ready" }>;
+        type Token = Pick<Ready, "reviewId" | "expiresAt">;
+        const target = {
+          targetIdentity: SkillOperationTargetIdentity.make("skill:v1:" + "a".repeat(64)),
+          label: "Copy",
+          path: "/checkout/.agents/skills/copy",
+          before: { entryKind: "absent", treeFingerprint: null },
+          after: { entryKind: "directory", treeFingerprint: null },
+          gitEffect: "stageable-copy",
+          inverse: { available: true },
+        } as const;
+        const candidate = (token: Token, lastPath: string): Ready => ({
+          reviewId: token.reviewId,
+          expiresAt: token.expiresAt,
+          kind: "ready",
+          action: { kind: "install-copy" },
+          operationClass: "filesystem",
+          direction: "forward",
+          readiness: [],
+          undo: target.inverse,
+          targets: [
+            {
+              ...target,
+              after: {
+                ...target.after,
+                files: Array.from({ length: 64 }, (_, i) => ({
+                  relativePath:
+                    i === 63 ? lastPath : ("é".repeat(127) + "/").repeat(15) + "a".repeat(215),
+                  bytes: 1,
+                  executable: false,
+                })),
+              },
+            },
+          ],
+        });
+        const placeholder = { reviewId: SkillOperationReviewId.make("0".repeat(32)), expiresAt };
+        const bytes = (a: Ready) => Buffer.byteLength(JSON.stringify(a));
+        const pad = SKILL_OPERATION_RESULT_MAX_BYTES - bytes(candidate(placeholder, "a")) + 1;
+        const filled =
+          ("é".repeat(127) + "/").repeat(Math.floor((pad - 1) / 255)) +
+          "a".repeat(((pad - 1) % 255) + 1);
+        assert.strictEqual(bytes(candidate(placeholder, filled)), SKILL_OPERATION_RESULT_MAX_BYTES);
+
+        let rejectedId: SkillOperationReviewId | undefined;
+        const rejected = yield* Effect.result(
+          store.issue({
+            ...issue,
+            preview: ({ reviewId, expiresAt }: Token) => {
+              rejectedId = reviewId;
+              return candidate({ reviewId, expiresAt }, filled + "a");
+            },
+          }),
+        );
+        assert.strictEqual(rejected._tag, "Failure");
+        if (rejected._tag === "Failure")
+          assert.strictEqual(rejected.failure.reason, "preview-too-large");
+        assert.isDefined(rejectedId);
+        assert.strictEqual((yield* Effect.flip(store.peek(rejectedId!, issue))).reason, "unknown");
+
+        let checked: Ready | undefined;
+        const accepted = yield* store.issue({
+          ...issue,
+          preview: ({ reviewId, expiresAt }: Token) =>
+            (checked = candidate({ reviewId, expiresAt }, filled)),
+        });
+        assert.strictEqual(accepted.expiresAt, expiresAt);
+        assert.strictEqual(
+          (yield* store.peek(accepted.reviewId, issue)).reviewId,
+          accepted.reviewId,
+        );
+        assert.deepStrictEqual(checked, candidate(accepted, filled));
+        assert.isTrue(isWirePreview(checked));
+        for (let i = 1; i < Reviews.SKILL_REVIEW_MAX_PER_SESSION; i += 1) {
+          yield* store.issue(issue);
+        }
+        assert.strictEqual((yield* Effect.flip(store.issue(issue))).reason, "session-capacity");
       }),
     ),
 );

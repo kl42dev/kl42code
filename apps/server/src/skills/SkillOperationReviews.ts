@@ -15,6 +15,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { isValidPlacementPreview, type placementPreview } from "./skillPlacementPreview.ts";
+
 export const SKILL_REVIEW_TTL_MS = 5 * 60 * 1000;
 export const SKILL_REVIEW_MAX_PER_SESSION = 8;
 export const SKILL_REVIEW_MAX_TOTAL = 128;
@@ -44,8 +46,12 @@ export type SkillOperationReviewIssueInput = SkillOperationReviewContext & {
   readonly action: string;
   readonly evidence: SkillOperationReviewEvidence;
   readonly sourceGeneration?: SkillReviewGenerationBinding | null;
+  readonly preview?: ReturnType<typeof placementPreview>;
 };
-export type SkillOperationReview = Omit<SkillOperationReviewIssueInput, "sourceGeneration"> & {
+export type SkillOperationReview = Omit<
+  SkillOperationReviewIssueInput,
+  "sourceGeneration" | "preview"
+> & {
   readonly reviewId: SkillOperationReviewId;
   readonly sourceGenerationId: string | null;
   readonly issuedAt: number;
@@ -75,6 +81,7 @@ export class SkillOperationReviewIssueError extends Schema.TaggedError<
     "invalid-evidence",
     "expired",
     "generation-ended",
+    "preview-too-large",
   ]),
 }) {
   override get message() {
@@ -244,6 +251,8 @@ const make = Effect.gen(function* () {
         expiresAt: src ? Math.min(ttlEnd, src.expiresAt) : ttlEnd,
         claimedByRequestId: null,
       });
+      if (input.preview !== undefined && !isValidPlacementPreview(input.preview(view)))
+        return yield* failIssue("preview-too-large");
       reviews.set(reviewId, { view, monoEnd: mono + TTL_NANOS, src, dead: null, claimed: null });
       return view;
     }),
