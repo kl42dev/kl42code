@@ -13,6 +13,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
@@ -25,7 +26,13 @@ import {
   secretStoreLockPath,
 } from "../auth/SecretStoreLock.ts";
 import { SECRET_STORE_FENCE, SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
-import { acquireIsolatedHomeFixture, seedLayoutKey } from "../auth/secretStoreIsolation.testkit.ts";
+import {
+  acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
+  seedLayoutKey,
+  type IsolatedHomeFixture,
+} from "../auth/secretStoreIsolation.testkit.ts";
+import { StoreDirectory, StoreFile } from "../auth/secretStoreFiles.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -145,7 +152,138 @@ const fixtureLayer = EnvironmentBackup.layer.pipe(
   ),
 );
 
+const seedSealedStore = Effect.fn("EnvironmentBackupTest.seedSealedStore")(function* (
+  fixture: IsolatedHomeFixture,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  seedLayoutKey(fixture.baseDir);
+  yield* fs.writeFileString(path.join(fixture.stateDir, "secrets"), SECRET_STORE_FENCE, {
+    mode: 0o600,
+  });
+  yield* fs.makeDirectory(path.join(fixture.stateDir, "secrets-v2"), { mode: 0o700 });
+  yield* fs.writeFileString(
+    path.join(fixture.stateDir, "secret-store-layout.json"),
+    '{"version":1,"phase":"v2","keyId":"01234567-89ab-4cde-8123-456789abcdef"}\n',
+    { mode: 0o600 },
+  );
+  const config = yield* makeIsolatedServerConfig(fixture);
+  return yield* ServerSecretStore.make.pipe(
+    Effect.provide(fixture.hostLayer),
+    Effect.provideService(ServerConfig.ServerConfig, config),
+  );
+});
+
 it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
+  it.effect("pins one V2 inventory while committed records are replaced, deleted, and added", () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-backup-pin-", { createStateDir: true });
+      const store = yield* seedSealedStore(fixture);
+      yield* store.set("replace", Buffer.from([1, 2]));
+      yield* store.set("remove", Buffer.from([3]));
+      const releasedRecord = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const source = yield* ServerSecretStore.acquireBackupSecretStore(fixture);
+          if (source.version !== 2) throw new Error("Expected sealed backup admission.");
+          const captured = yield* source.capture(16 * 1024 ** 2);
+          yield* store.set("replace", Buffer.from([4]));
+          yield* store.remove("remove");
+          yield* store.set("added", Buffer.alloc(0));
+          assert.deepEqual(captured.records.map(({ basename }) => basename).toSorted(), [
+            "remove.bin",
+            "replace.bin",
+          ]);
+          for (const record of captured.records) {
+            const clear = yield* Effect.promise(async () => {
+              const chunks: Buffer[] = [];
+              await record.authenticate(async (chunk) => {
+                chunks.push(Buffer.from(chunk));
+              });
+              return Buffer.concat(chunks);
+            });
+            assert.isTrue(
+              clear.equals(Buffer.from(record.basename === "replace.bin" ? [1, 2] : [3])),
+            );
+          }
+          yield* Effect.sync(captured.assertUnchanged);
+          return captured.records[0]!;
+        }),
+      );
+      const refused = yield* Effect.tryPromise({
+        try: () => releasedRecord.authenticate(async () => {}),
+        catch: () => "closed" as const,
+      }).pipe(Effect.result);
+      assert.equal(refused._tag, "Failure");
+      assert.isTrue(Option.isNone(yield* store.get("remove")));
+    }),
+  );
+
+  it.effect(
+    "refuses an oversize or unprovable V2 capture and closes all previously pinned descriptors",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-backup-pin-refuse-", {
+          createStateDir: true,
+        });
+        const store = yield* seedSealedStore(fixture);
+        yield* store.set("first", Buffer.from([1]));
+        yield* store.set("second", Buffer.from([2, 3]));
+        const source = yield* ServerSecretStore.acquireBackupSecretStore(fixture);
+        if (source.version !== 2) throw new Error("Expected sealed backup admission.");
+        const oversized = yield* Effect.scoped(source.capture(1)).pipe(Effect.flip);
+        assert.propertyVal(oversized, "reason", "record_size");
+
+        const pinned: StoreFile[] = [];
+        const closed = new Set<number>();
+        const file = StoreDirectory.prototype.file;
+        const dispose = StoreFile.prototype[Symbol.dispose];
+        {
+          using _exhaust = vi.spyOn(StoreDirectory.prototype, "file").mockImplementation(function (
+            this: StoreDirectory,
+            name,
+            ...args
+          ) {
+            if ("name" in this.location && this.location.name === "secrets-v2") {
+              if (pinned.length > 0)
+                throw Object.assign(new Error("Fixture exhausted its FDs."), { code: "EMFILE" });
+              const descriptor = file.call(this, name, ...args);
+              pinned.push(descriptor);
+              return descriptor;
+            }
+            return file.call(this, name, ...args);
+          });
+          using _dispose = vi
+            .spyOn(StoreFile.prototype, Symbol.dispose)
+            .mockImplementation(function (this: StoreFile) {
+              if (pinned.includes(this)) closed.add(this.fd);
+              dispose.call(this);
+            });
+          const exhausted = yield* Effect.scoped(source.capture(16 * 1024 ** 2)).pipe(Effect.flip);
+          assert.propertyVal(exhausted, "reason", "descriptor_budget");
+          assert.deepEqual(
+            [...closed],
+            pinned.map(({ fd }) => fd),
+          );
+        }
+
+        yield* Effect.scoped(source.capture(16 * 1024 ** 2));
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sealed = path.join(fixture.stateDir, "secrets-v2");
+        yield* Effect.forEach(
+          Array.from({ length: 513 }, (_, index) => index),
+          (index) =>
+            fs.writeFile(path.join(sealed, `budget-${index}.bin`), Buffer.alloc(57), {
+              mode: 0o600,
+            }),
+          { discard: true },
+        );
+        const capped = yield* Effect.scoped(source.capture(16 * 1024 ** 2)).pipe(Effect.flip);
+        assert.propertyVal(capped, "reason", "descriptor_budget");
+        yield* store.set("first", Buffer.from([4]));
+      }),
+  );
+
   it.effect(
     "restores committed WAL data, secrets, a Library revision, attachments, and search",
     () =>
