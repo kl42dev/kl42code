@@ -3642,6 +3642,46 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("preserves revision read errors for missing Git objects and refs", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const parent = yield* git(cwd, ["rev-parse", "HEAD"]);
+        const missing = yield* gitWithStdin(cwd, ["hash-object", "--stdin"], "missing object\n");
+        const tree = yield* gitWithStdin(
+          cwd,
+          ["mktree", "--missing"],
+          `100644 blob ${missing}\tvalid.txt\n160000 commit ${parent}\tmodule\n`,
+        );
+        const revision = yield* gitWithStdin(cwd, ["commit-tree", tree, "-p", parent], "fixture\n");
+        for (const baseRef of [revision, "--missing-ref"]) {
+          const error = yield* driver
+            .getReviewDiffFileContents(
+              makeReviewDiffFileContentsInput(cwd, {
+                sourceKind: "working-tree",
+                changeType: "deleted",
+                baseRef,
+                oldPath: "valid.txt",
+              }),
+            )
+            .pipe(Effect.flip);
+          assert.strictEqual(error.detail, "Git command exited with a non-zero status.");
+        }
+        const gitlink = yield* driver
+          .getReviewDiffFileContents(
+            makeReviewDiffFileContentsInput(cwd, {
+              sourceKind: "working-tree",
+              changeType: "deleted",
+              baseRef: revision,
+              oldPath: "module",
+            }),
+          )
+          .pipe(Effect.flip);
+        assert.include(gitlink.detail, "is not a file");
+      }),
+    );
+
     it.effect("loads repository-relative files from nested directories and aliases", () =>
       Effect.gen(function* () {
         const directory = yield* makeTmpDir();
@@ -10129,7 +10169,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         assert.equal(yield* git(cwd, ["show", "HEAD:other.txt"]), "other\nformatted");
         assert.equal(yield* git(cwd, ["show", ":other.txt"]), "other\nformatted");
         assert.equal(yield* git(cwd, ["ls-files", "--unmerged"]), unmerged);
-        const starts: ReadonlyArray<string>[] = [];
+        const starts: string[][] = [];
         const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
         const spawner = ChildProcessSpawner.make((command) => {
           if (ChildProcess.isStandardCommand(command) && command.args.includes("diff")) {

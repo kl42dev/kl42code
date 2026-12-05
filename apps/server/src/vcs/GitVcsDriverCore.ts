@@ -5277,14 +5277,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     revision: string,
     relativePath: string,
   ) {
+    const object = `${revision}:${relativePath}`;
     const result = yield* executeGit(
       "GitVcsDriver.getReviewDiffFileContents.revision",
       input.cwd,
-      ["cat-file", "--end-of-options", "blob", `${revision}:${relativePath}`],
-      {
-        maxOutputBytes: REVIEW_DIFF_FILE_MAX_OUTPUT_BYTES,
-        fallbackErrorDetail: `Diff path '${relativePath}' is not a file at the selected revision.`,
-      },
+      ["cat-file", "--end-of-options", "blob", object],
+      { maxOutputBytes: REVIEW_DIFF_FILE_MAX_OUTPUT_BYTES },
+    ).pipe(
+      Effect.catch((error) => {
+        if (error.exitCode === undefined) return error;
+        const args = ["cat-file", "-t", "--end-of-options", object];
+        return runGitStdout(error.operation, input.cwd, args).pipe(
+          Effect.orElseSucceed(() => ""),
+          Effect.flatMap((type) => {
+            if (!/^(tree|commit)$/.test(type.trim())) return error;
+            const detail = `Diff path '${relativePath}' is not a file at the selected revision.`;
+            return new GitCommandError({ ...error, detail });
+          }),
+        );
+      }),
     );
     if (result.stdout.includes("\0")) {
       return yield* reviewDiffFileError(input, `Cannot expand binary file '${relativePath}'.`);
