@@ -4035,6 +4035,16 @@ if (process.argv.includes("--live-database-path")) {
         const { baseDir, stateDir, fixtureRoot } = fixture;
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        // Provider discovery can leave a marketplace checkout writing after the server exits.
+        yield* fs.writeFileString(
+          path.join(stateDir, "settings.json"),
+          JSON.stringify({
+            providerInstances: {
+              codex: { driver: "codex", enabled: false },
+              claudeAgent: { driver: "claudeAgent", enabled: false },
+            },
+          }),
+        );
         const port = yield* (yield* NetService.NetService).reserveLoopbackPort();
         const origin = `http://127.0.0.1:${port}`;
         const environment = fixture.childEnv({
