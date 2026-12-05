@@ -288,7 +288,7 @@ export const make = Effect.gen(function* () {
       projectId: row.projectId,
     } as const;
     // `row` was read before the scan: an update since then may have added or removed a folder.
-    yield* commit(command, (current) => {
+    const mergeScannedFolders = (current: ProjectStore.ProjectRow | undefined) => {
       if (current?.deletedAt !== null || current.workspaceRoot !== row.workspaceRoot)
         return Effect.succeed(null);
       const trackedFolders = mergeProjectFolders(discovered, current.trackedFolders);
@@ -297,7 +297,8 @@ export const make = Effect.gen(function* () {
           ? null
           : { ...command, trackedFolders },
       );
-    });
+    };
+    yield* commit(command, mergeScannedFolders, "folder-sync");
   });
 
   const hydrate = Effect.fn("ProjectService.hydrate")(function* (row: ProjectStore.ProjectRow) {
@@ -450,7 +451,7 @@ export const make = Effect.gen(function* () {
     refine?: (
       current: ProjectStore.ProjectRow | undefined,
     ) => Effect.Effect<ProjectCommand | null, ProjectServiceError>,
-    admission?: boolean,
+    admission?: boolean | "folder-sync",
   ) {
     const { projectId } = initial;
     const dispatchError = (cause: unknown) =>
@@ -495,14 +496,14 @@ export const make = Effect.gen(function* () {
             ? [
                 project.workspaceRoot,
                 ...project.trackedFolders
-                  .filter((folder) => !folder.discovered)
+                  .filter((folder) => admission === "folder-sync" || !folder.discovered)
                   .map((folder) => folder.path),
               ].filter((p) => !roots.includes(p))
             : [];
           registerCheckouts = bindings.registerProject(
             projectId,
             roots,
-            admission,
+            admission === true,
             project && root !== project.workspaceRoot ? "moved" : retired,
           );
         }
