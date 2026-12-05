@@ -3719,15 +3719,29 @@ describe("SkillPlacements (C4 Copy update)", () => {
               },
             });
             assert.strictEqual(witnessedPreview.status, "ready", JSON.stringify(witnessedPreview));
+            const legacyWitnessPreview = yield* placements.previewCopyUpdate({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId,
+              ref: refV2,
+              sourceWitness: matchingWitness,
+            });
+            assert.strictEqual(
+              legacyWitnessPreview.status,
+              "ready",
+              JSON.stringify(legacyWitnessPreview),
+            );
             // End the session's inventory generation -> Apply refuses generation-ended.
             yield* inventory.releaseSession(SESSION.sessionId);
-            if (witnessedPreview.status === "ready") {
+            const witnessedPreviews = [witnessedPreview, legacyWitnessPreview];
+            for (const [index, preview] of witnessedPreviews.entries()) {
+              if (preview.status !== "ready") throw new Error("Expected witnessed Update review");
               const genErr = yield* Effect.flip(
                 placements.applyCopyUpdate({
                   session: SESSION,
                   environmentId: ENV_ID,
-                  reviewId: witnessedPreview.reviewId,
-                  requestId: SkillOperationRequestId.make("upd-guard-gen-ended"),
+                  reviewId: preview.reviewId,
+                  requestId: SkillOperationRequestId.make(`upd-guard-gen-ended-${index}`),
                 }),
               );
               assert.strictEqual(genErr.reason, "generation-ended");
