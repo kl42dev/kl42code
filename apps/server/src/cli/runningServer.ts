@@ -51,10 +51,11 @@ const REQUEST_TIMEOUT = Duration.seconds(30);
 export const serverClient = Effect.fn("RunningServer.serverClient")(function* (
   origin: string,
   scopes: ReadonlyArray<AuthEnvironmentScope>,
+  subject = "cli",
 ) {
   const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
   const session = yield* Effect.acquireRelease(
-    environmentAuth.issueSession({ scopes, subject: "cli", label: "t3 cli", ttl: SESSION_TTL }),
+    environmentAuth.issueSession({ scopes, subject, label: "t3 cli", ttl: SESSION_TTL }),
     ({ sessionId }) => environmentAuth.revokeSession(sessionId).pipe(Effect.ignore({ log: true })),
   );
   return yield* HttpApiClient.make(EnvironmentHttpApi, {
@@ -105,10 +106,12 @@ const isCliDatabaseNotReadyError = Schema.is(SqlitePersistence.CliDatabaseNotRea
  */
 export const changeState = Effect.fn("RunningServer.changeState")(function* <A, E, R, E2, R2>({
   scopes,
+  sessionSubject,
   viaServer,
   locally,
 }: {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly sessionSubject?: "t3-project-add" | undefined;
   readonly viaServer: (
     client: ServerClient,
     environmentAuth: EnvironmentAuth.EnvironmentAuth["Service"],
@@ -161,7 +164,7 @@ export const changeState = Effect.fn("RunningServer.changeState")(function* <A, 
   const { origin } = running.value;
   return yield* Effect.gen(function* () {
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
-    const client = yield* serverClient(origin, scopes);
+    const client = yield* serverClient(origin, scopes, sessionSubject);
     return yield* viaServer(client, environmentAuth);
   }).pipe(
     Effect.timeout(REQUEST_TIMEOUT),

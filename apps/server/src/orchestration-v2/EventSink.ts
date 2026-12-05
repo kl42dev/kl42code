@@ -751,6 +751,7 @@ export interface EventSinkV2Shape {
     readonly commandType: string;
     readonly acceptedAt: DateTime.Utc;
     readonly event: UnsequencedProjectEvent;
+    readonly registerCheckouts?: Effect.Effect<void, unknown>;
     /** Retirement may return private cleanup to run after committed events publish. */
     readonly retireProjectSkills?: Effect.Effect<Effect.Effect<void> | void, unknown>;
   }) => Effect.Effect<
@@ -3231,6 +3232,7 @@ const layerBase: Layer.Layer<
             }
             const event = yield* eventStore.appendProjectEvent(input.event);
             yield* projectStore.apply(event);
+            if (input.registerCheckouts) yield* input.registerCheckouts;
             const cleanup = yield* retirement ?? Effect.void;
             const receipt = { ...reserved, resultSequence: event.sequence };
             yield* commandReceipts.upsert(receipt);

@@ -930,7 +930,7 @@ it.effect("resolves a restored icon immediately after reselecting its saved path
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("refuses a worktree container as a new project and as a new workspace root", () =>
+it.effect("refuses a workspace writer's container and reports the linked checkout", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const processRunner = yield* ProcessRunner.ProcessRunner;
@@ -971,12 +971,16 @@ it.effect("refuses a worktree container as a new project and as a new workspace 
       }
 
       const projectId = ProjectId.make("project:container:worktree");
-      const worktree = yield* service.create({
-        commandId: CommandId.make("command:container:worktree"),
-        projectId,
-        title: "Worktree",
-        workspaceRoot: `${container}/develop`,
-      });
+      const worktree = yield* service.create(
+        {
+          commandId: CommandId.make("command:container:worktree"),
+          projectId,
+          title: "Worktree",
+          workspaceRoot: `${container}/develop`,
+        },
+        true,
+      );
+      assert.equal(worktree.checkoutAdmission?.status, "needs-verification");
       const moved = yield* service
         .update({
           commandId: CommandId.make("command:container:move"),

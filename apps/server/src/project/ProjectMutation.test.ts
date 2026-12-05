@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 
 import { ProjectNotEmptyError } from "./ProjectService.ts";
-import { mutateProjectWithClone } from "./ProjectMutation.ts";
+import { mutateProjectWithClone, projectMutationOperation } from "./ProjectMutation.ts";
 
 const projectId = ProjectId.make("project-1");
 const deletedProject: Project = {
@@ -25,6 +25,27 @@ const deletedProject: Project = {
 };
 
 describe("mutateProjectWithClone", () => {
+  it.effect(
+    "refuses a workspace writer’s confirmation through an agent or an ordinary paired client",
+    () =>
+      Effect.gen(function* () {
+        const unused = () => Effect.die("unprivileged confirmation reached the project store");
+        const mutation = {
+          type: "project.update",
+          commandId: CommandId.make("confirmation"),
+          projectId,
+          checkoutAdmission: "inspect",
+        } as const;
+        for (const role of [undefined, "client"] as const) {
+          const error = yield* projectMutationOperation(
+            { create: unused, update: unused, delete: unused },
+            mutation,
+            role,
+          ).pipe(Effect.flip);
+          expect(error._tag).toBe("ProjectInvalidError");
+        }
+      }),
+  );
   it.effect("keeps the clone when deletion is rejected", () =>
     Effect.gen(function* () {
       const rejected = new ProjectNotEmptyError({ projectId });

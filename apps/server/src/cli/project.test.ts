@@ -1,6 +1,7 @@
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 // @effect-diagnostics nodeBuiltinImport:off - CLI integration uses temporary Node paths.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -484,6 +485,44 @@ const readNativeThreadState = Effect.fn("ProjectCliTest.readNativeThreadState")(
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   "project deletion with native V2 threads",
   (it) => {
+    it.effect(
+      "operator project add re-admits the same project and preserves its native thread after a workspace writer changes the checkout",
+      () =>
+        Effect.gen(function* () {
+          const { baseDir, workspaceRoot, project } = yield* makeProjectLookupFixture();
+          const threadId = ThreadId.make("binding-preserved-thread");
+          yield* seedNativeThreads(baseDir, [
+            { id: threadId, projectId: project.id, archived: false },
+          ]);
+          const before = yield* readNativeThreadState(baseDir, threadId);
+          NodeChildProcess.execFileSync("git", ["init", "--template=", "-q", workspaceRoot]);
+          const root = NodeFS.realpathSync.native(workspaceRoot);
+          const admin = NodePath.join(root, ".git");
+          yield* runCli([
+            "project",
+            "add",
+            workspaceRoot,
+            "--confirm-checkout",
+            JSON.stringify({ root, admin, common: admin }),
+            "--base-dir",
+            baseDir,
+          ]);
+          const added = (yield* readProjects(baseDir)).projects;
+          assert.deepEqual(
+            added.map((p) => p.id),
+            [project.id],
+          );
+          assert.deepEqual(yield* readNativeThreadState(baseDir, threadId), before);
+          const duplicate = yield* runCli([
+            "project",
+            "add",
+            workspaceRoot,
+            "--base-dir",
+            baseDir,
+          ]).pipe(Effect.flip);
+          assert.isTrue(Predicate.isTagged(duplicate, "ProjectAlreadyExistsError"));
+        }),
+    );
     it.effect.each([
       { label: "an active thread", archived: false, missing: false },
       {
