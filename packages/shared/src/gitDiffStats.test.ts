@@ -21,4 +21,7 @@ it("combines legacy path statistics with positive evidence from loaded patches",
   expect(allFilesBinary([stat, { ...stat, path: "pending.doc" }], [binary])).toBe(false);
   expect(allFilesBinary([stat], [binary, { path: stat.path }])).toBe(false);
   expect(allFilesBinary([stat], [{ ...binary, path: "other.doc" }])).toBe(false);
+  const refreshed = { path: "-leading.txt", additions: 2, deletions: 1 };
+  expect(allFilesBinary([refreshed], [{ path: refreshed.path, binary: true }])).toBe(false);
+  expect(allFilesBinary([{ ...stat, binary: false }], [binary])).toBe(false);
 });
