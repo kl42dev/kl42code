@@ -219,6 +219,23 @@ it("keeps a pending file's selection and viewed marker when a split patch arrive
   expect(refreshed.nativeReviewDiffData.files.map((file) => file.id)).toEqual(ids);
 });
 
+it("keeps three split file IDs distinct across UTF-8 C-string conversion", () => {
+  const stat = { path: "asset.png", previousPath: null, additions: 0, deletions: 0, binary: true };
+  const third =
+    "diff --git a/asset.png b/asset.png\nnew file mode 100644\n--- /dev/null\n+++ b/asset.png\n@@ -0,0 +1,2 @@\n+new0\n+new1\n";
+  const loaded = deferredFile(stat, { diff: splitBinaryPatch + third, truncated: false });
+  const ids = loaded.nativeReviewDiffData.files.map((file) => file.id);
+  const roundTrip = ids.map((id) => {
+    const bytes = new TextEncoder().encode(id);
+    const terminator = bytes.indexOf(0);
+    return new TextDecoder().decode(terminator === -1 ? bytes : bytes.subarray(0, terminator));
+  });
+
+  expect(ids[0]).toBe(stat.path);
+  expect(roundTrip).toEqual(ids);
+  expect(new Set(roundTrip).size).toBe(3);
+});
+
 it("does not search loaded checkpoint files on visible-file events", () => {
   const patch = Array.from({ length: 300 }, (_, index) => {
     const path = `file-${index}.txt`;
