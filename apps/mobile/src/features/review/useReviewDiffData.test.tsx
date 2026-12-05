@@ -1,10 +1,18 @@
 import { RegistryContext } from "@effect/atom-react";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { CHECKPOINT_DIFF_TRUNCATED_MARKER, CheckpointRef, RunId } from "@t3tools/contracts";
-import { AtomRegistry } from "effect/reactivity";
+import {
+  CHECKPOINT_DIFF_TRUNCATED_MARKER,
+  CheckpointRef,
+  EnvironmentId,
+  type ReviewDiffFileStat,
+  type ReviewDiffPreviewSource,
+  RunId,
+} from "@t3tools/contracts";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vite-plus/test";
 
+import { reviewEnvironment } from "../../state/review";
 import { buildReviewSectionItems } from "./reviewModel";
 import { useReviewDiffData } from "./useReviewDiffData";
 
@@ -19,7 +27,11 @@ const splitBinaryPatch =
 
 function renderDiff(
   input: Partial<Parameters<typeof useReviewDiffData>[0]>,
+  patch?: ReviewDiffPreviewSource,
 ): ReturnType<typeof useReviewDiffData> {
+  vi.mocked(reviewEnvironment.diffFilePatch).mockReturnValue(
+    Atom.make(patch ? AsyncResult.success(patch) : AsyncResult.initial()),
+  );
   let result: ReturnType<typeof useReviewDiffData> | undefined;
   function Probe() {
     result = useReviewDiffData({
@@ -45,6 +57,30 @@ function renderDiff(
   } finally {
     registry.dispose();
   }
+}
+
+function deferredFile(stat: ReviewDiffFileStat, patch?: { diff: string; truncated: boolean }) {
+  const source = {
+    id: "branch-range",
+    kind: "branch-range",
+    title: "Changes",
+    baseRef: "main",
+    headRef: "feature",
+    diff: "",
+    diffHash: "branch",
+    truncated: true,
+    files: [stat],
+  } as const;
+  const [selectedSection] = buildReviewSectionItems({
+    checkpoints: [],
+    gitSections: [source],
+    turnDiffById: {},
+    gitSectionStates: { "working-tree": null, "branch-range": null },
+  });
+  return renderDiff(
+    { selectedSection: selectedSection!, environmentId: EnvironmentId.make("local"), cwd: "/repo" },
+    patch ? { ...source, ...patch, diffHash: "file" } : undefined,
+  );
 }
 
 function turnSection(
@@ -112,4 +148,29 @@ it("uses patch evidence for a legacy checkpoint with an unflagged zero count", (
     additions: null,
     deletions: null,
   });
+});
+
+it("shows the size notice once after the last block of a truncated split file", () => {
+  const path = "split-large.txt";
+  const header =
+    `diff --git a/${path} b/${path}\ndeleted file mode 120000\n--- a/${path}\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n` +
+    `diff --git a/${path} b/${path}\nnew file mode 100644\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,5250 @@\n`;
+  const budget = 1_048_576;
+  const lines = 4_744;
+  const line = `+${"x".repeat(Math.floor((budget - header.length) / lines) - 2)}\n`;
+  const prefix = header + line.repeat(lines - 1);
+  const patch = prefix + "+" + "x".repeat(budget - prefix.length - 1);
+  expect(new TextEncoder().encode(patch)).toHaveLength(budget);
+
+  const diff = deferredFile(
+    { path, previousPath: null, additions: 5_250, deletions: 1 },
+    { diff: patch, truncated: true },
+  );
+  expect(diff.allFiles).toMatchObject([{ deletions: 1 }, { additions: lines }]);
+  expect(diff.headerDiffSummary).toEqual({ additions: "+5,250", deletions: "-1" });
+  const notice = "File preview exceeds the size limit. Counts include all changes.";
+  expect(diff.allFiles.map((file) => file.notice)).toEqual([undefined, notice]);
+  expect(
+    diff.nativeReviewDiffData.rows.filter((row) => row.kind === "notice").map((row) => row.text),
+  ).toContain(notice);
 });

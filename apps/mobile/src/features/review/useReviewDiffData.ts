@@ -64,6 +64,13 @@ function getCachedReviewFiles(
   const matchingBlocks =
     parsed?.kind === "files" ? parsed.files.filter((file) => file.path === stat.path) : [];
   if (matchingBlocks.length > 1) {
+    if (patch?._tag === "Success" && patch.value.source.truncated) {
+      const last = matchingBlocks.length - 1;
+      matchingBlocks[last] = {
+        ...matchingBlocks[last]!,
+        notice: resolve(msg("File preview exceeds the size limit. Counts include all changes.")),
+      };
+    }
     if (patch) normalizedFiles.set(patch, { stat, diffHash, locale, files: matchingBlocks });
     return matchingBlocks;
   }
