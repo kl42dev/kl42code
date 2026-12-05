@@ -11,7 +11,7 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130];
+const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129, 130, 131];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -58,7 +58,7 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect.each(previousHeads)("migrates SQLite from head %s and can reopen it twice", (from) =>
+  it.effect.each(previousHeads)("reopens protected head %s twice with a workspace writer", (from) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -140,6 +140,7 @@ describe("runMigrations", () => {
               [129, "SkillOperationJournal"],
               [130, "SkillOperationClaims"],
               [131, "SkillPlacements"],
+              [133, "GitCheckoutBindings"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {
