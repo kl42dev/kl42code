@@ -18,12 +18,12 @@ import {
   isBackupSecretMember,
   makeBackupNamespace,
   MAX_BACKUP_RECORD_BYTES,
+  MAX_MANIFEST_BYTES,
   PORTABLE_BACKUP_RECORD_OVERHEAD,
 } from "./backupLayout.ts";
 
 const BLOCK_SIZE = 512;
 const MANIFEST_NAME = "manifest.json";
-const MAX_MANIFEST_BYTES = 32 * 1024 ** 2;
 const PAX_HEADER_NAME = "PaxHeaders/path";
 const PAX_FILE_NAME = "PaxPath";
 const USTAR = Buffer.from("ustar\x0000");

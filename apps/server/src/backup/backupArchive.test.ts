@@ -301,6 +301,33 @@ it("allows only the fixed frame overhead past the V2 clear record limit", () => 
 });
 
 it.each([
+  [79_105_452_405, "read", 1],
+  [79_105_452_406, "archive_size", 0],
+] as const)(
+  "preflights an envelope reporting %s bytes without copying it",
+  async (size, reason, tailReads) => {
+    await using temp = await temporaryDirectory();
+    const input = readInput(temp.path);
+    await NodeFSP.writeFile(input.archivePath, goldenArchive);
+    await using file = await NodeFSP.open(input.archivePath, "r");
+    const stat = await file.stat();
+    const read = file.read.bind(file);
+    using _stat = vi.spyOn(file, "stat").mockResolvedValue({ ...stat, size, isFile: () => true });
+    using reads = vi
+      .spyOn(file, "read")
+      .mockImplementationOnce(read)
+      .mockRejectedValue(new Error("Fixture tail read"));
+    using open = vi.spyOn(NodeFSP, "open").mockResolvedValueOnce(file);
+    await expect(withAuthenticatedBackupArchive(input, async () => {})).rejects.toMatchObject({
+      reason,
+    });
+    expect(reads).toHaveBeenCalledTimes(1 + tailReads);
+    expect(open.mock.calls.filter(([target]) => target === input.capturePath)).toHaveLength(0);
+    expect(await NodeFSP.readdir(temp.path)).toEqual(["archive"]);
+  },
+);
+
+it.each([
   ["wrong passphrase", "authentication"],
   ["changed outer tag", "authentication"],
   ["unknown outer version", "version"],

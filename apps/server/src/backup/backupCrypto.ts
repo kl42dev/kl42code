@@ -12,6 +12,8 @@ import * as Schema from "effect/Schema";
 import {
   type BackupArchiveVersion,
   MAX_BACKUP_RECORD_BYTES,
+  MAX_CONTENT_BYTES,
+  MAX_MANIFEST_BYTES,
   PORTABLE_BACKUP_RECORD_OVERHEAD,
 } from "./backupLayout.ts";
 
@@ -22,6 +24,17 @@ const TAG_BYTES = 16;
 const SALT_START = MAGIC.length + 1;
 const NONCE_START = SALT_START + SALT_BYTES;
 const HEADER_BYTES = NONCE_START + NONCE_BYTES;
+// Include maximum TAR headers and padding, then zlib's conservative gzip bound.
+const MAX_TAR_BYTES =
+  MAX_CONTENT_BYTES + Math.floor(MAX_MANIFEST_BYTES / 86) * 3072 + MAX_MANIFEST_BYTES + 2048;
+const MAX_ENVELOPE_BYTES =
+  MAX_TAR_BYTES +
+  Math.floor(MAX_TAR_BYTES / 8) +
+  Math.floor(MAX_TAR_BYTES / 256) +
+  Math.floor(MAX_TAR_BYTES / 512) +
+  22 +
+  HEADER_BYTES +
+  TAG_BYTES;
 const SCRYPT = { N: 2 ** 17, r: 8, p: 1, maxmem: 160 * 1024 ** 2 };
 const RECORD_MAGIC = Buffer.from("T3BR\x02");
 const RECORD_SIZE_START = RECORD_MAGIC.length + NONCE_BYTES;
@@ -34,6 +47,7 @@ export class BackupCryptoError extends Schema.TaggedError<
 >()("BackupCryptoError", {
   reason: Schema.Literals([
     "format",
+    "archive_size",
     "version",
     "authentication",
     "record_authentication",
@@ -49,6 +63,8 @@ export class BackupCryptoError extends Schema.TaggedError<
     switch (this.reason) {
       case "format":
         return "The backup archive header is invalid. Run `t3 backup verify` on an intact copy.";
+      case "archive_size":
+        return "The backup archive exceeds the maximum envelope size. Run `t3 backup verify` on another trusted copy.";
       case "version":
         return "This build cannot read the backup archive version here. Run `t3 backup verify` with a compatible T3 Code build.";
       case "authentication":
@@ -249,6 +265,7 @@ async function readEnvelope(input: NodeFSP.FileHandle, allowPortable: boolean) {
     if (version !== 1 && !(version === 2 && allowPortable)) {
       throw new BackupCryptoError({ reason: "version" });
     }
+    if (stat.size > MAX_ENVELOPE_BYTES) throw new BackupCryptoError({ reason: "archive_size" });
     return { version, header, tagOffset, tag: await readAt(input, TAG_BYTES, tagOffset) };
   } catch (cause) {
     if (isBackupCryptoError(cause)) throw cause;

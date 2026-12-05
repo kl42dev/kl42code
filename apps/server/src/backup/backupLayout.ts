@@ -105,7 +105,8 @@ const MAX_CONFIG_BYTES = 16 * MiB; // Config, themes, and individual secrets are
 export const MAX_BACKUP_RECORD_BYTES = MAX_CONFIG_BYTES;
 export const PORTABLE_BACKUP_RECORD_OVERHEAD = 41;
 const MAX_BULK_BYTES = 32 * GiB; // Databases, attachments, and Library data can be large.
-const MAX_CONTENT_BYTES = 64 * GiB; // Bound the combined disk use of extracted members.
+export const MAX_CONTENT_BYTES = 64 * GiB; // Bound the combined disk use of extracted members.
+export const MAX_MANIFEST_BYTES = 32 * MiB;
 
 export function backupMemberTotal(
   name: string,
