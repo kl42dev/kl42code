@@ -348,11 +348,14 @@ export function turnCheckpointLineCount(turn: TurnChangesSource) {
   const scopes = [
     { prefix: "", summary: turn },
     ...(turn.repositories ?? []).flatMap((repository) =>
-      repository.relativePath === undefined
+      repository.relativePath === undefined && !isAbsolutePath(repository.cwd)
         ? []
         : [
             {
-              prefix: repositoryFilePath(repository.relativePath, ""),
+              prefix: repositoryFilePath(
+                repository.relativePath ?? repository.cwd.replaceAll("\\", "/"),
+                "",
+              ),
               summary: repository,
             },
           ],
@@ -360,14 +363,14 @@ export function turnCheckpointLineCount(turn: TurnChangesSource) {
   ].sort((left, right) => right.prefix.length - left.prefix.length);
 
   for (const { prefix, summary } of scopes) {
-    for (const file of summary.files) paths.set(prefix + file.path, file.binary === true);
+    for (const file of summary.files) paths.set(`${prefix}\0${file.path}`, file.binary === true);
   }
   return (path: string): "binary" | "unavailable" | undefined => {
-    const binary = paths.get(path);
+    const owner = scopes.find(({ prefix }) => path.startsWith(prefix))!;
+    const binary = paths.get(`${owner.prefix}\0${path.slice(owner.prefix.length)}`);
     if (binary !== undefined) return binary ? "binary" : undefined;
-    const scope = scopes.find(({ prefix }) => path.startsWith(prefix))?.summary;
-    const totals = scope?.filesTotal;
-    if (scope && totals?.allBinary && totals.count > scope.files.length) return "binary";
+    const { files, filesTotal } = owner.summary;
+    if (filesTotal?.allBinary && filesTotal.count > files.length) return "binary";
     return "unavailable";
   };
 }
