@@ -4639,6 +4639,11 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           assert.strictEqual(row4Prev.finishDisposition, "resolved");
           assert.strictEqual(row4Prev.disclosures.reconciledLeafState, "before-tree");
           assert.isFalse(row4Prev.disclosures.releasesOwnership);
+          assert.strictEqual(remPrev.classification, "unchanged");
+          const reviewedImage = remPrev.wirePreview.targets[0]!.before;
+          assert.strictEqual(reviewedImage.treeFingerprint, remPrev.beforeTree.descriptorDigest);
+          assert.deepStrictEqual(row4Prev.wirePreview.targets[0]!.before, reviewedImage);
+          assert.deepStrictEqual(row4Prev.wirePreview.targets[0]!.after, reviewedImage);
 
           // 6. Apply acknowledge: retires parent + failed child, keeps placement ownership, preserves skill files!
           const row4Applied = yield* placements.applyCopyRepair({

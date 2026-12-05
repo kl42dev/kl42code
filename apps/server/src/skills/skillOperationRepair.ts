@@ -2234,7 +2234,10 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
         proof.target.entry,
         checkout.leaf,
         inspected.observedLeafKind,
-        inspected.observedLeafSummary?.rawFingerprint,
+        checkout.leaf === "reviewed-before-tree" &&
+          inspected.beforeTree?.classification === "unchanged"
+          ? inspected.observedLeafSummary?.descriptorDigest
+          : inspected.observedLeafSummary?.rawFingerprint,
       );
       const after = fingerprint === undefined ? before : Preview.image("directory", fingerprint);
       targets.push(Preview.copyTarget(proof.target, before, after, chosen.disposition));
