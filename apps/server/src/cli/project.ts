@@ -403,7 +403,22 @@ const projectAddCommand = Command.make("add", {
     runProjectMutation(
       flags,
       Effect.fn("projectAddMutation")(function* ({ snapshot, dispatch }: ProjectMutationContext) {
-        const workspaceRoot = yield* normalizeWorkspaceRootForProjectCommand(flags.workspaceRoot);
+        const workspaceRoot = yield* normalizeWorkspaceRootForProjectCommand(
+          flags.workspaceRoot,
+        ).pipe(
+          Effect.catchIf(
+            (error) =>
+              (error._tag === "WorkspaceRootNotExistsError" ||
+                error._tag === "WorkspaceRootNotDirectoryError") &&
+              snapshot.projects.some(
+                (p) =>
+                  p.deletedAt === null &&
+                  p.archivedAt == null &&
+                  p.workspaceRoot === error.normalizedWorkspaceRoot,
+              ),
+            (error) => Effect.succeed(error.normalizedWorkspaceRoot),
+          ),
+        );
         const existingProject = snapshot.projects.find(
           (project) => project.deletedAt === null && project.workspaceRoot === workspaceRoot,
         );

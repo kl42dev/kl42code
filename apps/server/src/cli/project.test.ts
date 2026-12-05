@@ -33,6 +33,7 @@ import * as Stream from "effect/Stream";
 import { Command } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
+import * as TestConsole from "effect/testing/TestConsole";
 
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
@@ -521,6 +522,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
             baseDir,
           ]).pipe(Effect.flip);
           assert.isTrue(Predicate.isTagged(duplicate, "ProjectAlreadyExistsError"));
+          const moved = NodePath.join(baseDir, "temporarily-moved-project");
+          NodeFS.renameSync(workspaceRoot, moved);
+          yield* runCli(["project", "add", workspaceRoot, "--base-dir", baseDir]).pipe(
+            Effect.ensuring(Effect.sync(() => NodeFS.renameSync(moved, workspaceRoot))),
+          );
+          const diagnostic = (yield* TestConsole.logLines).at(-1) ?? "";
+          assert.include(diagnostic, JSON.stringify({ root, admin, common: admin }));
+          assert.include(diagnostic, JSON.stringify({ root: null, admin: null, common: null }));
+          assert.deepEqual(yield* readNativeThreadState(baseDir, threadId), before);
         }),
     );
     it.effect.each([
