@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import type { ProvedSetupTarget, ProvedTarget } from "./SkillMutationTarget.ts";
 import type { PreparedCopyPacket } from "./skillCopyPacket.ts";
 import type { CopyObservedTree, CopyPersistedPlan } from "./skillCopyRecovery.ts";
+import type { ObserveSummaryWorkerResult } from "./skillMutationWorkerMain.ts";
 import { toSkillWireTargetIdentity } from "./skillOperationHistory.ts";
 import {
   COPY_REPAIR_UNREGISTERED_SLOT_GUIDANCE,
@@ -107,10 +108,14 @@ export function copyPreview(
 export function repairLeafImage(
   entry: ProvedTarget["entry"],
   leaf: CopyRepairObservedLeaf,
+  observedKind: ObserveSummaryWorkerResult["kind"] | undefined,
   fingerprint?: Fingerprint,
 ): Image {
   if (leaf === "absent") return absent;
-  if (fingerprint !== undefined) return image("directory", fingerprint);
+  if (observedKind === "tree-summary" || observedKind === "directory")
+    return image("directory", fingerprint);
+  if (observedKind === "file" || observedKind === "link") return image(observedKind);
+  if (observedKind === "special") return image("other");
   const type = entry.kind === "present" ? entry.type : null;
   if (type === "Directory" && leaf !== "non-directory") return image("directory");
   return image(type === "File" ? "file" : type === "SymbolicLink" ? "link" : "other");

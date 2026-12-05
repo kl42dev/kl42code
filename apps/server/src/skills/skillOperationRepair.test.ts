@@ -1702,6 +1702,12 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
 
         let blockDiscard = false;
         let failPublishCopyOnce = false;
+        const lateOccupants = [
+          { kind: "file", identity: { dev: 1n, ino: 2n } },
+          { kind: "link", identity: { dev: 1n, ino: 3n }, target: "elsewhere" },
+          { kind: "directory", identity: { dev: 1n, ino: 4n } },
+        ] as const;
+        let nextOccupant: (typeof lateOccupants)[number] | undefined;
 
         yield* Effect.gen(function* () {
           const startup = yield* Startup.SkillOperationStartup;
@@ -1764,6 +1770,23 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           // Clear quarantine slot manually -> acknowledge offered alongside restore-saved.
           const qAbsent = fx.path.join(fx.repo, `.t3-skill-quarantine-${absentOpId}`);
           NodeFS.rmSync(qAbsent, { recursive: true, force: true });
+
+          for (const occupant of lateOccupants) {
+            nextOccupant = occupant;
+            const preview = yield* placements.previewCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: absentOpId,
+              disposition: "acknowledge",
+            });
+            assert.isUndefined(nextOccupant);
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") throw new Error("Expected occupant acknowledgement");
+            assert.strictEqual(preview.disclosures.reconciledLeafState, "unadopted-occupant");
+            const { before, after } = preview.wirePreview.targets[0]!;
+            assert.strictEqual(before.entryKind, occupant.kind);
+            assert.deepStrictEqual(after, before);
+          }
 
           // Drift check: preview clean, then reintroduce a stage slot before Apply -> refused "changed"!
           const driftPrev = yield* placements.previewCopyRepair({
@@ -2148,6 +2171,15 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
                     );
                   }
                   return real.publishCopy(proof, expected, opId, copyPlan);
+                },
+                observe: (...args) => {
+                  const [proof, slot] = args;
+                  if (slot !== undefined || nextOccupant === undefined)
+                    return real.observe(...args);
+                  assert.isTrue("entry" in proof && proof.entry.kind === "absent");
+                  const occupant = nextOccupant;
+                  nextOccupant = undefined;
+                  return Effect.succeed(occupant);
                 },
                 dispatch: (job) =>
                   blockDiscard && job.op === "discard"

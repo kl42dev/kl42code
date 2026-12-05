@@ -1479,6 +1479,7 @@ interface InspectedCopyRepairState {
   readonly placementState: CopyRepairPlacementState;
   readonly checkoutState: CopyRepairCheckoutState;
   readonly destinationProof: Target.RepairDestinationProof | null;
+  readonly observedLeafKind: ObserveSummaryWorkerResult["kind"] | undefined;
   readonly observedLeafSummary: SkillTreeSummary | null;
   readonly publishedReceiptIdentity: SkillSerializedIdentity | null;
   readonly savedArchiveState: CopyRepairSavedArchiveState;
@@ -1752,6 +1753,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
   );
   let checkoutState: CopyRepairCheckoutState;
   let destinationProof: Target.RepairDestinationProof | null = null;
+  let observedLeafKind: ObserveSummaryWorkerResult["kind"] | undefined;
   let observedLeafSummary: SkillTreeSummary | null = null;
   let publishedReceiptIdentity: SkillSerializedIdentity | null = null;
   let gitPlan: CopyInstallGitPlan | null = null;
@@ -1865,6 +1867,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
         if (Result.isFailure(workerLeaf)) {
           return { ok: false, failure: mapWorkerInspectionFailure(workerLeaf.failure) };
         }
+        observedLeafKind = workerLeaf.success.kind;
         if (workerLeaf.success.kind === "absent") {
           leafState = "absent";
         } else if (
@@ -1885,6 +1888,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
         if (Result.isFailure(workerLeaf)) {
           return { ok: false, failure: mapWorkerInspectionFailure(workerLeaf.failure) };
         }
+        observedLeafKind = workerLeaf.success.kind;
         if (workerLeaf.success.kind === "absent") {
           leafState = "absent";
         } else if (
@@ -2081,6 +2085,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
       placementState,
       checkoutState,
       destinationProof,
+      observedLeafKind,
       observedLeafSummary,
       publishedReceiptIdentity,
       savedArchiveState,
@@ -2228,6 +2233,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
       const before = Preview.repairLeafImage(
         proof.target.entry,
         checkout.leaf,
+        inspected.observedLeafKind,
         inspected.observedLeafSummary?.rawFingerprint,
       );
       const after = fingerprint === undefined ? before : Preview.image("directory", fingerprint);
