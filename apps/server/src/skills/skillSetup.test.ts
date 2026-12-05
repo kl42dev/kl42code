@@ -167,7 +167,7 @@ describe("skillSetup", () => {
             reason: "undo-unavailable",
           });
           assert.strictEqual(undoPreview.wirePreview.direction, "undo");
-          assert.strictEqual(undoPreview.wirePreview.targets[0]!.gitEffect, "stageable-alias");
+          assert.strictEqual(undoPreview.wirePreview.targets[0]!.gitEffect, "none");
 
           const undone = yield* fixture.setup.applyUndoSetup({
             session: otherSession,

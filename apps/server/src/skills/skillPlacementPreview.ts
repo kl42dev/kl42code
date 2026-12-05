@@ -149,7 +149,7 @@ export function setupPreview(
     return targetAt(proved.targetIdentity, NodePath.join(proved.boundary.path, label), {
       before: forward ? absent : entry,
       after: forward ? entry : absent,
-      gitEffect: alias ? "stageable-alias" : "none",
+      gitEffect: forward && alias ? "stageable-alias" : "none",
       inverse: forward ? canUndo : cannotUndo,
     });
   });
