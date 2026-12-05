@@ -41,6 +41,7 @@ import {
 } from "../vcs/removeEmptyDirectory.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
+import * as GitCheckoutBinding from "../vcs/GitCheckoutBinding.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import { projectFolders, parseGitmodulesPaths } from "./WorkspaceFolders.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
@@ -264,6 +265,9 @@ const make = Effect.gen(function* () {
   const git = yield* GitWorkflowService.GitWorkflowService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const store = yield* TaskFolderStore.TaskFolderStore;
+  const bindings = Option.getOrUndefined(
+    yield* Effect.serviceOption(GitCheckoutBinding.GitCheckoutBinding),
+  );
   const processes = yield* VcsProcess.VcsProcess;
   const hostEnvironment = yield* HostProcess.Environment;
   const hostPlatform = yield* HostProcess.Platform;
@@ -1048,6 +1052,16 @@ const make = Effect.gen(function* () {
           projectIsWorktree:
             taskPlan.projectIsRepository && (yield* isRepository(empty.projectPath)),
         };
+        if (bindings) {
+          for (const { repositoryPath, worktreePath } of created)
+            yield* bindings
+              .recordCreated(repositoryPath, worktreePath)
+              .pipe(Effect.ignore({ log: true }));
+          if (taskFolder.projectIsWorktree)
+            yield* bindings
+              .recordCreated(taskPlan.projectRoot, empty.projectPath)
+              .pipe(Effect.ignore({ log: true }));
+        }
         yield* store.put(taskFolder);
         return {
           taskFolder,

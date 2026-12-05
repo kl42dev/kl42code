@@ -69,6 +69,7 @@ import {
 } from "../git/remoteRefs.ts";
 import { openMediaFile, readMediaFileBytes } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
+import * as GitCheckoutBinding from "./GitCheckoutBinding.ts";
 import * as ServerConfig from "../config.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { nativeRealPath } from "../workspace/resolvedPaths.ts";
@@ -1069,6 +1070,9 @@ export const windowsLongPathConfigEnv = (
 
 export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
+  const bindings = Option.getOrUndefined(
+    yield* Effect.serviceOption(GitCheckoutBinding.GitCheckoutBinding),
+  );
   const readOperation = yield* makeReadGitOperation;
   const path = yield* Path.Path;
   const gitProcess = yield* GitProcess.resolveOrMake;
@@ -6341,6 +6345,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ),
       ),
       Effect.andThen(
+        bindings?.recordCreated(input.cwd, worktreePath).pipe(Effect.ignore({ log: true })) ??
+          Effect.void,
+      ),
+      Effect.andThen(
         onWorktreeClaimed
           ? Effect.uninterruptible(
               onWorktreeClaimed(worktreePath).pipe(
@@ -6948,6 +6956,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // folder than this path. Resolving it once keeps Git, the Windows deletion
     // in removeLinkedWorktree, and the leftover cleanup below on one directory.
     const target = path.resolve(input.cwd, input.path);
+    const retire =
+      bindings &&
+      (yield* bindings
+        .prepareRetirement(input.cwd, target)
+        .pipe(Effect.orElseSucceed(() => Effect.void)));
     const result = yield* removeLinkedWorktree({
       operation: "GitVcsDriver.removeWorktree",
       cwd: input.cwd,
@@ -6965,6 +6978,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.provideService(Path.Path, path),
     );
     if (result.exitCode === 0) {
+      if (retire) yield* retire.pipe(Effect.ignore({ log: true }));
       // Git for Windows reports success without removing NTFS junctions or their parent directories.
       // Log leftover cleanup failures: Git already unregistered the worktree, so removal cannot be retried.
       if (yield* fileSystem.exists(target).pipe(Effect.orElseSucceed(() => false))) {
