@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - This native fixture checks real inode flags, ACLs and descriptor-relative syscalls.
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeFS from "node:fs";
@@ -8,7 +8,7 @@ import * as NodePath from "node:path";
 
 import { openSkillTreeNative } from "../skills/skillTreeNative.ts";
 import { qualifyConversionVolume } from "./secretStoreConversionStorage.ts";
-import { isSecretStoreDiskError } from "./secretStoreFiles.ts";
+import { isSecretStoreDiskError, openSecretStoreHome } from "./secretStoreFiles.ts";
 import { acquireIsolatedHomeFixture } from "./secretStoreIsolation.testkit.ts";
 
 const qualificationRequested = process.env.T3CODE_QUALIFY_CONVERSION_STORAGE === "1";
@@ -93,21 +93,38 @@ it.effect("detects an actual retirement blocker and unsafe creation parent", () 
     const n = library.native;
     const parent = n.openRoot(fixture.stateDir);
     try {
+      const attemptBirth = (kind: "file" | "directory") => {
+        using home = openSecretStoreHome(fixture.baseDir, fixture.stateDir);
+        home.state.maintenance = () => {};
+        using _created =
+          kind === "file"
+            ? home.state.createFile("birth")
+            : home.state.directory("birth", "private", true);
+      };
       NodeFS.chmodSync(fixture.stateDir, 0o2700);
       expect(() => n.checkStoreBirth(parent, true)).toThrow();
+      expect(() => attemptBirth("directory")).toThrow(expect.objectContaining({ code: "EPERM" }));
+      expect(n.statAt(parent, "birth")).toBeNull();
       NodeFS.chmodSync(fixture.stateDir, 0o700);
       n.checkStoreBirth(parent, true);
+      const options = { env: fixture.childEnv(), stdio: "pipe" as const };
+      const assertAclRefusal = () => {
+        for (const kind of ["file", "directory"] as const) {
+          expect(() => attemptBirth(kind)).toThrow(expect.objectContaining({ code: "EPERM" }));
+          expect(n.statAt(parent, "birth")).toBeNull();
+        }
+        expect(() => n.checkStoreBirth(parent, true)).toThrow(
+          expect.objectContaining({ code: "EPERM" }),
+        );
+      };
       if (platform === "darwin") {
-        const options = { env: fixture.childEnv(), stdio: "pipe" as const };
         NodeChildProcess.execFileSync(
           "/bin/chmod",
-          ["+a", "everyone deny delete_child", fixture.stateDir],
+          ["+a", "everyone deny delete_child,file_inherit,directory_inherit", fixture.stateDir],
           options,
         );
         try {
-          expect(() => n.checkStoreBirth(parent, true)).toThrow(
-            expect.objectContaining({ code: "EPERM" }),
-          );
+          assertAclRefusal();
         } finally {
           NodeChildProcess.execFileSync("/bin/chmod", ["-N", fixture.stateDir], options);
         }
@@ -126,10 +143,97 @@ it.effect("detects an actual retirement blocker and unsafe creation parent", () 
           });
           n.close(fd);
         }
+      } else if (qualificationRequested) {
+        NodeChildProcess.execFileSync(
+          "setfacl",
+          ["-d", "-m", "u::rwx,g::---,o::---", fixture.stateDir],
+          options,
+        );
+        try {
+          assertAclRefusal();
+        } finally {
+          NodeChildProcess.execFileSync("setfacl", ["-k", fixture.stateDir], options);
+        }
       }
     } finally {
       n.close(parent);
     }
+  }),
+);
+
+it.effect.each(["0002", "0077", "0200"])(
+  "guards raw store births under inherited mask %s",
+  (mask) =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      if (platform !== "darwin" && platform !== "linux") return;
+      const fixture = yield* acquireIsolatedHomeFixture("t3-raw-store-", { createStateDir: true });
+      const moduleUrl = new URL("./secretStoreFiles.ts", import.meta.url).href;
+      const program = `
+      const { openSecretStoreHome } = await import(process.argv[1]);
+      using home = openSecretStoreHome(process.argv[2], process.argv[3]);
+      const state = home.state;
+      const chmod = state.native.chmod;
+      let chmodCalls = 0;
+      state.native.chmod = (...args) => { ++chmodCalls; return chmod(...args); };
+      state.maintenance = (boundary) => { throw new Error(boundary); };
+      function birth(name, create) {
+        try {
+          using created = create();
+          return "completed";
+        } catch (error) {
+          const stat = state.statAt(name);
+          return [error.code ?? error.message, stat === null ? null : stat.mode & 0o7777];
+        }
+      }
+      const file = birth("file", () => state.createFile("file"));
+      const directory = birth("dir", () => state.directory("dir", "private", true));
+      process.stdout.write(JSON.stringify({ file, directory, chmodCalls, names: state.names().sort() }));
+    `;
+      const child = NodeChildProcess.spawnSync(
+        "/bin/sh",
+        [
+          "-c",
+          'umask "$1" && shift && exec "$@"',
+          "fixture-launch",
+          mask,
+          yield* HostProcess.ExecutablePath,
+          "--input-type=module",
+          "-e",
+          program,
+          moduleUrl,
+          fixture.baseDir,
+          fixture.stateDir,
+        ],
+        { cwd: fixture.fixtureRoot, env: fixture.childEnv(), encoding: "utf8" },
+      );
+      expect(child.status).toBe(0);
+      const refused = mask === "0200";
+      expect(JSON.parse(child.stdout)).toEqual({
+        file: refused ? ["EPERM", null] : ["file:raw-create", 0o600],
+        directory: refused ? ["EPERM", null] : ["directory:raw-create", 0o700],
+        chmodCalls: 0,
+        names: refused ? [] : ["dir", "file"],
+      });
+    }),
+);
+
+it.effect("selects the native file and directory flush on each scoped descriptor", () =>
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    if (platform !== "darwin" && platform !== "linux") return;
+    const fixture = yield* acquireIsolatedHomeFixture("t3-scoped-flush-", { createStateDir: true });
+    using home = openSecretStoreHome(fixture.baseDir, fixture.stateDir);
+    using ordinary = home.state.directory("plain", "private", true)!;
+    using plainFile = ordinary.createFile("leaf");
+    home.state.maintenance = () => {};
+    using owned = home.state.directory("owned", "private", true)!;
+    using ownedFile = owned.createFile("leaf");
+    using plain = vi.spyOn(home.base.native, "sync");
+    using strong = vi.spyOn(home.base.native, "strongSync");
+    for (const entry of [plainFile, ordinary, ownedFile, owned]) entry.sync("fixture", () => {});
+    expect(plain.mock.calls).toEqual([[plainFile.fd], [ordinary.fd]]);
+    expect(strong.mock.calls).toEqual([[ownedFile.fd], [owned.fd]]);
   }),
 );
 

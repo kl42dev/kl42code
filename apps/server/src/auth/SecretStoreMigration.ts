@@ -302,6 +302,26 @@ async function retireDirectory(
 
 type Transition = "upgrade" | "downgrade";
 
+async function scanDurableRecords(
+  directory: StoreDirectory,
+  key: LocalKey | undefined,
+  sync: (file: StoreFile) => void,
+) {
+  const records = [];
+  for (const name of directory.names().toSorted()) {
+    // Pin the inode across the observer's fingerprint and the durability barrier.
+    using file = recordFile(directory, name, key !== undefined);
+    const [record] = await scanRecords(directory, key, [name]);
+    if (!record || !sameIdentity(record.identity, file.identity))
+      throw new SecretStoreTransitionError("identity_mismatch");
+    sync(file);
+    file.assertUnchanged();
+    records.push(record);
+  }
+  directory.assertAttached();
+  return records;
+}
+
 async function beginTransition(
   home: OpenSecretStoreHome,
   observed: Observed,
@@ -320,7 +340,11 @@ async function beginTransition(
   const source = upgrading
     ? (observed.legacy ?? scope.use(state.directory(LEGACY_SECRETS_DIRNAME, "trusted", true))!)
     : observed.sealed!;
-  const sourceRecords = await scanRecords(source, upgrading ? undefined : key);
+  key.syncForPrepare(fault);
+  home.base.sync("prepare-key-directory", fault);
+  const sourceRecords = await scanDurableRecords(source, upgrading ? undefined : key, (file) =>
+    file.sync("prepare-original-record", fault),
+  );
   source.sync(`${direction}-original`, fault);
   state.sync(`${direction}-original-parent`, fault);
   const operationId = NodeCrypto.randomUUID();
@@ -562,6 +586,16 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
     case "retire-v1":
     case "retire-v2": {
       const isV1 = action === "retire-v1";
+      const survivor = isV1 ? observed.sealed! : observed.legacy!;
+      const verified = await scanDurableRecords(survivor, isV1 ? key : undefined, (file) =>
+        file.sync("retirement-survivor", fault),
+      );
+      if (
+        !journal ||
+        !("cleanupManifestDigest" in journal) ||
+        manifestDigest(verified) !== journal.cleanupManifestDigest
+      )
+        throw new SecretStoreTransitionError("manifest_mismatch");
       return retireDirectory(
         state,
         (isV1 ? observed.v1Previous : observed.v2Previous)!,
@@ -607,6 +641,7 @@ export async function runSecretStoreTransition(
     input.signal?.throwIfAborted();
     input.fault?.(boundary);
   };
+  home.base.maintenance = home.state.maintenance = fault;
   const direction =
     input.command === "upgrade" || input.command === "downgrade" ? input.command : undefined;
   let entered = false;

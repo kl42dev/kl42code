@@ -71,6 +71,7 @@ type DirectoryMode = PrivateMode | "home";
 export class StoreDirectory implements Disposable {
   readonly stat: NodeFS.BigIntStats;
   readonly native: SkillTreeNative;
+  maintenance?: StoreBoundary | undefined;
   readonly fd: number;
   readonly location: AttachedEntry | RootEntry;
   readonly signal: AbortSignal | undefined;
@@ -84,6 +85,7 @@ export class StoreDirectory implements Disposable {
   ) {
     this.native = native;
     this.fd = fd;
+    this.maintenance = "parent" in location ? location.parent.maintenance : undefined;
     this.location = location;
     this.signal = "parent" in location ? location.parent.signal : location.signal;
     try {
@@ -165,7 +167,8 @@ export class StoreDirectory implements Disposable {
     }
     let fd: number;
     try {
-      fd = ensureProtectedDirectoryAt(this.native, this.fd, name);
+      if (this.maintenance) this.native.checkStoreBirth(this.fd, true);
+      fd = ensureProtectedDirectoryAt(this.native, this.fd, name, this.maintenance);
     } catch (cause) {
       if (isProtectedDirectoryError(cause))
         throw new SecretStoreDiskError({ reason: "unsafe_image" });
@@ -184,9 +187,11 @@ export class StoreDirectory implements Disposable {
 
   createFile(name: string) {
     this.assertAttached();
+    if (this.maintenance) this.native.checkStoreBirth(this.fd, false);
     const fd = this.native.create(this.fd, name, 0o600);
     let created: SkillTreeStat;
     try {
+      this.maintenance?.("file:raw-create");
       this.native.chmod(fd, 0o600);
       created = this.native.stat(fd);
     } catch (error) {
@@ -198,7 +203,7 @@ export class StoreDirectory implements Disposable {
 
   sync(boundary: string, fault: StoreBoundary) {
     this.assertAttached();
-    syncStoreDescriptor(this.native, this.fd, boundary, fault);
+    syncStoreDescriptor(this, this.fd, boundary, fault);
   }
 
   [Symbol.dispose]() {
@@ -352,7 +357,7 @@ export class StoreFile implements Disposable {
 
   sync(boundary: string, fault: StoreBoundary) {
     this.assertAttached();
-    syncStoreDescriptor(this.parent.native, this.fd, boundary, fault);
+    syncStoreDescriptor(this.parent, this.fd, boundary, fault);
   }
 
   [Symbol.dispose]() {
@@ -361,13 +366,14 @@ export class StoreFile implements Disposable {
 }
 
 function syncStoreDescriptor(
-  native: SkillTreeNative,
+  directory: StoreDirectory,
   fd: number,
   boundary: string,
   fault: StoreBoundary,
 ) {
   fault(`${boundary}:before-sync`);
-  native.sync(fd);
+  if (directory.maintenance) directory.native.strongSync(fd);
+  else directory.native.sync(fd);
   fault(`${boundary}:after-sync`);
 }
 

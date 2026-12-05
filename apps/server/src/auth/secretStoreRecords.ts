@@ -61,9 +61,12 @@ export function sweepSealedRecordTemps(directory: StoreDirectory, keyId: string)
       const file = scope.use(openSealedRecordTemp(directory, name, keyId));
       return file === undefined ? [] : [file];
     });
+  const fault = directory.maintenance ?? (() => {});
   for (const file of temps) {
+    fault("record-temp:before-unlink");
     file.assertUnchanged();
     directory.native.unlink(directory.fd, file.name, "file");
+    fault("record-temp:after-unlink");
   }
-  if (temps.length > 0) directory.sync("record-temp-parent", () => {});
+  if (temps.length > 0) directory.sync("record-temp-parent", fault);
 }
