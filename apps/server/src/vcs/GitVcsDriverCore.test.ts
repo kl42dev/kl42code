@@ -10114,7 +10114,24 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         assert.equal(yield* git(cwd, ["show", "HEAD:other.txt"]), "other\nformatted");
         assert.equal(yield* git(cwd, ["show", ":other.txt"]), "other\nformatted");
         assert.equal(yield* git(cwd, ["ls-files", "--unmerged"]), unmerged);
-        const all = yield* driver.prepareCommitContext(nested).pipe(Effect.flip);
+        const starts: ReadonlyArray<string>[] = [];
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command) && command.args.includes("diff")) {
+            starts.push(command.args.map(String));
+          }
+          return delegate.spawn(command);
+        });
+        const draftDriver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const all = yield* draftDriver.prepareCommitContext(nested).pipe(Effect.flip);
+        for (const mode of ["--diff-filter=U", "--check"]) {
+          assert.includeMembers(starts.find((args) => args.includes(mode)) ?? [], [
+            "--no-ext-diff",
+            "--no-textconv",
+          ]);
+        }
         assert.equal(
           all.detail,
           "Cannot commit with unresolved merge conflicts in README.md. Resolve them, then commit.",

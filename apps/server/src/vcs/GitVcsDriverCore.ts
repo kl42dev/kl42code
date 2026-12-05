@@ -3362,10 +3362,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     } else {
       // add -A marks unmerged paths resolved, so refuse while one still has conflict markers.
+      const diffArgs = executionClass === "automatic" ? BUILTIN_DIFF_ARGS : [];
       const unmergedPaths = (yield* runGitStdoutWithOptions(
         "GitVcsDriver.commit.unmergedPaths",
         cwd,
-        ["-c", "diff.relative=false", "diff", "--name-only", "--diff-filter=U", "-z"],
+        ["-c", "diff.relative=false", "diff", ...diffArgs, "--name-only", "--diff-filter=U", "-z"],
         env ? { env } : {},
       ))
         .split("\0")
@@ -3378,6 +3379,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             "-c",
             "diff.relative=false",
             "diff",
+            ...diffArgs,
             "--check",
             "--no-color",
             "--",
