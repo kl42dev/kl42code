@@ -5268,6 +5268,8 @@
   "01deb1ae9f51d3e0": "作業を読み込めませんでした。タップして再試行してください。",
   "868ed4fea1a3273c": "{count} 件のリポジトリ",
   "c887abfd190d8b40": "このフォルダー",
+  "8718e5c0335cfd86": "{files, plural, one {変更された {files} 件のファイルを確認} other {変更された {files} 件のファイルを確認}}",
+  "7179987b0ee83e0e": "{files, plural, one {{folders} で変更された {files} 件のファイルを確認} other {{folders} で変更された {files} 件のファイルを確認}}",
   "275b5fe6040f2c1c": "{files, plural, other {{files} 個の変更ファイルをレビュー、{additions} 行追加、{deletions} 行削除}}",
   "c4a35456c7bdc3a1": "{files, plural, other {{folders} の {files} 個の変更ファイルをレビュー、{additions} 行追加、{deletions} 行削除}}",
   "7a13ae3b70a050fb": "{label} (利用不可)",
