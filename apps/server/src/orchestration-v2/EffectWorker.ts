@@ -465,8 +465,10 @@ export const layerExecutor: Layer.Layer<
                   Effect.gen(function* () {
                     if (!isProviderTurnControlError(error)) return yield* error;
                     if (ProviderTurnControlService.isPermanentImageSteerRefusal(error)) return;
+                    const missedBeforeIssue =
+                      effect.attemptCount === 1 && error.turnEndedBeforeSteer === true;
                     if (
-                      (!error.turnCompleted && !error.steerDeclined) ||
+                      (!missedBeforeIssue && !error.turnCompleted && !error.steerDeclined) ||
                       effect.request.type !== "provider-turn.steer"
                     ) {
                       return yield* error;
@@ -482,6 +484,7 @@ export const layerExecutor: Layer.Layer<
                     if (message === undefined || run === undefined) return yield* error;
                     // Notifications must be queued messages.
                     const queued =
+                      missedBeforeIssue ||
                       message.delegatedCompletion !== undefined ||
                       message.notification !== undefined ||
                       error.steerDeclined === true;
@@ -492,8 +495,12 @@ export const layerExecutor: Layer.Layer<
                         commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
                         threadId: effect.threadId,
                         messageId: message.id,
-                        ...(error.steerDeclined ? { steerFollowUpOfRunId: run.id } : {}),
-                        ...(effect.request.steerFollowUpAfterRunOrdinal !== undefined
+                        ...(error.steerDeclined || missedBeforeIssue
+                          ? { steerFollowUpOfRunId: run.id }
+                          : {}),
+                        ...(missedBeforeIssue ? { holdMissedSteer: true } : {}),
+                        ...(!missedBeforeIssue &&
+                        effect.request.steerFollowUpAfterRunOrdinal !== undefined
                           ? {
                               steerFollowUpAfterRunOrdinal:
                                 effect.request.steerFollowUpAfterRunOrdinal,
@@ -502,9 +509,10 @@ export const layerExecutor: Layer.Layer<
                         text: message.text,
                         ...(message.context ? { context: message.context } : {}),
                         attachments: message.attachments,
-                        ...(error.steerDeclined && effect.request.modelSelection !== undefined
+                        ...((error.steerDeclined || missedBeforeIssue) &&
+                        effect.request.modelSelection !== undefined
                           ? { modelSelection: effect.request.modelSelection }
-                          : message.delegatedCompletion === undefined
+                          : !missedBeforeIssue && message.delegatedCompletion === undefined
                             ? {}
                             : { modelSelection: run.modelSelection }),
                         dispatchMode: {

@@ -50,6 +50,7 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
     operation: Schema.Literals(["interrupt", "restart", "steer"]),
     providerTurnId: ProviderTurnId,
     turnCompleted: Schema.optional(Schema.Boolean),
+    turnEndedBeforeSteer: Schema.optional(Schema.Boolean),
     steerDeclined: Schema.optional(Schema.Boolean),
     /** The provider never confirmed the stop; Force stop is the way out. */
     unresponsive: Schema.optional(Schema.Boolean),
@@ -176,7 +177,7 @@ export const layer: Layer.Layer<
       readonly messageId?: MessageId;
     }) {
       const context = yield* projections.getProviderControlContext(input.threadId, input);
-      const { providerThread, providerTurn } = context;
+      const { providerThread, providerTurn, message } = context;
       const targetsRecordedSession = providerThread?.providerSessionId === input.providerSessionId;
       const targetsCommittedReplacement =
         input.operation === "restart" &&
@@ -213,7 +214,18 @@ export const layer: Layer.Layer<
             operation: "steer",
             providerTurnId: input.providerTurnId,
             turnCompleted: providerTurn.status === "completed",
-            ...(providerThread.driver === PI_DURABLE_DRIVER ? { steerDeclined: true } : {}),
+            ...(providerThread.driver === PI_DURABLE_DRIVER
+              ? { steerDeclined: true }
+              : providerTurn.status !== "completed" &&
+                  providerTurn.status !== "pending" &&
+                  message?.createdBy === "user" &&
+                  message.creationSource !== "server" &&
+                  message.scheduledTaskId === undefined &&
+                  message.notification === undefined &&
+                  message.delegatedCompletion === undefined &&
+                  message.context?.guest === undefined
+                ? { turnEndedBeforeSteer: true }
+                : {}),
             cause: "The provider turn ended before the steering message was delivered.",
           });
         }

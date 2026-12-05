@@ -3880,6 +3880,7 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     queuedRunId: RunId,
     targetRunId: RunId,
+    createdBy: Schema.optionalKey(OrchestrationV2Actor),
   }),
   Schema.Struct({
     type: Schema.Literal("queue.resume"),
@@ -4300,6 +4301,7 @@ export type LegacyIdleCompactionFence = {
 
 type ServerMessageDispatch = Extract<OrchestrationV2Command, { type: "message.dispatch" }> & {
   readonly legacyIdleCompactionFence?: LegacyIdleCompactionFence;
+  readonly holdMissedSteer?: true;
 };
 
 export type OrchestrationV2ServerCommand =
