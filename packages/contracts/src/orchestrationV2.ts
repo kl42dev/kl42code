@@ -3880,6 +3880,7 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     queuedRunId: RunId,
     targetRunId: RunId,
+    createdBy: Schema.optionalKey(OrchestrationV2Actor),
   }),
   Schema.Struct({
     type: Schema.Literal("queue.resume"),

@@ -14345,7 +14345,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Queued run ${command.queuedRunId} is not queued.`,
       });
     }
-    if (isExplicitQueueHold(queuedRun)) {
+    if (
+      isExplicitQueueHold(queuedRun) ||
+      (command.createdBy === "agent" && queueHoldReasons(queuedRun).length > 0)
+    ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,

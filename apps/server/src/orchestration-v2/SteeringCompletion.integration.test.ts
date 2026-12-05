@@ -2309,6 +2309,120 @@ const threadAgentScope = (
   capabilities: new Set(["orchestration"]),
 });
 
+it.effect.each([
+  { label: "an agent cannot promote a recovered Stop-held steer", recovered: true, agent: true },
+  { label: "an agent cannot promote an ordinary Stop-held entry", recovered: false, agent: true },
+  { label: "the composer can promote an ordinary Stop-held entry", recovered: false, agent: false },
+] as const)("R-Q-G′: $label", ({ recovered, agent }) =>
+  Effect.gen(function* () {
+    const db = yield* SqlClient.SqlClient;
+    const harness = yield* nextTurnSelectionHarness({
+      name: "held-steer-promotion",
+      runtime: { databaseLayer: Layer.succeed(SqlClient.SqlClient, db) },
+    });
+    yield* Effect.gen(function* () {
+      const { orchestrator, threadId, first, running, finish, row, promote } =
+        yield* openMissedSteerScenario(harness);
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const steerId = MessageId.make("message:held");
+      const scheduledId = MessageId.make("message:scheduled");
+      const send = (messageId: MessageId) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(messageId),
+          threadId,
+          messageId,
+          text: messageId,
+          attachments: [],
+          ...(messageId === scheduledId
+            ? { scheduledTaskId: ScheduledTaskId.make("schedule:later") }
+            : {}),
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      yield* send(steerId);
+      if (recovered) yield* promote(steerId);
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("stop"),
+        threadId,
+      });
+      yield* finish(first, "interrupted");
+      yield* worker.drain();
+      const held = yield* row(steerId);
+      assert.equal(held?.queueHoldReason, "automatic");
+      assert(held?.queueHeld);
+
+      const laterRunning = yield* running();
+      yield* send(scheduledId);
+      yield* worker.drain();
+      yield* Fiber.join(laterRunning);
+      const later = harness.started[1]!;
+      assert.equal(later.message.messageId, scheduledId);
+      assert.deepEqual(harness.steered, []);
+
+      if (!agent) {
+        yield* orchestrator.dispatch(
+          decodeDispatchPayload({
+            type: "queued-message.promote-to-steer",
+            commandId: "composer-promote-held",
+            threadId,
+            queuedRunId: held.id,
+            targetRunId: later.runId,
+          }),
+        );
+        yield* worker.drain();
+        assert.deepEqual(harness.steered, [steerId]);
+        assert.isUndefined(yield* row(steerId));
+        return;
+      }
+
+      const reply = yield* Effect.gen(function* () {
+        const toolkit = yield* ThreadToolkit;
+        const listed = yield* toolkit.handle("t3_queue", { action: "list" }).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((replies) => replies.at(-1)?.result),
+        );
+        assert(listed && "items" in listed);
+        const entry = listed.items.find(({ text }) => text === steerId);
+        assert(entry);
+        assert.equal(entry.queuedRunId, held.id);
+        return yield* toolkit
+          .handle("t3_queue", {
+            action: "promote_to_steer",
+            queuedRunId: entry.queuedRunId,
+            targetRunId: later.runId,
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((replies) => replies.at(-1)),
+          );
+      }).pipe(
+        Effect.provide(layerReplayThreadMcp),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          threadAgentScope(threadId, harness.opened[0]!.providerSessionId),
+        ),
+      );
+      yield* worker.drain();
+      const after = yield* row(steerId);
+      assert.deepEqual(
+        { refused: reply?.isFailure, steered: harness.steered, hold: after?.queueHoldReason },
+        { refused: true, steered: [], hold: "automatic" },
+      );
+      assert.equal(after?.id, held.id);
+      assert.isTrue(after?.queueHeld);
+      assert.include(reply?.result, {
+        code: "orchestration_error",
+        message: `Queued run ${held.id} must be resumed or started explicitly before steering.`,
+      });
+    }).pipe(Effect.provide(harness.layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("R-Q-H: a missed steer answering a message-backed question is not requeued", () =>
   Effect.gen(function* () {
     const db = yield* SqlClient.SqlClient;
