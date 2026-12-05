@@ -609,6 +609,21 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           .pipe(Effect.flip);
         assert.propertyVal(error, "reason", "cleanup_pending");
         assert.include(error.message, "t3 secrets-store recover");
+        const logical = yield* acquireIsolatedHomeFixture("t3-backup-cleanup-alias-", {
+          createStateDir: true,
+        });
+        yield* fs.symlink(
+          path.join(fixture.baseDir, BACKUP_DATABASE),
+          path.join(logical.baseDir, BACKUP_DATABASE),
+        );
+        const aliasError = yield* backup
+          .create({ ...archive, baseDir: logical.baseDir, archivePath: nextArchive })
+          .pipe(Effect.flip);
+        assert.propertyVal(aliasError, "reason", "cleanup_pending");
+        assert.include(
+          aliasError.message,
+          `t3 secrets-store recover --base-dir ${hostShellWord(yield* HostProcess.Platform, fixture.baseDir)}`,
+        );
         expect(snapshot).not.toHaveBeenCalled();
         assert.isFalse(yield* fs.exists(nextArchive));
         assert.equal((yield* backup.verify(archive)).formatVersion, 1);

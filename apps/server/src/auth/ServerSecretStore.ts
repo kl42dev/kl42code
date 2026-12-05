@@ -14,6 +14,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { hostShellWord } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { ensureProtectedDirectory, isProtectedDirectoryError } from "./protectedDirectory.ts";
@@ -583,13 +584,16 @@ export class BackupSecretStoreError extends Schema.TaggedError<
     "record_size",
     "record_unreadable",
   ]),
+  baseDir: Schema.optional(Schema.String),
 }) {
   override get message() {
+    const { baseDir } = this;
+    const argument = baseDir && hostShellWord(HostProcess.Platform.defaultValue(), baseDir);
     switch (this.reason) {
       case "cleanup_pending":
-        return "Secret-store cleanup is pending. Stop the server and run `t3 secrets-store recover --base-dir <dir>` before creating a backup.";
+        return `Secret-store cleanup is pending. Stop the server and run \`t3 secrets-store recover --base-dir ${argument ?? "<dir>"}\` before creating a backup.`;
       case "layout_changed":
-        return "The secret-store layout is changing or could not be proved stable. Run `t3 secrets-store status --base-dir <dir>` before retrying the backup.";
+        return `The secret-store layout is changing or could not be proved stable. Run \`t3 secrets-store status --base-dir ${argument ?? "<dir>"}\` before retrying the backup.`;
       case "writer_busy":
         return "The secret-store writer is busy. Wait for it to finish, then rerun `t3 backup create`.";
       case "descriptor_budget":
@@ -607,8 +611,12 @@ const MAX_BACKUP_RECORD_DESCRIPTORS = 512;
 const BACKUP_DESCRIPTOR_HEADROOM = 8;
 let pinnedBackupDescriptors = 0;
 
-function layoutBackupRefusal(status: ReturnType<typeof classifySecretStoreLayout>["status"]) {
+function layoutBackupRefusal(
+  status: ReturnType<typeof classifySecretStoreLayout>["status"],
+  baseDir?: string,
+) {
   return new BackupSecretStoreError({
+    baseDir,
     reason:
       status === "legacy_cleanup" || status === "v2_cleanup" ? "cleanup_pending" : "layout_changed",
   });
@@ -772,7 +780,10 @@ export const acquireBackupSecretStore = Effect.fn("ServerSecretStore.acquireBack
         SecretStoreAdmissionError: (cause) =>
           Effect.fail(
             cause.reason === "layout_recovery"
-              ? layoutBackupRefusal(classifySecretStoreLayout(stateDir, baseDir).status)
+              ? layoutBackupRefusal(
+                  classifySecretStoreLayout(cause.stateDir, cause.baseDir).status,
+                  cause.baseDir === baseDir ? undefined : cause.baseDir,
+                )
               : cause,
           ),
       }),
