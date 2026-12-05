@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { expect, vi } from "vite-plus/test";
 
+import { assertDisposableCanonicalPath } from "../config.ts";
 import {
   authenticateBackupArchive,
   withAuthenticatedBackupArchive,
@@ -20,6 +21,7 @@ import { backupMemberTotal, isBackupMemberName } from "./backupLayout.ts";
 import { extractBackupTar, packBackupTar, verifyBackupTar } from "./backupTar.ts";
 
 vi.mock("node:fs/promises", { spy: true });
+vi.mock("node:os", { spy: true });
 
 const metadata = {
   formatVersion: 1,
@@ -30,7 +32,9 @@ const metadata = {
 } as const;
 
 async function temporaryDirectory() {
-  const path = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-archive-test-"));
+  const parent = assertDisposableCanonicalPath(NodeOS.tmpdir(), "TMPDIR");
+  const root = await NodeFSP.mkdtemp(NodePath.join(parent, "t3-archive-test-"));
+  const path = assertDisposableCanonicalPath(root, "fixtureRoot");
   return {
     path,
     [Symbol.asyncDispose]: () => NodeFSP.rm(path, { recursive: true, force: true }),
@@ -108,6 +112,34 @@ function readInput(directory: string) {
     passphrase: goldenPassphrase,
   };
 }
+
+it.each(["TMPDIR", "fixtureRoot"])(
+  "refuses a codec fixture %s inside a runtime tree",
+  async (label) => {
+    await using fixture = await temporaryDirectory();
+    const home = NodePath.join(fixture.path, "home");
+    const scratch = NodePath.join(fixture.path, "scratch");
+    const runtime = NodePath.join(home, ".t3", "userdata");
+    const generated = NodePath.join(runtime, "generated");
+    await NodeFSP.mkdir(generated, { recursive: true });
+    await NodeFSP.mkdir(scratch);
+    using _home = vi
+      .spyOn(NodeOS, "userInfo")
+      .mockReturnValue({ ...NodeOS.userInfo(), homedir: home });
+    using tmpdir = vi.spyOn(NodeOS, "tmpdir").mockReturnValue(scratch);
+    using mkdtemp = vi.spyOn(NodeFSP, "mkdtemp").mockClear();
+    if (label === "TMPDIR") {
+      tmpdir.mockReturnValue(runtime);
+    } else {
+      mkdtemp.mockResolvedValueOnce(generated);
+    }
+    await expect(async () => {
+      await using candidate = await temporaryDirectory();
+      return candidate.path;
+    }).rejects.toThrow(`Test isolation refuses live T3 home path for ${label}`);
+    expect(mkdtemp).toHaveBeenCalledTimes(label === "TMPDIR" ? 0 : 1);
+  },
+);
 
 it.effect(
   "keeps the pinned V1 tar bytes and verifies the golden archive without reopening its name",
