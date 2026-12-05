@@ -43,6 +43,7 @@ export interface ReviewSectionItem {
   readonly diff: string | null;
   readonly isLoading: boolean;
   readonly files?: ReviewDiffPreviewSource["files"];
+  readonly checkpoint?: ThreadCheckpointSummary;
   readonly checkpointLineCount?: ReturnType<typeof turnCheckpointLineCount>;
   readonly truncated?: boolean;
   readonly source?: ReviewGitSource;
@@ -604,6 +605,7 @@ export function buildReviewSectionItems(input: {
         subtitle: checkpointSubtitle(checkpoint, resolve),
         diff: input.turnDiffById[id] ?? null,
         isLoading: false,
+        checkpoint,
         checkpointLineCount: turnCheckpointLineCount(checkpoint),
         ...(repositoryGroups.length === 0 ? {} : { repositoryGroups }),
         ...(unlistedRepositories.length === 0 ? {} : { unlistedRepositories }),

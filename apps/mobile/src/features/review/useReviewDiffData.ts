@@ -1,6 +1,7 @@
 import { msg, useLocale, useMessages } from "gt-react-native";
 import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
+import { turnDiffHeaderTotals } from "@t3tools/client-runtime/state/thread-repositories";
 import { allFilesBinary } from "@t3tools/shared/gitDiffStats";
 
 import { parseReviewInlineComments } from "./reviewCommentSelection";
@@ -134,10 +135,17 @@ function logReviewDiffDiagnostic(message: string, details?: Record<string, unkno
 function formatHeaderDiffSummary(
   parsedDiff: ReviewParsedDiff,
   files?: ReviewSectionItem["files"],
+  checkpointTotals?: ReturnType<typeof turnDiffHeaderTotals>,
 ): {
   readonly additions: string | null;
   readonly deletions: string | null;
 } {
+  if (checkpointTotals) {
+    if (checkpointTotals.allBinary) return { additions: null, deletions: null };
+    const additions = formatDiffCount(checkpointTotals.additions);
+    const deletions = formatDiffCount(checkpointTotals.deletions);
+    return { additions: `+${additions}`, deletions: `-${deletions}` };
+  }
   if (files && allFilesBinary(files, parsedDiff.kind === "files" ? parsedDiff.files : undefined)) {
     return { additions: null, deletions: null };
   }
@@ -169,7 +177,7 @@ export function useReviewDiffData(input: {
   readonly draftMessage: string;
   readonly draftContext: OrchestrationMessageContext | undefined;
   /** Shows one folder of a turn's patch; `folders` lists every folder, NUL-separated. */
-  readonly repositoryFilter: { readonly folder: string; readonly folders: string } | null;
+  readonly repositoryFilter: Readonly<{ key: string; folder: string; folders: string }> | null;
 }) {
   const { draftMessage, draftContext, selectedSection, threadKey } = input;
   const messages = useMessages();
@@ -310,10 +318,11 @@ export function useReviewDiffData(input: {
       hideTestFiles,
     ],
   );
-  const headerDiffSummary = useMemo(
-    () => formatHeaderDiffSummary(parsedDiff, selectedSection?.files),
-    [parsedDiff, selectedSection?.files],
-  );
+  const repositoryKey = input.repositoryFilter?.key;
+  const headerDiffSummary = useMemo(() => {
+    const totals = turnDiffHeaderTotals(selectedSection?.checkpoint, repositoryKey);
+    return formatHeaderDiffSummary(parsedDiff, selectedSection?.files, totals);
+  }, [parsedDiff, selectedSection?.files, selectedSection?.checkpoint, repositoryKey]);
   const inlineReviewComments = parseReviewInlineComments(draftMessage, draftContext, messages);
   const selectedSectionInlineComments = useMemo(() => {
     if (!selectedSectionId || inlineReviewComments.length === 0) {

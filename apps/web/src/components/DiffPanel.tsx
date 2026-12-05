@@ -126,6 +126,7 @@ import {
   repositorySectionForPath,
   threadChangedRepositories,
   threadGitRepositories,
+  turnDiffHeaderTotals,
   turnDiffSections,
   turnCheckpointLineCount,
   type TurnDiffSection,
@@ -632,6 +633,10 @@ export default function DiffPanel({
       ? Math.max(0, recordedToolCallFileCount - renderablePatch.files.length)
       : 0;
   const gitStats = isGitSelection ? selectedGitSource?.files : undefined;
+  // Capture counts whitespace changes; the filtered patch has no matching checkpoint stat.
+  const checkpointTotals = diffIgnoreWhitespace
+    ? undefined
+    : turnDiffHeaderTotals(selectedTurn, selectedSection?.key);
   const fileStats = new Map(gitStats?.map((file) => [file.path, file]));
   const checkpointLineCount = selectedTurn ? turnCheckpointLineCount(selectedTurn) : undefined;
   const sourceLineStat =
@@ -801,7 +806,7 @@ export default function DiffPanel({
     (file) => file.cacheKey?.endsWith(":pending") && isFileShown(file),
   );
   const allDiffFilesCollapsed = areAllDiffFilesCollapsed(shownFileKeys, collapsedDiffFileKeys);
-  const diffLineStat = sourceLineStat ?? getDiffLineStat(renderableFiles);
+  const diffLineStat = sourceLineStat ?? checkpointTotals ?? getDiffLineStat(renderableFiles);
   const splitPaths = splitDiffPaths(renderableFiles.map(resolveFileDiffPath));
   const checkpointAvailability = (file: FileDiffMetadata) =>
     file.hunks.length === 0 && !splitPaths.has(resolveFileDiffPath(file))
@@ -822,7 +827,9 @@ export default function DiffPanel({
           binary: "binary" in file && file.binary === true,
         })),
       )
-    : renderableFiles.length > 0 && renderableFiles.every(suppressFileCounts);
+    : checkpointTotals
+      ? checkpointTotals.allBinary === true
+      : renderableFiles.length > 0 && renderableFiles.every(suppressFileCounts);
   const fileTreeEntries = diffFileTreeEntries(renderableFiles.filter(isFileShown));
   const codeViewReveal = useCodeViewFileReveal();
   // Lazy files that sat above the saved position load again only when asked for.
@@ -1429,7 +1436,7 @@ export default function DiffPanel({
           headerCommitSha !== null && "gap-0",
         )}
       >
-        {!allBinary && (codeViewFiles.length > 0 || gitStats?.length) ? (
+        {!allBinary && (codeViewFiles.length > 0 || gitStats?.length || checkpointTotals?.count) ? (
           <span className={cn("contents", narrowHeaderHidden)}>
             <DiffStatLabel
               additions={diffLineStat.additions}

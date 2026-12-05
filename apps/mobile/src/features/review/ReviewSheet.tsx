@@ -464,6 +464,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
       selectedRepository === null || repositoryGroups === undefined
         ? null
         : {
+            key: selectedRepository.key,
             folder: selectedRepository.relativePath,
             folders: repositoryGroups.map((group) => group.relativePath).join("\0"),
           },
