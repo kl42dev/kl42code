@@ -2,6 +2,7 @@ import { expect, it } from "vite-plus/test";
 
 import {
   decidePendingServiceUpdate,
+  type ActiveServiceStartFacts,
   type PendingUpdateFacts,
 } from "./pendingServiceUpdateDecision.ts";
 
@@ -237,4 +238,74 @@ it.each([
   readonly [string, Partial<PendingUpdateFacts>, ReturnType<typeof decidePendingServiceUpdate>]
 >)("decides %s", (_label, facts, expected) => {
   expect(decidePendingServiceUpdate({ ...ready, ...facts })).toEqual(expected);
+});
+
+const probeLegacy = { action: "probe", storeVersion: 1 };
+const probeCurrent = { action: "probe", storeVersion: 2 };
+const beginUpdate = { action: "pending" };
+const park = (reason: string) => ({ action: "park", reason });
+const maintenance = park("secret-store-maintenance");
+const fencePresent = { kind: "foreign" } as const;
+const fenceUnreadable = { kind: "unreadable", path: "fence" } as const;
+const fenced = park("service_update_pending");
+const unreadable = { ...park("update-fence-unreadable"), path: fenceUnreadable.path };
+const runtimes = [undefined, "ready", "missing", "blocked"] as const;
+
+it.each([
+  ["pending", "legacy", undefined, [beginUpdate, beginUpdate, beginUpdate, beginUpdate]],
+  ["pending", "legacy", { kind: "matching" }, [beginUpdate, beginUpdate, beginUpdate, beginUpdate]],
+  ["pending", "legacy", { kind: "own-other-update" }, [fenced, fenced, fenced, fenced]],
+  ["pending", "legacy", fencePresent, [fenced, fenced, fenced, fenced]],
+  ["pending", "legacy", fenceUnreadable, [unreadable, unreadable, unreadable, unreadable]],
+  ["pending", "unproved", undefined, [maintenance, maintenance, maintenance, maintenance]],
+  ["pending", "unproved", fencePresent, [fenced, fenced, fenced, fenced]],
+  ["pending", "unproved", fenceUnreadable, [unreadable, unreadable, unreadable, unreadable]],
+  [
+    "settled",
+    "legacy",
+    undefined,
+    [
+      probeLegacy,
+      { action: "start", repoint: true },
+      park("active-preflight-missing"),
+      park("active-preflight-blocked"),
+    ],
+  ],
+  ["settled", "legacy", fencePresent, [fenced, fenced, fenced, fenced]],
+  ["settled", "legacy", fenceUnreadable, [unreadable, unreadable, unreadable, unreadable]],
+  [
+    "settled",
+    "unproved",
+    undefined,
+    [
+      probeCurrent,
+      { action: "start", repoint: false },
+      park("active-v2-preflight-missing"),
+      park("active-v2-preflight-blocked"),
+    ],
+  ],
+  ["settled", "unproved", fencePresent, [fenced, fenced, fenced, fenced]],
+  ["settled", "unproved", fenceUnreadable, [unreadable, unreadable, unreadable, unreadable]],
+] satisfies ReadonlyArray<
+  readonly [
+    ActiveServiceStartFacts["update"],
+    ActiveServiceStartFacts["layout"],
+    ActiveServiceStartFacts["fence"],
+    readonly [object, object, object, object],
+  ]
+>)("decides startup for %s / %s / %j", (update, layout, fence, expected) => {
+  for (const [index, runtime] of runtimes.entries()) {
+    expect(
+      decidePendingServiceUpdate({
+        phase: "start",
+        stopped: false,
+        serving: true,
+        selection: "matches",
+        update,
+        layout,
+        ...(fence === undefined ? {} : { fence }),
+        ...(runtime === undefined ? {} : { runtime }),
+      }),
+    ).toEqual(expected[index]);
+  }
 });

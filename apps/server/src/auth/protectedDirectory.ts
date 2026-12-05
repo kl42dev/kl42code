@@ -8,6 +8,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import type { SkillTreeNative } from "../skills/skillTreeNative.ts";
+
 export class ProtectedDirectoryError extends Schema.TaggedError<
   ProtectedDirectoryError,
   { readonly brand: unique symbol }
@@ -49,6 +51,50 @@ const currentPosixUid = (platform: NodeJS.Platform): bigint | undefined =>
   platform === "win32" || typeof process.getuid !== "function"
     ? undefined
     : BigInt(process.getuid());
+
+export function ensureProtectedDirectoryAt(native: SkillTreeNative, parent: number, name: string) {
+  const uid = process.geteuid?.();
+  const created = native.statAt(parent, name) === null;
+  if (created) native.mkdir(parent, name, 0o700);
+  if (![...native.names(parent, { asciiOnly: true })].includes(name)) {
+    throw new ProtectedDirectoryError({
+      directoryPath: name,
+      reason: "name_mismatch",
+      expectedName: name,
+    });
+  }
+  const observed = native.statAt(parent, name);
+  const descriptor = native.openDirectory(parent, name);
+  try {
+    const stat = NodeFS.fstatSync(descriptor, { bigint: true });
+    if (!stat.isDirectory() || stat.dev !== observed?.dev || stat.ino !== observed.ino) {
+      throw new ProtectedDirectoryError({
+        directoryPath: name,
+        reason: "not_directory",
+        expectedName: name,
+      });
+    }
+    if (uid === undefined || stat.uid !== BigInt(uid)) {
+      throw new ProtectedDirectoryError({
+        directoryPath: name,
+        reason: "wrong_owner",
+        expectedName: name,
+      });
+    }
+    if (created) native.chmod(descriptor, 0o700);
+    else if ((stat.mode & 0o7777n) !== 0o700n) {
+      throw new ProtectedDirectoryError({
+        directoryPath: name,
+        reason: "group_or_other_writable",
+        expectedName: name,
+      });
+    }
+    return descriptor;
+  } catch (error) {
+    native.close(descriptor);
+    throw error;
+  }
+}
 
 const fsyncParentDirectoryAsync = async (
   parentPath: string,

@@ -308,3 +308,20 @@ the packaged single-file executable, and restores across volumes remain
 unverified. Keep `TMPDIR` and the destination T3 home on the same filesystem for
 the environment drill. Relay archives cover the current database and signing key.
 Vault escrow-key backup and recovery will need a separate procedure when the vault ships.
+
+## Convert or roll back the local secret store
+
+Use a compatible T3 Code build with the server and its background launcher or Desktop app stopped. Keep them stopped until the command reports a settled layout. Pass the same explicit T3 home to every command.
+
+```sh
+t3 secrets-store status --base-dir /path/to/t3-home
+t3 secrets-store upgrade --base-dir /path/to/t3-home
+```
+
+Convert only after completing any pending service update and verifying a backup. A boot-service home needs an installed launcher that supports the sealed store. The upgrade verifies the selected runtime and the pinned rollback version. Supply `--previous-build <version>` if you pinned a different installed rollback build. If the upgrade reports an active legacy secret-file delivery, let that delivery expire before retrying.
+
+If interrupted, run `t3 secrets-store status` with the explicit home, then follow its recovery action. `t3 secrets-store recover --base-dir /path/to/t3-home` discards an unpublished candidate or completes a verified commit. Keep a home stopped if recovery reports a key, identity or manifest mismatch. Restore a verified matching disk and key pair before attempting recovery again.
+
+Downgrade exports the **current** records to the legacy plaintext layout, including changes and deletions made since conversion. For a boot service, use `t3 secrets-store downgrade --base-dir /path/to/t3-home --previous-build <version>`. On macOS Desktop, use `--desktop-rollback "/absolute/path/to/prior/T3 Code.app"` in place of `--previous-build`. Start the pinned prior runtime only after downgrade and cleanup finish. The prior build cannot retry relocated secret-file deliveries. Already issued paths remain subject to their existing leases.
+
+The sealed store keeps its key under the T3 home's `private-keys` directory. A copy of `userdata` alone cannot open the sealed records. This build requires a legacy layout for environment archive creation and restore.

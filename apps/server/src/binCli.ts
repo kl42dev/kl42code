@@ -1,3 +1,4 @@
+import { topLevelCommand } from "./entrypoint.ts";
 import { doctorCommand } from "./cli/doctor.ts";
 import { policyCommand } from "./cli/policy.ts";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
@@ -39,6 +40,7 @@ import { runServiceLauncherCli } from "./cli/serviceLauncher.ts";
 import { speechWorkerCommand } from "./cli/speechWorker.ts";
 import { claudeHistoryCommand } from "./cli/claudeHistory.ts";
 import { sshHelperCommand } from "./cli/sshHelper.ts";
+import { secretsStoreCommand } from "./cli/secretsStore.ts";
 import { serviceCommand } from "./cli/service.ts";
 import { servicePreflightCommand } from "./cli/servicePreflight.ts";
 import { themeCommand } from "./cli/theme.ts";
@@ -100,6 +102,7 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
       statusCommand,
       serviceCommand,
       backupCommand,
+      secretsStoreCommand,
       updateCommand,
       installCommand,
       uninstallCommand,
@@ -129,13 +132,19 @@ export function runCli() {
   const launcherContext = takeServiceLauncherContext(process.env);
   extendConnectionAttemptTimeout();
   keepOutboundFetchOnHttp1();
-  offerCliInstall({
-    args: process.argv.slice(2),
-    // A child started over IPC (a service launcher) has no one to answer.
-    interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY) && process.send === undefined,
-    foreground: inTerminalForeground,
-    confirm: confirmCliInstall,
-  }).pipe(
+  const args = process.argv.slice(2);
+  const install =
+    topLevelCommand(args) === "secrets-store"
+      ? Effect.succeed(true)
+      : offerCliInstall({
+          args,
+          // A child started over IPC (a service launcher) has no one to answer.
+          interactive:
+            Boolean(process.stdin.isTTY && process.stdout.isTTY) && process.send === undefined,
+          foreground: inTerminalForeground,
+          confirm: confirmCliInstall,
+        });
+  install.pipe(
     // The offer handles its own errors; even an unexpected defect must not stop the command.
     Effect.catchDefect(() => Effect.succeed(true)),
     Effect.flatMap((proceed) =>

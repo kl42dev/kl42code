@@ -15,7 +15,8 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Exit from "effect/Exit";
-import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
+import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import * as Path from "effect/Path";
 import * as TestConsole from "effect/testing/TestConsole";
 import { CliError } from "effect/cli";
@@ -31,9 +32,11 @@ import * as ProcessRunner from "../processRunner.ts";
 import { serviceMaintenanceLines } from "../cli/service.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
-import { serviceLauncherLockPath } from "../serviceLauncher.ts";
+import { serviceLauncherLockPath, writeServiceState } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
+import { runStagedServicePreflight } from "./servicePreflight.ts";
+import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
 import { serviceLauncherPaths } from "./wsServiceLauncher.ts";
 import {
   decodeServiceUnit,
@@ -231,6 +234,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     duringPreflight?: Effect.Effect<void>;
     duringHandoff?: Effect.Effect<void>;
     invalidPreflightUtf8?: boolean;
+    runtimeReadVersions?: ReadonlyArray<number>;
     launcherProbe?: ProcessRunner.ProcessRunner["Service"]["run"];
     maintenanceActivity?: { readonly code: number; readonly stdout: string };
     /** `undefined` makes `loginctl show-user` fail, as when logind does not know the user. */
@@ -267,15 +271,43 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       ) {
         return yield* control.launcherProbe(input).pipe(Effect.orDie);
       }
+      if (
+        control.runtimeReadVersions !== undefined &&
+        (input.args[0] === "secrets-store" || input.args.includes("--secret-store-capabilities"))
+      ) {
+        return {
+          stdout: JSON.stringify(
+            input.args[0] === "secrets-store"
+              ? { secretStoreReadVersions: control.runtimeReadVersions }
+              : {
+                  secretStoreGuard: control.runtimeReadVersions.includes(2) ? 2 : 1,
+                  executablePath: yield* fs.realPath(input.command),
+                },
+          ),
+          stderr: "",
+          code: ChildProcessSpawner.ExitCode(0),
+          timedOut: false,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          stdoutInvalidUtf8: false,
+          stderrInvalidUtf8: false,
+        };
+      }
       if (["secrets-store", "__service-preflight"].includes(input.args[0] ?? "")) {
         if (input.args[0] === "__service-preflight") yield* control.duringPreflight ?? Effect.void;
         const version = /versions[\\/]([^\\/]+)[\\/]/.exec(input.command)?.[1];
+        const stateDir = input.args[input.args.indexOf("--state-dir") + 1];
+        const store =
+          input.args.includes("--live-database-path") && stateDir !== undefined
+            ? { layout: "stable-sealed", keyId: classifySecretStoreLayout(stateDir).keyId }
+            : undefined;
         return {
           stdout:
             input.args[0] === "__service-preflight"
               ? JSON.stringify({
                   status: "ready",
                   version,
+                  ...(store === undefined ? {} : { store }),
                   launcherProtocol: Number(
                     input.args[input.args.indexOf("--launcher-protocol") + 1],
                   ),
@@ -506,6 +538,107 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
   };
 });
 
+it.live.each(["home", "physical database"] as const)(
+  "refuses sealed preflight and install before side effects while the %s layout lock is busy",
+  (locked) =>
+    Effect.gen(function* () {
+      const { baseDir, home, fs, service, runtime, runner, control, commands } =
+        yield* makeHarness();
+      const path = yield* Path.Path;
+      const stateDir = path.join(baseDir, "userdata");
+      const databasePath = path.join(stateDir, "statev2.sqlite");
+      yield* fs.makeDirectory(stateDir);
+      yield* Effect.promise(async () => {
+        const lease = acquireLayoutLock(stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        try {
+          await runSecretStoreTransition({ baseDir, stateDir, command: "upgrade", lease });
+        } finally {
+          lease.release();
+        }
+      });
+      const otherStateDir = path.join(home, "database-target");
+      if (locked === "physical database") {
+        yield* fs.remove(secretStoreLockPath(stateDir));
+        yield* fs.makeDirectory(otherStateDir);
+        const physicalDb = path.join(otherStateDir, "statev2.sqlite");
+        yield* fs.writeFileString(physicalDb, "");
+        yield* fs.symlink(physicalDb, databasePath);
+      }
+      const lockedDirectory = locked === "home" ? stateDir : otherStateDir;
+      const script = path.join(home, "hold-layout.mjs");
+      yield* fs.writeFileString(
+        script,
+        `
+import { acquireLayoutLock } from ${JSON.stringify(import.meta.resolve("../auth/SecretStoreLock.ts"))};
+const lease = acquireLayoutLock(${JSON.stringify(lockedDirectory)}, {
+  mode: "exclusive", busyTimeoutMs: 0, createIfMissing: true,
+});
+process.on("disconnect", () => { lease.release(); process.exit(0); });
+process.on("SIGTERM", () => { lease.release(); process.exit(0); });
+process.send("held");
+`,
+      );
+      const holder = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const child = NodeChildProcess.fork(script, [], {
+            execArgv: [],
+            stdio: ["ignore", "ignore", "inherit", "ipc"],
+            env: buildSanitizedChildEnv({ fixtureRoot: home, baseDir }),
+          });
+          const held = Promise.withResolvers<boolean>();
+          const exited = Promise.withResolvers<void>();
+          child.once("message", (value) => held.resolve(value === "held"));
+          const finished = () => {
+            held.resolve(false);
+            exited.resolve();
+          };
+          child.once("error", finished);
+          child.once("exit", finished);
+          return { child, held: held.promise, exited: exited.promise };
+        }),
+        ({ child, exited }) =>
+          Effect.promise(async () => {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+            await exited;
+          }),
+      );
+      expect(yield* Effect.promise(() => holder.held)).toBe(true);
+      expect(() => {
+        acquireLayoutLock(lockedDirectory, { mode: "shared", busyTimeoutMs: 0 }).release();
+      }).toThrow(expect.objectContaining({ reason: "busy" }));
+      const before = (yield* fs.readDirectory(baseDir, { recursive: true })).toSorted();
+      control.runtimeReadVersions = [1, 2];
+      control.linger = "no";
+      commands.length = 0;
+      const preflight = yield* runStagedServicePreflight({
+        runner,
+        runtime,
+        targetVersion: "1.2.3",
+        stateDir,
+        databasePath,
+        baseDir,
+        launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+      }).pipe(Effect.result, Effect.provideService(HostProcess.Platform, "linux"));
+      expect.soft(preflight._tag).toBe("Failure");
+      if (preflight._tag === "Failure") {
+        expect.soft(preflight.failure.message).toContain("The secret store is busy");
+      }
+      const install = yield* service.install({ start: false }).pipe(Effect.result);
+      expect.soft(install._tag).toBe("Failure");
+      if (install._tag === "Failure") {
+        expect.soft(install.failure.message).toContain("The secret store is busy");
+      }
+      expect.soft(commands.some((line) => line.startsWith("loginctl enable-linger"))).toBe(false);
+      expect.soft(yield* fs.exists(path.join(stateDir, "logs"))).toBe(false);
+      expect.soft(yield* fs.exists(secretStoreLockPath(stateDir))).toBe(locked === "home");
+      expect((yield* fs.readDirectory(baseDir, { recursive: true })).toSorted()).toEqual(before);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.layer(NodeServices.layer)("boot service install", (it) => {
   it.effect("rejects staged preflight with invalid UTF-8 even when decoded JSON looks ready", () =>
     Effect.gen(function* () {
@@ -528,7 +661,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     ["dangling aliases in the same physical directory", 0, "active", "another T3 home"],
   ] as const)("proves stopped maintenance on Linux for %s", ([scenario, code, stdout, expected]) =>
     Effect.gen(function* () {
-      const { service, fs, baseDir, home, statePath, control, makeService } =
+      const { service, fs, baseDir, home, statePath, control, makeService, runtime } =
         yield* makeHarness("linux");
       const path = yield* Path.Path;
       const stateDirectory = path.join(baseDir, "userdata");
@@ -592,6 +725,14 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         expect(yield* selectedService.assertStoppedForMaintenance).toMatchObject({
           kind: expected,
         });
+        if (scenario === "installed inactive") {
+          yield* fs.remove(runtime.sentinelPath);
+          control.launcherProbe = () =>
+            Effect.die(new Error("Recovery must not probe an artifact."));
+          expect(yield* selectedService.assertStoppedForRecovery).toMatchObject({
+            kind: "managed",
+          });
+        }
       } else {
         expect(
           (yield* selectedService.assertStoppedForMaintenance.pipe(Effect.flip)).message,
@@ -685,6 +826,11 @@ process.exit(child.status ?? 1);
           : yield* newer.install({ start: operation !== "deferred install" }).pipe(Effect.exit);
 
       expect(result._tag).toBe("Failure");
+      const refusal = Option.getOrUndefined(
+        Exit.findErrorOption<unknown, BootService.BootServiceError>(result),
+      )?.message;
+      expect(refusal).toContain("t3 secrets-store status");
+      expect(refusal).not.toContain("secret-store-maintenance");
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
       expect(
@@ -702,6 +848,125 @@ process.exit(child.status ?? 1);
       }
     }),
   );
+  it.effect.each(["V2", "V1", "unproved staged reply", "key replaced during proof"] as const)(
+    "checks sealed service installation with %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const { baseDir, fs, service, control, commands } = yield* makeHarness();
+        const path = yield* Path.Path;
+        const stateDir = path.join(baseDir, "userdata");
+        const seal = (root: string) =>
+          Effect.gen(function* () {
+            const directory = path.join(root, "userdata");
+            yield* fs.makeDirectory(directory, { recursive: true });
+            yield* Effect.promise(async () => {
+              const lease = acquireLayoutLock(directory, {
+                mode: "exclusive",
+                busyTimeoutMs: 0,
+                createIfMissing: true,
+              });
+              try {
+                await runSecretStoreTransition({
+                  baseDir: root,
+                  stateDir: directory,
+                  command: "upgrade",
+                  lease,
+                });
+              } finally {
+                lease.release();
+              }
+            });
+          });
+        yield* seal(baseDir);
+        if (scenario === "key replaced during proof") {
+          const replacement = path.join(path.dirname(baseDir), "replacement");
+          yield* seal(replacement);
+          control.duringPreflight = Effect.gen(function* () {
+            for (const file of [
+              "private-keys/server-secret-store-key.v1",
+              "userdata/secret-store-layout.json",
+            ]) {
+              yield* fs.copyFile(path.join(replacement, file), path.join(baseDir, file));
+            }
+          }).pipe(Effect.orDie);
+        }
+        yield* fs.remove(secretStoreLockPath(stateDir));
+        const before = (yield* fs.readDirectory(baseDir, { recursive: true })).toSorted();
+        control.runtimeReadVersions = scenario === "V1" ? [1] : [1, 2];
+        control.invalidPreflightUtf8 = scenario === "unproved staged reply";
+        commands.length = 0;
+        const result = yield* service.install({ start: false }).pipe(Effect.result);
+        if (scenario === "V2") {
+          expect(result._tag).toBe("Success");
+          if (result._tag === "Success")
+            expect(yield* fs.exists(result.success.unitPath)).toBe(true);
+          expect(yield* fs.exists(secretStoreLockPath(stateDir))).toBe(true);
+        } else if (scenario === "V1") {
+          expect(result._tag).toBe("Failure");
+          if (result._tag === "Failure")
+            expect(result.failure.message).toContain("sealed secret store");
+          expect((yield* fs.readDirectory(baseDir, { recursive: true })).toSorted()).toEqual(
+            before,
+          );
+          expect(commands.some((line) => /--user (stop|restart|enable)\b/.test(line))).toBe(false);
+        } else if (scenario === "unproved staged reply") {
+          expect(result._tag).toBe("Failure");
+          expect((yield* fs.readDirectory(baseDir, { recursive: true })).toSorted()).toEqual(
+            before,
+          );
+          expect(commands.some((line) => /--user (stop|restart|enable)\b/.test(line))).toBe(false);
+        } else {
+          expect(result._tag).toBe("Failure");
+          expect(yield* fs.exists(path.join(stateDir, "logs"))).toBe(false);
+          expect(yield* fs.exists(path.join(baseDir, "runtime", "service-state.json"))).toBe(false);
+        }
+      }),
+  );
+
+  it.effect.each(["restore journal", "invalid marker", "linked state", "linked base"] as const)(
+    "refuses restart before locking a home with a %s",
+    (blocker) =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir, home, commands } = yield* makeHarness();
+        const path = yield* Path.Path;
+        yield* service.install();
+        const stateDir = path.join(baseDir, "userdata");
+        const lock = path.join(stateDir, "secret-store.lock");
+        if (yield* fs.exists(lock)) yield* fs.rename(lock, path.join(baseDir, "fixture-lock"));
+        if (blocker === "linked base") {
+          const target = path.join(home, "fixture-target");
+          yield* fs.rename(baseDir, target);
+          yield* fs.symlink(target, baseDir);
+        } else if (blocker === "linked state") {
+          const target = path.join(baseDir, "fixture-target");
+          yield* fs.rename(stateDir, target);
+          yield* fs.symlink(target, stateDir);
+        }
+        const restore = blocker === "restore journal" || blocker === "linked state";
+        const marker = restore ? "environment-restore-journal.json" : "secret-store-layout.json";
+        yield* fs.writeFileString(path.join(stateDir, marker), "invalid image", { mode: 0o600 });
+        const before = yield* fs.readDirectory(stateDir);
+        commands.length = 0;
+        const restart = yield* service.restart.pipe(Effect.result);
+        expect.soft(restart._tag).toBe("Failure");
+        if (restart._tag === "Failure") {
+          if (restore) {
+            expect.soft(restart.failure.message).toContain(baseDir);
+            expect.soft(restart.failure.message).toContain("compatible maintenance build");
+            expect.soft(restart.failure.message).not.toContain("t3 backup recover");
+          } else {
+            expect.soft(restart.failure.message).toContain(`--base-dir ${baseDir}`);
+          }
+        }
+        expect(
+          commands.filter((command) =>
+            /^systemd-run |^systemctl --user (stop|restart)/.test(command),
+          ),
+        ).toEqual([]);
+        expect(yield* fs.readDirectory(stateDir)).toEqual(before);
+      }),
+  );
+
   it.effect.each(["install", "restart"] as const)(
     "releases the layout at stop and selection at preflight during %s",
     (operation) =>
@@ -1668,39 +1933,64 @@ process.disconnect();
       }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
   );
 
-  it.effect("reports the owning service and log when status is read through a database alias", () =>
-    Effect.gen(function* () {
-      const { baseDir, fs, service, makeService } = yield* makeHarness();
-      const path = yield* Path.Path;
-      const plan = yield* service.install();
-      const ownerDir = yield* fs.realPath(baseDir);
-      const stateDir = path.join(ownerDir, "userdata");
-      const database = path.join(stateDir, "statev2.sqlite");
-      const alias = yield* fs.makeTempDirectoryScoped({ prefix: "t3-status-alias-" });
-      yield* fs.makeDirectory(path.join(alias, "userdata"));
-      yield* fs.writeFileString(database, "live image");
-      yield* fs.symlink(database, path.join(alias, "userdata", "statev2.sqlite"));
-      yield* fs.writeFileString(
-        path.join(stateDir, ".service-update-pending"),
-        JSON.stringify({ launcherBaseDir: ownerDir, updateId: "pending" }),
-      );
+  it.effect.each(["online", "offline"] as const)(
+    "reports the owning service and log through a database alias (%s owner archive)",
+    (archive) =>
+      Effect.gen(function* () {
+        const { baseDir, fs, service, makeService } = yield* makeHarness();
+        const path = yield* Path.Path;
+        const plan = yield* service.install();
+        const ownerDir = yield* fs.realPath(baseDir);
+        const stateDir = path.join(ownerDir, "userdata");
+        const database = path.join(stateDir, "statev2.sqlite");
+        const alias = yield* fs.makeTempDirectoryScoped({ prefix: "t3-status-alias-" });
+        yield* fs.makeDirectory(path.join(alias, "userdata"));
+        yield* fs.writeFileString(database, "live image");
+        yield* fs.symlink(database, path.join(alias, "userdata", "statev2.sqlite"));
+        yield* fs.writeFileString(
+          path.join(stateDir, ".service-update-pending"),
+          JSON.stringify({ launcherBaseDir: ownerDir, updateId: "pending" }),
+        );
 
-      const aliasedService = yield* makeService(undefined, "1.2.3", alias);
-      const status = yield* aliasedService.status;
-      expect(status.pendingUpdateBaseDir).toBe(ownerDir);
-      expect(status.logPath).toBe(plan.logPath);
-      const lines = (yield* serviceMaintenanceLines(status, alias)).join("\n");
-      const ownerArgument = hostShellWord(yield* HostProcess.Platform, ownerDir);
-      expect(lines).toContain(`t3 service restart --base-dir ${ownerArgument}`);
-      expect(lines).not.toContain("__service-launcher");
+        const aliasedService = yield* makeService(undefined, "1.2.3", alias);
+        if (archive === "offline") {
+          yield* fs.symlink(
+            path.join(ownerDir, "offline-volume", "state.sqlite"),
+            path.join(stateDir, "state.sqlite"),
+          );
+          yield* Effect.promise(() =>
+            writeServiceState(path.join(ownerDir, "runtime", "service-state.json"), {
+              protocol: SERVICE_LAUNCHER_PROTOCOL,
+              activeVersion: "1.2.3",
+              update: {
+                id: "pending",
+                status: "pending",
+                fromVersion: "1.2.3",
+                targetVersion: "1.2.4",
+                dbPath: database,
+              },
+            }),
+          );
+        }
+        const status = yield* aliasedService.status;
+        expect(status.pendingUpdateBaseDir).toBe(ownerDir);
+        expect(status.logPath).toBe(plan.logPath);
+        if (archive === "offline") {
+          expect(status.maintenanceReason).toBe("database-target-unproved");
+          return;
+        }
+        const lines = (yield* serviceMaintenanceLines(status, alias)).join("\n");
+        const ownerArgument = hostShellWord(yield* HostProcess.Platform, ownerDir);
+        expect(lines).toContain(`t3 service restart --base-dir ${ownerArgument}`);
+        expect(lines).not.toContain("__service-launcher");
 
-      yield* service.uninstall;
-      const standalone = yield* aliasedService.status;
-      expect(yield* fs.exists(path.join(stateDir, ".service-update-pending"))).toBe(true);
-      expect((yield* serviceMaintenanceLines(standalone, alias)).join("\n")).toContain(
-        `t3 __service-launcher --base-dir ${ownerArgument}`,
-      );
-    }).pipe(Effect.provideService(HostProcess.IsExecutable, false)),
+        yield* service.uninstall;
+        const standalone = yield* aliasedService.status;
+        expect(yield* fs.exists(path.join(stateDir, ".service-update-pending"))).toBe(true);
+        expect((yield* serviceMaintenanceLines(standalone, alias)).join("\n")).toContain(
+          `t3 __service-launcher --base-dir ${ownerArgument}`,
+        );
+      }).pipe(Effect.provideService(HostProcess.IsExecutable, false)),
   );
 
   it.effect.each([false, true])(
@@ -1730,6 +2020,65 @@ process.disconnect();
       }),
   );
 
+  it.effect.each(["stopped", "parked"] as const)(
+    "names the missing selection file instead of treating its fence as orphaned (%s)",
+    (activity) =>
+      Effect.gen(function* () {
+        const { baseDir, fs, service } = yield* makeHarness();
+        const path = yield* Path.Path;
+        const owner = yield* fs.realPath(baseDir);
+        const stateDir = path.join(owner, "userdata");
+        const selectionPath = path.join(owner, "runtime", "service-state.json");
+        const fence = path.join(stateDir, ".service-update-pending");
+        yield* fs.makeDirectory(stateDir, { mode: 0o700 });
+        yield* Effect.promise(async () => {
+          const lease = acquireLayoutLock(stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          try {
+            await runSecretStoreTransition({ baseDir: owner, stateDir, command: "upgrade", lease });
+          } finally {
+            lease.release();
+          }
+          await writeServiceState(selectionPath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.2.3",
+            update: {
+              id: "pending",
+              status: "pending",
+              fromVersion: "1.2.3",
+              targetVersion: "1.2.4",
+              dbPath: path.join(stateDir, "statev2.sqlite"),
+            },
+          });
+        });
+        const contents = JSON.stringify({ launcherBaseDir: owner, updateId: "pending" });
+        yield* fs.writeFileString(fence, contents);
+        yield* fs.rename(selectionPath, `${selectionPath}.saved`);
+        if (activity === "parked") {
+          const lifetime = yield* Effect.acquireRelease(
+            Effect.sync(() => new NodeSqlite.DatabaseSync(serviceLauncherLockPath(owner))),
+            (db) => Effect.sync(() => db.close()),
+          );
+          lifetime.exec("BEGIN EXCLUSIVE;");
+          yield* fs.writeFileString(
+            path.join(owner, "runtime", ".service-maintenance-parked"),
+            "selection-unreadable\n",
+          );
+        }
+
+        const lines = (yield* serviceMaintenanceLines(yield* service.status, baseDir)).join("\n");
+
+        expect.soft(lines).toContain(`Recover the service selection at ${selectionPath}`);
+        expect.soft(lines).not.toContain("no update is recorded as pending for it");
+        expect.soft(lines).not.toContain("Removing it by hand");
+        expect.soft(yield* fs.readFileString(fence)).toBe(contents);
+        expect(yield* fs.exists(selectionPath)).toBe(false);
+      }).pipe(Effect.provideService(HostProcess.IsExecutable, false)),
+  );
+
   it.effect.each([
     ["restart", false],
     ["restart", true],
@@ -1754,7 +2103,8 @@ process.disconnect();
             ? yield* service.install().pipe(Effect.flip)
             : yield* service.restart.pipe(Effect.flip);
         expect(refused._tag).toBe("BootServiceAdmissionError");
-        expect(refused.message).toContain("update-fence-unreadable");
+        expect(refused.message).toContain("Could not read the service update fence");
+        expect(refused.message).not.toContain("update-fence-unreadable");
         expect(refused.message).toContain(fence);
       }),
   );

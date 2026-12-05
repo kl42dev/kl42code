@@ -1,4 +1,8 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Use the operating system CSPRNG for exclusive sealed-record scratch names.
+import * as NodeCrypto from "node:crypto";
+
 import * as Context from "effect/Context";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -14,6 +18,31 @@ import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { ensureProtectedDirectory, isProtectedDirectoryError } from "./protectedDirectory.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
+import { observeLocalKey } from "./LocalKeyStore.ts";
+import { classifySecretStoreLayout, V2_SECRETS_DIRNAME } from "./secretStoreLayout.ts";
+import {
+  openSecretStoreHome,
+  SecretStoreDiskError,
+  isSecretStoreDiskError,
+  type StoreDirectory,
+  type StoreFile,
+} from "./secretStoreFiles.ts";
+import {
+  authenticateRecord,
+  bufferRecordSource,
+  isRecordBasename,
+  sealRecord,
+  SecretStoreFormatError,
+  isSecretStoreFormatError,
+} from "./SecretStoreFormat.ts";
+import { withStoreWriter } from "./SecretStoreWriter.ts";
+import {
+  openCommittedStoreRecord,
+  openSealedStoreRecord,
+  sweepSealedRecordTemps,
+} from "./secretStoreRecords.ts";
+import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
+import { SecretStoreLockError } from "./SecretStoreLock.ts";
 
 const secretStoreErrorContext = {
   resource: Schema.String,
@@ -48,10 +77,13 @@ export class SecretStoreReadError extends Schema.TaggedError<SecretStoreReadErro
   "SecretStoreReadError",
   {
     ...secretStoreErrorContext,
+    reason: Schema.optional(Schema.String),
   },
 ) {
   override get message(): string {
-    return `Failed to read ${this.resource}.`;
+    return this.reason === undefined
+      ? `Failed to read ${this.resource}.`
+      : `Failed to read ${this.resource} (${this.reason}).`;
   }
 }
 
@@ -151,7 +183,17 @@ const isPlatformError = (value: unknown): value is PlatformError.PlatformError =
   Predicate.isTagged(value, "PlatformError");
 
 export const isSecretAlreadyExistsError = (error: SecretStoreError): boolean =>
-  "cause" in error && isPlatformError(error.cause) && error.cause.reason._tag === "AlreadyExists";
+  "cause" in error &&
+  ((isPlatformError(error.cause) && error.cause.reason._tag === "AlreadyExists") ||
+    (isSecretStoreDiskError(error.cause) && error.cause.reason === "already_exists"));
+
+const observedRecord = Symbol("observed-record");
+
+export type ObservedSecretRecord = {
+  readonly name: string;
+  readonly modifiedAtMs: number;
+  readonly [observedRecord]: string;
+};
 
 export class ServerSecretStore extends Context.Service<
   ServerSecretStore,
@@ -159,6 +201,14 @@ export class ServerSecretStore extends Context.Service<
     readonly directory?: string;
     /** The disk store can check presence without materializing a secret's bytes. */
     readonly has?: (name: string) => Effect.Effect<boolean, SecretStoreError>;
+    readonly listRecords?: () => Effect.Effect<
+      ReadonlyArray<ObservedSecretRecord>,
+      SecretStoreError
+    >;
+    readonly removeObserved?: (
+      record: ObservedSecretRecord,
+    ) => Effect.Effect<boolean, SecretStoreError>;
+    /** The caller owns the returned buffer and can clear it after use. */
     readonly get: (name: string) => Effect.Effect<Option.Option<Uint8Array>, SecretStoreError>;
     readonly set: (name: string, value: Uint8Array) => Effect.Effect<void, SecretStoreError>;
     readonly create: (name: string, value: Uint8Array) => Effect.Effect<void, SecretStoreError>;
@@ -169,6 +219,13 @@ export class ServerSecretStore extends Context.Service<
     readonly remove: (name: string) => Effect.Effect<void, SecretStoreError>;
   }
 >()("t3/auth/ServerSecretStore") {}
+
+function privateRecordIoError(cause: PlatformError.PlatformError): PlatformError.PlatformError {
+  const { _tag, module, method } = cause.reason;
+  return _tag === "BadArgument"
+    ? PlatformError.badArgument({ module, method })
+    : PlatformError.systemError({ _tag, module, method });
+}
 
 const ensureLegacySecretsDirectory = Effect.fn("ServerSecretStore.ensureLegacySecretsDirectory")(
   function* (directory: string) {
@@ -195,7 +252,7 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
   // Some names carry text from outside the server; one with a separator would leave the directory.
   const resolveSecretPath = (name: string): Effect.Effect<string, SecretStoreNameError> =>
     /[/\\\0]/.test(name)
-      ? Effect.fail(new SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
+      ? Effect.fail(new SecretStoreNameError({ resource: "a secret record" }))
       : Effect.succeed(path.join(directory, `${name}.bin`));
   const emptySecretRepair = yield* Semaphore.make(1);
   const isMissingOrNonEmpty = (secret: Option.Option<Uint8Array>) =>
@@ -211,8 +268,8 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
               ? Effect.succeedNone
               : Effect.fail(
                   new SecretStoreReadError({
-                    resource: `secret ${name}`,
-                    cause,
+                    resource: "a secret record",
+                    cause: privateRecordIoError(cause),
                   }),
                 ),
           ),
@@ -228,23 +285,28 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
       Effect.catch((cause) =>
         cause.reason._tag === "NotFound"
           ? Effect.succeed(false)
-          : Effect.fail(new SecretStoreReadError({ resource: `secret ${name}`, cause })),
+          : Effect.fail(
+              new SecretStoreReadError({
+                resource: "a secret record",
+                cause: privateRecordIoError(cause),
+              }),
+            ),
       ),
     );
   });
 
   const set: ServerSecretStore["Service"]["set"] = (name, value) =>
     resolveSecretPath(name).pipe(
-      Effect.flatMap((secretPath) => setAt(name, secretPath, value)),
+      Effect.flatMap((secretPath) => setAt(secretPath, value)),
       Effect.withSpan("ServerSecretStore.set"),
     );
 
-  const setAt = (name: string, secretPath: string, value: Uint8Array) =>
+  const setAt = (secretPath: string, value: Uint8Array) =>
     crypto.uuidV4().pipe(
       Effect.mapError(
         (cause) =>
           new SecretStoreTemporaryPathError({
-            resource: `secret ${name}`,
+            resource: "a secret record",
             cause,
           }),
       ),
@@ -262,8 +324,8 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
               Effect.flatMap(() =>
                 Effect.fail(
                   new SecretStorePersistError({
-                    resource: `secret ${name}`,
-                    cause,
+                    resource: "a secret record",
+                    cause: privateRecordIoError(cause),
                   }),
                 ),
               ),
@@ -276,14 +338,14 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
   // `link` publishes the fully written temp file under the final name, or fails with
   // AlreadyExists, so a concurrent reader never observes a partially written secret.
   const create: ServerSecretStore["Service"]["create"] = (name, value) =>
-    resolveSecretPath(name).pipe(Effect.flatMap((secretPath) => createAt(name, secretPath, value)));
+    resolveSecretPath(name).pipe(Effect.flatMap((secretPath) => createAt(secretPath, value)));
 
-  const createAt = (name: string, secretPath: string, value: Uint8Array) =>
+  const createAt = (secretPath: string, value: Uint8Array) =>
     crypto.uuidV4().pipe(
       Effect.mapError(
         (cause) =>
           new SecretStoreTemporaryPathError({
-            resource: `secret ${name}`,
+            resource: "a secret record",
             cause,
           }),
       ),
@@ -304,8 +366,8 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
           Effect.mapError(
             (cause) =>
               new SecretStorePersistError({
-                resource: `secret ${name}`,
-                cause,
+                resource: "a secret record",
+                cause: privateRecordIoError(cause),
               }),
           ),
         );
@@ -335,8 +397,8 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
               Effect.mapError(
                 (cause) =>
                   new SecretStoreRandomGenerationError({
-                    resource: `secret ${name}`,
-                    cause,
+                    resource: "a secret record",
+                    cause: privateRecordIoError(cause),
                   }),
               ),
               Effect.flatMap((generated) =>
@@ -351,7 +413,7 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
                               onNone: () =>
                                 Effect.fail(
                                   new SecretStoreConcurrentReadError({
-                                    resource: `secret ${name}`,
+                                    resource: "a secret record",
                                   }),
                                 ),
                             }),
@@ -376,8 +438,8 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
               ? Effect.void
               : Effect.fail(
                   new SecretStoreRemoveError({
-                    resource: `secret ${name}`,
-                    cause,
+                    resource: "a secret record",
+                    cause: privateRecordIoError(cause),
                   }),
                 ),
           ),
@@ -386,9 +448,61 @@ const makeLegacyDirectoryStore = Effect.fn("ServerSecretStore.makeLegacyDirector
       Effect.withSpan("ServerSecretStore.remove"),
     );
 
+  const inspectRecord = Effect.fn("ServerSecretStore.inspectLegacyRecord")(function* (
+    name: string,
+  ) {
+    const secretPath = yield* resolveSecretPath(name);
+    return yield* fileSystem.lstat(secretPath).pipe(
+      Effect.map((stat) => {
+        if (stat.type !== "File" || Option.isNone(stat.mtime) || Option.isNone(stat.ino))
+          return undefined;
+        return {
+          name,
+          modifiedAtMs: stat.mtime.value.getTime(),
+          [observedRecord]: [stat.dev, stat.ino.value, stat.size, stat.mtime.value.getTime()].join(
+            ":",
+          ),
+        };
+      }),
+      Effect.catch((cause) =>
+        cause.reason._tag === "NotFound"
+          ? Effect.undefined
+          : Effect.fail(
+              new SecretStoreReadError({ resource: "the secret store", cause: cause.reason._tag }),
+            ),
+      ),
+    );
+  });
+
+  const listRecords = Effect.fn("ServerSecretStore.listLegacyRecords")(function* () {
+    const names = yield* fileSystem
+      .readDirectory(directory)
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new SecretStoreReadError({ resource: "the secret store", cause: cause.reason._tag }),
+        ),
+      );
+    const records = yield* Effect.forEach(names.filter(isRecordBasename), (name) =>
+      inspectRecord(name.slice(0, -4)),
+    );
+    return records.filter((record) => record !== undefined);
+  });
+
+  const removeObserved = Effect.fn("ServerSecretStore.removeObservedLegacyRecord")(function* (
+    record: ObservedSecretRecord,
+  ) {
+    const current = yield* inspectRecord(record.name);
+    if (current?.[observedRecord] !== record[observedRecord]) return false;
+    yield* remove(record.name);
+    return true;
+  });
+
   return ServerSecretStore.of({
     directory,
     has,
+    listRecords,
+    removeObserved,
     get,
     set,
     create,
@@ -455,6 +569,403 @@ export const makeForArchiveStagingDirectory = Effect.fn(
   return yield* makeLegacyDirectoryStore(canonicalSecrets);
 });
 
+const NO_FAULT = () => {};
+const MAX_MEMORY_RECORD_BYTES = 0x7fffffff;
+
+function safeRecordFailure(cause: unknown) {
+  if (
+    isSecretStoreDiskError(cause) ||
+    isSecretStoreFormatError(cause) ||
+    cause instanceof SecretStoreLockError ||
+    isSkillTreeNativeError(cause)
+  ) {
+    return cause.reason;
+  }
+  return "disk_io";
+}
+
+function openCanonicalRecord(directory: StoreDirectory, basename: string) {
+  const stat = directory.statAt(basename);
+  if (stat === null) return undefined;
+  const names = directory.names();
+  const canonical = names.includes(basename)
+    ? basename
+    : names.find((name) => {
+        if (!isRecordBasename(name)) return false;
+        const candidate = directory.statAt(name);
+        return candidate?.dev === stat.dev && candidate.ino === stat.ino;
+      });
+  if (canonical === undefined) throw new SecretStoreDiskError({ reason: "identity_mismatch" });
+  return openSealedStoreRecord(directory, canonical, stat);
+}
+
+const makeV2Store = Effect.fn("ServerSecretStore.makeV2Store")(function* (
+  config: ServerConfig.ServerConfig["Service"],
+  layout: SecretStoreAdmission.SecretStoreLayoutLeaseWitness,
+  keyId: string,
+) {
+  const platform = yield* HostProcess.Platform;
+  const path = yield* Path.Path;
+  const resources = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => {
+        using scope = new DisposableStack();
+        const home = scope.use(openSecretStoreHome(config.baseDir, config.stateDir, platform));
+        const directory = scope.use(home.state.directory(V2_SECRETS_DIRNAME));
+        const observed = scope.use(observeLocalKey(home, keyId));
+        if (
+          directory === undefined ||
+          observed.key === undefined ||
+          observed.entry.identity !== "verified" ||
+          observed.temp !== undefined
+        ) {
+          throw new SecretStoreDiskError({ reason: "unsafe_image" });
+        }
+        return { directory, key: observed.key, scope: scope.move() };
+      },
+      catch: (cause) =>
+        new SecretStoreSecureError({
+          resource: "the sealed secret store",
+          cause: safeRecordFailure(cause),
+        }),
+    }),
+    ({ scope }) => Effect.sync(() => scope.dispose()),
+  );
+  const { directory, key } = resources;
+  const crypto = yield* SecureRandom.SecureRandom;
+  const check = () => {
+    layout.assertHeld(config.stateDir);
+    key.assertUnchanged();
+    directory.assertAttached();
+  };
+  const requireName = (name: string) =>
+    isRecordBasename(`${name}.bin`)
+      ? Effect.succeed(`${name}.bin`)
+      : Effect.fail(new SecretStoreNameError({ resource: "a secret record" }));
+  const readError = (cause: unknown) =>
+    new SecretStoreReadError({
+      resource: "a secret record",
+      reason: safeRecordFailure(cause),
+      cause: safeRecordFailure(cause),
+    });
+  const read = <A, E>(
+    basename: string,
+    inspect: (file: StoreFile, exactName: string) => Promise<A>,
+    absent: E,
+  ) =>
+    Effect.tryPromise({
+      try: async () => {
+        check();
+        for (;;) {
+          using file = openCommittedStoreRecord(directory, basename);
+          if (file === undefined) return absent;
+          try {
+            return await inspect(file, basename);
+          } catch (cause) {
+            if (!isSecretStoreFormatError(cause) || cause.reason !== "record_corrupt") throw cause;
+            // The authenticated basename is the fast spelling check, including on folding volumes.
+            const names = directory.names();
+            if (names.includes(basename)) throw cause;
+            const exact = names.find((name) => {
+              if (!isRecordBasename(name)) return false;
+              const entry = directory.native.statAt(directory.fd, name);
+              return entry?.dev === file.stat.dev && entry.ino === file.stat.ino;
+            });
+            if (exact !== undefined) return await inspect(file, exact);
+            const current = directory.native.statAt(directory.fd, basename);
+            if (current?.dev === file.stat.dev && current.ino === file.stat.ino) throw cause;
+          }
+        }
+      },
+      catch: readError,
+    }).pipe(Effect.uninterruptible);
+
+  const getRecord = (basename: string) =>
+    read(
+      basename,
+      async (file, exactName) => {
+        const expectedSize = file.stat.size - 57n;
+        if (expectedSize < 0n) throw new SecretStoreFormatError({ reason: "record_corrupt" });
+        if (expectedSize > BigInt(MAX_MEMORY_RECORD_BYTES)) {
+          throw new SecretStoreFormatError({ reason: "record_too_large" });
+        }
+        const clear = Buffer.alloc(Number(expectedSize));
+        try {
+          let offset = 0;
+          await authenticateRecord(key, exactName, file.source(), async (chunk) => {
+            chunk.copy(clear, offset);
+            offset += chunk.length;
+          });
+          file.assertDataUnchanged();
+          return Option.some<Uint8Array>(clear);
+        } catch (error) {
+          clear.fill(0);
+          throw error;
+        }
+      },
+      Option.none<Uint8Array>(),
+    );
+
+  const get = Effect.fn("ServerSecretStore.get")(function* (name: string) {
+    const basename = yield* requireName(name);
+    return yield* getRecord(basename);
+  });
+
+  const has = Effect.fn("ServerSecretStore.has")(function* (name: string) {
+    const basename = yield* requireName(name);
+    return yield* read(
+      basename,
+      async (file, exactName) => {
+        const { clearSize } = await authenticateRecord(key, exactName, file.source());
+        file.assertDataUnchanged();
+        return clearSize > 0;
+      },
+      false,
+    );
+  });
+
+  async function publishRecord(
+    basename: string,
+    value: Uint8Array,
+    replace?: NonNullable<ReturnType<typeof openCanonicalRecord>>,
+  ) {
+    using scratch = directory.createFile(`.record.${NodeCrypto.randomUUID()}.tmp`);
+    let staged = true;
+    try {
+      await sealRecord(key, basename, bufferRecordSource(value), (chunk) => scratch.write(chunk));
+      scratch.sync("record", NO_FAULT);
+      check();
+      replace?.assertUnchanged();
+      scratch.assertAttached();
+      try {
+        directory.native.rename(
+          directory.fd,
+          scratch.name,
+          directory.fd,
+          basename,
+          replace === undefined ? "exclusive" : "plain",
+        );
+      } catch (cause) {
+        if (isSkillTreeNativeError(cause) && cause.reason === "exists") {
+          throw new SecretStoreDiskError({ reason: "already_exists" });
+        }
+        throw cause;
+      }
+      staged = false;
+      directory.sync("record-parent", NO_FAULT);
+    } finally {
+      if (staged) {
+        scratch.assertAttached();
+        directory.native.unlink(directory.fd, scratch.name, "file");
+        directory.sync("record-parent", NO_FAULT);
+      }
+    }
+  }
+
+  const write = Effect.fn("ServerSecretStore.writeSealedRecord")(function* (
+    name: string,
+    value: Uint8Array,
+    mode: "set" | "create",
+  ) {
+    const basename = yield* requireName(name);
+    yield* withStoreWriter(layout, (writer) =>
+      Effect.tryPromise({
+        try: async () => {
+          writer.assertHeld(layout.stateDir);
+          check();
+          sweepSealedRecordTemps(directory, key.id);
+          using old = openCanonicalRecord(directory, basename);
+          if (mode === "create" && old !== undefined)
+            throw new SecretStoreDiskError({ reason: "already_exists" });
+          if (old !== undefined) await authenticateRecord(key, old.name, old.source());
+          await publishRecord(old?.name ?? basename, value, old);
+        },
+        catch: (cause) =>
+          new SecretStorePersistError({
+            resource: "a secret record",
+            cause:
+              isSecretStoreDiskError(cause) && cause.reason === "already_exists"
+                ? cause
+                : safeRecordFailure(cause),
+          }),
+      }).pipe(Effect.uninterruptible),
+    ).pipe(
+      Effect.catchTags({
+        SecretStoreLockError: (cause) =>
+          new SecretStorePersistError({ resource: "a secret record", cause: cause.reason }),
+      }),
+    );
+  });
+
+  const getOrCreateRandom = Effect.fn("ServerSecretStore.getOrCreateRandom")(function* (
+    name: string,
+    bytes: number,
+  ) {
+    const basename = yield* requireName(name);
+    const existing = yield* get(name);
+    if (Option.isSome(existing) && existing.value.byteLength !== 0) return existing.value;
+    return yield* withStoreWriter(layout, (writer) =>
+      Effect.gen(function* () {
+        yield* Effect.try({
+          try: () => {
+            writer.assertHeld(layout.stateDir);
+            check();
+            sweepSealedRecordTemps(directory, key.id);
+          },
+          catch: (cause) =>
+            new SecretStorePersistError({
+              resource: "a secret record",
+              cause: safeRecordFailure(cause),
+            }),
+        });
+        const before = yield* getRecord(basename);
+        if (Option.isSome(before) && before.value.byteLength !== 0) return before.value;
+        const random = yield* crypto.randomBytes(bytes).pipe(
+          Effect.mapError(
+            () =>
+              new SecretStoreRandomGenerationError({
+                resource: "a secret record",
+                cause: "random_unavailable",
+              }),
+          ),
+        );
+        try {
+          yield* Effect.tryPromise({
+            try: async () => {
+              writer.assertHeld(layout.stateDir);
+              check();
+              using old = openCanonicalRecord(directory, basename);
+              if (old !== undefined) {
+                const authenticated = await authenticateRecord(key, old.name, old.source());
+                if (authenticated.clearSize !== 0)
+                  throw new SecretStoreDiskError({ reason: "identity_mismatch" });
+              }
+              await publishRecord(old?.name ?? basename, random, old);
+            },
+            catch: (cause) =>
+              new SecretStorePersistError({
+                resource: "a secret record",
+                cause: safeRecordFailure(cause),
+              }),
+          }).pipe(Effect.uninterruptible);
+          return Uint8Array.from(random);
+        } finally {
+          random.fill(0);
+        }
+      }),
+    ).pipe(
+      Effect.catchTags({
+        SecretStoreLockError: (cause) =>
+          new SecretStorePersistError({ resource: "a secret record", cause: cause.reason }),
+      }),
+    );
+  });
+
+  const witnessOf = (file: StoreFile) =>
+    [
+      file.identity.device,
+      file.identity.inode,
+      file.stat.ctimeNs,
+      file.stat.mtimeNs,
+      file.stat.size,
+    ].join(":");
+
+  const listRecords = Effect.fn("ServerSecretStore.listSealedRecords")(function* () {
+    return yield* Effect.try({
+      try: () => {
+        check();
+        return directory
+          .names()
+          .filter(isRecordBasename)
+          .flatMap((basename) => {
+            using file = openCommittedStoreRecord(directory, basename);
+            if (file === undefined) return [];
+            return [
+              {
+                name: basename.slice(0, -4),
+                modifiedAtMs: Number(file.stat.mtimeNs / 1_000_000n),
+                [observedRecord]: witnessOf(file),
+              },
+            ];
+          });
+      },
+      catch: readError,
+    });
+  });
+
+  const remove = Effect.fn("ServerSecretStore.removeSealedRecord")(function* (
+    name: string,
+    observed?: ObservedSecretRecord,
+  ) {
+    const basename = yield* requireName(name);
+    return yield* withStoreWriter(layout, (writer) =>
+      Effect.tryPromise({
+        try: async () => {
+          writer.assertHeld(layout.stateDir);
+          check();
+          sweepSealedRecordTemps(directory, key.id);
+          using file = openCanonicalRecord(directory, basename);
+          if (
+            file === undefined ||
+            (observed !== undefined && witnessOf(file) !== observed[observedRecord])
+          )
+            return false;
+          await authenticateRecord(key, file.name, file.source());
+          file.assertUnchanged();
+          directory.native.unlink(directory.fd, file.name, "file");
+          directory.sync("record-parent", NO_FAULT);
+          return true;
+        },
+        catch: (cause) =>
+          new SecretStoreRemoveError({
+            resource: "a secret record",
+            cause: safeRecordFailure(cause),
+          }),
+      }).pipe(Effect.uninterruptible),
+    ).pipe(
+      Effect.catchTags({
+        SecretStoreLockError: (cause) =>
+          new SecretStoreRemoveError({ resource: "a secret record", cause: cause.reason }),
+      }),
+    );
+  });
+
+  return ServerSecretStore.of({
+    directory: path.join(layout.stateDir, V2_SECRETS_DIRNAME),
+    get,
+    has,
+    listRecords,
+    getOrCreateRandom,
+    set: Effect.fn("ServerSecretStore.set")((name: string, value: Uint8Array) =>
+      write(name, value, "set"),
+    ),
+    create: Effect.fn("ServerSecretStore.create")((name: string, value: Uint8Array) =>
+      write(name, value, "create"),
+    ),
+    remove: Effect.fn("ServerSecretStore.remove")((name: string) => Effect.asVoid(remove(name))),
+    removeObserved: Effect.fn("ServerSecretStore.removeObserved")((record: ObservedSecretRecord) =>
+      remove(record.name, record),
+    ),
+  });
+});
+
+const makeAdmittedStore = Effect.fn("ServerSecretStore.makeAdmittedStore")(function* (
+  config: ServerConfig.ServerConfig["Service"],
+  layout: SecretStoreAdmission.SecretStoreLayoutLeaseWitness,
+) {
+  const classification = classifySecretStoreLayout(config.stateDir, config.baseDir);
+  if (classification.status === "legacy") return yield* makeLegacyDirectoryStore(config.secretsDir);
+  if (classification.status === "v2" && classification.keyId !== undefined) {
+    return yield* makeV2Store(config, layout, classification.keyId);
+  }
+  return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
+    reason:
+      SecretStoreAdmission.layoutAdmissionRefusal(classification, "stable") ?? "layout_recovery",
+    baseDir: config.baseDir,
+    stateDir: config.stateDir,
+  });
+});
+
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const inherited = yield* Effect.serviceOption(SecretStoreAdmission.SecretStoreLayoutLease);
@@ -463,7 +974,7 @@ export const make = Effect.gen(function* () {
       baseDir: config.baseDir,
       stateDir: config.stateDir,
     });
-    return yield* makeLegacyDirectoryStore(config.secretsDir);
+    return yield* makeAdmittedStore(config, inherited.value);
   }
 
   const stateStatus = SecretStoreAdmission.probeStateDirectoryStatus(config.stateDir);
@@ -501,24 +1012,16 @@ export const make = Effect.gen(function* () {
         yield* ensureLegacySecretsDirectory(config.secretsDir);
       }),
     );
-    yield* SecretStoreAdmission.acquireLayoutAdmission({
-      baseDir: config.baseDir,
-      stateDir: config.stateDir,
-      mode: "shared",
-      busyTimeoutMs: 250,
-      createIfMissing: false,
-    });
-    return yield* makeLegacyDirectoryStore(config.secretsDir);
   }
 
-  yield* SecretStoreAdmission.acquireLayoutAdmission({
+  const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
     baseDir: config.baseDir,
     stateDir: config.stateDir,
     mode: "shared",
     busyTimeoutMs: 250,
     createIfMissing: true,
   });
-  return yield* makeLegacyDirectoryStore(config.secretsDir);
+  return yield* makeAdmittedStore(config, lease);
 });
 
 export const layer = Layer.effect(ServerSecretStore, make);

@@ -42,6 +42,7 @@ import * as Ref from "effect/Ref";
 import * as Runtime from "effect/Runtime";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 import { Command, GlobalFlag } from "effect/cli";
 
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
@@ -1201,6 +1202,71 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
           }
           assert.isTrue(yield* fs.exists(files.request));
         }),
+    );
+
+    it.effect.each([
+      "closed",
+      "backpressure",
+      "throws",
+      "callback error",
+      "disconnect",
+      "no callback",
+    ] as const)("preserves exit 79 when the maintenance IPC channel is %s", (scenario) =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-maintenance-ipc-", {
+          createStateDir: true,
+        });
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.writeFileString(`${fixture.stateDir}/environment-restore-journal.json`, "{}");
+        const sent = Promise.withResolvers<void>();
+        const onDisconnect = new Set<(...args: ReadonlyArray<unknown>) => void>();
+        const error = yield* Command.runWith(CliServer.serveCommand, {
+          version: "0.0.0-test",
+        })(["--base-dir", fixture.baseDir, "--port", "3773", "--host", "127.0.0.1"]).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              fixture.hostLayer,
+              fakeProcessRunnerLayer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.succeed(GlobalFlag.LogLevel, Option.none()),
+            ),
+          ),
+          Effect.provideService(ServiceLauncherClient.ServiceLauncherHostProcess, {
+            connected: scenario !== "closed",
+            send: (message, callback) => {
+              assert.deepEqual(message, {
+                type: "secret-store-maintenance",
+                reason: "restore_journal",
+              });
+              sent.resolve();
+              if (scenario === "throws") throw new Error("fixture channel closed");
+              if (scenario === "callback error") callback?.(new Error("fixture callback failure"));
+              return scenario !== "backpressure";
+            },
+            on: (event, listener) => {
+              if (event === "disconnect") onDisconnect.add(listener);
+            },
+            off: (event, listener) => {
+              if (event === "disconnect") onDisconnect.delete(listener);
+            },
+          }),
+          Effect.flip,
+          Effect.forkScoped,
+        );
+        if (scenario !== "closed") yield* Effect.promise(() => sent.promise);
+        if (scenario === "disconnect") for (const listener of onDisconnect) listener();
+        yield* TestClock.adjust(scenario === "no callback" ? "1 second" : "0 millis");
+        assert.isDefined(
+          error.pollUnsafe(),
+          "the command is still waiting on its maintenance message",
+        );
+        const refusal = yield* Fiber.join(error);
+        assert.equal(refusal._tag, "ServerSecretStoreMaintenanceError");
+        if (refusal._tag === "ServerSecretStoreMaintenanceError") {
+          assert.equal(refusal[Runtime.errorExitCode], SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE);
+        }
+        assert.equal(onDisconnect.size, 0);
+      }),
     );
 
     it.effect(

@@ -19,19 +19,35 @@ import * as Schema from "effect/Schema";
 import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
 
 import { hostShellWord } from "../cli/invocation.ts";
+import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
+import { defaultNewServiceEnv } from "./serviceEnv.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { acquireLiveServiceLayout, serviceLayoutMessage } from "./serviceLayoutAdmission.ts";
+import {
+  acquireLiveServiceLayout,
+  blockedStoreUpdateMessage,
+  hasServiceRestoreJournal,
+  orphanServiceUpdateMessage,
+  readServiceLayout,
+  serviceHomePathBlocker,
+  serviceLayoutMessage,
+} from "./serviceLayoutAdmission.ts";
 import {
   inspectPinnedServiceExecutable,
   inspectServiceExecutable,
   serviceExecutableMatches,
 } from "./serviceArtifactProbe.ts";
-import { probeServiceLauncherCapabilities, runStagedServicePreflight } from "./servicePreflight.ts";
+import {
+  probeServiceLauncherCapabilities,
+  runStagedServicePreflight,
+  servicePreflightLayoutBlocker,
+} from "./servicePreflight.ts";
 import { replaceFileDurably } from "./serviceFiles.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 import {
+  expectedServiceUpdateFencePath,
   readServiceUpdateFence,
   serviceDatabaseDirectories,
+  serviceUpdateFencePath,
   ServiceUpdateFenceReadError,
 } from "./serviceUpdateFence.ts";
 import { inspectServiceDatabase, sameServiceDatabase } from "./serviceUpdateDatabase.ts";
@@ -61,6 +77,7 @@ import {
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
+  SERVICE_ENV_FILE,
   SERVICE_UNIT_ENV,
   compareExactServiceVersions,
   decodeServiceUnit,
@@ -873,6 +890,7 @@ export interface BootServiceStatus {
   readonly problems?: ReadonlyArray<BootServiceProblem>;
   readonly maintenanceReason?: string;
   readonly maintenancePath?: string;
+  readonly maintenanceMessage?: string;
   readonly maintenanceManaged?: boolean;
   readonly pendingUpdateBaseDir?: string;
   readonly restorePending?: true;
@@ -1158,16 +1176,36 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         isBootServiceAdmissionError(cause) ? cause : new BootServiceInstallError({ cause }),
     });
   const stateDir = path.join(input.baseDir, "userdata");
+  const baseDirArgument = hostShellWord(platform, input.baseDir);
   const databasePath = path.join(stateDir, "statev2.sqlite");
   const admissionFailure = (reason: string) => new BootServiceAdmissionError({ reason });
   const withLayout = <A, E, R>(
     work: (assertHeld: () => void) => Effect.Effect<A, E, R>,
     launcherBaseDir?: string,
+    allowOwnedStart = false,
+    sealedKeyId?: string,
+    createIfMissing = true,
   ) =>
     Effect.acquireUseRelease(
-      Effect.sync(() => acquireLiveServiceLayout(stateDir, databasePath, launcherBaseDir)),
+      Effect.sync(() =>
+        acquireLiveServiceLayout(
+          stateDir,
+          databasePath,
+          launcherBaseDir,
+          allowOwnedStart || sealedKeyId !== undefined
+            ? (directory) =>
+                servicePreflightLayoutBlocker(
+                  directory,
+                  allowOwnedStart,
+                  directory === stateDir ? input.baseDir : undefined,
+                  sealedKeyId,
+                )
+            : "legacy",
+          createIfMissing,
+        ),
+      ),
       (admission): Effect.Effect<A, E | BootServiceAdmissionError, R> =>
-        admission.ok
+        admission.ok && (sealedKeyId === undefined || admission.version === 2)
           ? work(() => {
               try {
                 admission.assertHeld();
@@ -1175,17 +1213,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                 throw admissionFailure(
                   cause instanceof ServiceUpdateFenceReadError
                     ? cause.message
-                    : serviceLayoutMessage("layout-changed"),
+                    : serviceLayoutMessage("layout-changed", baseDirArgument),
                 );
               }
             })
           : admissionFailure(
               serviceLayoutMessage(
-                admission.reason,
-                "path" in admission ? admission.path : undefined,
+                admission.ok ? "layout-changed" : admission.reason,
                 "launcherBaseDir" in admission
                   ? hostShellWord(platform, admission.launcherBaseDir)
-                  : undefined,
+                  : baseDirArgument,
+                "path" in admission ? admission.path : undefined,
               ),
             ),
       (admission) =>
@@ -1194,9 +1232,29 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         }),
     );
   const checkLayout = withLayout(() => Effect.void);
+  const stagedPreflight = (
+    runtime: ReturnType<typeof pinnedRuntimePaths>,
+    version: string,
+    allowOwnedCleanup = false,
+    sealedKeyId?: string,
+  ) =>
+    runStagedServicePreflight({
+      runner,
+      runtime,
+      targetVersion: version,
+      allowOwnedCleanup,
+      ...(sealedKeyId === undefined ? {} : { sealedKeyId }),
+      databasePath,
+      stateDir,
+      baseDir: input.baseDir,
+      launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+      legacyLauncherProtocol: 3,
+    });
   const targetPreflight = Effect.fn("cloud.boot_service.target_preflight")(function* (
     runtime: ReturnType<typeof pinnedRuntimePaths>,
     version: string,
+    allowOwnedCleanup = false,
+    sealedKeyId?: string,
   ) {
     const inspectDatabase = Effect.gen(function* () {
       if (!(yield* fs.exists(stateDir))) return undefined;
@@ -1215,15 +1273,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       try: () => inspectPinnedServiceExecutable(runtime),
       catch: () => admissionFailure("The staged runtime could not be verified."),
     });
-    yield* runStagedServicePreflight({
-      runner,
-      runtime,
-      targetVersion: version,
-      databasePath,
-      stateDir,
-      launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
-      legacyLauncherProtocol: 3,
-    }).pipe(
+    yield* stagedPreflight(runtime, version, allowOwnedCleanup, sealedKeyId).pipe(
       Effect.mapError((error) =>
         admissionFailure(
           error._tag === "PinnedRuntimePreflightBlockedError"
@@ -1487,22 +1537,43 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       }
     });
     yield* refuseOtherBaseDir;
-    yield* checkLayout;
-    yield* fs
-      .makeDirectory(input.logsDir, { recursive: true })
-      .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
-
-    if (manager.kind === "systemd") {
-      yield* requireSystemdPrerequisites.pipe(Effect.tapError(logFailure));
-      // Without a session the manager was unreachable at construction, and the one lingering
-      // started may use another config root than this shell's XDG_CONFIG_HOME.
-      if (systemdUnitDir === undefined) {
-        systemdUnitDir = yield* readSystemdUnitDirectory(runner);
-        ({ manager: detectedManager, unitPath, plan } = resolveTarget(systemdUnitDir));
-        manager = yield* requireManager;
-        yield* refuseOtherBaseDir;
+    const sealed = readServiceLayout(stateDir) === "unproved";
+    let sealedKeyId: string | undefined;
+    if (sealed) {
+      const blocker =
+        serviceHomePathBlocker(input.baseDir, stateDir) ??
+        servicePreflightLayoutBlocker(stateDir, false, input.baseDir);
+      if (blocker !== undefined) {
+        return yield* admissionFailure(serviceLayoutMessage(blocker, baseDirArgument));
       }
+      sealedKeyId = classifySecretStoreLayout(stateDir, input.baseDir).keyId;
+      if (sealedKeyId === undefined)
+        return yield* admissionFailure(serviceLayoutMessage("layout-changed", baseDirArgument));
+      yield* withLayout(() => Effect.void, undefined, false, sealedKeyId, false);
+    } else {
+      yield* checkLayout;
     }
+    const checkInstallLayout = sealed
+      ? withLayout(() => Effect.void, undefined, false, sealedKeyId)
+      : checkLayout;
+    const prepareManager = Effect.gen(function* () {
+      yield* fs
+        .makeDirectory(input.logsDir, { recursive: true })
+        .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+
+      if (manager.kind === "systemd") {
+        yield* requireSystemdPrerequisites.pipe(Effect.tapError(logFailure));
+        // Without a session the manager was unreachable at construction, and the one lingering
+        // started may use another config root than this shell's XDG_CONFIG_HOME.
+        if (systemdUnitDir === undefined) {
+          systemdUnitDir = yield* readSystemdUnitDirectory(runner);
+          ({ manager: detectedManager, unitPath, plan } = resolveTarget(systemdUnitDir));
+          manager = yield* requireManager;
+          yield* refuseOtherBaseDir;
+        }
+      }
+    });
+    if (!sealed) yield* prepareManager;
 
     yield* ensurePinnedRuntimeInstalled({
       baseDir: input.baseDir,
@@ -1514,8 +1585,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       platform,
       arch,
       releaseBaseUrl,
-      validate: (runtime) =>
-        runner
+      validate: (runtime) => {
+        const checkVersion = runner
           .run({
             command: pinnedRuntimeCommand(runtime).command,
             args: [...pinnedRuntimeCommand(runtime).args, "--version"],
@@ -1542,7 +1613,14 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                     }),
                   );
             }),
-          ),
+          );
+        return sealed
+          ? Effect.andThen(
+              checkVersion,
+              stagedPreflight(runtime, input.cliVersion, false, sealedKeyId).pipe(Effect.asVoid),
+            )
+          : checkVersion;
+      },
     }).pipe(
       Effect.mapError((error) =>
         error._tag === "PinnedRuntimeInstallError"
@@ -1556,10 +1634,13 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               stderrLength: error.stderrLength,
               cause: error,
             })
-          : new BootServiceInstallError({ cause: error }),
+          : error._tag === "PinnedRuntimePreflightBlockedError"
+            ? admissionFailure(error.reason)
+            : new BootServiceInstallError({ cause: error }),
       ),
     );
-    yield* targetPreflight(runtimePaths, input.cliVersion).pipe(Effect.asVoid);
+    yield* targetPreflight(runtimePaths, input.cliVersion, false, sealedKeyId).pipe(Effect.asVoid);
+    if (sealed) yield* withLayout(() => prepareManager, undefined, false, sealedKeyId);
     const installed = yield* fs
       .exists(unitPath)
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
@@ -1569,7 +1650,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       // Stopping the unit from inside it kills this process before the start.
       // A transient unit runs the same install from outside, stop first, so it
       // still serialises with a remote update the launcher may be starting.
-      yield* checkLayout;
+      yield* checkInstallLayout;
       yield* runStep("handing the install to a transient unit", "systemd-run", [
         "--user",
         "--collect",
@@ -1599,7 +1680,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         : undefined;
     const stopped = installed && start && handoff === undefined;
     if (stopped) {
-      yield* checkLayout;
+      yield* checkInstallLayout;
       yield* stopForRestart(manager.stop);
     }
 
@@ -1609,101 +1690,123 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         Effect.asSome,
         Effect.catchReason("PlatformError", "NotFound", () => Effect.succeedNone),
       );
-      const verifyTarget = yield* targetPreflight(runtimePaths, input.cliVersion);
+      const verifyTarget = yield* targetPreflight(
+        runtimePaths,
+        input.cliVersion,
+        false,
+        sealedKeyId,
+      );
       // State first, then unit. The launcher acquires only one at a time, and a
       // failure to lock the unit must never prevent its durable update commit.
       return yield* withSelectionLock(
         statePath,
         withSelectionLock(
           unitPath,
-          withLayout((assertHeld) =>
-            Effect.gen(function* () {
-              const currentlyInstalled = yield* fs.exists(unitPath);
-              const previousStateText = yield* readSelectionText();
-              const previousUnit = currentlyInstalled ? yield* readUnit() : undefined;
-              if (
-                Option.getOrUndefined(previousStateText) !== Option.getOrUndefined(expectedState) ||
-                previousUnit !== Option.getOrUndefined(expectedUnit)
-              ) {
-                return yield* admissionFailure(
-                  "The service selection or definition changed during preflight. Retry the install.",
-                );
-              }
-              if (Option.isSome(previousStateText)) {
-                const installedVersion = serviceStateActiveVersion(previousStateText.value);
-                if (serviceStateHasPendingUpdate(previousStateText.value)) {
-                  const windows = platform === "win32";
-                  const quote = (word: string) =>
-                    `'${word.replaceAll("'", windows ? "''" : "'\\''")}'`;
-                  const launcher = (version: string) =>
-                    quote(pinnedRuntimePaths(path, input.baseDir, version, platform).entryPath);
-                  return yield* new BootServiceUpdatePendingError(
-                    !currentlyInstalled && installedVersion !== undefined
-                      ? {
-                          // PowerShell has no inline variable assignment; the launcher takes a flag.
-                          recoveryCommand: windows
-                            ? `& ${launcher(installedVersion)} __service-launcher --base-dir ${quote(input.baseDir)}`
-                            : `T3CODE_HOME=${quote(input.baseDir)} ${launcher(installedVersion)} __service-launcher`,
-                        }
-                      : {},
+          withLayout(
+            (assertHeld) =>
+              Effect.gen(function* () {
+                const currentlyInstalled = yield* fs.exists(unitPath);
+                const previousStateText = yield* readSelectionText();
+                const previousUnit = currentlyInstalled ? yield* readUnit() : undefined;
+                if (
+                  Option.getOrUndefined(previousStateText) !==
+                    Option.getOrUndefined(expectedState) ||
+                  previousUnit !== Option.getOrUndefined(expectedUnit)
+                ) {
+                  return yield* admissionFailure(
+                    "The service selection or definition changed during preflight. Retry the install.",
                   );
                 }
-                // Read the final version after stopping the launcher; a remote update may finish after the status check.
+                if (Option.isSome(previousStateText)) {
+                  const installedVersion = serviceStateActiveVersion(previousStateText.value);
+                  if (serviceStateHasPendingUpdate(previousStateText.value)) {
+                    const windows = platform === "win32";
+                    const quote = (word: string) =>
+                      `'${word.replaceAll("'", windows ? "''" : "'\\''")}'`;
+                    const launcher = (version: string) =>
+                      quote(pinnedRuntimePaths(path, input.baseDir, version, platform).entryPath);
+                    return yield* new BootServiceUpdatePendingError(
+                      !currentlyInstalled && installedVersion !== undefined
+                        ? {
+                            // PowerShell has no inline variable assignment; the launcher takes a flag.
+                            recoveryCommand: windows
+                              ? `& ${launcher(installedVersion)} __service-launcher --base-dir ${quote(input.baseDir)}`
+                              : `T3CODE_HOME=${quote(input.baseDir)} ${launcher(installedVersion)} __service-launcher`,
+                          }
+                        : {},
+                    );
+                  }
+                  // Read the final version after stopping the launcher; a remote update may finish after the status check.
+                  if (
+                    installedVersion !== undefined &&
+                    options?.allowDowngrade !== true &&
+                    compareExactServiceVersions(input.cliVersion, installedVersion) < 0
+                  ) {
+                    return yield* new BootServiceDowngradeRefusedError({
+                      installedVersion,
+                      targetVersion: input.cliVersion,
+                    });
+                  }
+                }
+                if (currentlyInstalled) {
+                  const other = otherBaseDirOf(previousUnit ?? "");
+                  if (other !== undefined)
+                    return yield* new BootServiceOtherBaseDirError({
+                      installedBaseDir: other,
+                      baseDir: input.baseDir,
+                    });
+                }
+                yield* verifyTarget;
+                if (sealed && !currentlyInstalled) {
+                  const envPath = path.join(input.baseDir, SERVICE_ENV_FILE);
+                  const contents = yield* fs
+                    .readFileString(envPath)
+                    .pipe(
+                      Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")),
+                    );
+                  const next = defaultNewServiceEnv(contents);
+                  if (next !== contents) {
+                    yield* publishFile(() => replaceFileDurably(envPath, next, assertHeld));
+                  }
+                }
+                yield* fs
+                  .makeDirectory(path.dirname(unitPath), { recursive: true })
+                  .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+                // Files can match the new version even when activation fails; keep that install retryable.
+                yield* fs.writeFileString(restartPendingPath, `${input.cliVersion}\n`, {
+                  mode: 0o600,
+                });
+                const plan = planForUnit(previousUnit ?? "");
+                yield* publishFile(() =>
+                  writeServiceState(
+                    statePath,
+                    {
+                      protocol: SERVICE_LAUNCHER_PROTOCOL,
+                      activeVersion: input.cliVersion,
+                      ...retainedPreviousVersion(previousStateText, input.cliVersion),
+                    },
+                    assertHeld,
+                  ),
+                );
                 if (
-                  installedVersion !== undefined &&
-                  options?.allowDowngrade !== true &&
-                  compareExactServiceVersions(input.cliVersion, installedVersion) < 0
+                  (!start || handoff !== undefined) &&
+                  (currentlyInstalled || Option.isSome(previousStateText))
                 ) {
-                  return yield* new BootServiceDowngradeRefusedError({
-                    installedVersion,
-                    targetVersion: input.cliVersion,
-                  });
+                  const written = yield* fs.readFileString(statePath);
+                  if (serviceStateActiveVersion(written) !== input.cliVersion) {
+                    return yield* new BootServiceUpdatePendingError();
+                  }
                 }
-              }
-              if (currentlyInstalled) {
-                const other = otherBaseDirOf(previousUnit ?? "");
-                if (other !== undefined)
-                  return yield* new BootServiceOtherBaseDirError({
-                    installedBaseDir: other,
-                    baseDir: input.baseDir,
-                  });
-              }
-              yield* verifyTarget;
-              yield* fs
-                .makeDirectory(path.dirname(unitPath), { recursive: true })
-                .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
-              // Files can match the new version even when activation fails; keep that install retryable.
-              yield* fs.writeFileString(restartPendingPath, `${input.cliVersion}\n`, {
-                mode: 0o600,
-              });
-              const plan = planForUnit(previousUnit ?? "");
-              yield* publishFile(() =>
-                writeServiceState(
-                  statePath,
-                  {
-                    protocol: SERVICE_LAUNCHER_PROTOCOL,
-                    activeVersion: input.cliVersion,
-                    ...retainedPreviousVersion(previousStateText, input.cliVersion),
-                  },
-                  assertHeld,
-                ),
-              );
-              if (
-                (!start || handoff !== undefined) &&
-                (currentlyInstalled || Option.isSome(previousStateText))
-              ) {
-                const written = yield* fs.readFileString(statePath);
-                if (serviceStateActiveVersion(written) !== input.cliVersion) {
-                  return yield* new BootServiceUpdatePendingError();
-                }
-              }
-              const unit = manager.render(plan);
-              yield* wsLauncher.install((filePath, contents) =>
-                publishFile(() => replaceFileDurably(filePath, contents, assertHeld)),
-              );
-              yield* publishFile(() => writeServiceUnit(unitPath, unit, assertHeld));
-              return { plan, unit };
-            }),
+                const unit = manager.render(plan);
+                yield* wsLauncher.install((filePath, contents) =>
+                  publishFile(() => replaceFileDurably(filePath, contents, assertHeld)),
+                );
+                yield* publishFile(() => writeServiceUnit(unitPath, unit, assertHeld));
+                return { plan, unit };
+              }),
+            undefined,
+            false,
+            sealedKeyId,
           ),
         ),
       );
@@ -1718,10 +1821,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             );
           }
           if (handoff !== undefined) {
-            yield* checkLayout;
+            yield* checkInstallLayout;
             yield* handOffRestart(handoff);
           } else if (start) {
-            yield* checkLayout;
+            yield* checkInstallLayout;
             yield* runSteps(manager.activate);
             yield* withSelectionLock(
               statePath,
@@ -1743,7 +1846,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         if (!stopped) return Effect.fail(cause);
         if (cause._tag === "BootServiceAdmissionError")
           return Effect.fail(postStopFailure(cause.message));
-        return checkLayout.pipe(
+        return checkInstallLayout.pipe(
           Effect.andThen(runSteps(manager.restart)),
           Effect.result,
           Effect.flatMap((restart) =>
@@ -1770,6 +1873,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       .realPath(input.baseDir)
       .pipe(Effect.orElseSucceed(() => path.resolve(input.baseDir)));
     const preflightRestart = Effect.gen(function* () {
+      const blocker =
+        serviceHomePathBlocker(input.baseDir, stateDir) ??
+        servicePreflightLayoutBlocker(stateDir, true, input.baseDir);
+      if (blocker !== undefined)
+        return yield* admissionFailure(serviceLayoutMessage(blocker, baseDirArgument));
       const selection = yield* fs
         .readFileString(statePath)
         .pipe(
@@ -1797,7 +1905,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           admissionFailure(
             cause instanceof ServiceUpdateFenceReadError
               ? cause.message
-              : serviceLayoutMessage("database-target-unproved"),
+              : serviceLayoutMessage("database-target-unproved", baseDirArgument),
           ),
       });
       const verifyRuntime = yield* Effect.gen(function* () {
@@ -1811,7 +1919,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         ) {
           return yield* admissionFailure("The selected service runtime is missing or incomplete.");
         }
-        return yield* targetPreflight(runtime, selected.activeVersion);
+        return yield* targetPreflight(runtime, selected.activeVersion, true);
       });
       yield* withSelectionLock(
         statePath,
@@ -1839,10 +1947,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                 catch: (cause) =>
                   isBootServiceAdmissionError(cause)
                     ? cause
-                    : admissionFailure(serviceLayoutMessage("layout-changed")),
+                    : admissionFailure(serviceLayoutMessage("layout-changed", baseDirArgument)),
               });
             }),
           launcherBaseDir,
+          true,
         ),
       );
     });
@@ -1851,12 +1960,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       yield* handOffRestart(manager.handoff);
       return "queued" as const;
     }
-    yield* withLayout(() => Effect.void, launcherBaseDir);
+    yield* withLayout(() => Effect.void, launcherBaseDir, true);
     yield* stopForRestart(manager.stop);
     yield* preflightRestart.pipe(Effect.mapError((cause) => postStopFailure(cause.message)));
     yield* runSteps(manager.activate).pipe(
       Effect.catch((cause) =>
-        withLayout(() => Effect.void, launcherBaseDir).pipe(
+        withLayout(() => Effect.void, launcherBaseDir, true).pipe(
           Effect.andThen(runSteps(manager.restart)),
           Effect.result,
           Effect.flatMap((result) =>
@@ -1890,167 +1999,176 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       /could not find service/i.test(`${result.value.stderr}\n${result.value.stdout}`));
 
   // L4 calls this read-only proof around owner → exclusive admission. It never stops or starts a unit.
-  const assertStoppedForMaintenance = Effect.gen(function* () {
-    const manager = yield* requireManager;
-    const pending = yield* Effect.promise(() => readPendingServiceUpdateState(input.baseDir));
-    if (pending !== undefined || (yield* fs.exists(restartPendingPath))) {
-      return yield* admissionFailure(
-        "The service has an unresolved update or restart. Settle it before maintenance.",
-      );
-    }
-    const assertLauncherStopped = Effect.tryPromise({
-      try: async () => {
-        if (
-          (await serviceLauncherIsRunning(serviceLauncherLockPath(input.baseDir))) ||
-          (await serviceLauncherIsRunning(serviceServingLockPath(input.baseDir)))
-        )
-          throw new Error("The launcher is active.");
-      },
-      catch: () =>
-        admissionFailure("Stop the service launcher and verify its locks before maintenance."),
-    });
-    yield* assertLauncherStopped;
-    const managerIsStopped = Effect.fn("cloud.boot_service.maintenance_manager_stopped")(function* (
-      unitExists: boolean,
-    ) {
-      if (manager.kind === "systemd") {
-        const active = yield* probe("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]);
-        return Option.exists(
-          active,
-          (result) =>
-            (result.code === 3 && result.stdout.trim() === "inactive") ||
-            (!unitExists &&
-              result.code === 4 &&
-              ["inactive", "unknown"].includes(result.stdout.trim())),
-        );
-      }
-      if (manager.kind === "launchd") {
-        return launchdVerifiedUnloaded(
-          yield* probe("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`]),
-        );
-      }
-      return false;
-    });
-    const assertNoStandaloneLauncher = Effect.gen(function* () {
-      if (yield* fs.exists(statePath)) {
+  const checkStoppedForMaintenance = Effect.fn("cloud.boot_service.assert_stopped_for_maintenance")(
+    function* (proveArtifacts: boolean) {
+      const manager = yield* requireManager;
+      const pending = yield* Effect.promise(() => readPendingServiceUpdateState(input.baseDir));
+      if (pending !== undefined || (yield* fs.exists(restartPendingPath))) {
         return yield* admissionFailure(
-          "Service selection exists without an installed unit for this home. Verify the standalone launcher before maintenance.",
+          "The service has an unresolved update or restart. Settle it before maintenance.",
         );
       }
-    });
-    const unit = yield* readUnit().pipe(
-      Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
-    );
-    if (unit === undefined) {
-      yield* assertNoStandaloneLauncher;
-      if (!(yield* managerIsStopped(false))) {
-        return yield* admissionFailure(
-          "Could not verify the service manager has no running T3 Code service.",
-        );
-      }
-      return { kind: "unmanaged" } as const;
-    }
-    const installedBaseDir = bootServiceBaseDirOf(unit);
-    const selectedBaseDir = yield* canonicalizePath(input.baseDir);
-    if (
-      installedBaseDir !== undefined &&
-      (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir
-    ) {
-      const installedState = path.join(installedBaseDir, "userdata");
-      const reachesDatabase = yield* Effect.try({
-        try: () => {
-          const selectedDirectories = serviceDatabaseDirectories(stateDir);
-          return serviceDatabaseDirectories(installedState).some((directory) =>
-            selectedDirectories.includes(directory),
-          );
+      const assertLauncherStopped = Effect.tryPromise({
+        try: async () => {
+          if (
+            (await serviceLauncherIsRunning(serviceLauncherLockPath(input.baseDir))) ||
+            (await serviceLauncherIsRunning(serviceServingLockPath(input.baseDir)))
+          )
+            throw new Error("The launcher is active.");
         },
         catch: () =>
-          admissionFailure(
-            "Could not compare the installed service's physical database with this T3 home.",
-          ),
+          admissionFailure("Stop the service launcher and verify its locks before maintenance."),
       });
-      if (!reachesDatabase) {
+      yield* assertLauncherStopped;
+      const managerIsStopped = Effect.fn("cloud.boot_service.maintenance_manager_stopped")(
+        function* (unitExists: boolean) {
+          if (manager.kind === "systemd") {
+            const active = yield* probe("systemctl", [
+              "--user",
+              "is-active",
+              BOOT_SERVICE_UNIT_FILE,
+            ]);
+            return Option.exists(
+              active,
+              (result) =>
+                (result.code === 3 && result.stdout.trim() === "inactive") ||
+                (!unitExists &&
+                  result.code === 4 &&
+                  ["inactive", "unknown"].includes(result.stdout.trim())),
+            );
+          }
+          if (manager.kind === "launchd") {
+            return launchdVerifiedUnloaded(
+              yield* probe("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`]),
+            );
+          }
+          return false;
+        },
+      );
+      const assertNoStandaloneLauncher = Effect.gen(function* () {
+        if (yield* fs.exists(statePath)) {
+          return yield* admissionFailure(
+            "Service selection exists without an installed unit for this home. Verify the standalone launcher before maintenance.",
+          );
+        }
+      });
+      const unit = yield* readUnit().pipe(
+        Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+      );
+      if (unit === undefined) {
         yield* assertNoStandaloneLauncher;
+        if (!(yield* managerIsStopped(false))) {
+          return yield* admissionFailure(
+            "Could not verify the service manager has no running T3 Code service.",
+          );
+        }
         return { kind: "unmanaged" } as const;
       }
-      return yield* admissionFailure(
-        "The installed service reaches this database through another T3 home. Stop it and resolve the alias before maintenance.",
-      );
-    }
-    const program = serviceUnitProgramOf(unit);
-    if (installedBaseDir === undefined || program === undefined || !path.isAbsolute(program)) {
-      return yield* admissionFailure("Could not identify the installed service launcher.");
-    }
-    if (!(yield* managerIsStopped(true))) {
-      return yield* admissionFailure(
-        "Could not verify the service manager is stopped for this T3 home.",
-      );
-    }
-    const launcher = yield* probeServiceLauncherCapabilities(runner, {
-      command: program,
-      args: [],
-      entryPath: program,
-    }).pipe(Effect.mapError((error) => admissionFailure(error.message)));
-    const pinned = (version: string) => pinnedRuntimePaths(path, input.baseDir, version, platform);
-    if (!(yield* wsLauncher.verifyInstallWitness(launcher, pinned))) {
-      return yield* admissionFailure(
-        "The installed launcher does not match its install witness. Reinstall it before maintenance.",
-      );
-    }
-    const selection = yield* Effect.tryPromise({
-      try: () => readServiceState(statePath),
-      catch: () => admissionFailure("The selected service runtime could not be verified."),
-    });
-    const rollbackVersion = selection.previousVersion ?? selection.activeVersion;
-    for (const version of new Set([selection.activeVersion, rollbackVersion])) {
-      const runtime = pinned(version);
+      const installedBaseDir = bootServiceBaseDirOf(unit);
+      const selectedBaseDir = yield* canonicalizePath(input.baseDir);
       if (
-        (yield* fs
-          .readFileString(runtime.sentinelPath)
-          .pipe(Effect.orElseSucceed(() => ""))).trim() !== version
+        installedBaseDir !== undefined &&
+        (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir
       ) {
+        const installedState = path.join(installedBaseDir, "userdata");
+        const reachesDatabase = yield* Effect.try({
+          try: () => {
+            const selectedDirectories = serviceDatabaseDirectories(stateDir);
+            return serviceDatabaseDirectories(installedState).some((directory) =>
+              selectedDirectories.includes(directory),
+            );
+          },
+          catch: () =>
+            admissionFailure(
+              "Could not compare the installed service's physical database with this T3 home.",
+            ),
+        });
+        if (!reachesDatabase) {
+          yield* assertNoStandaloneLauncher;
+          return { kind: "unmanaged" } as const;
+        }
         return yield* admissionFailure(
-          "The active or previous service runtime is missing or incomplete.",
+          "The installed service reaches this database through another T3 home. Stop it and resolve the alias before maintenance.",
         );
       }
-      yield* Effect.tryPromise({
-        try: () => inspectPinnedServiceExecutable(runtime),
-        catch: () =>
-          admissionFailure("The active or previous service runtime is missing or incomplete."),
+      const program = serviceUnitProgramOf(unit);
+      if (installedBaseDir === undefined || program === undefined || !path.isAbsolute(program)) {
+        return yield* admissionFailure("Could not identify the installed service launcher.");
+      }
+      if (!(yield* managerIsStopped(true))) {
+        return yield* admissionFailure(
+          "Could not verify the service manager is stopped for this T3 home.",
+        );
+      }
+      const launcher = proveArtifacts
+        ? yield* probeServiceLauncherCapabilities(runner, {
+            command: program,
+            args: [],
+            entryPath: program,
+          }).pipe(Effect.mapError((error) => admissionFailure(error.message)))
+        : undefined;
+      const pinned = (version: string) =>
+        pinnedRuntimePaths(path, input.baseDir, version, platform);
+      if (launcher !== undefined && !(yield* wsLauncher.verifyInstallWitness(launcher, pinned))) {
+        return yield* admissionFailure(
+          "The installed launcher does not match its install witness. Reinstall it before maintenance.",
+        );
+      }
+      const selection = yield* Effect.tryPromise({
+        try: () => readServiceState(statePath),
+        catch: () => admissionFailure("The selected service runtime could not be verified."),
       });
-    }
-    const currentSelection = yield* Effect.tryPromise({
-      try: () => readServiceState(statePath),
-      catch: () => admissionFailure("The selected service runtime could not be verified."),
-    });
-    if (
-      (yield* readUnit()) !== unit ||
-      currentSelection.activeVersion !== selection.activeVersion ||
-      currentSelection.previousVersion !== selection.previousVersion ||
-      currentSelection.update?.id !== selection.update?.id ||
-      currentSelection.update?.status !== selection.update?.status ||
-      currentSelection.update?.status === "pending" ||
-      (yield* canonicalizePath(input.baseDir)) !== selectedBaseDir ||
-      (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir ||
-      (yield* fs.exists(restartPendingPath)) ||
-      !(yield* managerIsStopped(true))
-    ) {
-      return yield* admissionFailure(
-        "Service selection changed while proving maintenance. Retry with the service stopped.",
-      );
-    }
-    yield* assertLauncherStopped;
-    return {
-      kind: "managed",
-      launcherPath: launcher.path,
-      activeVersion: selection.activeVersion,
-      activeRuntime: pinned(selection.activeVersion),
-      rollbackVersion,
-      rollbackRuntime: pinned(rollbackVersion),
-    } as const;
-  }).pipe(
+      const rollbackVersion = selection.previousVersion ?? selection.activeVersion;
+      const artifacts = proveArtifacts ? new Set([selection.activeVersion, rollbackVersion]) : [];
+      for (const version of artifacts) {
+        const runtime = pinned(version);
+        if (
+          (yield* fs
+            .readFileString(runtime.sentinelPath)
+            .pipe(Effect.orElseSucceed(() => ""))).trim() !== version
+        ) {
+          return yield* admissionFailure(
+            "The active or previous service runtime is missing or incomplete.",
+          );
+        }
+        yield* Effect.tryPromise({
+          try: () => inspectPinnedServiceExecutable(runtime),
+          catch: () =>
+            admissionFailure("The active or previous service runtime is missing or incomplete."),
+        });
+      }
+      const currentSelection = yield* Effect.tryPromise({
+        try: () => readServiceState(statePath),
+        catch: () => admissionFailure("The selected service runtime could not be verified."),
+      });
+      if (
+        (yield* readUnit()) !== unit ||
+        currentSelection.activeVersion !== selection.activeVersion ||
+        currentSelection.previousVersion !== selection.previousVersion ||
+        currentSelection.update?.id !== selection.update?.id ||
+        currentSelection.update?.status !== selection.update?.status ||
+        currentSelection.update?.status === "pending" ||
+        (yield* canonicalizePath(input.baseDir)) !== selectedBaseDir ||
+        (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir ||
+        (yield* fs.exists(restartPendingPath)) ||
+        !(yield* managerIsStopped(true))
+      ) {
+        return yield* admissionFailure(
+          "Service selection changed while proving maintenance. Retry with the service stopped.",
+        );
+      }
+      yield* assertLauncherStopped;
+      return {
+        kind: "managed",
+        launcherPath: launcher?.path ?? program,
+        secretStoreGuard: launcher?.secretStoreGuard,
+        activeVersion: selection.activeVersion,
+        activeRuntime: pinned(selection.activeVersion),
+        rollbackVersion,
+        rollbackRuntime: pinned(rollbackVersion),
+      } as const;
+    },
     Effect.catchTags({ PlatformError: (cause) => new BootServiceInstallError({ cause }) }),
-    Effect.withSpan("cloud.boot_service.assert_stopped_for_maintenance"),
   );
 
   const withStopped = Effect.fn("cloud.boot_service.with_stopped")(function* <A, E, R>(
@@ -2208,15 +2326,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const fence = yield* Effect.try({
       try: () =>
         serviceDatabaseDirectories(stateDir)
-          .map(readServiceUpdateFence)
-          .find((record) => record !== undefined),
+          .map((directory) => ({ directory, record: readServiceUpdateFence(directory) }))
+          .find(({ record }) => record !== undefined),
       catch: (cause) =>
         cause instanceof ServiceUpdateFenceReadError
           ? cause
           : admissionFailure("Could not verify the physical database for service status."),
     }).pipe(Effect.result);
-    const fenceRecord = fence._tag === "Success" ? fence.success : undefined;
+    const foundFence = fence._tag === "Success" ? fence.success : undefined;
+    const fenceRecord = foundFence?.record;
     const maintenanceBaseDir = fenceRecord?.launcherBaseDir ?? input.baseDir;
+    const maintenanceStateDir = path.join(maintenanceBaseDir, "userdata");
     const parkReason =
       fence._tag === "Failure"
         ? undefined
@@ -2227,7 +2347,33 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const pending = yield* Effect.promise(() =>
       readPendingServiceUpdateState(maintenanceBaseDir, fenceRecord?.updateId),
     );
+    const maintenanceSelectionPath = path.join(maintenanceBaseDir, "runtime", SERVICE_STATE_FILE);
+    const ownFence =
+      fenceRecord !== undefined &&
+      fenceRecord.launcherBaseDir === (yield* canonicalizePath(input.baseDir));
+    const selection =
+      pending !== undefined || ownFence
+        ? yield* Effect.promise(() =>
+            readServiceState(maintenanceSelectionPath).catch((cause: unknown) =>
+              (cause as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined,
+            ),
+          )
+        : undefined;
+    const update = selection?.update;
+    const restoreJournal =
+      pending !== undefined && update?.status === "pending" && fence._tag === "Success"
+        ? yield* Effect.try({
+            try: () => hasServiceRestoreJournal(maintenanceStateDir),
+            catch: () =>
+              admissionFailure("Could not verify the physical database for service status."),
+          }).pipe(Effect.result)
+        : undefined;
     const restorePending = pending?.kind === "rollback_pending";
+    const pendingLayoutBlocked =
+      pending !== undefined &&
+      pending.kind !== "unreadable_state" &&
+      (parkReason === undefined || parkReason === "layout_recovery") &&
+      readServiceLayout(maintenanceStateDir) === "unproved";
     const acceptUnprovedSnapshot =
       fenceRecord !== undefined &&
       pending?.kind !== "unreadable_state" &&
@@ -2239,18 +2385,56 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const maintenanceReason =
       fence._tag === "Failure"
         ? (unreadableFence?.reason ?? "database-target-unproved")
-        : (parkReason ??
-          (acceptUnprovedSnapshot
-            ? "snapshot-unproved"
-            : restorePending
-              ? "rollback-interrupted"
-              : undefined));
+        : restoreJournal?._tag === "Failure"
+          ? "database-target-unproved"
+          : restoreJournal?.success
+            ? "restore_journal"
+            : pendingLayoutBlocked
+              ? "secret-store-maintenance"
+              : (parkReason ??
+                (acceptUnprovedSnapshot
+                  ? "snapshot-unproved"
+                  : restorePending
+                    ? "rollback-interrupted"
+                    : undefined));
     const pendingUpdateBaseDir =
       fenceRecord?.launcherBaseDir ??
       (pending !== undefined && pending.kind !== "unreadable_state" ? input.baseDir : undefined);
+    const fencePath =
+      foundFence === undefined ? undefined : serviceUpdateFencePath(foundFence.directory);
+    const maintenancePath =
+      maintenanceReason === "secret-store-maintenance"
+        ? (fencePath ??
+          expectedServiceUpdateFencePath(
+            maintenanceStateDir,
+            update?.status === "pending" ? update.dbPath : databasePath,
+          ))
+        : unreadableFence?.path;
+    const maintenanceMessage =
+      ownFence && selection === null
+        ? `Recover the service selection at ${maintenanceSelectionPath} from the service installation or a backup before trying again.`
+        : ownFence &&
+            foundFence !== undefined &&
+            fencePath !== undefined &&
+            selection !== undefined &&
+            fenceRecord.updateId !== update?.id &&
+            (readServiceLayout(stateDir) === "unproved" ||
+              readServiceLayout(foundFence.directory) === "unproved")
+          ? orphanServiceUpdateMessage(fencePath)
+          : maintenanceReason === "secret-store-maintenance" &&
+              maintenancePath !== undefined &&
+              update?.status === "pending"
+            ? blockedStoreUpdateMessage(
+                maintenanceStateDir,
+                maintenanceSelectionPath,
+                maintenancePath,
+                fencePath !== undefined,
+              )
+            : undefined;
     const maintenance = {
       ...(maintenanceReason === undefined ? {} : { maintenanceReason }),
-      ...(unreadableFence === undefined ? {} : { maintenancePath: unreadableFence.path }),
+      ...(maintenancePath === undefined ? {} : { maintenancePath }),
+      ...(maintenanceMessage === undefined ? {} : { maintenanceMessage }),
       ...(pendingUpdateBaseDir === undefined ? {} : { pendingUpdateBaseDir }),
       ...(restorePending ? { restorePending: true as const } : {}),
       ...(acceptUnprovedSnapshot ? { acceptUnprovedSnapshot: true as const } : {}),
@@ -2337,7 +2521,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
 
   return {
     ...BootService.of({ install, restart, withStopped, uninstall, status }),
-    assertStoppedForMaintenance,
+    assertStoppedForMaintenance: checkStoppedForMaintenance(true),
+    assertStoppedForRecovery: checkStoppedForMaintenance(false),
   };
 });
 

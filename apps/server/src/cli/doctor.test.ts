@@ -19,6 +19,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { Command, GlobalFlag } from "effect/cli";
 
 import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
+import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
 import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
@@ -614,6 +615,25 @@ it.effect(
         );
         assert.include(combined, "Dry run: nothing changed.");
       }
+
+      yield* Effect.promise(async () => {
+        const lease = acquireLayoutLock(fixture.stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        try {
+          await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+        } finally {
+          lease.release();
+        }
+      });
+      yield* fs.remove(secretStoreLockPath(fixture.stateDir));
+      output.length = 0;
+      yield* run(["--base-dir", fixture.baseDir, "--dry-run"]).pipe(Effect.provide(envLayer));
+      assert.include(output.join("\n"), "Secret store: sealed (V2)");
+      assert.include(output.join("\n"), "Dry run: nothing changed.");
+      assert.isFalse(yield* fs.exists(secretStoreLockPath(fixture.stateDir)));
 
       // Fenced home must still fail under --dry-run without creating secret-store.lock.
       yield* fs.writeFileString(

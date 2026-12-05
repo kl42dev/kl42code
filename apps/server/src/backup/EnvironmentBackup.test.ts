@@ -24,8 +24,8 @@ import {
   SecretStoreLockError,
   secretStoreLockPath,
 } from "../auth/SecretStoreLock.ts";
-import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
-import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
+import { SECRET_STORE_FENCE, SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
+import { acquireIsolatedHomeFixture, seedLayoutKey } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -82,7 +82,7 @@ const writeFixture = Effect.fn("EnvironmentBackupTest.writeFixture")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const target = path.join(baseDir, relativePath);
-  yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+  yield* fs.makeDirectory(path.dirname(target), { recursive: true, mode: 0o700 });
   yield* fs.writeFileString(target, contents);
 });
 
@@ -1122,7 +1122,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           })
           .pipe(Effect.flip);
         assert.equal(migrateErr._tag, "SecretStoreAdmissionError");
-        assert.propertyVal(migrateErr, "reason", "layout_recovery");
+        assert.propertyVal(migrateErr, "reason", "unexpected_artifact");
         yield* fs.remove(migratePath);
       }),
   );
@@ -1168,13 +1168,16 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         const v2Target = yield* acquireIsolatedHomeFixture("t3-backup-restore-v2-", {
           createStateDir: true,
         });
+        seedLayoutKey(v2Target.baseDir);
         yield* writeFixture(v2Target.baseDir, "userdata/settings.json", "v2-keep");
-        yield* writeFixture(v2Target.baseDir, "userdata/secrets", "v2-db");
-        yield* fs.makeDirectory(path.join(v2Target.stateDir, "secrets-v2"), { recursive: true });
-        yield* writeFixture(
-          v2Target.baseDir,
-          "userdata/secret-store-layout.json",
-          JSON.stringify({ version: 1, phase: "v2" }),
+        yield* fs.writeFileString(path.join(v2Target.stateDir, "secrets"), SECRET_STORE_FENCE, {
+          mode: 0o600,
+        });
+        yield* fs.makeDirectory(path.join(v2Target.stateDir, "secrets-v2"), { mode: 0o700 });
+        yield* fs.writeFileString(
+          path.join(v2Target.stateDir, "secret-store-layout.json"),
+          '{"version":1,"phase":"v2","keyId":"01234567-89ab-4cde-8123-456789abcdef"}\n',
+          { mode: 0o600 },
         );
         const v2Err = yield* backup
           .restore({ ...archive, baseDir: v2Target.baseDir, replace: true, newIdentity: false })

@@ -6,6 +6,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestConsole from "effect/testing/TestConsole";
@@ -13,10 +14,14 @@ import { Command } from "effect/cli";
 import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
-import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
+import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
 import * as ServiceProtection from "../cloud/serviceProtection.ts";
+import { SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
+import { publishServiceUpdateFence, serviceUpdateFencePath } from "../cloud/serviceUpdateFence.ts";
+import { writeServiceState } from "../serviceLauncher.ts";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { resolveHostCliCommand } from "./invocation.ts";
 import { serviceCommand } from "./service.ts";
@@ -65,6 +70,50 @@ function makeTestService(
   return { service, installOptions, restarts, uninstalls };
 }
 
+const sealedUpdateFixture = Effect.fn(function* (
+  status: "committed" | "pending",
+  fenceId?: string,
+) {
+  const fixture = yield* acquireIsolatedHomeFixture("t3-sealed-update-cli-", {
+    createStateDir: true,
+  });
+  const fs = yield* FileSystem.FileSystem;
+  const database = `${fixture.stateDir}/statev2.sqlite`;
+  const selection = `${fixture.baseDir}/runtime/service-state.json`;
+  const fence = serviceUpdateFencePath(fixture.stateDir);
+  yield* fs.writeFileString(database, "live database fixture");
+  yield* Effect.promise(async () => {
+    const lease = acquireLayoutLock(fixture.stateDir, {
+      mode: "exclusive",
+      busyTimeoutMs: 0,
+      createIfMissing: true,
+    });
+    try {
+      await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+    } finally {
+      lease.release();
+    }
+    await writeServiceState(selection, {
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      activeVersion: status === "committed" ? "1.1.0" : "1.0.0",
+      update: {
+        id: "fixture-update",
+        fromVersion: "1.0.0",
+        targetVersion: "1.1.0",
+        ...(status === "committed" ? { status } : { status, dbPath: database }),
+      },
+    });
+    if (fenceId !== undefined) {
+      await publishServiceUpdateFence(
+        fixture.stateDir,
+        { updateId: fenceId, launcherBaseDir: fixture.baseDir },
+        () => undefined,
+      );
+    }
+  });
+  return { ...fixture, database, selection, fence };
+});
+
 it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands", (it) => {
   it.effect(
     "abandon-update requires an explicit home and handles a home without a pending update",
@@ -91,6 +140,120 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
         expect(noPending.message).toContain("no pending service update");
       }),
   );
+
+  it.effect.each([
+    "matching",
+    "missing layout lock",
+    "database alias without layout lock",
+    "different update",
+    "layout in use",
+  ] as const)("abandon-update on a sealed home with a terminal fence (%s)", (scenario) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedUpdateFixture(
+        "committed",
+        scenario === "different update" ? "another-update" : "fixture-update",
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      let fencePath = fixture.fence;
+      let newLock: string | undefined;
+      if (scenario === "missing layout lock") {
+        newLock = secretStoreLockPath(fixture.stateDir);
+        yield* fs.remove(newLock);
+      }
+      if (scenario === "database alias without layout lock") {
+        const target = path.join(fixture.fixtureRoot, "physical-database");
+        const physicalDatabase = path.join(target, "statev2.sqlite");
+        yield* fs.makeDirectory(target);
+        yield* fs.rename(fixture.database, physicalDatabase);
+        yield* fs.symlink(physicalDatabase, fixture.database);
+        fencePath = serviceUpdateFencePath(target);
+        yield* fs.rename(fixture.fence, fencePath);
+        newLock = secretStoreLockPath(target);
+      }
+      const database = yield* fs.readFileString(fixture.database);
+      const selection = yield* fs.readFileString(fixture.selection);
+      const stateFiles = (yield* fs.readDirectory(fixture.stateDir)).toSorted();
+      const fence = yield* fs.readFileString(fencePath);
+      if (scenario === "layout in use") {
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            acquireLayoutLock(fixture.stateDir, { mode: "shared", busyTimeoutMs: 0 }),
+          ),
+          (lease) => Effect.sync(lease.release),
+        );
+      }
+      const result = yield* Command.runWith(serviceCommand, { version: packageJson.version })([
+        "abandon-update",
+        "--base-dir",
+        fixture.baseDir,
+      ]).pipe(Effect.provide(fixture.hostLayer), Effect.result);
+      if (scenario === "matching" || newLock !== undefined) {
+        expect.soft(result._tag).toBe("Success");
+        expect.soft(yield* fs.exists(fencePath)).toBe(false);
+        if (newLock !== undefined) expect.soft(yield* fs.exists(newLock)).toBe(true);
+        expect((yield* fs.readDirectory(fixture.stateDir)).toSorted()).toEqual(
+          stateFiles
+            .filter((file) => file !== ".service-update-pending")
+            .concat(scenario === "missing layout lock" ? ["secret-store.lock"] : [])
+            .toSorted(),
+        );
+      } else {
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") {
+          expect(result.failure.message).toContain(fixture.fence);
+          expect(result.failure.message).not.toContain("secret-store-maintenance");
+        }
+        expect(yield* fs.readFileString(fencePath)).toBe(fence);
+      }
+      expect(yield* fs.readFileString(fixture.database)).toBe(database);
+      expect(yield* fs.readFileString(fixture.selection)).toBe(selection);
+    }),
+  );
+
+  it.effect.each(["with a fence", "without a fence"] as const)(
+    "explains a pending update on a sealed home %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const hasFence = scenario === "with a fence";
+        const fixture = yield* sealedUpdateFixture(
+          "pending",
+          hasFence ? "fixture-update" : undefined,
+        );
+        const run = Command.runWith(serviceCommand, { version: packageJson.version });
+        const error = yield* run(["abandon-update", "--base-dir", fixture.baseDir]).pipe(
+          Effect.provide(fixture.hostLayer),
+          Effect.flip,
+        );
+        const lines = yield* run(["status", "--base-dir", fixture.baseDir]).pipe(
+          Effect.andThen(TestConsole.logLines),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provide(
+            Layer.mergeAll(
+              fixture.hostLayer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HOME: fixture.homeDir } })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+        for (const message of [error.message, lines.join("\n")]) {
+          expect.soft(message).toContain(fixture.selection);
+          expect
+            .soft(message)
+            .toContain(
+              `${hasFence ? "Its update fence is at" : "No update fence is present at"} ${fixture.fence}`,
+            );
+          expect.soft(message).toContain("cannot settle it with the current secret-store layout");
+          expect.soft(message).toContain("compatible maintenance build for offline recovery");
+          expect.soft(message).not.toContain("Removing it by hand");
+          expect.soft(message).not.toContain("abandon-update");
+          expect.soft(message).not.toContain("secret-store-maintenance");
+        }
+        const fs = yield* FileSystem.FileSystem;
+        expect(yield* fs.exists(fixture.fence)).toBe(hasFence);
+      }),
+  );
+
   it.effect.each(
     (["install", "update"] as const).flatMap((command) => [
       {
@@ -432,7 +595,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
           ),
           Effect.flip,
         );
-        expect(failure._tag).toBe("SecretStoreAdmissionError");
+        expect(failure._tag).toBe("BootServiceAdmissionError");
+        expect(failure.message).toContain("compatible maintenance build");
         expect(installCalled).toBe(false);
         expect(yield* fs.exists(serviceEnv)).toBe(false);
 

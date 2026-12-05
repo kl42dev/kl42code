@@ -356,3 +356,17 @@ export const makeIsolatedServerConfig = Effect.fn("testkit.makeIsolatedServerCon
   }
   return config;
 });
+
+export function seedLayoutKey(baseDir: string) {
+  const directory = NodePath.join(baseDir, "private-keys");
+  NodeFS.mkdirSync(directory, { mode: 0o700 });
+  NodeFS.writeFileSync(
+    NodePath.join(directory, "server-secret-store-key.v1"),
+    Buffer.concat([
+      Buffer.from([0x54, 0x33, 0x53, 0x4b, 1]),
+      Buffer.from("0123456789ab4cde8123456789abcdef", "hex"),
+      Buffer.alloc(32),
+    ]),
+    { mode: 0o600 },
+  );
+}

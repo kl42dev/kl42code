@@ -1,5 +1,23 @@
 type RuntimeProof = "ready" | "missing" | "blocked";
 
+type ServiceUpdateLayout = "legacy" | "unproved";
+
+interface UpdateRequestFacts {
+  readonly phase: "request";
+  readonly stopped: boolean;
+  readonly pending: boolean;
+  readonly layout: ServiceUpdateLayout;
+}
+
+interface FinishedFenceFacts {
+  readonly phase: "finished-fence";
+  readonly stopped: boolean;
+  readonly owned: boolean;
+  readonly layout: ServiceUpdateLayout;
+  readonly source: "startup" | "operator";
+  readonly matchesTerminalUpdate: boolean;
+}
+
 export interface PendingUpdateFacts {
   readonly phase:
     | "accept"
@@ -37,8 +55,90 @@ export type PendingUpdateDecision =
       readonly reason: string;
     };
 
-export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUpdateDecision {
+export interface ActiveServiceStartFacts {
+  readonly phase: "start";
+  readonly stopped: boolean;
+  readonly serving: boolean;
+  readonly selection: "matches" | "changed" | "unreadable";
+  readonly layout: ServiceUpdateLayout;
+  readonly update: "pending" | "settled";
+  readonly fence?:
+    | { readonly kind: "absent" | "matching" | "own-other-update" | "foreign" }
+    | { readonly kind: "unreadable"; readonly path?: string | undefined };
+  readonly runtime?: RuntimeProof;
+  readonly blockage?: string;
+}
+
+type ActiveServiceStartDecision =
+  | { readonly action: "stop" }
+  | { readonly action: "wait" }
+  | { readonly action: "pending" }
+  | Extract<PendingUpdateDecision, { readonly action: "park" }>
+  | { readonly action: "probe"; readonly storeVersion: 1 | 2 }
+  | { readonly action: "start"; readonly repoint: boolean };
+
+type UpdateRequestDecision =
+  | { readonly action: "stop" | "check" }
+  | Extract<PendingUpdateDecision, { readonly action: "park" }>;
+
+type FinishedFenceDecision =
+  | { readonly action: "stop" | "skip" | "refuse" }
+  | { readonly action: "clear"; readonly purpose: "update" | "terminal-fence" };
+
+export function decidePendingServiceUpdate(facts: UpdateRequestFacts): UpdateRequestDecision;
+export function decidePendingServiceUpdate(facts: FinishedFenceFacts): FinishedFenceDecision;
+export function decidePendingServiceUpdate(
+  facts: ActiveServiceStartFacts,
+): ActiveServiceStartDecision;
+export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUpdateDecision;
+export function decidePendingServiceUpdate(
+  facts: PendingUpdateFacts | ActiveServiceStartFacts | UpdateRequestFacts | FinishedFenceFacts,
+):
+  | PendingUpdateDecision
+  | ActiveServiceStartDecision
+  | UpdateRequestDecision
+  | FinishedFenceDecision {
   if (facts.stopped) return { action: "stop" };
+  if (facts.phase === "request") {
+    if (facts.pending) return { action: "park", reason: "update-already-pending" };
+    return facts.layout === "legacy"
+      ? { action: "check" }
+      : { action: "park", reason: "self-update-layout-blocked" };
+  }
+  if (facts.phase === "finished-fence") {
+    if (!facts.owned) return { action: "skip" };
+    if (facts.layout === "legacy") return { action: "clear", purpose: "update" };
+    if (facts.source === "startup") return { action: "skip" };
+    return facts.matchesTerminalUpdate
+      ? { action: "clear", purpose: "terminal-fence" }
+      : { action: "refuse" };
+  }
+  if (facts.phase === "start") {
+    if (!facts.serving) return { action: "park", reason: "service-serving-unproved" };
+    if (facts.selection === "unreadable") return { action: "park", reason: "selection-unreadable" };
+    if (facts.selection === "changed") return { action: "park", reason: "selection-changed" };
+    if (facts.fence?.kind === "unreadable")
+      return {
+        action: "park",
+        reason: "update-fence-unreadable",
+        ...(facts.fence.path === undefined ? {} : { path: facts.fence.path }),
+      };
+    if (facts.fence?.kind === "foreign" || facts.fence?.kind === "own-other-update")
+      return { action: "park", reason: "service_update_pending" };
+    if (facts.blockage === "waiting-disk-space") return { action: "wait" };
+    if (facts.blockage !== undefined) return { action: "park", reason: facts.blockage };
+    if (facts.update === "pending")
+      return facts.layout === "legacy"
+        ? { action: "pending" }
+        : { action: "park", reason: "secret-store-maintenance" };
+    const storeVersion = facts.layout === "legacy" ? 1 : 2;
+    if (facts.runtime === undefined) return { action: "probe", storeVersion };
+    if (facts.runtime !== "ready") {
+      const preflight = storeVersion === 1 ? "active-preflight" : "active-v2-preflight";
+      return { action: "park", reason: `${preflight}-${facts.runtime}` };
+    }
+    return { action: "start", repoint: storeVersion === 1 };
+  }
   if (!facts.selectionMatches) return { action: "park", reason: "selection-changed" };
   if (!facts.admission.ok) return { action: "park", reason: facts.admission.reason };
   if (facts.operationFailure !== undefined)

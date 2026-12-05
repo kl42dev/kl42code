@@ -77,7 +77,7 @@ async function runEntry(args: ReadonlyArray<string>): Promise<void> {
     const executablePath = NodeSea.isSea()
       ? NodeFS.realpathSync(process.execPath)
       : NodeFS.realpathSync(process.argv[1]!);
-    const reply = `${JSON.stringify({ secretStoreGuard: 1, executablePath })}\n`;
+    const reply = `${JSON.stringify({ secretStoreGuard: 2, executablePath })}\n`;
     if (Buffer.byteLength(reply) > SERVICE_PROBE_MAX_BYTES) {
       process.exitCode = 1;
       return;
@@ -94,16 +94,22 @@ async function runEntry(args: ReadonlyArray<string>): Promise<void> {
       return;
     }
   }
-  if (await redirectLauncherCli()) return;
   if (
     args.length === 3 &&
     args[0] === "secrets-store" &&
     args[1] === "capabilities" &&
     args[2] === "--json"
   ) {
-    process.stdout.write('{"secretStoreReadVersions":[1]}\n');
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- The SEA bootstrap runs before the Effect runtime.
+    const host = { platform: process.platform, architecture: process.arch };
+    const sealedStoreSupported =
+      (host.platform === "darwin" || host.platform === "linux") &&
+      (host.architecture === "arm64" || host.architecture === "x64");
+    const secretStoreReadVersions = sealedStoreSupported ? [1, 2] : [1];
+    process.stdout.write(`${JSON.stringify({ secretStoreReadVersions })}\n`);
     return;
   }
+  if (await redirectLauncherCli()) return;
   const cli = await loadCliMain();
   await cli.runCliCommand();
 }

@@ -7,26 +7,30 @@ import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
 import { realPathThroughExisting, type ResolvedPath } from "../workspace/resolvedPaths.ts";
-import { SECRET_STORE_LOCK_FILENAME, SECRET_STORE_LOCK_TEMP_PATTERN } from "./SecretStoreLock.ts";
-import { SECRET_STORE_TRANSITION_DIR } from "./secretStoreLayout.ts";
+import {
+  SECRET_STORE_LOCK_FILENAME,
+  SECRET_STORE_LOCK_TEMP_PATTERN,
+  SECRET_STORE_WRITE_LOCK_FILENAME,
+  SECRET_STORE_WRITE_LOCK_TEMP_PATTERN,
+} from "./SecretStoreLock.ts";
+import {
+  SECRET_STORE_PLAN_TRANSITION_DIR,
+  SECRET_STORE_TRANSITION_DIR,
+} from "./secretStoreLayout.ts";
 
 export const SECRET_REQUEST_FILES_DIRNAME = "secret-request-files";
 export const SERVER_LOCKS_DIRNAME = "locks";
 const SECRET_STORE_V2_DIRNAME = "secrets-v2";
-const SECRET_STORE_PLAN_TRANSITION_DIRNAME = ".secret-store-transition";
 const BACKUP_RESTORE_DIRNAME = ".backup-restore";
 const PRIVATE_KEYS_DIRNAME = "private-keys";
 const BACKUP_ROLLBACK_PREFIX = "backup-rollback-";
-const SECRET_STORE_WRITE_LOCK_FILENAME = "secret-store-write.lock";
-const SECRET_STORE_WRITE_LOCK_TEMP_PATTERN =
-  /^\.secret-store-write\.lock\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
 const SECRET_STORE_LAYOUT_JOURNAL_FILENAME = "secret-store-layout.json";
 const ENVIRONMENT_RESTORE_JOURNAL_FILENAME = "environment-restore-journal.json";
 
 const PROTECTED_STATE_SUBDIRECTORIES = [
   "secrets",
   SECRET_STORE_V2_DIRNAME,
-  SECRET_STORE_PLAN_TRANSITION_DIRNAME,
+  SECRET_STORE_PLAN_TRANSITION_DIR,
   SECRET_STORE_TRANSITION_DIR,
   SECRET_REQUEST_FILES_DIRNAME,
   SERVER_LOCKS_DIRNAME,
@@ -466,7 +470,7 @@ export function describeProtectedTriagePaths(
   return [
     `- Secrets dir (NEVER read this): ${input.secretsDir}`,
     `- Secrets v2 store (NEVER read this): ${path.join(input.stateDir, SECRET_STORE_V2_DIRNAME)}`,
-    `- Secret store transition dirs (NEVER read these): ${path.join(input.stateDir, SECRET_STORE_TRANSITION_DIR)}, ${path.join(input.stateDir, SECRET_STORE_PLAN_TRANSITION_DIRNAME)}`,
+    `- Secret store transition dirs (NEVER read these): ${path.join(input.stateDir, SECRET_STORE_TRANSITION_DIR)}, ${path.join(input.stateDir, SECRET_STORE_PLAN_TRANSITION_DIR)}`,
     `- Secret store journals and temp siblings (NEVER read these): ${path.join(input.stateDir, `${SECRET_STORE_LAYOUT_JOURNAL_FILENAME}*`)}, ${path.join(input.stateDir, `.${SECRET_STORE_LAYOUT_JOURNAL_FILENAME}.*`)}, ${path.join(input.stateDir, `${ENVIRONMENT_RESTORE_JOURNAL_FILENAME}*`)}, ${path.join(input.stateDir, `.${ENVIRONMENT_RESTORE_JOURNAL_FILENAME}.*`)}`,
     `- Secret store locks and SQLite/temp siblings (NEVER read these): ${path.join(input.stateDir, SECRET_STORE_LOCK_FILENAME)} (plus -journal/-wal/-shm and ${path.join(input.stateDir, `.${SECRET_STORE_LOCK_FILENAME}.*.tmp*`)}), ${path.join(input.stateDir, SECRET_STORE_WRITE_LOCK_FILENAME)} (plus -journal/-wal/-shm and ${path.join(input.stateDir, `.${SECRET_STORE_WRITE_LOCK_FILENAME}.*.tmp*`)})`,
     `- Delivered secret request files (NEVER read these): ${path.join(input.stateDir, SECRET_REQUEST_FILES_DIRNAME)}`,
