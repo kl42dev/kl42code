@@ -248,6 +248,7 @@ const VcsStatusLocalShape = {
         path: GitFilePath,
         insertions: NonNegativeInt,
         deletions: NonNegativeInt,
+        binary: Schema.optionalKey(Schema.Boolean),
       }),
     ),
     insertions: NonNegativeInt,
@@ -258,6 +259,7 @@ const VcsStatusLocalShape = {
       baseRef: Schema.NullOr(TrimmedNonEmptyStringSchema),
       insertions: NonNegativeInt,
       deletions: NonNegativeInt,
+      allBinary: Schema.optionalKey(Schema.Boolean),
     }),
   ),
 };

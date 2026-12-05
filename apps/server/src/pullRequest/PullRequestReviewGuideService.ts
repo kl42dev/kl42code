@@ -32,7 +32,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { PATCH_RENDER_PREFIX_ARGS } from "../vcs/GitVcsDriverCore.ts";
+import { BUILTIN_DIFF_ARGS, PATCH_RENDER_PREFIX_ARGS } from "../vcs/GitVcsDriverCore.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import { ownPullRequestRepositories, pullRequestSyncKey } from "./pullRequestSyncKey.ts";
 import { reviewGuideInputFromPullRequest } from "./pullRequestReviewGuideInput.ts";
@@ -332,6 +332,7 @@ const make = Effect.gen(function* () {
             "-c",
             "core.quotePath=false",
             "diff",
+            ...BUILTIN_DIFF_ARGS,
             ...PATCH_RENDER_PREFIX_ARGS,
             ...args,
             `${baseCommit}...HEAD`,
@@ -341,10 +342,7 @@ const make = Effect.gen(function* () {
         })
         .pipe(Effect.map((result) => result.stdout));
     const [nameOnly, patch] = yield* Effect.all(
-      [
-        diff(["--name-only", "-z"]),
-        diff(["--unified=0", "--no-color", "--no-ext-diff", "--no-textconv"]),
-      ],
+      [diff(["--name-only", "-z"]), diff(["--unified=0", "--no-color", "--submodule=short"])],
       { concurrency: "unbounded" },
     );
     return parseReviewGuideChange(nameOnly, patch);

@@ -119,6 +119,7 @@ const REVIEW_BRANCH_SUBJECT_LIMIT = 300;
 const REVIEW_BRANCH_COMMIT_MAX_OUTPUT_BYTES = 128 * 1024;
 // Client patch parsers require a/ and b/ prefixes; override user diff prefix settings.
 export const PATCH_RENDER_PREFIX_ARGS = ["--src-prefix=a/", "--dst-prefix=b/"] as const;
+export const BUILTIN_DIFF_ARGS = ["--no-ext-diff", "--no-textconv"] as const;
 // Client patch parsers drop blank context lines under diff.suppressBlankEmpty and summaries under diff.submodule.
 const REVIEW_DIFF_ARGS = [
   "-c",
@@ -126,8 +127,7 @@ const REVIEW_DIFF_ARGS = [
   "diff",
   "--find-renames",
   "--no-color",
-  "--no-ext-diff",
-  "--no-textconv",
+  ...BUILTIN_DIFF_ARGS,
   "--submodule=short",
   ...PATCH_RENDER_PREFIX_ARGS,
 ];
@@ -291,6 +291,7 @@ function parseReviewNumstat(stdout: string): ReviewDiffFileStat[] {
       ...(changeType === undefined ? {} : { changeType }),
       additions: match[1] === "-" ? 0 : Number(match[1]),
       deletions: match[2] === "-" ? 0 : Number(match[2]),
+      ...(match[1] === "-" && match[2] === "-" ? { binary: true } : {}),
     });
   }
   return files;
@@ -2835,7 +2836,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       executeGitWithStableDiagnostics(
         "GitVcsDriver.statusDetails.numstat",
         cwd,
-        ["diff-index", "-M", "--numstat", "-z", ref, "--"],
+        ["diff-index", ...BUILTIN_DIFF_ARGS, "-M", "--numstat", "-z", ref, "--"],
         { allowNonZeroExit: true, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
       );
     // diff-index does not read status output, so both spawn together; a non-repository discards it.
@@ -2854,7 +2855,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 ...gitCommandContext({
                   operation: "GitVcsDriver.statusDetails.numstat",
                   cwd,
-                  args: ["diff-index", "-M", "--numstat", "-z", "HEAD", "--"],
+                  args: ["diff-index", ...BUILTIN_DIFF_ARGS, "-M", "--numstat", "-z", "HEAD", "--"],
                 }),
                 detail: "git diff-index HEAD --numstat failed.",
                 exitCode: result.exitCode,
@@ -3023,12 +3024,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       aheadOfDefaultCount = baseAheadCount;
     }
 
-    const fileStatMap = new Map<string, { insertions: number; deletions: number }>();
+    type WorkingFile = GitVcsDriver.GitStatusDetails["workingTree"]["files"][number];
+    const binaryRenameSources = new Set<string>();
+    const fileStatMap = new Map<string, Omit<WorkingFile, "path">>();
     for (const entry of numstatEntries) {
-      const stat = fileStatMap.get(entry.path) ?? { insertions: 0, deletions: 0 };
-      stat.insertions += entry.additions;
-      stat.deletions += entry.deletions;
-      fileStatMap.set(entry.path, stat);
+      if (entry.binary && entry.previousPath !== null) binaryRenameSources.add(entry.previousPath);
+      const stat = fileStatMap.get(entry.path);
+      fileStatMap.set(entry.path, {
+        insertions: (stat?.insertions ?? 0) + entry.additions,
+        deletions: (stat?.deletions ?? 0) + entry.deletions,
+        ...(entry.binary && (stat === undefined || stat.binary) ? { binary: true } : {}),
+      });
     }
 
     let insertions = 0;
@@ -3036,12 +3042,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const files = Array.from(fileStatMap.entries()).map(([filePath, stat]) => {
       insertions += stat.insertions;
       deletions += stat.deletions;
-      return { path: filePath, insertions: stat.insertions, deletions: stat.deletions };
+      return { path: filePath, ...stat };
     });
 
     for (const filePath of changedFilesWithoutNumstat) {
       if (fileStatMap.has(filePath)) continue;
-      files.push({ path: filePath, insertions: 0, deletions: 0 });
+      const binary = binaryRenameSources.has(filePath) ? { binary: true } : {};
+      files.push({ path: filePath, insertions: 0, deletions: 0, ...binary });
     }
     files.sort((a, b) => a.path.localeCompare(b.path));
 
@@ -3408,8 +3415,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "diff.relative=false",
               "diff",
               "--no-color",
-              "--no-ext-diff",
-              "--no-textconv",
+              ...BUILTIN_DIFF_ARGS,
               "--text",
               emptyTree,
               "--",
@@ -3535,12 +3541,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           protectedExcludes.diffExcludes.length === 0
             ? []
             : ["--", ":(top)", ...protectedExcludes.diffExcludes];
+        // cwd can be a subdirectory; diff.relative would hide changes outside it.
+        const diffCached = ["-c", "diff.relative=false", "diff", ...BUILTIN_DIFF_ARGS, "--cached"];
 
         const stagedSummary = yield* runGitStdoutWithOptions(
           "GitVcsDriver.prepareCommitContext.stagedSummary",
           cwd,
-          // cwd can be a subdirectory; diff.relative would hide changes outside it.
-          ["-c", "diff.relative=false", "diff", "--cached", "--name-status", ...diffExcludeArgs],
+          [...diffCached, "--name-status", ...diffExcludeArgs],
           { env, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
         ).pipe(Effect.map((stdout) => stdout.trim()));
         if (stagedSummary.length === 0) {
@@ -3562,14 +3569,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "GitVcsDriver.prepareCommitContext.stagedPatch",
           cwd,
           [
-            "-c",
-            "diff.relative=false",
-            "diff",
+            ...diffCached,
             "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--cached",
             "--patch",
+            "--submodule=short",
             "--minimal",
             ...diffExcludeArgs,
           ],
@@ -3614,14 +3617,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     body,
     options?: GitVcsDriver.GitCommitOptions,
   ) {
-    const diffCached = [
-      "-c",
-      "diff.relative=false",
-      "diff",
-      "--cached",
-      "--no-ext-diff",
-      "--no-textconv",
-    ];
+    const diffCached = ["-c", "diff.relative=false", "diff", "--cached", ...BUILTIN_DIFF_ARGS];
     if (options?.stage?.unverified) {
       const indexMatchesHead =
         (yield* executeGit("GitVcsDriver.commit.indexChanges", cwd, [...diffCached, "--quiet"], {
@@ -4310,6 +4306,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             "-c",
             "diff.relative=false",
             "diff",
+            ...BUILTIN_DIFF_ARGS,
             "--stat",
             "--no-color",
             "--end-of-options",
@@ -4328,9 +4325,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             "diff.relative=false",
             "diff",
             "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
+            ...BUILTIN_DIFF_ARGS,
             "--patch",
+            "--submodule=short",
             "--minimal",
             "--end-of-options",
             diffRange,
@@ -4367,6 +4364,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               cwd,
               [
                 "diff",
+                ...BUILTIN_DIFF_ARGS,
                 "--cached",
                 "--no-renames",
                 "--name-only",
@@ -4725,7 +4723,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.readBranchChangeTotals",
         cwd,
         // Plumbing: porcelain diff refreshes and rewrites the real index, taking index.lock.
-        ["diff-index", "-M", "--numstat", "-z", ref, "--"],
+        ["diff-index", ...BUILTIN_DIFF_ARGS, "-M", "--numstat", "-z", ref, "--"],
         {
           allowNonZeroExit: true,
           maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
@@ -4771,11 +4769,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
     let insertions = 0;
     let deletions = 0;
-    for (const file of parseReviewNumstat(result.stdout)) {
+    const files = parseReviewNumstat(result.stdout);
+    let allBinary = files.length > 0;
+    for (const file of files) {
       insertions += file.additions;
       deletions += file.deletions;
+      allBinary &&= file.binary === true;
     }
-    return { baseRef, insertions, deletions };
+    return { baseRef, insertions, deletions, ...(allBinary ? { allBinary } : {}) };
   }, Effect.scoped);
 
   const reviewCommitError = (cwd: string, detail: string) =>

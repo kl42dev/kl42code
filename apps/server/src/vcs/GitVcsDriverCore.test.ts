@@ -4408,7 +4408,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* writeTextFile(cwd, "[literal].txt", "literal\n");
         yield* writeTextFile(cwd, " leading.txt", "whitespace path\n");
         yield* writeTextFile(cwd, "l.txt", "other\n");
-        yield* writeTextFile(cwd, "binary.dat", "binary\0data");
+        yield* writeTextFile(cwd, ".gitattributes", "report.doc diff=document\n");
+        yield* git(cwd, ["config", "diff.document.binary", "true"]);
+        yield* writeTextFile(cwd, "report.doc", "binary\0data");
+        yield* writeTextFile(cwd, "empty.txt", "");
         if ((yield* HostProcess.Platform) !== "win32") {
           yield* writeTextFile(cwd, "tab\tand\nnewline.txt", "unusual path\n");
         }
@@ -4422,7 +4425,13 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const branch = preview.sources.find((source) => source.kind === "branch-range")!;
         const decodeReviewDiffPreviewInput = Schema.decodeEffect(ReviewDiffPreviewInput);
 
-        for (const path of ["renamed.md", "[literal].txt", " leading.txt", "mode-only.sh"]) {
+        for (const path of [
+          "renamed.md",
+          "[literal].txt",
+          " leading.txt",
+          "mode-only.sh",
+          "report.doc",
+        ]) {
           const stat = branch.files!.find((file) => file.path === path)!;
           const request = yield* decodeReviewDiffPreviewInput({
             cwd,
@@ -4464,7 +4473,17 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           deletions: 0,
         });
         assert.deepInclude(branch.files ?? [], {
-          path: "binary.dat",
+          path: "report.doc",
+          previousPath: null,
+          changeType: "new",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+        });
+        assert.include(branch.diff, "Binary files /dev/null and b/report.doc differ");
+        assert.include(branch.diff, "+literal");
+        assert.deepInclude(branch.files ?? [], {
+          path: "empty.txt",
           previousPath: null,
           changeType: "new",
           additions: 0,
@@ -4577,13 +4596,12 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
         const { initialBranch } = yield* initRepoWithCommit(cwd);
-        yield* git(cwd, ["config", "diff.probe.textconv", "touch textconv-ran; echo converted"]);
         yield* git(cwd, ["config", "color.ui", "always"]);
         yield* git(cwd, ["config", "diff.relative", "true"]);
         yield* git(cwd, ["config", "log.decorate", "short"]);
         yield* git(cwd, ["checkout", "-b", "feature/range"]);
         yield* writeTextFile(cwd, ".gitattributes", "*.doc diff=probe\n");
-        yield* writeTextFile(cwd, "notes.doc", "source line\n");
+        yield* writeTextFile(cwd, "notes.doc", "binary\0source");
         yield* writeTextFile(cwd, "plain.txt", "plain line\n");
         yield* writeTextFile(cwd, "binary.dat", "binary\0data");
         yield* git(cwd, ["add", "."]);
@@ -4605,7 +4623,21 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* git(cwd, ["config", "user.signingkey", `${signingKey}.pub`]);
         yield* git(cwd, ["config", "log.showSignature", "true"]);
         yield* git(cwd, ["commit", "-S", "-m", "range files"]);
-        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) => {
+              if (ChildProcess.isStandardCommand(command) && command.args.includes("diff")) {
+                assert.includeMembers(command.args.map(String), ["--no-ext-diff", "--no-textconv"]);
+                if (command.args.includes("--patch"))
+                  assert.include(command.args, "--submodule=short");
+              }
+              return spawner.spawn(command);
+            }),
+          ),
+        );
+        yield* git(cwd, ["config", "diff.probe.binary", "true"]);
+        yield* git(cwd, ["config", "diff.probe.textconv", "fixture-text-converter"]);
         const fileSystem = yield* FileSystem.FileSystem;
         const projectCwd = `${cwd}/app`;
         yield* fileSystem.makeDirectory(projectCwd);
@@ -4613,23 +4645,22 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const context = yield* driver.readRangeContext(projectCwd, initialBranch);
 
         assert.match(context.commitSummary.trim(), /^[a-f0-9]+ range files$/);
-        assert.include(context.diffPatch, "+source line");
-        assert.notInclude(context.diffPatch, "converted");
+        assert.include(context.diffPatch, "Binary files /dev/null and b/notes.doc differ");
         assert.include(context.diffPatch, "+plain line");
         assert.include(context.diffPatch, "Binary files /dev/null and b/binary.dat differ");
-        assert.include(context.diffSummary, "notes.doc");
+        assert.match(context.diffSummary, /notes\.doc\s+\|\s+Bin/);
         for (const output of [context.commitSummary, context.diffSummary, context.diffPatch]) {
           assert.notInclude(output, "\u001b[");
         }
-        assert.isFalse(yield* fileSystem.exists(`${cwd}/textconv-ran`));
 
-        yield* writeTextFile(cwd, "notes.doc", "updated source line\n");
+        yield* writeTextFile(cwd, "notes.doc", "updated\0source");
         const staged = yield* driver.prepareCommitContext(projectCwd, ["notes.doc"]);
-        assert.include(staged?.stagedPatch ?? "", "+updated source line");
-        assert.notInclude(staged?.stagedPatch ?? "", "converted");
+        assert.include(
+          staged?.stagedPatch ?? "",
+          "Binary files a/notes.doc and b/notes.doc differ",
+        );
         assert.notInclude(staged?.stagedPatch ?? "", "\u001b[");
         assert.include(staged?.stagedSummary ?? "", "notes.doc");
-        assert.isFalse(yield* fileSystem.exists(`${cwd}/textconv-ran`));
       }),
     );
 
@@ -6108,17 +6139,20 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* initRepoWithCommit(cwd);
         yield* writeTextFile(cwd, "src/old.ts", "one\ntwo\nthree\n");
         yield* writeTextFile(cwd, "café notes.md", "draft\n");
+        yield* writeTextFile(cwd, "report.doc", "binary\0original");
         yield* git(cwd, ["add", "."]);
         yield* git(cwd, ["commit", "-m", "add files"]);
         yield* git(cwd, ["mv", "src/old.ts", "src/new.ts"]);
         yield* writeTextFile(cwd, "src/new.ts", "one\ntwo\nthree\nfour\n");
         yield* writeTextFile(cwd, "café notes.md", "draft\nedit\n");
+        yield* writeTextFile(cwd, "report.doc", "binary\0updated");
         const driver = yield* GitVcsDriver.GitVcsDriver;
 
         const status = yield* driver.statusDetails(cwd);
 
         assert.deepEqual(status.workingTree.files, [
           { path: "café notes.md", insertions: 1, deletions: 0 },
+          { path: "report.doc", insertions: 0, deletions: 0, binary: true },
           { path: "src/new.ts", insertions: 1, deletions: 0 },
           { path: "src/old.ts", insertions: 0, deletions: 0 },
         ]);
@@ -6126,6 +6160,18 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           stage: { filePaths: status.workingTree.files.map((file) => file.path) },
         });
         assert.equal(yield* git(cwd, ["status", "--porcelain"]), "");
+        yield* git(cwd, ["mv", "report.doc", "renamed.doc"]);
+        const binaryOnly = yield* driver.statusDetailsLocal(cwd, { includeBranchChanges: true });
+        assert.deepStrictEqual(binaryOnly.branchChanges, {
+          baseRef: null,
+          insertions: 0,
+          deletions: 0,
+          allBinary: true,
+        });
+        assert.deepStrictEqual(binaryOnly.workingTree.files, [
+          { path: "renamed.doc", insertions: 0, deletions: 0, binary: true },
+          { path: "report.doc", insertions: 0, deletions: 0, binary: true },
+        ]);
       }),
     );
 
