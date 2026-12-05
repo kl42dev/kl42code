@@ -188,6 +188,23 @@ export function openSkillTreeNative(
   const close = (fd: number) => {
     call("close", [I32], [fd]);
   };
+  const fileSystem = (fd: number) => {
+    const raw = Buffer.alloc(darwin ? 4096 : 256);
+    call(
+      darwin && architecture === "x64" ? "fstatfs$INODE64" : "fstatfs",
+      [I32, U8Array],
+      [fd, raw],
+    );
+    return raw;
+  };
+  const field = (raw: Buffer, offset: number, size: number) =>
+    raw
+      .subarray(offset, offset + size)
+      .toString()
+      .split("\0")[0]!;
+  const restricted = (operation: string) => {
+    throw new SkillTreeNativeError({ call: operation, reason: "io", code: "EPERM" });
+  };
   const stat = (fd: number, name?: string) => {
     const raw = Buffer.alloc(256);
     if (darwin) {
@@ -205,6 +222,37 @@ export function openSkillTreeNative(
     return decodeStat(raw, darwin);
   };
 
+  const checkAcl = (fd: number) => {
+    if (darwin) {
+      // ATTR_CMN_FLAGS followed by the extended-security attrreference (length at offset 12).
+      const request = Buffer.alloc(24);
+      request.writeUInt16LE(5);
+      request.writeUInt32LE(0x440000, 4);
+      const result = Buffer.alloc(16);
+      call(
+        "fgetattrlist",
+        [I32, U8Array, U8Array, I64, I32],
+        [fd, request, result, result.length, 0],
+      );
+      if (
+        result.readUInt32LE(0) !== 16 ||
+        result.readUInt32LE(12) !== 0 ||
+        result.readUInt32LE(4) !== 0
+      )
+        restricted("flags-or-acl");
+    } else {
+      const attrs = Buffer.alloc(65536);
+      const size = call("flistxattr", [I32, U8Array, I64], [fd, attrs, attrs.length], I64);
+      if (
+        attrs
+          .subarray(0, size)
+          .toString()
+          .split("\0")
+          .some((x) => x.startsWith("system.posix_acl_"))
+      )
+        restricted("acl");
+    }
+  };
   function* names(fd: number, options?: { readonly asciiOnly: true }) {
     // A separate open file description keeps enumeration from consuming the held fd's offset.
     const cursor = openDirectory(fd, ".");
@@ -274,12 +322,7 @@ export function openSkillTreeNative(
         call("linkat", [I32, String, I32, String, I32], [from, leaf(source), to, leaf(target), 0]);
       },
       isLocalStoreVolume: (fd: number) => {
-        const raw = Buffer.alloc(darwin ? 4096 : 256);
-        call(
-          darwin && architecture === "x64" ? "fstatfs$INODE64" : "fstatfs",
-          [I32, U8Array],
-          [fd, raw],
-        );
+        const raw = fileSystem(fd);
         if (darwin) {
           const local = (raw.readUInt32LE(64) & 0x1000) !== 0;
           const type = raw.subarray(72, 88).toString("ascii").split("\0")[0];
@@ -288,6 +331,62 @@ export function openSkillTreeNative(
         return [
           0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0xf2f52010, 0x01021994, 0x794c7630,
         ].includes(raw.readUInt32LE(0));
+      },
+      storeMount: (fd: number) => {
+        if (darwin) {
+          const raw = fileSystem(fd);
+          return {
+            id: raw.readBigUInt64LE(48) + "/" + field(raw, 88, 1024),
+            device: field(raw, 1112, 1024),
+            driver: field(raw, 72, 16),
+            writableLocal: (raw.readUInt32LE(64) & 0x1001) === 0x1000,
+          };
+        }
+        const raw = Buffer.alloc(256);
+        call("statx", [I32, String, I32, I32, U8Array], [fd, "", 0x1000, 0x1000, raw]);
+        if (!(raw.readUInt32LE(0) & 0x1000))
+          throw new SkillTreeNativeError({ call: "statx", reason: "unsupported" });
+        return {
+          id: raw.readBigUInt64LE(144).toString(),
+          device: raw.readUInt32LE(136) + ":" + raw.readUInt32LE(140),
+        };
+      },
+      darwinMountPoints: () => {
+        const api = architecture === "x64" ? "getfsstat$INODE64" : "getfsstat";
+        const capacity = call(api, [I64, I32, I32], [0, 0, 2]) + 1;
+        const bytes = Buffer.alloc(capacity * 2168);
+        const count = call(api, [U8Array, I32, I32], [bytes, bytes.length, 2]);
+        if (count >= capacity) throw new SkillTreeNativeError({ call: api, reason: "changed" });
+        return Array.from({ length: count }, (_, index) => field(bytes, index * 2168 + 88, 1024));
+      },
+      checkStoreOperand: (fd: number, writableDirectory: boolean) => {
+        if (writableDirectory)
+          call("faccessat", [I32, String, I32, I32], [fd, ".", 3, darwin ? 0x10 : 0x200]);
+        checkAcl(fd);
+        if (!darwin) {
+          const raw = Buffer.alloc(32);
+          call("ioctl", [I32, I64, U8Array], [fd, 0x80086601, raw]); // FS_IOC_GETFLAGS
+          if (raw.readUInt32LE(0) & 0x20100830) restricted("inode-flags");
+          call("ioctl", [I32, I64, U8Array], [fd, 0x801c581f, raw]); // FS_IOC_FSGETXATTR
+          if (raw.readUInt32LE(12) !== 0 || raw.readUInt32LE(0) & 0x200) restricted("project");
+        }
+      },
+      checkStoreBirth: (fd: number, directory: boolean) => {
+        checkAcl(fd);
+        const mask = darwin
+          ? call("getumask", [], [])
+          : Number.parseInt(
+              /^Umask:\s*([0-7]+)$/m.exec(
+                NodeFS.readFileSync("/proc/thread-self/status", "utf8"),
+              )?.[1] ?? "",
+              8,
+            );
+        if (!Number.isInteger(mask) || mask & 0o700 || (directory && stat(fd).mode & 0o2000))
+          restricted("creation-mode");
+      },
+      strongSync: (fd: number) => {
+        if (darwin) call("fcntl", [I32, I32], [fd, 51]); // F_FULLFSYNC
+        else call("fsync", [I32], [fd]);
       },
       setModifiedTime: (fd: number, nanoseconds: bigint) => {
         const timestamp = Buffer.alloc(32);

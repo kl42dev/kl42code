@@ -1,0 +1,136 @@
+// @effect-diagnostics nodeBuiltinImport:off - Offline admission reads the OS mount table and physical storage metadata.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import type { SkillTreeNative } from "../skills/skillTreeNative.ts";
+import { SecretStoreDiskError } from "./secretStoreFiles.ts";
+
+const profiles = { darwin: "apfs", linux: "ext4" } as const;
+const refuse = () => {
+  throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
+};
+const hostMetadata = {
+  read: (path: string) => NodeFS.readFileSync(path, "utf8"),
+  resolve: (path: string) => NodeFS.realpathSync.native(path),
+};
+const below = (mount: string, home: string) => mount.startsWith(home + "/");
+
+function diskInfo(device: string) {
+  if (!/^\/dev\/disk\d+(s\d+)*$/.test(device)) return refuse();
+  const options = { env: { LC_ALL: "C" }, stdio: "pipe" as const };
+  const plist = NodeChildProcess.execFileSync(
+    "/usr/sbin/diskutil",
+    ["info", "-plist", device],
+    options,
+  );
+  const json = NodeChildProcess.execFileSync(
+    "/usr/bin/plutil",
+    ["-convert", "json", "-o", "-", "--", "-"],
+    {
+      ...options,
+      input: plist,
+    },
+  );
+  const info: Record<string, unknown> & { APFSPhysicalStores?: { APFSPhysicalStore: string }[] } =
+    JSON.parse(json.toString());
+  if (info.DeviceNode !== device || info.Internal !== true || info.Writable !== true)
+    return refuse();
+  return info;
+}
+
+function physicalAPFS(device: string) {
+  const volume = diskInfo(device);
+  const stores = volume.APFSPhysicalStores;
+  if (volume.FilesystemType !== profiles.darwin || stores?.length !== 1) return false;
+  const disk = diskInfo("/dev/" + stores[0]!.APFSPhysicalStore);
+  return (
+    disk.SolidState === true &&
+    disk.SystemImage === false &&
+    disk.BusProtocol === "Apple Fabric" &&
+    typeof disk.DeviceTreePath === "string" &&
+    disk.DeviceTreePath.startsWith("IODeviceTree:/")
+  );
+}
+
+function persistentExt4(
+  id: string,
+  device: string,
+  home: string,
+  { read, resolve }: typeof hostMetadata,
+) {
+  const entries = read("/proc/self/mountinfo")
+    .trimEnd()
+    .split("\n")
+    .map((line) => line.split(" "));
+  const point = (entry: string[]) =>
+    entry[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+      String.fromCharCode(parseInt(octal, 8)),
+    );
+  if (entries.some((entry) => below(point(entry), home))) return false;
+  const entry = entries.find((fields) => fields[0] === id);
+  if (
+    !entry ||
+    entry[2] !== device ||
+    entry[3] !== "/" ||
+    entries.some((other) => other !== entry && other[2] === device && other[3] === "/")
+  )
+    return false;
+  const sep = entry.indexOf("-");
+  if (
+    sep < 6 ||
+    entry[sep + 1] !== profiles.linux ||
+    !entry[5]!.split(",").includes("rw") ||
+    !entry[sep + 3]?.split(",").includes("rw")
+  )
+    return false;
+  const physical = resolve("/sys/dev/block/" + device);
+  if (
+    !/^\/sys\/devices\/pci[^/]*\/.*\/(nvme|ata\d+)\//.test(physical) ||
+    /\/(virtio\d+|usb\d+)\//.test(physical)
+  )
+    return false;
+  const name = NodePath.basename(physical);
+  if (
+    !/^(nvme\d+n\d+(p\d+)?|sd[a-z]+\d*)$/.test(name) ||
+    !read("/run/udev/data/b" + device)
+      .split("\n")
+      .includes("E:ID_FS_TYPE=ext4")
+  )
+    return false;
+  const options = read("/proc/fs/ext4/" + name + "/options")
+    .trim()
+    .split(/[\s,]+/);
+  return (
+    read("/proc/fs/jbd2/" + name + "-8/info").length > 0 &&
+    options.includes("data=ordered") &&
+    (options.includes("barrier") || options.includes("barrier=1")) &&
+    !options.some((opt) => ["nobarrier", "barrier=0", "noload", "norecovery"].includes(opt))
+  );
+}
+
+export function qualifyConversionVolume(
+  native: SkillTreeNative,
+  fd: number,
+  base: string,
+  metadata = hostMetadata,
+) {
+  try {
+    const mount = native.storeMount(fd);
+    const home = metadata.resolve(base);
+    if (mount.driver !== undefined) {
+      if (mount.driver !== profiles.darwin || !mount.writableLocal || !physicalAPFS(mount.device))
+        return refuse();
+      const mountPoint = mount.id.slice(mount.id.indexOf("/") + 1);
+      if (
+        native
+          .darwinMountPoints()
+          .some((path) => below(path, home) || below(path, mountPoint + home))
+      )
+        return refuse();
+    } else if (!persistentExt4(mount.id, mount.device, home, metadata)) return refuse();
+    return mount.id;
+  } catch {
+    return refuse();
+  }
+}
