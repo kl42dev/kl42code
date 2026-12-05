@@ -610,7 +610,7 @@ export class BackupSecretStoreError extends Schema.TaggedError<
 }
 
 const isBackupSecretStoreError = Schema.is(BackupSecretStoreError);
-const MAX_BACKUP_RECORD_DESCRIPTORS = 512;
+const MAX_BACKUP_RECORD_DESCRIPTORS = 4096;
 const BACKUP_DESCRIPTOR_HEADROOM = 8;
 let pinnedBackupDescriptors = 0;
 

@@ -940,8 +940,9 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const sealed = path.join(fixture.stateDir, "secrets-v2");
+        const recordLimit = 4096;
         yield* Effect.forEach(
-          Array.from({ length: 510 }, (_, index) => index),
+          Array.from({ length: recordLimit - 2 }, (_, index) => index),
           (index) =>
             fs.writeFile(path.join(sealed, `budget-${index}.bin`), Buffer.alloc(57), {
               mode: 0o600,
@@ -958,7 +959,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         yield* Effect.scoped(
           Effect.gen(function* () {
             const full = yield* source.capture(maxClearBytes);
-            assert.lengthOf(full.records, 512);
+            assert.lengthOf(full.records, recordLimit);
             const contended = yield* otherSource.capture(maxClearBytes).pipe(Effect.flip);
             assert.propertyVal(contended, "reason", "descriptor_budget");
           }),
@@ -967,7 +968,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         yield* store.set("one-over", Buffer.alloc(1));
         const capped = yield* Effect.scoped(source.capture(maxClearBytes)).pipe(Effect.flip);
         assert.propertyVal(capped, "reason", "record_count");
-        assert.include(capped.message, "512");
+        assert.include(capped.message, String(recordLimit));
         assert.notInclude(capped.message, "retry");
         yield* store.set("first", Buffer.from([4]));
       }),
