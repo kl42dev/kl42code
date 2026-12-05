@@ -61,6 +61,15 @@ export function decodeSkillHistoryCursor(
 const isTargetIdentity = Schema.is(SkillOperationTargetIdentity);
 const isReason = Schema.is(SkillOperationReason);
 const isWireIdentity = Schema.is(SkillOperationWireTargetIdentity);
+const decodeHistoryPlanMetadata = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      direction: Schema.Literals(["forward", "undo", "repair"]),
+      mode: Schema.NullOr(Schema.String),
+      originalTargetIdentity: Schema.NullOr(Schema.String),
+    }),
+  ),
+);
 
 /** @public Shares the wire identity projection with Preview and Apply. */
 export function toSkillWireTargetIdentity(
@@ -79,12 +88,11 @@ type HistoryRow = Pick<
   readonly kind: SkillPlacementActionKind;
   readonly undoOfOpId: SkillOperationId | null;
   readonly repairsOpId: SkillOperationId | null;
-  readonly mode: unknown;
-  readonly direction: unknown;
-  readonly originalTargetIdentity: unknown;
+  readonly planMetadata: string | null;
 };
 
 function donePrefix(steps: ReadonlyArray<SkillHistoryMarker>): number | null {
+  if (steps.length === 0) return null;
   let done = 0;
   for (const [ordinal, step] of steps.entries()) {
     if (step.ordinal !== ordinal || (step.state === "pending" && step.receipt !== null))
@@ -104,34 +112,41 @@ export function toSkillOperationHistoryEntry(
     readonly finish: SkillFinishDetails | null;
   } | null,
 ): SkillOperationHistoryEntry {
-  const { opId, status, createdAt, finishedAt, targetIdentity: identity, direction } = row;
+  const { opId, status, createdAt, finishedAt, targetIdentity: identity, planMetadata } = row;
+  const plan =
+    planMetadata === null ? null : Option.getOrNull(decodeHistoryPlanMetadata(planMetadata));
   const targets: SkillOperationTargetOutcome[] = [];
   if (identity !== null && evidence !== undefined) {
+    const originalIdentity = plan?.originalTargetIdentity;
     const targetIdentity = toSkillWireTargetIdentity(
-      isTargetIdentity(row.originalTargetIdentity) ? row.originalTargetIdentity : identity,
+      isTargetIdentity(originalIdentity) ? originalIdentity : identity,
     );
     const done = evidence === null ? null : donePrefix(evidence.steps);
-    const complete =
-      evidence !== null && evidence.steps.length > 0 && done === evidence.steps.length;
+    const complete = done !== null && done === evidence?.steps.length;
     if (status !== "pending" || complete || done === null) {
-      const expected = complete ? "applied" : done === 0 ? "conflict" : "partial";
-      const outcome = evidence?.finish?.targets.find(({ ordinal }) => ordinal === 0);
+      const progress = complete ? "applied" : done === 0 ? "conflict" : "partial";
+      const finish = evidence?.finish;
+      const dispositions = finish?.targets ?? [];
+      const [outcome] = dispositions;
+      const attributed =
+        outcome === undefined || (dispositions.length === 1 && outcome.ordinal === 0);
+      const disposition = outcome?.status ?? status;
+      const targetStatus =
+        disposition === "repair-required" && (status === "repair-required" || status === "retired")
+          ? "repair-required"
+          : progress;
       const proved =
         done !== null &&
-        evidence !== null &&
-        evidence.steps.length > 0 &&
-        (outcome === undefined
-          ? status === expected || status === "pending"
-          : outcome.status === expected);
-      const receipt = complete ? evidence.steps.at(-1)?.receipt : undefined;
-      const reason =
-        done === null
-          ? undefined
-          : (outcome?.reason ??
-            (receipt?.kind === "repair-ack" ? receipt.disposition : evidence?.finish?.reason));
+        attributed &&
+        (disposition === targetStatus || (outcome === undefined && status === "pending"));
+      const receipt = complete ? evidence?.steps.at(-1)?.receipt : undefined;
+      const reason = proved
+        ? (outcome?.reason ??
+          (receipt?.kind === "repair-ack" ? receipt.disposition : finish?.reason))
+        : undefined;
       targets.push({
         targetIdentity,
-        status: proved ? expected : "repair-required",
+        status: proved ? targetStatus : "repair-required",
         ...(isReason(reason) ? { reason } : {}),
       });
     }
@@ -144,16 +159,11 @@ export function toSkillOperationHistoryEntry(
     operationClass: skillOperationClass(row.kind),
     action:
       row.kind === "update"
-        ? { kind: "update", mode: row.mode === "link" ? "link" : "copy" }
+        ? { kind: "update", mode: plan?.mode === "link" ? "link" : "copy" }
         : { kind: row.kind },
     direction:
-      direction === "forward" || direction === "undo" || direction === "repair"
-        ? direction
-        : row.repairsOpId !== null
-          ? "repair"
-          : row.undoOfOpId !== null
-            ? "undo"
-            : "forward",
+      plan?.direction ??
+      (row.repairsOpId !== null ? "repair" : row.undoOfOpId !== null ? "undo" : "forward"),
     targetIdentity: identity === null ? null : toSkillWireTargetIdentity(identity),
     targets,
   };

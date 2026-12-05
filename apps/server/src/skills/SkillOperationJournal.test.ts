@@ -1,7 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Inspect POSIX directory identity and modes in real-FS tests.
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
-import { assert, it, vi } from "@effect/vitest";
+import { assert, expect, it, vi } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AuthSessionId, EnvironmentId, ProjectId } from "@t3tools/contracts";
 import {
@@ -6162,22 +6162,65 @@ it.effect(
     }).pipe(Effect.provide(setup)),
 );
 
-it.effect.each(["settlement", "marker", "marker blob", "redacted direction"] as const)(
-  "preserves history metadata with %s evidence",
-  (scenario) =>
+const linkHistoryEnvelope = {
+  executorVersion: 1,
+  direction: "undo",
+  plan: { mode: "link", originalTargetIdentity: `skill:v1:${"a".repeat(64)}` },
+};
+
+const tolerantHistoryCases = [
+  { scenario: "settlement" },
+  { scenario: "marker" },
+  { scenario: "marker blob" },
+  { scenario: "redacted direction" },
+  {
+    scenario: "wide mode",
+    plan: { ...linkHistoryEnvelope, plan: { ...linkHistoryEnvelope.plan, mode: 2 ** 53 } },
+  },
+  { scenario: "wide direction", plan: { ...linkHistoryEnvelope, direction: 2 ** 53 } },
+  {
+    scenario: "wide original identity",
+    plan: {
+      ...linkHistoryEnvelope,
+      plan: { ...linkHistoryEnvelope.plan, originalTargetIdentity: 2 ** 53 },
+    },
+  },
+  { scenario: "boolean version", plan: { ...linkHistoryEnvelope, executorVersion: true } },
+  {
+    scenario: "object original identity",
+    plan: {
+      ...linkHistoryEnvelope,
+      plan: { ...linkHistoryEnvelope.plan, originalTargetIdentity: { version: 2 } },
+    },
+  },
+  {
+    scenario: "missing direction",
+    plan: { executorVersion: 1, plan: linkHistoryEnvelope.plan },
+  },
+  { scenario: "unrecognized direction", plan: { ...linkHistoryEnvelope, direction: "legacy" } },
+] as const;
+
+it.effect.each(tolerantHistoryCases)(
+  "preserves history metadata with $scenario evidence",
+  (variant) =>
     Effect.gen(function* () {
       const { use: open } = yield* fixture();
       yield* open(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           const journal = yield* SkillOperationJournal;
+          const { scenario } = variant;
+          const journalTarget = `skill:v1:${"b".repeat(64)}`;
           const old = yield* journal.reserve({
-            ...input("evidence-old", "/private/old"),
-            plan: {
-              executorVersion: 1,
-              direction: "undo",
-              plan: { mode: "link", witness: { path: "/private/old" } },
-            },
+            ...input("evidence-old", "plan" in variant ? journalTarget : "/private/old"),
+            plan:
+              "plan" in variant
+                ? variant.plan
+                : {
+                    executorVersion: 1,
+                    direction: "undo",
+                    plan: { mode: "link", witness: { path: "/private/old" } },
+                  },
             steps: [{ preimage: "before", postimage: "after", undo: null }],
           });
           const { opId } = old.operation;
@@ -6189,6 +6232,57 @@ it.effect.each(["settlement", "marker", "marker blob", "redacted direction"] as 
           });
           yield* TestClock.setTime(1);
           const healthy = yield* journal.reserve(input("evidence-new", "/private/new"));
+          if ("plan" in variant) {
+            for (const includePaths of [true, false]) {
+              for (const [view, filter] of [
+                ["sentinel", { limit: 1 }],
+                ["visible", { limit: 2 }],
+                ["exact", { limit: 1, onlyOpId: opId }],
+              ] as const) {
+                const read = yield* Effect.exit(
+                  journal.listHistoryPage({ includePaths, ...filter }),
+                );
+                const label = `${includePaths ? "detailed" : "redacted"} ${view}`;
+                expect.soft(read, label).toMatchObject({ _tag: "Success" });
+                if (Exit.isFailure(read)) continue;
+
+                const rows = read.value;
+                expect
+                  .soft(
+                    rows.map((item) => item.opId),
+                    label,
+                  )
+                  .toEqual(view === "exact" ? [opId] : [healthy.operation.opId, opId]);
+                expect.soft(rows.at(-1), label).toMatchObject({
+                  status: "applied",
+                  action: { kind: "update", mode: "copy" },
+                  direction: "forward",
+                  targetIdentity: includePaths ? journalTarget : null,
+                  targets:
+                    includePaths && view !== "sentinel"
+                      ? [{ targetIdentity: journalTarget, status: "applied", reason: "resolved" }]
+                      : [],
+                });
+                if (view === "sentinel") {
+                  const first = toSkillHistoryResult(historyEnvironment, rows, 1);
+                  assert.isTrue(isHistoryResult(first));
+                  assert.deepEqual(first.operations, [rows[0]!]);
+                  const before = decodeSkillHistoryCursor(historyEnvironment, first.nextCursor!);
+                  assert.deepEqual(before, { time: 1, opId: healthy.operation.opId });
+                  const continued = yield* journal.listHistoryPage({
+                    includePaths,
+                    limit: 1,
+                    before: before!,
+                  });
+                  assert.deepEqual(
+                    continued.map((item) => item.opId),
+                    [opId],
+                  );
+                }
+              }
+            }
+            return;
+          }
           if (scenario === "redacted direction") {
             const [detail] = yield* journal.listHistoryPage({
               includePaths: true,
@@ -6253,6 +6347,117 @@ it.effect.each(["settlement", "marker", "marker blob", "redacted direction"] as 
         }),
       );
     }).pipe(Effect.provide(setup)),
+);
+
+it.effect.each([
+  {
+    scenario: "contradictory disposition",
+    ordinal: 0,
+    disposition: "conflict",
+    removeMarkers: false,
+  },
+  { scenario: "missing markers", ordinal: 0, disposition: "applied", removeMarkers: true },
+  { scenario: "ordinal one", ordinal: 1, disposition: "conflict", removeMarkers: false },
+] as const)(
+  "omits the reason from an unproved target with $scenario",
+  ({ ordinal, disposition, removeMarkers }) =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const journal = yield* SkillOperationJournal;
+          const {
+            operation: { opId },
+          } = yield* journal.reserve({
+            ...input("history-unproved"),
+            steps: [{ preimage: "before", postimage: "after", undo: null }],
+          });
+          yield* journal.markStepDone(opId, 0, { version: 1, kind: "absent" });
+          yield* journal.finish(opId, "applied", {
+            version: 1,
+            reason: "resolved",
+            targets: [{ ordinal, status: disposition, reason: "resolved" }],
+          });
+          if (removeMarkers) yield* sql`DELETE FROM skill_operation_steps WHERE op_id = ${opId}`;
+
+          const [paged] = yield* journal.listHistoryPage({ includePaths: true, limit: 2 });
+          const [exact] = yield* journal.listHistoryPage({
+            includePaths: true,
+            limit: 1,
+            onlyOpId: opId,
+          });
+          assert.deepEqual(paged, exact);
+          assert.equal(exact?.status, "applied");
+          assert.deepEqual(exact?.targets, [
+            { targetIdentity: exact!.targetIdentity!, status: "repair-required" },
+          ]);
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect("keeps the reasons of an explicit repair settlement and an acknowledgement receipt", () =>
+  Effect.gen(function* () {
+    const { use: open } = yield* fixture();
+    yield* open(
+      SkillOperationJournal.use((journal) =>
+        Effect.gen(function* () {
+          const steps = [{ preimage: "before", postimage: "after", undo: null }];
+          const { operation: original } = yield* journal.reserve({
+            ...input("history-repair"),
+            steps,
+          });
+          yield* journal.finish(original.opId, "repair-required", {
+            version: 1,
+            targets: [{ ordinal: 0, status: "repair-required", reason: "changed-copy" }],
+          });
+          const [before] = yield* journal.listHistoryPage({
+            includePaths: true,
+            limit: 1,
+            onlyOpId: original.opId,
+          });
+          const unresolved = [
+            {
+              targetIdentity: before!.targetIdentity!,
+              status: "repair-required",
+              reason: "changed-copy",
+            },
+          ] as const;
+          assert.deepEqual(before?.targets, unresolved);
+
+          const { operation: repair } = yield* journal.reserve(
+            { ...input("history-acknowledge", "/private/repair"), steps },
+            admissionOf([], {
+              related: { opId: original.opId, purpose: "repair", mode: "acknowledge" },
+            }),
+          );
+          yield* journal.markStepDone(repair.opId, 0, {
+            version: 1,
+            kind: "repair-ack",
+            disposition: "checkout-gone",
+            placementId: null,
+          });
+          yield* journal.finishRepair(repair.opId, original.opId, "checkout-gone", undefined, {
+            version: 1,
+            targets: [],
+          });
+          const history = yield* journal.listHistoryPage({ includePaths: true, limit: 2 });
+          const retired = history.find(({ opId }) => opId === original.opId);
+          const applied = history.find(({ opId }) => opId === repair.opId);
+          assert.equal(retired?.status, "retired");
+          assert.deepEqual(retired?.targets, unresolved);
+          assert.deepEqual(applied?.targets, [
+            {
+              targetIdentity: applied!.targetIdentity!,
+              status: "applied",
+              reason: "checkout-gone",
+            },
+          ]);
+        }),
+      ),
+    );
+  }).pipe(Effect.provide(setup)),
 );
 
 it.effect("uses the history index for the first page and a deep seek", () =>

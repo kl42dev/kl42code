@@ -318,6 +318,24 @@ it("keeps repair acknowledgement disclosures and alternate dispositions in the r
   assert.isTrue(valid(refused));
   assert.isTrue(valid({ ...refused, kind: "unchanged", reason: "already-current" }));
   assert.isFalse(valid({ ...refused, reviewId: opId }));
+
+  const setupRepair = {
+    ...ready,
+    action: { kind: "setup" },
+    direction: "repair",
+    targets: [],
+    offeredDispositions: ["acknowledge"],
+  };
+  const setupAcknowledgement = "release-claim-keep-directories-and-claude-alias";
+  const setupReview = { ...setupRepair, setupAcknowledgement };
+  const decode = Schema.decodeUnknownSync(Skills.SkillOperationPreviewResult);
+  const encode = Schema.encodeSync(Skills.SkillOperationPreviewResult);
+  const decoded = decode(setupReview, { onExcessProperty: "error" });
+  assert.propertyVal(decoded, "setupAcknowledgement", setupAcknowledgement);
+  assert.deepEqual(decode(encode(decoded)), decoded);
+  assert.notProperty(decode(setupRepair), "setupAcknowledgement");
+  assert.isFalse(valid({ ...setupRepair, setupAcknowledgement: "release-claim" }));
+  assert.isFalse(valid({ ...refused, setupAcknowledgement }));
 });
 
 it("bounds Apply outcomes and history pages and keeps journal-only fields off the wire", () => {

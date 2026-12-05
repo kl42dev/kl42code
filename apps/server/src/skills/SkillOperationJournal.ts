@@ -376,9 +376,7 @@ type HistoryPageRow = Pick<
   | "finishDetailsJson"
 > & {
   readonly kind: SkillPlacementActionKind;
-  readonly mode: unknown;
-  readonly direction: unknown;
-  readonly originalTargetIdentity: unknown;
+  readonly planMetadata: string | null;
 };
 export type SkillHistoryMarker = Pick<JournalStep, "ordinal" | "state" | "receipt">;
 type HistoryOptions = { readonly includePaths: boolean };
@@ -2651,11 +2649,6 @@ const make = Effect.gen(function* () {
   });
 
   const isHistoryLimit = Schema.is(SkillOperationHistoryLimit);
-  const historyPlanField = (path: string) => sql`
-    CASE WHEN length(CAST(plan_json AS BLOB)) <= ${planBytesLimit}
-      AND json_extract(plan_json, '$.executorVersion') = 1
-      THEN json_extract(plan_json, ${path}) END
-  `;
   const listHistoryPage = Effect.fn("SkillOperationJournal.listHistoryPage")(function* ({
     includePaths,
     limit,
@@ -2691,9 +2684,21 @@ const make = Effect.gen(function* () {
     >`
       SELECT op_id AS opId, operation_kind AS kind, status, created_at AS createdAt, finished_at AS finishedAt,
         undo_of_op_id AS undoOfOpId, repairs_op_id AS repairsOpId,
-        ${historyPlanField("$.direction")} AS direction,
-        ${historyPlanField("$.plan.mode")} AS mode,
-        ${includePaths ? historyPlanField("$.plan.originalTargetIdentity") : sql`NULL`} AS originalTargetIdentity,
+        CASE
+          WHEN typeof(plan_json) <> 'text' OR length(CAST(plan_json AS BLOB)) > ${planBytesLimit}
+            OR NOT json_valid(plan_json) THEN NULL
+          WHEN json_type(plan_json) = 'object'
+            AND json_type(plan_json, '$.executorVersion') = 'integer'
+            AND json_extract(plan_json, '$.executorVersion') = 1
+            AND json_extract(plan_json, '$.direction') IN ('forward', 'undo', 'repair')
+            AND COALESCE(json_type(plan_json, '$.plan.mode'), 'text') = 'text'
+            AND COALESCE(json_type(plan_json, '$.plan.originalTargetIdentity'), 'text') = 'text'
+          THEN json_object(
+            'direction', json_extract(plan_json, '$.direction'),
+            'mode', json_extract(plan_json, '$.plan.mode'),
+            'originalTargetIdentity', ${includePaths ? sql`json_extract(plan_json, '$.plan.originalTargetIdentity')` : sql`NULL`}
+          )
+        END AS planMetadata,
         ${includePaths ? sql`target_identity` : sql`NULL`} AS targetIdentity,
         ${includePaths ? sql`finish_details_json` : sql`NULL`} AS finishDetailsJson,
         ${

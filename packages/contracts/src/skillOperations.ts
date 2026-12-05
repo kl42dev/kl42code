@@ -478,6 +478,7 @@ const PreviewResult = Union([
     undo: Inverse,
     readiness: boundedTargets(SkillLinkReadiness),
     disclosures: optionalKey(RepairDisclosures),
+    setupAcknowledgement: optionalKey(Literal("release-claim-keep-directories-and-claude-alias")),
     manualClearNotice: optionalKey(
       exactStruct({ reason: Literal("repair-manual-clear"), guidance: PathText }),
     ),
