@@ -5,7 +5,6 @@ import * as Ops from "@t3tools/contracts/skillOperations";
 import * as Schema from "effect/Schema";
 
 import type { ProvedSetupTarget, ProvedTarget } from "./SkillMutationTarget.ts";
-import { isCopySummaryOverArchiveCap } from "./skillCopyDecisions.ts";
 import type { PreparedCopyPacket } from "./skillCopyPacket.ts";
 import type { CopyObservedTree, CopyPersistedPlan } from "./skillCopyRecovery.ts";
 import { toSkillWireTargetIdentity } from "./skillOperationHistory.ts";
@@ -14,6 +13,7 @@ import type {
   CopyRepairObservedLeaf,
 } from "./skillOperationRepairDecisions.ts";
 import type { SetupForwardStepKind, SetupUndoStepKind } from "./skillSetupRecovery.ts";
+import { SKILL_TREE_ARCHIVE_MAX_BYTES } from "./skillTreeArchive.ts";
 
 export type ReadyPlacementPreview = Extract<Ops.SkillOperationPreviewResult, { kind: "ready" }>;
 type Action = ReadyPlacementPreview["action"];
@@ -95,8 +95,7 @@ export function copyPreview(
   if (typeof publication === "string") after = image("directory", publication);
   if (typeof publication === "object") {
     after = preparedCopyImage(publication);
-    const entryCount = publication.fileCount + 1;
-    if (isCopySummaryOverArchiveCap({ entryCount, totalBytes: publication.totalBytes }))
+    if (publication.archiveBytes > SKILL_TREE_ARCHIVE_MAX_BYTES)
       inverse = { available: false, reason: "preimage-too-large" };
   }
   const direction = mode.startsWith("undo-") ? "undo" : "forward";

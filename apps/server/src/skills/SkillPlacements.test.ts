@@ -5672,6 +5672,88 @@ describe("SkillPlacements (C4 Copy Undo)", () => {
             if (bigUndoPreview.status === "refused") {
               assert.strictEqual(bigUndoPreview.reason, "undo-unavailable");
             }
+
+            const cap = 16 * 1024 * 1024;
+            const skillMd =
+              "---\nname: undo-limit\ndescription: Undo limit\nmetadata:\n  value: 7\n---\n";
+            const directories = ["support", "support/shared"];
+            const files = ["a", "b"].map((char) => `support/shared/${char.repeat(80)}.bin`);
+            // Header followed by one record for each path, including the root.
+            const archivePaths = ["", ...directories, "SKILL.md", ...files];
+            const overhead =
+              20 + archivePaths.reduce((sum, path) => sum + 10 + Buffer.byteLength(path), 0);
+            for (const extra of [0, 1]) {
+              const half = 8 * 1024 * 1024;
+              const leaf = `UndoLimit-${extra}`;
+              const ref = yield* fx.importPackage(library, {
+                packageId: `ws-undo-limit-${extra}`,
+                componentId: "undo-limit",
+                skillMd,
+                supportFiles: [
+                  { path: files[0]!, bytes: Buffer.alloc(half, 0x61) },
+                  {
+                    path: files[1]!,
+                    bytes: Buffer.alloc(
+                      cap - overhead - Buffer.byteLength(skillMd) - half + extra,
+                      0x62,
+                    ),
+                  },
+                ],
+              });
+              const preview = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf,
+                ref,
+              });
+              assert.strictEqual(preview.status, "ready");
+              if (preview.status !== "ready") throw new Error("Expected Install review");
+              assert.strictEqual(preview.provenance.kind, "db-only");
+              assert.strictEqual(preview.files.totalBytes + overhead, cap + extra);
+              assert.deepStrictEqual(
+                preview.wirePreview.undo,
+                extra === 0
+                  ? { available: true }
+                  : { available: false, reason: "preimage-too-large" },
+              );
+              assert.deepStrictEqual(
+                preview.wirePreview.targets[0]!.inverse,
+                preview.wirePreview.undo,
+              );
+              if (extra !== 0) continue;
+
+              const installed = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: SkillOperationRequestId.make("uinst-apply-limit"),
+              });
+              assert.strictEqual(installed.operation.status, "applied");
+              const undo = yield* placements.previewCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                opId: installed.operation.opId,
+              });
+              assert.strictEqual(undo.status, "ready");
+              if (undo.status !== "ready") throw new Error("Expected Undo review");
+              const undone = yield* placements.applyCopyUndo({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: undo.reviewId,
+                requestId: SkillOperationRequestId.make("uinst-undo-limit"),
+              });
+              assert.strictEqual(undone.operation.status, "applied");
+              const archive = yield* journal.locateUndo(
+                undone.operation.opId,
+                "filesystem",
+                "undo",
+              );
+              assert.strictEqual(
+                archive.locators.find((item) => item?.byteLength)?.byteLength,
+                cap,
+              );
+            }
           }).pipe(Effect.provide(fx.defaultLayer));
         }),
       ),
