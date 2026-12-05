@@ -6745,6 +6745,7 @@
   "55e008c7335ccee3": "Proveedores de control de versiones · {environment}",
   "3bd42b40bd62ca11": "Proveedores de control de versiones",
   "041bf54373c3df46": "Volver a escanear",
+  "c4bccb6fe51bf1ae": "Actualiza Git en este servidor. Esta versión ignora los ajustes de T3 para los hooks, la supervisión de archivos y la visualización de firmas en las operaciones automáticas. Las operaciones automáticas de Git continuarán.",
   "1b4b9e3df3a28358": "Ofrecer {provider} al añadir o publicar un proyecto",
   "7b09564f31eb8171": "acceso de lectura y escritura a pull requests y contenido",
   "b3ff5f75f48cfaf5": "Un token guardado aquí se usa antes que {envVar} y el inicio de sesión de {cliName}, así que {provider} funciona sin {cliLabel}. Dale {access}.",

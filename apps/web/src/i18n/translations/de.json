@@ -12274,6 +12274,7 @@
   "5b17411e32ec9ee8": "Installiere Git auf dem Server, füge optionale Hosting-Integrationen oder Anmeldedaten hinzu, die dein Arbeitsbereich braucht, und scanne dann erneut.",
   "52f500fa58827159": "Server-Umgebung erneut scannen",
   "3bd42b40bd62ca11": "Versionskontrollanbieter",
+  "c4bccb6fe51bf1ae": "Aktualisieren Sie Git auf diesem Server. Diese Version ignoriert die Einstellungen von T3 für Hooks, die Dateiüberwachung und die Signaturanzeige bei automatischen Git-Vorgängen. Automatische Git-Vorgänge werden fortgesetzt.",
   "d6738114d4de6d92": [
     "Unterstützung für ",
     {

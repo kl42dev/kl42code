@@ -6745,6 +6745,7 @@
   "55e008c7335ccee3": "Fournisseurs de gestion de versions · {environment}",
   "3bd42b40bd62ca11": "Fournisseurs de gestion de versions",
   "041bf54373c3df46": "Relancer l’analyse",
+  "c4bccb6fe51bf1ae": "Mettez à jour Git sur ce serveur. Cette version ignore les réglages de T3 relatifs aux hooks, à la surveillance des fichiers et à l’affichage des signatures lors des opérations automatiques. Les opérations Git automatiques se poursuivront.",
   "1b4b9e3df3a28358": "Proposer {provider} lors de l’ajout ou de la publication d’un projet",
   "7b09564f31eb8171": "accès en lecture et en écriture aux pull requests et au contenu",
   "b3ff5f75f48cfaf5": "Un jeton enregistré ici est utilisé avant {envVar} et la connexion {cliName}, donc {provider} fonctionne sans {cliLabel}. Accordez-lui {access}.",

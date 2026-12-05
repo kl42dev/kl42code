@@ -6735,6 +6735,7 @@
   "55e008c7335ccee3": "版本控制提供方 · {environment}",
   "3bd42b40bd62ca11": "版本控制提供方",
   "041bf54373c3df46": "重新扫描",
+  "c4bccb6fe51bf1ae": "请升级此服务器上的 Git。此版本会忽略 T3 在自动 Git 操作中针对钩子、文件监控和签名显示的设置。自动 Git 操作将继续执行。",
   "1b4b9e3df3a28358": "添加或发布项目时提供 {provider} 选项",
   "7b09564f31eb8171": "PR 和内容的读写权限",
   "b3ff5f75f48cfaf5": "此处保存的 token 优先于 {envVar} 和 {cliName} 登录，因此无需 {cliLabel} 即可使用 {provider}。请授予它 {access}。",

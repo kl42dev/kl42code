@@ -12282,6 +12282,7 @@
   "5b17411e32ec9ee8": "Install Git on the server, add optional hosting integrations or credentials your workspace needs, then rescan.",
   "52f500fa58827159": "Rescan server environment",
   "3bd42b40bd62ca11": "Source control providers",
+  "c4bccb6fe51bf1ae": "Upgrade Git on this server. This version ignores T3's automatic hook, file-monitor and signature-display settings. Automatic Git work will continue.",
   "d6738114d4de6d92": [
     "Support for ",
     {

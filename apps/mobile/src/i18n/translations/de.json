@@ -6751,6 +6751,7 @@
   "55e008c7335ccee3": "Versionskontrollanbieter · {environment}",
   "3bd42b40bd62ca11": "Versionskontrollanbieter",
   "041bf54373c3df46": "Erneut scannen",
+  "c4bccb6fe51bf1ae": "Aktualisieren Sie Git auf diesem Server. Diese Version ignoriert die Einstellungen von T3 für Hooks, die Dateiüberwachung und die Signaturanzeige bei automatischen Git-Vorgängen. Automatische Git-Vorgänge werden fortgesetzt.",
   "1b4b9e3df3a28358": "{provider} beim Hinzufügen oder Veröffentlichen eines Projekts anbieten",
   "7b09564f31eb8171": "Lese- und Schreibzugriff auf Pull Requests und Inhalte",
   "b3ff5f75f48cfaf5": "Ein hier gespeichertes Token wird vor {envVar} und dem {cliName}-Login verwendet, sodass {provider} ohne {cliLabel} funktioniert. Gib ihm {access}.",

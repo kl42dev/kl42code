@@ -92,6 +92,7 @@ export function sourceControlProviderSummary(
 export function SourceControlProvidersSection(props: {
   readonly environments: readonly SettingsTarget[];
   readonly canWrite: (environmentId: EnvironmentId) => boolean;
+  readonly showProviders: boolean;
 }) {
   const gt = useGT();
   return (
@@ -106,6 +107,7 @@ export function SourceControlProvidersSection(props: {
               : gt("Source control providers")
           }
           disabled={!props.canWrite(environment.environmentId)}
+          showProviders={props.showProviders}
         />
       ))}
     </>
@@ -116,6 +118,7 @@ function EnvironmentProviders(props: {
   readonly environment: SettingsTarget;
   readonly title: string;
   readonly disabled: boolean;
+  readonly showProviders: boolean;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -129,11 +132,12 @@ function EnvironmentProviders(props: {
     label: "save source control providers",
   });
   const navigation = useNavigation();
-  const items = discovery.data?.sourceControlProviders ?? [];
+  const items = props.showProviders ? (discovery.data?.sourceControlProviders ?? []) : [];
+  const hasGitAdvisory = discovery.data?.gitAdvisory === "settings-channel-unavailable";
   const offered = environment.serverConfig.settings.offeredSourceControlProviders;
   const disabled = props.disabled || !canUpdate;
-  if (items.length === 0) {
-    return discovery.error ? (
+  if (items.length === 0 && !hasGitAdvisory) {
+    return props.showProviders && discovery.error ? (
       <SettingsSection title={props.title} footer={discovery.error}>
         <View className="p-4">
           <Button label={gt("Scan again")} tone="secondary" onPress={discovery.refresh} />
@@ -143,6 +147,13 @@ function EnvironmentProviders(props: {
   }
   return (
     <SettingsSection title={props.title}>
+      {hasGitAdvisory ? (
+        <Text textRole="footnote" className="px-4 py-3 text-warning-foreground">
+          {gt(
+            "Upgrade Git on this server. This version ignores T3's automatic hook, file-monitor and signature-display settings. Automatic Git work will continue.",
+          )}
+        </Text>
+      ) : null}
       {items.map((item, index) => {
         const definition = sourceControlClients.find(item.kind);
         return (
@@ -159,7 +170,7 @@ function EnvironmentProviders(props: {
             detail={Option.getOrNull(item.version)}
             description={sourceControlProviderSummary(item, messages)}
             ready={sourceControlProviderReady(item)}
-            separated={index > 0}
+            separated={hasGitAdvisory || index > 0}
             {...(definition?.credentials || definition?.settings
               ? {
                   onPress: () =>

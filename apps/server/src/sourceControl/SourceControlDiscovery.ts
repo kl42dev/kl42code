@@ -64,6 +64,13 @@ const VCS_PROBES: ReadonlyArray<VcsProbe> = [
   },
 ];
 
+function gitLacksSettingsChannel(version: string): boolean {
+  const match = /^git version (\d+)\.(\d+)(?:\.\d+(?:\.[\w.-]+)?)?(?=$|[\s+-])/.exec(version);
+  if (!match) return false;
+  const major = Number(match[1]);
+  return major < 2 || (major === 2 && Number(match[2]) < 31);
+}
+
 export class SourceControlDiscovery extends Context.Service<
   SourceControlDiscovery,
   {
@@ -156,7 +163,14 @@ export const make = Effect.gen(function* () {
           { concurrency: "unbounded" },
         ),
         sourceControlProviders: sourceControlProviders.discover,
-      }),
+      }).pipe(
+        Effect.map((result): SourceControlDiscoveryResult => {
+          const git = result.versionControlSystems.find((item) => item.kind === "git");
+          return git && Option.exists(git.version, gitLacksSettingsChannel)
+            ? { ...result, gitAdvisory: "settings-channel-unavailable" }
+            : result;
+        }),
+      ),
     ),
   });
 });

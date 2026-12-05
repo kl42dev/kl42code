@@ -613,6 +613,13 @@ export function SourceControlSettingsPanel() {
               {result.versionControlSystems.map((item) => (
                 <DiscoveryItemRow key={`vcs:${item.kind}`} item={item} />
               ))}
+              {result.gitAdvisory === "settings-channel-unavailable" ? (
+                <p className="px-3 py-3 text-xs leading-normal text-warning-foreground sm:px-4">
+                  {gt(
+                    "Upgrade Git on this server. This version ignores T3's automatic hook, file-monitor and signature-display settings. Automatic Git work will continue.",
+                  )}
+                </p>
+              ) : null}
             </SettingsSection>
           ) : null}
 

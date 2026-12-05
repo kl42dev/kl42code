@@ -3,6 +3,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
@@ -15,6 +16,11 @@ import { LibraryCheckoutPin } from "./libraryRpc.ts";
 import { GatewayMutation } from "./modelGateway.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { SKILLS_S1_WS_METHODS, WS_METHODS, WsRpcGroup } from "./rpc.ts";
+import {
+  SourceControlDiscoveryResult,
+  SourceControlProviderDiscoveryItem,
+  VcsDiscoveryItem,
+} from "./sourceControl.ts";
 
 const encodeGatewayMutation = Schema.encodeSync(GatewayMutation);
 const getProjectHarnessPinsRpc = WsRpcGroup.requests.get(
@@ -41,6 +47,41 @@ const decodeSetProjectHarnessPinsResult =
     : Schema.decodeUnknownSync(setProjectHarnessPinsRpc.successSchema);
 
 describe("WebSocket RPC contracts", () => {
+  it("keeps the Git settings advisory additive on source control discovery", () => {
+    const rpc = WsRpcGroup.requests.get(WS_METHODS.serverDiscoverSourceControl);
+    if (rpc === undefined) throw new Error("server.discoverSourceControl is not registered");
+    const decode = Schema.decodeUnknownSync(Schema.toCodecJson(rpc.successSchema));
+    const encode = Schema.encodeSync(Schema.toCodecJson(SourceControlDiscoveryResult));
+    const decodeLegacy = Schema.decodeUnknownSync(
+      Schema.toCodecJson(
+        Schema.Struct({
+          versionControlSystems: Schema.Array(VcsDiscoveryItem),
+          sourceControlProviders: Schema.Array(SourceControlProviderDiscoveryItem),
+        }),
+      ),
+    );
+    const base = {
+      versionControlSystems: [
+        {
+          kind: "git",
+          label: "Git",
+          executable: "git",
+          implemented: true,
+          status: "available",
+          version: Option.some("git version 2.30.0"),
+          detail: Option.none(),
+          installHint: "Install Git.",
+        },
+      ],
+      sourceControlProviders: [],
+    } as const satisfies SourceControlDiscoveryResult;
+    const advised = { ...base, gitAdvisory: "settings-channel-unavailable" } as const;
+    const wire = encode(advised);
+    expect(decode(wire)).toEqual(advised);
+    expect(decodeLegacy(wire)).toEqual(base);
+    expect(decode(encode(base))).toEqual(base);
+  });
+
   it("requires orchestration read only when checkout inspect carries a thread", () => {
     const method = WS_METHODS.libraryInspectCheckout;
     expect(clientRpcRequiredScopes(method, skillsLibrary.inspect)).toEqual(["filesystem:read"]);

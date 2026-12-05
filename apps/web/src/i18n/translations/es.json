@@ -12268,6 +12268,7 @@
   "5b17411e32ec9ee8": "Instala Git en el servidor, añade las integraciones de hosting opcionales o las credenciales que necesite tu espacio de trabajo y vuelve a escanear.",
   "52f500fa58827159": "Volver a escanear el entorno del servidor",
   "3bd42b40bd62ca11": "Proveedores de control de versiones",
+  "c4bccb6fe51bf1ae": "Actualiza Git en este servidor. Esta versión ignora los ajustes de T3 para los hooks, la supervisión de archivos y la visualización de firmas en las operaciones automáticas. Las operaciones automáticas de Git continuarán.",
   "d6738114d4de6d92": [
     "La compatibilidad con ",
     {

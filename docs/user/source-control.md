@@ -41,6 +41,9 @@ Install Git and configure authentication on the machine running your T3 Code ser
 environment, do this on the remote machine. After signing in, open **Settings → Source control & issues**
 and choose **Rescan**.
 
+**Settings → Source control & issues** advises upgrading Git on servers running a version earlier
+than 2.31 while automatic Git work continues.
+
 ### GitHub
 
 T3 Code talks to GitHub's API directly and only needs a token. Any of these works, in this
