@@ -109,34 +109,42 @@ function readInput(directory: string) {
   };
 }
 
-it("keeps the pinned V1 tar bytes and verifies the golden archive without reopening its name", async () => {
-  await using temp = await temporaryDirectory();
-  const input = readInput(temp.path);
-  const output = NodePath.join(temp.path, "contents");
-  await NodeFSP.writeFile(input.archivePath, goldenArchive);
-  const entries = await writeTarSources(temp.path, goldenFiles(legacyRecord));
-  const packed = Buffer.concat(await Array.fromAsync(packBackupTar(entries, metadata)));
-  expect(NodeCrypto.createHash("sha256").update(packed).digest("hex")).toBe(
-    "8dc5df9350bc4d46261256c3045767e55e2ea9d411c5a9546ce778ed535f865e",
-  );
-  const manifest = await withAuthenticatedBackupArchive(input, async (archive) => {
-    const captured = await NodeFSP.readFile(input.capturePath);
-    expect(captured.equals(goldenArchive)).toBe(true);
-    if (process.platform !== "win32") {
-      expect((await NodeFSP.stat(input.capturePath)).mode & 0o777).toBe(0o400);
-    }
-    await NodeFSP.rename(input.archivePath, input.archivePath + ".original");
-    await NodeFSP.writeFile(input.archivePath, "replacement");
-    return verifyBackupTar(archive, output);
-  });
-  expect(manifest).toMatchObject(metadata);
-  expect(manifest.sha256.map(({ name }) => name)).toEqual([...goldenFiles(legacyRecord).keys()]);
-  expect(await NodeFSP.readdir(NodePath.join(output, "userdata"))).toEqual([
-    "environment-id",
-    "statev2.sqlite",
-  ]);
-  expect(await NodeFSP.readdir(temp.path)).not.toContain("captured");
-});
+it.effect(
+  "keeps the pinned V1 tar bytes and verifies the golden archive without reopening its name",
+  () =>
+    Effect.flatMap(HostProcess.Platform, (platform) =>
+      Effect.promise(async () => {
+        await using temp = await temporaryDirectory();
+        const input = readInput(temp.path);
+        const output = NodePath.join(temp.path, "contents");
+        await NodeFSP.writeFile(input.archivePath, goldenArchive);
+        const entries = await writeTarSources(temp.path, goldenFiles(legacyRecord));
+        const packed = Buffer.concat(await Array.fromAsync(packBackupTar(entries, metadata)));
+        expect(NodeCrypto.createHash("sha256").update(packed).digest("hex")).toBe(
+          "8dc5df9350bc4d46261256c3045767e55e2ea9d411c5a9546ce778ed535f865e",
+        );
+        const manifest = await withAuthenticatedBackupArchive(input, async (archive) => {
+          const captured = await NodeFSP.readFile(input.capturePath);
+          expect(captured.equals(goldenArchive)).toBe(true);
+          if (platform !== "win32") {
+            expect((await NodeFSP.stat(input.capturePath)).mode & 0o777).toBe(0o400);
+          }
+          await NodeFSP.rename(input.archivePath, input.archivePath + ".original");
+          await NodeFSP.writeFile(input.archivePath, "replacement");
+          return verifyBackupTar(archive, output);
+        });
+        expect(manifest).toMatchObject(metadata);
+        expect(manifest.sha256.map(({ name }) => name)).toEqual([
+          ...goldenFiles(legacyRecord).keys(),
+        ]);
+        expect((await NodeFSP.readdir(NodePath.join(output, "userdata"))).toSorted()).toEqual([
+          "environment-id",
+          "statev2.sqlite",
+        ]);
+        expect(await NodeFSP.readdir(temp.path)).not.toContain("captured");
+      }),
+    ),
+);
 
 it("writes the exact portable V2 outer and inner frames and hashes sealed bytes", async () => {
   await using temp = await temporaryDirectory();
@@ -219,10 +227,9 @@ it("writes the exact portable V2 outer and inner frames and hashes sealed bytes"
       verifyBackupTar(archive, NodePath.join(temp.path, "contents")),
     ),
   ).resolves.toMatchObject(portableMetadata);
-  expect(await NodeFSP.readdir(NodePath.join(temp.path, "contents", "userdata"))).toEqual([
-    "environment-id",
-    "statev2.sqlite",
-  ]);
+  expect(
+    (await NodeFSP.readdir(NodePath.join(temp.path, "contents", "userdata"))).toSorted(),
+  ).toEqual(["environment-id", "statev2.sqlite"]);
 });
 
 it.each(["inner authentication", "member splice", "version mismatch", "empty V2"] as const)(
@@ -273,6 +280,8 @@ it.each([
   [legacyRecord, 2, false],
   [portableRecord, 1, false],
   [portableRecord, 2, true],
+  ["userdata/secrets/.bin", 1, false],
+  ["userdata/secrets-v2/.bin", 2, false],
   ["userdata/secrets-v2/nested/record.bin", 2, false],
   ["userdata/secrets-v2/record.tmp", 2, false],
   ["userdata/secret-store-layout.json", 2, false],
@@ -515,7 +524,10 @@ it.each([
   await expect(
     extractBackupTar(authenticated, NodePath.join(temp.path, "out")),
   ).rejects.toMatchObject({ reason: "entry" });
-  expect(await NodeFSP.readdir(temp.path)).toEqual(["authenticated.gz", "snapshot.t3backup"]);
+  expect((await NodeFSP.readdir(temp.path)).toSorted()).toEqual([
+    "authenticated.gz",
+    "snapshot.t3backup",
+  ]);
 });
 
 it("rejects a member that disagrees with the authenticated manifest", async () => {
@@ -603,6 +615,7 @@ it.each([
 
 it.each([
   ["case-folded file names", "Example.txt", "example.txt"],
+  ["uppercase sharp S and ASCII aliases", "ẞample.txt", "ssample.txt"],
   ["case-folded parent directories", "Reports/first.txt", "reports/second.txt"],
   ["a file also used as a directory", "reports", "reports/nested.txt"],
 ])("refuses %s before creating any extracted file", async (_kind, first, second) => {

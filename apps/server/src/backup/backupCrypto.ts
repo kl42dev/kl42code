@@ -362,17 +362,26 @@ export async function withAuthenticatedBackupArchive<A>(
   use: (archive: AuthenticatedBackupArchive) => Promise<A>,
 ): Promise<A> {
   refuseAbortedAuthentication(signal);
+  let created = false;
   let captured: NodeFSP.FileHandle | undefined;
   try {
     {
       await using input = await openArchiveInput(archivePath);
       const { tagOffset } = await readEnvelope(input, true);
       try {
-        captured = await NodeFSP.open(capturePath, "wx+", 0o600);
+        await using writer = await NodeFSP.open(capturePath, "wx", 0o600);
+        created = true;
         for await (const bytes of fileChunks(input, 0, tagOffset + TAG_BYTES, signal)) {
-          await captured.writeFile(bytes, { signal });
+          await writer.writeFile(bytes, { signal });
         }
-        await captured.chmod(0o400);
+        await writer.chmod(0o400);
+        const expected = await writer.stat({ bigint: true });
+        const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = NodeFS.constants;
+        captured = await NodeFSP.open(capturePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        const opened = await captured.stat({ bigint: true });
+        if (opened.dev !== expected.dev || opened.ino !== expected.ino) {
+          throw new BackupCryptoError({ reason: "read" });
+        }
       } catch (cause) {
         refuseAbortedAuthentication(signal);
         if (isBackupCryptoError(cause)) throw cause;
@@ -449,9 +458,9 @@ export async function withAuthenticatedBackupArchive<A>(
     refuseAbortedAuthentication(signal);
     throw cause;
   } finally {
-    if (captured !== undefined) {
+    if (created) {
       try {
-        await captured.close();
+        await captured?.close();
       } finally {
         await NodeFSP.rm(capturePath, { force: true });
       }

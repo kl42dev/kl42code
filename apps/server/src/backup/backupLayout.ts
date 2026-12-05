@@ -67,7 +67,7 @@ export function isBackupMemberName(name: string, version: BackupArchiveVersion =
   if (isBackupSecretMember(name, version)) {
     const basename = name.slice(name.lastIndexOf("/") + 1);
     const directory = version === 1 ? BACKUP_SECRETS : BACKUP_PORTABLE_SECRETS;
-    return basename.endsWith(".bin") && name === `${directory}/${basename}`;
+    return basename !== ".bin" && basename.endsWith(".bin") && name === `${directory}/${basename}`;
   }
   return BACKUP_DIRECTORIES.some(
     (directory) => directory !== BACKUP_SECRETS && name.startsWith(`${directory}/`),
@@ -76,7 +76,7 @@ export function isBackupMemberName(name: string, version: BackupArchiveVersion =
 
 export function makeBackupNamespace(version: BackupArchiveVersion) {
   const entries = new Map<string, { readonly directory: boolean; readonly spelling: string }>();
-  const fold = (path: string) => path.toUpperCase().toLowerCase().normalize("NFC");
+  const fold = (path: string) => path.toLowerCase().toUpperCase().normalize("NFC").toLowerCase();
   return (name: string): boolean => {
     if (!isBackupMemberName(name, version)) return false;
     let depth = 0;

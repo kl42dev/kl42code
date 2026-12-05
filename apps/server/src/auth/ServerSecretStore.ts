@@ -571,19 +571,19 @@ export const makeForArchiveStagingDirectory = Effect.fn(
   return yield* makeLegacyDirectoryStore(canonicalSecrets);
 });
 
-export class BackupSecretStoreError extends Schema.TaggedError<BackupSecretStoreError>()(
-  "BackupSecretStoreError",
-  {
-    reason: Schema.Literals([
-      "cleanup_pending",
-      "layout_changed",
-      "writer_busy",
-      "descriptor_budget",
-      "record_size",
-      "record_unreadable",
-    ]),
-  },
-) {
+export class BackupSecretStoreError extends Schema.TaggedError<
+  BackupSecretStoreError,
+  { readonly brand: unique symbol }
+>()("BackupSecretStoreError", {
+  reason: Schema.Literals([
+    "cleanup_pending",
+    "layout_changed",
+    "writer_busy",
+    "descriptor_budget",
+    "record_size",
+    "record_unreadable",
+  ]),
+}) {
   override get message() {
     switch (this.reason) {
       case "cleanup_pending":

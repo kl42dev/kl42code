@@ -157,7 +157,7 @@ function* fileHeaders(name: string, size: number) {
   yield tarHeader(PAX_FILE_NAME, size, "0");
 }
 
-export type BackupTarEntry = { readonly name: string } & (
+type BackupTarEntry = { readonly name: string } & (
   | { readonly path: string }
   | { readonly size: number; readonly stream: () => AsyncIterable<Buffer> }
 );
@@ -201,7 +201,7 @@ export async function* packBackupTar(
       sha256.push({ name: entry.name, digest: hash.digest("hex") });
       yield Buffer.alloc(padding(size));
     } catch (cause) {
-      if (isBackupTarError(cause) || isBackupCryptoError(cause)) throw cause;
+      if ("stream" in entry || isBackupTarError(cause) || isBackupCryptoError(cause)) throw cause;
       throw new BackupTarError({ reason: "source", ...(secret ? {} : { cause }) });
     }
   }
