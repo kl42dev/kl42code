@@ -219,9 +219,11 @@ export const layer: Layer.Layer<
               : providerTurn.status !== "completed" &&
                   providerTurn.status !== "pending" &&
                   message?.createdBy === "user" &&
+                  message.creationSource !== "server" &&
                   message.scheduledTaskId === undefined &&
                   message.notification === undefined &&
-                  message.delegatedCompletion === undefined
+                  message.delegatedCompletion === undefined &&
+                  message.context?.guest === undefined
                 ? { turnEndedBeforeSteer: true }
                 : {}),
             cause: "The provider turn ended before the steering message was delivered.",

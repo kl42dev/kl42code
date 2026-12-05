@@ -11,6 +11,8 @@ import {
   ComposerContextId,
   CommandId,
   EnvironmentId,
+  GuestMessageId,
+  GuestShareId,
   MessageId,
   EventId,
   NodeId,
@@ -18,11 +20,13 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type RunAttemptId,
   RunId,
+  RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
   ThreadTaskKey,
@@ -66,6 +70,10 @@ import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import { layerThreadTaskStopRuntime } from "./runtimeLayer.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import * as ThreadHandlers from "../mcp/toolkits/thread/handlers.ts";
+import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import { layerThreadTasksForRoutes } from "../server.ts";
@@ -2276,6 +2284,259 @@ it.effect("R-Q-E: startup re-offers a delegated result whose first steer missed"
       assert.deepEqual(restarted.steered, []);
     }).pipe(Effect.provide(restarted.layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+const layerReplayThreadMcp = McpToolAccess.HandlersLayer.layer(ThreadHandlers.layer).pipe(
+  Layer.provideMerge(
+    Layer.merge(
+      NodeCrypto.layer,
+      ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.merge(ServerSettings.layerTest({}), CommandReceiptStore.layer)),
+      ),
+    ),
+  ),
+);
+
+const threadAgentScope = (
+  threadId: ThreadId,
+  providerSessionId: ProviderSessionId,
+): McpInvocationContext.McpInvocationScope => ({
+  environmentId: EnvironmentId.make("fixture:thread-agent"),
+  requestNamespace: "missed-steer",
+  thread: { threadId, providerSessionId, providerInstanceId: instanceId },
+  client: undefined,
+  issuedAt: 0,
+  capabilities: new Set(["orchestration"]),
+});
+
+it.effect("R-Q-H: a missed steer answering a message-backed question is not requeued", () =>
+  Effect.gen(function* () {
+    const db = yield* SqlClient.SqlClient;
+    const harness = yield* nextTurnSelectionHarness({
+      name: "missed-question-answer",
+      runtime: { databaseLayer: Layer.succeed(SqlClient.SqlClient, db) },
+    });
+    yield* Effect.gen(function* () {
+      const { orchestrator, threadId, first, projection, running, finish, row } =
+        yield* openMissedSteerScenario(harness);
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const nodeId = NodeId.make("node:question");
+      const requestId = RuntimeRequestId.make("request:question");
+      const answerId = MessageId.make(`async-answer:${requestId}`);
+      const now = yield* DateTime.now;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:question-node"),
+            type: "node.updated",
+            threadId,
+            nodeId,
+            occurredAt: now,
+            payload: {
+              id: nodeId,
+              threadId,
+              runId: null,
+              parentNodeId: null,
+              rootNodeId: nodeId,
+              kind: "user_input_request",
+              status: "waiting",
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: requestId,
+              checkpointScopeId: null,
+              startedAt: now,
+              completedAt: null,
+            },
+          },
+          {
+            id: EventId.make("event:question-request"),
+            type: "runtime-request.updated",
+            threadId,
+            nodeId,
+            occurredAt: now,
+            payload: {
+              id: requestId,
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "user_input",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: now,
+              resolvedAt: null,
+            },
+          },
+          {
+            id: EventId.make("event:question-item"),
+            type: "turn-item.updated",
+            threadId,
+            nodeId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("item:question"),
+              type: "user_input_request",
+              threadId,
+              runId: null,
+              nodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 35,
+              status: "waiting",
+              title: null,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              requestId,
+              responseMode: "message",
+              questions: [{ id: "choice", header: "Choice", question: "Which test?", options: [] }],
+            },
+          },
+        ],
+      });
+      const result = yield* Effect.gen(function* () {
+        const toolkit = yield* ThreadToolkit;
+        return yield* toolkit
+          .handle("t3_pending_request", {
+            action: "respond",
+            requestId,
+            answers: { choice: "Use the first test." },
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((rows) => rows.at(-1)?.result),
+          );
+      }).pipe(
+        Effect.provide(layerReplayThreadMcp),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          threadAgentScope(threadId, harness.opened[0]!.providerSessionId),
+        ),
+      );
+      assert.containsAllKeys(result, ["sequence"]);
+      assert.include(
+        (yield* projection).messages.find(({ id }) => id === answerId),
+        {
+          createdBy: "user",
+          creationSource: "server",
+        },
+      );
+      const steer = outbox.firstSteer(threadId, answerId).pipe(Effect.map(Option.getOrThrow));
+      assert.equal((yield* steer).attemptCount, 0);
+      yield* finish(first, "interrupted");
+      yield* drainMissedSteerRetries();
+      const settled = yield* steer;
+      const returned = yield* row(answerId);
+
+      const laterId = MessageId.make("message:after-answer");
+      const laterRunning = yield* running();
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(laterId),
+        threadId,
+        messageId: laterId,
+        text: "Run the test suite",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      yield* Fiber.join(laterRunning);
+      yield* finish(harness.started[1]!, "completed");
+      yield* worker.drain();
+      yield* orchestrator.resumeQueuedRuns;
+      yield* worker.drain();
+
+      assert.deepEqual(
+        {
+          attempts: settled.attemptCount,
+          status: settled.status,
+          returnedHold: returned?.queueHoldReason,
+          starts: harness.started.map(({ message }) => message.messageId),
+          steered: harness.steered,
+        },
+        {
+          attempts: 5,
+          status: "failed",
+          returnedHold: undefined,
+          starts: [first.message.messageId, laterId],
+          steered: [],
+        },
+      );
+      assert.isUndefined(returned);
+    }).pipe(Effect.provide(harness.layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("R-Q-I: an owner-sent guest steer that misses keeps its attribution in history", () =>
+  Effect.gen(function* () {
+    const harness = yield* nextTurnSelectionHarness("missed-guest-steer");
+    yield* Effect.gen(function* () {
+      const { orchestrator, threadId, first, projection, finish, row, promote } =
+        yield* openMissedSteerScenario(harness);
+      const shareId = GuestShareId.make("share:guest");
+      const guestMessageId = GuestMessageId.make("guest:question");
+      const messageId = MessageId.make("message:guest");
+      const text = "Which test covers this?";
+      const name = "Sam";
+      yield* orchestrator.dispatch({
+        type: "thread.guest-share.open",
+        commandId: CommandId.make("open-guest-share"),
+        threadId,
+        shareId,
+        host: "fixture.test",
+        expiresAt: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 2 })),
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.guest-share.redeem",
+        commandId: CommandId.make("redeem-guest-share"),
+        threadId,
+        shareId,
+        guestName: name,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.guest-message.submit",
+        commandId: CommandId.make("submit-guest-message"),
+        threadId,
+        shareId,
+        guestMessageId,
+        text,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send-guest-message"),
+        threadId,
+        messageId,
+        guestMessageId,
+        text: "",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "mobile",
+      });
+      yield* promote(messageId);
+      const readGuestAttribution = projection.pipe(
+        Effect.map(({ messages }) => messages.find(({ id }) => id === messageId)?.context?.guest),
+      );
+      const expected = { guestMessageId, name, shareId, text };
+      assert.deepEqual(yield* readGuestAttribution, expected);
+
+      yield* finish(first, "interrupted");
+      yield* drainMissedSteerRetries();
+
+      assert.deepEqual(yield* readGuestAttribution, expected);
+      assert.isUndefined(yield* row(messageId));
+      assert.deepEqual(harness.steered, []);
+      assert.lengthOf(harness.started, 1);
+    }).pipe(Effect.provide(harness.layer));
+  }),
 );
 
 const declinedSteerTimings = [
