@@ -1,4 +1,21 @@
 import { assert, describe, it } from "@effect/vitest";
+import { SkillOperationReason } from "@t3tools/contracts/skillOperations";
+import type * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+import type { LibraryMaterializerErrorReason } from "../library/LibraryMaterializer.ts";
+import type { readSkillMutationBinding } from "../provider/SkillInventory.ts";
+import type {
+  SkillOperationExecutorError,
+  SkillOperationJournalFailure,
+} from "./SkillOperationObservation.ts";
+import type { SkillOperationReviewIssueError } from "./SkillOperationReviews.ts";
+import type { SkillRepairFinishDisposition } from "./SkillOperationJournal.ts";
+import type { CopyUpdateRefusalReason } from "./skillCopy.ts";
+import type { CopyUndoRefusalReason } from "./skillCopyUndo.ts";
+import type { CopyRepairPreviewRefusalReason } from "./skillOperationRepair.ts";
+import type { SetupRefusalReason } from "./skillSetupForward.ts";
+import type { SkillSetupUndoRefusalReason } from "./skillSetupUndo.ts";
 
 import {
   COPY_REPAIR_REFUSAL_GUIDANCE,
@@ -11,6 +28,7 @@ import {
   type CopyRepairObservedLeaf,
   type CopyRepairObservedSlots,
   type CopyRepairSourceStepSnapshot,
+  type CopyRepairRefusalReason,
 } from "./skillOperationRepairDecisions.ts";
 
 const ABSENT_SLOTS: CopyRepairObservedSlots = {
@@ -984,4 +1002,27 @@ describe("decideCopyRepair", () => {
       assert.strictEqual(blocked.unavailable["restore-saved"]?.reason, "checkout-unregistered");
     }
   });
+});
+
+it("fits all current placement, binding, journal and materializer refusals into the wire reasons", () => {
+  type InternalReason =
+    | SetupRefusalReason
+    | SkillSetupUndoRefusalReason
+    | CopyUpdateRefusalReason
+    | CopyUndoRefusalReason
+    | CopyRepairRefusalReason
+    | CopyRepairPreviewRefusalReason
+    | SkillRepairFinishDisposition
+    | SkillOperationReviewIssueError["reason"]
+    | SkillOperationExecutorError["reason"]
+    | Extract<SkillOperationJournalFailure, { _tag: "SkillOperationJournalRefused" }>["reason"]
+    | Effect.Error<ReturnType<typeof readSkillMutationBinding>>["reason"]
+    | LibraryMaterializerErrorReason;
+  const exhaustive: Exclude<InternalReason, SkillOperationReason> extends never ? true : never =
+    true;
+  assert.isTrue(exhaustive);
+  const valid = Schema.is(SkillOperationReason);
+  for (const reason of Object.keys(COPY_REPAIR_REFUSAL_GUIDANCE)) {
+    assert.isTrue(valid(reason), reason);
+  }
 });

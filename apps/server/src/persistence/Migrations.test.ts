@@ -30,6 +30,31 @@ const v2TableCount = Effect.gen(function* () {
 });
 
 describe("runMigrations", () => {
+  it.effect("indexes the history key when upgrading a populated skill journal", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 131 });
+      yield* sql`
+        INSERT INTO skill_operations(op_id, issuer_session_id, request_id, target_identity,
+          operation_kind, schema_version, status, precondition_digest, plan_json,
+          reserved_bytes, created_at, finished_at)
+        VALUES ('11111111111111111111111111111111', 'fixture', 'request', 'target',
+          'setup', 1, 'pending', 'fixture', '{}', 0, 3, NULL)
+      `;
+      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 132 }), [
+        [132, "SkillOperationHistoryIndex"],
+      ]);
+      assert.deepStrictEqual(yield* sql`SELECT history_time FROM skill_operations`, [
+        { history_time: 3 },
+      ]);
+      yield* sql`UPDATE skill_operations SET status = 'conflict', finished_at = 9`;
+      assert.deepStrictEqual(yield* sql`SELECT history_time FROM skill_operations`, [
+        { history_time: 9 },
+      ]);
+      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 132 }), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("adds team provenance to existing auth sessions without reclassifying them", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -140,6 +165,7 @@ describe("runMigrations", () => {
               [129, "SkillOperationJournal"],
               [130, "SkillOperationClaims"],
               [131, "SkillPlacements"],
+              [132, "SkillOperationHistoryIndex"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {

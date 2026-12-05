@@ -1,6 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentId } from "@t3tools/contracts";
+import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
+import * as Clock from "effect/Clock";
+import { withDurableTransaction } from "@t3tools/shared/nodeSqliteClient";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -70,7 +73,7 @@ const makeDiskSessionStoreLayer = Effect.fn("makeDiskSessionStoreLayer")(functio
   yield* ServerConfig.ensureServerDirectories(paths);
   const layerPersistence = SqlitePersistence.layerFromPath(paths.dbPath);
   return SessionStore.layer.pipe(
-    Layer.provide(layerPersistence),
+    Layer.provideMerge(layerPersistence),
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(layerServerEnvironment(EnvironmentId.make(baseDir))),
     Layer.provide(
@@ -336,6 +339,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
         expect(dev.sessionId).toBe(fromA.dev.sessionId);
         const ticket = yield* sessions.issueWebSocketToken(dev.sessionId);
         expect((yield* sessions.verifyWebSocketToken(ticket.token)).sessionId).toBe(dev.sessionId);
+        const { teamHost: _teamHost, ...handshake } = yield* sessions.verifyWebSocketToken(
+          ticket.token,
+        );
+        const proof = yield* sessions.proveLiveRpcSession(handshake);
+        expect(proof).toMatchObject({
+          authority: "ordinary",
+          subject: "reusable-dev-token",
+          method: "browser-session-cookie",
+          scopes: [...new Set(dev.scopes)].sort(),
+        });
+        expect(proof.proofKeyThumbprint).toBeUndefined();
+        const sql = yield* SqlClient.SqlClient;
+        expect(
+          yield* withDurableTransaction(sql)(SessionStore.checkExactRpcSession(sql, proof)),
+        ).toBe(true);
       }).pipe(Effect.provide(layerReopenedB), Effect.scoped);
 
       const layerReopenedA = yield* makeDiskSessionStoreLayer(baseA, token);
@@ -685,5 +703,159 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
         expect(revokedClientWebSocket.revokedAt.epochMilliseconds).toBeGreaterThanOrEqual(0);
       }
     }).pipe(Effect.provide(layerSessionStore())),
+  );
+});
+
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("live RPC session proof", (it) => {
+  const fixtures = Layer.mergeAll(layerSessionStore(), SqlitePersistence.layerMemory);
+  const scopes = ["filesystem:write", "orchestration:read", "filesystem:read"] as const;
+  const rpcSession = Effect.fn("test.rpcSession")(function* (
+    input: Pick<
+      NonNullable<Parameters<SessionStore.SessionStore["Service"]["issue"]>[0]>,
+      "subject" | "method" | "proofKeyThumbprint"
+    >,
+  ) {
+    const sessions = yield* SessionStore.SessionStore;
+    const issued = yield* sessions.issue({ ...input, scopes, ttl: Duration.hours(1) });
+    const ticket = yield* sessions.issueWebSocketToken(issued.sessionId, {
+      audience: "rpc",
+      ...(input.proofKeyThumbprint === undefined
+        ? {}
+        : { proofKeyThumbprint: input.proofKeyThumbprint }),
+    });
+    const { teamHost: _teamHost, ...handshake } = yield* sessions.verifyWebSocketToken(
+      ticket.token,
+    );
+    return handshake;
+  });
+
+  it.effect.each([
+    { subject: "desktop-bootstrap", method: "bearer-access-token" },
+    { subject: "desktop-bootstrap", method: "browser-session-cookie" },
+    { subject: "one-time-token", method: "dpop-access-token", proofKeyThumbprint: "direct-key" },
+    { subject: "cloud-connect", method: "dpop-access-token", proofKeyThumbprint: "connect-key" },
+    relaySessionInput,
+  ] as const)("proves the exact stored authority for $subject ($method)", (input) =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const handshake = yield* rpcSession(input);
+      const reordered = [scopes[1], scopes[2], scopes[0], scopes[2]];
+      yield* sql`UPDATE auth_sessions SET scopes = ${JSON.stringify(reordered)} WHERE session_id = ${handshake.sessionId}`;
+
+      const proof = yield* sessions.proveLiveRpcSession(handshake);
+      expect(proof).toMatchObject({
+        sessionId: handshake.sessionId,
+        subject: input.subject,
+        method: input.method,
+        scopes: [...scopes].sort(),
+        authority: "ordinary",
+      });
+      expect(proof.proofKeyThumbprint).toBe(handshake.proofKeyThumbprint);
+      expect(proof).not.toHaveProperty("token");
+      expect(
+        yield* withDurableTransaction(sql)(SessionStore.checkExactRpcSession(sql, proof)),
+      ).toBe(true);
+    }).pipe(Effect.provide(fixtures)),
+  );
+
+  it.effect.each([
+    ["revoked", "revoke"],
+    ["revoked", "delete"],
+    ["expired", "expire"],
+    ["proof-key-changed", "replace-key"],
+    ["route-changed", "replace-subject"],
+    ["route-changed", "replace-method"],
+    ["route-changed", "attach-team"],
+    ["scopes-changed", "remove-scope"],
+    ["scopes-changed", "add-scope"],
+  ] as const)(
+    "refuses %s after %s changes the row that authenticated the socket",
+    ([reason, change]) =>
+      Effect.gen(function* () {
+        const sessions = yield* SessionStore.SessionStore;
+        const sql = yield* SqlClient.SqlClient;
+        const handshake = yield* rpcSession(relaySessionInput);
+        const { sessionId } = handshake;
+        const proof = yield* sessions.proveLiveRpcSession(handshake);
+        const check = withDurableTransaction(sql)(SessionStore.checkExactRpcSession(sql, proof));
+
+        switch (change) {
+          case "revoke":
+            expect(yield* sessions.revoke(sessionId)).toBe(true);
+            break;
+          case "delete":
+            yield* sql`DELETE FROM auth_sessions WHERE session_id = ${sessionId}`;
+            break;
+          case "expire":
+            yield* TestClock.adjust(Duration.hours(1));
+            yield* rpcSession(relaySessionInput);
+            break;
+          case "replace-key":
+            yield* sql`UPDATE auth_sessions SET proof_key_thumbprint = 'replacement-key'
+            WHERE session_id = ${sessionId}`;
+            break;
+          case "replace-subject":
+            yield* sql`UPDATE auth_sessions SET subject = 'mcp-client' WHERE session_id = ${sessionId}`;
+            break;
+          case "replace-method":
+            yield* sql`UPDATE auth_sessions SET method = 'bearer-access-token' WHERE session_id = ${sessionId}`;
+            break;
+          case "attach-team":
+            yield* sql`UPDATE auth_sessions SET team_enrollment_id = 'team' WHERE session_id = ${sessionId}`;
+            break;
+          case "remove-scope":
+          case "add-scope": {
+            const amended =
+              change === "remove-scope" ? scopes.slice(1) : [...scopes, "access:write"];
+            yield* sql`UPDATE auth_sessions SET scopes = ${JSON.stringify(amended)} WHERE session_id = ${sessionId}`;
+            break;
+          }
+        }
+        const refusal = yield* Effect.flip(sessions.proveLiveRpcSession(handshake));
+        expect(refusal).toMatchObject({ _tag: "LiveRpcSessionRefused", reason });
+        expect(yield* check).toBe(false);
+      }).pipe(Effect.provide(Layer.merge(fixtures, TestClock.layer()))),
+  );
+  it.effect.each(["viewer", "trusted-operator"] as const)(
+    "rechecks the stored %s profile before trusting the writer",
+    (profile) =>
+      Effect.gen(function* () {
+        const sessions = yield* SessionStore.SessionStore;
+        const sql = yield* SqlClient.SqlClient;
+        const teamHost = { enrollmentId: "a".repeat(32), profile };
+        const proofKeyThumbprint = "team-key";
+        const issued = yield* sessions.issue({
+          subject: "team-host",
+          method: "dpop-access-token",
+          proofKeyThumbprint,
+          scopes: TEAM_HOST_PERMISSIONS[profile],
+        });
+        yield* sql`UPDATE auth_sessions SET team_enrollment_id = ${teamHost.enrollmentId}
+        WHERE session_id = ${issued.sessionId}`;
+        const ticket = yield* sessions.issueWebSocketToken(issued.sessionId, {
+          audience: "rpc",
+          proofKeyThumbprint,
+          teamHost,
+        });
+        const handshake = {
+          ...(yield* sessions.verifyWebSocketToken(ticket.token)),
+          teamHost: {
+            ...teamHost,
+            deadlineNanos: (yield* Clock.monotonicTimeNanos) + 60_000_000_000n,
+          },
+        };
+        const proof = yield* sessions.proveLiveRpcSession(handshake);
+        expect(proof.authority).toBe(profile);
+        const check = withDurableTransaction(sql)(SessionStore.checkExactRpcSession(sql, proof));
+        expect(yield* check).toBe(true);
+        const invalid = [...TEAM_HOST_PERMISSIONS[profile], "filesystem:write"];
+        yield* sql`UPDATE auth_sessions SET scopes = ${JSON.stringify(invalid)}
+        WHERE session_id = ${issued.sessionId}`;
+        expect(yield* check).toBe(false);
+        expect(yield* Effect.flip(sessions.proveLiveRpcSession(handshake))).toMatchObject({
+          reason: "route-changed",
+        });
+      }).pipe(Effect.provide(fixtures)),
   );
 });

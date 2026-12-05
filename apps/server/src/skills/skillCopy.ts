@@ -6,7 +6,7 @@ import {
   LibraryPackageId,
   LibraryRevisionId,
 } from "@t3tools/contracts/library";
-import type * as SkillOps from "@t3tools/contracts/skillOperations";
+import * as SkillOps from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -78,7 +78,6 @@ import {
   copyPersistedStepImages,
   copySha256Hex,
   hasExactNeutralParentPath,
-  isReservedSkillLeafName,
   makeCopyOperationObserver,
   type CopyBeforePlacement,
   type CopyInstallGitPlan,
@@ -1207,7 +1206,7 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
   if (
     normalizedLeaf !== input.leaf ||
     !isPortablePathSegment(normalizedLeaf) ||
-    isReservedSkillLeafName(normalizedLeaf)
+    SkillOps.isReservedSkillLeafName(normalizedLeaf)
   ) {
     return { status: "refused", reason: "invalid-leaf" };
   }
