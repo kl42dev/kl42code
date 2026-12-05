@@ -116,7 +116,6 @@ import { OMP_FILE_CHANGE_TOOLS } from "./mcpExtensionSource.ts";
 export const OMP_PROVIDER = T3_INSTRUCTION_DRIVERS.omp;
 const OMP_DRIVER_KIND = OMP_PROVIDER;
 const DEFAULT_OMP_SETTINGS = Schema.decodeSync(OmpSettings)({});
-const isOmpRpcError = Schema.is(OmpRpcError);
 
 // Inherit Omp's configured defaultProvider/defaultModel without calling set_model.
 const OMP_INHERIT_MODEL_SLUG = "default";
@@ -928,12 +927,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         },
       });
       // Detached children can keep stdout open after Omp exits.
-      if (scopeUnit !== undefined) {
-        yield* connection.exited.pipe(
-          Effect.matchEffect({ onFailure: () => stopScope, onSuccess: () => stopScope }),
-          Effect.forkIn(scope),
-        );
-      }
+      let processExited = false;
+      const onProcessExit = Effect.suspend(() => {
+        processExited = true;
+        return stopScope;
+      });
+      yield* connection.exited.pipe(
+        Effect.matchEffect({ onFailure: () => onProcessExit, onSuccess: () => onProcessExit }),
+        Effect.forkIn(scope),
+      );
       const now = yield* DateTime.now;
       let sessionEntity: OrchestrationV2ProviderSession = {
         id: input.providerSessionId,
@@ -1211,12 +1213,6 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       };
 
       let requestsInFlight = 0;
-      let startingTurns = 0;
-      let failedTransportError: unknown;
-      const rememberTransportError = (exit: Exit.Exit<unknown, unknown>) => {
-        const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
-        if (isOmpRpcError(error)) failedTransportError = error;
-      };
       let unsettledCommand: object | null = null;
       const request = (record: OmpRpcRecord, timeoutMs = OMP_REQUEST_TIMEOUT_MS) =>
         Effect.acquireUseRelease(
@@ -1228,7 +1224,6 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           (unsettledWhenSent, exit) =>
             Effect.sync(() => {
               requestsInFlight -= 1;
-              rememberTransportError(exit);
               if (Exit.isSuccess(exit)) {
                 if (unsettledCommand === unsettledWhenSent) unsettledCommand = null;
               } else if (
@@ -2179,7 +2174,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         }
       >();
       const hasLiveNativeChild = (threadId?: OrchestrationV2ProviderThread["id"]) => {
-        if (closed || runtimeRetired || stopRequested) return false;
+        if (closed || runtimeRetired || processExited) return false;
         for (const { owner } of nativeChildDescriptions.values()) {
           if (
             owner !== null &&
@@ -4068,30 +4063,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         Effect.catchCause((cause) =>
           sessionEventPermit.withPermits(1)(
             Effect.gen(function* () {
-              const state = threadState;
-              const exitError = Cause.squash(cause);
-              // OMP ending cleanly while nothing is in flight is an idle exit, not a failure.
-              const idle =
-                !Cause.hasDies(cause) &&
-                !Cause.hasInterrupts(cause) &&
-                isOmpRpcError(exitError) &&
-                exitError.operation === "read" &&
-                exitError.cause === undefined &&
-                (exitError.detail === "omp process closed stdout" ||
-                  exitError.detail === "omp process exited with code 0") &&
-                approvalSessionIsStable() &&
-                state?.activeTurn === null &&
-                startingTurns === 0 &&
-                requestsInFlight === 0 &&
-                failedTransportError !== exitError &&
-                pendingWake === null &&
-                !hasLiveNativeChild() &&
-                pendingPrompts.size === 0 &&
-                checkingApprovals.size === 0 &&
-                !nativeCompacting &&
-                !manualCompacting;
               runtimeRetired = true;
               nativeChildDescriptions.clear();
+              const state = threadState;
               if (extensionStatusReset !== null)
                 yield* Deferred.fail(
                   extensionStatusReset.ready,
@@ -4119,7 +4093,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               if (unsolicitedActivityDetected) {
                 yield* updateProviderSession("error", OMP_UNSOLICITED_ACTIVITY_ERROR);
                 yield* Queue.end(events);
-              } else if (stopRequested || idle) {
+              } else if (stopRequested) {
                 yield* updateProviderSession("stopped", null);
                 yield* Queue.end(events);
               } else {
@@ -5052,15 +5026,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             // Native prompt_result owns completion; the prompt acknowledgement only admits the request.
           },
           (effect, turnInput) =>
-            Effect.acquireUseRelease(
-              Effect.sync(() => (startingTurns += 1)),
-              () => effect,
-              (_, exit) =>
-                Effect.sync(() => {
-                  startingTurns -= 1;
-                  rememberTransportError(exit);
-                }),
-            ).pipe(
+            effect.pipe(
               Effect.mapError(
                 (cause) =>
                   new ProviderAdapter.ProviderAdapterTurnStartError({
