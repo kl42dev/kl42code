@@ -298,6 +298,7 @@ export function useReviewDiffData(input: {
   }, [lazySource, previewDiff, selectedSection, patches, messages, locale]);
   const loadVisibleFile = useCallback(
     (fileId: string | null, retry = false) => {
+      if (!lazySource) return;
       const path =
         parsedDiff.kind === "files"
           ? (parsedDiff.files.find((file) => file.id === fileId)?.path ?? fileId)

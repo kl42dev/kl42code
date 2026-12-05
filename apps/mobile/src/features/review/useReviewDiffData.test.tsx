@@ -218,3 +218,25 @@ it("keeps a pending file's selection and viewed marker when a split patch arrive
   });
   expect(refreshed.nativeReviewDiffData.files.map((file) => file.id)).toEqual(ids);
 });
+
+it("does not search loaded checkpoint files on visible-file events", () => {
+  const patch = Array.from({ length: 300 }, (_, index) => {
+    const path = `file-${index}.txt`;
+    return `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`;
+  }).join("");
+  const data = renderDiff({ selectedSection: turnSection({ files: [] }, patch) });
+  let reads = 0;
+  const ids = data.allFiles.map((file) => {
+    const id = file.id;
+    Object.defineProperty(file, "id", {
+      get() {
+        reads++;
+        return id;
+      },
+    });
+    return id;
+  });
+  expect(ids).toHaveLength(300);
+  for (const id of ids) data.loadVisibleFile(id);
+  expect(reads).toBe(0);
+});
