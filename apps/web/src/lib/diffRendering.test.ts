@@ -477,6 +477,9 @@ describe("diff file reconciliation", () => {
     expect(buildFileDiffContentVersion(afterChanged)).not.toBe(
       buildFileDiffContentVersion(beforeChanged),
     );
+    expect(buildFileDiffContentVersion({ ...afterUnchanged, binary: true })).not.toBe(
+      buildFileDiffContentVersion(afterUnchanged),
+    );
   });
 });
 

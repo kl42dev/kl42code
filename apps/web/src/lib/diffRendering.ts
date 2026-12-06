@@ -294,7 +294,7 @@ function hashFileDiffPart(hash: number, value: string | number | boolean | undef
 }
 
 // Pierre's whole-patch cache key would repaint every file when one changes.
-export function buildFileDiffContentVersion(fileDiff: FileDiffMetadata): number {
+export function buildFileDiffContentVersion(fileDiff: RenderableDiffFile): number {
   let hash = FNV_OFFSET_BASIS_32;
   const append = (value: string | number | boolean | undefined) => {
     hash = hashFileDiffPart(hash, value);
@@ -311,6 +311,7 @@ export function buildFileDiffContentVersion(fileDiff: FileDiffMetadata): number 
   append(fileDiff.isPartial);
   append(fileDiff.splitLineCount);
   append(fileDiff.unifiedLineCount);
+  append(fileDiff.binary === true);
 
   for (const line of fileDiff.additionLines) append(line);
   for (const line of fileDiff.deletionLines) append(line);
