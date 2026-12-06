@@ -1590,6 +1590,7 @@ export const applyCopyInstall = Effect.fn("skillCopy.applyCopyInstall")(function
     reviewId: input.reviewId,
     requestId: input.requestId,
     proveLive: input.proveLive,
+    placementReplay: true,
     operationClass: "filesystem",
     direction: "forward",
     prepare: Effect.fn("skillCopy.apply.prepare")(function* (review) {
@@ -1928,6 +1929,7 @@ export const applyCopyUpdate = Effect.fn("skillCopy.applyCopyUpdate")(function* 
     reviewId: input.reviewId,
     requestId: input.requestId,
     proveLive: input.proveLive,
+    placementReplay: true,
     operationClass: "filesystem",
     direction: "forward",
     prepare: Effect.fn("skillCopy.update.prepare")(function* (review) {
@@ -2170,6 +2172,7 @@ export const applyCopyRemove = Effect.fn("skillCopy.applyCopyRemove")(function* 
     reviewId: input.reviewId,
     requestId: input.requestId,
     proveLive: input.proveLive,
+    placementReplay: true,
     operationClass: "filesystem",
     direction: "forward",
     seal: Effect.fn("skillCopy.remove.seal")(function* (claimedReview) {

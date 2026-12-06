@@ -2836,6 +2836,7 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
     operationClass: "filesystem",
     direction: "repair",
     proveLive: input.proveLive,
+    placementReplay: true,
     seal: Effect.fn("skillOperationRepair.applyCopyRepair.seal")(function* (claimedReview) {
       if (claimedReview.action !== "repair-copy") {
         return yield* toRepairExecutorError("review-invalid");

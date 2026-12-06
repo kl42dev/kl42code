@@ -1503,6 +1503,7 @@ export const applyCopyUndo = Effect.fn("skillCopyUndo.applyCopyUndo")(function* 
     reviewId: input.reviewId,
     requestId: input.requestId,
     proveLive: input.proveLive,
+    placementReplay: true,
     operationClass: "filesystem",
     direction: "undo",
     seal: Effect.fn("skillCopyUndo.apply.seal")(function* (claimedReview) {

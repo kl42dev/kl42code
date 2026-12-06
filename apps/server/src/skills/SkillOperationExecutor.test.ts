@@ -16,6 +16,7 @@ import {
 import {
   SkillOperationRefusalReason,
   SkillOperationRequestId,
+  SkillOperationReviewId,
   SkillOperationTargetIdentity,
   type SkillOperationId,
   type SkillOperationKind,
@@ -800,6 +801,129 @@ describe("SkillOperationExecutor", () => {
         assert.strictEqual(undoReplay.receipt, "existing");
         assert.strictEqual(undoReplay.operation.opId, undoRes.operation.opId);
         assert.isNull(undoReplay.operation.undoOfOpId);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "decides a placement miss from the slot before peeking, then replays the compatible durable key (R-99k)",
+    () =>
+      Effect.gen(function* () {
+        const sealEntered = yield* Deferred.make<void>();
+        const resumeSeal = yield* makeGate();
+        let reservations = 0;
+        let steps = 0;
+        const harness = yield* makeHarness({
+          wrapJournal: (journal) => ({
+            ...journal,
+            reserve: (...args) =>
+              journal.reserve(...args).pipe(
+                Effect.tap((result) =>
+                  Effect.sync(() => {
+                    if (result.kind === "reserved") reservations += 1;
+                  }),
+                ),
+              ),
+          }),
+        });
+        const { executor, reviews, journal } = harness;
+        yield* executor.classifyOnStart();
+        const review = yield* issueReview(reviews, { action: "install-copy" });
+        const request = {
+          ...callerReadRequest(review.reviewId, SkillOperationRequestId.make("r99k-owner")),
+          placementReplay: true as const,
+          seal: () =>
+            Deferred.succeed(sealEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(resumeSeal)),
+              Effect.as(
+                makeSimplePlan({
+                  kind: "install-copy",
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () =>
+                        Effect.sync(() => {
+                          steps += 1;
+                          return { kind: "done" as const, receipt: absentReceipt };
+                        }),
+                    },
+                  ],
+                }),
+              ),
+            ),
+        };
+        const initiator = yield* Effect.forkScoped(executor.execute(request));
+        yield* Deferred.await(sealEntered);
+        assert.isUndefined(yield* journal.findByRequest(SESSION_1, request.requestId));
+        const secondKey = { ...request, requestId: SkillOperationRequestId.make("r99k-other-key") };
+        assert.strictEqual((yield* Effect.flip(executor.execute(secondKey))).reason, "busy");
+        const unknown = SkillOperationReviewId.make("0".repeat(32));
+        for (const direction of ["forward", "inverse"] as const) {
+          const candidate = { ...secondKey, direction };
+          for (const reviewId of [review.reviewId, unknown]) {
+            assert.strictEqual(
+              (yield* Effect.flip(executor.probeApply({ ...candidate, reviewId }))).reason,
+              "busy",
+            );
+          }
+          assert.strictEqual(
+            (yield* Effect.flip(executor.probeApply({ ...candidate, operationClass: "library" })))
+              .reason,
+            "review-invalid",
+          );
+        }
+        const joiner = yield* Effect.forkScoped(
+          executor.probeApply({ ...request, direction: "forward" }),
+          {
+            startImmediately: true,
+          },
+        );
+        assert.isUndefined(joiner.pollUnsafe());
+        yield* Deferred.succeed(resumeSeal, undefined);
+        const accepted = yield* Fiber.join(initiator);
+        const joined = yield* Fiber.join(joiner);
+        assert.deepStrictEqual(joined, { receipt: "existing", operation: accepted.operation });
+        yield* reviews.release(SESSION_1);
+        assert.deepStrictEqual(yield* executor.probeApply({ ...request, direction: "forward" }), {
+          receipt: "existing",
+          operation: accepted.operation,
+        });
+        assert.strictEqual(
+          (yield* Effect.flip(executor.probeApply({ ...request, direction: "inverse" }))).reason,
+          "request-conflict",
+        );
+        assert.strictEqual(
+          (yield* Effect.flip(executor.probeApply({ ...secondKey, direction: "forward" }))).reason,
+          "review-invalid",
+        );
+        assert.strictEqual(reservations, 1);
+        assert.strictEqual(steps, 1);
+
+        const unsupported = yield* issueReview(reviews, { action: "install-link" });
+        const otherAction = {
+          ...callerReadRequest(unsupported.reviewId, secondKey.requestId),
+          seal: () => Effect.succeed(makeSimplePlan({ kind: "install-link" })),
+        };
+        assert.strictEqual((yield* executor.execute(otherAction)).operation.status, "applied");
+        assert.strictEqual(
+          (yield* Effect.flip(executor.probeApply({ ...otherAction, direction: "forward" })))
+            .reason,
+          "request-conflict",
+        );
+
+        const otherDestination = yield* makeHarness();
+        yield* otherDestination.executor.classifyOnStart();
+        assert.strictEqual(
+          (yield* Effect.flip(
+            otherDestination.executor.probeApply({
+              ...request,
+              environmentId: EnvironmentId.make("r99k-other-destination"),
+              direction: "forward",
+            }),
+          )).reason,
+          "review-invalid",
+        );
       }).pipe(Effect.provide(runLayer)),
   );
 
