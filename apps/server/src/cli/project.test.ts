@@ -1,6 +1,7 @@
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 // @effect-diagnostics nodeBuiltinImport:off - CLI integration uses temporary Node paths.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -32,6 +33,7 @@ import * as Stream from "effect/Stream";
 import { Command } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
+import * as TestConsole from "effect/testing/TestConsole";
 
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
@@ -484,6 +486,53 @@ const readNativeThreadState = Effect.fn("ProjectCliTest.readNativeThreadState")(
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   "project deletion with native V2 threads",
   (it) => {
+    it.effect(
+      "operator project add re-admits the same project and preserves its native thread after a workspace writer changes the checkout",
+      () =>
+        Effect.gen(function* () {
+          const { baseDir, workspaceRoot, project } = yield* makeProjectLookupFixture();
+          const threadId = ThreadId.make("binding-preserved-thread");
+          yield* seedNativeThreads(baseDir, [
+            { id: threadId, projectId: project.id, archived: false },
+          ]);
+          const before = yield* readNativeThreadState(baseDir, threadId);
+          NodeChildProcess.execFileSync("git", ["init", "--template=", "-q", workspaceRoot]);
+          const root = NodeFS.realpathSync.native(workspaceRoot);
+          const admin = NodePath.join(root, ".git");
+          yield* runCli([
+            "project",
+            "add",
+            workspaceRoot,
+            "--confirm-checkout",
+            JSON.stringify({ root, admin, common: admin }),
+            "--base-dir",
+            baseDir,
+          ]);
+          const added = (yield* readProjects(baseDir)).projects;
+          assert.deepEqual(
+            added.map((p) => p.id),
+            [project.id],
+          );
+          assert.deepEqual(yield* readNativeThreadState(baseDir, threadId), before);
+          const duplicate = yield* runCli([
+            "project",
+            "add",
+            workspaceRoot,
+            "--base-dir",
+            baseDir,
+          ]).pipe(Effect.flip);
+          assert.isTrue(Predicate.isTagged(duplicate, "ProjectAlreadyExistsError"));
+          const moved = NodePath.join(baseDir, "temporarily-moved-project");
+          NodeFS.renameSync(workspaceRoot, moved);
+          yield* runCli(["project", "add", workspaceRoot, "--base-dir", baseDir]).pipe(
+            Effect.ensuring(Effect.sync(() => NodeFS.renameSync(moved, workspaceRoot))),
+          );
+          const diagnostic = (yield* TestConsole.logLines).at(-1) ?? "";
+          assert.include(diagnostic, JSON.stringify({ root, admin, common: admin }));
+          assert.include(diagnostic, JSON.stringify({ root: null, admin: null, common: null }));
+          assert.deepEqual(yield* readNativeThreadState(baseDir, threadId), before);
+        }),
+    );
     it.effect.each([
       { label: "an active thread", archived: false, missing: false },
       {

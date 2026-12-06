@@ -40,6 +40,7 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as GitCheckoutBinding from "../vcs/GitCheckoutBinding.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
@@ -930,7 +931,7 @@ it.effect("resolves a restored icon immediately after reselecting its saved path
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("refuses a worktree container as a new project and as a new workspace root", () =>
+it.effect("refuses a workspace writer's container and reports the linked checkout", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const processRunner = yield* ProcessRunner.ProcessRunner;
@@ -971,12 +972,16 @@ it.effect("refuses a worktree container as a new project and as a new workspace 
       }
 
       const projectId = ProjectId.make("project:container:worktree");
-      const worktree = yield* service.create({
-        commandId: CommandId.make("command:container:worktree"),
-        projectId,
-        title: "Worktree",
-        workspaceRoot: `${container}/develop`,
-      });
+      const worktree = yield* service.create(
+        {
+          commandId: CommandId.make("command:container:worktree"),
+          projectId,
+          title: "Worktree",
+          workspaceRoot: `${container}/develop`,
+        },
+        true,
+      );
+      assert.equal(worktree.checkoutAdmission?.status, "needs-verification");
       const moved = yield* service
         .update({
           commandId: CommandId.make("command:container:move"),
@@ -1036,12 +1041,20 @@ it.effect("keeps a folder added while a scan of the project folder waited to com
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const root = yield* fileSystem.realPath(
-      yield* fileSystem.makeTempDirectoryScoped({ prefix: "project-folder-sync-" }),
+      yield* fileSystem.makeTempDirectoryScoped({
+        directory: process.cwd(),
+        prefix: "project-folder-sync-",
+      }),
     );
+    const runner = yield* ProcessRunner.make();
+    const initRepository = (folder: string) =>
+      runner.run({ command: "git", args: ["init", "--template=", "-q", folder] });
+    const nested = `${root}/nested`;
+    yield* initRepository(nested);
     const eventSink = yield* EventSink.EventSinkV2;
     const updateReachedCommit = yield* Deferred.make<void>();
     const releaseUpdate = yield* Deferred.make<void>();
-    const synced = yield* Deferred.make<void>();
+    let synced = yield* Deferred.make<void>();
     const trackCommandId = CommandId.make("command:folder-sync:track");
     const gatedSink = EventSink.EventSinkV2.of({
       ...eventSink,
@@ -1061,15 +1074,23 @@ it.effect("keeps a folder added while a scan of the project folder waited to com
       Effect.provideService(EventSink.EventSinkV2, gatedSink),
     );
     const projectId = ProjectId.make("project:folder-sync");
-    yield* service.create({
-      commandId: CommandId.make("command:folder-sync:create"),
-      projectId,
-      title: "Folder sync",
-      workspaceRoot: root,
-    });
+    const bindings = yield* GitCheckoutBinding.make;
+    yield* service.create(
+      {
+        commandId: CommandId.make("command:folder-sync:create"),
+        projectId,
+        title: "Folder sync",
+        workspaceRoot: root,
+      },
+      true,
+    );
+    assert.equal((yield* bindings.verify(projectId, nested)).status, "verified");
     const added = {
       path: yield* fileSystem.realPath(
-        yield* fileSystem.makeTempDirectoryScoped({ prefix: "project-elsewhere-" }),
+        yield* fileSystem.makeTempDirectoryScoped({
+          directory: process.cwd(),
+          prefix: "project-elsewhere-",
+        }),
       ),
       name: "Elsewhere",
     };
@@ -1078,7 +1099,9 @@ it.effect("keeps a folder added while a scan of the project folder waited to com
       .pipe(Effect.forkChild({ startImmediately: true }));
     yield* Deferred.await(updateReachedCommit);
     // The scan starts from a row that does not hold the added folder yet.
-    yield* fileSystem.makeDirectory(`${root}/api/.git`, { recursive: true });
+    const moved = `${added.path}/nested`;
+    yield* fileSystem.rename(nested, moved);
+    yield* initRepository(`${root}/api`);
     yield* TestClock.adjust("31 seconds");
     yield* service.getById(projectId);
     yield* Deferred.succeed(releaseUpdate, undefined);
@@ -1088,6 +1111,30 @@ it.effect("keeps a folder added while a scan of the project folder waited to com
       { path: `${root}/api`, name: "api", discovered: true },
       added,
     ]);
+    yield* fileSystem.rename(moved, nested);
+    assert.include(
+      yield* bindings.verify(projectId, nested),
+      { status: "needs-verification", observed: null },
+      "restoring a workspace writer's directory cannot restore retired membership",
+    );
+
+    synced = yield* Deferred.make<void>();
+    yield* TestClock.adjust("31 seconds");
+    yield* service.getById(projectId);
+    yield* Deferred.await(synced);
+    const rediscovered = Option.getOrThrow(yield* service.getById(projectId));
+    assert.deepInclude(rediscovered.trackedFolders ?? [], {
+      path: nested,
+      name: "nested",
+      discovered: true,
+    });
+    for (const rootPath of [`${root}/api`, nested]) {
+      const admin = `${rootPath}/.git`;
+      assert.deepInclude(yield* bindings.verify(projectId, rootPath), {
+        status: "needs-verification",
+        observed: { root: rootPath, admin, common: admin },
+      });
+    }
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 

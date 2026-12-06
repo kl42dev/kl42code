@@ -5,6 +5,7 @@ import {
   ProjectId,
   type Project,
   type ProjectCreatePayload,
+  type ProjectCheckoutConfirmation,
   type ProjectTrackedFolder,
   type ProjectUpdatePayload,
   type ProjectSnapshot,
@@ -43,6 +44,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { SkillPlacementChanges } from "../skills/SkillPlacementChanges.ts";
 import * as SkillOperationJournal from "../skills/SkillOperationJournal.ts";
 import * as SkillPlacementStore from "../skills/SkillPlacementStore.ts";
+import * as GitCheckoutBinding from "../vcs/GitCheckoutBinding.ts";
 import { makeIsT3CreatedWorktree } from "../worktreeOwnership.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
@@ -166,14 +168,20 @@ export type ProjectServiceError =
 export class ProjectService extends Context.Service<
   ProjectService,
   {
-    readonly create: (input: ProjectCreateInput) => Effect.Effect<Project, ProjectServiceError>;
+    readonly create: (
+      input: ProjectCreateInput,
+      admit?: boolean,
+    ) => Effect.Effect<Project, ProjectServiceError>;
     readonly bootstrap: (
       input: ProjectBootstrapInput,
     ) => Effect.Effect<
       { readonly project: Project; readonly created: boolean },
       ProjectServiceError
     >;
-    readonly update: (input: ProjectUpdateInput) => Effect.Effect<Project, ProjectServiceError>;
+    readonly update: (
+      input: ProjectUpdateInput,
+      checkout?: true | "inspect" | ProjectCheckoutConfirmation,
+    ) => Effect.Effect<Project, ProjectServiceError>;
     readonly delete: (input: ProjectDeleteInput) => Effect.Effect<Project, ProjectServiceError>;
     readonly getById: (
       projectId: ProjectId,
@@ -212,6 +220,7 @@ export class ProjectService extends Context.Service<
 const FOLDER_SYNC_INTERVAL_MS = 30_000;
 
 export const make = Effect.gen(function* () {
+  const bindings = yield* GitCheckoutBinding.make;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
@@ -279,7 +288,7 @@ export const make = Effect.gen(function* () {
       projectId: row.projectId,
     } as const;
     // `row` was read before the scan: an update since then may have added or removed a folder.
-    yield* commit(command, (current) => {
+    const mergeScannedFolders = (current: ProjectStore.ProjectRow | undefined) => {
       if (current?.deletedAt !== null || current.workspaceRoot !== row.workspaceRoot)
         return Effect.succeed(null);
       const trackedFolders = mergeProjectFolders(discovered, current.trackedFolders);
@@ -288,7 +297,8 @@ export const make = Effect.gen(function* () {
           ? null
           : { ...command, trackedFolders },
       );
-    });
+    };
+    yield* commit(command, mergeScannedFolders, "folder-sync");
   });
 
   const hydrate = Effect.fn("ProjectService.hydrate")(function* (row: ProjectStore.ProjectRow) {
@@ -441,6 +451,7 @@ export const make = Effect.gen(function* () {
     refine?: (
       current: ProjectStore.ProjectRow | undefined,
     ) => Effect.Effect<ProjectCommand | null, ProjectServiceError>,
+    admission?: boolean | "folder-sync",
   ) {
     const { projectId } = initial;
     const dispatchError = (cause: unknown) =>
@@ -474,12 +485,35 @@ export const make = Effect.gen(function* () {
         now,
       });
       if (Result.isSuccess(planned)) {
+        let registerCheckouts;
+        if (command.type === "project.delete") {
+          registerCheckouts = bindings.registerProject(projectId, [], false, "all");
+        } else if (admission !== undefined && (command.workspaceRoot || command.trackedFolders)) {
+          const root = command.workspaceRoot ?? project!.workspaceRoot;
+          const tracked = command.trackedFolders ?? project?.trackedFolders ?? [];
+          const roots = [root, ...tracked.map((folder) => folder.path)];
+          const retired = project
+            ? [
+                project.workspaceRoot,
+                ...project.trackedFolders
+                  .filter((folder) => admission === "folder-sync" || !folder.discovered)
+                  .map((folder) => folder.path),
+              ].filter((p) => !roots.includes(p))
+            : [];
+          registerCheckouts = bindings.registerProject(
+            projectId,
+            roots,
+            admission === true,
+            project && root !== project.workspaceRoot ? "moved" : retired,
+          );
+        }
         const { receipt } = yield* eventSink.commitProjectCommand({
           commandId: command.commandId,
           projectId,
           commandType: command.type,
           acceptedAt: now,
           event: planned.success,
+          ...(registerCheckouts ? { registerCheckouts } : {}),
           ...(command.type === "project.delete"
             ? { retireProjectSkills: retireProjectSkills(projectId) }
             : {}),
@@ -596,21 +630,46 @@ export const make = Effect.gen(function* () {
     return Option.isNone(row) ? Option.none() : Option.some(yield* hydrate(row.value));
   });
 
-  const create: ProjectService["Service"]["create"] = Effect.fn("ProjectService.create")(
-    function* (input) {
-      yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
-      const workspaceRoot = yield* normalizeWorkspaceRoot({
-        projectId: input.projectId,
-        workspaceRoot: input.workspaceRoot,
-        createIfMissing: input.createWorkspaceRootIfMissing ?? false,
-      });
-      yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
-      const trackedFolders = yield* normalizeTrackedFolders(
-        input.projectId,
-        workspaceRoot,
-        input.trackedFolders ?? [],
-      );
-      yield* commit({
+  const checkoutAdmission = Effect.fn("ProjectService.checkoutAdmission")(function* (
+    project: Project,
+    confirmation?: ProjectCheckoutConfirmation,
+  ) {
+    const { id, workspaceRoot } = project;
+    const result = yield* (
+      confirmation
+        ? bindings.confirm(id, workspaceRoot, confirmation)
+        : bindings.verify(id, workspaceRoot)
+    ).pipe(
+      Effect.mapError(
+        (cause) => new ProjectOperationError({ operation: "read-project", projectId: id, cause }),
+      ),
+    );
+    if (result.status === "not-git") return project;
+    if (result.status === "needs-verification") return { ...project, checkoutAdmission: result };
+    const locations = { root: result.root, admin: result.admin, common: result.common };
+    return {
+      ...project,
+      checkoutAdmission: { status: result.status, expected: locations, observed: locations },
+    };
+  });
+  const create: ProjectService["Service"]["create"] = Effect.fn("ProjectService.create")(function* (
+    input,
+    admit = false,
+  ) {
+    yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
+    const workspaceRoot = yield* normalizeWorkspaceRoot({
+      projectId: input.projectId,
+      workspaceRoot: input.workspaceRoot,
+      createIfMissing: input.createWorkspaceRootIfMissing ?? false,
+    });
+    yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
+    const trackedFolders = yield* normalizeTrackedFolders(
+      input.projectId,
+      workspaceRoot,
+      input.trackedFolders ?? [],
+    );
+    yield* commit(
+      {
         type: "project.create",
         commandId: input.commandId,
         projectId: input.projectId,
@@ -618,14 +677,30 @@ export const make = Effect.gen(function* () {
         workspaceRoot,
         ...(input.scripts === undefined ? {} : { scripts: input.scripts }),
         trackedFolders,
-      });
-      yield* projectEnrichment.invalidate([workspaceRoot]);
-      return yield* readCommitted(input.projectId);
-    },
-  );
+      },
+      undefined,
+      admit,
+    );
+    yield* projectEnrichment.invalidate([workspaceRoot]);
+    const project = yield* readCommitted(input.projectId);
+    return admit ? yield* checkoutAdmission(project) : project;
+  });
 
   const update: ProjectService["Service"]["update"] = Effect.fn("ProjectService.update")(
-    function* (input) {
+    function* (input, checkout) {
+      if (checkout !== undefined && checkout !== true)
+        return yield* projectLocks.withLock(
+          input.projectId,
+          Effect.gen(function* () {
+            const row = yield* readRow(input.projectId);
+            if (Option.isNone(row))
+              return yield* new ProjectNotFoundError({ projectId: input.projectId });
+            return yield* checkoutAdmission(
+              toProject(row.value, null),
+              checkout === "inspect" ? undefined : checkout,
+            );
+          }),
+        );
       const existing = yield* readRow(input.projectId);
       if (Option.isNone(existing)) {
         return yield* new ProjectNotFoundError({ projectId: input.projectId });
@@ -701,6 +776,7 @@ export const make = Effect.gen(function* () {
           );
           return { ...command, trackedFolders };
         }),
+        checkout === true,
       );
       if (workspaceRoot !== previousRoot || input.faviconPath !== undefined) {
         yield* projectEnrichment.invalidate([previousRoot, workspaceRoot]);

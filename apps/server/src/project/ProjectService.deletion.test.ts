@@ -740,7 +740,7 @@ it.effect("publishes another project's title change while private archive remova
   }).pipe(Effect.provide(layerTestConfig)),
 );
 
-it.effect("counts indexed retirement probes on an ordinary project deletion", () =>
+it.effect("counts indexed retirement probes for a workspace writer's project", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const service = yield* ProjectService.make;
@@ -764,14 +764,19 @@ it.effect("counts indexed retirement probes on an ordinary project deletion", ()
       Effect.withTracer(tracer),
     );
     const skillStatements = statements.filter(([statement]) => /\bskill_\w+/u.test(statement));
+    const checkoutStatements = statements.filter(([query]) =>
+      /\bgit_checkout_bindings\b/u.test(query),
+    );
     assert.deepEqual(
       {
-        unchangedStatements: statements.length - skillStatements.length,
+        unchangedStatements: statements.length - skillStatements.length - checkoutStatements.length,
+        checkoutStatements: checkoutStatements.map(([query]) => query.trim().split(" ")[0]),
         skillStatements: skillStatements.map(([statement]) => statement.trim().split(" ")[0]),
         controls,
       },
       {
         unchangedStatements: 10,
+        checkoutStatements: ["DELETE"],
         skillStatements: ["SELECT", "SELECT", "DELETE", "SELECT"],
         controls: ["BEGIN", "COMMIT", "BEGIN", "COMMIT"],
       },
