@@ -52,6 +52,25 @@ it.effect("checks a held mount and flushes both parents of a mixed exchange", ()
       }
       expect(profile.success).toBe(n.storeMount(root).id);
       if (platform === "linux") expect(n.storeMount(root)).toMatchObject({ magic: 0xef53 });
+      if (platform === "darwin") {
+        const mounts = (points: string[]) =>
+          qualifyConversionVolume({ ...n, darwinMountPoints: () => points }, root, fixture.baseDir);
+        const alias = NodePath.join(fixture.fixtureRoot, "BASE");
+        if (!NodeFS.existsSync(alias)) NodeFS.symlinkSync(fixture.baseDir, alias, "dir");
+        const nestedAlias = NodePath.join(fixture.fixtureRoot, "nested-alias");
+        NodeFS.symlinkSync(fixture.stateDir, nestedAlias, "dir");
+        expect(mounts([fixture.homeDir])).toBe(profile.success);
+        for (const point of [
+          fixture.baseDir,
+          alias,
+          NodePath.join(alias, "userdata"),
+          nestedAlias,
+        ]) {
+          expect
+            .soft(() => mounts([point]))
+            .toThrow(expect.objectContaining({ reason: "unsupported_filesystem" }));
+        }
+      }
       n.checkStoreOperand(parent, true);
       n.mkdir(root, "original");
       const directory = n.openDirectory(root, "original");
@@ -252,7 +271,7 @@ it.effect(
       const mount = { id: "17", device: "259:5", magic: 0xef53 };
       const root = native.openRoot(fixture.baseDir);
       try {
-        const mountinfo = "17 2 259:5 / /mnt rw - ext4 /dev/nvme0n1p5 rw";
+        const mountinfo = "17 2 259:5 / / rw - ext4 /dev/nvme0n1p5 rw";
         const physical = "/sys/devices/pci0000:00/0000:00:01.0/nvme/nvme0/nvme0n1/nvme0n1p5";
         const options = "rw\nbarrier\ndata=ordered";
         const journal = "/proc/fs/jbd2/nvme0n1p5-8/info";
@@ -268,18 +287,27 @@ it.effect(
           changes: Record<string, string> = {},
           backing = physical,
           held = mount,
+          {
+            base = fixture.baseDir,
+            canonical = base,
+            visible = held,
+          }: {
+            base?: string;
+            canonical?: string;
+            visible?: typeof mount;
+          } = {},
         ) => {
           const responses: Record<string, string> = { ...files, ...changes };
           return qualifyConversionVolume(
-            { ...native, storeMount: () => held },
+            { ...native, storeMount: (fd) => (fd === root ? held : visible) },
             root,
-            fixture.baseDir,
+            base,
             {
               read: (path) => {
                 reads.push(path);
                 return responses[path] ?? "";
               },
-              resolve: (path) => (path === fixture.baseDir ? path : backing),
+              resolve: (path) => (path === base ? canonical : backing),
             },
           );
         };
@@ -302,9 +330,22 @@ it.effect(
             ),
           )
           .toThrow(refused);
+        for (const inventory of [
+          { base: fixture.homeDir },
+          { visible: { ...mount, id: "18" } },
+          { canonical: "/" },
+        ]) {
+          expect.soft(() => qualify({}, physical, mount, inventory)).toThrow(refused);
+        }
         for (const changes of [
           { "/proc/self/mountinfo": mountinfo.replace("- ext4", "- overlay") },
-          { "/proc/self/mountinfo": mountinfo.replace(" / /mnt ", " /subtree /mnt ") },
+          { "/proc/self/mountinfo": mountinfo.replace(" / / ", " /subtree / ") },
+          { "/proc/self/mountinfo": mountinfo.replace(" / / ", " / /elsewhere ") },
+          { "/proc/self/mountinfo": mountinfo.replace(" / / ", ` / ${fixture.baseDir} `) },
+          {
+            "/proc/self/mountinfo":
+              mountinfo + `\n18 17 259:5 /subtree ${fixture.baseDir} rw - ext4 /dev/nvme0n1p5 rw`,
+          },
           {
             "/proc/self/mountinfo":
               mountinfo +
@@ -312,7 +353,7 @@ it.effect(
               fixture.baseDir +
               "/sub rw - ext4 /dev/nvme0n1p5 rw",
           },
-          { "/proc/self/mountinfo": mountinfo.replace("/mnt rw", "/mnt ro") },
+          { "/proc/self/mountinfo": mountinfo.replace("/ rw", "/ ro") },
           { "/proc/self/mountinfo": mountinfo + "\n17 2 0:77 / /unrelated rw - tmpfs tmpfs rw" },
           { "/proc/self/mountinfo": mountinfo + ",nobarrier" },
           { [physical + "/dev"]: "259:6" },

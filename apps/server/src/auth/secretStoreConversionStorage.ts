@@ -14,7 +14,8 @@ const hostMetadata = {
   read: (path: string) => NodeFS.readFileSync(path, "utf8"),
   resolve: (path: string) => NodeFS.realpathSync.native(path),
 };
-const below = (mount: string, home: string) => mount.startsWith(home + "/");
+const atOrBelow = (path: string, root: string) =>
+  path === root || path.startsWith(root === "/" ? root : root + "/");
 
 function diskInfo(device: string) {
   if (!/^\/dev\/disk\d+(s\d+)*$/.test(device)) return refuse();
@@ -67,13 +68,14 @@ function persistentExt4(
     entry[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) =>
       String.fromCharCode(parseInt(octal, 8)),
     );
-  if (entries.some((entry) => below(point(entry), home))) return false;
+  if (entries.some((entry) => atOrBelow(point(entry), home))) return false;
   const [entry, duplicate] = entries.filter((fields) => fields[0] === id);
   if (
     !entry ||
     duplicate ||
     device.startsWith("0:") ||
     entry[2] !== device ||
+    !atOrBelow(home, point(entry)) ||
     entry[3] !== "/" ||
     entries.some((other) => other !== entry && other[2] === device && other[3] === "/")
   )
@@ -117,18 +119,27 @@ export function qualifyConversionVolume(
   try {
     const mount = native.storeMount(fd);
     const home = metadata.resolve(base);
+    const held = native.stat(fd);
+    const isBase = (entry: Pick<typeof held, "dev" | "ino">) =>
+      entry.dev === held.dev && entry.ino === held.ino;
     if (mount.driver !== undefined) {
       if (mount.driver !== profiles.darwin || !mount.writableLocal || !physicalAPFS(mount.device))
         return refuse();
-      const mountPoint = mount.id.slice(mount.id.indexOf("/") + 1);
-      if (
-        native
-          .darwinMountPoints()
-          .some((path) => below(path, home) || below(path, mountPoint + home))
-      )
+      const containsBase = (path: string): boolean =>
+        isBase(NodeFS.statSync(path, { bigint: true })) ||
+        (path !== "/" && containsBase(NodePath.dirname(path)));
+      if (native.darwinMountPoints().some((point) => containsBase(metadata.resolve(point))))
         return refuse();
     } else if (mount.magic !== 0xef53 || !persistentExt4(mount.id, mount.device, home, metadata))
       return refuse();
+    const fresh = native.openRoot(base);
+    try {
+      const current = native.storeMount(fresh);
+      if (!isBase(native.stat(fresh)) || current.id !== mount.id || current.device !== mount.device)
+        return refuse();
+    } finally {
+      native.close(fresh);
+    }
     return mount.id;
   } catch {
     return refuse();
