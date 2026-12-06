@@ -349,6 +349,7 @@ export function openSkillTreeNative(
         return {
           id: raw.readBigUInt64LE(144).toString(),
           device: raw.readUInt32LE(136) + ":" + raw.readUInt32LE(140),
+          magic: fileSystem(fd).readUInt32LE(0),
         };
       },
       darwinMountPoints: () => {

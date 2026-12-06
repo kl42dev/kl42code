@@ -51,6 +51,7 @@ it.effect("checks a held mount and flushes both parents of a mixed exchange", ()
         return;
       }
       expect(profile.success).toBe(n.storeMount(root).id);
+      if (platform === "linux") expect(n.storeMount(root)).toMatchObject({ magic: 0xef53 });
       n.checkStoreOperand(parent, true);
       n.mkdir(root, "original");
       const directory = n.openDirectory(root, "original");
@@ -247,7 +248,8 @@ it.effect(
         createBaseDir: true,
       });
       using library = openSkillTreeNative(platform, yield* HostProcess.Architecture);
-      const native = { ...library.native, storeMount: () => ({ id: "17", device: "259:5" }) };
+      const native = library.native;
+      const mount = { id: "17", device: "259:5", magic: 0xef53 };
       const root = native.openRoot(fixture.baseDir);
       try {
         const mountinfo = "17 2 259:5 / /mnt rw - ext4 /dev/nvme0n1p5 rw";
@@ -257,17 +259,49 @@ it.effect(
         const files = {
           "/proc/self/mountinfo": mountinfo,
           "/run/udev/data/b259:5": "E:ID_FS_TYPE=ext4",
+          [physical + "/dev"]: mount.device,
           "/proc/fs/ext4/nvme0n1p5/options": options,
           [journal]: "0 transactions",
         };
-        const qualify = (changes: Record<string, string> = {}, backing = physical) => {
+        const reads: string[] = [];
+        const qualify = (
+          changes: Record<string, string> = {},
+          backing = physical,
+          held = mount,
+        ) => {
           const responses: Record<string, string> = { ...files, ...changes };
-          return qualifyConversionVolume(native, root, fixture.baseDir, {
-            read: (path) => responses[path] ?? "",
-            resolve: (path) => (path === fixture.baseDir ? path : backing),
-          });
+          return qualifyConversionVolume(
+            { ...native, storeMount: () => held },
+            root,
+            fixture.baseDir,
+            {
+              read: (path) => {
+                reads.push(path);
+                return responses[path] ?? "";
+              },
+              resolve: (path) => (path === fixture.baseDir ? path : backing),
+            },
+          );
         };
+        const refused = expect.objectContaining({ reason: "unsupported_filesystem" });
         expect(qualify()).toBe("17");
+        expect.soft(reads).not.toContain("/run/udev/data/b259:5");
+        expect.soft(() => qualify({ "/run/udev/data/b259:5": "E:ID_FS_TYPE=ext3" })).not.toThrow();
+        expect.soft(() => qualify({}, physical, { ...mount, magic: 0x794c7630 })).toThrow(refused);
+        expect.soft(() => qualify({}, physical, { ...mount, id: "19" })).toThrow(refused);
+        expect
+          .soft(() =>
+            qualify(
+              {
+                "/proc/self/mountinfo": mountinfo.replace("259:5", "0:77"),
+                "/run/udev/data/b0:77": "E:ID_FS_TYPE=ext4",
+                [physical + "/dev"]: "0:77",
+              },
+              physical,
+              { ...mount, device: "0:77" },
+            ),
+          )
+          .toThrow(refused);
         for (const changes of [
           { "/proc/self/mountinfo": mountinfo.replace("- ext4", "- overlay") },
           { "/proc/self/mountinfo": mountinfo.replace(" / /mnt ", " /subtree /mnt ") },
@@ -279,14 +313,15 @@ it.effect(
               "/sub rw - ext4 /dev/nvme0n1p5 rw",
           },
           { "/proc/self/mountinfo": mountinfo.replace("/mnt rw", "/mnt ro") },
-          { "/run/udev/data/b259:5": "E:ID_FS_TYPE=ext3" },
+          { "/proc/self/mountinfo": mountinfo + "\n17 2 0:77 / /unrelated rw - tmpfs tmpfs rw" },
+          { "/proc/self/mountinfo": mountinfo + ",nobarrier" },
+          { [physical + "/dev"]: "259:6" },
+          { [physical + "/dev"]: "" },
           { "/proc/fs/ext4/nvme0n1p5/options": "nobarrier\ndata=ordered" },
           { "/proc/fs/ext4/nvme0n1p5/options": "barrier\ndata=writeback" },
           { [journal]: "" },
         ]) {
-          expect(() => qualify(changes)).toThrow(
-            expect.objectContaining({ reason: "unsupported_filesystem" }),
-          );
+          expect.soft(() => qualify(changes)).toThrow(refused);
         }
         expect(() => qualify({}, "/sys/devices/virtual/block/loop0")).toThrow(
           expect.objectContaining({ reason: "unsupported_filesystem" }),

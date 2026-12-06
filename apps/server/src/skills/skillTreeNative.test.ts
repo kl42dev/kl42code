@@ -7,6 +7,40 @@ import * as Path from "effect/Path";
 
 import { openSkillTreeNative } from "./skillTreeNative.ts";
 
+function linuxLibrary(syscall: (name: string, args: unknown[]) => number) {
+  const addon = {
+    open() {},
+    close() {},
+    DataType: {},
+    load: ({ funcName, paramsValue }: { funcName: string; paramsValue: unknown[] }) => ({
+      value: syscall(funcName, paramsValue),
+      errnoCode: 0,
+    }),
+  };
+  return openSkillTreeNative("linux", "x64", () => addon as unknown as typeof import("ffi-rs"));
+}
+
+it("reads the filesystem magic and the statx mount identity from the same Linux descriptor", () => {
+  const calls: string[] = [];
+  using library = linuxLibrary((name, args) => {
+    expect(args[0]).toBe(19);
+    calls.push(name);
+    if (name === "statx") {
+      expect(args.slice(1, 4)).toEqual(["", 0x1000, 0x1000]);
+      const stat = args[4] as Buffer;
+      stat.writeUInt32LE(0x1000);
+      stat.writeUInt32LE(259, 136);
+      stat.writeUInt32LE(5, 140);
+      stat.writeBigUInt64LE(123n, 144);
+    } else if (name === "fstatfs") {
+      (args[1] as Buffer).writeUInt32LE(0xef53);
+    } else throw new Error("Unexpected native operation.");
+    return 0;
+  });
+  expect(library.native.storeMount(19)).toEqual({ id: "123", device: "259:5", magic: 0xef53 });
+  expect(calls.sort()).toEqual(["fstatfs", "statx"]);
+});
+
 it.effect("uses no-follow lookup and exclusive creation and renames", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

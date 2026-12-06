@@ -68,9 +68,11 @@ function persistentExt4(
       String.fromCharCode(parseInt(octal, 8)),
     );
   if (entries.some((entry) => below(point(entry), home))) return false;
-  const entry = entries.find((fields) => fields[0] === id);
+  const [entry, duplicate] = entries.filter((fields) => fields[0] === id);
   if (
     !entry ||
+    duplicate ||
+    device.startsWith("0:") ||
     entry[2] !== device ||
     entry[3] !== "/" ||
     entries.some((other) => other !== entry && other[2] === device && other[3] === "/")
@@ -91,12 +93,7 @@ function persistentExt4(
   )
     return false;
   const name = NodePath.basename(physical);
-  if (
-    !/^(nvme\d+n\d+(p\d+)?|sd[a-z]+\d*)$/.test(name) ||
-    !read("/run/udev/data/b" + device)
-      .split("\n")
-      .includes("E:ID_FS_TYPE=ext4")
-  )
+  if (!/^(nvme\d+n\d+(p\d+)?|sd[a-z]+\d*)$/.test(name) || read(physical + "/dev").trim() !== device)
     return false;
   const options = read("/proc/fs/ext4/" + name + "/options")
     .trim()
@@ -105,7 +102,9 @@ function persistentExt4(
     read("/proc/fs/jbd2/" + name + "-8/info").length > 0 &&
     options.includes("data=ordered") &&
     (options.includes("barrier") || options.includes("barrier=1")) &&
-    !options.some((opt) => ["nobarrier", "barrier=0", "noload", "norecovery"].includes(opt))
+    ![...options, ...entry[5]!.split(","), ...entry[sep + 3]!.split(",")].some((opt) =>
+      /^(ro|nobarrier|barrier=0|noload|norecovery|data=writeback|data=journal)$/.test(opt),
+    )
   );
 }
 
@@ -128,7 +127,8 @@ export function qualifyConversionVolume(
           .some((path) => below(path, home) || below(path, mountPoint + home))
       )
         return refuse();
-    } else if (!persistentExt4(mount.id, mount.device, home, metadata)) return refuse();
+    } else if (mount.magic !== 0xef53 || !persistentExt4(mount.id, mount.device, home, metadata))
+      return refuse();
     return mount.id;
   } catch {
     return refuse();
