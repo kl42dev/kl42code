@@ -51,6 +51,7 @@ const make = Effect.gen(function* () {
             generationId: binding.generationId,
             expiresAt: binding.expiresAt,
             isCurrent: binding.isCurrent,
+            privateBinding: binding.privateBinding,
           },
         };
       },

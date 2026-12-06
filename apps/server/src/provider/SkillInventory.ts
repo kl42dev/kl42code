@@ -87,6 +87,7 @@ import {
   skillPhysicalRootKey,
   skillProjectCheckoutKey,
 } from "../skills/skillOperationClaims.ts";
+import type { SkillInventoryPrivateBinding } from "../skills/SkillOperationReviews.ts";
 import * as PlacementStore from "../skills/SkillPlacementStore.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import { isWithinExactRoot, isWithinResolvedRoot } from "../workspace/resolvedPaths.ts";
@@ -195,7 +196,10 @@ export class SkillInventory extends Context.Service<
       input: SkillReadFileInput,
       context: SkillInventoryRequestContext,
     ) => Effect.Effect<SkillReadFileResult, SkillInventoryError | EnvironmentAuthorizationError>;
-    readonly releaseSession: (sessionId: AuthSessionId) => Effect.Effect<void>;
+    readonly releaseSession: (
+      sessionId: AuthSessionId,
+      binding?: SkillInventoryPrivateBinding,
+    ) => Effect.Effect<void>;
   }
 >()("t3/provider/SkillInventory") {}
 
@@ -315,7 +319,7 @@ type GenerationEntry = {
   readonly generationId: string;
   canonicalKey: string | null;
   readonly ownerSessionId: AuthSessionId | null;
-  readonly sessions: Set<AuthSessionId>;
+  sessions: Set<AuthSessionId>;
   readonly expiresAt: number;
   readonly payload: SnapshotPayload;
   readonly subject: InventorySubject | null;
@@ -328,6 +332,7 @@ type SessionHandle = {
   readonly checkoutBinding: string;
   readonly grantTier: SkillGrantTier;
   readonly includePlacements: boolean;
+  retainedBy?: SkillInventoryPrivateBinding;
 };
 type RowDraft = {
   readonly copyId: SkillRowId;
@@ -816,11 +821,25 @@ const make = Effect.gen(function* () {
 
   const releaseSession = Effect.fn("SkillInventory.releaseSession")(function* (
     sessionId: AuthSessionId,
+    binding?: SkillInventoryPrivateBinding,
   ) {
+    const boundHandle =
+      binding && mutationBinding in binding ? binding[mutationBinding] : undefined;
+    const handle = binding && sessionHandles.get(binding.snapshotId);
+    const retain =
+      handle?.sessionId === sessionId && handle === boundHandle && binding?.isCurrent();
+    if (retain && binding) {
+      handle.retainedBy = binding;
+      // The generation may share its session set with the scan job.
+      const generation = generations.get(handle.generationId)!;
+      generation.sessions = new Set(generation.sessions);
+    }
     for (const job of runningJobs.values()) job.sessions.delete(sessionId);
     for (const job of queuedJobs.values()) job.sessions.delete(sessionId);
-    for (const [id, h] of sessionHandles) if (h.sessionId === sessionId) sessionHandles.delete(id);
+    for (const [id, h] of sessionHandles)
+      if (h.sessionId === sessionId && !(retain && h === handle)) sessionHandles.delete(id);
     for (const [id, g] of generations) {
+      if (retain && id === handle.generationId) continue;
       g.sessions.delete(sessionId);
       if (g.sessions.size === 0) deleteGeneration(id);
     }
@@ -939,7 +958,7 @@ const make = Effect.gen(function* () {
   ) {
     const handle = sessionHandles.get(snapshotId);
     const generation = handle === undefined ? undefined : generations.get(handle.generationId);
-    if (handle === undefined || generation === undefined || now >= generation.expiresAt) {
+    if (!handle || handle.retainedBy || !generation || now >= generation.expiresAt) {
       return yield* new SkillInventoryError({ reason: "cursor-expired" });
     }
     if (
@@ -2951,26 +2970,39 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const makeGenerationCurrentCheck = (
-    generationId: string,
+  const makePrivateBinding = (
+    handle: SessionHandle,
     expiresAt: number,
-    sessionId: AuthSessionId,
     snapshotId: SkillSnapshotId,
-  ) => {
+  ): SkillInventoryPrivateBinding => {
+    const { generationId, sessionId } = handle;
     let alive = true;
-    return () => {
+    const isCurrent = () => {
       if (!alive) return false;
       const currentGeneration = generations.get(generationId);
       const currentHandle = sessionHandles.get(snapshotId);
       alive =
         currentGeneration !== undefined &&
         currentGeneration.sessions.has(sessionId) &&
-        currentHandle !== undefined &&
-        currentHandle.generationId === generationId &&
-        currentHandle.sessionId === sessionId &&
+        currentHandle === handle &&
+        (handle.retainedBy === undefined || handle.retainedBy === binding) &&
         clock.currentTimeMillisUnsafe() < expiresAt;
       return alive;
     };
+    const release = () => {
+      alive = false;
+      if (handle.retainedBy !== binding) return;
+      delete handle.retainedBy;
+      if (sessionHandles.get(snapshotId) === handle) sessionHandles.delete(snapshotId);
+      const generation = generations.get(generationId);
+      if (!generation) return;
+      for (const h of sessionHandles.values())
+        if (h.generationId === generationId && h.sessionId === sessionId) return;
+      generation.sessions.delete(sessionId);
+      if (generation.sessions.size === 0) deleteGeneration(generationId);
+    };
+    const binding = { [mutationBinding]: handle, snapshotId, isCurrent, release };
+    return binding;
   };
 
   const readBinding = Effect.fn("SkillInventory.readMutationBinding")(function* (
@@ -2988,7 +3020,7 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const handle = sessionHandles.get(ref.snapshotId);
     const generation = handle === undefined ? undefined : generations.get(handle.generationId);
-    if (handle === undefined || generation === undefined || now >= generation.expiresAt)
+    if (!handle || handle.retainedBy || !generation || now >= generation.expiresAt)
       return yield* refuse("snapshot-expired");
     if (handle.sessionId !== context.sessionId || handle.environmentId !== environmentId)
       return yield* refuse("snapshot-mismatch");
@@ -3027,12 +3059,7 @@ const make = Effect.gen(function* () {
       return yield* refuse("missing-evidence");
     const generationId = generation.generationId;
     const expiresAt = generation.expiresAt;
-    const isCurrent = makeGenerationCurrentCheck(
-      generationId,
-      expiresAt,
-      handle.sessionId,
-      ref.snapshotId,
-    );
+    const privateBinding = makePrivateBinding(handle, expiresAt, ref.snapshotId);
     return {
       ...alias,
       ancestry: alias.ancestry,
@@ -3043,7 +3070,8 @@ const make = Effect.gen(function* () {
       provenance: row.provenance,
       generationId,
       expiresAt,
-      isCurrent,
+      isCurrent: privateBinding.isCurrent,
+      privateBinding,
     };
   });
 

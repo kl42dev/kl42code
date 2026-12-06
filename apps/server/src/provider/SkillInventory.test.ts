@@ -1433,6 +1433,8 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         assert.isFalse(evictBinding.isCurrent());
 
         // Exact handle eviction ends that binding even while its generation stays live.
+        yield* inventory.releaseSession(SESSION_A, freshBinding.privateBinding);
+        assert.isTrue(freshBinding.isCurrent());
         const handlePages = [freshPage];
         for (let i = 0; i < SkillInventory.SKILL_INVENTORY_CACHE_MAX_ENTRIES; i += 1) {
           handlePages.push(yield* inventory.listInventory({ target }, session));
@@ -1446,6 +1448,8 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         assert.strictEqual(newestBinding.generationId, freshBinding.generationId);
         assert.isTrue(newestBinding.isCurrent());
         assert.isFalse(freshBinding.isCurrent());
+        freshBinding.privateBinding.release();
+        assert.isTrue(newestBinding.isCurrent());
       }).pipe(
         Effect.provide(makeSkillInventoryHarness({ root, home, path, projects: evictionProjects })),
       );
@@ -1475,6 +1479,106 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         ),
       );
     }),
+  );
+
+  it.effect(
+    "withdraws public access while retaining just one exact inventory binding (R-99j)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "skill-inventory-last-close-" }),
+        );
+        const home = path.join(root, "home");
+        const workspaceRoot = path.join(root, "checkout");
+        const skills = path.join(workspaceRoot, ".agents", "skills");
+        yield* writeSkillFile(skills, "first", "first");
+        yield* writeSkillFile(skills, "second", "second");
+        const projectId = ProjectId.make("last-close-inventory-project");
+        const session = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+        const other = { sessionId: SESSION_B, scopes: FULL_SCOPES };
+        const target = { kind: "project", projectId } as const;
+        const harness = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot })],
+        });
+        yield* Effect.gen(function* () {
+          const inventory = yield* SkillInventory.SkillInventory;
+          const changes = yield* SkillPlacementChanges;
+          const list = { target, limit: 1 };
+          const read = Effect.fnUntraced(function* (context: typeof session) {
+            const page = yield* inventory.listInventory(list, context);
+            const row = page.rows[0]!;
+            const ref = {
+              snapshotId: page.snapshotId,
+              copyId: row.copyId,
+              aliasId: row.aliases[0]!.aliasId,
+            };
+            const binding = yield* SkillInventory.readSkillMutationBinding(context, ref);
+            return { page, ref, binding };
+          });
+          const old = yield* read(session);
+          const sameHandle = yield* SkillInventory.readSkillMutationBinding(session, old.ref);
+          const otherIssuer = yield* read(other);
+          assert.strictEqual(otherIssuer.binding.generationId, old.binding.generationId);
+          yield* inventory.releaseSession(SESSION_A, old.binding.privateBinding);
+          assert.isTrue(old.binding.isCurrent());
+          assert.isFalse(sameHandle.isCurrent());
+          assert.isTrue(otherIssuer.binding.isCurrent());
+          assert.propertyVal(
+            yield* Effect.flip(
+              inventory.listInventory({ ...list, cursor: old.page.nextCursor! }, session),
+            ),
+            "reason",
+            "cursor-expired",
+          );
+          assert.propertyVal(
+            yield* Effect.flip(
+              inventory.readFile(
+                { target, snapshotId: old.ref.snapshotId, copyId: old.ref.copyId },
+                session,
+              ),
+            ),
+            "reason",
+            "cursor-expired",
+          );
+          const reconnected = yield* read(session);
+          assert.notEqual(reconnected.ref.snapshotId, old.ref.snapshotId);
+          assert.strictEqual(reconnected.binding.generationId, old.binding.generationId);
+          old.binding.privateBinding.release();
+          assert.isFalse(old.binding.isCurrent());
+          assert.isTrue(reconnected.binding.isCurrent());
+          assert.isTrue(otherIssuer.binding.isCurrent());
+
+          yield* inventory.releaseSession(SESSION_A, reconnected.binding.privateBinding);
+          yield* TestClock.adjust(Duration.millis(SkillInventory.SKILL_INVENTORY_CACHE_TTL_MS - 1));
+          assert.isTrue(reconnected.binding.isCurrent());
+          yield* TestClock.adjust(Duration.millis(1));
+          assert.isFalse(reconnected.binding.isCurrent());
+          reconnected.binding.privateBinding.release();
+
+          const invalidated = yield* read(session);
+          yield* inventory.releaseSession(SESSION_A, invalidated.binding.privateBinding);
+          assert.isTrue(invalidated.binding.isCurrent());
+          yield* changes.notify({ kind: "project-retired", projectId });
+          assert.isFalse(invalidated.binding.isCurrent());
+          const renewed = yield* read(session);
+          assert.notEqual(renewed.binding.generationId, invalidated.binding.generationId);
+          invalidated.binding.privateBinding.release();
+          assert.isTrue(renewed.binding.isCurrent());
+          renewed.binding.privateBinding.release();
+          yield* inventory.releaseSession(SESSION_A, renewed.binding.privateBinding);
+          assert.isFalse(renewed.binding.isCurrent());
+          assert.strictEqual(
+            (yield* Effect.flip(SkillInventory.readSkillMutationBinding(session, renewed.ref)))
+              .reason,
+            "snapshot-expired",
+          );
+        }).pipe(Effect.provide(harness));
+      }).pipe(Effect.provide(Executor.layerPlacementChanges)),
   );
 
   it.effect(

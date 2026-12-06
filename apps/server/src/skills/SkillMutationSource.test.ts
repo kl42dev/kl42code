@@ -281,7 +281,12 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationSource
           const proofs = yield* Target.SkillMutationTarget;
           const page = yield* fx.snapshot({ kind: "thread", threadId: THREAD });
           const ref = sourceRef(page);
-          const before = yield* source.proveSource(SESSION, ref, CHECKOUT);
+          const { proved: before, generation } = yield* source.proveSourceWithGeneration(
+            SESSION,
+            ref,
+            CHECKOUT,
+          );
+          assert.strictEqual(generation.privateBinding?.isCurrent, generation.isCurrent);
           assert.deepStrictEqual(before.operationClasses, ["filesystem"]);
           const old = fx.path.join(fx.root, "old");
           yield* fx.fs.rename(fx.repo, old);

@@ -363,7 +363,11 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
     return SkillPlacements.layer.pipe(Layer.provideMerge(runtimeCore));
   };
 
-  const buildSourceRuntimeLayer = () => {
+  const buildSourceRuntimeLayer = (
+    wrapJournal?: (
+      real: Journal.SkillOperationJournal["Service"],
+    ) => Journal.SkillOperationJournal["Service"],
+  ) => {
     const sqlite = Layer.effectDiscard(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -386,7 +390,12 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
     });
 
     const core = Layer.mergeAll(
-      Journal.layer,
+      wrapJournal
+        ? Layer.effect(
+            Journal.SkillOperationJournal,
+            Effect.map(Journal.SkillOperationJournal, wrapJournal),
+          ).pipe(Layer.provide(Journal.layer))
+        : Journal.layer,
       Reviews.layer,
       Worker.layer.pipe(Layer.provide(Layer.succeed(Worker.SkillMutationWorkerConfig, {}))),
       Target.layer,
@@ -4784,6 +4793,184 @@ describe("SkillPlacements (C4 Copy removal)", () => {
     }
     return NodeFS.readdirSync(undoRoot);
   };
+
+  it.live(
+    "keeps the published source-bound Remove through last close and drops the private hold at admission exit (R-99j)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          let beforeLookup:
+            | ((requestId: string) => Effect.Effect<unknown, SqlError.SqlError>)
+            | undefined;
+          let activeRequest: string | undefined;
+          let acceptedOp: SkillOperationId | undefined;
+          let reservations = 0;
+          let privateBinding: Reviews.SkillInventoryPrivateBinding | undefined;
+          let bindingLiveAtStep: boolean | undefined;
+          const layer = fx.buildSourceRuntimeLayer((journal) => ({
+            ...journal,
+            findByRequest: (sessionId, requestId) =>
+              Effect.suspend(() =>
+                (beforeLookup?.(requestId) ?? Effect.void).pipe(
+                  Effect.andThen(journal.findByRequest(sessionId, requestId)),
+                ),
+              ),
+            reserve: (input, admission) =>
+              journal.reserve(input, admission).pipe(
+                Effect.tap((result) =>
+                  Effect.sync(() => {
+                    if (input.requestId !== activeRequest || result.kind !== "reserved") return;
+                    acceptedOp = result.operation.opId;
+                    reservations += 1;
+                  }),
+                ),
+              ),
+            markStepDone: (...args) =>
+              Effect.suspend(() => {
+                if (args[0] === acceptedOp) bindingLiveAtStep = privateBinding?.isCurrent();
+                return journal.markStepDone(...args);
+              }),
+          }));
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const store = yield* SkillPlacementStore;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const inventory = yield* SkillInventory.SkillInventory;
+            const reviews = yield* Reviews.SkillOperationReviews;
+            yield* executor.classifyOnStart();
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-held-source",
+              componentId: "held-source",
+              skillMd: "---\nname: held-source\ndescription: Held source\n---\nBody\n",
+            });
+            const installation = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "HeldSource",
+              ref,
+            });
+            if (installation.status !== "ready") throw new Error("Expected Install review");
+            const installed = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: installation.reviewId,
+              requestId: SkillOperationRequestId.make("held-source-install"),
+            });
+            assert.strictEqual(installed.operation.status, "applied");
+            const placement = Option.getOrThrow(
+              yield* store.findPlacementByLastOperationId(installed.operation.opId),
+            ).placement;
+            const list = { target: { kind: "project", projectId: PROJECT_1 } } as const;
+            const snapshot = Effect.fnUntraced(function* () {
+              const { snapshotId, rows } = yield* inventory.listInventory(list, SESSION);
+              const row = rows.find((row) => row.name === "held-source")!;
+              return { snapshotId, copyId: row.copyId, aliasId: row.aliases[0]!.aliasId };
+            });
+            const lookupFailure = new SqlError.SqlError({
+              reason: new SqlError.UnknownError({ cause: new Error("owner lookup unavailable") }),
+            });
+            const reviewContext = {
+              ...SESSION,
+              environmentId: ENV_ID,
+              operationClass: "filesystem",
+            } as const;
+
+            for (const cut of ["lookup-fails", "accepted"] as const) {
+              const oldHandle = yield* snapshot();
+              const preview = placements.previewCopyRemove({
+                session: SESSION,
+                environmentId: ENV_ID,
+                placementId: placement.placementId,
+                sourceWitness: oldHandle,
+              });
+              const ready = yield* preview;
+              const unused = yield* preview;
+              if (ready.status !== "ready" || unused.status !== "ready")
+                throw new Error("Expected source-bound reviews");
+              const lookupEntered = yield* Deferred.make<void>();
+              const resumeLookup = yield* Deferred.make<void>();
+              const input = {
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: ready.reviewId,
+                requestId: SkillOperationRequestId.make(`held-source-${cut}`),
+              };
+              activeRequest = input.requestId;
+              let reads = 0;
+              beforeLookup = (requestId) => {
+                if (requestId !== activeRequest || ++reads !== 2) return Effect.void;
+                return Deferred.succeed(lookupEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(resumeLookup)),
+                  Effect.andThen(cut === "lookup-fails" ? Effect.fail(lookupFailure) : Effect.void),
+                );
+              };
+              const waiter = yield* Effect.forkScoped(
+                Effect.result(placements.applyCopyRemove(input)),
+              );
+              yield* Deferred.await(lookupEntered);
+              let sockets = 2;
+              const close = Effect.gen(function* () {
+                if (--sockets === 0) {
+                  privateBinding = yield* reviews.release(SESSION.sessionId);
+                  yield* inventory.releaseSession(SESSION.sessionId, privateBinding);
+                }
+              });
+              yield* close;
+              assert.isNull(
+                (yield* reviews.peek(ready.reviewId, reviewContext)).claimedByRequestId,
+              );
+              const publicBinding = yield* SkillInventory.readSkillMutationBinding(
+                SESSION,
+                oldHandle,
+              );
+              yield* close;
+              assert.isTrue(privateBinding?.isCurrent());
+              assert.isFalse(publicBinding.isCurrent());
+              assert.strictEqual(
+                (yield* Effect.flip(SkillInventory.readSkillMutationBinding(SESSION, oldHandle)))
+                  .reason,
+                "snapshot-expired",
+              );
+              const reconnect = yield* snapshot();
+              assert.notEqual(reconnect.snapshotId, oldHandle.snapshotId);
+              const newBinding = yield* SkillInventory.readSkillMutationBinding(SESSION, reconnect);
+              assert.strictEqual(newBinding.generationId, publicBinding.generationId);
+              yield* Deferred.succeed(resumeLookup, undefined);
+              const answer = yield* Fiber.join(waiter);
+              assert.isFalse(privateBinding?.isCurrent());
+              if (cut === "accepted") {
+                assert.strictEqual(answer._tag, "Success");
+                if (answer._tag === "Success")
+                  assert.strictEqual(answer.success.operation.status, "applied");
+                assert.strictEqual(reservations, 1);
+                assert.isFalse(bindingLiveAtStep);
+              } else {
+                assert.strictEqual(answer._tag, "Failure");
+                if (answer._tag === "Failure")
+                  assert.strictEqual(answer.failure.reason, "storage-error");
+                assert.strictEqual(reservations, 0);
+                assert.isTrue(newBinding.isCurrent());
+                for (const reviewId of [ready.reviewId, unused.reviewId]) {
+                  const refusal = yield* Effect.flip(
+                    placements.applyCopyRemove({
+                      ...input,
+                      reviewId,
+                      requestId: SkillOperationRequestId.make("held-source-reconnect"),
+                    }),
+                  );
+                  assert.strictEqual(refusal.reason, "review-invalid");
+                }
+              }
+            }
+          }).pipe(Effect.provide(layer));
+        }),
+      ),
+  );
 
   it.live(
     "removes owned Copies across environment, registered Git (2-step and 3-step), and T3 worktree, deletes placement rows atomically, and saves verifiable preimage archives",

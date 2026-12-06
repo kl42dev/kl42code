@@ -165,6 +165,7 @@ type ReplayRequest<Direction extends ReplayIdentity["direction"] = ReplayIdentit
 type ReplayContext = ExecutionRequestContext<ReplayRequest>;
 type ExecutionRequestContext<Request extends ReplayRequest = SkillOperationExecuteRequest> = {
   readonly request: Request;
+  readonly reviewHold?: ReturnType<Reviews.SkillOperationReviews["Service"]["hold"]>;
   readonly requestKey: string;
   readonly identity: ReplayIdentity;
   readonly reviewContext: {
@@ -582,11 +583,9 @@ const make = Effect.gen(function* () {
     return exit;
   });
 
-  const claimReview = (
-    context: ExecutionRequestContext,
-  ): Effect.Effect<Reviews.ClaimedSkillOperationReview, SkillOperationExecutorError> =>
+  const claimReview = ({ request, reviewContext, reviewHold }: ExecutionRequestContext) =>
     Effect.mapError(
-      reviews.claim(context.request.reviewId, context.request.requestId, context.reviewContext),
+      reviews.claim(request.reviewId, request.requestId, reviewContext, reviewHold),
       toReviewRefusal,
     );
 
@@ -880,7 +879,9 @@ const make = Effect.gen(function* () {
           return yield* executorError("placement-unavailable");
         }
         yield* Effect.mapError(
-          reviews.peek(context.request.reviewId, context.reviewContext),
+          context.reviewHold
+            ? Effect.void
+            : reviews.peek(context.request.reviewId, context.reviewContext),
           toReviewRefusal,
         );
         const claimedReview = yield* claimReview(context);
@@ -933,6 +934,7 @@ const make = Effect.gen(function* () {
           const reserveExit = yield* Effect.exit(
             restore(journal.reserve(reservationInput, admission)),
           );
+          context.reviewHold?.();
           if (Exit.isFailure(reserveExit)) {
             const recoveredOperation = yield* settleCommitCut(context, sealedPlan);
             const errorOption = Cause.findErrorOption(reserveExit.cause);
@@ -1029,11 +1031,13 @@ const make = Effect.gen(function* () {
 
       let ownerSettled = false;
       let ownerRegistered = false;
+      const reviewHold = reviews.hold(review);
       const onOwnerExit = (exit: Exit.Exit<OwnerSettlement, SkillOperationExecutorError>) => {
         if (ownerSettled) {
           return;
         }
         ownerSettled = true;
+        reviewHold?.();
         nextOwner.phase = "done";
         nextOwner.fiber = null;
         if (activeOwner === nextOwner) {
@@ -1067,7 +1071,7 @@ const make = Effect.gen(function* () {
         if (stopping) {
           return Effect.fail(executorError("placement-unavailable"));
         }
-        return runOwner(context, nextOwner);
+        return runOwner({ ...context, reviewHold }, nextOwner);
       });
 
       activeOwner = nextOwner;

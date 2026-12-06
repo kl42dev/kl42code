@@ -928,6 +928,141 @@ describe("SkillOperationExecutor", () => {
   );
 
   it.effect(
+    "keeps only the published owner's review across last close and drops it on every admission exit (R-99j)",
+    () =>
+      Effect.gen(function* () {
+        for (const cut of ["accepted", "existing", "lookup", "seal", "expired", "stop"] as const) {
+          const ownerEntered = yield* Deferred.make<void>();
+          const resumeLookup = yield* makeGate();
+          const requestId = SkillOperationRequestId.make(`r99j-${cut}`);
+          let reads = 0;
+          let sealed = 0;
+          let held: ReturnType<Reviews.SkillOperationReviews["Service"]["hold"]>;
+          const { executor, reviews, journal } = yield* makeHarness({
+            wrapReviews: (reviews) => ({
+              ...reviews,
+              hold: (view) => (held = reviews.hold(view)),
+            }),
+            wrapJournal: (journal) => ({
+              ...journal,
+              findByRequest: (sessionId, key) => {
+                const read = journal.findByRequest(sessionId, key);
+                if (key !== requestId || ++reads !== 2) return read;
+                return Deferred.succeed(ownerEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(resumeLookup)),
+                  Effect.andThen(cut === "lookup" ? Effect.fail(sqlFailure()) : read),
+                );
+              },
+            }),
+          });
+          yield* executor.classifyOnStart();
+          const review = yield* issueReview(reviews, { action: "setup" });
+          const unused = yield* issueReview(reviews, { action: "setup" });
+          const request = {
+            ...callerReadRequest(review.reviewId, requestId),
+            placementReplay: true as const,
+            seal: () =>
+              Effect.suspend(() => {
+                sealed += 1;
+                return cut === "seal"
+                  ? Effect.fail(new Executor.SkillOperationExecutorError({ reason: "changed" }))
+                  : Effect.succeed(makeSimplePlan());
+              }),
+          };
+          const requester = yield* Effect.forkScoped(Effect.exit(executor.execute(request)));
+          yield* Deferred.await(ownerEntered);
+          assert.isNull(
+            (yield* reviews.peek(review.reviewId, callerReadReviewContext)).claimedByRequestId,
+          );
+          yield* reviews.release(SESSION_1);
+          for (const id of [review.reviewId, unused.reviewId]) {
+            assert.strictEqual(
+              (yield* Effect.flip(reviews.peek(id, callerReadReviewContext))).reason,
+              "unknown",
+            );
+          }
+          const joiner = yield* Effect.forkScoped(Effect.exit(executor.execute(request)), {
+            startImmediately: true,
+          });
+          assert.isUndefined(joiner.pollUnsafe());
+          if (cut === "accepted") yield* Fiber.interrupt(requester);
+          if (cut === "existing") {
+            const reviewIdDigest = `sha256:${NodeCrypto.createHash("sha256")
+              .update(`t3-skill-review-id:v1\0${review.reviewId}`)
+              .digest("hex")}`;
+            const existing = yield* journal.reserve(
+              {
+                issuerSessionId: SESSION_1,
+                requestId,
+                targetIdentity: TARGET_1,
+                kind: "setup",
+                preconditionDigest: DIGEST_1,
+                plan: {
+                  executorVersion: 1,
+                  reviewIdDigest,
+                  direction: "forward",
+                  operationClass: "filesystem",
+                  action: "setup",
+                  plan: { test: true },
+                },
+                steps: [{ preimage: "pre-0", postimage: "post-0", undo: null }],
+              },
+              { projectId: null, claims: [defaultClaim(null)], checkLive: Effect.succeed(true) },
+            );
+            assert.strictEqual(existing.kind, "reserved");
+            yield* journal.finish(existing.operation.opId, "conflict");
+          }
+          if (cut === "expired")
+            yield* TestClock.adjust(Duration.millis(Reviews.SKILL_REVIEW_TTL_MS));
+          if (cut === "stop") yield* executor.stop();
+          else yield* Deferred.succeed(resumeLookup, undefined);
+          const exit = yield* Fiber.join(joiner);
+          if (cut === "accepted" || cut === "existing") {
+            assert.isTrue(Exit.isSuccess(exit));
+            if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
+            assert.strictEqual(exit.value.receipt, "existing");
+            assert.strictEqual(
+              exit.value.operation.status,
+              cut === "accepted" ? "applied" : "conflict",
+            );
+            assert.strictEqual(
+              (yield* journal.findByRequest(SESSION_1, requestId))?.opId,
+              exit.value.operation.opId,
+            );
+          } else {
+            assert.strictEqual(
+              failReason(exit),
+              {
+                lookup: "storage-error",
+                seal: "changed",
+                expired: "review-expired",
+                stop: "placement-unavailable",
+              }[cut],
+            );
+            assert.isUndefined(yield* journal.findByRequest(SESSION_1, requestId));
+          }
+          assert.strictEqual(sealed, cut === "accepted" || cut === "seal" ? 1 : 0);
+          assert.isDefined(held);
+          assert.strictEqual(
+            (yield* Effect.flip(
+              reviews.claim(review.reviewId, requestId, callerReadReviewContext, held),
+            )).reason,
+            "unknown",
+          );
+          if (cut !== "stop") {
+            const retry = yield* Effect.flip(
+              executor.execute({
+                ...request,
+                requestId: SkillOperationRequestId.make(`r99j-new-${cut}`),
+              }),
+            );
+            assert.strictEqual(retry.reason, "review-invalid");
+          }
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
     "rechecks review deadline, S1 generation currentness, and checkLive before durable admission",
     () =>
       Effect.gen(function* () {
