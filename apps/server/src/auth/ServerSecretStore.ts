@@ -14,6 +14,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { hostShellWord } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { ensureProtectedDirectory, isProtectedDirectoryError } from "./protectedDirectory.ts";
@@ -31,6 +32,7 @@ import {
   authenticateRecord,
   bufferRecordSource,
   isRecordBasename,
+  type RecordSink,
   sealRecord,
   SecretStoreFormatError,
   isSecretStoreFormatError,
@@ -41,6 +43,7 @@ import {
   openSealedStoreRecord,
   sweepSealedRecordTemps,
 } from "./secretStoreRecords.ts";
+import { RECORD_HEADER_BYTES, RECORD_TAG_BYTES } from "./secretStoreTemp.ts";
 import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
 import { SecretStoreLockError } from "./SecretStoreLock.ts";
 
@@ -568,6 +571,257 @@ export const makeForArchiveStagingDirectory = Effect.fn(
   }
   return yield* makeLegacyDirectoryStore(canonicalSecrets);
 });
+
+export class BackupSecretStoreError extends Schema.TaggedError<
+  BackupSecretStoreError,
+  { readonly brand: unique symbol }
+>()("BackupSecretStoreError", {
+  reason: Schema.Literals([
+    "cleanup_pending",
+    "layout_changed",
+    "writer_busy",
+    "descriptor_budget",
+    "record_count",
+    "record_size",
+    "record_unreadable",
+  ]),
+  baseDir: Schema.optional(Schema.String),
+}) {
+  override get message() {
+    const { baseDir } = this;
+    const argument = baseDir && hostShellWord(HostProcess.Platform.defaultValue(), baseDir);
+    switch (this.reason) {
+      case "cleanup_pending":
+        return `Secret-store cleanup is pending. Stop the server and run \`t3 secrets-store recover --base-dir ${argument ?? "<dir>"}\` before creating a backup.`;
+      case "layout_changed":
+        return `The secret-store layout is changing or could not be proved stable. Run \`t3 secrets-store status --base-dir ${argument ?? "<dir>"}\` before retrying the backup.`;
+      case "writer_busy":
+        return "The secret-store writer is busy. Wait for it to finish, then rerun `t3 backup create`.";
+      case "descriptor_budget":
+        return "The sealed secret store exceeds the backup's open-file budget. Finish other backups and check available file descriptors before retrying `t3 backup create`.";
+      case "record_count":
+        return `This build cannot back up sealed stores with more than ${MAX_BACKUP_RECORD_DESCRIPTORS} records.`;
+      case "record_size":
+        return "A secret record exceeds the 16 MiB backup limit. Inspect the sealed store with `t3 secrets-store status --base-dir <dir>` before retrying.";
+      case "record_unreadable":
+        return "A sealed secret record could not be read or authenticated. Run `t3 secrets-store status --base-dir <dir>` before retrying the backup.";
+    }
+  }
+}
+
+const isBackupSecretStoreError = Schema.is(BackupSecretStoreError);
+const MAX_BACKUP_RECORD_DESCRIPTORS = 4096;
+const BACKUP_DESCRIPTOR_HEADROOM = 8;
+let pinnedBackupDescriptors = 0;
+
+function layoutBackupRefusal(
+  status: ReturnType<typeof classifySecretStoreLayout>["status"],
+  baseDir?: string,
+) {
+  return new BackupSecretStoreError({
+    baseDir,
+    reason:
+      status === "legacy_cleanup" || status === "v2_cleanup" ? "cleanup_pending" : "layout_changed",
+  });
+}
+
+function backupCaptureFailure(cause: unknown) {
+  if (isBackupSecretStoreError(cause)) return cause;
+  if (
+    typeof cause === "object" &&
+    cause !== null &&
+    "code" in cause &&
+    (cause.code === "EMFILE" || cause.code === "ENFILE")
+  ) {
+    return new BackupSecretStoreError({ reason: "descriptor_budget" });
+  }
+  return new BackupSecretStoreError({ reason: "record_unreadable" });
+}
+
+function capturedBackupRecord(
+  file: StoreFile,
+  key: NonNullable<ReturnType<typeof observeLocalKey>["key"]>,
+  maximumClearBytes: number,
+  lifetime: DisposableStack,
+) {
+  const clearSize = file.stat.size - BigInt(RECORD_HEADER_BYTES + RECORD_TAG_BYTES);
+  if (clearSize > BigInt(maximumClearBytes)) {
+    throw new BackupSecretStoreError({ reason: "record_size" });
+  }
+  if (file.stat.nlink !== 1n || clearSize < 0n) {
+    throw new BackupSecretStoreError({ reason: "record_unreadable" });
+  }
+  return {
+    basename: file.name,
+    clearSize: Number(clearSize),
+    async authenticate(consume: RecordSink, signal?: AbortSignal) {
+      try {
+        if (lifetime.disposed) throw new BackupSecretStoreError({ reason: "layout_changed" });
+        const source = file.source();
+        await authenticateRecord(
+          key,
+          file.name,
+          {
+            size: source.size,
+            read: (bytes, position) => {
+              signal?.throwIfAborted();
+              return source.read(bytes, position);
+            },
+          },
+          consume,
+        );
+        file.assertDataUnchanged();
+      } catch (cause) {
+        throw backupCaptureFailure(cause);
+      }
+    },
+  };
+}
+
+const captureBackupRecords = Effect.fn("ServerSecretStore.captureBackupRecords")(function* ({
+  layout,
+  keyId,
+  assertLayout,
+  maximumClearBytes,
+}: {
+  readonly layout: SecretStoreAdmission.SecretStoreLayoutLeaseWitness;
+  readonly keyId: string;
+  readonly assertLayout: () => void;
+  readonly maximumClearBytes: number;
+}) {
+  const platform = yield* HostProcess.Platform;
+  const { state, directory, key, lifetime } = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => {
+        assertLayout();
+        using scope = new DisposableStack();
+        const home = scope.use(openSecretStoreHome(layout.baseDir, layout.stateDir, platform));
+        const directory = scope.use(home.state.directory(V2_SECRETS_DIRNAME));
+        const observed = scope.use(observeLocalKey(home, keyId));
+        if (
+          directory === undefined ||
+          observed.key === undefined ||
+          observed.entry.identity !== "verified" ||
+          observed.temp !== undefined
+        ) {
+          throw new BackupSecretStoreError({ reason: "layout_changed" });
+        }
+        return { state: home.state, directory, key: observed.key, lifetime: scope.move() };
+      },
+      catch: backupCaptureFailure,
+    }),
+    ({ lifetime }) => Effect.sync(() => lifetime.dispose()),
+  );
+  const records = yield* withStoreWriter(layout, (writer) =>
+    Effect.try({
+      try: () => {
+        writer.assertHeld(layout.stateDir);
+        directory.assertAttached();
+        const basenames: string[] = [];
+        for (const basename of directory.native.names(directory.fd)) {
+          if (!isRecordBasename(basename)) continue;
+          if (basenames.length === MAX_BACKUP_RECORD_DESCRIPTORS) {
+            throw new BackupSecretStoreError({ reason: "record_count" });
+          }
+          basenames.push(basename);
+        }
+        if (basenames.length + pinnedBackupDescriptors > MAX_BACKUP_RECORD_DESCRIPTORS) {
+          throw new BackupSecretStoreError({ reason: "descriptor_budget" });
+        }
+        using pins = new DisposableStack();
+        const records: Array<ReturnType<typeof capturedBackupRecord>> = [];
+        pins.defer(() => {
+          pinnedBackupDescriptors -= records.length;
+        });
+        for (const basename of basenames) {
+          const stat = directory.statAt(basename);
+          if (stat === null) throw new BackupSecretStoreError({ reason: "record_unreadable" });
+          const file = pins.use(openSealedStoreRecord(directory, basename, stat));
+          records.push(capturedBackupRecord(file, key, maximumClearBytes, lifetime));
+          pinnedBackupDescriptors++;
+        }
+        // Check the actual process limit with the inventory still pinned.
+        using headroom = new DisposableStack();
+        for (let index = 0; index < BACKUP_DESCRIPTOR_HEADROOM; index++) {
+          const spare = state.native.openDirectory(state.fd, V2_SECRETS_DIRNAME);
+          headroom.defer(() => directory.native.close(spare));
+        }
+        lifetime.use(pins.move());
+        return records.sort((left, right) =>
+          left.basename < right.basename ? -1 : left.basename === right.basename ? 0 : 1,
+        );
+      },
+      catch: backupCaptureFailure,
+    }),
+  ).pipe(
+    Effect.catchTags({
+      SecretStoreLockError: (cause) =>
+        Effect.fail(
+          cause.reason === "busy"
+            ? new BackupSecretStoreError({ reason: "writer_busy" })
+            : backupCaptureFailure(cause),
+        ),
+    }),
+  );
+  return {
+    records,
+    assertUnchanged: () => {
+      assertLayout();
+      try {
+        key.assertUnchanged();
+        directory.assertAttached();
+      } catch {
+        throw new BackupSecretStoreError({ reason: "layout_changed" });
+      }
+    },
+  };
+});
+
+export const acquireBackupSecretStore = Effect.fn("ServerSecretStore.acquireBackupSecretStore")(
+  function* ({ baseDir, stateDir }: { readonly baseDir: string; readonly stateDir: string }) {
+    const layout = yield* SecretStoreAdmission.acquireLayoutAdmission({
+      baseDir,
+      stateDir,
+      mode: "shared",
+      busyTimeoutMs: 250,
+      createIfMissing: true,
+    }).pipe(
+      Effect.catchTags({
+        SecretStoreAdmissionError: (cause) =>
+          Effect.fail(
+            cause.reason === "layout_recovery"
+              ? layoutBackupRefusal(
+                  classifySecretStoreLayout(cause.stateDir, cause.baseDir).status,
+                  cause.baseDir === baseDir ? undefined : cause.baseDir,
+                )
+              : cause,
+          ),
+      }),
+    );
+    const initial = classifySecretStoreLayout(stateDir, baseDir);
+    const assertLayout = () => {
+      try {
+        layout.assertHeld(stateDir);
+        const current = classifySecretStoreLayout(stateDir, baseDir);
+        if (initial.status === current.status && initial.keyId === current.keyId) return;
+        throw layoutBackupRefusal(current.status);
+      } catch (cause) {
+        if (isBackupSecretStoreError(cause)) throw cause;
+        throw new BackupSecretStoreError({ reason: "layout_changed" });
+      }
+    };
+    if (initial.status === "legacy") return { version: 1 as const, assertLayout };
+    if (initial.status === "v2" && initial.keyId !== undefined) {
+      const { keyId } = initial;
+      return {
+        version: 2 as const,
+        capture: (maximumClearBytes: number) =>
+          captureBackupRecords({ layout, keyId, assertLayout, maximumClearBytes }),
+      };
+    }
+    return yield* layoutBackupRefusal(initial.status);
+  },
+);
 
 const NO_FAULT = () => {};
 const MAX_MEMORY_RECORD_BYTES = 0x7fffffff;

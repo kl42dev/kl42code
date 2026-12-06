@@ -41,6 +41,7 @@ import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import {
   authenticateBackupArchive,
   BackupCryptoError,
+  withAuthenticatedBackupArchive,
   writeBackupArchive,
 } from "./backupCrypto.ts";
 import * as BackupDatabase from "./backupDatabase.ts";
@@ -51,15 +52,21 @@ import {
   BACKUP_DIRECTORIES,
   BACKUP_FILES,
   BACKUP_IDENTITY,
+  BACKUP_PORTABLE_SECRETS,
   BACKUP_RECOVERY_IDENTITY,
   BACKUP_SECRETS,
+  type BackupArchiveVersion,
   MAX_BACKUP_IDENTITY_BYTES,
+  MAX_BACKUP_RECORD_BYTES,
+  PORTABLE_BACKUP_RECORD_OVERHEAD,
   REPLACED_BACKUP_PATHS,
+  supportsPortableBackup,
 } from "./backupLayout.ts";
 import {
   BackupTarError,
   extractBackupTar,
   packBackupTar,
+  verifyBackupTar,
   type BackupManifest,
 } from "./backupTar.ts";
 
@@ -75,6 +82,7 @@ class EnvironmentBackupError extends Schema.TaggedError<
     "live",
     "service_update_pending",
     "occupied",
+    "restore_version",
     "schema",
     "publish",
     "rollback",
@@ -103,6 +111,8 @@ class EnvironmentBackupError extends Schema.TaggedError<
         );
       case "occupied":
         return "This T3 home already contains state. Use --replace to move it into a rollback folder before restoring.";
+      case "restore_version":
+        return "This build restores V1 archives only. Run `t3 backup verify` to check a portable backup, or use a compatible build to restore it.";
       case "schema":
         return `This build cannot restore the backup's database history at migration ${this.migrationId}. Restore with a compatible T3 Code version.`;
       case "publish":
@@ -174,6 +184,7 @@ type BackupFailure =
   | BackupCryptoError
   | BackupTarError
   | BackupDatabase.BackupDatabaseError
+  | ServerSecretStore.BackupSecretStoreError
   | SecretStoreAdmission.SecretStoreAdmissionError;
 
 interface ArchiveInput {
@@ -192,7 +203,7 @@ export class EnvironmentBackup extends Context.Service<
   {
     readonly create: (
       input: ArchiveInput & { readonly baseDir: string; readonly includeAttachments: boolean },
-    ) => Effect.Effect<void, BackupFailure>;
+    ) => Effect.Effect<BackupArchiveVersion, BackupFailure>;
     readonly verify: (input: ArchiveInput) => Effect.Effect<BackupManifest, BackupFailure>;
     readonly restore: (
       input: RestoreInput,
@@ -202,6 +213,7 @@ export class EnvironmentBackup extends Context.Service<
 
 const isBackupCryptoError = Schema.is(BackupCryptoError);
 const isBackupTarError = Schema.is(BackupTarError);
+const isBackupSecretStoreError = Schema.is(ServerSecretStore.BackupSecretStoreError);
 const localSigningKeys: ReadonlySet<string> = new Set([
   "asset-access-signing-key",
   "guest-share-signing-key",
@@ -272,6 +284,7 @@ const make = Effect.gen(function* () {
   const collectEntries = Effect.fn("EnvironmentBackup.collectEntries")(function* (
     baseDir: string,
     includeAttachments: boolean,
+    version: BackupArchiveVersion,
   ) {
     const entries: Array<{ name: string; path: string }> = [];
     const stateDir = path.join(baseDir, "userdata");
@@ -288,7 +301,9 @@ const make = Effect.gen(function* () {
       }
     }
     const pending = BACKUP_DIRECTORIES.filter(
-      (name) => includeAttachments || name !== BACKUP_ATTACHMENTS,
+      (name) =>
+        (includeAttachments || name !== BACKUP_ATTACHMENTS) &&
+        (version === 1 || name !== BACKUP_SECRETS),
     ).map(String);
     while (pending.length > 0) {
       const directory = pending.pop()!;
@@ -301,7 +316,10 @@ const make = Effect.gen(function* () {
         if (directory === BACKUP_ATTACHMENTS && child.endsWith(".part")) continue;
         const name = `${directory}/${child}`;
         const childPath = path.join(target, child);
-        const childType = yield* entryType(childPath);
+        const probe = entryType(childPath);
+        const childType = yield* directory === BACKUP_SECRETS
+          ? probe.pipe(Effect.mapError(() => new EnvironmentBackupError({ reason: "source" })))
+          : probe;
         if (childType === "File") entries.push({ name, path: childPath });
         else if (childType === "Directory" && directory !== BACKUP_SECRETS) pending.push(name);
         else if (childType !== undefined)
@@ -343,16 +361,14 @@ const make = Effect.gen(function* () {
       if ((yield* entryType(source.stateDir)) !== "Directory") {
         return yield* new EnvironmentBackupError({ reason: "source" });
       }
-      // Hold shared layout admission from the first live source read through archive completion.
-      yield* SecretStoreAdmission.acquireLayoutAdmission({
+      const store = yield* ServerSecretStore.acquireBackupSecretStore({
         baseDir,
         stateDir: source.stateDir,
-        mode: "shared",
-        purpose: "legacy",
-        busyTimeoutMs: 250,
-        createIfMissing: true,
       });
-      const entries = yield* collectEntries(baseDir, input.includeAttachments);
+      if (store.version === 2 && !supportsPortableBackup(yield* HostProcess.Platform)) {
+        return yield* new BackupCryptoError({ reason: "version" });
+      }
+      const entries = yield* collectEntries(baseDir, input.includeAttachments, store.version);
       const stage = yield* fs.makeTempDirectoryScoped({ prefix: "t3-backup-create-" });
       const snapshotPath = path.join(stage, "snapshot.sqlite");
       const database = yield* BackupDatabase.snapshotBackupDatabase(
@@ -362,6 +378,49 @@ const make = Effect.gen(function* () {
       const identity = yield* readIdentityFile(source.environmentIdPath);
       const identityPath = path.join(stage, "environment-id");
       yield* fs.writeFile(identityPath, identity.bytes, { mode: 0o600 });
+      const stagedEntries = entries.map((entry) => {
+        if (entry.name === BACKUP_DATABASE) return { ...entry, path: snapshotPath };
+        if (entry.name === BACKUP_IDENTITY) return { ...entry, path: identityPath };
+        return entry;
+      });
+      const metadata = {
+        serverVersion: packageJson.version,
+        environmentId: identity.id,
+        ...database,
+      };
+      let tar: Parameters<typeof writeBackupArchive>[2];
+      if (store.version === 1) {
+        tar = (async function* () {
+          store.assertLayout();
+          yield* packBackupTar(stagedEntries, { formatVersion: 1, ...metadata });
+          store.assertLayout();
+        })();
+      } else {
+        const { records, assertUnchanged } = yield* store.capture(MAX_BACKUP_RECORD_BYTES);
+        tar = {
+          formatVersion: 2,
+          pack: async function* (seal) {
+            assertUnchanged();
+            const members = records.map((record, index) => {
+              const name = `${BACKUP_PORTABLE_SECRETS}/${record.basename}`;
+              return {
+                name,
+                size: record.clearSize + PORTABLE_BACKUP_RECORD_OVERHEAD,
+                stream: () => {
+                  if (index === 0) assertUnchanged();
+                  return seal(name, record);
+                },
+              };
+            });
+            yield* packBackupTar([...stagedEntries, ...members], {
+              formatVersion: 2,
+              secretStoreFormat: 2,
+              ...metadata,
+            });
+            assertUnchanged();
+          },
+        };
+      }
 
       yield* Effect.gen(function* () {
         const output = yield* fs.makeTempDirectoryScoped({
@@ -369,23 +428,12 @@ const make = Effect.gen(function* () {
           prefix: ".t3-backup-",
         });
         const encryptedPath = path.join(output, "archive");
-        const tar = packBackupTar(
-          entries.map((entry) => {
-            if (entry.name === BACKUP_DATABASE) return { ...entry, path: snapshotPath };
-            if (entry.name === BACKUP_IDENTITY) return { ...entry, path: identityPath };
-            return entry;
-          }),
-          {
-            formatVersion: 1,
-            serverVersion: packageJson.version,
-            environmentId: identity.id,
-            ...database,
-          },
-        );
         yield* streamIO(
           (signal) => writeBackupArchive(encryptedPath, input.passphrase, tar, signal),
           (cause) =>
-            isBackupTarError(cause) ? cause : new BackupCryptoError({ reason: "write", cause }),
+            isBackupTarError(cause) || isBackupCryptoError(cause) || isBackupSecretStoreError(cause)
+              ? cause
+              : new BackupCryptoError({ reason: "write", cause }),
         );
         yield* fs.link(encryptedPath, archivePath).pipe(
           Effect.mapError(
@@ -395,12 +443,14 @@ const make = Effect.gen(function* () {
                 cause,
               }),
           ),
+          Effect.uninterruptible,
         );
       }).pipe(
         Effect.catchTags({
           PlatformError: (cause) => new BackupCryptoError({ reason: "write", cause }),
         }),
       );
+      return store.version;
     },
     Effect.catchTags({
       PlatformError: (cause) => new EnvironmentBackupError({ reason: "source", cause }),
@@ -408,7 +458,7 @@ const make = Effect.gen(function* () {
     Effect.scoped,
   );
 
-  const authenticate = Effect.fn("EnvironmentBackup.authenticate")(
+  const readLegacyArchive = Effect.fn("EnvironmentBackup.readLegacyArchive")(
     function* (input: ArchiveInput) {
       const scratch = yield* fs.makeTempDirectoryScoped({ prefix: "t3-backup-read-" });
       const compressedPath = path.join(scratch, "authenticated.gz");
@@ -418,21 +468,25 @@ const make = Effect.gen(function* () {
         (cause) =>
           isBackupCryptoError(cause) ? cause : new BackupCryptoError({ reason: "read", cause }),
       );
-      return { scratch, compressedPath };
+      const stage = path.join(scratch, "contents");
+      const manifest = yield* streamIO(
+        (signal) => extractBackupTar(compressedPath, stage, signal),
+        (cause) =>
+          isBackupTarError(cause) || isBackupCryptoError(cause)
+            ? cause
+            : new BackupTarError({ reason: "tar", cause }),
+      );
+      return { stage, manifest };
     },
     Effect.catchTags({
       PlatformError: (cause) => new BackupCryptoError({ reason: "write", cause }),
     }),
   );
 
-  const validate = Effect.fn("EnvironmentBackup.validate")(function* (
-    compressedPath: string,
+  const validateDatabaseAndIdentity = Effect.fn("EnvironmentBackup.validate")(function* (
+    manifest: BackupManifest,
     stage: string,
   ) {
-    const manifest = yield* streamIO(
-      (signal) => extractBackupTar(compressedPath, stage, signal),
-      (cause) => (isBackupTarError(cause) ? cause : new BackupTarError({ reason: "tar", cause })),
-    );
     const database = yield* BackupDatabase.inspectBackupDatabase(path.join(stage, BACKUP_DATABASE));
     const identity = yield* readIdentityFile(path.join(stage, BACKUP_IDENTITY));
     if (
@@ -451,9 +505,28 @@ const make = Effect.gen(function* () {
 
   const verify: EnvironmentBackup["Service"]["verify"] = Effect.fn("EnvironmentBackup.verify")(
     function* (input) {
-      const { scratch, compressedPath } = yield* authenticate(input);
-      return yield* validate(compressedPath, path.join(scratch, "contents"));
+      if (!supportsPortableBackup(yield* HostProcess.Platform)) {
+        const { manifest, stage } = yield* readLegacyArchive(input);
+        return yield* validateDatabaseAndIdentity(manifest, stage);
+      }
+      const scratch = yield* fs.makeTempDirectoryScoped({ prefix: "t3-backup-read-" });
+      const stage = path.join(scratch, "contents");
+      const manifest = yield* streamIO(
+        (signal) =>
+          withAuthenticatedBackupArchive(
+            { ...input, capturePath: path.join(scratch, "encrypted-backup"), signal },
+            (archive) => verifyBackupTar(archive, stage, signal),
+          ),
+        (cause) =>
+          isBackupCryptoError(cause) || isBackupTarError(cause)
+            ? cause
+            : new BackupCryptoError({ reason: "read", cause }),
+      );
+      return yield* validateDatabaseAndIdentity(manifest, stage);
     },
+    Effect.catchTags({
+      PlatformError: (cause) => new BackupCryptoError({ reason: "write", cause }),
+    }),
     Effect.scoped,
   );
 
@@ -680,10 +753,18 @@ const make = Effect.gen(function* () {
         yield* ServerOwnership.probeExistingOwnershipLock(stateDir).pipe(mapOwnershipError);
       }
 
-      // Archive preparation is independent of the target and runs before target locks.
-      const { scratch, compressedPath } = yield* authenticate(input);
-      const stage = path.join(scratch, "contents");
-      const manifest = yield* validate(compressedPath, stage);
+      yield* SecretStoreAdmission.checkLegacyLayoutReadOnly(baseDir, stateDir);
+      const { manifest, stage } = yield* readLegacyArchive(input).pipe(
+        Effect.catchTags({
+          BackupCryptoError: (cause) =>
+            Effect.fail(
+              cause.reason === "version"
+                ? new EnvironmentBackupError({ reason: "restore_version" })
+                : cause,
+            ),
+        }),
+      );
+      yield* validateDatabaseAndIdentity(manifest, stage);
       const unsupported = incompatibleMigration(manifest);
       if (unsupported !== undefined) {
         return yield* new EnvironmentBackupError({ reason: "schema", migrationId: unsupported });

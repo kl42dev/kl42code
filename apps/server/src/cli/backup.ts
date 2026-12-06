@@ -93,13 +93,19 @@ const createCommand = Command.make("create", {
       const input = yield* archiveInput(flags, true);
       const baseDir = yield* resolveBackupBaseDir(flags.baseDir);
       const Backup = yield* Effect.promise(() => import("../backup/EnvironmentBackup.ts"));
-      yield* Backup.EnvironmentBackup.use((backup) =>
+      const version = yield* Backup.EnvironmentBackup.use((backup) =>
         backup.create({ ...input, baseDir, includeAttachments: flags.attachments }),
       ).pipe(
         Effect.provide(Backup.layer),
-        Effect.mapError((error) => cliError(error.message)),
+        Effect.mapError((error) =>
+          cliError(
+            error._tag === "SecretStoreAdmissionError" && error.reason === "busy"
+              ? "The T3 home is busy with maintenance. Wait for it to finish, then rerun `t3 backup create`."
+              : error.message,
+          ),
+        ),
       );
-      yield* Console.log(`Created backup at ${input.archivePath}.`);
+      yield* Console.log(`Created V${version} backup at ${input.archivePath}.`);
     }),
   ),
 );
@@ -110,11 +116,11 @@ const verifyCommand = Command.make("verify", { ...archiveOptions, baseDir: baseD
     Effect.gen(function* () {
       const input = yield* archiveInput(flags);
       const Backup = yield* Effect.promise(() => import("../backup/EnvironmentBackup.ts"));
-      yield* Backup.EnvironmentBackup.use((backup) => backup.verify(input)).pipe(
+      const manifest = yield* Backup.EnvironmentBackup.use((backup) => backup.verify(input)).pipe(
         Effect.provide(Backup.layer),
         Effect.mapError((error) => cliError(error.message)),
       );
-      yield* Console.log(`Verified backup at ${input.archivePath}.`);
+      yield* Console.log(`Verified V${manifest.formatVersion} backup at ${input.archivePath}.`);
     }),
   ),
 );
