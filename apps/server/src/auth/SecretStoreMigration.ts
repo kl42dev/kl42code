@@ -231,7 +231,13 @@ async function retireDirectory(
   fault: StoreBoundary,
   sealedKey?: LocalKey,
 ) {
-  const records = await scanRecords(directory);
+  const preparing = !("cleanupOperationId" in journal);
+  const records = preparing
+    ? await scanDurableRecords(directory, undefined, (file) =>
+        file.sync("abort-candidate-record", fault),
+      )
+    : await scanRecords(directory);
+  if (preparing) directory.sync("abort-candidate-directory", fault);
   const digests = retirementDigests(records);
   if ("cleanupOperationId" in journal && journal.retirement === undefined) {
     const committed = sealedKey === undefined ? records : await scanRecords(directory, sealedKey);
@@ -469,6 +475,12 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
     case "abort-upgrade":
     case "abort-downgrade": {
       const upgrade = action === "abort-upgrade";
+      const survivor = upgrade ? observed.legacy! : observed.sealed!;
+      await scanDurableRecords(survivor, upgrade ? undefined : key, (file) =>
+        file.sync("retirement-survivor", fault),
+      );
+      survivor.sync("abort-survivor-directory", fault);
+      key?.assertUnchanged();
       const directory = upgrade ? observed.v2Next : observed.v1Next;
       if (directory !== undefined) {
         const prepare = journal as PrepareSecretStoreJournal;

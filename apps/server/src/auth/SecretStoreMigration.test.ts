@@ -885,6 +885,90 @@ it.effect.each(["upgrade", "downgrade"] as const)(
 );
 
 it.effect.each(["upgrade", "downgrade"] as const)(
+  "flushes the actual %s abort cursor inputs on first recovery and re-entry",
+  (direction) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-abort-cursor-order-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const up = direction === "upgrade";
+      if (!up) expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      let stages = 0;
+      expect(
+        yield* run(fixture, direction, (edge) => {
+          if (edge === `${direction}-stage-record:before-sync` && ++stages === 2)
+            throw interruption;
+        }),
+      ).toBe(interruption);
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const prepare = JSON.parse(NodeFS.readFileSync(marker, "utf8")) as {
+        operationId: string;
+        retirement?: unknown;
+      };
+      expect(prepare.retirement).toBeUndefined();
+      const candidate = NodePath.join(
+        fixture.stateDir,
+        ".secret-store-transition",
+        prepare.operationId,
+        up ? "v2.next" : "v1.next",
+      );
+      const original = NodePath.join(fixture.stateDir, up ? "secrets" : "secrets-v2");
+      const [first, second] = [record, alternate].toSorted();
+      // A torn sealed staging write is still raw input to the abort cursor.
+      if (up) NodeFS.truncateSync(NodePath.join(candidate, second!), 1);
+      const trace: string[] = [];
+      using _observer = observeStrongSync(trace, [
+        ["staged-first", NodePath.join(candidate, first!)],
+        ["staged-second", NodePath.join(candidate, second!)],
+        ["candidate", candidate],
+        ["original-first", NodePath.join(original, first!)],
+        ["original-second", NodePath.join(original, second!)],
+        ["original", original],
+        ["state", fixture.stateDir],
+      ]);
+      let nextDigest: string | undefined;
+      for (const removedFirst of [false, true]) {
+        trace.length = 0;
+        expect(yield* run(fixture, "recover", "retirement-marker-parent:after-sync", trace)).toBe(
+          interruption,
+        );
+        const rename = trace.indexOf("retirement:before-rename");
+        const before = trace.slice(0, rename);
+        expect(before).toContain("flushed:original");
+        expect(before).toContain("flushed:candidate");
+        expect
+          .soft(before.slice(0, before.lastIndexOf("flushed:original")))
+          .toEqual(expect.arrayContaining(["flushed:original-first", "flushed:original-second"]));
+        const staged = removedFirst
+          ? ["flushed:staged-second"]
+          : ["flushed:staged-first", "flushed:staged-second"];
+        expect
+          .soft(before.slice(0, before.lastIndexOf("flushed:candidate")))
+          .toEqual(expect.arrayContaining(staged));
+        expect(rename).toBeGreaterThan(0);
+        expect(trace.slice(trace.indexOf("retirement:after-rename"), -1)).toContain(
+          "flushed:state",
+        );
+        const { retirement } = JSON.parse(NodeFS.readFileSync(marker, "utf8")) as {
+          retirement: { digest: string; nextDigest: string };
+        };
+        expect(retirement.nextDigest).toBeDefined();
+        if (removedFirst) expect(retirement.digest === nextDigest).toBe(true);
+        nextDigest = retirement.nextDigest;
+        expect(NodeFS.existsSync(NodePath.join(candidate, first!))).toBe(!removedFirst);
+        expect(NodeFS.existsSync(NodePath.join(candidate, second!))).toBe(true);
+        if (!removedFirst)
+          expect(yield* run(fixture, "recover", "retirement-record:after-unlink")).toBe(
+            interruption,
+          );
+      }
+      for (let replay = 0; replay < 2; replay++)
+        expect(yield* run(fixture, "recover")).toMatchObject({ action: up ? "legacy" : "v2" });
+    }),
+);
+
+it.effect.each(["upgrade", "downgrade"] as const)(
   "flushes the verified %s survivor before its retirement cursor even when recovery is interrupted",
   (direction) =>
     Effect.gen(function* () {
