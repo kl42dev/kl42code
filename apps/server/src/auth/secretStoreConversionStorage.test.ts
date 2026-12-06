@@ -13,10 +13,26 @@ import { acquireIsolatedHomeFixture } from "./secretStoreIsolation.testkit.ts";
 
 const qualificationRequested = process.env.T3CODE_QUALIFY_CONVERSION_STORAGE === "1";
 
+function supportsStorageQualification(
+  platform: NodeJS.Platform,
+  required = qualificationRequested,
+) {
+  if (platform === "darwin" || platform === "linux") return true;
+  if (required) throw new Error(`Storage qualification is unavailable on ${platform}.`);
+  return false;
+}
+
+it("rejects a required storage qualification on an unsupported platform", () => {
+  expect(supportsStorageQualification("win32", false)).toBe(false);
+  expect(() => supportsStorageQualification("win32", true)).toThrow(
+    "Storage qualification is unavailable on win32.",
+  );
+});
+
 it.effect("checks a held mount and flushes both parents of a mixed exchange", () =>
   Effect.gen(function* () {
     const platform = yield* HostProcess.Platform;
-    if (platform !== "darwin" && platform !== "linux") return;
+    if (!supportsStorageQualification(platform)) return;
     const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-native-", {
       createStateDir: true,
     });
@@ -84,7 +100,7 @@ it.effect("checks a held mount and flushes both parents of a mixed exchange", ()
         expect.objectContaining({ code: "ENOENT" }),
       );
       const original = n.statAt(root, "original");
-      const stage = n.statAt(parent, "stage");
+      const stage = n.statAt(parent, "stage")!;
       for (const swapped of [true, false]) {
         n.rename(root, "original", parent, "stage", "exchange");
         expect(n.statAt(root, "original")?.ino).toBe((swapped ? stage : original)?.ino);
@@ -94,7 +110,19 @@ it.effect("checks a held mount and flushes both parents of a mixed exchange", ()
       }
       n.rename(root, "original", parent, "parked", "exclusive");
       expect(n.statAt(parent, "parked")?.ino).toBe(original?.ino);
-      expect(() => n.rename(parent, "stage", parent, "parked", "exclusive")).toThrow();
+      n.close(n.create(parent, "occupied", 0o600));
+      const occupied = n.statAt(parent, "occupied")!;
+      const stageIdentity = { dev: stage.dev, ino: stage.ino };
+      const occupiedIdentity = { dev: occupied.dev, ino: occupied.ino };
+      expect(stageIdentity).not.toEqual(occupiedIdentity);
+      expect(() => n.rename(parent, "stage", parent, "occupied", "exclusive")).toThrow(
+        expect.objectContaining({ code: "EEXIST" }),
+      );
+      expect(n.statAt(parent, "stage")).toMatchObject(stageIdentity);
+      expect(n.statAt(parent, "occupied")).toMatchObject(occupiedIdentity);
+      n.rename(parent, "stage", parent, "occupied", "plain");
+      expect(n.statAt(parent, "stage")).toBeNull();
+      expect(n.statAt(parent, "occupied")).toMatchObject(stageIdentity);
     } finally {
       n.close(parent);
       n.close(root);
@@ -105,7 +133,7 @@ it.effect("checks a held mount and flushes both parents of a mixed exchange", ()
 it.effect("detects an actual retirement blocker and unsafe creation parent", () =>
   Effect.gen(function* () {
     const platform = yield* HostProcess.Platform;
-    if (platform !== "darwin" && platform !== "linux") return;
+    if (!supportsStorageQualification(platform)) return;
     const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-rights-", {
       createStateDir: true,
     });
@@ -186,7 +214,7 @@ it.effect.each(["0002", "0077", "0200"])(
   (mask) =>
     Effect.gen(function* () {
       const platform = yield* HostProcess.Platform;
-      if (platform !== "darwin" && platform !== "linux") return;
+      if (!supportsStorageQualification(platform)) return;
       const fixture = yield* acquireIsolatedHomeFixture("t3-raw-store-", { createStateDir: true });
       const moduleUrl = new URL("./secretStoreFiles.ts", import.meta.url).href;
       const program = `
@@ -241,7 +269,7 @@ it.effect.each(["0002", "0077", "0200"])(
 it.effect("selects the native file and directory flush on each scoped descriptor", () =>
   Effect.gen(function* () {
     const platform = yield* HostProcess.Platform;
-    if (platform !== "darwin" && platform !== "linux") return;
+    if (!supportsStorageQualification(platform)) return;
     const fixture = yield* acquireIsolatedHomeFixture("t3-scoped-flush-", { createStateDir: true });
     using home = openSecretStoreHome(fixture.baseDir, fixture.stateDir);
     using ordinary = home.state.directory("plain", "private", true)!;
@@ -262,7 +290,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const platform = yield* HostProcess.Platform;
-      if (platform !== "darwin" && platform !== "linux") return;
+      if (!supportsStorageQualification(platform)) return;
       const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-profile-", {
         createBaseDir: true,
       });
