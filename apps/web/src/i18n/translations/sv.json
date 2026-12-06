@@ -12280,6 +12280,7 @@
   "5b17411e32ec9ee8": "Installera Git på servern, lägg till valfria värdintegrationer eller autentiseringsuppgifter som din arbetsyta behöver och sök sedan igen.",
   "52f500fa58827159": "Genomsök servermiljön igen",
   "3bd42b40bd62ca11": "Leverantörer av versionshantering",
+  "c4bccb6fe51bf1ae": "Uppgradera Git på den här servern. Den här versionen ignorerar T3:s inställningar för hookar, filövervakning och signaturvisning vid automatiska Git-åtgärder. Automatiska Git-åtgärder fortsätter.",
   "d6738114d4de6d92": [
     "Stöd för ",
     {

@@ -6751,6 +6751,7 @@
   "55e008c7335ccee3": "Leverantörer för versionshantering · {environment}",
   "3bd42b40bd62ca11": "Leverantörer av versionshantering",
   "041bf54373c3df46": "Sök igen",
+  "c4bccb6fe51bf1ae": "Uppgradera Git på den här servern. Den här versionen ignorerar T3:s inställningar för hookar, filövervakning och signaturvisning vid automatiska Git-åtgärder. Automatiska Git-åtgärder fortsätter.",
   "1b4b9e3df3a28358": "Erbjud {provider} när ett projekt läggs till eller publiceras",
   "7b09564f31eb8171": "läs- och skrivåtkomst till pull requests och innehåll",
   "b3ff5f75f48cfaf5": "En token som sparas här används före {envVar} och inloggningen i {cliName}, så att {provider} fungerar utan {cliLabel}. Ge den {access}.",

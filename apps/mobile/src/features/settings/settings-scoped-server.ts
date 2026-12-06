@@ -74,6 +74,14 @@ export function resolveMobileSettingsTargets(
   });
 }
 
+export function mobileSettingsTargetEnvironments(
+  environments: readonly SettingsTarget[],
+  targets: readonly ScopedMobileSettingsTarget[],
+) {
+  const ids = new Set(targets.map(({ environment }) => environment.environmentId));
+  return environments.filter(({ environmentId }) => ids.has(environmentId));
+}
+
 export function planMobileScopedSettingsPatch(
   targets: readonly ScopedMobileSettingsTarget[],
   projectSelected: boolean,

@@ -12272,6 +12272,7 @@
   "5b17411e32ec9ee8": "Installez Git sur le serveur, ajoutez les intégrations d’hébergement ou identifiants facultatifs dont votre espace de travail a besoin, puis relancez l’analyse.",
   "52f500fa58827159": "Analyser à nouveau l’environnement serveur",
   "3bd42b40bd62ca11": "Fournisseurs de gestion de versions",
+  "c4bccb6fe51bf1ae": "Mettez à jour Git sur ce serveur. Cette version ignore les réglages de T3 relatifs aux hooks, à la surveillance des fichiers et à l’affichage des signatures lors des opérations automatiques. Les opérations Git automatiques se poursuivront.",
   "d6738114d4de6d92": [
     "La prise en charge de ",
     {

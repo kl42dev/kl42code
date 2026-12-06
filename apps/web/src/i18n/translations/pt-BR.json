@@ -12272,6 +12272,7 @@
   "5b17411e32ec9ee8": "Instale o Git no servidor, adicione as integrações de hospedagem opcionais ou as credenciais de que seu workspace precisa e faça uma nova varredura.",
   "52f500fa58827159": "Verificar novamente o ambiente do servidor",
   "3bd42b40bd62ca11": "Provedores de controle de versão",
+  "c4bccb6fe51bf1ae": "Atualize o Git neste servidor. Esta versão ignora as configurações do T3 para hooks, monitoramento de arquivos e exibição de assinaturas nas operações automáticas. As operações automáticas do Git continuarão.",
   "d6738114d4de6d92": [
     "O suporte a ",
     {

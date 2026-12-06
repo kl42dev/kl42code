@@ -41,6 +41,7 @@ import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 import { useSettingsWriter } from "./useSettingsWriter";
 import {
   managedSettingReason,
+  mobileSettingsTargetEnvironments,
   mobileTargetEnvironmentIdsKey,
   planMobileProjectContextPolicyPatch,
   planMobileProjectContextPolicyWarningCheckouts,
@@ -617,12 +618,11 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
 
             {props.page === "source-control" ? (
               <>
-                {projectSelected ? null : (
-                  <SourceControlProvidersSection
-                    environments={selectedTargets}
-                    canWrite={(environmentId) => writableEnvironments.has(environmentId)}
-                  />
-                )}
+                <SourceControlProvidersSection
+                  environments={mobileSettingsTargetEnvironments(selectedTargets, targets)}
+                  canWrite={(environmentId) => writableEnvironments.has(environmentId)}
+                  showProviders={!projectSelected}
+                />
                 {projectSelected ? null : <IssueTrackerSection environments={selectedTargets} />}
                 <SettingsSection title={gt("Pull requests")}>
                   <SettingsSwitchRow

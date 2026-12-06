@@ -163,6 +163,7 @@ export type SourceControlProviderDiscoveryItem = typeof SourceControlProviderDis
 export const SourceControlDiscoveryResult = Schema.Struct({
   versionControlSystems: Schema.Array(VcsDiscoveryItem),
   sourceControlProviders: Schema.Array(SourceControlProviderDiscoveryItem),
+  gitAdvisory: Schema.optionalKey(Schema.Literal("settings-channel-unavailable")),
 });
 export type SourceControlDiscoveryResult = typeof SourceControlDiscoveryResult.Type;
 
