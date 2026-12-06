@@ -61,6 +61,7 @@ export {
 };
 
 type JournalReserveMethod = Journal.SkillOperationJournal["Service"]["reserve"];
+type LiveGuard = Effect.Effect<boolean, SqlError.SqlError>;
 
 export const layerPlacementChanges = Layer.sync(SkillPlacementChanges, () => {
   const listeners = new Set<(change: SkillPlacementChange) => void>();
@@ -114,7 +115,7 @@ export type SkillOperationSealedPlan = {
   readonly repairFinishDisposition?: Journal.SkillRepairFinishDisposition;
   readonly plan: Schema.Json;
   readonly steps: readonly SkillOperationStep[];
-  readonly checkLive?: Effect.Effect<boolean, SqlError.SqlError>;
+  readonly checkLive?: Effect.Effect<boolean | SkillOperationExecutorError, SqlError.SqlError>;
   readonly observer?: SkillOperationObserver;
   /** Runs inside the final settlement durable transaction after markStepDone and before finish("applied"). */
   readonly commitApplied?: (
@@ -130,6 +131,7 @@ export type SkillOperationExecuteRequest = {
   readonly requestId: SkillOps.SkillOperationRequestId;
   readonly operationClass: SkillOps.SkillOperationClass;
   readonly direction: SkillOperationDirection;
+  readonly proveLive?: Effect.Effect<LiveGuard, SkillOperationExecutorError> | undefined;
   readonly prepare?: (
     review: Reviews.SkillOperationReview,
   ) => Effect.Effect<void, SkillOperationExecutorError>;
@@ -551,13 +553,16 @@ const make = Effect.gen(function* () {
   const createLiveAdmissionGuard = (
     context: ExecutionRequestContext,
     sealedPlan: SkillOperationSealedPlan,
+    checkGrant: LiveGuard | undefined,
   ) => {
     let refusal: SkillOperationExecutorError | null = null;
     const checkLive: Effect.Effect<boolean, SqlError.SqlError> = Effect.gen(function* () {
       refusal = null;
-      if (sealedPlan.checkLive) {
-        if (!(yield* sealedPlan.checkLive)) {
-          refusal = executorError("stale-grant");
+      for (const check of [checkGrant, sealedPlan.checkLive]) {
+        if (check === undefined) continue;
+        const live = yield* check;
+        if (live !== true) {
+          refusal = live === false ? executorError("stale-grant") : live;
           return false;
         }
       }
@@ -824,6 +829,9 @@ const make = Effect.gen(function* () {
 
         const reserveScope = yield* Scope.make();
         const reservedPhase = yield* Effect.gen(function* () {
+          const proveLive = context.request.proveLive;
+          const checkGrant = proveLive && (yield* failUnavailableWhenStopping(restore(proveLive)));
+          if (stopping) return yield* executorError("placement-unavailable");
           const sealedPlan = yield* failUnavailableWhenStopping(
             restore(Scope.provide(context.request.seal(claimedReview), reserveScope)),
           );
@@ -835,7 +843,7 @@ const make = Effect.gen(function* () {
           }
           yield* claimReview(context);
 
-          const liveAdmissionGuard = createLiveAdmissionGuard(context, sealedPlan);
+          const liveAdmissionGuard = createLiveAdmissionGuard(context, sealedPlan, checkGrant);
           const { targetIdentity, kind, preconditionDigest, projectId, claims, related, plan } =
             sealedPlan;
           const reservationInput = {
@@ -1129,6 +1137,7 @@ const make = Effect.gen(function* () {
 
   return {
     execute,
+    isAdmissionOpen: isOpen,
     withMaintenancePermit,
     classifyOnStart: startup.classifyOnStart,
     readiness: startup.current,

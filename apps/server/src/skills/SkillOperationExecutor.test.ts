@@ -1548,7 +1548,9 @@ describe("SkillOperationExecutor", () => {
       Effect.gen(function* () {
         // 1. Stop during step 0 of a 2-step action -> admission closes immediately, step 0 finishes + commits partial, step 1 NEVER starts!
         const h1 = yield* makeHarness();
+        assert.isFalse(h1.executor.isAdmissionOpen());
         yield* h1.executor.classifyOnStart();
+        assert.isTrue(h1.executor.isAdmissionOpen());
 
         const step0Entered = Deferred.makeUnsafe<void>();
         const releaseStep0 = yield* makeGate();
@@ -1610,6 +1612,7 @@ describe("SkillOperationExecutor", () => {
         // Start stop() while step 0 is blocked.
         const fStop = yield* Effect.forkScoped(h1.executor.stop(), { startImmediately: true });
         assert.isUndefined(fStop.pollUnsafe());
+        assert.isFalse(h1.executor.isAdmissionOpen());
 
         // Admission is already closed -> new request fails placement-unavailable without spending revAfterStop.
         assert.strictEqual(

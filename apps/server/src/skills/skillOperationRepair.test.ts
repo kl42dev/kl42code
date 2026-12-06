@@ -4296,32 +4296,57 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
             force: true,
           });
 
-          // 1a. Reserve live check: project repointed -> restored between Apply's proof and journal.reserve -> refuses changed!
-          yield* setProjectRoot(otherRepo);
-          const regAckPrev1 = yield* placements.previewCopyRepair({
-            session: SESSION,
-            environmentId: ENV_ID,
-            opId: regOpId,
-            disposition: "acknowledge",
-          });
-          assert.strictEqual(regAckPrev1.status, "ready");
-          if (regAckPrev1.status !== "ready") return;
-          assert.strictEqual(regAckPrev1.finishDisposition, "checkout-unregistered");
-
-          onReserveHook = () => setProjectRoot(fx.repo);
-          const regReserveRefused = yield* Effect.result(
-            placements.applyCopyRepair({
+          // Both live callers receive the owner-classified refusal from the same reservation.
+          for (const reason of ["changed", "stale-grant"] as const) {
+            yield* setProjectRoot(otherRepo);
+            const regAckPrev1 = yield* placements.previewCopyRepair({
               session: SESSION,
               environmentId: ENV_ID,
-              reviewId: regAckPrev1.reviewId,
-              requestId: SkillOperationRequestId.make("req-unreg-live-reg-reserve"),
-            }),
-          );
-          onReserveHook = null;
-          assert.isTrue(Result.isFailure(regReserveRefused));
-          if (Result.isFailure(regReserveRefused)) {
-            assert.strictEqual(regReserveRefused.failure.reason, "changed");
+              opId: regOpId,
+              disposition: "acknowledge",
+            });
+            assert.strictEqual(regAckPrev1.status, "ready");
+            if (regAckPrev1.status !== "ready") return;
+            assert.strictEqual(regAckPrev1.finishDisposition, "checkout-unregistered");
+
+            const reserveEntered = yield* Deferred.make<void>();
+            const resumeReserve = yield* Deferred.make<void>();
+            onReserveHook = () =>
+              Deferred.succeed(reserveEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(resumeReserve)),
+                Effect.andThen(reason === "changed" ? setProjectRoot(fx.repo) : Effect.void),
+              );
+            const apply = placements
+              .applyCopyRepair({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: regAckPrev1.reviewId,
+                requestId: SkillOperationRequestId.make(`req-unreg-live-reg-reserve-${reason}`),
+                ...(reason === "stale-grant" && {
+                  proveLive: Effect.succeed(Effect.succeed(false)),
+                }),
+              })
+              .pipe(Effect.flip);
+            const initiator = yield* Effect.forkScoped(apply);
+            yield* Deferred.await(reserveEntered);
+            const joiner = yield* Effect.forkScoped(apply, { startImmediately: true });
+            assert.isUndefined(joiner.pollUnsafe());
+            yield* Deferred.succeed(resumeReserve, undefined);
+            const first = yield* Fiber.join(initiator);
+            const second = yield* Fiber.join(joiner);
+            onReserveHook = null;
+            assert.strictEqual(first.reason, reason);
+            assert.deepStrictEqual(
+              { reason: second.reason, guidance: second.guidance },
+              { reason, guidance: first.guidance },
+            );
+            if (reason === "changed") assert.isDefined(first.guidance);
+            assert.deepStrictEqual(
+              yield* sql`SELECT op_id FROM skill_operations WHERE repairs_op_id = ${regOpId}`,
+              [],
+            );
           }
+          yield* setProjectRoot(fx.repo);
           assert.strictEqual(
             (yield* journal.findById(regOpId, { includePaths: false }))?.status,
             "repair-required",

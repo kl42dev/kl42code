@@ -240,6 +240,7 @@ export interface CopyUndoApplyInput {
   readonly reviewId: SkillOps.SkillOperationReviewId;
   readonly requestId: SkillOps.SkillOperationRequestId;
   readonly checkLive?: Effect.Effect<boolean, SqlError.SqlError>;
+  readonly proveLive?: Executor.SkillOperationExecuteRequest["proveLive"];
 }
 
 function copyUndoPreconditionDigest(payload: unknown): string {
@@ -1501,6 +1502,7 @@ export const applyCopyUndo = Effect.fn("skillCopyUndo.applyCopyUndo")(function* 
     environmentId: input.environmentId,
     reviewId: input.reviewId,
     requestId: input.requestId,
+    proveLive: input.proveLive,
     operationClass: "filesystem",
     direction: "undo",
     seal: Effect.fn("skillCopyUndo.apply.seal")(function* (claimedReview) {
