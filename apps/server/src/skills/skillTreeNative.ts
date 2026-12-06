@@ -205,6 +205,16 @@ export function openSkillTreeNative(
   const restricted = (operation: string) => {
     throw new SkillTreeNativeError({ call: operation, reason: "io", code: "EPERM" });
   };
+  const readMaskField = (path: string) => {
+    try {
+      const fields = NodeFS.readFileSync(path, "utf8").split(/^Umask:/m);
+      return fields.length === 2 ? fields[1]! : "";
+    } catch (cause) {
+      const { errno, code } = cause as NodeJS.ErrnoException;
+      if (errno !== undefined && errno < 0) throw systemFailure("read-umask", -errno);
+      throw new SkillTreeNativeError({ call: "read-umask", reason: "io", code });
+    }
+  };
   const stat = (fd: number, name?: string) => {
     const raw = Buffer.alloc(256);
     if (darwin) {
@@ -377,9 +387,8 @@ export function openSkillTreeNative(
         const mask = darwin
           ? call("getumask", [], [])
           : Number.parseInt(
-              /^Umask:\s*([0-7]+)$/m.exec(
-                NodeFS.readFileSync("/proc/thread-self/status", "utf8"),
-              )?.[1] ?? "",
+              /^[ \t]+(0[0-7]{3})(?:\n|$)/.exec(readMaskField("/proc/thread-self/status"))?.[1] ??
+                "",
               8,
             );
         if (!Number.isInteger(mask) || mask & 0o700 || (directory && stat(fd).mode & 0o2000))
