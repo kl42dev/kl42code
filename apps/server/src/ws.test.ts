@@ -2482,17 +2482,20 @@ Fixture body
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
-it.live.each(["disconnect", "revoke"] as const)(
+it.live.each(["disconnect", "revoke", "reconnect"] as const)(
   "releases Library indexes and skill inventory on last-socket %s",
   (end) =>
     Effect.gen(function* () {
       const sessionId = AuthSessionId.make("library-socket-test");
       const events: string[] = [];
       const firstDisconnected = yield* Deferred.make<void>();
+      const secondDisconnected = yield* Deferred.make<void>();
+      const finishFirstNotification = yield* Deferred.make<void>();
       const started = yield* Deferred.make<void>();
       const released = yield* Deferred.make<void>();
       const invalidated = yield* Deferred.make<void>();
       let disconnected = 0;
+      let reviewReleases = 0;
       const services = Layer.mergeAll(
         layerSocketFixture,
         Layer.mock(EnvironmentAuth.EnvironmentAuth)({
@@ -2511,13 +2514,26 @@ it.live.each(["disconnect", "revoke"] as const)(
           markDisconnected: () =>
             Effect.suspend(() => {
               events.push("socket-ended");
-              return ++disconnected === 1
-                ? Deferred.succeed(firstDisconnected, undefined).pipe(Effect.asVoid)
-                : Effect.void;
+              if (++disconnected !== 1)
+                return Deferred.succeed(secondDisconnected, undefined).pipe(Effect.asVoid);
+              return Deferred.succeed(firstDisconnected, undefined).pipe(
+                Effect.andThen(
+                  end === "reconnect" ? Deferred.await(finishFirstNotification) : Effect.void,
+                ),
+              );
             }),
           awaitInvalidation: () => Deferred.await(invalidated),
         }),
         Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(SkillOperationReviews.SkillOperationReviews)({
+          hold: () => undefined,
+          release: (owner) =>
+            Effect.sync(() => {
+              assert.equal(owner, sessionId);
+              reviewReleases++;
+              return undefined;
+            }),
+        }),
         Layer.mock(SkillInventory.SkillInventory)({
           releaseSession: (owner: AuthSessionId) =>
             Effect.sync(() => {
@@ -2588,9 +2604,26 @@ it.live.each(["disconnect", "revoke"] as const)(
             }),
         );
 
+      yield* Effect.addFinalizer(() => Deferred.succeed(finishFirstNotification, undefined));
       const first = yield* openSocket;
       assert.equal(decodeSocketExit(yield* list(first, "first")).exit._tag, "Success");
       assert.deepEqual(events, []);
+      if (end === "reconnect") {
+        first.terminate();
+        yield* Deferred.await(firstDisconnected);
+
+        const reconnect = yield* openSocket;
+        assert.equal(decodeSocketExit(yield* list(reconnect, "reconnected")).exit._tag, "Success");
+        assert.equal(reviewReleases, 1);
+        assert.deepEqual(events, ["inventory-released", "released", "socket-ended"]);
+
+        yield* Deferred.succeed(finishFirstNotification, undefined);
+        reconnect.terminate();
+        yield* Deferred.await(secondDisconnected);
+        assert.equal(reviewReleases, 2);
+        return;
+      }
+
       const second = yield* openSocket;
       assert.equal(decodeSocketExit(yield* list(second, "second")).exit._tag, "Success");
       assert.deepEqual(events, []);
@@ -2599,12 +2632,14 @@ it.live.each(["disconnect", "revoke"] as const)(
       yield* Deferred.await(firstDisconnected);
       assert.equal(decodeSocketExit(yield* list(second, "still-open")).exit._tag, "Success");
       assert.deepEqual(events, ["socket-ended"]);
+      assert.equal(reviewReleases, 0);
 
       second.send(frame("in-flight", 2));
       yield* Deferred.await(started);
       if (end === "revoke") yield* Deferred.succeed(invalidated, undefined);
       else second.terminate();
       yield* Deferred.await(released);
+      assert.equal(reviewReleases, 1);
       assert.deepEqual(
         events.filter((event) => event !== "socket-ended"),
         ["rpc-ended", "inventory-released", "released"],

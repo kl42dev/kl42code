@@ -37,6 +37,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
@@ -4361,6 +4362,7 @@ export const layer = Layer.unwrap(
         const clientAnalyticsProps = readClientAnalyticsProps(request);
         yield* analytics.recordOwners(readClientOwners(request), "client");
         const reportProfiles = yield* serverBrowser.profileReporter;
+        const rpcScope = yield* Scope.fork(yield* Effect.scope);
         // Register before forking the RPC server so its requests end before index cleanup.
         yield* Effect.acquireRelease(
           socketChange.withPermit(
@@ -4385,7 +4387,7 @@ export const layer = Layer.unwrap(
                 }
               }),
             ),
-        );
+        ).pipe(Scope.provide(rpcScope));
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
           yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -4500,9 +4502,11 @@ export const layer = Layer.unwrap(
               ),
             ),
           ),
+          Scope.provide(rpcScope),
         );
         const splitFrames = url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
         const framedRpcWebSocketHttpEffect = rpcWebSocketHttpEffect.pipe(
+          Scope.provide(rpcScope),
           Effect.provideService(
             HttpServerRequest.HttpServerRequest,
             // The RPC server upgrades the request itself, so its socket is
@@ -4535,7 +4539,10 @@ export const layer = Layer.unwrap(
                   }),
                 ),
             ),
-          () => sessions.markDisconnected(session.sessionId),
+          (_, exit) =>
+            Scope.close(rpcScope, exit).pipe(
+              Effect.ensuring(sessions.markDisconnected(session.sessionId)),
+            ),
         );
       }).pipe(
         Effect.catchTags({
