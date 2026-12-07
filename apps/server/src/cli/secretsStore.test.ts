@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import * as Native from "../skills/skillTreeNative.ts";
+import * as Storage from "../auth/secretStoreConversionStorage.ts";
 import { admitFixtureConversion } from "../auth/secretStoreConversion.testkit.ts";
 import { StoreFile } from "../auth/secretStoreFiles.ts";
 import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
@@ -24,6 +25,7 @@ import {
   diskReason,
   finishOwnedSecretStoreCleanup,
   runSecretStoreTransition,
+  statusSecretStore,
 } from "../auth/SecretStoreMigration.ts";
 import {
   acquireIsolatedHomeFixture,
@@ -33,7 +35,7 @@ import {
   BOOT_SERVICE_UNIT_FILE,
   resolveInstalledBootServiceUnitPath,
 } from "../cloud/bootService.ts";
-import { holdServerOwnershipLock } from "../serverOwnership.ts";
+import { holdServerOwnershipLock, ownershipLockPath } from "../serverOwnership.ts";
 import { runSecretsStore } from "./secretsStore.ts";
 import { fixtureCli, linuxUnitPathArgs } from "./secretsStore.testkit.ts";
 
@@ -145,8 +147,19 @@ it.effect.each(["CLI", "direct"] as const)(
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 
+function rejectStoreBirths() {
+  const open = Native.openSkillTreeNative;
+  return vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
+    const bundle = open(...args);
+    bundle.native.checkStoreBirth = () => {
+      throw new Native.SkillTreeNativeError({ call: "creation-mode", reason: "unsupported" });
+    };
+    return bundle;
+  });
+}
+
 it.effect.each(["absent userdata", "missing locks"] as const)(
-  "checks birth conditions before recovery creates %s",
+  "recovers %s with private coordination files",
   (image) =>
     Effect.gen(function* () {
       const fixture = yield* acquireIsolatedHomeFixture("t3-recovery-coordination-", {
@@ -161,18 +174,20 @@ it.effect.each(["absent userdata", "missing locks"] as const)(
         });
       }
       const { run } = fixtureCli(fixture);
-      const before = homeFingerprint(fixture.baseDir);
-      const open = Native.openSkillTreeNative;
-      using _native = vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
-        const library = open(...args);
-        library.native.checkStoreBirth = () => {
-          throw new Native.SkillTreeNativeError({ call: "creation-mode", reason: "unsupported" });
-        };
-        return library;
-      });
-      const result = yield* Effect.result(run("recover"));
-      expect.soft(result._tag === "Failure").toBe(true);
-      expect(homeFingerprint(fixture.baseDir)).toBe(before);
+      using _native = rejectStoreBirths();
+      const recovered = yield* Effect.result(run("recover"));
+      expect(recovered._tag).toBe("Success");
+      for (const lock of [
+        ownershipLockPath(fixture.stateDir),
+        secretStoreLockPath(fixture.stateDir),
+      ])
+        expect(NodeFS.statSync(lock).mode & 0o7777).toBe(0o600);
+      expect(classifySecretStoreLayout(fixture.stateDir, fixture.baseDir).status).toBe("legacy");
+      expect(
+        NodeFS.existsSync(
+          NodePath.join(fixture.baseDir, "private-keys", ".server-secret-store-key.v1.next"),
+        ),
+      ).toBe(false);
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 
@@ -284,72 +299,89 @@ it.effect("reports a stopped conversion on a change of mount across the layout h
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 
-it.effect(
-  "recovers an owned prepare with a missing lock independently of storage qualification",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* acquireIsolatedHomeFixture("t3-owned-recovery-birth-", {
-        createStateDir: true,
-      });
-      NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), 0o700);
-      {
-        using _profile = admitFixtureConversion(fixture.baseDir);
-        yield* interruptTransition(fixture, "upgrade", "upgrade_prepare:after-rename");
-      }
-      NodeFS.unlinkSync(secretStoreLockPath(fixture.stateDir));
-      const before = homeFingerprint(fixture.baseDir);
-      using profile = admitFixtureConversion(fixture.baseDir);
-      profile.mockImplementation(() => {
-        throw new Error("Recovery attempted conversion qualification.");
-      });
-      const { run } = fixtureCli(fixture);
-      const open = Native.openSkillTreeNative;
-      {
-        using _native = vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
-          const bundle = open(...args);
-          bundle.native.checkStoreBirth = () => {
-            throw new Native.SkillTreeNativeError({ call: "creation-mode", reason: "unsupported" });
-          };
-          return bundle;
-        });
-        const refused = yield* Effect.result(run("recover"));
-        expect.soft(refused._tag).toBe("Failure");
-        expect(homeFingerprint(fixture.baseDir)).toBe(before);
-      }
-      yield* run("recover");
-      expect(profile).not.toHaveBeenCalled();
-      expect(classifySecretStoreLayout(fixture.stateDir, fixture.baseDir).status).toBe("legacy");
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
-);
-
-it.effect("checks birth before owned startup cleanup creates a missing layout lock", () =>
+it.effect.each([
+  ["recover", "upgrade", "upgrade_prepare:after-rename", "legacy"],
+  ["startup", "upgrade", "v2_cleanup:after-rename", "v2"],
+  ["recover", "upgrade", "upgrade_prepare-marker:after-sync", "legacy"],
+  ["recover", "downgrade", "downgrade_prepare-marker:after-sync", "v2"],
+  ["startup", "upgrade", "upgrade_prepare-marker:after-sync", "legacy"],
+  ["startup", "downgrade", "downgrade_prepare-marker:after-sync", "v2"],
+] as const)("%s recreates missing locks after %s at %s", ([entry, direction, cut, stable]) =>
   Effect.gen(function* () {
-    const fixture = yield* acquireIsolatedHomeFixture("t3-startup-coordination-", {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-owned-recovery-birth-", {
       createStateDir: true,
     });
-    NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), 0o700);
+    const legacy = NodePath.join(fixture.stateDir, "secrets");
+    NodeFS.mkdirSync(legacy, 0o700);
+    NodeFS.writeFileSync(
+      NodePath.join(legacy, NodeCrypto.hash("sha256", "lock fixture") + ".bin"),
+      NodeCrypto.randomBytes(17),
+      { mode: 0o600 },
+    );
     {
       using _profile = admitFixtureConversion(fixture.baseDir);
-      yield* interruptTransition(fixture, "upgrade", "v2_cleanup:after-rename");
+      if (direction === "downgrade")
+        expect(yield* conversionResult(fixture, "direct", "upgrade")).toBe("converted");
+      yield* interruptTransition(fixture, direction, cut);
     }
-    yield* holdServerOwnershipLock(NodePath.join(fixture.stateDir, "server-runtime.json"));
-    NodeFS.unlinkSync(secretStoreLockPath(fixture.stateDir));
-    const before = homeFingerprint(fixture.baseDir);
-    const open = Native.openSkillTreeNative;
-    {
-      using _native = vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
-        const bundle = open(...args);
-        bundle.native.checkStoreBirth = () => {
-          throw new Native.SkillTreeNativeError({ call: "creation-mode", reason: "unsupported" });
-        };
-        return bundle;
-      });
-      const stopped = yield* Effect.result(finishOwnedSecretStoreCleanup(fixture));
-      expect.soft(stopped._tag).toBe("Failure");
-      expect(homeFingerprint(fixture.baseDir)).toBe(before);
+    const layoutLock = secretStoreLockPath(fixture.stateDir);
+    const owner = ownershipLockPath(fixture.stateDir);
+    NodeFS.unlinkSync(layoutLock);
+    expect(NodeFS.existsSync(owner)).toBe(false);
+    const next = NodePath.join(fixture.stateDir, "secret-store-layout.json.next");
+    const scratch = cut.endsWith("-marker:after-sync");
+    const source = stable === "legacy" ? legacy : NodePath.join(fixture.stateDir, "secrets-v2");
+    const before = homeFingerprint(source);
+    const acl = scratch && HostProcess.Platform.defaultValue() === "darwin";
+    const options = { env: fixture.childEnv(), stdio: "pipe" as const };
+    if (acl)
+      NodeChildProcess.execFileSync(
+        "/bin/chmod",
+        ["+a", "everyone deny delete", fixture.stateDir],
+        options,
+      );
+    try {
+      using profile = vi.spyOn(Storage, "qualifyConversionVolume");
+      if (scratch) {
+        expect(NodeFS.existsSync(next)).toBe(true);
+        expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+          "discard-marker-temp",
+        );
+        expect(NodeFS.existsSync(layoutLock)).toBe(false);
+      }
+      if (entry === "startup") {
+        expect(classifySecretStoreLayout(fixture.stateDir, fixture.baseDir).status).toBe(
+          `${stable}_cleanup`,
+        );
+        yield* holdServerOwnershipLock(NodePath.join(fixture.stateDir, "server-runtime.json"));
+      }
+      const recover =
+        entry === "startup"
+          ? finishOwnedSecretStoreCleanup(fixture).pipe(Effect.mapError((cause) => cause.reason))
+          : fixtureCli(fixture)
+              .run("recover")
+              .pipe(
+                Effect.asVoid,
+                Effect.mapError((cause) => cause.message),
+              );
+      if (!scratch) {
+        using _native = rejectStoreBirths();
+        const blocked = yield* Effect.result(recover);
+        expect(blocked._tag).toBe("Failure");
+        expect(NodeFS.existsSync(layoutLock)).toBe(true);
+        expect(homeFingerprint(source)).toBe(before);
+      }
+      const recovered = yield* Effect.result(recover);
+      expect(recovered._tag === "Failure" ? recovered.failure : "recovered").toBe("recovered");
+      if (entry === "recover") expect(NodeFS.statSync(owner).mode & 0o7777).toBe(0o600);
+      expect(NodeFS.statSync(layoutLock).mode & 0o7777).toBe(0o600);
+      expect(NodeFS.existsSync(next)).toBe(false);
+      expect(homeFingerprint(source)).toBe(before);
+      expect(classifySecretStoreLayout(fixture.stateDir, fixture.baseDir).status).toBe(stable);
+      expect(profile).not.toHaveBeenCalled();
+    } finally {
+      if (acl) NodeChildProcess.execFileSync("/bin/chmod", ["-N", fixture.stateDir], options);
     }
-    yield* finishOwnedSecretStoreCleanup(fixture);
-    expect(classifySecretStoreLayout(fixture.stateDir, fixture.baseDir).status).toBe("v2");
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 

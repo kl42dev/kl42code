@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Offline maintenance owns the durable protocol and directory descriptors.
 import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs";
 import * as NodeUtil from "node:util";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -9,12 +8,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import { resolveServiceDatabaseDirectories } from "../cloud/serviceUpdateFence.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
-import {
-  acquireLayoutLock,
-  reserveStoreWriter,
-  SecretStoreLockError,
-  secretStoreLockPath,
-} from "./SecretStoreLock.ts";
+import { acquireLayoutLock, reserveStoreWriter, SecretStoreLockError } from "./SecretStoreLock.ts";
 import { withStoreWriter } from "./SecretStoreWriter.ts";
 import {
   createLocalKey,
@@ -362,17 +356,9 @@ function checkOperand(parent: StoreDirectory, mount: string, entry: Entry) {
   }
 }
 
-export async function checkCoordinationBirth(paths: MigrationPaths, owner?: string) {
-  const { baseDir, stateDir, platform, architecture } = paths;
-  const { canonical, directories } = resolveServiceDatabaseDirectories(stateDir);
+export function checkCoordinationBirth(stateDir: string) {
+  const { directories } = resolveServiceDatabaseDirectories(stateDir);
   if (directories.length > 1) throw new SecretStoreTransitionError("unsafe_home");
-  const layout = secretStoreLockPath(stateDir);
-  if (NodeFS.existsSync(layout) && (!owner || NodeFS.existsSync(owner))) return;
-  using home = openSecretStoreBase(baseDir, stateDir, platform, architecture);
-  if (!home) throw new SecretStoreTransitionError("unsafe_home");
-  const { O_DIRECTORY } = NodeFS.constants;
-  await using state = canonical ? await NodeFS.promises.open(canonical, O_DIRECTORY) : undefined;
-  home.base.native.checkStoreBirth(state?.fd ?? home.base.fd, !state);
 }
 
 export function holdConversionStorage(
@@ -862,8 +848,8 @@ export const finishOwnedSecretStoreCleanup = Effect.fn("SecretStoreMigration.fin
     const { status } = classifySecretStoreLayout(paths.stateDir, paths.baseDir);
     if (status !== "legacy_cleanup" && status !== "v2_cleanup") return;
     const platform = yield* HostProcess.Platform;
-    yield* Effect.tryPromise({
-      try: () => checkCoordinationBirth({ ...paths, platform }),
+    yield* Effect.try({
+      try: () => checkCoordinationBirth(paths.stateDir),
       catch: (cause) =>
         new SecretStoreAdmission.SecretStoreAdmissionError({
           ...paths,

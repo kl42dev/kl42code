@@ -194,9 +194,8 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
             userError(`${cause.message} Run \`${statusCommand}\` to check the current store.`),
           ),
         );
-  yield* Effect.tryPromise({
-    try: () =>
-      checkCoordinationBirth(pathsOnHost, ServerOwnership.ownershipLockPath(paths.stateDir)),
+  yield* Effect.try({
+    try: () => checkCoordinationBirth(paths.stateDir),
     catch: explainHomeError,
   });
   if (!stateExists) {
