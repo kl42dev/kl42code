@@ -1010,6 +1010,100 @@ it.effect.each(["upgrade", "downgrade"] as const)(
     }),
 );
 
+it.effect.each([
+  ["cleanup", "retirement:before-rename", 1, "released replacement"],
+  ["cleanup", "retirement:before-rename", 1, "identical later member"],
+  ["cleanup", "retirement-record:before-unlink", 1, "in-place rewrite"],
+  ["cleanup", "retirement-record:before-unlink", 2, "released replacement"],
+  ["cleanup", "retirement:before-rename", 1, "new member of an empty store"],
+  ["abort", "retirement:before-rename", 1, "released replacement"],
+] as const)(
+  "preserves the retiree in %s at %s #%i after a %s",
+  ([phase, cut, occurrence, change]) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-retirement-interleave-", {
+        createStateDir: true,
+      });
+      const legacy = NodePath.join(fixture.stateDir, "secrets");
+      NodeFS.mkdirSync(legacy, 0o700);
+      const names = [record, alternate].toSorted();
+      const empty = change === "new member of an empty store";
+      if (!empty) {
+        for (const name of names) {
+          const path = NodePath.join(legacy, name);
+          NodeFS.writeFileSync(path, "first", { mode: 0o600 });
+          NodeFS.utimesSync(path, mtime, mtime);
+        }
+      }
+      if (phase === "cleanup") {
+        expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+        expect(yield* run(fixture, "downgrade", "legacy_cleanup:after-rename")).toBe(interruption);
+      } else {
+        expect(yield* run(fixture, "upgrade", "upgrade-stage-record:before-sync")).toBe(
+          interruption,
+        );
+      }
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const prior = NodeFS.readFileSync(marker);
+      const journal = JSON.parse(prior.toString("utf8")) as {
+        cleanupOperationId?: string;
+        operationId?: string;
+      };
+      const park = NodePath.join(
+        fixture.stateDir,
+        ".secret-store-transition",
+        (journal.cleanupOperationId ?? journal.operationId)!,
+        phase === "cleanup" ? "v2.previous" : "v2.next",
+      );
+      const parked = NodeFS.statSync(park, { bigint: true });
+      const leaf = NodePath.join(park, names[occurrence - 1]!);
+      const sealed = empty ? undefined : NodeFS.readFileSync(leaf);
+      const live = NodePath.join(
+        legacy,
+        names[change === "identical later member" ? 1 : occurrence - 1]!,
+      );
+      const trace: string[] = [];
+      let visits = 0;
+      const result = yield* run(
+        fixture,
+        "recover",
+        (edge) => {
+          if (edge !== cut || ++visits !== occurrence) return;
+          if (change === "in-place rewrite") {
+            NodeFS.writeFileSync(live, "later");
+            NodeFS.utimesSync(live, mtime, mtime);
+            return;
+          }
+          const temp = live + ".cb49ad0a-3255-4db4-b855-a9552ca93b09.tmp";
+          NodeFS.writeFileSync(temp, change === "identical later member" ? "first" : "later", {
+            flag: "wx",
+            mode: 0o600,
+          });
+          NodeFS.chmodSync(temp, 0o600);
+          if (change === "identical later member") NodeFS.utimesSync(temp, mtime, mtime);
+          NodeFS.renameSync(temp, live);
+          NodeFS.chmodSync(live, 0o600);
+        },
+        trace,
+      );
+      expect(visits).toBeGreaterThanOrEqual(occurrence);
+      expect
+        .soft(result)
+        .toMatchObject({ reason: expect.stringMatching(/^(identity|manifest)_mismatch$/) });
+      expect
+        .soft(trace.filter((edge) => edge === "retirement-record:after-unlink"))
+        .toHaveLength(occurrence - 1);
+      expect
+        .soft(NodeFS.statSync(park, { bigint: true, throwIfNoEntry: false })?.ino)
+        .toBe(parked.ino);
+      if (sealed)
+        expect.soft(NodeFS.existsSync(leaf) && NodeFS.readFileSync(leaf).equals(sealed)).toBe(true);
+      const after = NodeFS.readFileSync(marker);
+      if (cut === "retirement:before-rename") expect.soft(after.equals(prior)).toBe(true);
+      else expect(JSON.parse(after.toString("utf8"))).toHaveProperty("retirement.digest");
+    }),
+);
+
 it.effect.each(["record-temp:after-unlink", "record-temp-parent:after-sync"])(
   "retries a sealed scratch sweep interrupted at %s before publishing prepare",
   (cut) =>

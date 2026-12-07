@@ -72,6 +72,7 @@ import {
   type MigrationPaths,
   type MigrationReason,
   type Observed,
+  type RecordProof,
 } from "./secretStoreObserver.ts";
 
 export { diskReason, SecretStoreTransitionError };
@@ -154,12 +155,15 @@ function withHome(paths: MigrationPaths) {
   }
 }
 
-function publishJournal(
+type SurvivorCheck = (name?: string) => Promise<void>;
+
+async function publishJournal(
   state: StoreDirectory,
   prior: StoreFile | undefined,
   journal: SecretStoreJournal,
   fault: StoreBoundary,
   boundary: string = recoveryPhase(journal),
+  verify?: SurvivorCheck,
 ) {
   const bytes = serializeStoreJournal(journal);
   if (decodeSecretStoreJournal(bytes) === null || bytes.length > MAX_LAYOUT_MARKER_BYTES) {
@@ -169,6 +173,7 @@ function publishJournal(
   next.writeTemporaryBytes(bytes, `${boundary}-marker`, fault);
   next.sync(`${boundary}-marker`, fault);
   fault(`${boundary}:before-rename`);
+  if (verify) await verify();
   next.assertAttached();
   prior?.assertUnchanged();
   state.native.rename(
@@ -200,8 +205,14 @@ function relocate(
   from.sync(`${boundary}-source`, fault);
 }
 
-function unlink(file: StoreFile, boundary: string, fault: StoreBoundary) {
+async function unlink(
+  file: StoreFile,
+  boundary: string,
+  fault: StoreBoundary,
+  verify?: SurvivorCheck,
+) {
   fault(`${boundary}:before-unlink`);
+  if (verify) await verify(file.name);
   file.assertUnchanged();
   file.parent.native.unlink(file.parent.fd, file.name, "file");
   fault(`${boundary}:after-unlink`);
@@ -229,6 +240,7 @@ async function retireDirectory(
   operation: StoreDirectory,
   journal: PrepareSecretStoreJournal | Extract<SecretStoreJournal, { cleanupOperationId: string }>,
   fault: StoreBoundary,
+  verify: SurvivorCheck,
   sealedKey?: LocalKey,
 ) {
   const preparing = !("cleanupOperationId" in journal);
@@ -270,7 +282,7 @@ async function retireDirectory(
     }
     const proof = formRetirement(directory, digests, index);
     const next = { ...journal, retirement: proof };
-    publishJournal(state, marker!.file, next, fault, "retirement");
+    await publishJournal(state, marker!.file, next, fault, "retirement", verify);
     expected = next;
     using file = recordFile(directory, record.basename, false);
     const current = await fingerprintClearRecord(record.basename, file.source());
@@ -282,7 +294,7 @@ async function retireDirectory(
     ) {
       throw new SecretStoreTransitionError("identity_mismatch");
     }
-    unlink(file, "retirement-record", fault);
+    await unlink(file, "retirement-record", fault, verify);
     index += 1;
   }
   if (records.length === 0 && retirement === undefined) {
@@ -291,7 +303,7 @@ async function retireDirectory(
     if (JSON.stringify(marker?.journal) !== JSON.stringify(expected)) {
       throw new SecretStoreTransitionError("identity_mismatch");
     }
-    publishJournal(
+    await publishJournal(
       state,
       marker!.file,
       {
@@ -300,6 +312,7 @@ async function retireDirectory(
       },
       fault,
       "retirement",
+      verify,
     );
   }
   directory.sync("retirement-directory", fault);
@@ -326,6 +339,23 @@ async function scanDurableRecords(
   }
   directory.assertAttached();
   return records;
+}
+
+function survivorCheck(
+  directory: StoreDirectory,
+  key: LocalKey | undefined,
+  records: readonly RecordProof[],
+): SurvivorCheck {
+  const digest = retirementDigests(records)[0];
+  const members = new Map(
+    records.map((record) => [record.basename, retirementDigests([record])[0]]),
+  );
+  return async (name) => {
+    const current = await scanRecords(directory, key, name === undefined ? undefined : [name]);
+    if (retirementDigests(current)[0] !== (name === undefined ? digest : members.get(name)))
+      throw new SecretStoreTransitionError("manifest_mismatch");
+    key?.assertUnchanged();
+  };
 }
 
 async function beginTransition(
@@ -361,7 +391,7 @@ async function beginTransition(
     keyId: key.id,
     ...(previousBuild === undefined ? {} : { previousBuild }),
   };
-  publishJournal(state, observed.marker, prepare, fault);
+  await publishJournal(state, observed.marker, prepare, fault);
 
   const root = scope.use(state.directory(SECRET_STORE_PLAN_TRANSITION_DIR, "private", true))!;
   state.sync("transition-root-parent", fault);
@@ -369,10 +399,10 @@ async function beginTransition(
   root.sync("operation-directory", fault);
   const noteOperation = { ...prepare, operationDir: operation.identity };
   const prepared = () => readJournal(state, SECRET_STORE_LAYOUT_FILENAME, scope)!.file;
-  publishJournal(state, prepared(), noteOperation, fault, "prepare-operation");
+  await publishJournal(state, prepared(), noteOperation, fault, "prepare-operation");
   const candidate = scope.use(operation.directory(upgrading ? V2_NEXT : V1_NEXT, "private", true))!;
   operation.sync("candidate-parent", fault);
-  publishJournal(
+  await publishJournal(
     state,
     prepared(),
     { ...noteOperation, candidateDir: candidate.identity },
@@ -419,7 +449,7 @@ async function beginTransition(
     manifest,
     observed.fence?.identity,
   );
-  publishJournal(state, prepared(), commit, fault);
+  await publishJournal(state, prepared(), commit, fault);
 }
 
 function finishOperation(state: StoreDirectory, observed: Observed, fault: StoreBoundary) {
@@ -476,7 +506,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
     case "abort-downgrade": {
       const upgrade = action === "abort-upgrade";
       const survivor = upgrade ? observed.legacy! : observed.sealed!;
-      await scanDurableRecords(survivor, upgrade ? undefined : key, (file) =>
+      const verified = await scanDurableRecords(survivor, upgrade ? undefined : key, (file) =>
         file.sync("retirement-survivor", fault),
       );
       survivor.sync("abort-survivor-directory", fault);
@@ -486,7 +516,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
         const prepare = journal as PrepareSecretStoreJournal;
         if (prepare.candidateDir === undefined) {
           if (directory.names().length !== 0) throw new SecretStoreTransitionError("proof_missing");
-          publishJournal(
+          await publishJournal(
             state,
             marker,
             { ...prepare, candidateDir: directory.identity },
@@ -502,11 +532,12 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
           operation!,
           journal as PrepareSecretStoreJournal,
           fault,
+          survivorCheck(survivor, upgrade ? undefined : key, verified),
         );
         return;
       }
       finishOperation(state, observed, fault);
-      publishJournal(
+      await publishJournal(
         state,
         marker,
         upgrade ? { version: 1, phase: "legacy" } : { version: 1, phase: "v2", keyId: key!.id },
@@ -557,7 +588,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
     case "commit-legacy": {
       const commit = journal as CommitSecretStoreJournal;
       const isV2 = action === "commit-v2";
-      publishJournal(
+      await publishJournal(
         state,
         marker,
         formCleanup(commit, isV2, (isV2 ? observed.fence : observed.fenceStage)!.identity),
@@ -615,6 +646,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
         operation!,
         journal as Extract<SecretStoreJournal, { cleanupOperationId: string }>,
         fault,
+        survivorCheck(survivor, isV1 ? key : undefined, verified),
         isV1 ? undefined : key,
       );
     }
@@ -623,7 +655,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
     case "finish-v2-cleanup":
     case "finish-legacy-cleanup":
       finishOperation(state, observed, fault);
-      publishJournal(
+      await publishJournal(
         state,
         marker,
         action === "finish-v2-cleanup"
