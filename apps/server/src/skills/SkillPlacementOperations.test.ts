@@ -9,12 +9,12 @@ import {
   LibraryRevisionId,
 } from "@t3tools/contracts/library";
 import * as Ops from "@t3tools/contracts/skillOperations";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import type * as SqlError from "effect/sql/SqlError";
+import type { Connection } from "effect/sql/SqlConnection";
 import * as TestClock from "effect/testing/TestClock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -575,10 +575,28 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
         const updated = yield* Deferred.make<void>();
         const beforeWriter = cut === "scope-first" || cut === "expiry-before-writer";
         let guards = 0;
-        let checks = 0;
         let mutations = 0;
-        let connection: unknown;
+        const events: Array<{ kind: "grant" | "insert"; connection: Connection; guard: number }> =
+          [];
+        const restorers = new Map<Connection, () => void>();
+        const observe = (connection: Connection) => {
+          if (restorers.has(connection)) return;
+          const execute = connection.execute.bind(connection);
+          const observer = vi
+            .spyOn(connection, "execute")
+            .mockImplementation((statement, params, transform) => {
+              if (/SELECT\s+1\s+FROM\s+auth_sessions/iu.test(statement))
+                events.push({ kind: "grant", connection, guard: guards });
+              if (/INSERT\s+INTO\s+skill_operations\s*\(/iu.test(statement))
+                events.push({ kind: "insert", connection, guard: guards });
+              return execute(statement, params, transform);
+            });
+          restorers.set(connection, () => {
+            observer.mockRestore();
+          });
+        };
         const h: SetupHarness = yield* makeSetupHarness({
+          readerWorker: true,
           wrapWorker: (worker) => ({
             ...worker,
             createSetupParent: (...args) =>
@@ -597,7 +615,7 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
                     const [active] = Option.getOrThrow(
                       yield* Effect.serviceOption(h.sql.transactionService),
                     );
-                    connection = active;
+                    observe(active);
                     const index = ++guards;
                     const live = yield* admission.checkLive;
                     const pause = Deferred.succeed(reached, undefined).pipe(
@@ -611,21 +629,11 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
               ),
           }),
         });
-        const sql: SqlClient.SqlClient = new Proxy(h.sql, {
-          apply(target, thisArg, args) {
-            const statement = Reflect.apply(target, thisArg, args) as Effect.Effect<
-              ReadonlyArray<unknown>,
-              SqlError.SqlError
-            >;
-            if (!String(args[0]?.[0]).includes("SELECT 1 FROM auth_sessions")) return statement;
-            return Effect.gen(function* () {
-              const tx = Option.getOrThrow(yield* Effect.serviceOption(h.sql.transactionService));
-              assert.strictEqual(tx[0], connection);
-              checks++;
-              return yield* statement;
-            });
-          },
-        });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            for (const restore of restorers.values()) restore();
+          }),
+        );
         yield* Effect.gen(function* () {
           const operations = yield* Operations.SkillPlacementOperations;
           const expiring = cut === "expiry-before-writer" || cut === "expiry-after-writer";
@@ -638,7 +646,7 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
               .pipe(Effect.ensuring(Deferred.succeed(reached, undefined)), Effect.result),
           );
           yield* Deferred.await(reached);
-          assert.strictEqual(checks, beforeWriter ? 1 : 2);
+          assert.strictEqual(events.length, beforeWriter ? 1 : 2);
           const update =
             h.sql`UPDATE auth_sessions SET scopes = ${JSON.stringify(scopes.slice(0, 2))} WHERE session_id = ${binding.sessionId}`.pipe(
               Effect.andThen(Deferred.succeed(updated, undefined)),
@@ -653,7 +661,25 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
           const result = yield* Fiber.join(caller);
           assert.strictEqual(result._tag === "Failure" && result.failure.reason, "stale-grant");
           if (result._tag === "Failure") assert.isUndefined(result.failure.opId);
-          assert.strictEqual(checks, 2);
+          const grants = [
+            ["grant", 1],
+            ["grant", 2],
+          ];
+          assert.deepEqual(
+            events.map(({ kind, guard }) => [kind, guard]),
+            beforeWriter ? grants : [...grants, ["insert", 2]],
+          );
+          assert.notStrictEqual(
+            events[0]!.connection,
+            events[1]!.connection,
+            "The preflight reader and admission writer must be distinct",
+          );
+          if (!beforeWriter)
+            assert.strictEqual(
+              events[1]!.connection,
+              events[2]!.connection,
+              "The grant SELECT must execute on the handle that inserts the operation",
+            );
           const counts = yield* h.sql<{ rows: number; steps: number; claims: number }>`
           SELECT (SELECT count(*) FROM skill_operations) AS rows,
                  (SELECT count(*) FROM skill_operation_steps) AS steps,
@@ -670,7 +696,7 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
         }).pipe(
           Effect.provide(
             fixture({
-              sql,
+              sql: h.sql,
               journal: h.journal,
               executor: h.executor,
               setup: h.setup,

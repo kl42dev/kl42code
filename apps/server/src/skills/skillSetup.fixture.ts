@@ -123,6 +123,7 @@ function mapTreeErrorToWorkerError(error: TreeError): Worker.SkillMutationWorker
 
 export type SetupHarnessOptions = {
   readonly dbPath?: string;
+  readonly readerWorker?: boolean;
   readonly root?: string;
   readonly home?: string;
   readonly repository?: string;
@@ -161,8 +162,18 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
     initFixtureGitRepository(repository);
   }
 
-  const sqlLayer = Layer.effectDiscard(runMigrations()).pipe(
-    Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })),
+  const sqlLayer = Layer.effectDiscard(
+    Effect.gen(function* () {
+      if (options.readerWorker) {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql.unsafe("PRAGMA journal_mode = WAL");
+      }
+      yield* runMigrations();
+    }),
+  ).pipe(
+    Layer.provideMerge(
+      NodeSqliteClient.layer({ filename: dbPath, readerWorker: options.readerWorker ?? false }),
+    ),
   );
 
   const threads = new Map<ThreadId, OrchestrationV2AppThread>();
