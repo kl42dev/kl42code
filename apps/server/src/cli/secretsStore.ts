@@ -302,8 +302,8 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     Effect.mapError((cause) => {
       const { reason } = cause;
       if (reason === "restore_journal") return explainHomeError(cause);
-      if (storage && (reason === "unsupported_filesystem" || reason === "identity_mismatch"))
-        return stoppedConversion(reason);
+      const stoppedReasons = ["unsupported_filesystem", "identity_mismatch", "unreadable_image"];
+      if (storage && stoppedReasons.includes(reason)) return stoppedConversion(reason);
       return fail(
         reason,
         reason === "layout_recovery" || reason === "disk_io" || reason === "disk_full"

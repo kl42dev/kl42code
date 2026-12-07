@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Snapshot the exact bytes and modes of disposable migration operands.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -16,9 +17,11 @@ import * as Path from "effect/Path";
 
 import * as Native from "../skills/skillTreeNative.ts";
 import { admitFixtureConversion } from "../auth/secretStoreConversion.testkit.ts";
+import { StoreFile } from "../auth/secretStoreFiles.ts";
 import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
 import {
+  diskReason,
   finishOwnedSecretStoreCleanup,
   runSecretStoreTransition,
 } from "../auth/SecretStoreMigration.ts";
@@ -347,6 +350,265 @@ it.effect("checks birth before owned startup cleanup creates a missing layout lo
     }
     yield* finishOwnedSecretStoreCleanup(fixture);
     expect(classifySecretStoreLayout(fixture.stateDir, fixture.baseDir).status).toBe("v2");
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+const conversionEntries = (["upgrade", "downgrade"] as const).flatMap((command) =>
+  (["CLI", "direct"] as const).map((entry) => ({ command, entry })),
+);
+
+const darwinRestrictions = {
+  immutable: ["/usr/bin/chflags", ["uchg"], ["nouchg"]],
+  append: ["/usr/bin/chflags", ["uappnd"], ["nouappnd"]],
+  "delete ACL": ["/bin/chmod", ["+a", "everyone deny delete"], ["-N"]],
+} as const;
+
+const conversionResult = Effect.fn("test.conversionResult")(function* (
+  fixture: IsolatedHomeFixture,
+  entry: "CLI" | "direct",
+  command: "upgrade" | "downgrade",
+  stopped = false,
+) {
+  if (entry === "CLI") {
+    const result = yield* Effect.result(fixtureCli(fixture).run(command));
+    if (result._tag === "Success") return "converted";
+    if (stopped) expect(result.failure.message).toMatch(/^Conversion stopped /);
+    return /\((\w+)\)/.exec(result.failure.message)?.[1];
+  }
+  return yield* Effect.promise(async () => {
+    const lease = acquireLayoutLock(fixture.stateDir, {
+      mode: "exclusive",
+      busyTimeoutMs: 0,
+      createIfMissing: true,
+    });
+    try {
+      await runSecretStoreTransition({ ...fixture, command, lease });
+      return "converted";
+    } catch (cause) {
+      return diskReason(cause);
+    } finally {
+      lease.release();
+    }
+  });
+});
+
+it.effect.each([
+  "immutable",
+  "append",
+  "delete ACL",
+  "project",
+  "submount",
+  "unwritable directory",
+] as const)(
+  "preserves the original before commit for %s through CLI and direct conversion",
+  (blocker) =>
+    Effect.gen(function* () {
+      for (const { command, entry } of conversionEntries) {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-conversion-blockers-", {
+          createStateDir: true,
+        });
+        using _profile = admitFixtureConversion(fixture.baseDir);
+        const legacy = NodePath.join(fixture.stateDir, "secrets");
+        NodeFS.mkdirSync(legacy, 0o700);
+        const name = NodeCrypto.hash("sha256", "conversion operand") + ".bin";
+        NodeFS.writeFileSync(NodePath.join(legacy, name), "original", { mode: 0o600 });
+        const { run } = fixtureCli(fixture);
+        if (command === "downgrade") yield* run("upgrade");
+        const source =
+          command === "upgrade" ? legacy : NodePath.join(fixture.stateDir, "secrets-v2");
+        const record = NodePath.join(source, name);
+        let earlyHome;
+        if (blocker === "unwritable directory") {
+          if (entry === "direct")
+            acquireLayoutLock(fixture.stateDir, {
+              mode: "exclusive",
+              busyTimeoutMs: 0,
+              createIfMissing: true,
+            }).release();
+          NodeFS.chmodSync(source, 0o500);
+          earlyHome = homeFingerprint(fixture.baseDir);
+        }
+        const original = homeFingerprint(source);
+        const inode = NodeFS.statSync(record, { bigint: true }).ino;
+        const physical =
+          HostProcess.Platform.defaultValue() === "darwin" &&
+          (blocker === "immutable" || blocker === "append" || blocker === "delete ACL")
+            ? darwinRestrictions[blocker]
+            : undefined;
+        using restrictions = new DisposableStack();
+        if (physical) {
+          const [utility, apply, clear] = physical;
+          const options = { env: fixture.childEnv(), stdio: "pipe" as const };
+          NodeChildProcess.execFileSync(utility, [...apply, record], options);
+          restrictions.defer(() => {
+            // A regression can move the original into a parked directory before failing.
+            const path = NodeFS.readdirSync(fixture.baseDir, { recursive: true, encoding: "utf8" })
+              .map((member) => NodePath.join(fixture.baseDir, member))
+              .find((member) => NodeFS.lstatSync(member, { bigint: true }).ino === inode);
+            if (path) NodeChildProcess.execFileSync(utility, [...clear, path], options);
+          });
+        }
+        const open = Native.openSkillTreeNative;
+        using _native = vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
+          const library = open(...args);
+          const n = library.native;
+          if (blocker === "submount") {
+            const mount = n.storeMount;
+            n.storeMount = (fd) => {
+              const facts = mount(fd);
+              return n.stat(fd).ino === inode ? { ...facts, id: facts.id + "-bind" } : facts;
+            };
+          } else if (!physical && blocker !== "unwritable directory") {
+            const allowed = n.checkStoreOperand;
+            n.checkStoreOperand = (fd, dir) => {
+              if (n.stat(fd).ino === inode)
+                throw new Native.SkillTreeNativeError({
+                  call: blocker,
+                  code: "EPERM",
+                  reason: "io",
+                });
+              allowed(fd, dir);
+            };
+          }
+          return library;
+        });
+        try {
+          const result = yield* conversionResult(
+            fixture,
+            entry,
+            command,
+            blocker !== "unwritable directory",
+          );
+          const expected =
+            blocker === "submount"
+              ? "unsupported_filesystem"
+              : blocker === "unwritable directory" && command === "downgrade"
+                ? "unexpected_layout"
+                : "unreadable_image";
+          expect.soft(result).toBe(expected);
+          if (earlyHome) expect(homeFingerprint(fixture.baseDir)).toBe(earlyHome);
+          const sourceExists = NodeFS.lstatSync(source, { throwIfNoEntry: false })?.isDirectory();
+          expect.soft(sourceExists).toBe(true);
+          if (sourceExists) expect.soft(homeFingerprint(source)).toBe(original);
+          const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+          if (blocker !== "unwritable directory") {
+            expect(JSON.parse(NodeFS.readFileSync(marker, "utf8")).phase).toBe(
+              `${command}_prepare`,
+            );
+            const qualifications = _profile.mock.calls.length;
+            yield* run("recover");
+            expect(_profile.mock.calls.length).toBe(qualifications);
+            expect(homeFingerprint(source)).toBe(original);
+          }
+        } finally {
+          if (
+            blocker === "unwritable directory" &&
+            NodeFS.statSync(source, { throwIfNoEntry: false })?.isDirectory()
+          )
+            NodeFS.chmodSync(source, 0o700);
+        }
+      }
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each([
+  "base",
+  "state",
+  "retiring store",
+  "transition root",
+  "operation",
+  "candidate",
+  "key directory",
+  "key file",
+  "fence",
+  "original inode",
+  "original change time",
+] as const)("rechecks %s at the commit-marker boundary", (slot) =>
+  Effect.gen(function* () {
+    for (const { command, entry } of conversionEntries) {
+      if (slot === "fence" && command === "upgrade") continue;
+      const fixture = yield* acquireIsolatedHomeFixture("t3-commit-endpoints-", {
+        createStateDir: true,
+      });
+      using _profile = admitFixtureConversion(fixture.baseDir);
+      const legacy = NodePath.join(fixture.stateDir, "secrets");
+      NodeFS.mkdirSync(legacy, 0o700);
+      const name = NodeCrypto.hash("sha256", "commit operand") + ".bin";
+      const file = NodePath.join(legacy, name);
+      NodeFS.writeFileSync(file, "original", { mode: 0o600 });
+      NodeFS.utimesSync(file, 1700000000, 1700000000);
+      if (command === "downgrade") yield* fixtureCli(fixture).run("upgrade");
+      const source = command === "upgrade" ? legacy : NodePath.join(fixture.stateDir, "secrets-v2");
+      const original = homeFingerprint(source);
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      let prepare: string | undefined;
+      let blocked: bigint | undefined;
+      const sync = StoreFile.prototype.sync;
+      using _sync = vi.spyOn(StoreFile.prototype, "sync").mockImplementation(function (
+        this: StoreFile,
+        stage,
+        fault,
+      ) {
+        sync.call(this, stage, (boundary) => {
+          fault(boundary);
+          if (boundary !== `${command}_commit-marker:after-sync`) return;
+          const bytes = NodeFS.readFileSync(marker);
+          const journal = JSON.parse(bytes.toString("utf8"));
+          expect(journal.phase).toBe(`${command}_prepare`);
+          prepare = NodeCrypto.hash("sha256", bytes);
+          const root = NodePath.join(fixture.stateDir, ".secret-store-transition");
+          const op = NodePath.join(root, journal.operationId);
+          const keys = NodePath.join(fixture.baseDir, "private-keys");
+          if (slot === "original inode" || slot === "original change time") {
+            const leaf = NodePath.join(source, name);
+            if (slot === "original inode") {
+              const backup = NodePath.join(fixture.fixtureRoot, "prior");
+              NodeFS.renameSync(leaf, backup);
+              NodeFS.copyFileSync(backup, leaf);
+              NodeFS.utimesSync(leaf, 1700000000, 1700000000);
+            } else {
+              NodeFS.chmodSync(leaf, 0o400);
+              NodeFS.chmodSync(leaf, 0o600);
+            }
+          } else {
+            const target = {
+              base: fixture.baseDir,
+              state: fixture.stateDir,
+              "retiring store": source,
+              "transition root": root,
+              operation: op,
+              candidate: NodePath.join(op, command === "upgrade" ? "v2.next" : "v1.next"),
+              "key directory": keys,
+              "key file": NodePath.join(keys, "server-secret-store-key.v1"),
+              fence: legacy,
+            }[slot];
+            blocked = NodeFS.statSync(target, { bigint: true }).ino;
+          }
+        });
+      });
+      const open = Native.openSkillTreeNative;
+      using _native = vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
+        const bundle = open(...args);
+        const n = bundle.native;
+        const allowed = n.checkStoreOperand;
+        n.checkStoreOperand = (fd, dir) => {
+          if (blocked === n.stat(fd).ino)
+            throw new Native.SkillTreeNativeError({
+              call: "delete ACL",
+              code: "EPERM",
+              reason: "io",
+            });
+          allowed(fd, dir);
+        };
+        return bundle;
+      });
+      const changed = slot === "original inode" || slot === "original change time";
+      const reason = yield* conversionResult(fixture, entry, command, !changed);
+      expect(prepare).toBeDefined();
+      expect(reason).toBe(changed ? "manifest_mismatch" : "unreadable_image");
+      expect(NodeCrypto.hash("sha256", NodeFS.readFileSync(marker))).toBe(prepare);
+      expect(homeFingerprint(source)).toBe(original);
+    }
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 

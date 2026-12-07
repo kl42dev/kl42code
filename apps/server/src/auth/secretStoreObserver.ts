@@ -193,6 +193,7 @@ export async function scanRecords(
   directory: StoreDirectory,
   key?: LocalKey,
   names = directory.names(),
+  verifyFile?: (file: StoreFile) => void,
 ): Promise<ReadonlyArray<RecordProof>> {
   const records = [];
   for (const name of names.toSorted()) {
@@ -201,6 +202,7 @@ export async function scanRecords(
       key === undefined
         ? await fingerprintClearRecord(name, file.source())
         : await authenticateRecord(key, name, file.source());
+    verifyFile?.(file);
     file.assertUnchanged();
     records.push({
       ...fingerprint,

@@ -337,9 +337,10 @@ type StorageProof = { mount: string; endpoints: ReadonlyArray<Entry["identity"] 
 
 function checkOperand(parent: StoreDirectory, mount: string, entry: Entry) {
   const { native } = parent;
-  entry.assertAttached();
-  native.checkStoreOperand(entry.fd, entry.stat.isDirectory());
+  if ("parent" in entry) entry.assertUnchanged();
+  else entry.assertAttached();
   for (;;) {
+    native.checkStoreOperand(entry.fd, entry.stat.isDirectory());
     const slot = "location" in entry ? entry.location : entry;
     if ("parent" in slot) slot.parent.requireExactName(slot.name);
     const fresh = !("parent" in slot)
@@ -401,11 +402,12 @@ export function holdConversionStorage(
   const proof = { mount, endpoints: entries.map((entry) => entry?.identity) };
   if (prior && !NodeUtil.isDeepStrictEqual(proof, prior))
     throw new SecretStoreTransitionError("identity_mismatch");
-  for (const entry of entries) if (entry) checkOperand(base, mount, entry);
+  const qualify = (entry: Entry) => checkOperand(base, mount, entry);
+  for (const entry of entries) if (entry) qualify(entry);
   native.checkStoreBirth(state.fd, true);
   native.checkStoreBirth(key?.directory?.fd ?? fd, !key?.directory);
   const lifetime = scope.move();
-  return { proof, home: { ...home, state }, [Symbol.dispose]: () => lifetime.dispose() };
+  return { proof, home: { ...home, state }, qualify, [Symbol.dispose]: () => lifetime.dispose() };
 }
 
 async function scanDurableRecords(
@@ -446,7 +448,7 @@ function survivorCheck(
 }
 
 async function beginTransition(
-  home: OpenSecretStoreHome,
+  { home, qualify }: ReturnType<typeof holdConversionStorage>,
   observed: Observed,
   direction: Transition,
   previousBuild: string | undefined,
@@ -515,17 +517,6 @@ async function beginTransition(
   candidate.sync(`${direction}-stage-directory`, fault);
   operation.sync(`${direction}-stage-parent`, fault);
   const manifest = manifestDigest(sourceRecords);
-  const verified = await scanRecords(candidate, upgrading ? key : undefined);
-  const original = await scanRecords(source, upgrading ? undefined : key);
-  if (
-    manifest !== manifestDigest(verified) ||
-    manifest !== manifestDigest(original) ||
-    !sameTimes(sourceRecords, verified) ||
-    !sameTimes(sourceRecords, original)
-  ) {
-    throw new SecretStoreTransitionError("manifest_mismatch");
-  }
-  key.assertUnchanged();
   const commit = formCommit(
     noteOperation,
     source.identity,
@@ -535,7 +526,17 @@ async function beginTransition(
     manifest,
     observed.fence?.identity,
   );
-  await publishJournal(state, prepared(), commit, fault);
+  await publishJournal(state, prepared(), commit, fault, commit.phase, async () => {
+    const verified = await scanRecords(candidate, upgrading ? key : undefined);
+    const original = await scanRecords(source, upgrading ? undefined : key, undefined, qualify);
+    if (
+      manifest !== manifestDigest(verified) ||
+      !sameTimes(sourceRecords, verified) ||
+      !NodeUtil.isDeepStrictEqual(sourceRecords, original)
+    )
+      throw new SecretStoreTransitionError("manifest_mismatch");
+    for (const entry of [source, candidate, key.file, observed.fence]) if (entry) qualify(entry);
+  });
 }
 
 function finishOperation(state: StoreDirectory, observed: Observed, fault: StoreBoundary) {
@@ -767,15 +768,15 @@ export async function runSecretStoreTransition(
 ) {
   if (input.lease.mode !== "exclusive") throw new SecretStoreTransitionError("layout_recovery");
   input.lease.assertHeld(input.stateDir);
-  const direction =
-    input.command === "upgrade" || input.command === "downgrade" ? input.command : undefined;
-  using storage = direction ? holdConversionStorage(input, direction, input.storage) : undefined;
-  using recoveryHome = storage ? undefined : withHome(input);
-  const home = storage?.home ?? recoveryHome!;
   const fault: StoreBoundary = (boundary) => {
     input.signal?.throwIfAborted();
     input.fault?.(boundary);
   };
+  const direction =
+    input.command === "upgrade" || input.command === "downgrade" ? input.command : undefined;
+  using lifetime = new DisposableStack();
+  const storage = direction && lifetime.use(holdConversionStorage(input, direction, input.storage));
+  const home = storage?.home ?? lifetime.use(withHome(input));
   home.base.maintenance = home.state.maintenance = fault;
   let entered = false;
   for (;;) {
@@ -809,7 +810,7 @@ export async function runSecretStoreTransition(
         sweepSealedRecordTemps(observed.sealed!, keyId!);
       }
       if (direction === undefined || entered) return { phase, action, keyId };
-      await beginTransition(home, observed, direction, input.previousBuild, fault);
+      await beginTransition(storage!, observed, direction, input.previousBuild, fault);
       entered = true;
     } else {
       if (direction !== undefined && !entered)

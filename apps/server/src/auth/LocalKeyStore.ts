@@ -23,6 +23,7 @@ import {
 export interface LocalKey extends HostRecordKey, Disposable {
   readonly bytes: Buffer;
   readonly identity: SecretStoreFileIdentity;
+  readonly file: StoreFile;
   assertUnchanged(): void;
   syncForPrepare(fault: StoreBoundary): void;
 }
@@ -30,6 +31,7 @@ export interface LocalKey extends HostRecordKey, Disposable {
 function attachedKey(file: StoreFile, frame: Buffer, id: string): LocalKey {
   return {
     id,
+    file,
     bytes: frame.subarray(21),
     identity: file.identity,
     assertUnchanged: () => file.assertUnchanged(),
