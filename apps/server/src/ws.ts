@@ -6,6 +6,10 @@ import * as LibrarySources from "./library/LibrarySources.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
 import * as ActivePrompts from "./provider/ActivePrompts.ts";
 import * as SkillInventory from "./provider/SkillInventory.ts";
+import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
+import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
+import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
+import * as SkillPlacementOperations from "./skills/SkillPlacementOperations.ts";
 import { GitCommandError, OrchestrationDispatchCommandError } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
@@ -34,6 +38,7 @@ import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
 import { subscribeChatGptHandoff } from "./provider/CodexChatGptHandoff.ts";
 import {
@@ -394,6 +399,7 @@ const withRemoteComposerStopCapability = (config: ClientServerConfig): ClientSer
 
 type LiveConfigUpdate =
   | { readonly type: "remoteComposerStopReady" }
+  | { readonly type: "skillPlacementReady" }
   | ServerConfigStreamEvent
   | {
       readonly type: "gatewayConfiguredVendorsChanged";
@@ -406,6 +412,7 @@ export const withLateConfigDiscovery = <E, R>(
   launcher: EditorDiscovery,
   remoteOpenTargets: RemoteOpenTargets.RemoteOpenTargets["Service"],
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
+  isSkillPlacementOpen: () => boolean = () => false,
 ) => {
   const lateEditorConfig = Stream.fromEffect(launcher.resolveAvailableEditors()).pipe(
     Stream.filter(
@@ -444,8 +451,18 @@ export const withLateConfigDiscovery = <E, R>(
   ).pipe(
     Stream.mapAccum(
       (): ClientServerConfig => config,
-      (current, event): readonly [ClientServerConfig, ReadonlyArray<ServerConfigStreamEvent>] => {
+      (previous, event): readonly [ClientServerConfig, ReadonlyArray<ServerConfigStreamEvent>] => {
+        const admissionOpen = isSkillPlacementOpen();
+        const current =
+          previous.skillPlacementOps === 1 && !admissionOpen
+            ? Struct.omit(previous, ["skillPlacementOps"])
+            : previous;
         switch (event.type) {
+          case "skillPlacementReady": {
+            if (!admissionOpen || previous.skillPlacementOps === 1) return [current, []];
+            const next = { ...current, skillPlacementOps: 1 as const };
+            return [next, [{ version: 1, type: "snapshot", config: next }]];
+          }
           case "remoteComposerStopReady": {
             const next = withRemoteComposerStopCapability(current);
             return [next, [{ version: 1, type: "snapshot", config: next }]];
@@ -1576,6 +1593,14 @@ export const layerWsRpc = (
       const projectSetup = yield* ProjectSetupService.ProjectSetupService;
       const activePrompts = yield* ActivePrompts.ActivePrompts;
       const skillInventory = yield* SkillInventory.SkillInventory;
+      const skillPlacement = yield* SkillPlacementOperations.SkillPlacementOperations;
+      const skillPlacementReadiness = yield* SkillOperationStartup.SkillOperationReadiness;
+      const { isAdmissionOpen: isSkillPlacementOpen } =
+        yield* SkillOperationExecutor.SkillOperationExecutor;
+      const withSkillPlacementOps = (config: ClientServerConfig): ClientServerConfig =>
+        teamHost === undefined && isSkillPlacementOpen()
+          ? { ...config, skillPlacementOps: 1 }
+          : config;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
@@ -2760,7 +2785,7 @@ export const layerWsRpc = (
             usageLimitsCommand: false,
             workspaceSnapshotsOnDemand: false,
             deferNetworkDiscovery: false,
-          }),
+          }).pipe(Effect.map(withSkillPlacementOps)),
         [WS_METHODS.serverSearchAcpRegistry]: (input) =>
           acpRegistryCatalog
             .search(input)
@@ -3410,6 +3435,15 @@ export const layerWsRpc = (
             sessionId: currentSessionId,
             scopes: currentSession.scopes,
           }),
+        [WS_METHODS.skillsPreviewOperation]: (input) =>
+          skillPlacement.previewOperation(currentSession, input),
+        [WS_METHODS.skillsApplyOperation]: (input) =>
+          skillPlacement.applyOperation(currentSession, input),
+        [WS_METHODS.skillsPreviewUndo]: (input) =>
+          skillPlacement.previewUndo(currentSession, input),
+        [WS_METHODS.skillsApplyUndo]: (input) => skillPlacement.applyUndo(currentSession, input),
+        [WS_METHODS.skillsListOperations]: (input) =>
+          skillPlacement.listOperations(currentSession, input),
         [WS_METHODS.activePromptsGetProjectHarnessPins]: (input) =>
           serverSettings.getProjectHarnessPins(input),
         [WS_METHODS.activePromptsSetProjectHarnessPins]: (input) =>
@@ -4073,9 +4107,11 @@ export const layerWsRpc = (
                 remoteResult?._tag === "Success"
                   ? { ...config, remoteOpenTargets: remoteResult.value }
                   : config;
-              const initialConfig = composerReady
-                ? withRemoteComposerStopCapability(discoveredConfig)
-                : discoveredConfig;
+              const initialConfig = withSkillPlacementOps(
+                composerReady
+                  ? withRemoteComposerStopCapability(discoveredConfig)
+                  : discoveredConfig,
+              );
               const withComposerReady =
                 optedIn && !composerReady
                   ? Stream.merge(
@@ -4087,12 +4123,21 @@ export const layerWsRpc = (
                   : liveUpdates;
               const updates = withLateConfigDiscovery(
                 initialConfig,
-                withComposerReady,
+                initialConfig.skillPlacementOps === 1
+                  ? withComposerReady
+                  : Stream.merge(
+                      withComposerReady,
+                      Stream.fromEffect(skillPlacementReadiness.awaitReady).pipe(
+                        Stream.filter((readiness) => readiness === "ready"),
+                        Stream.as({ type: "skillPlacementReady" as const }),
+                      ),
+                    ),
                 externalLauncher,
                 {
                   resolveTargets: () => Fiber.join(remoteTargets),
                 },
                 { resolve: () => Fiber.join(directResult) },
+                isSkillPlacementOpen,
               );
               return Stream.concat(
                 rpcInitialItems([
@@ -4252,6 +4297,10 @@ export const layer = Layer.unwrap(
     const threadTasks = yield* ThreadTasksService.ThreadTasksService;
     const activePrompts = yield* ActivePrompts.ActivePrompts;
     const skillInventory = yield* SkillInventory.SkillInventory;
+    const skillOperationReviews = yield* SkillOperationReviews.SkillOperationReviews;
+    const skillPlacement = yield* SkillPlacementOperations.SkillPlacementOperations;
+    const skillPlacementReadiness = yield* SkillOperationStartup.SkillOperationReadiness;
+    const skillOperationExecutor = yield* SkillOperationExecutor.SkillOperationExecutor;
     const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
     const remoteComposerStopOpt = yield* Effect.serviceOption(RemoteComposerStopService);
     const composerGateOpt = yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate);
@@ -4330,7 +4379,8 @@ export const layer = Layer.unwrap(
                   rpcSocketsBySession.set(session.sessionId, remaining);
                 } else {
                   rpcSocketsBySession.delete(session.sessionId);
-                  yield* skillInventory.releaseSession(session.sessionId);
+                  const binding = yield* skillOperationReviews.release(session.sessionId);
+                  yield* skillInventory.releaseSession(session.sessionId, binding);
                   yield* library.releaseSkillSummaryIndexes(session.sessionId);
                 }
               }),
@@ -4421,9 +4471,18 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
               Layer.provide(
-                Layer.merge(
+                Layer.mergeAll(
                   Layer.succeed(ActivePrompts.ActivePrompts, activePrompts),
                   Layer.succeed(SkillInventory.SkillInventory, skillInventory),
+                  Layer.succeed(SkillPlacementOperations.SkillPlacementOperations, skillPlacement),
+                  Layer.succeed(
+                    SkillOperationStartup.SkillOperationReadiness,
+                    skillPlacementReadiness,
+                  ),
+                  Layer.succeed(
+                    SkillOperationExecutor.SkillOperationExecutor,
+                    skillOperationExecutor,
+                  ),
                 ),
               ),
               Layer.provide(

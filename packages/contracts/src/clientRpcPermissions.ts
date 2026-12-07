@@ -54,6 +54,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.skillsListInventory]: AuthOrchestrationReadScope,
   // clientRpcRequiredScopes pairs this with filesystem:read before opening any file.
   [WS_METHODS.skillsReadFile]: AuthOrchestrationReadScope,
+  [WS_METHODS.skillsPreviewOperation]: AuthOrchestrationReadScope,
+  [WS_METHODS.skillsApplyOperation]: AuthFilesystemWriteScope,
+  [WS_METHODS.skillsPreviewUndo]: AuthOrchestrationReadScope,
+  [WS_METHODS.skillsApplyUndo]: AuthFilesystemWriteScope,
+  [WS_METHODS.skillsListOperations]: AuthOrchestrationReadScope,
   [WS_METHODS.activePromptsGetProjectHarnessPins]: AuthSettingsWriteScope,
   [WS_METHODS.activePromptsSetProjectHarnessPins]: AuthSettingsWriteScope,
   [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: AuthOrchestrationOperateScope,
@@ -206,8 +211,15 @@ export function clientRpcRequiredScopes(
     return [AuthFilesystemWriteScope, AuthSettingsWriteScope];
   if (method === WS_METHODS.projectSetupAdvise)
     return [AuthFilesystemReadScope, AuthSettingsWriteScope];
-  if (method === WS_METHODS.skillsReadFile)
+  if (
+    method === WS_METHODS.skillsReadFile ||
+    method === WS_METHODS.skillsPreviewOperation ||
+    method === WS_METHODS.skillsPreviewUndo ||
+    method === WS_METHODS.skillsListOperations
+  )
     return [AuthOrchestrationReadScope, AuthFilesystemReadScope];
+  if (method === WS_METHODS.skillsApplyOperation || method === WS_METHODS.skillsApplyUndo)
+    return [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope];
   return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
     ? [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]
     : [];

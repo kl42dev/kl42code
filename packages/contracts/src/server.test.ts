@@ -80,6 +80,14 @@ describe("ServerConfig Library capabilities", () => {
     expect(before).not.toHaveProperty("libraryCheckoutThreadInspect");
     expect(after).toMatchObject(capabilities.serverAfter);
 
+    expect(before).not.toHaveProperty("skillPlacementOps");
+    expect(decode({ ...input, skillPlacementOps: 1 }).skillPlacementOps).toBe(1);
+    expect(() => decode({ ...input, skillPlacementOps: 2 })).toThrow();
+    const decodeBeforePlacement = Schema.decodeUnknownSync(
+      ServerConfig.mapFields(Struct.omit(["skillPlacementOps"])),
+    );
+    expect(decodeBeforePlacement({ ...input, skillPlacementOps: 1 })).toEqual(decode(input));
+
     const decodeBeforeS1 = Schema.decodeUnknownSync(
       ServerConfig.mapFields(
         Struct.omit(["librarySkillSummaries", "libraryCheckoutThreadInspect"]),

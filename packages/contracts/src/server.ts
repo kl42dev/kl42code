@@ -906,6 +906,7 @@ export const ServerConfig = Schema.Struct({
   librarySources: Schema.optionalKey(Schema.Literal(1)),
   librarySkillSummaries: Schema.optionalKey(Schema.Literal(1)),
   libraryCheckoutThreadInspect: Schema.optionalKey(Schema.Literal(1)),
+  skillPlacementOps: Schema.optionalKey(Schema.Literal(1)),
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
   cwd: TrimmedNonEmptyString,

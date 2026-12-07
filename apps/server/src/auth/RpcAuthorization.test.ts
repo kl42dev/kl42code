@@ -1,5 +1,6 @@
 import {
   AuthEnvironmentMaintainScope,
+  type AuthEnvironmentScope,
   AuthStandardClientScopes,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
@@ -40,6 +41,7 @@ import {
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
+import * as Ops from "@t3tools/contracts/skillOperations";
 import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -1412,6 +1414,132 @@ it.effect("separates Library directory reads, imports and project writes before 
     );
     expect(handled).toEqual(["list-summaries", "inspect-checkout"]);
   }),
+);
+
+const decodePlacementPreview = Schema.decodeEffect(Ops.SkillPreviewOperationInput);
+const decodePlacementApply = Schema.decodeEffect(Ops.SkillApplyOperationInput);
+const decodePlacementUndo = Schema.decodeEffect(Ops.SkillPreviewUndoInput);
+const decodePlacementHistory = Schema.decodeEffect(Ops.SkillListOperationsInput);
+
+it.effect(
+  "checks both Skills reads, the Apply write floor and Team profiles before delegation",
+  () =>
+    Effect.gen(function* () {
+      const {
+        skillsPreviewOperation,
+        skillsApplyOperation,
+        skillsPreviewUndo,
+        skillsApplyUndo,
+        skillsListOperations,
+      } = WS_METHODS;
+      const methods = [
+        skillsPreviewOperation,
+        skillsApplyOperation,
+        skillsPreviewUndo,
+        skillsApplyUndo,
+        skillsListOperations,
+      ] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
+            !methods.some((method) => method === tag),
+        ),
+      );
+      let delegated = 0;
+      const handle = () =>
+        Effect.sync(() => delegated++).pipe(
+          Effect.andThen(Effect.fail(new Ops.SkillOperationError({ reason: "review-invalid" }))),
+        );
+      const handlers = group.toLayer({
+        [skillsPreviewOperation]: handle,
+        [skillsApplyOperation]: handle,
+        [skillsPreviewUndo]: handle,
+        [skillsApplyUndo]: handle,
+        [skillsListOperations]: handle,
+      });
+      const makeClient = (
+        scopes: readonly AuthEnvironmentScope[],
+        profile?: "viewer" | "trusted-operator",
+      ) =>
+        RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(
+              handlers,
+              RpcAuthorization.layer(
+                scopes,
+                undefined,
+                profile === undefined ? undefined : { profile, isActive: Effect.succeed(true) },
+              ),
+            ),
+          ),
+        );
+      type Client = Effect.Success<ReturnType<typeof makeClient>>;
+      const id = "a".repeat(32);
+      const preview = yield* decodePlacementPreview({
+        action: { kind: "setup", destination: { kind: "environment" } },
+      });
+      const undo = yield* decodePlacementUndo({
+        opId: id,
+        operationClass: "filesystem",
+        purpose: "undo",
+      });
+      const history = yield* decodePlacementHistory({});
+      const reads: readonly AuthEnvironmentScope[] = [
+        AuthOrchestrationReadScope,
+        AuthFilesystemReadScope,
+      ];
+      const writes = [...reads, AuthFilesystemWriteScope];
+      const cases = [
+        {
+          scopes: reads,
+          call: (c: Client) => c[skillsPreviewOperation](preview).pipe(Effect.asVoid),
+        },
+        { scopes: reads, call: (c: Client) => c[skillsPreviewUndo](undo).pipe(Effect.asVoid) },
+        {
+          scopes: reads,
+          call: (c: Client) => c[skillsListOperations](history).pipe(Effect.asVoid),
+        },
+      ];
+      for (const operationClass of Ops.SkillOperationClass.literals) {
+        const input = yield* decodePlacementApply({
+          reviewId: id,
+          requestId: "scope-floor",
+          operationClass,
+        });
+        cases.push(
+          {
+            scopes: writes,
+            call: (c: Client) => c[skillsApplyOperation](input).pipe(Effect.asVoid),
+          },
+          { scopes: writes, call: (c: Client) => c[skillsApplyUndo](input).pipe(Effect.asVoid) },
+        );
+      }
+      for (const { scopes, call } of cases) {
+        for (const missing of scopes) {
+          const client = yield* makeClient(scopes.filter((scope) => scope !== missing));
+          expect(yield* Effect.flip(call(client))).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            requiredPermission: missing,
+          });
+        }
+        for (const profile of ["viewer", "trusted-operator"] as const) {
+          const client = yield* makeClient(AuthStandardClientScopes, profile);
+          expect(yield* Effect.flip(call(client))).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            message: "This RPC is outside the team host profile.",
+          });
+        }
+      }
+      expect(delegated).toBe(0);
+      for (const { scopes, call } of cases) {
+        const client = yield* makeClient(scopes);
+        expect(yield* Effect.flip(call(client))).toMatchObject({
+          _tag: "SkillOperationError",
+          reason: "review-invalid",
+        });
+      }
+      expect(delegated).toBe(cases.length);
+    }),
 );
 
 it.effect("requires provider management to send /logout through chat", () =>

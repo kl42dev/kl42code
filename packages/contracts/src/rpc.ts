@@ -52,6 +52,7 @@ import {
 } from "./modelGateway.ts";
 import { LibraryPortableRevision } from "./libraryPortable.ts";
 import * as LibraryRpc from "./libraryRpc.ts";
+import * as SkillOps from "./skillOperations.ts";
 import * as LibrarySource from "./librarySource.ts";
 import {
   LinkedEnvironmentTransferInput,
@@ -606,6 +607,11 @@ export const WS_METHODS = {
   activePromptsDeleteSkill: "activePrompts.deleteSkill",
   skillsListInventory: SKILLS_S1_WS_METHODS.skillsListInventory,
   skillsReadFile: SKILLS_S1_WS_METHODS.skillsReadFile,
+  skillsPreviewOperation: "skills.previewOperation",
+  skillsApplyOperation: "skills.applyOperation",
+  skillsPreviewUndo: "skills.previewUndo",
+  skillsApplyUndo: "skills.applyUndo",
+  skillsListOperations: "skills.listOperations",
   activePromptsGetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsGetProjectHarnessPins,
   activePromptsSetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsSetProjectHarnessPins,
   threadInstructionsRead: "thread.instructions.read",
@@ -1899,6 +1905,41 @@ const WsSkillsReadFileRpc = Rpc.make(WS_METHODS.skillsReadFile, {
   error: Schema.Union([SkillInventoryError, EnvironmentAuthorizationError]),
 });
 
+const SkillOperationRpcError = Schema.Union([
+  SkillOps.SkillOperationError,
+  EnvironmentAuthorizationError,
+]);
+
+const WsSkillsPreviewOperationRpc = Rpc.make(WS_METHODS.skillsPreviewOperation, {
+  payload: SkillOps.SkillPreviewOperationInput,
+  success: SkillOps.SkillOperationPreviewResult,
+  error: SkillOperationRpcError,
+});
+
+const WsSkillsApplyOperationRpc = Rpc.make(WS_METHODS.skillsApplyOperation, {
+  payload: SkillOps.SkillApplyOperationInput,
+  success: SkillOps.SkillOperationApplyResult,
+  error: SkillOperationRpcError,
+});
+
+const WsSkillsPreviewUndoRpc = Rpc.make(WS_METHODS.skillsPreviewUndo, {
+  payload: SkillOps.SkillPreviewUndoInput,
+  success: SkillOps.SkillOperationPreviewResult,
+  error: SkillOperationRpcError,
+});
+
+const WsSkillsApplyUndoRpc = Rpc.make(WS_METHODS.skillsApplyUndo, {
+  payload: SkillOps.SkillApplyUndoInput,
+  success: SkillOps.SkillOperationApplyResult,
+  error: SkillOperationRpcError,
+});
+
+const WsSkillsListOperationsRpc = Rpc.make(WS_METHODS.skillsListOperations, {
+  payload: SkillOps.SkillListOperationsInput,
+  success: SkillOps.SkillListOperationsResult,
+  error: SkillOperationRpcError,
+});
+
 const WsGetProjectHarnessPinsRpc = Rpc.make(WS_METHODS.activePromptsGetProjectHarnessPins, {
   payload: GetProjectHarnessPinsInput,
   success: ProjectHarnessPinsView,
@@ -3044,6 +3085,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsActivePromptsDeleteSkillRpc,
   WsSkillsListInventoryRpc,
   WsSkillsReadFileRpc,
+  WsSkillsPreviewOperationRpc,
+  WsSkillsApplyOperationRpc,
+  WsSkillsPreviewUndoRpc,
+  WsSkillsApplyUndoRpc,
+  WsSkillsListOperationsRpc,
   WsGetProjectHarnessPinsRpc,
   WsSetProjectHarnessPinsRpc,
   WsThreadInstructionsReadRpc,
