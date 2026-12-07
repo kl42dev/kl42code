@@ -114,6 +114,7 @@ const make = Effect.gen(function* () {
     const preview = setupPreview(evaluated.proved, evaluated.steps, "forward");
     const issuedResult = yield* Effect.result(
       reviews.issue({
+        canIssue: input.canIssue,
         preview,
         environmentId: input.environmentId,
         sessionId: input.session.sessionId,
@@ -181,6 +182,7 @@ const make = Effect.gen(function* () {
     const preview = setupPreview(evaluated.proved, steps, "undo");
     const issuedResult = yield* Effect.result(
       reviews.issue({
+        canIssue: input.canIssue,
         preview,
         environmentId: input.environmentId,
         sessionId: input.session.sessionId,

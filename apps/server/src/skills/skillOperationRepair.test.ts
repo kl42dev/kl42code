@@ -36,6 +36,9 @@ import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import * as Sessions from "../auth/SessionStore.ts";
+import * as Secrets from "../auth/ServerSecretStore.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
 import * as PackageLibrary from "../library/PackageLibrary.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -56,6 +59,10 @@ import {
   SkillPlacementStore,
   SkillPlacementStoreError,
 } from "./SkillPlacementStore.ts";
+import * as PlacementOperations from "./SkillPlacementOperations.ts";
+import { refusedRepairSlots } from "./skillPlacementPreview.ts";
+import { COPY_REPAIR_UNREGISTERED_SLOT_GUIDANCE } from "./skillOperationRepairDecisions.ts";
+import * as Setup from "./skillSetup.ts";
 import { SkillPlacements } from "./SkillPlacements.ts";
 import { pickSkillTreeIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
@@ -6329,6 +6336,58 @@ await runSkillMutationWorker({
           if (qRefused.status === "refused") {
             assert.strictEqual(qRefused.reason, "repair-manual-clear");
             assert.include(qRefused.guidance, quarantineSlot);
+          }
+          if (qRefused.status !== "refused" || !qRefused.wirePreview)
+            return assert.fail("Expected a checked manual-clear refusal");
+          assert.strictEqual(
+            qRefused.wirePreview.correctiveAction,
+            COPY_REPAIR_UNREGISTERED_SLOT_GUIDANCE,
+          );
+          assert.isAbove(qRefused.wirePreview.targets.length, 0);
+          const identity = Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+            getEnvironmentId: Effect.succeed(ENV_ID),
+          });
+          const facade = PlacementOperations.layer.pipe(
+            Layer.provideMerge(Sessions.layer.pipe(Layer.provide(Secrets.layer))),
+            Layer.provide(identity),
+            Layer.provide(Layer.mock(Setup.SkillSetup)({})),
+          );
+          for (const oversized of [false, true]) {
+            const owner = oversized
+              ? Layer.succeed(SkillPlacements, {
+                  ...placements,
+                  previewCopyRepair: () =>
+                    Effect.succeed({
+                      ...qRefused,
+                      wirePreview: refusedRepairSlots(
+                        qRefused.wirePreview!.action,
+                        qRefused.wirePreview!.targets[0]!.targetIdentity,
+                        ["/checkout/" + "é".repeat(2200)],
+                      ),
+                    }),
+                })
+              : Layer.succeed(SkillPlacements, placements);
+            yield* Effect.gen(function* () {
+              const api = yield* PlacementOperations.SkillPlacementOperations;
+              const sessions = yield* Sessions.SessionStore;
+              const { token: _token, ...row } = yield* sessions.issue({
+                subject: "repair-reader",
+                scopes: SESSION.scopes,
+              });
+              const result = yield* api.previewUndo(
+                { ...row, subject: "repair-reader" },
+                {
+                  opId,
+                  operationClass: "filesystem",
+                  purpose: "repair",
+                  disposition: "acknowledge",
+                },
+              );
+              if (result.kind !== "refused") return assert.fail("Expected a manual-clear refusal");
+              assert.strictEqual(result.reason, "repair-manual-clear");
+              assert.deepEqual(result.targets, oversized ? [] : qRefused.wirePreview!.targets);
+              assert.strictEqual(result.correctiveAction, COPY_REPAIR_UNREGISTERED_SLOT_GUIDANCE);
+            }).pipe(Effect.provide(facade.pipe(Layer.provide(owner))));
           }
           assert.strictEqual(
             (yield* journal.findById(opId, { includePaths: false }))?.status,

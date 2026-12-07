@@ -701,6 +701,26 @@ it.effect(
         assert.isDefined(rejectedId);
         assert.strictEqual((yield* Effect.flip(store.peek(rejectedId!, issue))).reason, "unknown");
 
+        let closing = false;
+        let closedId: SkillOperationReviewId | undefined;
+        const closed = yield* Effect.result(
+          store.issue({
+            ...issue,
+            canIssue: () => !closing,
+            preview: (token: Token) => {
+              closedId = token.reviewId;
+              closing = true;
+              return candidate(token, filled);
+            },
+          }),
+        );
+        assert.strictEqual(
+          closed._tag === "Failure" && closed.failure.reason,
+          "placement-unavailable",
+        );
+        assert.isDefined(closedId);
+        assert.strictEqual((yield* Effect.flip(store.peek(closedId!, issue))).reason, "unknown");
+
         let checked: Ready | undefined;
         const accepted = yield* store.issue({
           ...issue,

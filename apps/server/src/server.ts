@@ -249,6 +249,7 @@ import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
 import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
 import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
+import * as SkillPlacementOperations from "./skills/SkillPlacementOperations.ts";
 import * as SkillPlacements from "./skills/SkillPlacements.ts";
 import * as SkillOperationRepair from "./skills/skillOperationRepair.ts";
 import * as SkillSetup from "./skills/skillSetup.ts";
@@ -1008,6 +1009,10 @@ export const layerUpperSkills = SkillPlacements.SkillPlacements.layer.pipe(
   Layer.provideMerge(layerSkillInventory),
 );
 
+const layerPlacementOperations = SkillPlacementOperations.layer.pipe(
+  Layer.provideMerge(layerUpperSkills),
+);
+
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
@@ -1064,7 +1069,7 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(RemoteComposerStopService.layer),
   // Links agents ask for: shown in a thread from /mcp, answered over WebSocket.
   Layer.provide(PeerLinkRequests.layer),
-  Layer.provide(Layer.merge(layerLibraryManagement, layerUpperSkills)),
+  Layer.provide(Layer.merge(layerLibraryManagement, layerPlacementOperations)),
   // Share the service so HTTP/WS clients single-flight reads and invalidate each other's cached patches.
   Layer.provide(layerPullRequestService),
   Layer.provide(layerThreadIssueService),

@@ -194,6 +194,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
       const renewal = yield* sessions.issue({ ...relaySessionInput, ...testCase.renewal });
       yield* TestClock.adjust(Duration.millis((testCase.closesAtMinute - 59) * 60_000 - 1));
       expect(yield* Deferred.isDone(invalidated)).toBe(false);
+      if (testCase.closesAtMinute > 60) {
+        const original = { ...client, subject: relaySessionInput.subject };
+        const successor = { ...renewal, subject: relaySessionInput.subject };
+        expect(yield* Effect.flip(sessions.proveLiveRpcSession(original))).toMatchObject({
+          reason: "expired",
+        });
+        expect((yield* sessions.proveLiveRpcSession(successor)).sessionId).toBe(renewal.sessionId);
+      }
       yield* TestClock.adjust(Duration.millis(1));
       if ("revoke" in testCase) {
         yield* sessions.revoke(
@@ -753,6 +761,71 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("live RPC session
       });
       expect(proof.proofKeyThumbprint).toBe(handshake.proofKeyThumbprint);
       expect(proof).not.toHaveProperty("token");
+      expect(
+        yield* withDurableTransaction(sql)(SessionStore.checkExactRpcSession(sql, proof)),
+      ).toBe(true);
+    }).pipe(Effect.provide(fixtures)),
+  );
+
+  it.effect("proves each live same-key sibling by its own row", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const first = yield* rpcSession(relaySessionInput);
+      const sibling = yield* rpcSession(relaySessionInput);
+      expect(first.sessionId).not.toBe(sibling.sessionId);
+      for (const binding of [first, sibling]) {
+        const proof = yield* sessions.proveLiveRpcSession(binding);
+        expect(proof.sessionId).toBe(binding.sessionId);
+        expect(
+          yield* withDurableTransaction(sql)(SessionStore.checkExactRpcSession(sql, proof)),
+        ).toBe(true);
+      }
+    }).pipe(Effect.provide(fixtures)),
+  );
+
+  it.effect("explicit replacement revokes the exact old RPC row before expiry", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const first = yield* rpcSession(relaySessionInput);
+      const proof = yield* sessions.proveLiveRpcSession(first);
+      const replacement = yield* sessions.issue({
+        ...relaySessionInput,
+        scopes,
+        replaceSessionId: first.sessionId,
+      });
+      expect(yield* Effect.flip(sessions.proveLiveRpcSession(first))).toMatchObject({
+        reason: "revoked",
+      });
+      expect(
+        yield* withDurableTransaction(sql)(SessionStore.checkExactRpcSession(sql, proof)),
+      ).toBe(false);
+      expect(
+        (yield* sessions.proveLiveRpcSession({
+          ...replacement,
+          subject: relaySessionInput.subject,
+        })).sessionId,
+      ).toBe(replacement.sessionId);
+    }).pipe(Effect.provide(fixtures)),
+  );
+
+  it.effect("proves the same renewed RPC row beyond its former deadline", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const renewable = { ...relaySessionInput, renewalWindow: Duration.hours(2), scopes };
+      const issued = yield* sessions.issue(renewable);
+      const binding = { ...issued, subject: relaySessionInput.subject };
+      const proof = yield* sessions.proveLiveRpcSession(binding);
+      yield* TestClock.adjust(Duration.minutes(90));
+      const renewed = yield* sessions.renew(issued.token, {
+        ...renewable,
+        consumeProof: Effect.void,
+      });
+      expect(renewed.sessionId).toBe(issued.sessionId);
+      yield* TestClock.adjust(Duration.minutes(31));
+      expect((yield* sessions.proveLiveRpcSession(binding)).sessionId).toBe(issued.sessionId);
       expect(
         yield* withDurableTransaction(sql)(SessionStore.checkExactRpcSession(sql, proof)),
       ).toBe(true);

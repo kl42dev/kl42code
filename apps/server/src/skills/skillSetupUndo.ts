@@ -85,6 +85,7 @@ export type SkillSetupUndoRefusalReason =
   | "invalid-evidence"
   | "expired"
   | "generation-ended"
+  | "placement-unavailable"
   | "preview-too-large"
   | "worker-lost"
   | "result-undeliverable"
@@ -92,6 +93,7 @@ export type SkillSetupUndoRefusalReason =
   | "storage-error";
 
 export type SkillSetupUndoPreviewInput = {
+  readonly canIssue?: (() => boolean) | undefined;
   readonly session: Target.SkillMutationSession;
   readonly environmentId: EnvironmentId;
   readonly opId: SkillOps.SkillOperationId;

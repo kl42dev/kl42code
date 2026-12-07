@@ -194,6 +194,7 @@ export type CopyUndoRefusalReason =
   | "storage-error";
 
 export interface CopyUndoPreviewInput {
+  readonly canIssue?: (() => boolean) | undefined;
   readonly session: SkillMutationSession;
   readonly environmentId: EnvironmentId;
   readonly opId: SkillOps.SkillOperationId;
@@ -785,6 +786,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
       const preview = Preview.copyPreview(decision.undoMode, afterImage);
       const issued = yield* Effect.result(
         deps.reviews.issue({
+          canIssue: input.canIssue,
           preview,
           environmentId: input.environmentId,
           sessionId: input.session.sessionId,
@@ -926,6 +928,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
     const preview = Preview.copyPreview(metadata.mode, afterImage, expectedArchiveDescriptorDigest);
     const issued = yield* Effect.result(
       deps.reviews.issue({
+        canIssue: input.canIssue,
         preview,
         environmentId: input.environmentId,
         sessionId: input.session.sessionId,
@@ -1116,6 +1119,7 @@ export const previewCopyUndo = Effect.fn("skillCopyUndo.previewCopyUndo")(functi
   const preview = Preview.copyPreview(decision.undoMode, proved, expectedArchiveDescriptorDigest);
   const issued = yield* Effect.result(
     deps.reviews.issue({
+      canIssue: input.canIssue,
       preview,
       environmentId: input.environmentId,
       sessionId: input.session.sessionId,

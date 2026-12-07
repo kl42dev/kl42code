@@ -90,9 +90,11 @@ export type SetupRefusalReason =
   | "invalid-evidence"
   | "expired"
   | "generation-ended"
+  | "placement-unavailable"
   | "preview-too-large";
 
 export type SkillSetupPreviewInput = {
+  readonly canIssue?: (() => boolean) | undefined;
   readonly session: Target.SkillMutationSession;
   readonly environmentId: EnvironmentId;
   readonly destination: Target.SkillMutationDestination;

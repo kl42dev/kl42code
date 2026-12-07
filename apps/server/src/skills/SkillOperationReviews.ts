@@ -54,6 +54,7 @@ export type SkillOperationReviewIssueInput = SkillOperationReviewContext & {
   readonly action: string;
   readonly evidence: SkillOperationReviewEvidence;
   readonly sourceGeneration?: SkillReviewGenerationBinding | null;
+  readonly canIssue?: (() => boolean) | undefined;
   readonly preview?: ReturnType<typeof placementPreview>;
 };
 export type SkillOperationReview = Omit<
@@ -92,6 +93,7 @@ export class SkillOperationReviewIssueError extends Schema.TaggedError<
     "expired",
     "generation-ended",
     "preview-too-large",
+    "placement-unavailable",
   ]),
 }) {
   override get message() {
@@ -272,6 +274,7 @@ const make = Effect.gen(function* () {
       });
       if (input.preview !== undefined && !isValidPlacementPreview(input.preview(view)))
         return yield* failIssue("preview-too-large");
+      if (input.canIssue?.() === false) return yield* failIssue("placement-unavailable");
       reviews.set(reviewId, { view, monoEnd: mono + TTL_NANOS, src, dead: null, claimed: null });
       return view;
     }),

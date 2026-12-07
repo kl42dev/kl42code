@@ -258,7 +258,7 @@ const placementKinds = new Map<string, SkillOps.SkillOperationKind>([
   ["undo-update-copy", "update"],
   ["undo-remove-copy", "install-copy"],
 ]);
-function matchesPlacement(
+export function matchesPlacement(
   direction: ReplayIdentity["direction"],
   action: string,
   kind?: SkillOps.SkillOperationKind,
@@ -937,16 +937,19 @@ const make = Effect.gen(function* () {
           context.reviewHold?.();
           if (Exit.isFailure(reserveExit)) {
             const recoveredOperation = yield* settleCommitCut(context, sealedPlan);
-            const errorOption = Cause.findErrorOption(reserveExit.cause);
+            const { cause } = reserveExit;
+            const [reason] = cause.reasons;
             let initiatorCause: Cause.Cause<SkillOperationExecutorError>;
-            if (Option.isSome(errorOption)) {
+            if (cause.reasons.length === 1 && reason && Cause.isFailReason(reason)) {
               initiatorCause = Cause.fail(
-                toJournalRefusal(errorOption.value, liveAdmissionGuard.refusal()),
+                toJournalRefusal(reason.error, liveAdmissionGuard.refusal()),
               );
-            } else if (stopping) {
+            } else if (stopping && Cause.hasInterruptsOnly(cause)) {
               initiatorCause = Cause.fail(executorError("placement-unavailable"));
             } else {
-              initiatorCause = reserveExit.cause as Cause.Cause<never>;
+              initiatorCause = Cause.hasFails(cause)
+                ? Cause.die(cause)
+                : (cause as Cause.Cause<never>);
             }
 
             if (recoveredOperation !== undefined) {
