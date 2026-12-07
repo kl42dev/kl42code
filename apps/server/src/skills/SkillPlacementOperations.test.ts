@@ -689,25 +689,55 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
       }),
   );
 
-  it.effect.each(["live", "revoked"] as const)(
-    "sanitizes both replies from a recovered COMMIT cut (%s)",
+  it.effect.each(["live", "revoked", "single", "cleanup", "mixed"] as const)(
+    "sanitizes both replies from a recovered COMMIT cut (%s, R-99z)",
     (state) =>
       Effect.gen(function* () {
         const committed = yield* Deferred.make<void>();
         const resume = yield* Deferred.make<void>();
         const probing = yield* Deferred.make<void>();
         let readyToJoin = false;
+        let acceptedWrites = 0;
+        let reasons: string[] = [];
         const h = yield* makeSetupHarness({
           wrapJournal: (journal) => ({
             ...journal,
-            reserve: (...args) =>
-              journal
-                .reserve(...args)
-                .pipe(
-                  Effect.andThen(Deferred.succeed(committed, undefined)),
-                  Effect.andThen(Deferred.await(resume)),
-                  Effect.andThen(Effect.die("private COMMIT sentinel")),
+            reserve: (input, admission) => {
+              const refused = journal.reserve({ ...input, steps: [] }, admission);
+              const defect = Effect.die("private COMMIT sentinel");
+              const acknowledgement =
+                state === "single"
+                  ? refused
+                  : state === "cleanup"
+                    ? refused.pipe(Effect.ensuring(defect))
+                    : state === "mixed"
+                      ? refused.pipe(
+                          Effect.catch((failure) =>
+                            Effect.failCause(
+                              Cause.combine(
+                                Cause.fail(failure),
+                                Cause.die("private COMMIT sentinel"),
+                              ),
+                            ),
+                          ),
+                        )
+                      : defect;
+              return journal.reserve(input, admission).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    acceptedWrites++;
+                  }),
                 ),
+                Effect.andThen(Deferred.succeed(committed, undefined)),
+                Effect.andThen(Deferred.await(resume)),
+                Effect.andThen(acknowledgement),
+                Effect.tapCause((cause) =>
+                  Effect.sync(() => {
+                    reasons = cause.reasons.map((reason) => reason._tag);
+                  }),
+                ),
+              );
+            },
           }),
         });
         yield* Effect.gen(function* () {
@@ -731,12 +761,28 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
           const joinerReply = yield* Fiber.join(exact);
           assert.strictEqual(
             firstReply._tag === "Failure" && firstReply.failure.reason,
-            state === "live" ? "storage-error" : "stale-grant",
+            state === "revoked"
+              ? "stale-grant"
+              : state === "single"
+                ? "invalid-plan"
+                : "storage-error",
           );
           assert.notInclude(JSON.stringify(firstReply), "sentinel");
           const row = yield* h.journal.findByRequest(binding.sessionId, input.requestId);
           assert.isDefined(row);
-          if (state === "live") {
+          assert.strictEqual(acceptedWrites, 1);
+          if (firstReply._tag === "Failure") assert.isUndefined(firstReply.failure.opId);
+          assert.deepEqual(
+            reasons,
+            state === "single"
+              ? ["Fail"]
+              : state === "cleanup"
+                ? ["Die", "Die"]
+                : state === "mixed"
+                  ? ["Fail", "Die"]
+                  : ["Die"],
+          );
+          if (state !== "revoked") {
             assert.strictEqual(
               joinerReply._tag === "Success" && joinerReply.success.receipt,
               "existing",
