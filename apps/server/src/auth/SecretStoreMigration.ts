@@ -906,6 +906,7 @@ export async function runSecretStoreTransition(
   };
   home.base.maintenance = home.state.maintenance = fault;
   let entered = false;
+  let swept = false;
   for (;;) {
     using scope = new DisposableStack();
     input.lease.assertHeld(input.stateDir);
@@ -926,17 +927,18 @@ export async function runSecretStoreTransition(
       throw new SecretStoreTransitionError("layout_recovery");
     }
     fault.stage = action;
-    const failed = (cause: unknown): never => {
+    const failed = async (cause: unknown): Promise<never> => {
       if (fault.cut) throw cause;
       const error =
         cause instanceof SecretStoreTransitionError && cause.outcome
           ? cause
           : maintenanceFailure(cause, fault.stage ?? action, "interrupted");
-      throw new SecretStoreTransitionError(
-        error.reason,
-        [phase, action, error.detail].join(" "),
-        error.outcome,
-      );
+      let detail = `${phase} ${action} ${error.detail}.`;
+      try {
+        if ((await fault.inspect!(scope)).key?.key) detail += " Key retained.";
+      } catch {} // Only a freshly bound key supports this receipt.
+      if (swept) detail += " Owned scratch sweep completed.";
+      throw new SecretStoreTransitionError(error.reason, detail, error.outcome);
     };
     if (action === "legacy" || action === "v2") {
       if (
@@ -949,7 +951,12 @@ export async function runSecretStoreTransition(
         );
       }
       if (action === "v2" && recordTemp === "owned") {
-        sweepSealedRecordTemps(observed.sealed!, keyId!);
+        try {
+          sweepSealedRecordTemps(observed.sealed!, keyId!);
+          swept = true;
+        } catch (cause) {
+          return await failed(cause);
+        }
       }
       if (direction === undefined || entered) return { phase, action, keyId };
       await beginTransition(storage!, observed, direction, input.previousBuild, fault).catch(

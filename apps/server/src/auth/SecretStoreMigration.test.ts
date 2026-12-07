@@ -43,7 +43,7 @@ import {
   verifyAdmittedSecretStoreAtStartup,
 } from "./SecretStoreMigration.ts";
 import * as Migration from "./SecretStoreMigration.ts";
-import { runFixtureTransition } from "./secretStoreConversion.testkit.ts";
+import { admitFixtureConversion, runFixtureTransition } from "./secretStoreConversion.testkit.ts";
 import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
@@ -1039,6 +1039,69 @@ it.effect.each(["upgrade", "downgrade"] as const)(
       yield* fixtureCli(fixture).run("recover");
       expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
         upgrade ? "v2" : "legacy",
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each(["upgrade", "downgrade"] as const)(
+  "reports the retained key and completed owned %s sweep after a staging error",
+  (direction) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-sweep-result-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const upgrade = direction === "upgrade";
+      if (!upgrade) expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      using _admission = admitFixtureConversion(fixture.baseDir);
+      const token = "11111111-2222-4333-8444-555555555555.tmp";
+      const source = NodePath.join(fixture.stateDir, upgrade ? "secrets" : "secrets-v2");
+      const scratch = NodePath.join(source, upgrade ? record + "." + token : ".record." + token);
+      NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+      let stage = "",
+        injected = false;
+      const sync = StoreFile.prototype.sync;
+      using _sync = vi.spyOn(StoreFile.prototype, "sync").mockImplementation(function (
+        this: StoreFile,
+        label,
+        fault,
+      ) {
+        stage = label;
+        try {
+          sync.call(this, label, fault);
+        } finally {
+          stage = "";
+        }
+      });
+      const open = SkillTreeNative.openSkillTreeNative;
+      using _open = vi
+        .spyOn(SkillTreeNative, "openSkillTreeNative")
+        .mockImplementation((...args) => {
+          const library = open(...args);
+          const sync = library.native.strongSync;
+          library.native.strongSync = (fd) => {
+            if (!injected && stage === direction + "-stage-record") {
+              injected = true;
+              throw new SkillTreeNative.SkillTreeNativeError({
+                call: "fsync",
+                reason: "io",
+                code: "EIO",
+              });
+            }
+            sync(fd);
+          };
+          return library;
+        });
+      const error = yield* Effect.flip(fixtureCli(fixture).run(direction));
+      expect(injected).toBe(true);
+      expect(NodeFS.existsSync(scratch)).toBe(false);
+      expect(error.message).toContain("fsync EIO");
+      expect(error.message).toContain("Key retained.");
+      expect(error.message).toContain("Owned scratch sweep completed.");
+      expect(error.message).toContain("t3 secrets-store recover --base-dir " + fixture.baseDir);
+      yield* fixtureCli(fixture).run("recover");
+      expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+        upgrade ? "legacy" : "v2",
       );
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );

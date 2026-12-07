@@ -265,6 +265,7 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     const current = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
     if (current.action === "legacy") return current;
   }
+  let swept = false;
   if (operation === "upgrade") {
     const current = yield* Effect.promise(() => observeSecretStoreStatus(pathsOnHost, lease));
     if (current.upgradeRefusal !== undefined)
@@ -289,6 +290,11 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
         );
         return yield* fail(categories, statusCommand);
       }
+      swept =
+        cleaned.removedFilesDir ||
+        [cleaned.retiredExpiredFiles, cleaned.removedStaleTemps, cleaned.removedStaleLocks].some(
+          (files) => files.length > 0,
+        );
     }
   }
   return yield* runAdmittedSecretStoreTransition({
@@ -303,7 +309,7 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
       if (reason === "restore_journal") return explainHomeError(cause);
       if (cause.outcome)
         return userError(
-          `${operation === "recover" ? "Maintenance" : "Conversion"} stopped (${reason}). ${cause.detail}. Outcome ${cause.outcome}. Keep the server stopped and preserve this home and key. Correct the cause, then run \`${recoverCommand}\`. Check \`${statusCommand}\`.`,
+          `${operation === "recover" ? "Maintenance" : "Conversion"} stopped (${reason}). ${cause.detail} Outcome ${cause.outcome}. Keep the server stopped and preserve this home and key. Correct the cause, then run \`${recoverCommand}\`. Check \`${statusCommand}\`.`,
         );
       const stoppedReasons = ["unsupported_filesystem", "identity_mismatch", "unreadable_image"];
       if (storage && stoppedReasons.includes(reason)) return stoppedConversion(reason);
@@ -314,6 +320,9 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
           : statusCommand,
       );
     }),
+    Effect.mapError((error) =>
+      swept ? userError(`${error.message} Owned scratch sweep completed.`) : error,
+    ),
   );
 }, Effect.scoped);
 
