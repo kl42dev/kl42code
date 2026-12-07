@@ -1581,6 +1581,93 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
       }).pipe(Effect.provide(Executor.layerPlacementChanges)),
   );
 
+  it.effect.each([false, true])(
+    "serves a reconnect's first page when the old owner exits during checkout verification (retained: %s, R-99w)",
+    (transfer) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "skill-inventory-reconnect-" }),
+        );
+        const workspaceRoot = path.join(root, "checkout");
+        const skills = path.join(workspaceRoot, ".agents", "skills");
+        yield* writeSkillFile(skills, "first", "first");
+        yield* writeSkillFile(skills, "second", "second");
+        const projectId = ProjectId.make("reconnect-inventory-project");
+        const verificationEntered = yield* Deferred.make<void>();
+        const continueVerification = yield* Deferred.make<void>();
+        let pauseVerification = false;
+        let providerReads = 0;
+        const harness = makeSkillInventoryHarness({
+          root,
+          home: path.join(root, "home"),
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot })],
+          beforeReadingProviders: Effect.sync(() => {
+            providerReads += 1;
+          }),
+          fileSystemLayer: Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.make({
+              ...fs,
+              lstat: (candidate) =>
+                Effect.suspend(() => {
+                  const stat = fs.lstat(candidate);
+                  if (!pauseVerification || candidate !== workspaceRoot) return stat;
+                  pauseVerification = false;
+                  return Deferred.succeed(verificationEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(continueVerification)),
+                    Effect.andThen(stat),
+                  );
+                }),
+            }),
+          ),
+        });
+        yield* Effect.gen(function* () {
+          const inventory = yield* SkillInventory.SkillInventory;
+          const session = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const request = {
+            target: { kind: "project" as const, projectId },
+            includePlacements: true,
+            limit: 1,
+          };
+          const proveFirstRow = ({ snapshotId, rows }: SkillInventoryPage) =>
+            SkillInventory.readSkillMutationBinding(session, {
+              snapshotId,
+              copyId: rows[0]!.copyId,
+              aliasId: rows[0]!.aliases[0]!.aliasId,
+            });
+          const old = yield* inventory.listInventory(request, session);
+          const cursor = old.nextCursor ?? assert.fail("Missing inventory cursor");
+          const binding = yield* proveFirstRow(old);
+          yield* inventory.releaseSession(SESSION_A, transfer ? binding.privateBinding : undefined);
+          assert.strictEqual(binding.isCurrent(), transfer);
+          const readsBeforeReconnect = providerReads;
+
+          pauseVerification = true;
+          const reconnect = yield* Effect.forkScoped(inventory.listInventory(request, session));
+          yield* Deferred.await(verificationEntered);
+          binding.privateBinding.release();
+          assert.isFalse(binding.isCurrent());
+          yield* Deferred.succeed(continueVerification, undefined);
+
+          const fresh = decodePage(yield* Fiber.join(reconnect));
+          assert.isArray(fresh.placements);
+          assert.notEqual(fresh.snapshotId, old.snapshotId);
+          const freshBinding = yield* proveFirstRow(fresh);
+          assert.notEqual(freshBinding.generationId, binding.generationId);
+          assert.isTrue(freshBinding.isCurrent());
+          assert.strictEqual(providerReads, readsBeforeReconnect + 1);
+          assert.propertyVal(
+            yield* Effect.flip(inventory.listInventory({ ...request, cursor }, session)),
+            "reason",
+            "cursor-expired",
+          );
+        }).pipe(Effect.provide(harness));
+      }).pipe(Effect.provide(placementDatabase)),
+  );
+
   it.effect(
     "enforces scope gates and runs narrow orchestration:read with zero filesystem I/O and zero probes",
     () =>

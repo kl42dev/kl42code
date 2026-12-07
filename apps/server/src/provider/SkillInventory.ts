@@ -2788,7 +2788,13 @@ const make = Effect.gen(function* () {
               : verifyLiveCheckoutForSnapshot(resolvedTarget, cached.payload.verifiedCheckout),
           );
         }
-        return yield* respond(cached, now);
+        const page = yield* respond(cached, now).pipe(
+          Effect.catchIf(
+            (error) => error.reason === "cursor-expired",
+            () => Effect.void,
+          ),
+        );
+        if (page !== undefined) return page;
       }
     }
     const awaited = yield* awaitEnrichedJob(
