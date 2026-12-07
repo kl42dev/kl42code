@@ -7,6 +7,7 @@ import {
   type SkillOperationClass,
   type SkillOperationRequestId,
   type SkillOperationTargetIdentity,
+  type SkillPlacementSourceWitness,
 } from "@t3tools/contracts/skillOperations";
 import type { TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
 import * as Clock from "effect/Clock";
@@ -25,10 +26,17 @@ const TTL_NANOS = BigInt(SKILL_REVIEW_TTL_MS) * 1_000_000n;
 const MAX_RETAINED_INACTIVE = 256;
 // Hard map bound: SKILL_REVIEW_MAX_TOTAL (128 live) + MAX_RETAINED_INACTIVE (256 retained inactive) = 384 entries.
 
+export type SkillInventoryPrivateBinding = {
+  readonly snapshotId: SkillPlacementSourceWitness["snapshotId"];
+  readonly isCurrent: () => boolean;
+  readonly release: () => void;
+};
+
 export type SkillReviewGenerationBinding = {
   readonly generationId: string;
   readonly expiresAt: number;
   readonly isCurrent: () => boolean;
+  readonly privateBinding?: SkillInventoryPrivateBinding | undefined;
 };
 export type SkillOperationReviewEvidence = {
   readonly targetIdentity: SkillOperationTargetIdentity;
@@ -69,6 +77,8 @@ type Review = SkillOperationReview;
 type IssueOp = Effect.Effect<Review, SkillOperationReviewIssueError>;
 type PeekOp = Effect.Effect<Review, SkillOperationReviewError>;
 type ClaimOp = Effect.Effect<ClaimedSkillOperationReview, SkillOperationReviewError>;
+type ReleaseOp = Effect.Effect<SkillInventoryPrivateBinding | undefined>;
+type ReviewHold = () => void;
 const { Literals } = Schema;
 /** @public Consumed by S2-C when the operation handlers land. */
 export class SkillOperationReviewIssueError extends Schema.TaggedError<
@@ -105,8 +115,9 @@ export class SkillOperationReviews extends Context.Service<
   {
     readonly issue: (input: SkillOperationReviewIssueInput) => IssueOp;
     readonly peek: (reviewId: RevId, context: Ctx) => PeekOp;
-    readonly claim: (reviewId: RevId, requestId: ReqId, context: Ctx) => ClaimOp;
-    readonly release: (sessionId: AuthSessionId) => Effect.Effect<void>;
+    readonly claim: (reviewId: RevId, requestId: ReqId, context: Ctx, hold?: ReviewHold) => ClaimOp;
+    readonly hold: (review: Review) => ReviewHold | undefined;
+    readonly release: (sessionId: AuthSessionId) => ReleaseOp;
   }
 >()("t3/skills/SkillOperationReviews") {}
 
@@ -116,6 +127,8 @@ type StoredReview = {
   src: SkillReviewGenerationBinding | null;
   dead: "expired" | "generation-ended" | null;
   claimed: ClaimedSkillOperationReview | null;
+  hold?: ReviewHold | undefined;
+  detached?: true;
 };
 
 const normScopes = (s: ReadonlyArray<AuthEnvironmentScope>) =>
@@ -147,8 +160,10 @@ const failIssue = (reason: SkillOperationReviewIssueError["reason"]) =>
   new SkillOperationReviewIssueError({ reason });
 const failUse = (reason: SkillOperationReviewError["reason"]) =>
   Effect.fail(new SkillOperationReviewError({ reason }));
-const copyGen = ({ generationId, expiresAt, isCurrent }: SkillReviewGenerationBinding) =>
-  Object.freeze({ generationId, expiresAt, isCurrent });
+function copyGen(source: SkillReviewGenerationBinding) {
+  const { generationId, expiresAt, isCurrent, privateBinding } = source;
+  return Object.freeze({ generationId, expiresAt, isCurrent, privateBinding });
+}
 
 function sanitizeEvidence(action: string, ev: SkillOperationReviewEvidence) {
   const { targetIdentity, version, metadata } = ev;
@@ -191,17 +206,18 @@ function lifetimeStatus(e: StoredReview, mono: bigint, epochMs: number) {
 const make = Effect.gen(function* () {
   const clock = yield* Clock.Clock;
   const reviews = new Map<RevId, StoredReview>();
-  const transition = (id: RevId, ctx: Ctx, reqId?: ReqId) =>
+  const transition = (id: RevId, ctx: Ctx, reqId?: ReqId, hold?: ReviewHold) =>
     Effect.suspend(() => {
+      const canUse = (entry: StoredReview) => (hold ? entry.hold === hold : !entry.detached);
       const e = reviews.get(id);
-      if (!e) return failUse("unknown");
+      if (!e || !canUse(e)) return failUse("unknown");
       if (!matches(e.view, ctx)) return failUse("mismatch");
       if (e.claimed !== null && e.claimed.claimedByRequestId !== reqId) return failUse("consumed");
       const mono = clock.monotonicTimeNanosUnsafe();
       const dead = lifetimeStatus(e, mono, clock.currentTimeMillisUnsafe());
       if (dead !== null) return failUse(dead);
+      if (reviews.get(id) !== e || !canUse(e)) return failUse("unknown");
       if (reqId === undefined) return Effect.succeed(e.view);
-      if (reviews.get(id) !== e) return failUse("unknown");
       if (e.claimed !== null)
         return e.claimed.claimedByRequestId === reqId
           ? Effect.succeed(e.claimed)
@@ -231,8 +247,11 @@ const make = Effect.gen(function* () {
       }
       if (liveSession >= SKILL_REVIEW_MAX_PER_SESSION) return yield* failIssue("session-capacity");
       if (liveTotal >= SKILL_REVIEW_MAX_TOTAL) return yield* failIssue("total-capacity");
-      for (let i = 0; i < inactive.length - MAX_RETAINED_INACTIVE; i += 1)
-        reviews.delete(inactive[i]!);
+      let excess = inactive.length - MAX_RETAINED_INACTIVE;
+      for (const id of inactive) {
+        if (excess <= 0) break;
+        if (!reviews.get(id)?.hold && reviews.delete(id)) excess -= 1;
+      }
       let reviewId = newId();
       while (reviews.has(reviewId)) reviewId = newId();
       const { environmentId, sessionId, authority, operationClass, action } = input;
@@ -258,12 +277,33 @@ const make = Effect.gen(function* () {
     }),
     peek: Effect.fn("SkillOperationReviews.peek")((id, ctx) => transition(id, ctx)),
     claim: Effect.fn("SkillOperationReviews.claim")(
-      (id, reqId, ctx) => transition(id, ctx, reqId) as ClaimOp,
+      (id, reqId, ctx, hold) => transition(id, ctx, reqId, hold) as ClaimOp,
     ),
+    hold: (view) => {
+      const entry = reviews.get(view.reviewId);
+      if (entry?.view !== view || entry.hold || entry.claimed !== null) return undefined;
+      const binding = entry.src?.privateBinding;
+      const hold = () => {
+        if (entry.hold !== hold) return;
+        entry.hold = undefined;
+        if (entry.detached && reviews.get(view.reviewId) === entry) {
+          reviews.delete(view.reviewId);
+          binding?.release();
+        }
+      };
+      return (entry.hold = hold);
+    },
     release: Effect.fn("SkillOperationReviews.release")((sessionId) =>
       Effect.sync(() => {
-        for (const [id, entry] of reviews)
-          if (entry.view.sessionId === sessionId) reviews.delete(id);
+        let binding: SkillInventoryPrivateBinding | undefined;
+        for (const [id, entry] of reviews) {
+          if (entry.view.sessionId !== sessionId) continue;
+          if (entry.hold) {
+            entry.detached = true;
+            binding = entry.src?.privateBinding;
+          } else reviews.delete(id);
+        }
+        return binding;
       }),
     ),
   });

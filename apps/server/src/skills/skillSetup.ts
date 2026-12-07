@@ -39,6 +39,7 @@ export type SkillSetupApplyInput = {
   readonly reviewId: SkillOps.SkillOperationReviewId;
   readonly requestId: SkillOps.SkillOperationRequestId;
   readonly checkLive?: Effect.Effect<boolean, SqlError.SqlError>;
+  readonly proveLive?: Executor.SkillOperationExecuteRequest["proveLive"];
 };
 
 export type SkillSetupUndoApplyInput = SkillSetupApplyInput;
@@ -152,6 +153,8 @@ const make = Effect.gen(function* () {
       environmentId: input.environmentId,
       reviewId: input.reviewId,
       requestId: input.requestId,
+      proveLive: input.proveLive,
+      placementReplay: true,
       operationClass: "filesystem",
       direction: "forward",
       prepare: (review) =>
@@ -218,6 +221,8 @@ const make = Effect.gen(function* () {
       environmentId: input.environmentId,
       reviewId: input.reviewId,
       requestId: input.requestId,
+      proveLive: input.proveLive,
+      placementReplay: true,
       operationClass: "filesystem",
       direction: "undo",
       prepare: (review) =>

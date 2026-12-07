@@ -16,6 +16,7 @@ import {
 import {
   SkillOperationRefusalReason,
   SkillOperationRequestId,
+  SkillOperationReviewId,
   SkillOperationTargetIdentity,
   type SkillOperationId,
   type SkillOperationKind,
@@ -804,6 +805,340 @@ describe("SkillOperationExecutor", () => {
   );
 
   it.effect(
+    "decides a placement miss from the slot before peeking, then replays the compatible durable key (R-99k)",
+    () =>
+      Effect.gen(function* () {
+        const sealEntered = yield* Deferred.make<void>();
+        const resumeSeal = yield* makeGate();
+        let reservations = 0;
+        let steps = 0;
+        const harness = yield* makeHarness({
+          wrapJournal: (journal) => ({
+            ...journal,
+            reserve: (...args) =>
+              journal.reserve(...args).pipe(
+                Effect.tap((result) =>
+                  Effect.sync(() => {
+                    if (result.kind === "reserved") reservations += 1;
+                  }),
+                ),
+              ),
+          }),
+        });
+        const { executor, reviews, journal } = harness;
+        yield* executor.classifyOnStart();
+        const review = yield* issueReview(reviews, { action: "install-copy" });
+        const request = {
+          ...callerReadRequest(review.reviewId, SkillOperationRequestId.make("r99k-owner")),
+          placementReplay: true as const,
+          seal: () =>
+            Deferred.succeed(sealEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(resumeSeal)),
+              Effect.as(
+                makeSimplePlan({
+                  kind: "install-copy",
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () =>
+                        Effect.sync(() => {
+                          steps += 1;
+                          return { kind: "done" as const, receipt: absentReceipt };
+                        }),
+                    },
+                  ],
+                }),
+              ),
+            ),
+        };
+        const initiator = yield* Effect.forkScoped(executor.execute(request));
+        yield* Deferred.await(sealEntered);
+        assert.isUndefined(yield* journal.findByRequest(SESSION_1, request.requestId));
+        const secondKey = { ...request, requestId: SkillOperationRequestId.make("r99k-other-key") };
+        assert.strictEqual((yield* Effect.flip(executor.execute(secondKey))).reason, "busy");
+        const unknown = SkillOperationReviewId.make("0".repeat(32));
+        for (const direction of ["forward", "inverse"] as const) {
+          const candidate = { ...secondKey, direction };
+          for (const reviewId of [review.reviewId, unknown]) {
+            assert.strictEqual(
+              (yield* Effect.flip(executor.probeApply({ ...candidate, reviewId }))).reason,
+              "busy",
+            );
+          }
+          assert.strictEqual(
+            (yield* Effect.flip(executor.probeApply({ ...candidate, operationClass: "library" })))
+              .reason,
+            "review-invalid",
+          );
+        }
+        const joiner = yield* Effect.forkScoped(
+          executor.probeApply({ ...request, direction: "forward" }),
+          {
+            startImmediately: true,
+          },
+        );
+        assert.isUndefined(joiner.pollUnsafe());
+        yield* Deferred.succeed(resumeSeal, undefined);
+        const accepted = yield* Fiber.join(initiator);
+        const joined = yield* Fiber.join(joiner);
+        assert.deepStrictEqual(joined, { receipt: "existing", operation: accepted.operation });
+        yield* reviews.release(SESSION_1);
+        assert.deepStrictEqual(yield* executor.probeApply({ ...request, direction: "forward" }), {
+          receipt: "existing",
+          operation: accepted.operation,
+        });
+        assert.strictEqual(
+          (yield* Effect.flip(executor.probeApply({ ...request, direction: "inverse" }))).reason,
+          "request-conflict",
+        );
+        assert.strictEqual(
+          (yield* Effect.flip(executor.probeApply({ ...secondKey, direction: "forward" }))).reason,
+          "review-invalid",
+        );
+        assert.strictEqual(reservations, 1);
+        assert.strictEqual(steps, 1);
+
+        const unsupported = yield* issueReview(reviews, { action: "install-link" });
+        const otherAction = {
+          ...callerReadRequest(unsupported.reviewId, secondKey.requestId),
+          seal: () => Effect.succeed(makeSimplePlan({ kind: "install-link" })),
+        };
+        assert.strictEqual((yield* executor.execute(otherAction)).operation.status, "applied");
+        assert.strictEqual(
+          (yield* Effect.flip(executor.probeApply({ ...otherAction, direction: "forward" })))
+            .reason,
+          "request-conflict",
+        );
+
+        const otherDestination = yield* makeHarness();
+        yield* otherDestination.executor.classifyOnStart();
+        assert.strictEqual(
+          (yield* Effect.flip(
+            otherDestination.executor.probeApply({
+              ...request,
+              environmentId: EnvironmentId.make("r99k-other-destination"),
+              direction: "forward",
+            }),
+          )).reason,
+          "review-invalid",
+        );
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect.each(["forward", "inverse"] as const)(
+    "answers busy for a %s Apply miss sampled under maintenance despite a replacement owner (R-99v)",
+    (direction) =>
+      Effect.gen(function* () {
+        const missRead = yield* Deferred.make<void>();
+        const deliverMiss = yield* makeGate();
+        const maintenanceEntered = yield* Deferred.make<void>();
+        const finishMaintenance = yield* makeGate();
+        const sealEntered = yield* Deferred.make<void>();
+        const finishSeal = yield* makeGate();
+        let firstLookup = true;
+        const { executor, reviews, journal } = yield* makeHarness({
+          wrapJournal: (journal) => ({
+            ...journal,
+            findByRequest: (...args) => {
+              const read = journal.findByRequest(...args);
+              if (!firstLookup) return read;
+              firstLookup = false;
+              return read.pipe(
+                Effect.tap((row) => {
+                  assert.isUndefined(row);
+                  return Deferred.succeed(missRead, undefined).pipe(
+                    Effect.andThen(Deferred.await(deliverMiss)),
+                  );
+                }),
+              );
+            },
+          }),
+        });
+        yield* executor.classifyOnStart();
+        const review = yield* issueReview(reviews, {
+          action: direction === "forward" ? "setup" : "undo-setup",
+        });
+        const input = callerReadRequest(review.reviewId, `r99v-${direction}`);
+        const maintenance = yield* Effect.forkScoped(
+          executor.withMaintenancePermit(
+            Deferred.succeed(maintenanceEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(finishMaintenance)),
+            ),
+          ),
+        );
+        yield* Deferred.await(maintenanceEntered);
+        const probe = yield* Effect.forkScoped(
+          Effect.flip(executor.probeApply({ ...input, direction })),
+        );
+        yield* Deferred.await(missRead);
+        yield* Deferred.succeed(finishMaintenance, undefined);
+        yield* Fiber.join(maintenance);
+        const owner = yield* Effect.forkScoped(
+          Effect.flip(
+            executor.execute({
+              ...input,
+              direction: direction === "forward" ? "forward" : "undo",
+              placementReplay: true,
+              seal: () =>
+                Deferred.succeed(sealEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(finishSeal)),
+                  Effect.andThen(
+                    Effect.fail(new Executor.SkillOperationExecutorError({ reason: "changed" })),
+                  ),
+                ),
+            }),
+          ),
+        );
+        yield* Deferred.await(sealEntered);
+        yield* Deferred.succeed(deliverMiss, undefined);
+        probe.currentDispatcher.flush();
+        const completedBeforeOwner = probe.pollUnsafe() !== undefined;
+        yield* Deferred.succeed(finishSeal, undefined);
+        assert.strictEqual((yield* Fiber.join(owner)).reason, "changed");
+        assert.isUndefined(yield* journal.findByRequest(SESSION_1, input.requestId));
+        assert.strictEqual((yield* Fiber.join(probe)).reason, "busy");
+        assert.isTrue(completedBeforeOwner);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "keeps only the published owner's review across last close and drops it on every admission exit (R-99j)",
+    () =>
+      Effect.gen(function* () {
+        for (const cut of ["accepted", "existing", "lookup", "seal", "expired", "stop"] as const) {
+          const ownerEntered = yield* Deferred.make<void>();
+          const resumeLookup = yield* makeGate();
+          const requestId = SkillOperationRequestId.make(`r99j-${cut}`);
+          let reads = 0;
+          let sealed = 0;
+          let held: ReturnType<Reviews.SkillOperationReviews["Service"]["hold"]>;
+          const { executor, reviews, journal } = yield* makeHarness({
+            wrapReviews: (reviews) => ({
+              ...reviews,
+              hold: (view) => (held = reviews.hold(view)),
+            }),
+            wrapJournal: (journal) => ({
+              ...journal,
+              findByRequest: (sessionId, key) => {
+                const read = journal.findByRequest(sessionId, key);
+                if (key !== requestId || ++reads !== 2) return read;
+                return Deferred.succeed(ownerEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(resumeLookup)),
+                  Effect.andThen(cut === "lookup" ? Effect.fail(sqlFailure()) : read),
+                );
+              },
+            }),
+          });
+          yield* executor.classifyOnStart();
+          const review = yield* issueReview(reviews, { action: "setup" });
+          const unused = yield* issueReview(reviews, { action: "setup" });
+          const request = {
+            ...callerReadRequest(review.reviewId, requestId),
+            placementReplay: true as const,
+            seal: () =>
+              Effect.suspend(() => {
+                sealed += 1;
+                return cut === "seal"
+                  ? Effect.fail(new Executor.SkillOperationExecutorError({ reason: "changed" }))
+                  : Effect.succeed(makeSimplePlan());
+              }),
+          };
+          const requester = yield* Effect.forkScoped(Effect.exit(executor.execute(request)));
+          yield* Deferred.await(ownerEntered);
+          assert.isNull(
+            (yield* reviews.peek(review.reviewId, callerReadReviewContext)).claimedByRequestId,
+          );
+          yield* reviews.release(SESSION_1);
+          for (const id of [review.reviewId, unused.reviewId]) {
+            assert.strictEqual(
+              (yield* Effect.flip(reviews.peek(id, callerReadReviewContext))).reason,
+              "unknown",
+            );
+          }
+          const joiner = yield* Effect.forkScoped(Effect.exit(executor.execute(request)), {
+            startImmediately: true,
+          });
+          assert.isUndefined(joiner.pollUnsafe());
+          if (cut === "accepted") yield* Fiber.interrupt(requester);
+          if (cut === "existing") {
+            const reviewIdDigest = `sha256:${NodeCrypto.createHash("sha256")
+              .update(`t3-skill-review-id:v1\0${review.reviewId}`)
+              .digest("hex")}`;
+            const existing = yield* journal.reserve(
+              {
+                issuerSessionId: SESSION_1,
+                requestId,
+                targetIdentity: TARGET_1,
+                kind: "setup",
+                preconditionDigest: DIGEST_1,
+                plan: {
+                  executorVersion: 1,
+                  reviewIdDigest,
+                  direction: "forward",
+                  operationClass: "filesystem",
+                  action: "setup",
+                  plan: { test: true },
+                },
+                steps: [{ preimage: "pre-0", postimage: "post-0", undo: null }],
+              },
+              { projectId: null, claims: [defaultClaim(null)], checkLive: Effect.succeed(true) },
+            );
+            assert.strictEqual(existing.kind, "reserved");
+            yield* journal.finish(existing.operation.opId, "conflict");
+          }
+          if (cut === "expired")
+            yield* TestClock.adjust(Duration.millis(Reviews.SKILL_REVIEW_TTL_MS));
+          if (cut === "stop") yield* executor.stop();
+          else yield* Deferred.succeed(resumeLookup, undefined);
+          const exit = yield* Fiber.join(joiner);
+          if (cut === "accepted" || cut === "existing") {
+            assert.isTrue(Exit.isSuccess(exit));
+            if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
+            assert.strictEqual(exit.value.receipt, "existing");
+            assert.strictEqual(
+              exit.value.operation.status,
+              cut === "accepted" ? "applied" : "conflict",
+            );
+            assert.strictEqual(
+              (yield* journal.findByRequest(SESSION_1, requestId))?.opId,
+              exit.value.operation.opId,
+            );
+          } else {
+            assert.strictEqual(
+              failReason(exit),
+              {
+                lookup: "storage-error",
+                seal: "changed",
+                expired: "review-expired",
+                stop: "placement-unavailable",
+              }[cut],
+            );
+            assert.isUndefined(yield* journal.findByRequest(SESSION_1, requestId));
+          }
+          assert.strictEqual(sealed, cut === "accepted" || cut === "seal" ? 1 : 0);
+          assert.isDefined(held);
+          assert.strictEqual(
+            (yield* Effect.flip(
+              reviews.claim(review.reviewId, requestId, callerReadReviewContext, held),
+            )).reason,
+            "unknown",
+          );
+          if (cut !== "stop") {
+            const retry = yield* Effect.flip(
+              executor.execute({
+                ...request,
+                requestId: SkillOperationRequestId.make(`r99j-new-${cut}`),
+              }),
+            );
+            assert.strictEqual(retry.reason, "review-invalid");
+          }
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
     "rechecks review deadline, S1 generation currentness, and checkLive before durable admission",
     () =>
       Effect.gen(function* () {
@@ -1548,7 +1883,9 @@ describe("SkillOperationExecutor", () => {
       Effect.gen(function* () {
         // 1. Stop during step 0 of a 2-step action -> admission closes immediately, step 0 finishes + commits partial, step 1 NEVER starts!
         const h1 = yield* makeHarness();
+        assert.isFalse(h1.executor.isAdmissionOpen());
         yield* h1.executor.classifyOnStart();
+        assert.isTrue(h1.executor.isAdmissionOpen());
 
         const step0Entered = Deferred.makeUnsafe<void>();
         const releaseStep0 = yield* makeGate();
@@ -1610,6 +1947,7 @@ describe("SkillOperationExecutor", () => {
         // Start stop() while step 0 is blocked.
         const fStop = yield* Effect.forkScoped(h1.executor.stop(), { startImmediately: true });
         assert.isUndefined(fStop.pollUnsafe());
+        assert.isFalse(h1.executor.isAdmissionOpen());
 
         // Admission is already closed -> new request fails placement-unavailable without spending revAfterStop.
         assert.strictEqual(

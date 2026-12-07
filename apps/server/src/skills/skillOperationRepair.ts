@@ -581,6 +581,7 @@ export interface CopyRepairApplyInput {
   readonly reviewId: SkillOps.SkillOperationReviewId;
   readonly requestId: SkillOps.SkillOperationRequestId;
   readonly checkLive?: Effect.Effect<boolean, SqlError.SqlError>;
+  readonly proveLive?: Executor.SkillOperationExecuteRequest["proveLive"];
 }
 
 function toRepairExecutorError(
@@ -728,8 +729,7 @@ const composeCheckoutUnregisteredLiveCheck = Effect.fn(
   witness: SkillCheckoutWitness,
   observedRepointedWorktreePath: string | null,
   callerCheckLive: Effect.Effect<boolean, SqlError.SqlError> | undefined,
-  onRegistrationReturned: () => void,
-): Effect.fn.Return<boolean, SqlError.SqlError> {
+): Effect.fn.Return<boolean | SkillOperationExecutorError, SqlError.SqlError> {
   if (callerCheckLive !== undefined) {
     const callerLive = yield* callerCheckLive;
     if (!callerLive) {
@@ -741,11 +741,10 @@ const composeCheckoutUnregisteredLiveCheck = Effect.fn(
     witness,
     observedRepointedWorktreePath,
   );
-  if (!stillUnregistered) {
-    onRegistrationReturned();
-    return false;
-  }
-  return true;
+  return (
+    stillUnregistered ||
+    toRepairExecutorError("changed", undefined, COPY_REPAIR_REFUSAL_GUIDANCE.changed)
+  );
 });
 
 function serializeObservedLeafSummary(
@@ -2829,16 +2828,16 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
   deps: CopyRepairDependencies,
   input: CopyRepairApplyInput,
 ): Effect.fn.Return<Executor.SkillOperationExecuteResult, SkillOperationExecutorError> {
-  let unregisteredRegistrationReturned = false;
-  const executed = deps.executor.execute({
+  return yield* deps.executor.execute({
     session: input.session,
     environmentId: input.environmentId,
     reviewId: input.reviewId,
     requestId: input.requestId,
     operationClass: "filesystem",
     direction: "repair",
+    proveLive: input.proveLive,
+    placementReplay: true,
     seal: Effect.fn("skillOperationRepair.applyCopyRepair.seal")(function* (claimedReview) {
-      unregisteredRegistrationReturned = false;
       if (claimedReview.action !== "repair-copy") {
         return yield* toRepairExecutorError("review-invalid");
       }
@@ -3185,9 +3184,6 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
                 meta.witness,
                 observedRepointedWorktreePath,
                 input.checkLive,
-                () => {
-                  unregisteredRegistrationReturned = true;
-                },
               )
             : meta.finishDisposition === "checkout-gone"
               ? composeCheckoutGoneLiveCheck(
@@ -3916,11 +3912,4 @@ export const applyCopyRepair = Effect.fn("skillOperationRepair.applyCopyRepair")
       } satisfies Executor.SkillOperationSealedPlan;
     }),
   });
-  return yield* executed.pipe(
-    Effect.mapError((error) =>
-      unregisteredRegistrationReturned && error.reason === "stale-grant"
-        ? toRepairExecutorError("changed", error.cause, COPY_REPAIR_REFUSAL_GUIDANCE.changed)
-        : error,
-    ),
-  );
 });

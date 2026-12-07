@@ -389,6 +389,61 @@ it.effect(
     ),
 );
 
+it.effect("detaches only the exact held review and keeps it through inactive pruning (R-99j)", () =>
+  withReviews(
+    Effect.gen(function* () {
+      const store = yield* Reviews.SkillOperationReviews;
+      const now = yield* Clock.currentTimeMillis;
+      const review = yield* store.issue(
+        baseIssue({
+          sourceGeneration: {
+            generationId: "exact-generation",
+            expiresAt: now + 60_000,
+            isCurrent: () => true,
+          },
+        }),
+      );
+      const unused = yield* store.issue(baseIssue());
+      assert.isUndefined(store.hold({ ...review }));
+      const releaseHold = store.hold(review);
+      assert.isDefined(releaseHold);
+      if (releaseHold === undefined) throw new Error("Missing exact review hold");
+      assert.strictEqual(yield* store.peek(review.reviewId, baseContext()), review);
+      yield* store.release(SESSION_A);
+      for (const id of [review.reviewId, unused.reviewId]) {
+        assert.strictEqual((yield* Effect.flip(store.peek(id, baseContext()))).reason, "unknown");
+      }
+      const claimed = yield* store.claim(review.reviewId, REQ_1, baseContext(), releaseHold);
+      for (let i = 0; i <= 256; i += 1) {
+        const fresh = yield* store.issue(baseIssue());
+        yield* store.claim(fresh.reviewId, REQ_2, baseContext());
+      }
+      const reconnect = yield* store.issue(baseIssue());
+      for (let i = 1; i < Reviews.SKILL_REVIEW_MAX_PER_SESSION; i += 1) {
+        yield* store.issue(baseIssue());
+      }
+      assert.strictEqual((yield* Effect.flip(store.issue(baseIssue()))).reason, "session-capacity");
+      assert.strictEqual(
+        yield* store.claim(review.reviewId, REQ_1, baseContext(), releaseHold),
+        claimed,
+      );
+      assert.strictEqual(
+        (yield* Effect.flip(store.claim(review.reviewId, REQ_2, baseContext(), releaseHold)))
+          .reason,
+        "consumed",
+      );
+      releaseHold();
+      releaseHold();
+      assert.strictEqual(
+        (yield* Effect.flip(store.claim(review.reviewId, REQ_1, baseContext(), releaseHold)))
+          .reason,
+        "unknown",
+      );
+      assert.strictEqual(yield* store.peek(reconnect.reviewId, baseContext()), reconnect);
+    }),
+  ),
+);
+
 it.effect(
   "supports R-29 peek before busy refusal, atomic single-use claim bound to request id, and permanent session release",
   () =>

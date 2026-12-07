@@ -61,6 +61,7 @@ export {
 };
 
 type JournalReserveMethod = Journal.SkillOperationJournal["Service"]["reserve"];
+type LiveGuard = Effect.Effect<boolean, SqlError.SqlError>;
 
 export const layerPlacementChanges = Layer.sync(SkillPlacementChanges, () => {
   const listeners = new Set<(change: SkillPlacementChange) => void>();
@@ -114,7 +115,7 @@ export type SkillOperationSealedPlan = {
   readonly repairFinishDisposition?: Journal.SkillRepairFinishDisposition;
   readonly plan: Schema.Json;
   readonly steps: readonly SkillOperationStep[];
-  readonly checkLive?: Effect.Effect<boolean, SqlError.SqlError>;
+  readonly checkLive?: Effect.Effect<boolean | SkillOperationExecutorError, SqlError.SqlError>;
   readonly observer?: SkillOperationObserver;
   /** Runs inside the final settlement durable transaction after markStepDone and before finish("applied"). */
   readonly commitApplied?: (
@@ -130,6 +131,8 @@ export type SkillOperationExecuteRequest = {
   readonly requestId: SkillOps.SkillOperationRequestId;
   readonly operationClass: SkillOps.SkillOperationClass;
   readonly direction: SkillOperationDirection;
+  readonly proveLive?: Effect.Effect<LiveGuard, SkillOperationExecutorError> | undefined;
+  readonly placementReplay?: true;
   readonly prepare?: (
     review: Reviews.SkillOperationReview,
   ) => Effect.Effect<void, SkillOperationExecutorError>;
@@ -150,12 +153,19 @@ export type SkillMaintenancePermitResult<A> =
 
 type ReplayIdentity = {
   readonly reviewIdDigest: string;
-  readonly direction: SkillOperationDirection;
+  readonly direction: SkillOperationDirection | "inverse";
   readonly operationClass: SkillOps.SkillOperationClass;
 };
 
-type ExecutionRequestContext = {
-  readonly request: SkillOperationExecuteRequest;
+type ReplayRequest<Direction extends ReplayIdentity["direction"] = ReplayIdentity["direction"]> =
+  Pick<
+    SkillOperationExecuteRequest,
+    "session" | "environmentId" | "requestId" | "reviewId" | "operationClass" | "placementReplay"
+  > & { readonly direction: Direction };
+type ReplayContext = ExecutionRequestContext<ReplayRequest>;
+type ExecutionRequestContext<Request extends ReplayRequest = SkillOperationExecuteRequest> = {
+  readonly request: Request;
+  readonly reviewHold?: ReturnType<Reviews.SkillOperationReviews["Service"]["hold"]>;
   readonly requestKey: string;
   readonly identity: ReplayIdentity;
   readonly reviewContext: {
@@ -178,6 +188,7 @@ type OwnerSettlement =
 type ActiveOperationOwner = {
   readonly requestKey: string;
   readonly identity: ReplayIdentity;
+  readonly action: string;
   phase: "preparing" | "reserving" | "executing" | "done";
   fiber: Fiber.Fiber<OwnerSettlement, SkillOperationExecutorError> | null;
   readonly settled: Deferred.Deferred<OwnerSettlement, SkillOperationExecutorError>;
@@ -237,23 +248,59 @@ function toReviewRefusal(error: Reviews.SkillOperationReviewError): SkillOperati
   return executorError(REVIEW_ERROR_REASON[error.reason], error);
 }
 
+const placementKinds = new Map<string, SkillOps.SkillOperationKind>([
+  ["setup", "setup"],
+  ["install-copy", "install-copy"],
+  ["update-copy", "update"],
+  ["remove-copy", "remove-copy"],
+  ["undo-setup", "setup"],
+  ["undo-install-copy", "remove-copy"],
+  ["undo-update-copy", "update"],
+  ["undo-remove-copy", "install-copy"],
+]);
+function matchesPlacement(
+  direction: ReplayIdentity["direction"],
+  action: string,
+  kind?: SkillOps.SkillOperationKind,
+) {
+  if (action === "repair-copy")
+    return (
+      (direction === "repair" || direction === "inverse") &&
+      (kind === undefined || kind === "install-copy" || kind === "update" || kind === "remove-copy")
+    );
+  const expected = placementKinds.get(action);
+  return (
+    expected !== undefined &&
+    (action.startsWith("undo-")
+      ? direction === "undo" || direction === "inverse"
+      : direction === "forward") &&
+    (kind === undefined || kind === expected)
+  );
+}
+
 function isSameReplayIdentity(left: ReplayIdentity, right: ReplayIdentity): boolean {
   return (
     left.reviewIdDigest === right.reviewIdDigest &&
-    left.direction === right.direction &&
+    (right.direction === "inverse"
+      ? left.direction !== "forward"
+      : left.direction === right.direction) &&
     left.operationClass === right.operationClass
   );
 }
 
 function matchesReplayIdentity(
   operation: SkillJournalOperation,
-  identity: ReplayIdentity,
+  { identity, request }: ReplayContext,
 ): boolean {
   const envelope = decodeOperationEnvelope(operation.planJson);
   return (
     Option.isSome(envelope) &&
     isSameReplayIdentity(envelope.value, identity) &&
-    SkillOps.skillOperationClass(operation.kind) === identity.operationClass
+    SkillOps.skillOperationClass(operation.kind) === identity.operationClass &&
+    (!request.placementReplay ||
+      (operation.issuerSessionId === request.session.sessionId &&
+        operation.requestId === request.requestId &&
+        matchesPlacement(envelope.value.direction, envelope.value.action, operation.kind)))
   );
 }
 
@@ -263,15 +310,17 @@ function asExistingResult(operation: SkillJournalOperation): SkillOperationExecu
 
 function replayExistingOperation(
   operation: SkillJournalOperation,
-  identity: ReplayIdentity,
+  context: ReplayContext,
 ): Effect.Effect<SkillOperationExecuteResult, SkillOperationExecutorError> {
-  if (matchesReplayIdentity(operation, identity)) {
+  if (matchesReplayIdentity(operation, context)) {
     return Effect.succeed(asExistingResult(operation));
   }
   return Effect.fail(executorError("request-conflict"));
 }
 
-function createExecutionContext(request: SkillOperationExecuteRequest): ExecutionRequestContext {
+function createExecutionContext<Request extends ReplayRequest>(
+  request: Request,
+): ExecutionRequestContext<Request> {
   const { sessionId, authority, scopes } = request.session;
   const { environmentId, operationClass, direction, requestId, reviewId } = request;
   const reviewIdDigestHex = NodeCrypto.createHash("sha256")
@@ -316,7 +365,7 @@ function matchesReservedOperation(
     operation.preconditionDigest === sealedPlan.preconditionDigest &&
     operation.undoOfOpId === expectedUndoOfOpId &&
     operation.repairsOpId === expectedRepairsOpId &&
-    matchesReplayIdentity(operation, context.identity)
+    matchesReplayIdentity(operation, context)
   );
 }
 
@@ -396,7 +445,7 @@ function diagnoseForwardExit(exit: ForwardExit): ForwardDiagnosis {
 }
 
 function isPlanValidForReview(
-  direction: SkillOperationDirection,
+  { direction, placementReplay }: SkillOperationExecuteRequest,
   claimedReview: Reviews.ClaimedSkillOperationReview,
   sealedPlan: SkillOperationSealedPlan,
 ): boolean {
@@ -414,7 +463,8 @@ function isPlanValidForReview(
     sealedPlan.targetIdentity === claimedReview.evidence.targetIdentity &&
     sealedPlan.steps.length > 0 &&
     matchesDirection &&
-    matchesRepairDisposition
+    matchesRepairDisposition &&
+    (!placementReplay || matchesPlacement(direction, claimedReview.action, sealedPlan.kind))
   );
 }
 
@@ -443,7 +493,7 @@ const make = Effect.gen(function* () {
       isOpen() ? Effect.void : Effect.fail(executorError("placement-unavailable")),
     );
 
-  const matchActiveOwner = (context: ExecutionRequestContext): ActiveOwnerMatch => {
+  const matchActiveOwner = (context: ReplayContext): ActiveOwnerMatch => {
     if (activeMaintenance !== null) {
       return { kind: "occupied" };
     }
@@ -453,7 +503,8 @@ const make = Effect.gen(function* () {
     }
     if (
       owner.requestKey === context.requestKey &&
-      isSameReplayIdentity(owner.identity, context.identity)
+      isSameReplayIdentity(owner.identity, context.identity) &&
+      (!context.request.placementReplay || matchesPlacement(owner.identity.direction, owner.action))
     ) {
       return { kind: "exact", owner };
     }
@@ -467,25 +518,29 @@ const make = Effect.gen(function* () {
       () => executorError("placement-unavailable"),
     );
 
-  const lookupReceipt = (request: SkillOperationExecuteRequest) =>
+  const lookupReceipt = (request: ReplayRequest) =>
     Effect.suspend(() => journal.findByRequest(request.session.sessionId, request.requestId));
 
   const findOperationByRequest = (
-    request: SkillOperationExecuteRequest,
+    request: ReplayRequest,
   ): Effect.Effect<SkillJournalOperation | undefined, SkillOperationExecutorError> =>
     Effect.mapError(lookupReceipt(request), (error) => toJournalRefusal(error));
 
   // One bound, full-exit receipt lookup for post-reserve settlement, reserve COMMIT-cut recovery,
   // and R-59 pending-receipt refresh (R-77 / R-79).
   const readBoundReceipt = Effect.fnUntraced(function* (
-    request: SkillOperationExecuteRequest,
+    context: ReplayContext,
     opId: SkillOps.SkillOperationId,
   ): Effect.fn.Return<SkillJournalOperation, SkillOperationExecutorError> {
-    const exit = yield* Effect.exit(lookupReceipt(request));
+    const exit = yield* Effect.exit(lookupReceipt(context.request));
     if (Exit.isFailure(exit)) {
       return yield* executorError("storage-error", exitFailureCause(exit.cause), opId);
     }
-    if (exit.value === undefined || exit.value.opId !== opId) {
+    if (
+      exit.value === undefined ||
+      exit.value.opId !== opId ||
+      (context.request.placementReplay && !matchesReplayIdentity(exit.value, context))
+    ) {
       return yield* executorError("storage-error", undefined, opId);
     }
     return exit.value;
@@ -528,11 +583,9 @@ const make = Effect.gen(function* () {
     return exit;
   });
 
-  const claimReview = (
-    context: ExecutionRequestContext,
-  ): Effect.Effect<Reviews.ClaimedSkillOperationReview, SkillOperationExecutorError> =>
+  const claimReview = ({ request, reviewContext, reviewHold }: ExecutionRequestContext) =>
     Effect.mapError(
-      reviews.claim(context.request.reviewId, context.request.requestId, context.reviewContext),
+      reviews.claim(request.reviewId, request.requestId, reviewContext, reviewHold),
       toReviewRefusal,
     );
 
@@ -551,13 +604,16 @@ const make = Effect.gen(function* () {
   const createLiveAdmissionGuard = (
     context: ExecutionRequestContext,
     sealedPlan: SkillOperationSealedPlan,
+    checkGrant: LiveGuard | undefined,
   ) => {
     let refusal: SkillOperationExecutorError | null = null;
     const checkLive: Effect.Effect<boolean, SqlError.SqlError> = Effect.gen(function* () {
       refusal = null;
-      if (sealedPlan.checkLive) {
-        if (!(yield* sealedPlan.checkLive)) {
-          refusal = executorError("stale-grant");
+      for (const check of [checkGrant, sealedPlan.checkLive]) {
+        if (check === undefined) continue;
+        const live = yield* check;
+        if (live !== true) {
+          refusal = live === false ? executorError("stale-grant") : live;
           return false;
         }
       }
@@ -672,7 +728,7 @@ const make = Effect.gen(function* () {
       yield* warnExit(forwardExit, opId, "Settlement SQL failed", true);
       const diagnosis = diagnoseForwardExit(forwardExit);
       // 1. Read the receipt by request key, bound to the reserved opId.
-      const persisted = yield* readBoundReceipt(context.request, opId);
+      const persisted = yield* readBoundReceipt(context, opId);
       // 2. A terminal row is the answer.
       if (persisted.status !== "pending") {
         return { receipt: "reserved", operation: persisted };
@@ -701,7 +757,7 @@ const make = Effect.gen(function* () {
         observedStatus === "conflict" ? undefined : notify,
       );
       // 4. Read the receipt again, bound, whether or not the finish reported success.
-      const settled = yield* readBoundReceipt(context.request, opId);
+      const settled = yield* readBoundReceipt(context, opId);
       if (settled.status !== "pending") {
         return { receipt: "reserved", operation: settled };
       }
@@ -745,7 +801,7 @@ const make = Effect.gen(function* () {
       "COMMIT-cut settlement failed",
       false,
     );
-    const rereadExit = yield* Effect.exit(readBoundReceipt(context.request, found.opId));
+    const rereadExit = yield* Effect.exit(readBoundReceipt(context, found.opId));
     return Exit.isSuccess(rereadExit) ? rereadExit.value : found;
   });
 
@@ -770,7 +826,7 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const resolveExisting = Effect.fnUntraced(function* (context: ExecutionRequestContext) {
+  const resolveExisting = Effect.fnUntraced(function* (context: ReplayContext) {
     const activeMatch = matchActiveOwner(context);
     if (activeMatch.kind === "exact") {
       return yield* awaitOwner(activeMatch.owner, false);
@@ -778,9 +834,15 @@ const make = Effect.gen(function* () {
 
     const existing = yield* findOperationByRequest(context.request);
     if (existing === undefined) {
+      if (context.request.placementReplay && context.identity.operationClass === "filesystem") {
+        if (activeMatch.kind === "occupied") return yield* executorError("busy");
+        const now = matchActiveOwner(context);
+        if (now.kind === "exact") return yield* awaitOwner(now.owner, false);
+        if (now.kind === "occupied") return yield* executorError("busy");
+      }
       return null;
     }
-    if (!matchesReplayIdentity(existing, context.identity)) {
+    if (!matchesReplayIdentity(existing, context)) {
       return yield* executorError("request-conflict");
     }
     if (existing.status === "pending") {
@@ -789,7 +851,7 @@ const make = Effect.gen(function* () {
         return yield* awaitOwner(liveMatch.owner, false);
       }
       // A receipt this call has read is its answer; only a fresher row of the same operation replaces it (R-59).
-      const refreshedExit = yield* Effect.exit(readBoundReceipt(context.request, existing.opId));
+      const refreshedExit = yield* Effect.exit(readBoundReceipt(context, existing.opId));
       if (Exit.isSuccess(refreshedExit)) {
         return asExistingResult(refreshedExit.value);
       }
@@ -810,24 +872,29 @@ const make = Effect.gen(function* () {
           restore(findOperationByRequest(context.request)),
         );
         if (persisted !== undefined) {
-          const replay = yield* replayExistingOperation(persisted, context.identity);
+          const replay = yield* replayExistingOperation(persisted, context);
           return { kind: "result", value: replay } satisfies OwnerSettlement;
         }
         if (stopping) {
           return yield* executorError("placement-unavailable");
         }
         yield* Effect.mapError(
-          reviews.peek(context.request.reviewId, context.reviewContext),
+          context.reviewHold
+            ? Effect.void
+            : reviews.peek(context.request.reviewId, context.reviewContext),
           toReviewRefusal,
         );
         const claimedReview = yield* claimReview(context);
 
         const reserveScope = yield* Scope.make();
         const reservedPhase = yield* Effect.gen(function* () {
+          const proveLive = context.request.proveLive;
+          const checkGrant = proveLive && (yield* failUnavailableWhenStopping(restore(proveLive)));
+          if (stopping) return yield* executorError("placement-unavailable");
           const sealedPlan = yield* failUnavailableWhenStopping(
             restore(Scope.provide(context.request.seal(claimedReview), reserveScope)),
           );
-          if (!isPlanValidForReview(context.request.direction, claimedReview, sealedPlan)) {
+          if (!isPlanValidForReview(context.request, claimedReview, sealedPlan)) {
             return yield* executorError("invalid-plan");
           }
           if (stopping) {
@@ -835,7 +902,7 @@ const make = Effect.gen(function* () {
           }
           yield* claimReview(context);
 
-          const liveAdmissionGuard = createLiveAdmissionGuard(context, sealedPlan);
+          const liveAdmissionGuard = createLiveAdmissionGuard(context, sealedPlan, checkGrant);
           const { targetIdentity, kind, preconditionDigest, projectId, claims, related, plan } =
             sealedPlan;
           const reservationInput = {
@@ -867,6 +934,7 @@ const make = Effect.gen(function* () {
           const reserveExit = yield* Effect.exit(
             restore(journal.reserve(reservationInput, admission)),
           );
+          context.reviewHold?.();
           if (Exit.isFailure(reserveExit)) {
             const recoveredOperation = yield* settleCommitCut(context, sealedPlan);
             const errorOption = Cause.findErrorOption(reserveExit.cause);
@@ -896,10 +964,7 @@ const make = Effect.gen(function* () {
 
           const reserveResult = reserveExit.value;
           if (reserveResult.kind === "existing") {
-            const replay = yield* replayExistingOperation(
-              reserveResult.operation,
-              context.identity,
-            );
+            const replay = yield* replayExistingOperation(reserveResult.operation, context);
             return {
               kind: "settled" as const,
               settlement: { kind: "result", value: replay } satisfies OwnerSettlement,
@@ -940,6 +1005,7 @@ const make = Effect.gen(function* () {
   // registration complete in one JS turn; callers only await settlement after it (R-48).
   const admitSynchronously = (
     context: ExecutionRequestContext,
+    review: Reviews.SkillOperationReview,
   ): Effect.Effect<AdmissionDecision, SkillOperationExecutorError> =>
     Effect.withFiber((parent): Effect.Effect<AdmissionDecision, SkillOperationExecutorError> => {
       const existingMatch = matchActiveOwner(context);
@@ -956,6 +1022,7 @@ const make = Effect.gen(function* () {
       const nextOwner: ActiveOperationOwner = {
         requestKey: context.requestKey,
         identity: context.identity,
+        action: review.action,
         phase: "preparing",
         fiber: null,
         settled: Deferred.makeUnsafe(),
@@ -964,11 +1031,13 @@ const make = Effect.gen(function* () {
 
       let ownerSettled = false;
       let ownerRegistered = false;
+      const reviewHold = reviews.hold(review);
       const onOwnerExit = (exit: Exit.Exit<OwnerSettlement, SkillOperationExecutorError>) => {
         if (ownerSettled) {
           return;
         }
         ownerSettled = true;
+        reviewHold?.();
         nextOwner.phase = "done";
         nextOwner.fiber = null;
         if (activeOwner === nextOwner) {
@@ -1002,7 +1071,7 @@ const make = Effect.gen(function* () {
         if (stopping) {
           return Effect.fail(executorError("placement-unavailable"));
         }
-        return runOwner(context, nextOwner);
+        return runOwner({ ...context, reviewHold }, nextOwner);
       });
 
       activeOwner = nextOwner;
@@ -1011,8 +1080,11 @@ const make = Effect.gen(function* () {
       return Effect.succeed({ kind: "started", owner: nextOwner } as const);
     });
 
-  const admit = Effect.fnUntraced(function* (context: ExecutionRequestContext) {
-    const decision = yield* admitSynchronously(context);
+  const admit = Effect.fnUntraced(function* (
+    context: ExecutionRequestContext,
+    review: Reviews.SkillOperationReview,
+  ) {
+    const decision = yield* admitSynchronously(context, review);
     if (decision.kind === "busy") {
       return null;
     }
@@ -1025,6 +1097,30 @@ const make = Effect.gen(function* () {
       return recovered;
     }
     return yield* executorError("busy");
+  });
+
+  const probeApply = Effect.fn("SkillOperationExecutor.probeApply")(function* (
+    request: ReplayRequest<"forward" | "inverse">,
+  ) {
+    yield* requireMutationAuthority(request.session);
+    yield* ensureOpen();
+    const context = createExecutionContext({ ...request, placementReplay: true });
+    const existing = yield* resolveExisting(context);
+    if (existing !== null) return existing;
+    if (request.operationClass !== "filesystem") return yield* executorError("review-invalid");
+    const peekResult = yield* Effect.result(
+      Effect.mapError(reviews.peek(request.reviewId, context.reviewContext), toReviewRefusal),
+    );
+    if (
+      Result.isSuccess(peekResult) &&
+      matchesPlacement(request.direction, peekResult.success.action)
+    )
+      return peekResult.success;
+    const recovered = yield* resolveExisting(context);
+    if (recovered !== null) return recovered;
+    return yield* Result.isFailure(peekResult)
+      ? peekResult.failure
+      : executorError("review-invalid");
   });
 
   const execute = Effect.fn("SkillOperationExecutor.execute")(function* (
@@ -1052,7 +1148,6 @@ const make = Effect.gen(function* () {
       }
       return yield* peekResult.failure;
     }
-
     const matchAfterPeek = matchActiveOwner(context);
     if (matchAfterPeek.kind === "exact") {
       return yield* awaitOwner(matchAfterPeek.owner, false);
@@ -1060,6 +1155,8 @@ const make = Effect.gen(function* () {
     if (matchAfterPeek.kind === "occupied") {
       return yield* resolveOccupiedSlot(context);
     }
+    if (request.placementReplay && !matchesPlacement(request.direction, peekResult.success.action))
+      return yield* executorError("review-invalid");
 
     if (request.prepare) {
       yield* request.prepare(peekResult.success);
@@ -1069,7 +1166,7 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const admitted = yield* admit(context);
+    const admitted = yield* admit(context, peekResult.success);
     if (admitted !== null) {
       return admitted;
     }
@@ -1129,6 +1226,8 @@ const make = Effect.gen(function* () {
 
   return {
     execute,
+    probeApply,
+    isAdmissionOpen: isOpen,
     withMaintenancePermit,
     classifyOnStart: startup.classifyOnStart,
     readiness: startup.current,
