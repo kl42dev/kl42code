@@ -730,8 +730,11 @@ function toBootstrapExchangeError(
   });
 }
 
+export const isMcpClientPrincipal = (session: { readonly subject: string }) =>
+  session.subject === MCP_CLIENT_SUBJECT;
+
 const rejectMcpClientAudience = <S extends { readonly subject: string }>(session: S) =>
-  session.subject === MCP_CLIENT_SUBJECT
+  isMcpClientPrincipal(session)
     ? Effect.fail(
         new ServerAuthInvalidCredentialError({
           diagnostic: "MCP client sessions are only accepted by the MCP endpoint.",

@@ -258,7 +258,7 @@ const placementKinds = new Map<string, SkillOps.SkillOperationKind>([
   ["undo-update-copy", "update"],
   ["undo-remove-copy", "install-copy"],
 ]);
-function matchesPlacement(
+export function matchesPlacement(
   direction: ReplayIdentity["direction"],
   action: string,
   kind?: SkillOps.SkillOperationKind,
