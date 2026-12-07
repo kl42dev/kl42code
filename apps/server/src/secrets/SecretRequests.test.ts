@@ -41,7 +41,7 @@ import {
 } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
-import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
+import { runFixtureTransition } from "../auth/secretStoreConversion.testkit.ts";
 import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SecretRequests from "./SecretRequests.ts";
@@ -1979,7 +1979,7 @@ it.effect(
       yield* Effect.promise(async () => {
         const lease = acquireLayoutLock(fixture.stateDir, { mode: "exclusive", busyTimeoutMs: 0 });
         try {
-          await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+          await runFixtureTransition({ ...fixture, command: "upgrade", lease });
         } finally {
           lease.release();
         }

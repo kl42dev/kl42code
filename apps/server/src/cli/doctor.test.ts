@@ -19,7 +19,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { Command, GlobalFlag } from "effect/cli";
 
 import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
-import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
+import { runFixtureTransition } from "../auth/secretStoreConversion.testkit.ts";
 import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
@@ -616,6 +616,7 @@ it.effect(
         assert.include(combined, "Dry run: nothing changed.");
       }
 
+      yield* fs.makeDirectory(path.join(fixture.stateDir, "secrets"), { mode: 0o700 });
       yield* Effect.promise(async () => {
         const lease = acquireLayoutLock(fixture.stateDir, {
           mode: "exclusive",
@@ -623,7 +624,7 @@ it.effect(
           createIfMissing: true,
         });
         try {
-          await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+          await runFixtureTransition({ ...fixture, command: "upgrade", lease });
         } finally {
           lease.release();
         }

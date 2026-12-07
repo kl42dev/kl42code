@@ -29,7 +29,7 @@ import { vi } from "vite-plus/test";
 import packageJson from "../package.json" with { type: "json" };
 import { checkStartupLayoutReadOnly } from "./auth/SecretStoreAdmission.ts";
 import { acquireLayoutLock } from "./auth/SecretStoreLock.ts";
-import { runSecretStoreTransition } from "./auth/SecretStoreMigration.ts";
+import { runFixtureTransition } from "./auth/secretStoreConversion.testkit.ts";
 import { acquireIsolatedHomeFixture } from "./auth/secretStoreIsolation.testkit.ts";
 import { hostShellWord } from "./cli/invocation.ts";
 import { serviceMaintenanceLines } from "./cli/service.ts";
@@ -555,6 +555,7 @@ it.effect.each(["missing", "unreadable", "removed from a sealed home"] as const)
         yield* fs.makeDirectory(path.dirname(statePath));
         yield* fs.writeFileString(statePath, "{bad-json");
       } else if (selection === "removed from a sealed home") {
+        yield* fs.makeDirectory(path.join(stateDir, "secrets"), { mode: 0o700 });
         yield* Effect.promise(async () => {
           const lease = acquireLayoutLock(stateDir, {
             mode: "exclusive",
@@ -562,7 +563,7 @@ it.effect.each(["missing", "unreadable", "removed from a sealed home"] as const)
             createIfMissing: true,
           });
           try {
-            await runSecretStoreTransition({ baseDir, stateDir, command: "upgrade", lease });
+            await runFixtureTransition({ baseDir, stateDir, command: "upgrade", lease });
           } finally {
             lease.release();
           }
@@ -3654,6 +3655,7 @@ it.layer(NodeServices.layer)("managed secret-store admission", (it) => {
       const path = yield* Path.Path;
       const version = "1.0.0";
       if (image === "sealed" || image === "child refusal") {
+        yield* fs.makeDirectory(path.join(stateDir, "secrets"), { mode: 0o700 });
         yield* Effect.promise(async () => {
           const lease = acquireLayoutLock(stateDir, {
             mode: "exclusive",
@@ -3661,7 +3663,7 @@ it.layer(NodeServices.layer)("managed secret-store admission", (it) => {
             createIfMissing: true,
           });
           try {
-            await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+            await runFixtureTransition({ ...fixture, command: "upgrade", lease });
           } finally {
             lease.release();
           }
@@ -3921,6 +3923,7 @@ process.send({ type: "secret-store-maintenance", reason: ${JSON.stringify(refusa
       const dbPath = path.join(stateDir, "statev2.sqlite");
       const statePath = path.join(baseDir, "runtime", "service-state.json");
       yield* fs.writeFileString(dbPath, "");
+      yield* fs.makeDirectory(path.join(stateDir, "secrets"), { mode: 0o700 });
       const { keyId } = yield* Effect.promise(async () => {
         const lease = acquireLayoutLock(stateDir, {
           mode: "exclusive",
@@ -3928,7 +3931,7 @@ process.send({ type: "secret-store-maintenance", reason: ${JSON.stringify(refusa
           createIfMissing: true,
         });
         try {
-          return await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+          return await runFixtureTransition({ ...fixture, command: "upgrade", lease });
         } finally {
           lease.release();
         }
@@ -4157,6 +4160,7 @@ if (process.argv.includes("--live-database-path")) {
                 { mode: 0o600 },
               );
             } else if (image !== "legacy") {
+              yield* fs.makeDirectory(path.join(archive, "secrets"), { mode: 0o700 });
               yield* Effect.promise(async () => {
                 const lease = acquireLayoutLock(archive, {
                   mode: "exclusive",
@@ -4167,8 +4171,8 @@ if (process.argv.includes("--live-database-path")) {
                 const paths = { baseDir: archiveBase, stateDir: archive, lease } as const;
                 try {
                   const downgrade = image.startsWith("downgrade") || image === "legacy_cleanup";
-                  if (downgrade) await runSecretStoreTransition({ ...paths, command: "upgrade" });
-                  await runSecretStoreTransition({
+                  if (downgrade) await runFixtureTransition({ ...paths, command: "upgrade" });
+                  await runFixtureTransition({
                     ...paths,
                     command: downgrade ? "downgrade" : "upgrade",
                     fault: (boundary) => {
@@ -4319,6 +4323,7 @@ if (process.argv.includes("--live-database-path")) {
           db.exec("CREATE TABLE fixture (id INTEGER PRIMARY KEY);");
         });
         const before = Buffer.from(yield* fs.readFile(databasePath));
+        yield* fs.makeDirectory(path.join(stateDir, "secrets"), { mode: 0o700 });
         yield* Effect.promise(async () => {
           const lease = acquireLayoutLock(stateDir, {
             mode: "exclusive",
@@ -4328,9 +4333,9 @@ if (process.argv.includes("--live-database-path")) {
           const interrupt = new Error("fixture conversion cut");
           try {
             if (direction === "downgrade") {
-              await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+              await runFixtureTransition({ ...fixture, command: "upgrade", lease });
             }
-            await runSecretStoreTransition({
+            await runFixtureTransition({
               ...fixture,
               command: direction,
               lease,
@@ -4576,6 +4581,7 @@ process.exit(79);`;
         const path = yield* Path.Path;
         const marker = path.join(baseDir, "started");
         const cut = new Error("fixture cut after stable marker publication");
+        yield* fs.makeDirectory(path.join(stateDir, "secrets"), { mode: 0o700 });
         yield* Effect.promise(async () => {
           const lease = acquireLayoutLock(stateDir, {
             mode: "exclusive",
@@ -4584,9 +4590,9 @@ process.exit(79);`;
           });
           try {
             if (direction === "downgrade") {
-              await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+              await runFixtureTransition({ ...fixture, command: "upgrade", lease });
             }
-            await runSecretStoreTransition({
+            await runFixtureTransition({
               ...fixture,
               command: direction,
               lease,

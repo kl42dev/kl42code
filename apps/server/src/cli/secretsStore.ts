@@ -11,6 +11,8 @@ import packageJson from "../../package.json" with { type: "json" };
 import * as Admission from "../auth/SecretStoreAdmission.ts";
 import {
   diskReason,
+  checkCoordinationBirth,
+  holdConversionStorage,
   runAdmittedSecretStoreTransition,
   statusSecretStore,
 } from "../auth/SecretStoreMigration.ts";
@@ -98,10 +100,36 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
       `Secret-store ${operation} refused (${reason}). Keep the server stopped. Run \`${next}\`.`,
     );
   const pathsOnHost = { ...paths, platform, architecture };
-  const explainHomeError = (cause: unknown) => fail(homeFailureReason(cause), statusCommand);
+  const stoppedConversion = (reason: string) =>
+    userError(`Conversion stopped (${reason}). Keep the server stopped. Run \`${statusCommand}\`.`);
+  const explainHomeError = (cause: unknown, underLease = false) => {
+    const reason = homeFailureReason(cause);
+    if (reason === "restore_journal")
+      return fail(reason, `t3 backup recover --base-dir ${argument}`);
+    if (underLease) return stoppedConversion(reason);
+    if (operation !== "recover" && reason === "unsupported_filesystem")
+      return userError(
+        `Conversion refused (${reason}). Qualified storage is macOS APFS or Linux ext4. Leave the home as it is. Run \`${statusCommand}\`.`,
+      );
+    if (reason === "legacy_store_uninitialized")
+      return userError(
+        `Upgrade refused (${reason}). Start the released V1 runtime once, stop it, then retry \`${retryCommand}\`.`,
+      );
+    return fail(reason, statusCommand);
+  };
   const quick = probeUntouchedSecretStore(paths.stateDir, paths.baseDir);
   if (quick === "restore_journal")
     return yield* fail("restore_journal", `t3 backup recover --base-dir ${argument}`);
+  const preflight = (prior?: ReturnType<typeof holdConversionStorage>) =>
+    operation === "recover"
+      ? Effect.undefined
+      : Effect.acquireDisposable(
+          Effect.try({
+            try: () => holdConversionStorage(pathsOnHost, operation, prior?.proof),
+            catch: (cause) => explainHomeError(cause, prior !== undefined),
+          }),
+        );
+  const storage = yield* preflight();
   const untouched = operation === "recover" && quick === "legacy";
   const stateExists =
     untouched ||
@@ -166,6 +194,11 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
             userError(`${cause.message} Run \`${statusCommand}\` to check the current store.`),
           ),
         );
+  yield* Effect.tryPromise({
+    try: () =>
+      checkCoordinationBirth(pathsOnHost, ServerOwnership.ownershipLockPath(paths.stateDir)),
+    catch: explainHomeError,
+  });
   if (!stateExists) {
     yield* Effect.try({
       try: () => {
@@ -213,6 +246,7 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
       ),
     ),
   );
+  if (storage) yield* preflight(storage);
   const stopped = yield* proveStopped;
   if (
     stopped.kind !== initial.kind ||
@@ -262,10 +296,14 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     ...pathsOnHost,
     lease,
     command: operation,
+    ...(storage && { storage: storage.proof }),
     ...(previousBuild === undefined ? {} : { previousBuild }),
   }).pipe(
     Effect.mapError((cause) => {
       const { reason } = cause;
+      if (reason === "restore_journal") return explainHomeError(cause);
+      if (storage && (reason === "unsupported_filesystem" || reason === "identity_mismatch"))
+        return stoppedConversion(reason);
       return fail(
         reason,
         reason === "layout_recovery" || reason === "disk_io" || reason === "disk_full"

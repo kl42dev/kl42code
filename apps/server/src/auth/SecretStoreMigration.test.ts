@@ -33,10 +33,10 @@ import {
 } from "./secretStoreReviewImages.testkit.ts";
 import {
   finishOwnedSecretStoreCleanup,
-  runSecretStoreTransition,
   statusSecretStore,
   verifyAdmittedSecretStoreAtStartup,
 } from "./SecretStoreMigration.ts";
+import { runFixtureTransition } from "./secretStoreConversion.testkit.ts";
 import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
@@ -679,6 +679,7 @@ it.effect("read-only admission falls back on a sealed home without a lock", () =
     const fixture = yield* acquireIsolatedHomeFixture("t3-no-sealed-lock-", {
       createStateDir: true,
     });
+    NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), 0o700);
     expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
     const lock = NodePath.join(fixture.stateDir, "secret-store.lock");
     NodeFS.unlinkSync(lock);
@@ -799,7 +800,7 @@ function run(
     });
     try {
       let boundaryIndex = 0;
-      return await runSecretStoreTransition({
+      return await runFixtureTransition({
         ...fixture,
         command,
         lease,
@@ -1638,6 +1639,8 @@ it.effect("status uses no lock and empty conversion creates an authenticated emp
       action: "legacy",
     });
     expect(NodeFS.readdirSync(fixture.stateDir)).toEqual([]);
+    expect(yield* run(fixture, "upgrade")).toMatchObject({ reason: "legacy_store_uninitialized" });
+    NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), 0o700);
     expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
     expect(NodeFS.readdirSync(NodePath.join(fixture.stateDir, "secrets-v2"))).toEqual([]);
     expect(yield* run(fixture, "downgrade")).toMatchObject({ action: "legacy" });
@@ -1844,7 +1847,7 @@ it.effect("a disk-full interruption leaves the original intact and permits an ex
         createIfMissing: true,
       });
       try {
-        return await runSecretStoreTransition({
+        return await runFixtureTransition({
           ...fixture,
           command: "upgrade",
           lease,
@@ -1882,7 +1885,7 @@ it.effect("an abort during staging stops at the journal boundary and permits rec
         createIfMissing: true,
       });
       try {
-        return await runSecretStoreTransition({
+        return await runFixtureTransition({
           ...fixture,
           command: "upgrade",
           lease,

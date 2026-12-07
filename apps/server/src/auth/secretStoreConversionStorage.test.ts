@@ -42,6 +42,23 @@ it.effect("checks a held mount and flushes both parents of a mixed exchange", ()
     const parent = n.openDirectory(root, "userdata");
     try {
       expect(n.storeMount(parent)).toEqual(n.storeMount(root));
+      const metadata = { resolve: vi.fn((path: string) => path), read: vi.fn(() => "") };
+      for (const mount of [
+        { id: "1", device: "0:1", magic: 0xef53 },
+        { id: "2", device: "/dev/disk-fixture", driver: "apfs", writableLocal: true },
+      ]) {
+        expect(() =>
+          qualifyConversionVolume(
+            { ...n, storeMount: () => mount },
+            root,
+            fixture.baseDir,
+            metadata,
+            "initiation",
+          ),
+        ).toThrow(expect.objectContaining({ reason: "unsupported_filesystem" }));
+      }
+      expect(metadata.resolve).not.toHaveBeenCalled();
+      expect(metadata.read).not.toHaveBeenCalled();
       expect(() =>
         qualifyConversionVolume(
           {

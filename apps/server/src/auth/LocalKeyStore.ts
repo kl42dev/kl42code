@@ -103,6 +103,8 @@ export function observeLocalKey(
   const lifetime = scope.move();
   return {
     key,
+    directory,
+    file: live.file,
     entry: meaning.entry,
     temp: meaning.temp,
     next: next.file,

@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { acquireLayoutLock, SECRET_STORE_LOCK_FILENAME } from "./SecretStoreLock.ts";
-import { runSecretStoreTransition } from "./SecretStoreMigration.ts";
+import { runFixtureTransition } from "./secretStoreConversion.testkit.ts";
 import { type IsolatedHomeFixture } from "./secretStoreIsolation.testkit.ts";
 import { decodeSecretStoreJournal } from "./secretStoreJournal.ts";
 
@@ -46,7 +46,7 @@ async function runRaw(fixture: FixturePaths, command: "upgrade" | "downgrade", c
     createIfMissing: true,
   });
   try {
-    await runSecretStoreTransition({
+    await runFixtureTransition({
       ...fixture,
       command,
       lease,

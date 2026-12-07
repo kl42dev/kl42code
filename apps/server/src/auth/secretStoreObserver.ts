@@ -76,11 +76,17 @@ export type MigrationReason =
   | RecoveryRefusal
   | "unsafe_home"
   | "unsupported_filesystem"
+  | "legacy_store_uninitialized"
   | "already_sealed"
   | "already_legacy"
   | "layout_recovery"
   | "disk_io"
   | "disk_full";
+
+export const conversionOnlyReason = (reason: MigrationReason) =>
+  reason === "already_sealed" ||
+  reason === "already_legacy" ||
+  reason === "legacy_store_uninitialized";
 
 // @effect-diagnostics-next-line extendsNativeError:off -- The raw filesystem protocol also runs without an Effect runtime.
 export class SecretStoreTransitionError extends Error {
@@ -126,7 +132,7 @@ export function homeFailureReason(cause: unknown): MigrationReason {
   return reason;
 }
 
-function openObservedHome(paths: MigrationPaths) {
+export function openObservedHome(paths: MigrationPaths) {
   try {
     return openSecretStoreForObservation(
       paths.baseDir,
@@ -748,7 +754,7 @@ export function observeSecretStoreLayout(paths: MigrationPaths): SecretStoreLayo
     if (isSkillTreeNativeError(cause) && cause.call === "load")
       return { status: "unsupported_layout" };
     const reason = diskReason(cause);
-    if (reason === "already_sealed" || reason === "already_legacy" || reason === "layout_recovery")
+    if (conversionOnlyReason(reason) || reason === "layout_recovery")
       return { status: "unsafe_layout" };
     return { status: "unsafe_layout", reason };
   }

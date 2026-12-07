@@ -13,7 +13,7 @@ import * as ServerConfig from "../config.ts";
 import { pruneExpiredReplayMarkers, REPLAY_MARKER_MAX_AGE } from "./replayMarkers.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks } from "./SecretStoreLock.ts";
-import { runSecretStoreTransition } from "./SecretStoreMigration.ts";
+import { runFixtureTransition } from "./secretStoreConversion.testkit.ts";
 import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
@@ -125,7 +125,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("replayMarkers", 
             createIfMissing: true,
           });
           try {
-            await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+            await runFixtureTransition({ ...fixture, command: "upgrade", lease });
           } finally {
             lease.release();
           }

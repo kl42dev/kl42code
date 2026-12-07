@@ -36,7 +36,7 @@ import { Launcher, writeServiceState } from "../serviceLauncher.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 
 import { acquireLayoutLock } from "./SecretStoreLock.ts";
-import { runSecretStoreTransition } from "./SecretStoreMigration.ts";
+import { runFixtureTransition } from "./secretStoreConversion.testkit.ts";
 import {
   buildHistoricalSecretStoreRuntime,
   historicalRuntimeEnvironment,
@@ -104,8 +104,8 @@ async function prepareHome(fixture: IsolatedHomeFixture, [, , operation, cut]: P
   });
   try {
     if (operation === "downgrade")
-      await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
-    await runSecretStoreTransition({
+      await runFixtureTransition({ ...fixture, command: "upgrade", lease });
+    await runFixtureTransition({
       ...fixture,
       command: operation,
       lease,
@@ -438,7 +438,7 @@ const continuity = Effect.fn("test.historicalStoreContinuity")(function* (
         createIfMissing: true,
       });
       try {
-        return await runSecretStoreTransition({ ...fixture, command, lease });
+        return await runFixtureTransition({ ...fixture, command, lease });
       } finally {
         lease.release();
       }

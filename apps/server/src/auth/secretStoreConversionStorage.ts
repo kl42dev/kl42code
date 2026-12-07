@@ -6,7 +6,10 @@ import * as NodePath from "node:path";
 import type { SkillTreeNative } from "../skills/skillTreeNative.ts";
 import { SecretStoreDiskError } from "./secretStoreFiles.ts";
 
-const profiles = { darwin: "apfs", linux: "ext4" } as const;
+const profiles = {
+  darwin: { driver: "apfs", enabled: false },
+  linux: { driver: "ext4", enabled: false },
+} as const;
 const refuse = () => {
   throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
 };
@@ -43,7 +46,7 @@ function diskInfo(device: string) {
 function physicalAPFS(device: string) {
   const volume = diskInfo(device);
   const stores = volume.APFSPhysicalStores;
-  if (volume.FilesystemType !== profiles.darwin || stores?.length !== 1) return false;
+  if (volume.FilesystemType !== profiles.darwin.driver || stores?.length !== 1) return false;
   const disk = diskInfo("/dev/" + stores[0]!.APFSPhysicalStore);
   return (
     disk.SolidState === true &&
@@ -83,7 +86,7 @@ function persistentExt4(
   const sep = entry.indexOf("-");
   if (
     sep < 6 ||
-    entry[sep + 1] !== profiles.linux ||
+    entry[sep + 1] !== profiles.linux.driver ||
     !entry[5]!.split(",").includes("rw") ||
     !entry[sep + 3]?.split(",").includes("rw")
   )
@@ -115,15 +118,18 @@ export function qualifyConversionVolume(
   fd: number,
   base: string,
   metadata = hostMetadata,
+  purpose: "qualification" | "initiation" = "qualification",
 ) {
   try {
     const mount = native.storeMount(fd);
+    const profile = mount.driver === undefined ? profiles.linux : profiles.darwin;
+    if (purpose === "initiation" && !profile.enabled) return refuse();
     const home = metadata.resolve(base);
     const held = native.stat(fd);
     const isBase = (entry: Pick<typeof held, "dev" | "ino">) =>
       entry.dev === held.dev && entry.ino === held.ino;
     if (mount.driver !== undefined) {
-      if (mount.driver !== profiles.darwin || !mount.writableLocal || !physicalAPFS(mount.device))
+      if (mount.driver !== profile.driver || !mount.writableLocal || !physicalAPFS(mount.device))
         return refuse();
       const containsBase = (path: string): boolean =>
         isBase(NodeFS.statSync(path, { bigint: true })) ||

@@ -1,12 +1,20 @@
 // @effect-diagnostics nodeBuiltinImport:off - Offline maintenance owns the durable protocol and directory descriptors.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeUtil from "node:util";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 
+import { resolveServiceDatabaseDirectories } from "../cloud/serviceUpdateFence.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
-import { acquireLayoutLock, reserveStoreWriter, SecretStoreLockError } from "./SecretStoreLock.ts";
+import {
+  acquireLayoutLock,
+  reserveStoreWriter,
+  SecretStoreLockError,
+  secretStoreLockPath,
+} from "./SecretStoreLock.ts";
 import { withStoreWriter } from "./SecretStoreWriter.ts";
 import {
   createLocalKey,
@@ -43,6 +51,7 @@ import {
   type PrepareSecretStoreJournal,
   type SecretStoreJournal,
 } from "./secretStoreJournal.ts";
+import { qualifyConversionVolume } from "./secretStoreConversionStorage.ts";
 import { localKeyRefusal } from "./secretStoreRecovery.ts";
 import { sweepSealedRecordTemps } from "./secretStoreRecords.ts";
 import {
@@ -67,6 +76,8 @@ import {
   sameTimes,
   scanRecords,
   observeSecretStoreStatus,
+  openObservedHome,
+  conversionOnlyReason,
   homeFailureReason,
   SecretStoreTransitionError,
   type MigrationPaths,
@@ -321,6 +332,82 @@ async function retireDirectory(
 
 type Transition = "upgrade" | "downgrade";
 
+type Entry = StoreDirectory | StoreFile;
+type StorageProof = { mount: string; endpoints: ReadonlyArray<Entry["identity"] | undefined> };
+
+function checkOperand(parent: StoreDirectory, mount: string, entry: Entry) {
+  const { native } = parent;
+  entry.assertAttached();
+  native.checkStoreOperand(entry.fd, entry.stat.isDirectory());
+  for (;;) {
+    const slot = "location" in entry ? entry.location : entry;
+    if ("parent" in slot) slot.parent.requireExactName(slot.name);
+    const fresh = !("parent" in slot)
+      ? native.openRoot(slot.absolutePath)
+      : entry.stat.isDirectory()
+        ? native.openDirectory(slot.parent.fd, slot.name)
+        : native.openFile(slot.parent.fd, slot.name);
+    try {
+      if (native.storeMount(fresh).id !== mount || native.storeMount(entry.fd).id !== mount)
+        throw new SecretStoreTransitionError("unsupported_filesystem");
+      const stat = native.stat(fresh);
+      if (stat.dev !== entry.stat.dev || stat.ino !== entry.stat.ino)
+        throw new SecretStoreTransitionError("identity_mismatch");
+    } finally {
+      native.close(fresh);
+    }
+    if (!("parent" in slot)) return;
+    entry = slot.parent;
+  }
+}
+
+export async function checkCoordinationBirth(paths: MigrationPaths, owner?: string) {
+  const { baseDir, stateDir, platform, architecture } = paths;
+  const { canonical, directories } = resolveServiceDatabaseDirectories(stateDir);
+  if (directories.length > 1) throw new SecretStoreTransitionError("unsafe_home");
+  const layout = secretStoreLockPath(stateDir);
+  if (NodeFS.existsSync(layout) && (!owner || NodeFS.existsSync(owner))) return;
+  using home = openSecretStoreBase(baseDir, stateDir, platform, architecture);
+  if (!home) throw new SecretStoreTransitionError("unsafe_home");
+  const { O_DIRECTORY } = NodeFS.constants;
+  await using state = canonical ? await NodeFS.promises.open(canonical, O_DIRECTORY) : undefined;
+  home.base.native.checkStoreBirth(state?.fd ?? home.base.fd, !state);
+}
+
+export function holdConversionStorage(
+  paths: MigrationPaths,
+  direction: Transition,
+  prior?: StorageProof,
+) {
+  if (probeUntouchedSecretStore(paths.stateDir, paths.baseDir) === "restore_journal")
+    throw new SecretStoreTransitionError("restore_journal");
+  using scope = new DisposableStack();
+  const home = scope.use(openObservedHome(paths));
+  if (!home) throw new SecretStoreTransitionError("unsafe_home");
+  const { base, state } = home;
+  const { native, fd } = base;
+  const mount = qualifyConversionVolume(native, fd, paths.baseDir, undefined, "initiation");
+  const { action, legacy, sealed, fence, marker, next, key } = observe(home, scope, "layout");
+  if (typeof action !== "string") throw new SecretStoreTransitionError(action.refuse);
+  if (action !== "legacy" && action !== "v2")
+    throw new SecretStoreTransitionError("layout_recovery");
+  const refusal = localKeyRefusal(key?.entry, action === "v2");
+  if (refusal) throw new SecretStoreTransitionError(refusal);
+  if (direction === "upgrade" && action === "legacy" && !legacy)
+    throw new SecretStoreTransitionError("legacy_store_uninitialized");
+  if (!state) throw new SecretStoreTransitionError("already_legacy");
+  const entries = [base, state, legacy, sealed, fence, marker, next];
+  entries.push(key?.directory, key?.file, key?.next);
+  const proof = { mount, endpoints: entries.map((entry) => entry?.identity) };
+  if (prior && !NodeUtil.isDeepStrictEqual(proof, prior))
+    throw new SecretStoreTransitionError("identity_mismatch");
+  for (const entry of entries) if (entry) checkOperand(base, mount, entry);
+  native.checkStoreBirth(state.fd, true);
+  native.checkStoreBirth(key?.directory?.fd ?? fd, !key?.directory);
+  const lifetime = scope.move();
+  return { proof, home: { ...home, state }, [Symbol.dispose]: () => lifetime.dispose() };
+}
+
 async function scanDurableRecords(
   directory: StoreDirectory,
   key: LocalKey | undefined,
@@ -372,10 +459,9 @@ async function beginTransition(
     const reason = localKeyRefusal(observed.key?.entry, false);
     if (reason !== undefined) throw new SecretStoreTransitionError(reason);
   }
+  const source = upgrading ? observed.legacy : observed.sealed;
+  if (!source) throw new SecretStoreTransitionError("legacy_store_uninitialized");
   const key = observed.key?.key ?? scope.use(createLocalKey(home, fault));
-  const source = upgrading
-    ? (observed.legacy ?? scope.use(state.directory(LEGACY_SECRETS_DIRNAME, "trusted", true))!)
-    : observed.sealed!;
   key.syncForPrepare(fault);
   home.base.sync("prepare-key-directory", fault);
   const sourceRecords = await scanDurableRecords(source, upgrading ? undefined : key, (file) =>
@@ -675,19 +761,22 @@ export async function runSecretStoreTransition(
     readonly command: Transition | "recover" | "startup-cleanup";
     readonly lease: { readonly mode: "exclusive" | "shared"; assertHeld(stateDir: string): void };
     readonly previousBuild?: string;
+    readonly storage?: StorageProof;
     readonly fault?: StoreBoundary;
   },
 ) {
   if (input.lease.mode !== "exclusive") throw new SecretStoreTransitionError("layout_recovery");
   input.lease.assertHeld(input.stateDir);
-  using home = withHome(input);
+  const direction =
+    input.command === "upgrade" || input.command === "downgrade" ? input.command : undefined;
+  using storage = direction ? holdConversionStorage(input, direction, input.storage) : undefined;
+  using recoveryHome = storage ? undefined : withHome(input);
+  const home = storage?.home ?? recoveryHome!;
   const fault: StoreBoundary = (boundary) => {
     input.signal?.throwIfAborted();
     input.fault?.(boundary);
   };
   home.base.maintenance = home.state.maintenance = fault;
-  const direction =
-    input.command === "upgrade" || input.command === "downgrade" ? input.command : undefined;
   let entered = false;
   for (;;) {
     using scope = new DisposableStack();
@@ -772,6 +861,14 @@ export const finishOwnedSecretStoreCleanup = Effect.fn("SecretStoreMigration.fin
     const { status } = classifySecretStoreLayout(paths.stateDir, paths.baseDir);
     if (status !== "legacy_cleanup" && status !== "v2_cleanup") return;
     const platform = yield* HostProcess.Platform;
+    yield* Effect.tryPromise({
+      try: () => checkCoordinationBirth({ ...paths, platform }),
+      catch: (cause) =>
+        new SecretStoreAdmission.SecretStoreAdmissionError({
+          ...paths,
+          reason: startupReason(diskReason(cause)),
+        }),
+    });
     const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
       ...paths,
       mode: "exclusive",
@@ -840,5 +937,5 @@ export const verifyAdmittedSecretStoreAtStartup = Effect.fn(
 });
 
 function startupReason(reason: MigrationReason): SecretStoreAdmission.SecretStoreAdmissionReason {
-  return reason === "already_sealed" || reason === "already_legacy" ? "layout_recovery" : reason;
+  return conversionOnlyReason(reason) ? "layout_recovery" : reason;
 }
