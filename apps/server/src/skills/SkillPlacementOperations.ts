@@ -62,7 +62,7 @@ function projectPreview(
         status: "already-satisfied" | "unchanged" | "refused";
         reason?: string;
         guidance?: string;
-        wirePreview?: Preview;
+        wirePreview?: Extract<Preview, { kind: "unchanged" | "refused" }>;
         offeredDispositions?: readonly ("restore" | "restore-saved" | "acknowledge")[];
       },
 ): Preview {
@@ -82,10 +82,10 @@ function projectPreview(
   } as const;
   const candidate = {
     ...(result.wirePreview ?? basic),
-    ...guidance(result.guidance),
+    ...(result.wirePreview?.correctiveAction === undefined ? guidance(result.guidance) : {}),
     ...(result.offeredDispositions ? { offeredDispositions: result.offeredDispositions } : {}),
   };
-  return isValidPlacementPreview(candidate) ? candidate : basic;
+  return isValidPlacementPreview(candidate) ? candidate : (result.wirePreview ?? basic);
 }
 
 const make = Effect.gen(function* () {
