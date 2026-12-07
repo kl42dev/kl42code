@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fault fixtures inspect disposable filesystem images directly.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -883,6 +884,111 @@ it.effect.each(["upgrade", "downgrade"] as const)(
       ]);
       expect(NodeFS.statSync(published, { bigint: true }).ino).toBe(key.ino);
     }),
+);
+
+it.effect.each(["normal", "unlink fails", "temp replaced"] as const)(
+  "preserves a released V1 write when commit verification refuses (%s)",
+  (cleanup) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-verify-marker-temp-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const source = NodePath.join(fixture.stateDir, "secrets", record);
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const next = marker + ".next";
+      const renewed = NodeCrypto.randomBytes(23);
+      let prepare: Buffer | undefined;
+      let syncedCommit: Buffer | undefined;
+      let replacementInode: bigint | undefined;
+      let flushedAfterRemoval = false;
+      let refusedUnlinks = 0;
+      const state = NodeFS.statSync(fixture.stateDir, { bigint: true });
+      const open = SkillTreeNative.openSkillTreeNative;
+      using _native = vi
+        .spyOn(SkillTreeNative, "openSkillTreeNative")
+        .mockImplementation((...args) => {
+          const bundle = open(...args);
+          const native = bundle.native;
+          const { strongSync, unlink } = native;
+          native.strongSync = (fd) => {
+            strongSync(fd);
+            if (
+              syncedCommit !== undefined &&
+              native.stat(fd).ino === state.ino &&
+              !NodeFS.existsSync(next)
+            )
+              flushedAfterRemoval = true;
+          };
+          native.unlink = (fd, name, kind) => {
+            if (
+              cleanup === "unlink fails" &&
+              syncedCommit !== undefined &&
+              name === NodePath.basename(next) &&
+              native.stat(fd).ino === state.ino
+            ) {
+              refusedUnlinks++;
+              throw new SkillTreeNative.SkillTreeNativeError({
+                call: "unlink",
+                code: "EIO",
+                reason: "io",
+              });
+            }
+            return unlink(fd, name, kind);
+          };
+          return bundle;
+        });
+      const result = yield* run(fixture, "upgrade", (step) => {
+        if (step === "upgrade-stage-parent:after-sync") {
+          prepare = NodeFS.readFileSync(marker);
+          const temp = `${source}.${NodeCrypto.randomUUID()}.tmp`;
+          NodeFS.writeFileSync(temp, renewed, { mode: 0o600 });
+          NodeFS.chmodSync(temp, 0o600);
+          NodeFS.renameSync(temp, source);
+          NodeFS.chmodSync(source, 0o600);
+        }
+        if (step === "upgrade_commit-marker:after-sync") {
+          syncedCommit = NodeFS.readFileSync(next);
+          if (cleanup === "temp replaced") {
+            NodeFS.renameSync(next, NodePath.join(fixture.fixtureRoot, "displaced"));
+            NodeFS.writeFileSync(next, "foreign", { flag: "wx", mode: 0o600 });
+            replacementInode = NodeFS.statSync(next, { bigint: true }).ino;
+          }
+        }
+      });
+      expect(result).toMatchObject({ reason: "manifest_mismatch" });
+      expect(
+        syncedCommit !== undefined &&
+          prepare !== undefined &&
+          NodeFS.readFileSync(marker).equals(prepare),
+      ).toBe(true);
+      expect(NodeFS.readFileSync(source).equals(renewed)).toBe(true);
+      expect(refusedUnlinks).toBe(cleanup === "unlink fails" ? 1 : 0);
+      if (cleanup === "normal") {
+        expect(NodeFS.existsSync(next)).toBe(false);
+        expect(flushedAfterRemoval).toBe(true);
+        expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
+          phase: "upgrade_prepare",
+          action: "abort-upgrade",
+        });
+        yield* fixtureCli(fixture).run("recover");
+        expect(classifySecretStoreLayout(fixture.stateDir).status).toBe("legacy");
+        expect(NodeFS.readFileSync(source).equals(renewed)).toBe(true);
+      } else {
+        expect(NodeFS.existsSync(next)).toBe(true);
+        if (cleanup === "temp replaced") {
+          expect(NodeFS.statSync(next, { bigint: true }).ino).toBe(replacementInode);
+          expect(NodeFS.readFileSync(next).equals(Buffer.from("foreign"))).toBe(true);
+        } else {
+          expect(syncedCommit !== undefined && NodeFS.readFileSync(next).equals(syncedCommit)).toBe(
+            true,
+          );
+        }
+        expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toEqual({
+          refuse: "unexpected_marker_temp",
+        });
+      }
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 
 it.effect.each(["upgrade", "downgrade"] as const)(

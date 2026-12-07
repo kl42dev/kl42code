@@ -639,6 +639,7 @@ it.effect.each([
       expect(prepare).toBeDefined();
       expect(reason).toBe(changed ? "manifest_mismatch" : "unreadable_image");
       expect(NodeCrypto.hash("sha256", NodeFS.readFileSync(marker))).toBe(prepare);
+      expect.soft(NodeFS.existsSync(marker + ".next")).toBe(false);
       expect(homeFingerprint(source)).toBe(original);
     }
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),

@@ -178,7 +178,16 @@ async function publishJournal(
   next.writeTemporaryBytes(bytes, `${boundary}-marker`, fault);
   next.sync(`${boundary}-marker`, fault);
   fault(`${boundary}:before-rename`);
-  if (verify) await verify();
+  try {
+    if (verify) await verify();
+  } catch (reason) {
+    try {
+      next.assertAttached();
+      state.native.unlink(state.fd, next.name, "file");
+      state.sync("marker-temp-parent", fault);
+    } catch {} // Preserve the verification reason if cleanup also fails.
+    throw reason;
+  }
   next.assertAttached();
   prior?.assertUnchanged();
   state.native.rename(
