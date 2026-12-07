@@ -26,7 +26,12 @@ import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks, reserveStoreWriter } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
-import { SecretStoreDiskError, StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
+import {
+  openSecretStoreHome,
+  SecretStoreDiskError,
+  StoreDirectory,
+  StoreFile,
+} from "./secretStoreFiles.ts";
 import {
   fourthReviewImages,
   fourthReviewPaths,
@@ -37,6 +42,7 @@ import {
   statusSecretStore,
   verifyAdmittedSecretStoreAtStartup,
 } from "./SecretStoreMigration.ts";
+import * as Migration from "./SecretStoreMigration.ts";
 import { runFixtureTransition } from "./secretStoreConversion.testkit.ts";
 import {
   acquireIsolatedHomeFixture,
@@ -819,6 +825,143 @@ function run(
     }
   });
 }
+
+it.effect.each([
+  ["upgrade", "upgrade_prepare", "before", "before"],
+  ["upgrade", "prepare-operation", "edit prior", "indeterminate"],
+  ["upgrade", "prepare-candidate", "before", "before"],
+  ["upgrade", "upgrade_commit", "after", "moved"],
+  ["downgrade", "downgrade_commit", "edit prior", "indeterminate"],
+  ["upgrade", "retirement", "edit cursor", "indeterminate"],
+  ["upgrade", "publish-v2", "before", "before"],
+  ["upgrade", "park-v1", "after", "moved"],
+  ["downgrade", "publish-v1", "after", "moved"],
+  ["upgrade", "publish-v2", "change mount", "indeterminate"],
+  ["upgrade", "park-v1", "edit prior", "indeterminate"],
+  ["upgrade", "publish-v2", "flush", "moved"],
+  ["upgrade", "park-v1", "ambiguous flush", "indeterminate"],
+  ["upgrade", "upgrade_commit", "marker flush", "moved"],
+] as const)("reads back %s %s after %s as %s", ([direction, operation, kind, outcome]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-move-result-", { createStateDir: true });
+    seed(fixture);
+    if (direction === "downgrade")
+      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    let stage = "",
+      injected = false,
+      bound: bigint | undefined;
+    const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+    const syscall = kind.includes("flush") ? "fsync" : "renameat";
+    const code = kind === "before" ? "EINVAL" : "EIO";
+    const fail = () => {
+      injected = true;
+      throw new SkillTreeNative.SkillTreeNativeError({ call: syscall, code, reason: "io" });
+    };
+    const open = SkillTreeNative.openSkillTreeNative;
+    using _native = vi
+      .spyOn(SkillTreeNative, "openSkillTreeNative")
+      .mockImplementation((...args) => {
+        const library = open(...args);
+        const n = library.native;
+        const { rename, strongSync, storeMount } = n;
+        n.rename = (...args) => {
+          if (injected || stage !== operation + ":before-rename" || kind.includes("flush"))
+            return rename(...args);
+          if (kind === "edit cursor" && !JSON.parse(NodeFS.readFileSync(marker, "utf8")).retirement)
+            return rename(...args);
+          if (kind === "edit prior" || kind === "edit cursor") NodeFS.appendFileSync(marker, " \n");
+          if (kind === "change mount") bound = n.statAt(args[0], args[1])!.ino;
+          if (kind === "after") rename(...args);
+          fail();
+        };
+        n.storeMount = (fd) => {
+          const facts = storeMount(fd);
+          return injected && n.stat(fd).ino === bound
+            ? { ...facts, id: facts.id + "-changed" }
+            : facts;
+        };
+        n.strongSync = (fd) => {
+          const suffix = kind === "marker flush" ? "-marker-parent" : "-destination";
+          if (
+            !injected &&
+            kind.includes("flush") &&
+            stage === operation + suffix + ":before-sync"
+          ) {
+            if (kind === "ambiguous flush") NodeFS.appendFileSync(marker, " \n");
+            else strongSync(fd);
+            fail();
+          }
+          strongSync(fd);
+        };
+        return library;
+      });
+    const result = yield* run(fixture, direction, (step) => {
+      stage = step;
+    });
+    expect(injected).toBe(true);
+    if (kind.startsWith("edit") || kind === "ambiguous flush")
+      expect(typeof (yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+        "string",
+      );
+    expect(result).toMatchObject({
+      reason: "disk_io",
+      outcome,
+      detail: expect.stringContaining(syscall + " " + code),
+    });
+  }),
+);
+
+it.effect("proves abstract exchange results against two held entries", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-proof-", {
+      createStateDir: true,
+    });
+    using home = openSecretStoreHome(fixture.baseDir, fixture.stateDir);
+    const dir = home.state;
+    using left = dir.directory("left", "private", true)!;
+    using right = dir.createFile("right");
+    const mount = dir.native.storeMount(dir.fd).id;
+    const read = () =>
+      Migration.readMoveResult([dir, "left", left], [dir, "right", right], mount, true);
+    expect(read()).toBe("before");
+    dir.native.rename(dir.fd, "left", dir.fd, "parked", "exclusive");
+    expect(read()).toBe("indeterminate");
+    dir.native.rename(dir.fd, "right", dir.fd, "left", "exclusive");
+    dir.native.rename(dir.fd, "parked", dir.fd, "right", "exclusive");
+    expect(read()).toBe("swapped");
+  }),
+);
+
+it.effect("preserves the base crash image when V1 writes after the commit temp sync", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-crash-readback-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    expect(yield* run(fixture, "upgrade", "upgrade_commit-marker:after-sync")).toBe(interruption);
+    const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+    const prepare = NodeFS.readFileSync(marker),
+      commit = NodeFS.readFileSync(marker + ".next");
+    expect(JSON.parse(prepare.toString()).phase).toBe("upgrade_prepare");
+    expect(JSON.parse(commit.toString()).phase).toBe("upgrade_commit");
+    const path = NodePath.join(fixture.stateDir, "secrets", record);
+    const tmp = path + "." + NodeCrypto.randomUUID() + ".tmp";
+    const updated = NodeCrypto.randomBytes(17);
+    NodeFS.writeFileSync(tmp, updated, { mode: 0o600 });
+    NodeFS.chmodSync(tmp, 0o600);
+    NodeFS.renameSync(tmp, path);
+    NodeFS.chmodSync(path, 0o600);
+    expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toEqual({
+      refuse: "unexpected_marker_temp",
+    });
+    expect((yield* Effect.flip(fixtureCli(fixture).run("recover"))).message).toContain(
+      "(unexpected_marker_temp)",
+    );
+    expect(NodeFS.readFileSync(marker).equals(prepare)).toBe(true);
+    expect(NodeFS.readFileSync(marker + ".next").equals(commit)).toBe(true);
+    expect(NodeFS.readFileSync(path).equals(updated)).toBe(true);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
 
 function observeStrongSync(trace: string[], names: ReadonlyArray<readonly [string, string]>) {
   const identities = new Map(

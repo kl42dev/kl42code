@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Offline maintenance owns the durable protocol and directory descriptors.
 import * as NodeCrypto from "node:crypto";
+import * as NodeOS from "node:os";
 import * as NodeUtil from "node:util";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -7,6 +8,8 @@ import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 
 import { resolveServiceDatabaseDirectories } from "../cloud/serviceUpdateFence.ts";
+import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
+import { errnoCodeOf } from "./protectedDirectory.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import { acquireLayoutLock, reserveStoreWriter, SecretStoreLockError } from "./SecretStoreLock.ts";
 import { withStoreWriter } from "./SecretStoreWriter.ts";
@@ -27,7 +30,7 @@ import {
   openSecretStoreBase,
   sameIdentity,
   type OpenSecretStoreHome,
-  type StoreBoundary,
+  type StoreBoundary as DiskBoundary,
   type StoreDirectory,
   type StoreFile,
 } from "./secretStoreFiles.ts";
@@ -160,6 +163,78 @@ function withHome(paths: MigrationPaths) {
   }
 }
 
+type Slot = readonly [
+  parent: StoreDirectory,
+  name: string,
+  entry?: Entry | undefined,
+  bytes?: Buffer | undefined,
+];
+type StoreBoundary = DiskBoundary & {
+  inspect?: (scope: DisposableStack) => Promise<Observed>;
+  key?: LocalKey | undefined;
+  control?: ReturnType<typeof markerProof>;
+  state?: StoreDirectory;
+  stage?: string;
+  cut?: boolean;
+};
+
+const markerProof = (file?: StoreFile) =>
+  file && { identity: file.identity, bytes: file.readBounded(MAX_LAYOUT_MARKER_BYTES) };
+const sameEntry = (a?: Pick<Entry, "identity">, b?: Pick<Entry, "identity">) =>
+  a && b ? sameIdentity(a.identity, b.identity) : a === b;
+
+export function readMoveResult(left: Slot, right: Slot, mount: string, exchange = false) {
+  using scope = new DisposableStack();
+  const open = ([parent, name]: Slot) => {
+    checkOperand(parent, mount, parent, false);
+    const stat = parent.statAt(name);
+    if (!stat) return undefined;
+    const entry = scope.use(
+      stat.kind === "directory"
+        ? parent.directory(name, "trusted")
+        : parent.file(name, stat, "trusted"),
+    );
+    if (!entry) throw new SecretStoreTransitionError("identity_mismatch");
+    checkOperand(parent, mount, entry, false);
+    return entry;
+  };
+  const matches = (entry: Entry | undefined, expected: Slot) =>
+    sameEntry(entry, expected[2]) &&
+    (!expected[3] ||
+      (entry &&
+        "readBounded" in entry &&
+        entry.readBounded(MAX_LAYOUT_MARKER_BYTES).equals(expected[3])));
+  const a = open(left),
+    b = open(right);
+  if (!left[2] || sameEntry(left[2], right[2])) return "indeterminate";
+  if (matches(a, left) && matches(b, right)) return "before";
+  if (matches(b, left) && (exchange ? matches(a, right) : !a))
+    return exchange ? "swapped" : "moved";
+  return "indeterminate";
+}
+
+function maintenanceFailure(
+  cause: unknown,
+  stage: string,
+  outcome: SecretStoreTransitionError["outcome"],
+) {
+  const operation = isSkillTreeNativeError(cause) ? cause.call : undefined;
+  const call =
+    operation &&
+    /^(?:renameat(?:2|x_np)?|unlinkat|mkdirat|openat|linkat|f?chmod|f?sync|fcntl|write|read|statx)$/.test(
+      operation,
+    )
+      ? operation
+      : undefined;
+  const errno = errnoCodeOf(cause);
+  const code = errno && Object.hasOwn(NodeOS.constants.errno, errno) ? errno : undefined;
+  return new SecretStoreTransitionError(
+    diskReason(cause),
+    [stage, call, code].filter(Boolean).join(" "),
+    outcome,
+  );
+}
+
 type SurvivorCheck = (name?: string) => Promise<void>;
 
 async function publishJournal(
@@ -174,6 +249,8 @@ async function publishJournal(
   if (decodeSecretStoreJournal(bytes) === null || bytes.length > MAX_LAYOUT_MARKER_BYTES) {
     throw new SecretStoreTransitionError("invalid_journal");
   }
+  if (!NodeUtil.isDeepStrictEqual(markerProof(prior), fault.control))
+    throw new SecretStoreTransitionError("identity_mismatch", boundary, "indeterminate");
   using next = state.createFile(SECRET_STORE_LAYOUT_NEXT_FILENAME);
   next.writeTemporaryBytes(bytes, `${boundary}-marker`, fault);
   next.sync(`${boundary}-marker`, fault);
@@ -188,20 +265,24 @@ async function publishJournal(
     } catch {} // Preserve the verification reason if cleanup also fails.
     throw reason;
   }
-  next.assertAttached();
-  prior?.assertUnchanged();
-  state.native.rename(
-    state.fd,
+  using scope = new DisposableStack();
+  const staged = readJournal(state, next.name, scope);
+  if (!staged || !sameEntry(next, staged.file) || !bytes.equals(staged.bytes))
+    throw new SecretStoreTransitionError("identity_mismatch", boundary, "indeterminate");
+  await relocate(
+    staged.file,
+    state,
     next.name,
-    state.fd,
+    state,
     SECRET_STORE_LAYOUT_FILENAME,
-    prior === undefined ? "exclusive" : "plain",
+    boundary,
+    fault,
+    { bytes, prior },
   );
-  fault(`${boundary}:after-rename`);
-  state.sync(`${boundary}-marker-parent`, fault);
+  fault.control = { identity: next.identity, bytes };
 }
 
-function relocate(
+async function relocate(
   entry: StoreDirectory | StoreFile,
   from: StoreDirectory,
   source: string,
@@ -209,14 +290,38 @@ function relocate(
   target: string,
   boundary: string,
   fault: StoreBoundary,
+  journal?: { bytes: Buffer; prior: StoreFile | undefined },
 ) {
-  fault(`${boundary}:before-rename`);
-  entry.assertAttached();
-  to.assertAttached();
-  from.native.rename(from.fd, source, to.fd, target, "exclusive");
-  fault(`${boundary}:after-rename`);
-  to.sync(`${boundary}-destination`, fault);
-  from.sync(`${boundary}-source`, fault);
+  if (!journal) fault(`${boundary}:before-rename`);
+  const mount = from.native.storeMount(from.fd).id;
+  const left: Slot = [from, source, entry, journal?.bytes];
+  const right: Slot = [to, target, journal?.prior, journal && fault.control?.bytes];
+  try {
+    if (readMoveResult(left, right, mount) !== "before")
+      throw new SecretStoreTransitionError("identity_mismatch");
+    for (const operand of [entry, to, journal?.prior])
+      if (operand) checkOperand(from, mount, operand);
+    from.native.rename(from.fd, source, to.fd, target, journal?.prior ? "plain" : "exclusive");
+    fault(`${boundary}:after-rename`);
+    to.sync(journal ? `${boundary}-marker-parent` : `${boundary}-destination`, fault);
+    if (from !== to) from.sync(`${boundary}-source`, fault);
+    if (readMoveResult(left, right, mount) !== "moved")
+      throw new SecretStoreTransitionError("identity_mismatch");
+  } catch (cause) {
+    if (fault.cut) throw cause;
+    let outcome: ReturnType<typeof readMoveResult> = "indeterminate";
+    try {
+      using scope = new DisposableStack();
+      const fresh = await fault.inspect!(scope);
+      if (
+        [from, to].every((dir) => sameEntry(dir, fault.state) || sameEntry(dir, fresh.operation)) &&
+        (journal || NodeUtil.isDeepStrictEqual(fault.control, markerProof(fresh.marker)))
+      ) {
+        outcome = readMoveResult(left, right, mount);
+      }
+    } catch {} // An unreadable attachment cannot prove either outcome.
+    throw maintenanceFailure(cause, fault.stage ?? boundary, outcome);
+  }
 }
 
 async function unlink(
@@ -338,12 +443,12 @@ type Transition = "upgrade" | "downgrade";
 type Entry = StoreDirectory | StoreFile;
 type StorageProof = { mount: string; endpoints: ReadonlyArray<Entry["identity"] | undefined> };
 
-function checkOperand(parent: StoreDirectory, mount: string, entry: Entry) {
+function checkOperand(parent: StoreDirectory, mount: string, entry: Entry, rights = true) {
   const { native } = parent;
   if ("parent" in entry) entry.assertUnchanged();
   else entry.assertAttached();
   for (;;) {
-    native.checkStoreOperand(entry.fd, entry.stat.isDirectory());
+    if (rights) native.checkStoreOperand(entry.fd, entry.stat.isDirectory());
     const slot = "location" in entry ? entry.location : entry;
     if ("parent" in slot) slot.parent.requireExactName(slot.name);
     const fresh = !("parent" in slot)
@@ -459,6 +564,7 @@ async function beginTransition(
   const source = upgrading ? observed.legacy : observed.sealed;
   if (!source) throw new SecretStoreTransitionError("legacy_store_uninitialized");
   const key = observed.key?.key ?? scope.use(createLocalKey(home, fault));
+  fault.key = key;
   key.syncForPrepare(fault);
   home.base.sync("prepare-key-directory", fault);
   const sourceRecords = await scanDurableRecords(source, upgrading ? undefined : key, (file) =>
@@ -758,20 +864,41 @@ export async function runSecretStoreTransition(
     readonly lease: { readonly mode: "exclusive" | "shared"; assertHeld(stateDir: string): void };
     readonly previousBuild?: string;
     readonly storage?: StorageProof;
-    readonly fault?: StoreBoundary;
+    readonly fault?: DiskBoundary;
   },
 ) {
   if (input.lease.mode !== "exclusive") throw new SecretStoreTransitionError("layout_recovery");
   input.lease.assertHeld(input.stateDir);
   const fault: StoreBoundary = (boundary) => {
+    fault.stage = boundary;
+    fault.cut = true;
     input.signal?.throwIfAborted();
     input.fault?.(boundary);
+    fault.cut = false;
   };
   const direction =
     input.command === "upgrade" || input.command === "downgrade" ? input.command : undefined;
   using lifetime = new DisposableStack();
   const storage = direction && lifetime.use(holdConversionStorage(input, direction, input.storage));
   const home = storage?.home ?? lifetime.use(withHome(input));
+  fault.state = home.state;
+  fault.inspect = async (scope) => {
+    input.lease.assertHeld(input.stateDir);
+    const reopened = scope.use(withHome(input));
+    if (!sameEntry(home.base, reopened.base) || !sameEntry(home.state, reopened.state))
+      throw new SecretStoreTransitionError("identity_mismatch");
+    const fresh = await observe(reopened, scope);
+    if (
+      typeof fresh.action !== "string" ||
+      !sameEntry(fault.key, fresh.key?.key) ||
+      fault.key?.id !== fresh.key?.key?.id
+    )
+      throw new SecretStoreTransitionError("identity_mismatch");
+    const mount = home.base.native.storeMount(home.base.fd).id;
+    for (const item of [reopened.state, fresh.key?.file, fresh.marker, fresh.next])
+      if (item) checkOperand(reopened.base, mount, item, false);
+    return fresh;
+  };
   home.base.maintenance = home.state.maintenance = fault;
   let entered = false;
   for (;;) {
@@ -783,6 +910,8 @@ export async function runSecretStoreTransition(
     } catch (cause) {
       throw new SecretStoreTransitionError(diskReason(cause));
     }
+    fault.control = markerProof(observed.marker);
+    fault.key = observed.key?.key;
     const { phase, action, keyId, recordTemp } = observed;
     if (typeof action !== "string") throw new SecretStoreTransitionError(action.refuse);
     if (
@@ -824,7 +953,12 @@ const withMaintenanceTask = Effect.fn("SecretStoreMigration.withMaintenanceTask"
       const result = run(abort.signal).then(
         (value) => ({ value }) as const,
         (cause: unknown) =>
-          ({ failure: new SecretStoreTransitionError(diskReason(cause)) }) as const,
+          ({
+            failure:
+              cause instanceof SecretStoreTransitionError
+                ? cause
+                : new SecretStoreTransitionError(diskReason(cause)),
+          }) as const,
       );
       return { abort, result };
     }),

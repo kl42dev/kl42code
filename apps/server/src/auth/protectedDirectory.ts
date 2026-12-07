@@ -42,7 +42,7 @@ export interface EnsureProtectedDirectoryOptions {
   readonly syncParentOnCreate?: boolean | undefined;
 }
 
-const errnoCodeOf = (cause: unknown): string | undefined =>
+export const errnoCodeOf = (cause: unknown): string | undefined =>
   cause instanceof Error && "code" in cause && typeof cause.code === "string"
     ? cause.code
     : undefined;

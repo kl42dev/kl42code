@@ -94,9 +94,25 @@ export class SecretStoreTransitionError extends Error {
 
   readonly reason: MigrationReason;
 
-  constructor(reason: MigrationReason) {
+  readonly detail: string | undefined;
+  readonly outcome:
+    | "before"
+    | "moved"
+    | "swapped"
+    | "indeterminate"
+    | "interrupted"
+    | "aborted"
+    | undefined;
+
+  constructor(
+    reason: MigrationReason,
+    detail?: string,
+    outcome?: SecretStoreTransitionError["outcome"],
+  ) {
     super(`Secret-store maintenance refused (${reason}).`);
     this.reason = reason;
+    this.detail = detail;
+    this.outcome = outcome;
   }
 }
 
@@ -109,7 +125,8 @@ export function diskReason(cause: unknown): MigrationReason {
     return cause.reason;
   }
   if (typeof cause === "object" && cause !== null && "code" in cause) {
-    if (cause.code === "EACCES" || cause.code === "EPERM") return "unreadable_image";
+    if (cause.code === "EACCES" || cause.code === "EPERM" || cause.code === "EROFS")
+      return "unreadable_image";
     if (cause.code === "ENOSPC" || cause.code === "EDQUOT") return "disk_full";
   }
   if (isSkillTreeNativeError(cause)) {
