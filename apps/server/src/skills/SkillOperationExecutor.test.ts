@@ -927,6 +927,82 @@ describe("SkillOperationExecutor", () => {
       }).pipe(Effect.provide(runLayer)),
   );
 
+  it.effect.each(["forward", "inverse"] as const)(
+    "answers busy for a %s Apply miss sampled under maintenance despite a replacement owner (R-99v)",
+    (direction) =>
+      Effect.gen(function* () {
+        const missRead = yield* Deferred.make<void>();
+        const deliverMiss = yield* makeGate();
+        const maintenanceEntered = yield* Deferred.make<void>();
+        const finishMaintenance = yield* makeGate();
+        const sealEntered = yield* Deferred.make<void>();
+        const finishSeal = yield* makeGate();
+        let firstLookup = true;
+        const { executor, reviews, journal } = yield* makeHarness({
+          wrapJournal: (journal) => ({
+            ...journal,
+            findByRequest: (...args) => {
+              const read = journal.findByRequest(...args);
+              if (!firstLookup) return read;
+              firstLookup = false;
+              return read.pipe(
+                Effect.tap((row) => {
+                  assert.isUndefined(row);
+                  return Deferred.succeed(missRead, undefined).pipe(
+                    Effect.andThen(Deferred.await(deliverMiss)),
+                  );
+                }),
+              );
+            },
+          }),
+        });
+        yield* executor.classifyOnStart();
+        const review = yield* issueReview(reviews, {
+          action: direction === "forward" ? "setup" : "undo-setup",
+        });
+        const input = callerReadRequest(review.reviewId, `r99v-${direction}`);
+        const maintenance = yield* Effect.forkScoped(
+          executor.withMaintenancePermit(
+            Deferred.succeed(maintenanceEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(finishMaintenance)),
+            ),
+          ),
+        );
+        yield* Deferred.await(maintenanceEntered);
+        const probe = yield* Effect.forkScoped(
+          Effect.flip(executor.probeApply({ ...input, direction })),
+        );
+        yield* Deferred.await(missRead);
+        yield* Deferred.succeed(finishMaintenance, undefined);
+        yield* Fiber.join(maintenance);
+        const owner = yield* Effect.forkScoped(
+          Effect.flip(
+            executor.execute({
+              ...input,
+              direction: direction === "forward" ? "forward" : "undo",
+              placementReplay: true,
+              seal: () =>
+                Deferred.succeed(sealEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(finishSeal)),
+                  Effect.andThen(
+                    Effect.fail(new Executor.SkillOperationExecutorError({ reason: "changed" })),
+                  ),
+                ),
+            }),
+          ),
+        );
+        yield* Deferred.await(sealEntered);
+        yield* Deferred.succeed(deliverMiss, undefined);
+        probe.currentDispatcher.flush();
+        const completedBeforeOwner = probe.pollUnsafe() !== undefined;
+        yield* Deferred.succeed(finishSeal, undefined);
+        assert.strictEqual((yield* Fiber.join(owner)).reason, "changed");
+        assert.isUndefined(yield* journal.findByRequest(SESSION_1, input.requestId));
+        assert.strictEqual((yield* Fiber.join(probe)).reason, "busy");
+        assert.isTrue(completedBeforeOwner);
+      }).pipe(Effect.provide(runLayer)),
+  );
+
   it.effect(
     "keeps only the published owner's review across last close and drops it on every admission exit (R-99j)",
     () =>

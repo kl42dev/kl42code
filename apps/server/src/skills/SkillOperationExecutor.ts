@@ -835,10 +835,10 @@ const make = Effect.gen(function* () {
     const existing = yield* findOperationByRequest(context.request);
     if (existing === undefined) {
       if (context.request.placementReplay && context.identity.operationClass === "filesystem") {
+        if (activeMatch.kind === "occupied") return yield* executorError("busy");
         const now = matchActiveOwner(context);
         if (now.kind === "exact") return yield* awaitOwner(now.owner, false);
-        if (activeMatch.kind === "occupied" || now.kind === "occupied")
-          return yield* executorError("busy");
+        if (now.kind === "occupied") return yield* executorError("busy");
       }
       return null;
     }
