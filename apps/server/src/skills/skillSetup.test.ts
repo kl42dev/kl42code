@@ -62,6 +62,37 @@ describe("skillSetup", () => {
             "create-claude",
             "create-claude-skills",
           ]);
+          assert.deepStrictEqual(preview.wirePreview.action, { kind: "setup" });
+          assert.propertyVal(preview.wirePreview, "reviewId", preview.reviewId);
+          assert.propertyVal(preview.wirePreview, "expiresAt", preview.expiresAt);
+          assert.deepStrictEqual(preview.wirePreview.undo, { available: true });
+          assert.deepStrictEqual(preview.wirePreview.readiness, []);
+          assert.notProperty(preview.wirePreview, "setupAcknowledgement");
+          assert.deepStrictEqual(
+            preview.wirePreview.targets.map(({ path, before, after, gitEffect }) => [
+              path,
+              before.entryKind,
+              after.entryKind,
+              gitEffect,
+            ]),
+            [
+              [fixture.path.join(fixture.repository, ".agents"), "absent", "directory", "none"],
+              [
+                fixture.path.join(fixture.repository, ".agents/skills"),
+                "absent",
+                "directory",
+                "none",
+              ],
+              [fixture.path.join(fixture.repository, ".claude"), "absent", "directory", "none"],
+              [
+                fixture.path.join(fixture.repository, ".claude/skills"),
+                "absent",
+                "link",
+                "stageable-alias",
+              ],
+            ],
+          );
+          assert.isNull(preview.wirePreview.targets[3]!.after.treeFingerprint);
           assert.lengthOf(fixture.workerEvents, 0);
 
           const applied = yield* fixture.setup.applySetup({
@@ -91,6 +122,14 @@ describe("skillSetup", () => {
             NodeFS.readlinkSync(fixture.path.join(fixture.repository, ".claude", "skills")),
             "../.agents/skills",
           );
+          const unchanged = yield* fixture.setup.previewSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            destination: { kind: "registered", projectId: PRIMARY_PROJECT_ID },
+            includeClaudeAlias: false,
+          });
+          assert.strictEqual(unchanged.status, "already-satisfied");
+          assert.notProperty(unchanged, "reviewId");
 
           const settledBeforeReplay = fixture.workerEvents.filter(
             (event) => event.type === "settled",
@@ -122,6 +161,13 @@ describe("skillSetup", () => {
             "remove-agents-skills",
             "remove-agents",
           ]);
+          assert.notProperty(undoPreview.wirePreview, "setupAcknowledgement");
+          assert.deepStrictEqual(undoPreview.wirePreview.undo, {
+            available: false,
+            reason: "undo-unavailable",
+          });
+          assert.strictEqual(undoPreview.wirePreview.direction, "undo");
+          assert.strictEqual(undoPreview.wirePreview.targets[0]!.gitEffect, "none");
 
           const undone = yield* fixture.setup.applyUndoSetup({
             session: otherSession,

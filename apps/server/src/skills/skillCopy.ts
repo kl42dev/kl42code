@@ -100,6 +100,7 @@ import {
 } from "./skillCopySteps.ts";
 import { preferKnownIdentity, sameIdentity } from "./skillIdentity.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
+import * as Preview from "./skillPlacementPreview.ts";
 import {
   buildSkillRootClaims,
   composeProjectLiveCheck,
@@ -218,6 +219,7 @@ export type CopyInstallRefusalReason =
   | "invalid-evidence"
   | "expired"
   | "generation-ended"
+  | "preview-too-large"
   | "storage-error";
 
 export type CopyUpdateRefusalReason =
@@ -241,6 +243,7 @@ export interface CopyInstallPreviewInput {
 export type CopyInstallPreviewResult =
   | {
       readonly status: "ready";
+      readonly wirePreview: Preview.ReadyPlacementPreview;
       readonly reviewId: SkillOps.SkillOperationReviewId;
       readonly expiresAt: number;
       readonly targetIdentity: SkillOps.SkillOperationTargetIdentity;
@@ -285,6 +288,10 @@ export interface CopyInstallApplyInput {
   readonly checkLive?: Effect.Effect<boolean, SqlError.SqlError>;
 }
 
+type CopySourceWitness = SkillMutationSourceRef & {
+  readonly checkoutIntent?: SkillMutationDestination;
+};
+
 export interface CopyUpdatePreviewInput {
   readonly session: SkillMutationSession;
   readonly environmentId: EnvironmentId;
@@ -292,12 +299,13 @@ export interface CopyUpdatePreviewInput {
   readonly ref: LibraryMaterializeRef;
   readonly spaceHint?: string | undefined;
   readonly overwriteEdited?: boolean | undefined;
-  readonly sourceWitness?: SkillMutationSourceRef | undefined;
+  readonly sourceWitness?: CopySourceWitness | undefined;
 }
 
 export type CopyUpdatePreviewResult =
   | {
       readonly status: "ready";
+      readonly wirePreview: Preview.ReadyPlacementPreview;
       readonly reviewId: SkillOps.SkillOperationReviewId;
       readonly expiresAt: number;
       readonly placementId: SkillPlacementId;
@@ -356,12 +364,13 @@ export interface CopyRemovePreviewInput {
   readonly environmentId: EnvironmentId;
   readonly placementId: SkillPlacementId;
   readonly overwriteEdited?: boolean | undefined;
-  readonly sourceWitness?: SkillMutationSourceRef | undefined;
+  readonly sourceWitness?: CopySourceWitness | undefined;
 }
 
 export type CopyRemovePreviewResult =
   | {
       readonly status: "ready";
+      readonly wirePreview: Preview.ReadyPlacementPreview;
       readonly reviewId: SkillOps.SkillOperationReviewId;
       readonly expiresAt: number;
       readonly placementId: SkillPlacementId;
@@ -548,7 +557,7 @@ const verifyOptionalSourceWitness = Effect.fn("skillCopy.verifyOptionalSourceWit
   deps: Pick<CopyDependencies, "source">,
   input: {
     readonly session: SkillMutationSession;
-    readonly sourceWitness: SkillMutationSourceRef | undefined;
+    readonly sourceWitness: CopySourceWitness | undefined;
     readonly witness: SkillCheckoutWitness;
     readonly proved: ProvedTarget;
     readonly leaf: string;
@@ -577,7 +586,7 @@ const verifyOptionalSourceWitness = Effect.fn("skillCopy.verifyOptionalSourceWit
     deps.source.proveSourceWithGeneration(
       input.session,
       input.sourceWitness,
-      input.witness.requested,
+      input.sourceWitness.checkoutIntent ?? input.witness.requested,
     ),
   );
   if (Result.isFailure(sourceResult)) {
@@ -631,7 +640,7 @@ const proveAndClassifyOwnedCopyForPreview = Effect.fn(
     readonly overwriteEdited: boolean;
     readonly session: SkillMutationSession;
     readonly placementId: SkillPlacementId;
-    readonly sourceWitness?: SkillMutationSourceRef | undefined;
+    readonly sourceWitness?: CopySourceWitness | undefined;
   },
 ): Effect.fn.Return<OwnedCopyProofOutcome, never> {
   const decideFor = (classificationInput: CopyTreeClassificationInput) =>
@@ -1347,8 +1356,10 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
     preconditionDigest,
   };
 
+  const preview = Preview.copyPreview(metadata.mode, proved, packet);
   const issuedResult = yield* Effect.result(
     deps.reviews.issue({
+      preview,
       environmentId: input.environmentId,
       sessionId: input.session.sessionId,
       authority: input.session.authority,
@@ -1368,6 +1379,7 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
 
   return {
     status: "ready",
+    wirePreview: preview(issuedResult.success),
     reviewId: issuedResult.success.reviewId,
     expiresAt: issuedResult.success.expiresAt,
     targetIdentity: proved.targetIdentity,
@@ -1759,8 +1771,10 @@ export const previewCopyUpdate = Effect.fn("skillCopy.previewCopyUpdate")(functi
     preconditionDigest,
   };
 
+  const preview = Preview.copyPreview(metadata.mode, snapshot, packet);
   const issuedResult = yield* Effect.result(
     deps.reviews.issue({
+      preview,
       environmentId: input.environmentId,
       sessionId: input.session.sessionId,
       authority: input.session.authority,
@@ -1781,6 +1795,7 @@ export const previewCopyUpdate = Effect.fn("skillCopy.previewCopyUpdate")(functi
 
   return {
     status: "ready",
+    wirePreview: preview(issuedResult.success),
     reviewId: issuedResult.success.reviewId,
     expiresAt: issuedResult.success.expiresAt,
     placementId: snapshot.placementId,
@@ -2039,8 +2054,10 @@ export const previewCopyRemove = Effect.fn("skillCopy.previewCopyRemove")(functi
     preconditionDigest,
   };
 
+  const preview = Preview.copyPreview(metadata.mode, snapshot);
   const issuedResult = yield* Effect.result(
     deps.reviews.issue({
+      preview,
       environmentId: input.environmentId,
       sessionId: input.session.sessionId,
       authority: input.session.authority,
@@ -2061,6 +2078,7 @@ export const previewCopyRemove = Effect.fn("skillCopy.previewCopyRemove")(functi
 
   return {
     status: "ready",
+    wirePreview: preview(issuedResult.success),
     reviewId: issuedResult.success.reviewId,
     expiresAt: issuedResult.success.expiresAt,
     placementId: snapshot.placementId,

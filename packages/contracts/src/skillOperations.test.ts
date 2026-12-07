@@ -316,6 +316,23 @@ it("keeps repair acknowledgement disclosures and alternate dispositions in the r
     targets: [],
   };
   assert.isTrue(valid(refused));
+  const manualClear = {
+    ...refused,
+    reason: "repair-manual-clear",
+    correctiveAction: "Move the remaining slots aside manually and preview again.",
+    targets: [
+      {
+        ...target,
+        path: "/checkout/.t3-skill-quarantine-example",
+        gitEffect: "none",
+        inverse: { available: false, reason: "undo-unavailable" },
+        before: { entryKind: "other", treeFingerprint: null },
+        after: { entryKind: "other", treeFingerprint: null },
+      },
+    ],
+  };
+  assert.equal(encodePreview(manualClear)._tag, "Some");
+  assert.deepEqual(decodePreview(manualClear), encodePreview(manualClear));
   assert.isTrue(valid({ ...refused, kind: "unchanged", reason: "already-current" }));
   assert.isFalse(valid({ ...refused, reviewId: opId }));
 

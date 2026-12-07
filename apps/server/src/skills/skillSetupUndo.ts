@@ -21,6 +21,7 @@ import {
 } from "./SkillOperationObservation.ts";
 import type * as Reviews from "./SkillOperationReviews.ts";
 import { buildSetupClaims, composeProjectLiveCheck } from "./skillOperationClaims.ts";
+import type { ReadyPlacementPreview } from "./skillPlacementPreview.ts";
 import {
   CLAUDE_TARGET_DIGEST,
   decodeSetupForwardPlan,
@@ -84,6 +85,7 @@ export type SkillSetupUndoRefusalReason =
   | "invalid-evidence"
   | "expired"
   | "generation-ended"
+  | "preview-too-large"
   | "worker-lost"
   | "result-undeliverable"
   | "io"
@@ -98,6 +100,7 @@ export type SkillSetupUndoPreviewInput = {
 export type SkillSetupUndoPreviewResult =
   | {
       readonly status: "ready";
+      readonly wirePreview: ReadyPlacementPreview;
       readonly reviewId: SkillOps.SkillOperationReviewId;
       readonly expiresAt: number;
       readonly originalOpId: SkillOps.SkillOperationId;

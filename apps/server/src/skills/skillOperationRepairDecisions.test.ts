@@ -1,5 +1,9 @@
 import { assert, describe, it } from "@effect/vitest";
-import { SkillOperationReason } from "@t3tools/contracts/skillOperations";
+import {
+  SkillOperationPreviewResult,
+  SkillOperationReason,
+  SkillOperationTargetIdentity,
+} from "@t3tools/contracts/skillOperations";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -30,7 +34,9 @@ import {
   type CopyRepairSourceStepSnapshot,
   type CopyRepairRefusalReason,
 } from "./skillOperationRepairDecisions.ts";
+import { refusedRepairSlots } from "./skillPlacementPreview.ts";
 
+const isWirePreview = Schema.is(SkillOperationPreviewResult);
 const ABSENT_SLOTS: CopyRepairObservedSlots = {
   quarantine: "absent",
   stage: "absent",
@@ -1001,6 +1007,32 @@ describe("decideCopyRepair", () => {
       assert.strictEqual(blocked.unavailable.restore?.reason, "checkout-unregistered");
       assert.strictEqual(blocked.unavailable["restore-saved"]?.reason, "checkout-unregistered");
     }
+  });
+
+  it("keeps bounded manual-clear guidance with separate observed paths and refuses an oversized slot path (R-99g)", () => {
+    const targetIdentity = SkillOperationTargetIdentity.make("skill:v1:" + "a".repeat(64));
+    const path = "/" + "é".repeat(1500) + "/slot";
+    const secondPath = path + "-2";
+    const build = (paths: ReadonlyArray<string>) =>
+      refusedRepairSlots({ kind: "remove-copy" }, targetIdentity, paths);
+    const several = build([path, secondPath]);
+    assert.deepStrictEqual(
+      several.targets.map((target) => target.path),
+      [path, secondPath],
+    );
+    assert.isTrue(isWirePreview(several));
+    assert.notInclude(several.correctiveAction ?? "", path);
+    assert.include(several.correctiveAction ?? "", "manually");
+    assert.include(
+      several.correctiveAction,
+      "storage cleanup may delete that folder together with the worktree that contains it",
+    );
+    assert.include(several.correctiveAction, "keep anything you want from it somewhere else first");
+    assert.notInclude(several.correctiveAction, "ownership is released");
+    assert.notInclude(several.correctiveAction, "slots remain,");
+    const over = build([path, "/" + "é".repeat(2048)]);
+    assert.deepStrictEqual(over, { ...several, targets: [] });
+    assert.isTrue(isWirePreview(over));
   });
 });
 

@@ -11,6 +11,7 @@ import type * as Worker from "./SkillMutationWorker.ts";
 import { SkillOperationExecutorError } from "./SkillOperationObservation.ts";
 import type { CopyProvenanceKind } from "./skillCopyProvenance.ts";
 import type { CopyLibraryPublishPlan, CopyLibrarySource } from "./skillMutationWorkerMain.ts";
+import * as Archive from "./skillTreeArchive.ts";
 
 export type CopyPlan = CopyLibraryPublishPlan;
 
@@ -35,6 +36,7 @@ export interface PreparedCopyPacket {
   readonly fileCount: number;
   readonly totalBytes: number;
   readonly executableCount: number;
+  readonly archiveBytes: number;
 }
 
 export interface CopyPacketDependencies {
@@ -122,6 +124,10 @@ export const buildCopyPacket = Effect.fn("skillCopyPacket.buildCopyPacket")(func
     fileCount: prepared.fileCount,
     totalBytes: prepared.totalBytes,
     executableCount,
+    archiveBytes: planned.plan.entryPaths.reduce(
+      (size, path) => size + Archive.skillTreeArchiveRecordByteLength(Buffer.byteLength(path), 0),
+      Archive.SKILL_TREE_ARCHIVE_HEADER_BYTES + prepared.totalBytes,
+    ),
   };
 });
 

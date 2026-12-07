@@ -634,6 +634,16 @@ describe("skillOperationRepair — Repair 1 (Intact quarantine restore)", () => 
           assert.strictEqual(repPrev.disposition, "restore");
           assert.strictEqual(repPrev.finishDisposition, "restored");
           assert.deepStrictEqual(repPrev.steps, ["ensure-git-exclude", "restore-quarantine"]);
+          const restored = repPrev.wirePreview.targets[0]!;
+          assert.strictEqual(restored.path, leafPath);
+          assert.strictEqual(restored.before.entryKind, "absent");
+          assert.strictEqual(restored.after.entryKind, "directory");
+          assert.strictEqual(restored.after.treeFingerprint, remPrev.beforeTree.rawFingerprint);
+          assert.strictEqual(restored.gitEffect, "stageable-copy");
+          assert.deepStrictEqual(restored.inverse, {
+            available: false,
+            reason: "undo-unavailable",
+          });
 
           const repApplied = yield* placements.applyCopyRepair({
             session: SESSION,
@@ -1075,6 +1085,7 @@ describe("skillOperationRepair — Repair 2 (Partial discard restore-saved & rep
         let origRemoveOpId!: SkillOperationId;
         let installedPlacementId!: SkillPlacementId;
         let originalInstalledFingerprint!: string;
+        let expectedArchiveFingerprint!: string;
         let originalIno!: bigint;
 
         // Phase 1: install edited Copy, then run Remove with a real worker exit after the first unlink inside discard.
@@ -1123,6 +1134,7 @@ describe("skillOperationRepair — Repair 2 (Partial discard restore-saved & rep
           if (remPrev.status !== "ready") return;
 
           // Arm the child worker to exit immediately after unlinking the first file during discard.
+          expectedArchiveFingerprint = remPrev.beforeTree.descriptorDigest;
           NodeFS.writeFileSync(markerFlag, "armed");
           const remRes = yield* placements.applyCopyRemove({
             session: SESSION,
@@ -1275,6 +1287,18 @@ await runSkillMutationWorker({
           assert.strictEqual(prevSaved.finishDisposition, "restored");
           assert.strictEqual(prevSaved.manualClearNotice?.reason, "repair-manual-clear");
           assert.deepStrictEqual(prevSaved.steps, ["publish-saved-archive"]);
+          assert.deepStrictEqual(
+            prevSaved.wirePreview.manualClearNotice,
+            prevSaved.manualClearNotice,
+          );
+          assert.strictEqual(
+            prevSaved.wirePreview.targets[0]!.after.treeFingerprint,
+            expectedArchiveFingerprint,
+          );
+          const wireJson = JSON.stringify(prevSaved.wirePreview);
+          assert.notInclude(wireJson, archivePath);
+          assert.notInclude(wireJson, "archiveSha256");
+          assert.notInclude(wireJson, "preconditionDigest");
 
           const applied = yield* placements.applyCopyRepair({
             session: SESSION,
@@ -1678,6 +1702,12 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
 
         let blockDiscard = false;
         let failPublishCopyOnce = false;
+        const lateOccupants = [
+          { kind: "file", identity: { dev: 1n, ino: 2n } },
+          { kind: "link", identity: { dev: 1n, ino: 3n }, target: "elsewhere" },
+          { kind: "directory", identity: { dev: 1n, ino: 4n } },
+        ] as const;
+        let nextOccupant: (typeof lateOccupants)[number] | undefined;
 
         yield* Effect.gen(function* () {
           const startup = yield* Startup.SkillOperationStartup;
@@ -1740,6 +1770,23 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           // Clear quarantine slot manually -> acknowledge offered alongside restore-saved.
           const qAbsent = fx.path.join(fx.repo, `.t3-skill-quarantine-${absentOpId}`);
           NodeFS.rmSync(qAbsent, { recursive: true, force: true });
+
+          for (const occupant of lateOccupants) {
+            nextOccupant = occupant;
+            const preview = yield* placements.previewCopyRepair({
+              session: SESSION,
+              environmentId: ENV_ID,
+              opId: absentOpId,
+              disposition: "acknowledge",
+            });
+            assert.isUndefined(nextOccupant);
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") throw new Error("Expected occupant acknowledgement");
+            assert.strictEqual(preview.disclosures.reconciledLeafState, "unadopted-occupant");
+            const { before, after } = preview.wirePreview.targets[0]!;
+            assert.strictEqual(before.entryKind, occupant.kind);
+            assert.deepStrictEqual(after, before);
+          }
 
           // Drift check: preview clean, then reintroduce a stage slot before Apply -> refused "changed"!
           const driftPrev = yield* placements.previewCopyRepair({
@@ -1852,6 +1899,11 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           });
           assert.strictEqual(ackForeignPrev.status, "ready");
           if (ackForeignPrev.status !== "ready") return;
+          const kept = ackForeignPrev.wirePreview.targets[0]!;
+          assert.strictEqual(kept.path, leafForeignPath);
+          assert.strictEqual(kept.gitEffect, "none");
+          assert.deepStrictEqual(kept.before, kept.after);
+          assert.isNotNull(kept.before.treeFingerprint);
           assert.strictEqual(ackForeignPrev.disclosures.unadoptedLeafPreserved, !legacyReuse);
           assert.strictEqual(ackForeignPrev.disclosures.releasesOwnership, !legacyReuse);
           assert.strictEqual(
@@ -2119,6 +2171,15 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
                     );
                   }
                   return real.publishCopy(proof, expected, opId, copyPlan);
+                },
+                observe: (...args) => {
+                  const [proof, slot] = args;
+                  if (slot !== undefined || nextOccupant === undefined)
+                    return real.observe(...args);
+                  assert.isTrue("entry" in proof && proof.entry.kind === "absent");
+                  const occupant = nextOccupant;
+                  nextOccupant = undefined;
+                  return Effect.succeed(occupant);
                 },
                 dispatch: (job) =>
                   blockDiscard && job.op === "discard"
@@ -3436,6 +3497,7 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           if (verifyWorkerRefused.status === "refused") {
             assert.strictEqual(verifyWorkerRefused.reason, "busy");
             assert.deepStrictEqual(verifyWorkerRefused.offeredDispositions, []);
+            assert.notProperty(verifyWorkerRefused, "wirePreview");
           }
 
           // 6. Apply seal preserves busy and storage-error instead of flattening to changed.
@@ -3762,6 +3824,12 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           if (slotBlockedPrev.status === "refused") {
             assert.strictEqual(slotBlockedPrev.reason, "repair-manual-clear");
             assert.include(slotBlockedPrev.guidance, wtSlotDir);
+            assert.strictEqual(slotBlockedPrev.wirePreview?.kind, "refused");
+            assert.notInclude(slotBlockedPrev.wirePreview?.correctiveAction ?? "", wtSlotDir);
+            const slot = slotBlockedPrev.wirePreview?.targets[0];
+            assert.strictEqual(slot?.path, wtSlotDir);
+            assert.deepStrictEqual(slot?.before, { entryKind: "other", treeFingerprint: null });
+            assert.deepStrictEqual(slot?.before, slot?.after);
           }
 
           // Manually clear wtSlotDir (leaving wtLeafFile untouched) -> acknowledge now offers checkout-unregistered.
@@ -3780,6 +3848,9 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           assert.isFalse(ackPrev.disclosures.checkoutGone);
           assert.isTrue(ackPrev.disclosures.releasesOwnership);
           assert.isTrue(ackPrev.disclosures.dropsSavedUndo);
+          assert.deepStrictEqual(ackPrev.wirePreview.disclosures, ackPrev.disclosures);
+          assert.deepStrictEqual(ackPrev.wirePreview.targets, []);
+          assert.notProperty(ackPrev.wirePreview, "setupAcknowledgement");
           const summary = ackPrev.disclosures.reviewSummary ?? "";
           assert.include(summary, "still there");
           assert.include(summary, "no longer manages");
@@ -4568,6 +4639,11 @@ describe("skillOperationRepair — Repair 3 (Acknowledge: present, verified-gone
           assert.strictEqual(row4Prev.finishDisposition, "resolved");
           assert.strictEqual(row4Prev.disclosures.reconciledLeafState, "before-tree");
           assert.isFalse(row4Prev.disclosures.releasesOwnership);
+          assert.strictEqual(remPrev.classification, "unchanged");
+          const reviewedImage = remPrev.wirePreview.targets[0]!.before;
+          assert.strictEqual(reviewedImage.treeFingerprint, remPrev.beforeTree.descriptorDigest);
+          assert.deepStrictEqual(row4Prev.wirePreview.targets[0]!.before, reviewedImage);
+          assert.deepStrictEqual(row4Prev.wirePreview.targets[0]!.after, reviewedImage);
 
           // 6. Apply acknowledge: retires parent + failed child, keeps placement ownership, preserves skill files!
           const row4Applied = yield* placements.applyCopyRepair({

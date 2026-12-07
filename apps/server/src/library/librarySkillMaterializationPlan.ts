@@ -27,6 +27,7 @@ export interface LibrarySkillMaterializationFile {
 export interface LibrarySkillMaterializationPlan {
   readonly ref: LibraryMaterializeRef;
   readonly files: ReadonlyArray<LibrarySkillMaterializationFile>;
+  readonly entryPaths: ReadonlyArray<string>;
   readonly treeDigest: LibraryContentDigest;
   readonly fileCount: number;
   readonly totalBytes: number;
@@ -379,6 +380,7 @@ export function planSkillMaterializationDescriptors(input: {
         componentId,
       },
       files: selected,
+      entryPaths: ["", ...seenEntries.keys()],
       treeDigest,
       fileCount: selected.length,
       totalBytes,

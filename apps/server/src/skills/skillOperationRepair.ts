@@ -72,6 +72,7 @@ import {
   verifyOwnedGitExcludeSlot,
 } from "./skillCopySteps.ts";
 import { preferKnownIdentity, sameIdentity } from "./skillIdentity.ts";
+import * as Preview from "./skillPlacementPreview.ts";
 import {
   isSupportedWorkerHost,
   type ObserveSummaryWorkerResult,
@@ -523,6 +524,7 @@ export type CopyRepairPreviewRefusalReason =
   | "invalid-evidence"
   | "expired"
   | "generation-ended"
+  | "preview-too-large"
   | "storage-error";
 
 export interface CopyRepairPreviewInput {
@@ -535,6 +537,7 @@ export interface CopyRepairPreviewInput {
 export type CopyRepairPreviewResult =
   | {
       readonly status: "ready";
+      readonly wirePreview: Preview.ReadyPlacementPreview;
       readonly reviewId: SkillOps.SkillOperationReviewId;
       readonly expiresAt: number;
       readonly originalOpId: SkillOps.SkillOperationId;
@@ -565,6 +568,7 @@ export type CopyRepairPreviewResult =
     }
   | {
       readonly status: "refused";
+      readonly wirePreview?: ReturnType<typeof Preview.refusedRepairSlots>;
       readonly reason: CopyRepairPreviewRefusalReason;
       readonly detail?: CopyRepairRefusalDetail;
       readonly guidance: string;
@@ -1475,6 +1479,7 @@ interface InspectedCopyRepairState {
   readonly placementState: CopyRepairPlacementState;
   readonly checkoutState: CopyRepairCheckoutState;
   readonly destinationProof: Target.RepairDestinationProof | null;
+  readonly observedLeafKind: ObserveSummaryWorkerResult["kind"] | undefined;
   readonly observedLeafSummary: SkillTreeSummary | null;
   readonly publishedReceiptIdentity: SkillSerializedIdentity | null;
   readonly savedArchiveState: CopyRepairSavedArchiveState;
@@ -1748,6 +1753,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
   );
   let checkoutState: CopyRepairCheckoutState;
   let destinationProof: Target.RepairDestinationProof | null = null;
+  let observedLeafKind: ObserveSummaryWorkerResult["kind"] | undefined;
   let observedLeafSummary: SkillTreeSummary | null = null;
   let publishedReceiptIdentity: SkillSerializedIdentity | null = null;
   let gitPlan: CopyInstallGitPlan | null = null;
@@ -1861,6 +1867,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
         if (Result.isFailure(workerLeaf)) {
           return { ok: false, failure: mapWorkerInspectionFailure(workerLeaf.failure) };
         }
+        observedLeafKind = workerLeaf.success.kind;
         if (workerLeaf.success.kind === "absent") {
           leafState = "absent";
         } else if (
@@ -1881,6 +1888,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
         if (Result.isFailure(workerLeaf)) {
           return { ok: false, failure: mapWorkerInspectionFailure(workerLeaf.failure) };
         }
+        observedLeafKind = workerLeaf.success.kind;
         if (workerLeaf.success.kind === "absent") {
           leafState = "absent";
         } else if (
@@ -2077,6 +2085,7 @@ const inspectCopyRepairState = Effect.fn("skillOperationRepair.inspectCopyRepair
       placementState,
       checkoutState,
       destinationProof,
+      observedLeafKind,
       observedLeafSummary,
       publishedReceiptIdentity,
       savedArchiveState,
@@ -2199,17 +2208,49 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
     };
   }
   const { inspected } = inspectedResult;
+  const { checkoutState: checkout, destinationProof: proof } = inspected;
+  const slots = checkout.kind === "present-unregistered" ? checkout.remainingSlotPaths : undefined;
+  const action = Preview.copyAction(inspected.originalPlan.mode);
   const selected = selectDispositionFromDecision(inspected.decision, input.disposition);
   if (!selected.ok) {
+    const wirePreview =
+      selected.reason === "repair-manual-clear" && slots
+        ? Preview.refusedRepairSlots(action, inspected.originalOp.targetIdentity, slots)
+        : undefined;
     return {
       status: "refused",
       reason: selected.reason,
       ...(selected.detail === undefined ? {} : { detail: selected.detail }),
       guidance: selected.guidance,
       offeredDispositions: selected.offered,
+      ...(wirePreview === undefined ? {} : { wirePreview }),
     };
   }
   const chosen = selected.plan;
+  const repairPreview = (fingerprint?: LibraryContentDigest) => {
+    const targets: SkillOps.SkillOperationTargetPreview[] = [];
+    if (proof?.kind === "present" && checkout.kind === "present") {
+      const before = Preview.repairLeafImage(
+        proof.target.entry,
+        checkout.leaf,
+        inspected.observedLeafKind,
+        checkout.leaf === "reviewed-before-tree" &&
+          inspected.beforeTree?.classification === "unchanged"
+          ? inspected.observedLeafSummary?.descriptorDigest
+          : inspected.observedLeafSummary?.rawFingerprint,
+      );
+      const after = fingerprint === undefined ? before : Preview.image("directory", fingerprint);
+      targets.push(Preview.copyTarget(proof.target, before, after, chosen.disposition));
+    }
+    return Preview.placementPreview({
+      action,
+      direction: "repair",
+      targets,
+      offeredDispositions: selected.offered,
+      disclosures: chosen.disclosures,
+      ...(chosen.manualClearNotice && { manualClearNotice: chosen.manualClearNotice }),
+    });
+  };
 
   if (chosen.disposition === "restore") {
     const beforePlacement = getBeforePlacementFromPlan(inspected.originalPlan);
@@ -2268,8 +2309,10 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
       preconditionDigest,
     };
 
+    const preview = repairPreview(beforeTree.rawFingerprint);
     const issuedResult = yield* Effect.result(
       deps.reviews.issue({
+        preview,
         environmentId: input.environmentId,
         sessionId: input.session.sessionId,
         authority: input.session.authority,
@@ -2303,6 +2346,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
 
     return {
       status: "ready",
+      wirePreview: preview(issuedResult.success),
       reviewId: issuedResult.success.reviewId,
       expiresAt: issuedResult.success.expiresAt,
       originalOpId: input.opId,
@@ -2489,8 +2533,10 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
       preconditionDigest,
     };
 
+    const preview = repairPreview(verifiedArchive.expectedDescriptorDigest);
     const issuedResult = yield* Effect.result(
       deps.reviews.issue({
+        preview,
         environmentId: input.environmentId,
         sessionId: input.session.sessionId,
         authority: input.session.authority,
@@ -2524,6 +2570,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
 
     return {
       status: "ready",
+      wirePreview: preview(issuedResult.success),
       reviewId: issuedResult.success.reviewId,
       expiresAt: issuedResult.success.expiresAt,
       originalOpId: input.opId,
@@ -2731,8 +2778,10 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
     preconditionDigest,
   };
 
+  const preview = repairPreview();
   const issuedResult = yield* Effect.result(
     deps.reviews.issue({
+      preview,
       environmentId: input.environmentId,
       sessionId: input.session.sessionId,
       authority: input.session.authority,
@@ -2757,6 +2806,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
 
   return {
     status: "ready",
+    wirePreview: preview(issuedResult.success),
     reviewId: issuedResult.success.reviewId,
     expiresAt: issuedResult.success.expiresAt,
     originalOpId: input.opId,

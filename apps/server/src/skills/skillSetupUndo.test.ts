@@ -655,6 +655,17 @@ describe("skillSetupUndo", () => {
         });
         assert.strictEqual(repairUndoPreview.status, "ready");
         if (repairUndoPreview.status !== "ready") return;
+        const undoTarget = repairUndoPreview.wirePreview.targets[0]!;
+        assert.strictEqual(
+          undoTarget.path,
+          repairUndoFixture.path.join(repairUndoFixture.repository, ".claude/skills"),
+        );
+        assert.deepStrictEqual(undoTarget.before, { entryKind: "link", treeFingerprint: null });
+        assert.deepStrictEqual(undoTarget.after, { entryKind: "absent", treeFingerprint: null });
+        assert.deepStrictEqual(undoTarget.inverse, {
+          available: false,
+          reason: "undo-unavailable",
+        });
         const repairUndoResult = yield* repairUndoFixture.setup.applyUndoSetup({
           session,
           environmentId: TEST_ENVIRONMENT_ID,
