@@ -459,6 +459,72 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
       }),
   );
 
+  it.effect(
+    "refuses a contradictory persisted class before an inverse owner or Setup repair shortcut (R-99y)",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeSetupHarness();
+        let savedClass: Ops.SkillOperationClass = "filesystem";
+        let ownerCalls = 0;
+        const journal = {
+          ...h.journal,
+          findById: (...args: Parameters<typeof h.journal.findById>) =>
+            h.journal.findById(...args).pipe(
+              Effect.map((row) =>
+                !row?.details
+                  ? row
+                  : {
+                      ...row,
+                      details: {
+                        ...row.details,
+                        planJson: JSON.stringify({
+                          ...JSON.parse(row.details.planJson),
+                          operationClass: savedClass,
+                        }),
+                      },
+                    },
+              ),
+            ),
+        };
+        const setup = {
+          ...h.setup,
+          previewUndoSetup: () =>
+            Effect.sync(() => {
+              ownerCalls++;
+              return { status: "refused", reason: "already-undone" } as const;
+            }),
+        };
+        yield* Effect.gen(function* () {
+          const operations = yield* Operations.SkillPlacementOperations;
+          const binding = yield* bindingFor();
+          const accepted = yield* operations.applyOperation(
+            binding,
+            yield* freshInput(operations, binding),
+          );
+          const request = {
+            opId: accepted.opId,
+            operationClass: "filesystem",
+            purpose: "undo",
+          } as const;
+          const control = yield* operations.previewUndo(binding, request);
+          assert.strictEqual(control.kind, "refused");
+          assert.strictEqual(ownerCalls, 1);
+          savedClass = "library";
+          for (const candidate of [
+            request,
+            { ...request, purpose: "repair", disposition: "acknowledge" },
+          ] as const) {
+            const mismatch = yield* Effect.result(operations.previewUndo(binding, candidate));
+            assert.strictEqual(
+              mismatch._tag === "Failure" && mismatch.failure.reason,
+              "review-invalid",
+            );
+          }
+          assert.strictEqual(ownerCalls, 1);
+        }).pipe(Effect.provide(fixture({ sql: h.sql, journal, executor: h.executor, setup })));
+      }),
+  );
+
   it.effect("selects the Setup Undo owner from strict metadata and replays its receipt", () =>
     Effect.gen(function* () {
       const h = yield* makeSetupHarness();

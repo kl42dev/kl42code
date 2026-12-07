@@ -202,6 +202,8 @@ const make = Effect.gen(function* () {
             return yield* new Ops.SkillOperationError({ reason: "review-invalid" });
           const envelope =
             row?.details && Option.getOrUndefined(decodeOperationEnvelope(row.details.planJson));
+          if (envelope && envelope.operationClass !== input.operationClass)
+            return yield* new Ops.SkillOperationError({ reason: "review-invalid" });
           if (
             !row ||
             !envelope ||
