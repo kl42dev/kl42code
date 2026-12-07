@@ -620,12 +620,13 @@ describe("live body deduper", () => {
     ]);
   });
 
-  it("caps a large checkpoint's files for the wire and still dedupes its item", () => {
+  it.each([false, true])("caps and dedupes a large checkpoint (binary: %s)", (binary) => {
     const files = Array.from({ length: 250 }, (_, index) => ({
       path: `vendor/file-${index}.ts`,
       kind: "modified",
-      additions: 2,
-      deletions: 1,
+      additions: binary ? 0 : 2,
+      deletions: binary ? 0 : 1,
+      ...(binary ? { binary: true } : {}),
     }));
     const checkpointId = CheckpointId.make("checkpoint-large");
     const scopeId = CheckpointScopeId.make("scope-large");
@@ -655,7 +656,12 @@ describe("live body deduper", () => {
       dedupe({ ...streamed, event: projectDomainEventForWire(streamed.event) }),
     );
 
-    const filesTotal = { count: 250, additions: 500, deletions: 250 };
+    const filesTotal = {
+      count: 250,
+      additions: binary ? 0 : 500,
+      deletions: binary ? 0 : 250,
+      ...(binary ? { allBinary: true } : {}),
+    };
     expect(payloadOf(record!)).toMatchObject({ files: files.slice(0, 200), filesTotal });
     expect(payloadOf(card!)).toMatchObject({ files: [], filesOmitted: true, filesTotal });
   });

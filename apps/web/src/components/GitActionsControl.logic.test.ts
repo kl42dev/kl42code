@@ -401,4 +401,20 @@ describe("resolveChangesTotals", () => {
       { insertions: 2, deletions: 0 },
     );
   });
+
+  it("preserves all-binary totals, even when comparing against a different base", () => {
+    const workingTree = {
+      files: [{ path: "report.doc", insertions: 0, deletions: 0, binary: true }],
+      insertions: 0,
+      deletions: 0,
+    };
+    assert.deepInclude(resolveChangesTotals(status({ workingTree })), {
+      allBinary: true,
+      baseRef: null,
+      insertions: 0,
+      deletions: 0,
+    });
+    const branchChanges = { baseRef: "main", insertions: 0, deletions: 0, allBinary: true };
+    assert.deepInclude(resolveChangesTotals(status({ branchChanges })), branchChanges);
+  });
 });

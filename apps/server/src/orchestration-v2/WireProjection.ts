@@ -124,14 +124,17 @@ function capCheckpointFiles<T extends CheckpointFiles>(value: T): T {
   if (cached !== undefined) return cached as T;
   let additions = 0;
   let deletions = 0;
+  let allBinary = true;
   for (const file of value.files) {
     additions += file.additions;
     deletions += file.deletions;
+    allBinary &&= file.binary === true;
   }
+  const count = value.files.length;
   const capped = {
     ...value,
     files: value.files.slice(0, MAX_WIRE_CHECKPOINT_FILES),
-    filesTotal: { count: value.files.length, additions, deletions },
+    filesTotal: { count, additions, deletions, ...(allBinary ? { allBinary } : {}) },
   };
   cappedCheckpointFiles.set(value, capped);
   return capped;

@@ -770,6 +770,7 @@ export const layer: Layer.Layer<
                       kind: "modified",
                       additions: file.additions,
                       deletions: file.deletions,
+                      ...(file.binary ? { binary: true } : {}),
                     })),
                 ),
                 Effect.catch((cause) =>

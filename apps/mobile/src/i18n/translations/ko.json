@@ -5273,6 +5273,8 @@
   "01deb1ae9f51d3e0": "작업을 불러올 수 없습니다. 탭하여 다시 시도하세요.",
   "868ed4fea1a3273c": "저장소 {count}개",
   "c887abfd190d8b40": "이 폴더",
+  "8718e5c0335cfd86": "{files, plural, one {변경된 파일 {files}개 검토} other {변경된 파일 {files}개 검토}}",
+  "7179987b0ee83e0e": "{files, plural, one {{folders}에서 변경된 파일 {files}개 검토} other {{folders}에서 변경된 파일 {files}개 검토}}",
   "275b5fe6040f2c1c": "{files, plural, other {변경된 파일 {files}개 검토, 추가 {additions}줄, 삭제 {deletions}줄}}",
   "c4a35456c7bdc3a1": "{files, plural, other {{folders}에서 변경된 파일 {files}개 검토, 추가 {additions}줄, 삭제 {deletions}줄}}",
   "7a13ae3b70a050fb": "{label}(사용할 수 없음)",
@@ -7147,6 +7149,7 @@
   "7842a9e016fbdf50": "기본 브랜치에 있습니다. 커밋할 때 새 브랜치를 만들 수 있습니다.",
   "2e463c1f880b8d56": "커밋 메시지",
   "9370fdce25dca815": "메시지를 자동으로 생성하려면 비워 두세요.",
+  "34c42871f8582aea": "전체 {total}개 중 {selected}개 선택",
   "038a39e5c34e979a": [
     {
       "i": 1,

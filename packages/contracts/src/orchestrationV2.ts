@@ -1754,6 +1754,7 @@ export const OrchestrationV2CheckpointFileSummary = Schema.Struct({
   kind: TrimmedNonEmptyString,
   additions: NonNegativeInt,
   deletions: NonNegativeInt,
+  binary: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2CheckpointFileSummary = typeof OrchestrationV2CheckpointFileSummary.Type;
 
@@ -1762,6 +1763,7 @@ export const OrchestrationV2CheckpointFileTotals = Schema.Struct({
   count: NonNegativeInt,
   additions: NonNegativeInt,
   deletions: NonNegativeInt,
+  allBinary: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2CheckpointFileTotals = typeof OrchestrationV2CheckpointFileTotals.Type;
 

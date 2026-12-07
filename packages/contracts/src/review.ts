@@ -73,6 +73,7 @@ export const ReviewDiffFileStat = Schema.Struct({
   changeType: Schema.optionalKey(ReviewDiffChangeType),
   additions: Schema.Number,
   deletions: Schema.Number,
+  binary: Schema.optionalKey(Schema.Boolean),
 });
 export type ReviewDiffFileStat = typeof ReviewDiffFileStat.Type;
 

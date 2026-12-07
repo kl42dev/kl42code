@@ -39,6 +39,7 @@ export interface NativeReviewDiffRow {
     | "rename-changed";
   readonly additions?: number;
   readonly deletions?: number;
+  readonly binary?: boolean;
   readonly text?: string;
   readonly content?: string;
   readonly change?: "context" | "add" | "delete";

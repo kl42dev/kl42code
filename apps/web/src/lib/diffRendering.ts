@@ -1,6 +1,7 @@
 import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
 import { parseDiffFromFile } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
+import { binaryGitPatchFileIndices, splitDiffPaths } from "@t3tools/shared/gitDiffStats";
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../i18n/messages";
@@ -42,11 +43,13 @@ function buildPatchCacheKey(patch: string, scope = "diff-panel"): string {
   return `${scope}:${patch.length}:${primary}:${secondary}`;
 }
 
+type RenderableDiffFile = FileDiffMetadata & { readonly binary?: boolean };
+
 export type RenderablePatch =
   | {
       kind: "files";
-      files: FileDiffMetadata[];
-      sourceFiles: FileDiffMetadata[];
+      files: RenderableDiffFile[];
+      sourceFiles: RenderableDiffFile[];
     }
   | {
       kind: "raw";
@@ -71,6 +74,37 @@ export function getDiffLineStat(files: ReadonlyArray<FileDiffMetadata>): DiffLin
     },
     { additions: 0, deletions: 0 },
   );
+}
+
+export function diffFileHeaderDisplay(
+  files: ReadonlyArray<FileDiffMetadata>,
+  fileStats: ReadonlyMap<string, DiffLineStat & { readonly binary?: boolean }>,
+  checkpointLineCount: ((path: string) => "binary" | "unavailable" | undefined) | undefined,
+  deferred: boolean,
+) {
+  const splitPaths = splitDiffPaths(files.map(resolveFileDiffPath));
+  const checkpointAvailability = (file: FileDiffMetadata) =>
+    file.hunks.length === 0 && !splitPaths.has(resolveFileDiffPath(file))
+      ? checkpointLineCount?.(resolveFileDiffPath(file))
+      : undefined;
+  const isBinaryFile = (file: FileDiffMetadata) =>
+    ("binary" in file && file.binary === true) ||
+    (!splitPaths.has(resolveFileDiffPath(file)) &&
+      fileStats.get(resolveFileDiffPath(file))?.binary === true) ||
+    checkpointAvailability(file) === "binary";
+  const suppressFileCounts = (file: FileDiffMetadata) =>
+    isBinaryFile(file) || checkpointAvailability(file) === "unavailable";
+  const custom = deferred || files.some(suppressFileCounts);
+  const counts = (file: FileDiffMetadata): DiffLineStat | null => {
+    if (suppressFileCounts(file)) return null;
+    // Match Pierre's default file header when it owns the counters.
+    const hasPatchCounts = file.type !== "new" || file.additionCharacterCount > 0;
+    if (!custom) return hasPatchCounts ? getDiffLineStat([file]) : null;
+    const path = resolveFileDiffPath(file);
+    if (splitPaths.has(path)) return getDiffLineStat([file]);
+    return fileStats.get(path) ?? (!deferred && hasPatchCounts ? getDiffLineStat([file]) : null);
+  };
+  return { custom, isBinaryFile, counts };
 }
 
 interface RenderablePatchOptions {
@@ -169,7 +203,11 @@ export function getRenderablePatch(
     const parsedPatches = parsePatchFiles(patch, {
       cacheKeyPrefix: buildPatchCacheKey(patch, cacheScope),
     });
-    const sourceFiles = parsedPatches.flatMap((parsedPatch) => parsedPatch.files);
+    const parsedFiles = parsedPatches.flatMap((parsedPatch) => parsedPatch.files);
+    const binary = binaryGitPatchFileIndices(patch, parsedFiles.length);
+    const sourceFiles = parsedFiles.map((file, index) =>
+      binary.has(index) ? { ...file, binary: true } : file,
+    );
     const files = sourceFiles.map((file) => {
       const filtered = options.ignoreWhitespace ? hideWhitespaceChanges(file) : file;
       return options.compactPartialHunkOffsets ? compactPartialHunkOffsets(filtered) : filtered;
@@ -205,8 +243,8 @@ export function getRenderablePatchSections(
   cacheScope = "diff-panel",
   options: RenderablePatchOptions = {},
 ): RenderablePatch | null {
-  const files: FileDiffMetadata[] = [];
-  const sourceFiles: FileDiffMetadata[] = [];
+  const files: RenderableDiffFile[] = [];
+  const sourceFiles: RenderableDiffFile[] = [];
   for (const section of sections) {
     const patch = getRenderablePatch(section.diff, `${cacheScope}:${section.key}`, options);
     if (patch === null) continue;
@@ -214,7 +252,7 @@ export function getRenderablePatchSections(
       return { ...patch, text: sections.map((entry) => entry.diff).join("\n") };
     }
     const prefix = section.relativePath === "" ? "" : `${section.relativePath}/`;
-    const inFolder = (file: FileDiffMetadata): FileDiffMetadata =>
+    const inFolder = (file: RenderableDiffFile): RenderableDiffFile =>
       prefix === ""
         ? file
         : {
@@ -256,7 +294,7 @@ function hashFileDiffPart(hash: number, value: string | number | boolean | undef
 }
 
 // Pierre's whole-patch cache key would repaint every file when one changes.
-export function buildFileDiffContentVersion(fileDiff: FileDiffMetadata): number {
+export function buildFileDiffContentVersion(fileDiff: RenderableDiffFile): number {
   let hash = FNV_OFFSET_BASIS_32;
   const append = (value: string | number | boolean | undefined) => {
     hash = hashFileDiffPart(hash, value);
@@ -273,6 +311,7 @@ export function buildFileDiffContentVersion(fileDiff: FileDiffMetadata): number 
   append(fileDiff.isPartial);
   append(fileDiff.splitLineCount);
   append(fileDiff.unifiedLineCount);
+  append(fileDiff.binary === true);
 
   for (const line of fileDiff.additionLines) append(line);
   for (const line of fileDiff.deletionLines) append(line);

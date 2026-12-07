@@ -59,6 +59,57 @@ describe("buildReviewSectionItems", () => {
     baselineMissing: paths.length === 0,
   });
 
+  it.each(["binary", "mixed", "legacy"] as const)(
+    "classifies a capped checkpoint within its repository (%s)",
+    (scenario) => {
+      const allBinary = scenario === "binary";
+      const binary = {
+        ...repository("docs", []),
+        baselineMissing: false,
+        files: Array.from({ length: 200 }, (_, index) => ({
+          path: `after/${index}.dat`,
+          kind: "modified",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+        })),
+        ...(scenario === "legacy"
+          ? {}
+          : {
+              filesTotal: {
+                count: allBinary ? 201 : 202,
+                additions: allBinary ? 0 : 1,
+                deletions: 0,
+                ...(allBinary ? { allBinary: true } : {}),
+              },
+            }),
+      };
+      const [section] = buildReviewSectionItems({
+        checkpoints: [checkpoint(1, [binary, repository("text", ["another.txt"])])],
+        gitSections: [],
+        turnDiffById: {},
+        gitSectionStates: { "working-tree": null, "branch-range": null },
+      });
+      const renames = Array.from(
+        { length: 201 },
+        (_, index) =>
+          `diff --git a/docs/before/${index}.dat b/docs/after/${index}.dat\nsimilarity index 100%\nrename from docs/before/${index}.dat\nrename to docs/after/${index}.dat\n`,
+      ).join("");
+      const text =
+        "diff --git a/docs/normal.txt b/docs/normal.txt\n--- a/docs/normal.txt\n+++ b/docs/normal.txt\n@@ -0,0 +1 @@\n+plain\n";
+      const parsed = applyReviewDiffMetadata(
+        buildReviewParsedDiff(renames + (allBinary ? "" : text), "capped"),
+        section!,
+      );
+      if (parsed.kind !== "files") throw new Error("Expected checkpoint file blocks");
+      expect(parsed.files[199]).toMatchObject({ binary: true });
+      expect(parsed.files[200]).toMatchObject(
+        allBinary ? { binary: true } : { lineCountUnavailable: true },
+      );
+      expect(parsed).toMatchObject({ additions: allBinary ? 0 : 1, deletions: 0 });
+    },
+  );
+
   it("offers a plain folder's turns that changed its repositories", () => {
     const sections = buildReviewSectionItems({
       checkpoints: [
@@ -115,6 +166,17 @@ describe("filterReviewParsedDiffToFolder", () => {
 });
 
 describe("buildReviewParsedDiff", () => {
+  it("recognizes binary files in checkpoint patches alongside empty text files", () => {
+    const parsed = buildReviewParsedDiff(
+      "diff --git a/report.doc b/report.doc\nBinary files a/report.doc and b/report.doc differ\n" +
+        "diff --git a/empty b/empty\nnew file mode 100644\n",
+      "checkpoint",
+    );
+    if (parsed.kind !== "files") throw new Error("Expected structured diff files");
+    expect(parsed.files[0]).toMatchObject({ path: "report.doc", binary: true, additions: 0 });
+    expect(parsed.files[1]).not.toHaveProperty("binary");
+  });
+
   it("keeps UI identities compact, stable, and isolated from parser cache keys", () => {
     const patch =
       "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-before\n+after\n";
@@ -395,6 +457,46 @@ describe("buildReviewSectionItems", () => {
 });
 
 describe("applyReviewDiffMetadata", () => {
+  it("keeps the text deletion when a symlink is replaced by a binary file", () => {
+    const patch = [
+      "diff --git a/type-change b/type-change",
+      "deleted file mode 120000",
+      "--- a/type-change",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-target",
+      "diff --git a/type-change b/type-change",
+      "new file mode 100644",
+      "Binary files /dev/null and b/type-change differ",
+      "",
+    ].join("\n");
+    const result = applyReviewDiffMetadata(buildReviewParsedDiff(patch, "type-change"), {
+      files: [
+        { path: "type-change", previousPath: null, binary: true, additions: 0, deletions: 0 },
+      ],
+    });
+    if (result.kind !== "files") throw new Error("Expected both patch blocks");
+    expect(result.files).toHaveLength(2);
+    expect(result.files[0]).toMatchObject({ additions: 0, deletions: 1 });
+    expect(result.files[0]).not.toHaveProperty("binary");
+    expect(result.files[0]?.deletionLines).toEqual(["target\n"]);
+    expect(result.files[1]).toMatchObject({ binary: true });
+    expect(result).toMatchObject({ additions: 0, deletions: 0, fileCount: 1 });
+  });
+
+  it("uses the checkpoint summary when a pure rename has no binary patch marker", () => {
+    const parsed = buildReviewParsedDiff(
+      "diff --git a/report.doc b/renamed.doc\nsimilarity index 100%\nrename from report.doc\nrename to renamed.doc\n",
+      "binary-rename",
+    );
+    const result = applyReviewDiffMetadata(parsed, {
+      checkpointLineCount: (path) => (path === "renamed.doc" ? "binary" : undefined),
+    });
+    expect(result).toMatchObject({
+      files: [{ path: "renamed.doc", changeType: "rename-pure", binary: true }],
+    });
+  });
+
   it("uses complete counts even when the preview contains only part of one file", () => {
     const parsed = buildReviewParsedDiff(
       [
@@ -411,12 +513,13 @@ describe("applyReviewDiffMetadata", () => {
       truncated: true,
       files: [
         { path: "large.txt", previousPath: null, additions: 4000, deletions: 3000 },
+        { path: "report.doc", previousPath: null, additions: 0, deletions: 0, binary: true },
         { path: "unseen.txt", previousPath: null, additions: 100, deletions: 20 },
       ],
     });
     expect(result.kind).toBe("files");
     if (result.kind !== "files") return;
-    expect(result.fileCount).toBe(2);
+    expect(result.fileCount).toBe(3);
     expect(result.additions).toBe(4100);
     expect(result.deletions).toBe(3020);
     expect(result.files[0]?.additions).toBe(4000);

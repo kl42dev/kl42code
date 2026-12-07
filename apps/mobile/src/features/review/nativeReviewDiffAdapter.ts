@@ -437,6 +437,8 @@ function prepareFileRows(file: ReviewRenderableFile): PreparedNativeReviewFileRo
       changeType: mapChangeType(file),
       additions: file.additions,
       deletions: file.deletions,
+      // The native header uses this bit to hide counts.
+      ...(file.binary || file.lineCountUnavailable ? { binary: true } : {}),
     },
   ];
 
@@ -560,6 +562,8 @@ function prepareNativeReviewDiffData(parsedDiff: ReviewParsedDiff): PreparedNati
     language: resolveHighlightLanguage({ language: file.languageHint, path: file.path }),
     additions: file.additions,
     deletions: file.deletions,
+    ...(file.binary ? { binary: true } : {}),
+    ...(file.lineCountUnavailable ? { lineCountUnavailable: true } : {}),
   }));
   const commentTargetsByRowId = new Map<string, NativeReviewDiffCommentTarget>();
   const rowIdByCommentLineId = new Map<string, string>();
