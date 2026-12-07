@@ -16,6 +16,7 @@ import { LibraryCheckoutPin } from "./libraryRpc.ts";
 import { GatewayMutation } from "./modelGateway.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { SKILLS_S1_WS_METHODS, WS_METHODS, WsRpcGroup } from "./rpc.ts";
+import * as Ops from "./skillOperations.ts";
 import {
   SourceControlDiscoveryResult,
   SourceControlProviderDiscoveryItem,
@@ -146,6 +147,68 @@ describe("WebSocket RPC contracts", () => {
     expect(decodeReadSuccess(skillsInventory.invalidUtf8)).toEqual(skillsInventory.invalidUtf8);
     for (const unavailable of skillsInventory.unavailable) {
       expect(decodeReadSuccess(unavailable)).toEqual(unavailable);
+    }
+  });
+
+  it("registers all five placement operations with the existing wire schemas and scope floors", () => {
+    const reads = ["orchestration:read", "filesystem:read"];
+    const writes = [...reads, "filesystem:write"];
+    const cases = [
+      [
+        "skillsPreviewOperation",
+        "skills.previewOperation",
+        Ops.SkillPreviewOperationInput,
+        Ops.SkillOperationPreviewResult,
+        reads,
+      ],
+      [
+        "skillsApplyOperation",
+        "skills.applyOperation",
+        Ops.SkillApplyOperationInput,
+        Ops.SkillOperationApplyResult,
+        writes,
+      ],
+      [
+        "skillsPreviewUndo",
+        "skills.previewUndo",
+        Ops.SkillPreviewUndoInput,
+        Ops.SkillOperationPreviewResult,
+        reads,
+      ],
+      [
+        "skillsApplyUndo",
+        "skills.applyUndo",
+        Ops.SkillApplyUndoInput,
+        Ops.SkillOperationApplyResult,
+        writes,
+      ],
+      [
+        "skillsListOperations",
+        "skills.listOperations",
+        Ops.SkillListOperationsInput,
+        Ops.SkillListOperationsResult,
+        reads,
+      ],
+    ] as const;
+
+    for (const [key, method, payload, success, scopes] of cases) {
+      expect(WS_METHODS).toHaveProperty(key, method);
+      const rpc = WsRpcGroup.requests.get(method);
+      if (rpc === undefined) throw new Error(`${method} is not registered`);
+      expect(rpc.payloadSchema).toBe(payload);
+      expect(rpc.successSchema).toBe(success);
+      const refusal = { _tag: "SkillOperationError", reason: "review-invalid" };
+      const decodeError = Schema.decodeUnknownSync(rpc.errorSchema);
+      expect(decodeError(refusal)).toMatchObject(refusal);
+      const denied = {
+        _tag: "EnvironmentAuthorizationError",
+        message: "Denied",
+        requiredScope: "orchestration:read",
+      };
+      expect(decodeError(denied)).toMatchObject(denied);
+      for (const operationClass of Ops.SkillOperationClass.literals) {
+        expect(clientRpcRequiredScopes(method, { operationClass })).toEqual(scopes);
+      }
     }
   });
 
