@@ -524,10 +524,12 @@ export type CopyRepairPreviewRefusalReason =
   | "invalid-evidence"
   | "expired"
   | "generation-ended"
+  | "placement-unavailable"
   | "preview-too-large"
   | "storage-error";
 
 export interface CopyRepairPreviewInput {
+  readonly canIssue?: (() => boolean) | undefined;
   readonly session: Target.SkillMutationSession;
   readonly environmentId: EnvironmentId;
   readonly opId: SkillOps.SkillOperationId;
@@ -2311,6 +2313,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
     const preview = repairPreview(beforeTree.rawFingerprint);
     const issuedResult = yield* Effect.result(
       deps.reviews.issue({
+        canIssue: input.canIssue,
         preview,
         environmentId: input.environmentId,
         sessionId: input.session.sessionId,
@@ -2535,6 +2538,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
     const preview = repairPreview(verifiedArchive.expectedDescriptorDigest);
     const issuedResult = yield* Effect.result(
       deps.reviews.issue({
+        canIssue: input.canIssue,
         preview,
         environmentId: input.environmentId,
         sessionId: input.session.sessionId,
@@ -2780,6 +2784,7 @@ export const previewCopyRepair = Effect.fn("skillOperationRepair.previewCopyRepa
   const preview = repairPreview();
   const issuedResult = yield* Effect.result(
     deps.reviews.issue({
+      canIssue: input.canIssue,
       preview,
       environmentId: input.environmentId,
       sessionId: input.session.sessionId,

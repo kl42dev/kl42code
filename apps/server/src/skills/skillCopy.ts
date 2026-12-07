@@ -219,19 +219,20 @@ export type CopyInstallRefusalReason =
   | "invalid-evidence"
   | "expired"
   | "generation-ended"
+  | "placement-unavailable"
   | "preview-too-large"
   | "storage-error";
 
 export type CopyUpdateRefusalReason =
   | CopyInstallRefusalReason
   | "changed-copy"
-  | "placement-unavailable"
   | "preimage-too-large"
   | "not-reproducible"
   | "undo-capacity"
   | "undo-unavailable";
 
 export interface CopyInstallPreviewInput {
+  readonly canIssue?: (() => boolean) | undefined;
   readonly session: SkillMutationSession;
   readonly environmentId: EnvironmentId;
   readonly destination: SkillMutationDestination;
@@ -294,6 +295,7 @@ type CopySourceWitness = SkillMutationSourceRef & {
 };
 
 export interface CopyUpdatePreviewInput {
+  readonly canIssue?: (() => boolean) | undefined;
   readonly session: SkillMutationSession;
   readonly environmentId: EnvironmentId;
   readonly placementId: SkillPlacementId;
@@ -361,6 +363,7 @@ export type CopyUpdatePreviewResult =
 export type CopyUpdateApplyInput = CopyInstallApplyInput;
 
 export interface CopyRemovePreviewInput {
+  readonly canIssue?: (() => boolean) | undefined;
   readonly session: SkillMutationSession;
   readonly environmentId: EnvironmentId;
   readonly placementId: SkillPlacementId;
@@ -1360,6 +1363,7 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
   const preview = Preview.copyPreview(metadata.mode, proved, packet);
   const issuedResult = yield* Effect.result(
     deps.reviews.issue({
+      canIssue: input.canIssue,
       preview,
       environmentId: input.environmentId,
       sessionId: input.session.sessionId,
@@ -1777,6 +1781,7 @@ export const previewCopyUpdate = Effect.fn("skillCopy.previewCopyUpdate")(functi
   const preview = Preview.copyPreview(metadata.mode, snapshot, packet);
   const issuedResult = yield* Effect.result(
     deps.reviews.issue({
+      canIssue: input.canIssue,
       preview,
       environmentId: input.environmentId,
       sessionId: input.session.sessionId,
@@ -2062,6 +2067,7 @@ export const previewCopyRemove = Effect.fn("skillCopy.previewCopyRemove")(functi
   const preview = Preview.copyPreview(metadata.mode, snapshot);
   const issuedResult = yield* Effect.result(
     deps.reviews.issue({
+      canIssue: input.canIssue,
       preview,
       environmentId: input.environmentId,
       sessionId: input.session.sessionId,
