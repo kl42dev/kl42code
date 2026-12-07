@@ -1,4 +1,6 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Derive retained test receipt keys.
+import * as NodeCrypto from "node:crypto";
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentId } from "@t3tools/contracts";
 import {
@@ -9,6 +11,11 @@ import {
 import * as Ops from "@t3tools/contracts/skillOperations";
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
+import * as TestClock from "effect/testing/TestClock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -24,7 +31,7 @@ import * as Journal from "./SkillOperationJournal.ts";
 import * as Operations from "./SkillPlacementOperations.ts";
 import * as Placements from "./SkillPlacements.ts";
 import { toSkillHistoryResult } from "./skillOperationHistory.ts";
-import { makeSetupHarness } from "./skillSetup.fixture.ts";
+import { makeSetupHarness, PRIMARY_PROJECT_ID, type SetupHarness } from "./skillSetup.fixture.ts";
 import * as Setup from "./skillSetup.ts";
 
 const environmentId = EnvironmentId.make("placement-facade");
@@ -37,6 +44,7 @@ const auth = SessionStore.layer.pipe(
   Layer.provide(Layer.merge(env, ServerSecretStore.layer)),
   Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "skill-placement-facade-" })),
 );
+const wireTarget = Ops.SkillOperationTargetIdentity.make("skill:v1:" + "a".repeat(64));
 const entry = {
   opId,
   operationClass: "filesystem",
@@ -45,16 +53,21 @@ const entry = {
   status: "applied",
   createdAt: 1,
   finishedAt: 2,
-  targetIdentity: null,
-  targets: [],
+  targetIdentity: wireTarget,
+  targets: [{ targetIdentity: wireTarget, status: "applied" }],
 } as const;
-const bindingFor = Effect.fn("test.placementBinding")(function* () {
+const bindingFor = Effect.fn("test.placementBinding")(function* (ttl?: Duration.Duration) {
   const sessions = yield* SessionStore.SessionStore;
-  const { token: _token, ...session } = yield* sessions.issue({ subject: "ordinary", scopes });
+  const { token: _token, ...session } = yield* sessions.issue({
+    subject: "ordinary",
+    scopes,
+    ...(ttl === undefined ? {} : { ttl }),
+  });
   return { ...session, subject: "ordinary" };
 });
 type AuthStore = SessionStore.SessionStore["Service"];
 const fixture = (options: {
+  readonly sql?: SqlClient.SqlClient;
   readonly journal?: Partial<Journal.SkillOperationJournal["Service"]>;
   readonly setup?: Partial<Setup.SkillSetup["Service"]>;
   readonly placements?: Partial<Placements.SkillPlacements["Service"]>;
@@ -85,10 +98,16 @@ const fixture = (options: {
         }),
       ),
     ),
-    Layer.provideMerge(Sqlite.layerMemory),
+    Layer.provideMerge(
+      options.sql === undefined
+        ? Sqlite.layerMemory
+        : Layer.succeed(SqlClient.SqlClient, options.sql),
+    ),
   );
 
-it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SkillPlacementOperations", (it) => {
+const platformServices = Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer);
+
+it.layer(platformServices)("SkillPlacementOperations", (it) => {
   it.effect.each(["success", "typed", "defect", "forwarded"] as const)(
     "sanitizes the %s exit after the final exact proof",
     (mode) =>
@@ -192,7 +211,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SkillPlacementOp
     () =>
       Effect.gen(function* () {
         let reads = 0;
-        const older = { ...entry, opId: Ops.SkillOperationId.make("2".repeat(32)), finishedAt: 1 };
+        const older = {
+          ...entry,
+          opId: Ops.SkillOperationId.make("2".repeat(32)),
+          finishedAt: 1,
+        };
         yield* Effect.gen(function* () {
           const operations = yield* Operations.SkillPlacementOperations;
           const binding = yield* bindingFor();
@@ -294,19 +317,53 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SkillPlacementOp
 
   it.effect("refuses a usable Setup Preview when Stop closes admission before insertion", () =>
     Effect.gen(function* () {
-      const h = yield* makeSetupHarness();
+      const stepEntered = yield* Deferred.make<void>();
+      const stepResume = yield* Deferred.make<void>();
+      const h = yield* makeSetupHarness({
+        wrapWorker: (worker) => ({
+          ...worker,
+          createSetupParent: (...args) =>
+            Deferred.succeed(stepEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(stepResume)),
+              Effect.andThen(worker.createSetupParent(...args)),
+            ),
+        }),
+      });
+      yield* Effect.addFinalizer(() => Deferred.succeed(stepResume, undefined));
+      yield* h.upsertProject(PRIMARY_PROJECT_ID, h.repository);
       const entered = yield* Deferred.make<void>();
       const resume = yield* Deferred.make<void>();
       yield* Effect.gen(function* () {
         const operations = yield* Operations.SkillPlacementOperations;
         const binding = yield* bindingFor();
+        const session = { ...binding, authority: "ordinary" as const };
+        const before = yield* h.setup.previewSetup({
+          session,
+          environmentId,
+          destination: { kind: "registered", projectId: PRIMARY_PROJECT_ID },
+          includeClaudeAlias: false,
+        });
+        if (before.status !== "ready") return assert.fail("Expected a registered Setup preview");
+        const owner = yield* Effect.forkScoped(
+          h.setup
+            .applySetup({
+              session,
+              environmentId,
+              reviewId: before.reviewId,
+              requestId: Ops.SkillOperationRequestId.make("stop-drain"),
+            })
+            .pipe(Effect.ensuring(Deferred.succeed(stepEntered, undefined))),
+        );
+        yield* Deferred.await(stepEntered);
         const caller = yield* Effect.forkScoped(
           operations.previewOperation(binding, {
             action: { kind: "setup", destination: { kind: "environment" } },
           }),
         );
         yield* Deferred.await(entered);
-        yield* h.executor.stop();
+        const stop = yield* Effect.forkScoped(h.executor.stop(), { startImmediately: true });
+        assert.isFalse(h.executor.isAdmissionOpen());
+        assert.isUndefined(stop.pollUnsafe());
         yield* Deferred.succeed(resume, undefined);
         assert.deepStrictEqual(yield* Fiber.join(caller), {
           kind: "refused",
@@ -315,6 +372,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SkillPlacementOp
           reason: "placement-unavailable",
           targets: [],
         });
+        yield* Deferred.succeed(stepResume, undefined);
+        yield* Fiber.join(owner);
+        yield* Fiber.join(stop);
       }).pipe(
         Effect.provide(
           fixture({
@@ -327,6 +387,381 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SkillPlacementOp
                 ),
             },
           }),
+        ),
+      );
+    }),
+  );
+});
+
+const freshInput = Effect.fn("test.freshPlacementInput")(function* (
+  operations: Operations.SkillPlacementOperations["Service"],
+  binding: Effect.Success<ReturnType<typeof bindingFor>>,
+) {
+  const preview = yield* operations.previewOperation(binding, {
+    action: { kind: "setup", destination: { kind: "environment" } },
+  });
+  if (preview.kind !== "ready") return assert.fail("Expected a ready Setup review");
+  return {
+    reviewId: preview.reviewId,
+    operationClass: "filesystem",
+    requestId: Ops.SkillOperationRequestId.make("facade-apply"),
+  } as const;
+});
+
+it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
+  it.effect.each(["live", "revoked"] as const)(
+    "delivers a typed bound receipt ID only after final proof (%s)",
+    (state) =>
+      Effect.gen(function* () {
+        const sealed = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        yield* Effect.gen(function* () {
+          const operations = yield* Operations.SkillPlacementOperations;
+          const sessions = yield* SessionStore.SessionStore;
+          const binding = yield* bindingFor();
+          const caller = yield* Effect.forkScoped(
+            Effect.flip(
+              operations.applyOperation(binding, {
+                operationClass: "filesystem",
+                requestId: Ops.SkillOperationRequestId.make("bound-receipt"),
+                reviewId: Ops.SkillOperationReviewId.make("4".repeat(32)),
+              }),
+            ),
+          );
+          yield* Deferred.await(sealed);
+          if (state === "revoked") yield* sessions.revoke(binding.sessionId);
+          yield* Deferred.succeed(resume, undefined);
+          const error = yield* Fiber.join(caller);
+          assert.strictEqual(error.reason, state === "live" ? "repair-required" : "stale-grant");
+          assert.strictEqual(error.opId, state === "live" ? opId : undefined);
+          assert.isUndefined(error.correctiveAction);
+        }).pipe(
+          Effect.provide(
+            fixture({
+              executor: {
+                probeApply: () =>
+                  Deferred.succeed(sealed, undefined).pipe(
+                    Effect.andThen(Deferred.await(resume)),
+                    Effect.andThen(
+                      Effect.fail(
+                        new Executor.SkillOperationExecutorError({
+                          reason: "repair-required",
+                          opId,
+                          guidance: "é".repeat(4096),
+                        }),
+                      ),
+                    ),
+                  ),
+              },
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect("selects the Setup Undo owner from strict metadata and replays its receipt", () =>
+    Effect.gen(function* () {
+      const h = yield* makeSetupHarness();
+      yield* Effect.gen(function* () {
+        const operations = yield* Operations.SkillPlacementOperations;
+        const binding = yield* bindingFor();
+        const input = yield* freshInput(operations, binding);
+        const forward = yield* operations.applyOperation(binding, input);
+        assert.strictEqual(forward.status, "applied");
+        const preview = yield* operations.previewUndo(binding, {
+          opId: forward.opId,
+          operationClass: "filesystem",
+          purpose: "undo",
+        });
+        if (preview.kind !== "ready") return assert.fail("Expected a ready Setup Undo review");
+        assert.deepStrictEqual(preview.action, { kind: "setup" });
+        assert.strictEqual(preview.direction, "undo");
+        const undo = {
+          operationClass: "filesystem",
+          reviewId: preview.reviewId,
+          requestId: Ops.SkillOperationRequestId.make("setup-undo"),
+        } as const;
+        const result = yield* operations.applyUndo(binding, undo);
+        assert.strictEqual(result.status, "applied");
+        yield* h.reviews.release(binding.sessionId);
+        assert.deepStrictEqual(yield* operations.applyUndo(binding, undo), {
+          ...result,
+          receipt: "existing",
+        });
+      }).pipe(
+        Effect.provide(
+          fixture({ sql: h.sql, journal: h.journal, executor: h.executor, setup: h.setup }),
+        ),
+      );
+    }),
+  );
+  it.effect.each([
+    "scope-first",
+    "writer-first",
+    "expiry-before-writer",
+    "expiry-after-writer",
+  ] as const)(
+    "rechecks the exact session on the reservation writer and before delivery (%s)",
+    (cut) =>
+      Effect.gen(function* () {
+        const reached = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const updated = yield* Deferred.make<void>();
+        const beforeWriter = cut === "scope-first" || cut === "expiry-before-writer";
+        let guards = 0;
+        let checks = 0;
+        let mutations = 0;
+        let connection: unknown;
+        const h: SetupHarness = yield* makeSetupHarness({
+          wrapWorker: (worker) => ({
+            ...worker,
+            createSetupParent: (...args) =>
+              Effect.sync(() => mutations++).pipe(
+                Effect.andThen(worker.createSetupParent(...args)),
+              ),
+          }),
+          wrapJournal: (journal) => ({
+            ...journal,
+            reserve: (input, admission) =>
+              journal.reserve(
+                input,
+                admission && {
+                  ...admission,
+                  checkLive: Effect.gen(function* () {
+                    const [active] = Option.getOrThrow(
+                      yield* Effect.serviceOption(h.sql.transactionService),
+                    );
+                    connection = active;
+                    const index = ++guards;
+                    const live = yield* admission.checkLive;
+                    const pause = Deferred.succeed(reached, undefined).pipe(
+                      Effect.andThen(Deferred.await(resume)),
+                    );
+                    if (beforeWriter && index === 1) yield* h.sql.afterCommit(pause);
+                    if (!beforeWriter && index === 2) yield* pause;
+                    return live;
+                  }),
+                },
+              ),
+          }),
+        });
+        const sql: SqlClient.SqlClient = new Proxy(h.sql, {
+          apply(target, thisArg, args) {
+            const statement = Reflect.apply(target, thisArg, args) as Effect.Effect<
+              ReadonlyArray<unknown>,
+              SqlError.SqlError
+            >;
+            if (!String(args[0]?.[0]).includes("SELECT 1 FROM auth_sessions")) return statement;
+            return Effect.gen(function* () {
+              const tx = Option.getOrThrow(yield* Effect.serviceOption(h.sql.transactionService));
+              assert.strictEqual(tx[0], connection);
+              checks++;
+              return yield* statement;
+            });
+          },
+        });
+        yield* Effect.gen(function* () {
+          const operations = yield* Operations.SkillPlacementOperations;
+          const expiring = cut === "expiry-before-writer" || cut === "expiry-after-writer";
+          const binding = yield* bindingFor(expiring ? Duration.seconds(2) : undefined);
+          const input = yield* freshInput(operations, binding);
+          // Keep the failure observable even if the fixture never reaches reserve.
+          const caller = yield* Effect.forkScoped(
+            operations
+              .applyOperation(binding, input)
+              .pipe(Effect.ensuring(Deferred.succeed(reached, undefined)), Effect.result),
+          );
+          yield* Deferred.await(reached);
+          assert.strictEqual(checks, beforeWriter ? 1 : 2);
+          const update =
+            h.sql`UPDATE auth_sessions SET scopes = ${JSON.stringify(scopes.slice(0, 2))} WHERE session_id = ${binding.sessionId}`.pipe(
+              Effect.andThen(Deferred.succeed(updated, undefined)),
+            );
+          if (expiring) yield* TestClock.adjust(Duration.seconds(2));
+          if (cut === "scope-first") yield* update;
+          if (cut === "writer-first") {
+            yield* Effect.forkScoped(update, { startImmediately: true });
+            assert.isFalse(yield* Deferred.isDone(updated));
+          }
+          yield* Deferred.succeed(resume, undefined);
+          const result = yield* Fiber.join(caller);
+          assert.strictEqual(result._tag === "Failure" && result.failure.reason, "stale-grant");
+          if (result._tag === "Failure") assert.isUndefined(result.failure.opId);
+          assert.strictEqual(checks, 2);
+          const counts = yield* h.sql<{ rows: number; steps: number; claims: number }>`
+          SELECT (SELECT count(*) FROM skill_operations) AS rows,
+                 (SELECT count(*) FROM skill_operation_steps) AS steps,
+                 (SELECT count(*) FROM skill_operation_claims) AS claims
+        `;
+          if (beforeWriter) {
+            assert.deepStrictEqual(counts[0], { rows: 0, steps: 0, claims: 0 });
+            assert.strictEqual(mutations, 0);
+          } else {
+            assert.strictEqual(counts[0]?.rows, 1);
+            assert.strictEqual(counts[0]?.steps, 2);
+            assert.strictEqual(mutations, 2);
+          }
+        }).pipe(
+          Effect.provide(
+            fixture({
+              sql,
+              journal: h.journal,
+              executor: h.executor,
+              setup: h.setup,
+              wrapProof: (check) => {
+                let proofs = 0;
+                return (binding) =>
+                  Effect.suspend(() =>
+                    cut === "writer-first" && ++proofs === 5
+                      ? Deferred.await(updated).pipe(Effect.andThen(check(binding)))
+                      : check(binding),
+                  );
+              },
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each(["live", "revoked"] as const)(
+    "sanitizes both replies from a recovered COMMIT cut (%s)",
+    (state) =>
+      Effect.gen(function* () {
+        const committed = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const probing = yield* Deferred.make<void>();
+        let readyToJoin = false;
+        const h = yield* makeSetupHarness({
+          wrapJournal: (journal) => ({
+            ...journal,
+            reserve: (...args) =>
+              journal
+                .reserve(...args)
+                .pipe(
+                  Effect.andThen(Deferred.succeed(committed, undefined)),
+                  Effect.andThen(Deferred.await(resume)),
+                  Effect.andThen(Effect.die("private COMMIT sentinel")),
+                ),
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const operations = yield* Operations.SkillPlacementOperations;
+          const sessions = yield* SessionStore.SessionStore;
+          const binding = yield* bindingFor();
+          const input = yield* freshInput(operations, binding);
+          const apply = operations.applyOperation(binding, input).pipe(Effect.result);
+          const first = yield* Effect.forkScoped(
+            apply.pipe(Effect.ensuring(Deferred.succeed(committed, undefined))),
+          );
+          yield* Deferred.await(committed);
+          readyToJoin = true;
+          const exact = yield* Effect.forkScoped(apply);
+          yield* Deferred.await(probing);
+          exact.currentDispatcher.flush();
+          assert.isUndefined(exact.pollUnsafe());
+          if (state === "revoked") yield* sessions.revoke(binding.sessionId);
+          yield* Deferred.succeed(resume, undefined);
+          const firstReply = yield* Fiber.join(first);
+          const joinerReply = yield* Fiber.join(exact);
+          assert.strictEqual(
+            firstReply._tag === "Failure" && firstReply.failure.reason,
+            state === "live" ? "storage-error" : "stale-grant",
+          );
+          assert.notInclude(JSON.stringify(firstReply), "sentinel");
+          const row = yield* h.journal.findByRequest(binding.sessionId, input.requestId);
+          assert.isDefined(row);
+          if (state === "live") {
+            assert.strictEqual(
+              joinerReply._tag === "Success" && joinerReply.success.receipt,
+              "existing",
+            );
+            assert.strictEqual(
+              joinerReply._tag === "Success" && joinerReply.success.opId,
+              row?.opId,
+            );
+          } else {
+            assert.strictEqual(
+              joinerReply._tag === "Failure" && joinerReply.failure.reason,
+              "stale-grant",
+            );
+            if (joinerReply._tag === "Failure") assert.isUndefined(joinerReply.failure.opId);
+          }
+        }).pipe(
+          Effect.provide(
+            fixture({
+              sql: h.sql,
+              journal: h.journal,
+              setup: h.setup,
+              executor: {
+                ...h.executor,
+                probeApply: (input) =>
+                  Effect.suspend(() =>
+                    (readyToJoin ? Deferred.succeed(probing, undefined) : Effect.void).pipe(
+                      Effect.andThen(h.executor.probeApply(input)),
+                    ),
+                  ),
+              },
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect("replays the retained inverse families under the exact issuer", () =>
+    Effect.gen(function* () {
+      const h = yield* makeSetupHarness();
+      yield* Effect.gen(function* () {
+        const operations = yield* Operations.SkillPlacementOperations;
+        const binding = yield* bindingFor();
+        const sibling = yield* bindingFor();
+        const cases = [
+          ["undo-setup", "setup", "undo"],
+          ["undo-install-copy", "remove-copy", "undo"],
+          ["undo-update-copy", "update", "undo"],
+          ["undo-remove-copy", "install-copy", "undo"],
+          ["repair-copy", "update", "repair"],
+        ] as const;
+        for (const [action, kind, direction] of cases) {
+          const reviewId = Ops.SkillOperationReviewId.make("8".repeat(32));
+          const requestId = Ops.SkillOperationRequestId.make(action);
+          const input = { requestId, reviewId, operationClass: "filesystem" } as const;
+          const reviewIdDigest =
+            "sha256:" +
+            NodeCrypto.createHash("sha256")
+              .update("t3-skill-review-id:v1\0" + reviewId)
+              .digest("hex");
+          const { operation } = yield* h.journal.reserve({
+            issuerSessionId: binding.sessionId,
+            requestId,
+            kind,
+            targetIdentity: Ops.SkillOperationTargetIdentity.make(action),
+            preconditionDigest: "a".repeat(64),
+            plan: {
+              executorVersion: 1,
+              reviewIdDigest,
+              direction,
+              operationClass: "filesystem",
+              action,
+              plan: {},
+            },
+            steps: [{ preimage: "before", postimage: "after", undo: null }],
+          });
+          yield* h.journal.finish(operation.opId, "conflict");
+          const result = yield* operations.applyUndo(binding, input);
+          assert.strictEqual(result.opId, operation.opId);
+          assert.strictEqual(result.receipt, "existing");
+          assert.strictEqual(
+            (yield* Effect.flip(operations.applyOperation(binding, input))).reason,
+            "request-conflict",
+          );
+          assert.strictEqual(
+            (yield* Effect.flip(operations.applyUndo(sibling, input))).reason,
+            "review-invalid",
+          );
+        }
+      }).pipe(
+        Effect.provide(
+          fixture({ sql: h.sql, journal: h.journal, executor: h.executor, setup: h.setup }),
         ),
       );
     }),

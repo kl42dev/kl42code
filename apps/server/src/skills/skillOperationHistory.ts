@@ -4,17 +4,21 @@ import { NonNegativeInt, SkillCursor, type EnvironmentId } from "@t3tools/contra
 import {
   SKILL_OPERATION_RESULT_MAX_BYTES,
   SkillOperationId,
+  SkillPlacementActionKind,
   SkillOperationReason,
   SkillOperationTargetIdentity,
   SkillOperationWireTargetIdentity,
   skillOperationClass,
   type SkillListOperationsResult,
   type SkillOperationTargetOutcome,
-  type SkillPlacementActionKind,
 } from "@t3tools/contracts/skillOperations";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import {
+  decodeOperationEnvelope,
+  type SkillJournalOperation,
+} from "./SkillOperationObservation.ts";
 import type { SkillFinishDetails, SkillHistoryMarker } from "./SkillOperationJournal.ts";
 
 export type SkillOperationHistoryEntry = SkillListOperationsResult["operations"][number];
@@ -167,6 +171,29 @@ export function toSkillOperationHistoryEntry(
     targetIdentity: identity === null ? null : toSkillWireTargetIdentity(identity),
     targets,
   };
+}
+
+const isPlacementKind = Schema.is(SkillPlacementActionKind);
+export function toSkillApplyTargets(operation: SkillJournalOperation) {
+  if (!isPlacementKind(operation.kind)) return [];
+  const envelope = Option.getOrUndefined(decodeOperationEnvelope(operation.planJson));
+  const plan = envelope?.plan;
+  const original =
+    plan && typeof plan === "object" && "originalTargetIdentity" in plan
+      ? plan.originalTargetIdentity
+      : null;
+  return toSkillOperationHistoryEntry(
+    {
+      ...operation,
+      kind: operation.kind,
+      planMetadata: JSON.stringify({
+        direction: envelope?.direction,
+        mode: null,
+        originalTargetIdentity: original,
+      }),
+    },
+    { steps: operation.steps, finish: operation.finishDetails },
+  ).targets;
 }
 
 const emptyPageBytes = Buffer.byteLength(JSON.stringify({ operations: [], nextCursor: null }));

@@ -1,3 +1,4 @@
+import { AuthFilesystemWriteScope } from "@t3tools/contracts";
 import * as Ops from "@t3tools/contracts/skillOperations";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -6,6 +7,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { isMcpClientPrincipal, type AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 import * as Sessions from "../auth/SessionStore.ts";
@@ -14,7 +16,11 @@ import { requireSkillMutationAuthority } from "./SkillMutationTarget.ts";
 import * as Executor from "./SkillOperationExecutor.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import { decodeOperationEnvelope } from "./SkillOperationObservation.ts";
-import { decodeSkillHistoryCursor, toSkillHistoryResult } from "./skillOperationHistory.ts";
+import {
+  decodeSkillHistoryCursor,
+  toSkillApplyTargets,
+  toSkillHistoryResult,
+} from "./skillOperationHistory.ts";
 import { isValidPlacementPreview } from "./skillPlacementPreview.ts";
 import * as Placements from "./SkillPlacements.ts";
 import * as Setup from "./skillSetup.ts";
@@ -85,6 +91,7 @@ function projectPreview(
 const make = Effect.gen(function* () {
   const sessions = yield* Sessions.SessionStore;
   const environmentId = yield* (yield* Environment.ServerEnvironmentIdentity).getEnvironmentId;
+  const sql = yield* SqlClient.SqlClient;
   const executor = yield* Executor.SkillOperationExecutor;
   const journal = yield* Journal.SkillOperationJournal;
   const setup = yield* Setup.SkillSetup;
@@ -93,6 +100,7 @@ const make = Effect.gen(function* () {
 
   const run = Effect.fn("SkillPlacementOperations.run")(function* <A, E>(
     binding: AuthenticatedSession,
+    write: boolean,
     operation: (
       context: {
         session: Effect.Success<ReturnType<typeof sessions.proveLiveRpcSession>>;
@@ -121,6 +129,8 @@ const make = Effect.gen(function* () {
       requireSkillMutationAuthority(session),
       ({ reason }) => new Ops.SkillOperationError({ reason }),
     );
+    if (write && !session.scopes.includes(AuthFilesystemWriteScope))
+      return yield* new Ops.SkillOperationError({ reason: "scope-required" });
     const exit = yield* Effect.exit(
       Effect.interruptible(
         Effect.suspend(() => operation({ session, environmentId, canIssue }, prove)),
@@ -143,6 +153,7 @@ const make = Effect.gen(function* () {
     (binding: AuthenticatedSession, { action }: Ops.SkillPreviewOperationInput) =>
       run(
         binding,
+        false,
         Effect.fnUntraced(function* (context) {
           const summary: Action =
             action.kind === "update"
@@ -180,6 +191,7 @@ const make = Effect.gen(function* () {
     (binding: AuthenticatedSession, input: Ops.SkillPreviewUndoInput) =>
       run(
         binding,
+        false,
         Effect.fnUntraced(function* (context) {
           if (!canIssue())
             return yield* new Ops.SkillOperationError({ reason: "placement-unavailable" });
@@ -226,10 +238,62 @@ const make = Effect.gen(function* () {
       ),
   );
 
+  const owners: Partial<Record<string, typeof setup.applySetup>> = {
+    setup: setup.applySetup,
+    "install-copy": copy.applyCopyInstall,
+    "update-copy": copy.applyCopyUpdate,
+    "remove-copy": copy.applyCopyRemove,
+    "undo-setup": setup.applyUndoSetup,
+    "undo-install-copy": copy.applyCopyUndo,
+    "undo-update-copy": copy.applyCopyUndo,
+    "undo-remove-copy": copy.applyCopyUndo,
+    "repair-copy": copy.applyCopyRepair,
+  };
+  const apply = Effect.fn("SkillPlacementOperations.apply")(
+    (
+      binding: AuthenticatedSession,
+      input: Ops.SkillApplyOperationInput,
+      direction: "forward" | "inverse",
+    ) =>
+      run(
+        binding,
+        true,
+        Effect.fnUntraced(function* (context, prove): Effect.fn.Return<
+          Ops.SkillOperationApplyResult,
+          Ops.SkillOperationError | Executor.SkillOperationExecutorError
+        > {
+          const args = { ...input, ...context };
+          const selected = yield* executor.probeApply({ ...args, direction });
+          let receipt: Executor.SkillOperationExecuteResult;
+          if ("action" in selected) {
+            const owner = Object.hasOwn(owners, selected.action)
+              ? owners[selected.action]
+              : undefined;
+            if (!owner) return yield* new Ops.SkillOperationError({ reason: "review-invalid" });
+            const proveLive = prove.pipe(
+              Effect.map((proof) => Sessions.checkExactRpcSession(sql, proof)),
+              Effect.mapError(
+                () => new Executor.SkillOperationExecutorError({ reason: "stale-grant" }),
+              ),
+            );
+            receipt = yield* owner({ ...args, proveLive });
+          } else receipt = selected;
+          const { operation } = receipt;
+          const { opId, status } = operation;
+          const targets = toSkillApplyTargets(operation);
+          if (receipt.receipt === "existing") return { opId, targets, status, receipt: "existing" };
+          if (status === "pending")
+            return yield* new Ops.SkillOperationError({ reason: "storage-error", opId });
+          return { opId, targets, status, receipt: "reserved" };
+        }),
+      ),
+  );
+
   const listOperations = Effect.fn("SkillPlacementOperations.listOperations")(
     (binding: AuthenticatedSession, input: Ops.SkillListOperationsInput) =>
       run(
         binding,
+        false,
         Effect.fnUntraced(function* () {
           const limit = "opId" in input ? 1 : input.limit;
           const cursor =
@@ -248,9 +312,18 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  return { previewOperation, previewUndo, listOperations };
+  return {
+    previewOperation,
+    previewUndo,
+    listOperations,
+    applyOperation: (binding: AuthenticatedSession, input: Ops.SkillApplyOperationInput) =>
+      apply(binding, input, "forward"),
+    applyUndo: (binding: AuthenticatedSession, input: Ops.SkillApplyUndoInput) =>
+      apply(binding, input, "inverse"),
+  };
 });
 
+/** @public Destination service for the placement RPC handlers. */
 export class SkillPlacementOperations extends Context.Service<
   SkillPlacementOperations,
   Effect.Success<typeof make>
