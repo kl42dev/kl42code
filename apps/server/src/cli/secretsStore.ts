@@ -301,6 +301,10 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     Effect.mapError((cause) => {
       const { reason } = cause;
       if (reason === "restore_journal") return explainHomeError(cause);
+      if (cause.outcome)
+        return userError(
+          `${operation === "recover" ? "Maintenance" : "Conversion"} stopped (${reason}). ${cause.detail}. Outcome ${cause.outcome}. Keep the server stopped and preserve this home and key. Correct the cause, then run \`${recoverCommand}\`. Check \`${statusCommand}\`.`,
+        );
       const stoppedReasons = ["unsupported_filesystem", "identity_mismatch", "unreadable_image"];
       if (storage && stoppedReasons.includes(reason)) return stoppedConversion(reason);
       return fail(

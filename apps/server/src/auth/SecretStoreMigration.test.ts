@@ -829,6 +829,7 @@ function run(
 it.effect.each([
   ["upgrade", "upgrade_prepare", "before", "before"],
   ["upgrade", "prepare-operation", "edit prior", "indeterminate"],
+  ["upgrade", "upgrade_prepare", "edit key", "indeterminate"],
   ["upgrade", "prepare-candidate", "before", "before"],
   ["upgrade", "upgrade_commit", "after", "moved"],
   ["downgrade", "downgrade_commit", "edit prior", "indeterminate"],
@@ -839,6 +840,7 @@ it.effect.each([
   ["upgrade", "publish-v2", "change mount", "indeterminate"],
   ["upgrade", "park-v1", "edit prior", "indeterminate"],
   ["upgrade", "publish-v2", "flush", "moved"],
+  ["upgrade", "park-v1", "source flush", "moved"],
   ["upgrade", "park-v1", "ambiguous flush", "indeterminate"],
   ["upgrade", "upgrade_commit", "marker flush", "moved"],
 ] as const)("reads back %s %s after %s as %s", ([direction, operation, kind, outcome]) =>
@@ -870,6 +872,20 @@ it.effect.each([
           if (kind === "edit cursor" && !JSON.parse(NodeFS.readFileSync(marker, "utf8")).retirement)
             return rename(...args);
           if (kind === "edit prior" || kind === "edit cursor") NodeFS.appendFileSync(marker, " \n");
+          if (kind === "edit key") {
+            const path = NodePath.join(
+              fixture.baseDir,
+              "private-keys",
+              "server-secret-store-key.v1",
+            );
+            const bytes = NodeFS.readFileSync(path);
+            try {
+              bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
+              NodeFS.writeFileSync(path, bytes);
+            } finally {
+              bytes.fill(0);
+            }
+          }
           if (kind === "change mount") bound = n.statAt(args[0], args[1])!.ino;
           if (kind === "after") rename(...args);
           fail();
@@ -881,7 +897,12 @@ it.effect.each([
             : facts;
         };
         n.strongSync = (fd) => {
-          const suffix = kind === "marker flush" ? "-marker-parent" : "-destination";
+          const suffix =
+            kind === "marker flush"
+              ? "-marker-parent"
+              : kind === "source flush"
+                ? "-source"
+                : "-destination";
           if (
             !injected &&
             kind.includes("flush") &&
@@ -961,6 +982,65 @@ it.effect("preserves the base crash image when V1 writes after the commit temp s
     expect(NodeFS.readFileSync(marker + ".next").equals(commit)).toBe(true);
     expect(NodeFS.readFileSync(path).equals(updated)).toBe(true);
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each(["upgrade", "downgrade"] as const)(
+  "reports a late %s retirement failure with the unchanged cursor and same-home recovery",
+  (direction) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-retirement-result-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      if (direction === "downgrade")
+        expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      const upgrade = direction === "upgrade";
+      const phase = upgrade ? "v2_cleanup" : "legacy_cleanup";
+      expect(yield* run(fixture, direction, phase + ":after-rename")).toBe(interruption);
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const journal = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+      const parked = NodePath.join(
+        fixture.stateDir,
+        ".secret-store-transition",
+        journal.cleanupOperationId,
+        upgrade ? "v1.previous" : "v2.previous",
+      );
+      const before = NodeFS.readdirSync(parked).toSorted();
+      let cursor: Buffer | undefined;
+      const open = SkillTreeNative.openSkillTreeNative;
+      using _open = vi
+        .spyOn(SkillTreeNative, "openSkillTreeNative")
+        .mockImplementation((...args) => {
+          const library = open(...args);
+          const unlink = library.native.unlink;
+          library.native.unlink = (...args) => {
+            if (cursor === undefined && before.includes(args[1])) {
+              cursor = NodeFS.readFileSync(marker);
+              throw Object.assign(new Error("/unrelated/location"), {
+                code: "EIO",
+                syscall: "unlinkat",
+              });
+            }
+            unlink(...args);
+          };
+          return library;
+        });
+      const error = yield* Effect.flip(fixtureCli(fixture).run("recover"));
+      expect(cursor).toBeDefined();
+      expect(JSON.parse(cursor!.toString("utf8"))).toHaveProperty("retirement.digest");
+      expect(NodeFS.readFileSync(marker).equals(cursor!)).toBe(true);
+      expect(NodeFS.readdirSync(parked).toSorted().join() === before.join()).toBe(true);
+      expect(error.message).toContain(upgrade ? "retire-v1" : "retire-v2");
+      expect(error.message).toContain("retirement-record:before-unlink unlinkat EIO");
+      expect(error.message).toContain("t3 secrets-store recover --base-dir " + fixture.baseDir);
+      expect(error.message).toContain("t3 secrets-store status --base-dir " + fixture.baseDir);
+      expect(error.message).not.toContain("/unrelated/location");
+      expect(error.message.includes(record) || error.message.includes(alternate)).toBe(false);
+      yield* fixtureCli(fixture).run("recover");
+      expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+        upgrade ? "v2" : "legacy",
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 
 function observeStrongSync(trace: string[], names: ReadonlyArray<readonly [string, string]>) {

@@ -218,10 +218,14 @@ function maintenanceFailure(
   stage: string,
   outcome: SecretStoreTransitionError["outcome"],
 ) {
-  const operation = isSkillTreeNativeError(cause) ? cause.call : undefined;
+  const operation = isSkillTreeNativeError(cause)
+    ? cause.call
+    : cause instanceof Error && "syscall" in cause
+      ? cause.syscall
+      : undefined;
   const call =
-    operation &&
-    /^(?:renameat(?:2|x_np)?|unlinkat|mkdirat|openat|linkat|f?chmod|f?sync|fcntl|write|read|statx)$/.test(
+    typeof operation === "string" &&
+    /^(?:renameat(?:2|x_np)?|unlinkat|mkdirat|openat|linkat|f?chmod|f?sync|fcntl|faccessat|ioctl|flistxattr|fgetattrlist|write|read|statx|flags-or-acl|acl|inode-flags|project|creation-mode)$/.test(
       operation,
     )
       ? operation
@@ -891,7 +895,8 @@ export async function runSecretStoreTransition(
     if (
       typeof fresh.action !== "string" ||
       !sameEntry(fault.key, fresh.key?.key) ||
-      fault.key?.id !== fresh.key?.key?.id
+      fault.key?.id !== fresh.key?.key?.id ||
+      fault.key?.file.stat.ctimeNs !== fresh.key?.file?.stat.ctimeNs
     )
       throw new SecretStoreTransitionError("identity_mismatch");
     const mount = home.base.native.storeMount(home.base.fd).id;
@@ -920,6 +925,19 @@ export async function runSecretStoreTransition(
     ) {
       throw new SecretStoreTransitionError("layout_recovery");
     }
+    fault.stage = action;
+    const failed = (cause: unknown): never => {
+      if (fault.cut) throw cause;
+      const error =
+        cause instanceof SecretStoreTransitionError && cause.outcome
+          ? cause
+          : maintenanceFailure(cause, fault.stage ?? action, "interrupted");
+      throw new SecretStoreTransitionError(
+        error.reason,
+        [phase, action, error.detail].join(" "),
+        error.outcome,
+      );
+    };
     if (action === "legacy" || action === "v2") {
       if (
         direction !== undefined &&
@@ -934,12 +952,14 @@ export async function runSecretStoreTransition(
         sweepSealedRecordTemps(observed.sealed!, keyId!);
       }
       if (direction === undefined || entered) return { phase, action, keyId };
-      await beginTransition(storage!, observed, direction, input.previousBuild, fault);
+      await beginTransition(storage!, observed, direction, input.previousBuild, fault).catch(
+        failed,
+      );
       entered = true;
     } else {
       if (direction !== undefined && !entered)
         throw new SecretStoreTransitionError("layout_recovery");
-      await execute(home, observed, fault);
+      await execute(home, observed, fault).catch(failed);
     }
   }
 }
