@@ -225,7 +225,7 @@ function maintenanceFailure(
       : undefined;
   const call =
     typeof operation === "string" &&
-    /^(?:renameat(?:2|x_np)?|unlinkat|mkdirat|openat|linkat|f?chmod|f?sync|fcntl|faccessat|ioctl|flistxattr|fgetattrlist|write|read|statx|flags-or-acl|acl|inode-flags|project|creation-mode)$/.test(
+    /^(?:renameat(?:2|x_np)?|unlinkat|mkdirat|openat|linkat|f?chmod|f?sync|fcntl|faccessat|ioctl|flistxattr|fgetattrlist|futimens|fstatfs(?:\$INODE64)?|write|read|statx|flags-or-acl|acl|inode-flags|project|creation-mode)$/.test(
       operation,
     )
       ? operation

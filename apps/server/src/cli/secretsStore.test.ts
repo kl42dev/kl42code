@@ -395,6 +395,50 @@ const darwinRestrictions = {
   "delete ACL": ["/bin/chmod", ["+a", "everyone deny delete"], ["-N"]],
 } as const;
 
+it.effect.each(["futimens", "fstatfs", "fstatfs$INODE64", "fstatfs/private-label"])(
+  "redacts the native staging diagnostic for %s",
+  (call) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-native-diagnostic-", {
+        createStateDir: true,
+      });
+      using _profile = admitFixtureConversion(fixture.baseDir);
+      const source = NodePath.join(fixture.stateDir, "secrets");
+      NodeFS.mkdirSync(source, 0o700);
+      NodeFS.writeFileSync(
+        NodePath.join(source, NodeCrypto.hash("sha256", "mtime") + ".bin"),
+        "record",
+        { mode: 0o600 },
+      );
+      let staged = false,
+        injected = false;
+      const refuse = () => {
+        injected = true;
+        throw new Native.SkillTreeNativeError({ call, code: "EIO", reason: "io" });
+      };
+      const open = Native.openSkillTreeNative;
+      using _open = vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
+        const bundle = open(...args);
+        const { setModifiedTime, storeMount } = bundle.native;
+        bundle.native.setModifiedTime = (...args) => {
+          staged = true;
+          if (call === "futimens" && !injected) refuse();
+          setModifiedTime(...args);
+        };
+        bundle.native.storeMount = (fd) => {
+          if (staged && !injected) refuse();
+          return storeMount(fd);
+        };
+        return bundle;
+      });
+      const { message } = yield* Effect.flip(fixtureCli(fixture).run("upgrade"));
+      expect(injected).toBe(true);
+      expect(message).toContain("EIO");
+      if (call.includes("/")) expect(message).not.toContain(call);
+      else expect(message).toContain(call + " EIO");
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
 const conversionResult = Effect.fn("test.conversionResult")(function* (
   fixture: IsolatedHomeFixture,
   entry: "CLI" | "direct",
