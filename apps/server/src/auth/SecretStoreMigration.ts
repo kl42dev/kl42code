@@ -351,7 +351,7 @@ async function unlink(
   file.parent.sync(`${boundary}-parent`, fault);
 }
 
-function removeEmpty(
+async function removeEmpty(
   directory: StoreDirectory,
   name: string,
   parent: StoreDirectory,
@@ -359,6 +359,7 @@ function removeEmpty(
   fault: StoreBoundary,
 ) {
   fault(`${boundary}:before-rmdir`);
+  if (fault.verifyAbort) await fault.verifyAbort();
   directory.assertAttached();
   parent.native.unlink(parent.fd, name, "directory");
   fault(`${boundary}:after-rmdir`);
@@ -448,7 +449,7 @@ async function retireDirectory(
     );
   }
   directory.sync("retirement-directory", fault);
-  removeEmpty(directory, name, operation, "retirement-park", fault);
+  return removeEmpty(directory, name, operation, "retirement-park", fault);
 }
 
 type Transition = "upgrade" | "downgrade";
@@ -693,9 +694,9 @@ async function beginTransition(
   });
 }
 
-function finishOperation(state: StoreDirectory, observed: Observed, fault: StoreBoundary) {
+async function finishOperation(state: StoreDirectory, observed: Observed, fault: StoreBoundary) {
   if (observed.operation !== undefined) {
-    removeEmpty(
+    await removeEmpty(
       observed.operation,
       operationIdOf(observed.journal)!,
       observed.root!,
@@ -704,7 +705,7 @@ function finishOperation(state: StoreDirectory, observed: Observed, fault: Store
     );
   }
   if (observed.root !== undefined) {
-    removeEmpty(
+    await removeEmpty(
       observed.root,
       SECRET_STORE_PLAN_TRANSITION_DIR,
       state,
@@ -777,7 +778,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
         );
         return;
       }
-      finishOperation(state, observed, fault);
+      await finishOperation(state, observed, fault);
       await publishJournal(
         state,
         marker,
@@ -895,7 +896,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
       return unlink(observed.fenceStage!, "retirement-fence", fault);
     case "finish-v2-cleanup":
     case "finish-legacy-cleanup":
-      finishOperation(state, observed, fault);
+      await finishOperation(state, observed, fault);
       await publishJournal(
         state,
         marker,

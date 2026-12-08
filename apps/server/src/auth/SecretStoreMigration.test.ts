@@ -1117,6 +1117,9 @@ it.effect.each([
   ["upgrade", "original before cursor"],
   ["upgrade", "original before unlink"],
   ["upgrade", "control before unlink"],
+  ["upgrade", "control before park removal"],
+  ["downgrade", "control before operation removal"],
+  ["upgrade", "control before root removal"],
   ["upgrade", "original at settlement"],
   ["downgrade", "unlink refusal"],
   ["upgrade", "foreign operation"],
@@ -1147,6 +1150,8 @@ it.effect.each([
     const stableCut = stable + "-marker-parent:after-sync";
     let injectedAt: string | undefined;
     let markerAtCut: Buffer | undefined;
+    let directoryAtCut: string | undefined;
+    let unlinksAtCut = 0;
     using _open = vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation((...args) => {
       const library = open(...args);
       const n = library.native;
@@ -1211,6 +1216,9 @@ it.effect.each([
       "original before cursor": "retirement:before-rename",
       "original before unlink": "retirement-record:before-unlink",
       "control before unlink": "retirement-record:before-unlink",
+      "control before park removal": "retirement-park:before-rmdir",
+      "control before operation removal": "operation-retired:before-rmdir",
+      "control before root removal": "transition-retired:before-rmdir",
       "original at settlement": stableCut,
     };
     const trace: string[] = [];
@@ -1222,14 +1230,25 @@ it.effect.each([
         if (!blocked || !(event in boundary) || step !== boundary[event as keyof typeof boundary])
           return;
         injectedAt = step;
-        if (event === "control before unlink") NodeFS.appendFileSync(marker, " \n");
+        unlinksAtCut = unlinks;
+        if (event.startsWith("control")) NodeFS.appendFileSync(marker, " \n");
+        if (step.endsWith(":before-rmdir")) {
+          const root = NodePath.join(fixture.stateDir, ".secret-store-transition");
+          const { operationId } = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+          const op = NodePath.join(root, operationId);
+          directoryAtCut = step.startsWith("retirement-park")
+            ? NodePath.join(op, upgrade ? "v2.next" : "v1.next")
+            : step.startsWith("operation-retired")
+              ? op
+              : root;
+        }
         markerAtCut = NodeFS.readFileSync(marker);
         if (event === "stop") {
           interrupted = true;
           throw interruption;
         }
         if (event.startsWith("signal")) controller.abort(interruption);
-        else if (event !== "control before unlink") {
+        else if (!event.startsWith("control")) {
           const original = NodePath.join(source, record);
           NodeFS.chmodSync(original, 0o400);
           NodeFS.chmodSync(original, 0o600);
@@ -1248,7 +1267,13 @@ it.effect.each([
     if (event in boundary) {
       expect(injectedAt).toBe(boundary[event as keyof typeof boundary]);
       expect(NodeFS.readFileSync(marker).equals(markerAtCut!)).toBe(true);
-      if (injectedAt !== stableCut) expect(unlinks).toBe(0);
+      expect(unlinks).toBe(unlinksAtCut);
+      if (directoryAtCut) {
+        expect(trace).not.toContain(injectedAt!.replace("before-rmdir", "after-rmdir"));
+        expect(NodeFS.statSync(directoryAtCut, { throwIfNoEntry: false })?.isDirectory()).toBe(
+          true,
+        );
+      } else if (injectedAt !== stableCut) expect(unlinks).toBe(0);
     }
     if (event.startsWith("signal") || event === "stop") {
       expect(trace.at(-1)).toBe(injectedAt);
