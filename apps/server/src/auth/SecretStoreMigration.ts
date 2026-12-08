@@ -171,6 +171,8 @@ type Slot = readonly [
 ];
 type StoreBoundary = DiskBoundary & {
   inspect?: (scope: DisposableStack) => Promise<Observed>;
+  settlePrepare?: (first: Observed) => Promise<boolean>;
+  verifyAbort?: () => Promise<void>;
   key?: LocalKey | undefined;
   control?: ReturnType<typeof markerProof>;
   state?: StoreDirectory;
@@ -261,12 +263,16 @@ async function publishJournal(
   fault(`${boundary}:before-rename`);
   try {
     if (verify) await verify();
+    if (fault.verifyAbort) await fault.verifyAbort();
   } catch (reason) {
+    if (fault.cut || state.signal?.aborted) throw reason;
+    const failedAt = fault.stage ?? boundary;
     try {
       next.assertAttached();
       state.native.unlink(state.fd, next.name, "file");
       state.sync("marker-temp-parent", fault);
     } catch {} // Preserve the verification reason if cleanup also fails.
+    fault.stage = failedAt;
     throw reason;
   }
   using scope = new DisposableStack();
@@ -312,7 +318,7 @@ async function relocate(
     if (readMoveResult(left, right, mount) !== "moved")
       throw new SecretStoreTransitionError("identity_mismatch");
   } catch (cause) {
-    if (fault.cut) throw cause;
+    if (fault.cut || from.signal?.aborted) throw cause;
     let outcome: ReturnType<typeof readMoveResult> = "indeterminate";
     try {
       using scope = new DisposableStack();
@@ -322,6 +328,8 @@ async function relocate(
         (journal || NodeUtil.isDeepStrictEqual(fault.control, markerProof(fresh.marker)))
       ) {
         outcome = readMoveResult(left, right, mount);
+        if (journal && outcome === "moved")
+          fault.control = { identity: entry.identity, bytes: journal.bytes };
       }
     } catch {} // An unreadable attachment cannot prove either outcome.
     throw maintenanceFailure(cause, fault.stage ?? boundary, outcome);
@@ -336,6 +344,7 @@ async function unlink(
 ) {
   fault(`${boundary}:before-unlink`);
   if (verify) await verify(file.name);
+  if (fault.verifyAbort) await fault.verifyAbort();
   file.assertUnchanged();
   file.parent.native.unlink(file.parent.fd, file.name, "file");
   fault(`${boundary}:after-unlink`);
@@ -552,7 +561,7 @@ function survivorCheck(
 }
 
 async function beginTransition(
-  { home, qualify }: ReturnType<typeof holdConversionStorage>,
+  { home, qualify, proof }: ReturnType<typeof holdConversionStorage>,
   observed: Observed,
   direction: Transition,
   previousBuild: string | undefined,
@@ -583,6 +592,46 @@ async function beginTransition(
     operationId,
     keyId: key.id,
     ...(previousBuild === undefined ? {} : { previousBuild }),
+  };
+  fault.settlePrepare = async (first) => {
+    const owned = (fresh: Observed) =>
+      fresh.phase === prepare.phase &&
+      operationIdOf(fresh.journal) === operationId &&
+      (fresh.action === "discard-marker-temp" || fresh.action === `abort-${direction}`);
+    if (!owned(first)) return false;
+    const stable = upgrading ? "legacy" : "v2";
+    const verify = async (fresh: Observed, settled = false) => {
+      if (!owned(fresh) && !(settled && fresh.phase === stable && fresh.action === stable))
+        throw new SecretStoreTransitionError("identity_mismatch");
+      const current = upgrading ? fresh.legacy : fresh.sealed;
+      if (!current || !sameEntry(current, source) || !sameEntry(observed.fence, fresh.fence))
+        throw new SecretStoreTransitionError("identity_mismatch");
+      const attached = (entry: Entry) => checkOperand(home.base, proof.mount, entry, false);
+      const records = await scanRecords(
+        current,
+        upgrading ? undefined : fresh.key?.key,
+        undefined,
+        attached,
+      );
+      if (!NodeUtil.isDeepStrictEqual(records, sourceRecords))
+        throw new SecretStoreTransitionError("manifest_mismatch");
+      for (const entry of [current, fresh.fence, fresh.key?.file]) if (entry) attached(entry);
+      if (!NodeUtil.isDeepStrictEqual(fault.control, markerProof(fresh.marker)))
+        throw new SecretStoreTransitionError("identity_mismatch");
+    };
+    fault.verifyAbort = async () => {
+      using check = new DisposableStack();
+      await verify(await fault.inspect!(check));
+    };
+    let acted = false;
+    for (;;) {
+      using row = new DisposableStack();
+      const fresh = acted ? await fault.inspect!(row) : first;
+      await verify(fresh, acted);
+      if (fresh.action === stable) return true;
+      await execute(home, fresh, fault);
+      acted = true;
+    }
   };
   await publishJournal(state, observed.marker, prepare, fault);
 
@@ -878,6 +927,7 @@ export async function runSecretStoreTransition(
     fault.cut = true;
     input.signal?.throwIfAborted();
     input.fault?.(boundary);
+    input.signal?.throwIfAborted();
     fault.cut = false;
   };
   const direction =
@@ -887,10 +937,12 @@ export async function runSecretStoreTransition(
   const home = storage?.home ?? lifetime.use(withHome(input));
   fault.state = home.state;
   fault.inspect = async (scope) => {
+    input.signal?.throwIfAborted();
     input.lease.assertHeld(input.stateDir);
     const reopened = scope.use(withHome(input));
     if (!sameEntry(home.base, reopened.base) || !sameEntry(home.state, reopened.state))
       throw new SecretStoreTransitionError("identity_mismatch");
+    reopened.base.maintenance = reopened.state.maintenance = fault;
     const fresh = await observe(reopened, scope);
     if (
       typeof fresh.action !== "string" ||
@@ -928,17 +980,31 @@ export async function runSecretStoreTransition(
     }
     fault.stage = action;
     const failed = async (cause: unknown): Promise<never> => {
-      if (fault.cut) throw cause;
-      const error =
+      if (fault.cut || input.signal?.aborted) throw cause;
+      const describe = (cause: unknown) =>
         cause instanceof SecretStoreTransitionError && cause.outcome
           ? cause
           : maintenanceFailure(cause, fault.stage ?? action, "interrupted");
+      const error = describe(cause);
+      let outcome = error.outcome;
       let detail = `${phase} ${action} ${error.detail}.`;
       try {
-        if ((await fault.inspect!(scope)).key?.key) detail += " Key retained.";
-      } catch {} // Only a freshly bound key supports this receipt.
+        const fresh = await fault.inspect!(scope);
+        if (
+          outcome !== "indeterminate" &&
+          (error.reason === "unreadable_image" || error.reason === "unsupported_filesystem") &&
+          (await fault.settlePrepare?.(fresh))
+        )
+          outcome = "aborted";
+        if (fresh.key?.key) detail += " Key retained.";
+      } catch (secondary) {
+        if (fault.verifyAbort) {
+          outcome = "interrupted";
+          detail += ` Abort stopped at ${fault.cut || input.signal?.aborted ? fault.stage : describe(secondary).detail}.`;
+        }
+      }
       if (swept) detail += " Owned scratch sweep completed.";
-      throw new SecretStoreTransitionError(error.reason, detail, error.outcome);
+      throw new SecretStoreTransitionError(error.reason, detail, outcome);
     };
     if (action === "legacy" || action === "v2") {
       if (
@@ -962,6 +1028,7 @@ export async function runSecretStoreTransition(
       await beginTransition(storage!, observed, direction, input.previousBuild, fault).catch(
         failed,
       );
+      delete fault.settlePrepare;
       entered = true;
     } else {
       if (direction !== undefined && !entered)

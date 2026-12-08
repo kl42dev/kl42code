@@ -307,6 +307,10 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     Effect.mapError((cause) => {
       const { reason } = cause;
       if (reason === "restore_journal") return explainHomeError(cause);
+      if (cause.outcome === "aborted")
+        return userError(
+          `Prepare aborted (${reason}). ${cause.detail} Original ${operation === "upgrade" ? "V1" : "V2"} store is stable. Run \`${statusCommand}\`. Correct the cause before retrying \`${retryCommand}\`.`,
+        );
       if (cause.outcome)
         return userError(
           `${operation === "recover" ? "Maintenance" : "Conversion"} stopped (${reason}). ${cause.detail} Outcome ${cause.outcome}. Keep the server stopped and preserve this home and key. Correct the cause, then run \`${recoverCommand}\`. Check \`${statusCommand}\`.`,

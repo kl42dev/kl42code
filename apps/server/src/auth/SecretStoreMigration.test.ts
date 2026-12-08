@@ -798,6 +798,7 @@ function run(
   command: "upgrade" | "downgrade" | "recover",
   cut?: string | number | ((boundary: string) => void),
   trace?: string[],
+  signal?: AbortSignal,
 ) {
   return Effect.promise(async () => {
     const lease = acquireLayoutLocks(fixture.stateDir, [], {
@@ -811,6 +812,7 @@ function run(
         ...fixture,
         command,
         lease,
+        ...(signal && { signal }),
         fault: (boundary) => {
           trace?.push(boundary);
           if (typeof cut === "function") cut(boundary);
@@ -1104,6 +1106,252 @@ it.effect.each(["upgrade", "downgrade"] as const)(
         upgrade ? "legacy" : "v2",
       );
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each([
+  ["upgrade", "settled"],
+  ["downgrade", "settled"],
+  ["upgrade", "stop"],
+  ["upgrade", "signal before unlink"],
+  ["downgrade", "signal after settlement"],
+  ["upgrade", "original before cursor"],
+  ["upgrade", "original before unlink"],
+  ["upgrade", "control before unlink"],
+  ["upgrade", "original at settlement"],
+  ["downgrade", "unlink refusal"],
+  ["upgrade", "foreign operation"],
+  ["upgrade", "changed source"],
+  ["upgrade", "different owner"],
+] as const)("proves the %s prepare disposition after a native refusal (%s)", ([direction, event]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-prepare-disposition-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    const upgrade = direction === "upgrade";
+    if (!upgrade) expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    const source = NodePath.join(fixture.stateDir, upgrade ? "secrets" : "secrets-v2");
+    const scratch = NodePath.join(source, ".record.11111111-2222-4333-8444-555555555555.tmp");
+    if (!upgrade) NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+    const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+    const open = SkillTreeNative.openSkillTreeNative;
+    let stage = "",
+      blocked = false,
+      interrupted = false,
+      opensAfterStop = 0,
+      unlinks = 0,
+      candidateFlushes = 0;
+    // @effect-diagnostics-next-line abortControllerInEffect:off -- The native boundary cancels while the test fiber observes the result.
+    const controller = new AbortController();
+    const stable = upgrade ? "legacy" : "v2";
+    const stableCut = stable + "-marker-parent:after-sync";
+    let injectedAt: string | undefined;
+    let markerAtCut: Buffer | undefined;
+    using _open = vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation((...args) => {
+      const library = open(...args);
+      const n = library.native;
+      const { strongSync, unlink, openRoot } = n;
+      n.openRoot = (...args) => {
+        if (controller.signal.aborted || (event === "stop" && interrupted)) opensAfterStop++;
+        return openRoot(...args);
+      };
+      n.strongSync = (fd) => {
+        if (!blocked && stage === direction + "-stage-record:before-sync") {
+          blocked = true;
+          if (event === "foreign operation") {
+            const { operationId } = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+            NodeFS.writeFileSync(
+              NodePath.join(fixture.stateDir, ".secret-store-transition", operationId, "foreign"),
+              "",
+              { mode: 0o600 },
+            );
+          }
+          if (event === "different owner") {
+            const journal = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+            const root = NodePath.join(fixture.stateDir, ".secret-store-transition");
+            const replacement = NodeCrypto.randomUUID();
+            NodeFS.renameSync(
+              NodePath.join(root, journal.operationId),
+              NodePath.join(root, replacement),
+            );
+            NodeFS.writeFileSync(
+              marker,
+              JSON.stringify({ ...journal, operationId: replacement }) + "\n",
+            );
+          }
+          if (event === "changed source")
+            NodeFS.appendFileSync(NodePath.join(source, record), "new");
+          throw new SkillTreeNative.SkillTreeNativeError({
+            call: "fsync",
+            reason: "io",
+            code: "EPERM",
+          });
+        }
+        strongSync(fd);
+        if (stage === "abort-candidate-record:before-sync") candidateFlushes++;
+      };
+      n.unlink = (...args) => {
+        if (event === "unlink refusal" && stage === "retirement-record:before-unlink") {
+          interrupted = true;
+          throw new SkillTreeNative.SkillTreeNativeError({
+            call: "unlinkat",
+            reason: "io",
+            code: "EROFS",
+          });
+        }
+        if (stage === "retirement-record:before-unlink") unlinks++;
+        unlink(...args);
+      };
+      return library;
+    });
+    const boundary = {
+      stop: "retirement:before-rename",
+      "signal before unlink": "retirement-record:before-unlink",
+      "signal after settlement": stableCut,
+      "original before cursor": "retirement:before-rename",
+      "original before unlink": "retirement-record:before-unlink",
+      "control before unlink": "retirement-record:before-unlink",
+      "original at settlement": stableCut,
+    };
+    const trace: string[] = [];
+    const result = yield* run(
+      fixture,
+      direction,
+      (step) => {
+        stage = step;
+        if (!blocked || !(event in boundary) || step !== boundary[event as keyof typeof boundary])
+          return;
+        injectedAt = step;
+        if (event === "control before unlink") NodeFS.appendFileSync(marker, " \n");
+        markerAtCut = NodeFS.readFileSync(marker);
+        if (event === "stop") {
+          interrupted = true;
+          throw interruption;
+        }
+        if (event.startsWith("signal")) controller.abort(interruption);
+        else if (event !== "control before unlink") {
+          const original = NodePath.join(source, record);
+          NodeFS.chmodSync(original, 0o400);
+          NodeFS.chmodSync(original, 0o600);
+        }
+      },
+      trace,
+      controller.signal,
+    );
+    expect(blocked).toBe(true);
+    expect(result).toMatchObject({
+      reason: "unreadable_image",
+      outcome: event === "settled" ? "aborted" : "interrupted",
+      detail: expect.stringContaining(direction + "-stage-record:before-sync fsync EPERM"),
+    });
+    expect(interrupted).toBe(event === "stop" || event === "unlink refusal");
+    if (event in boundary) {
+      expect(injectedAt).toBe(boundary[event as keyof typeof boundary]);
+      expect(NodeFS.readFileSync(marker).equals(markerAtCut!)).toBe(true);
+      if (injectedAt !== stableCut) expect(unlinks).toBe(0);
+    }
+    if (event.startsWith("signal") || event === "stop") {
+      expect(trace.at(-1)).toBe(injectedAt);
+      expect(opensAfterStop).toBe(0);
+    }
+    const detail = (result as Error & { detail: string }).detail;
+    if (event === "unlink refusal")
+      expect(detail).toContain("retirement-record:before-unlink unlinkat EROFS");
+    if (event === "settled") {
+      expect(candidateFlushes).toBe(1);
+      expect(detail).toContain("Key retained.");
+      if (!upgrade) expect(detail).toContain("Owned scratch sweep completed.");
+      expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+        upgrade ? "legacy" : "v2",
+      );
+      expect(NodeFS.existsSync(NodePath.join(fixture.stateDir, ".secret-store-transition"))).toBe(
+        false,
+      );
+    } else {
+      expect(JSON.parse(NodeFS.readFileSync(marker, "utf8")).phase).toBe(
+        injectedAt === stableCut ? stable : direction + "_prepare",
+      );
+    }
+    if (event === "different owner")
+      expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+        "abort-upgrade",
+      );
+    expect(NodeFS.existsSync(NodePath.join(source, record))).toBe(true);
+    if (!upgrade) expect(NodeFS.existsSync(scratch)).toBe(false);
+  }),
+);
+
+it.effect.each([
+  ["upgrade_prepare", "before", "before"],
+  ["prepare-candidate", "before", "aborted"],
+  ["prepare-operation", "moved", "aborted"],
+  ["prepare-candidate", "unreadable", "indeterminate"],
+  ["upgrade_commit", "moved", "moved"],
+] as const)(
+  "uses the %s marker proof after %s EPERM for disposition %s",
+  ([marker, cut, outcome]) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-prepare-move-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const open = SkillTreeNative.openSkillTreeNative;
+      let stage = "",
+        injected = false,
+        unreadable = false;
+      using _open = vi
+        .spyOn(SkillTreeNative, "openSkillTreeNative")
+        .mockImplementation((...args) => {
+          const library = open(...args);
+          const n = library.native;
+          const { rename, openRoot } = n;
+          n.rename = (...args) => {
+            if (injected || stage !== marker + ":before-rename") return rename(...args);
+            injected = true;
+            if (cut === "moved") rename(...args);
+            unreadable = cut === "unreadable";
+            throw new SkillTreeNative.SkillTreeNativeError({
+              call: "renameat",
+              code: "EPERM",
+              reason: "io",
+            });
+          };
+          n.openRoot = (...args) => {
+            if (unreadable) {
+              unreadable = false;
+              throw new SkillTreeNative.SkillTreeNativeError({
+                call: "openat",
+                code: "EIO",
+                reason: "io",
+              });
+            }
+            return openRoot(...args);
+          };
+          return library;
+        });
+      const trace: string[] = [];
+      const result = yield* run(
+        fixture,
+        "upgrade",
+        (step) => {
+          stage = step;
+        },
+        trace,
+      );
+      expect(injected).toBe(true);
+      expect(result).toMatchObject({
+        reason: "unreadable_image",
+        outcome,
+        detail: expect.stringContaining("renameat EPERM"),
+      });
+      expect(trace.includes("marker-temp:before-unlink")).toBe(
+        outcome === "aborted" && cut === "before",
+      );
+      const fresh = yield* Effect.promise(() => statusSecretStore(fixture));
+      if (outcome === "aborted") expect(fresh).toMatchObject({ phase: "legacy", action: "legacy" });
+      else if (outcome === "moved") expect(fresh.phase).toBe("upgrade_commit");
+      else expect(fresh.action).toBe("discard-marker-temp");
+    }),
 );
 
 function observeStrongSync(trace: string[], names: ReadonlyArray<readonly [string, string]>) {

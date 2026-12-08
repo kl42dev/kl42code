@@ -439,16 +439,87 @@ it.effect.each(["futimens", "fstatfs", "fstatfs$INODE64", "fstatfs/private-label
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 
+it.effect.each([
+  ["upgrade", true],
+  ["downgrade", true],
+  ["upgrade", false],
+  ["downgrade", false],
+] as const)(
+  "reports the original format and next command for %s when settlement is %s",
+  ([direction, owned]) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-prepare-cli-", {
+        createStateDir: true,
+      });
+      using _profile = admitFixtureConversion(fixture.baseDir);
+      const upgrade = direction === "upgrade";
+      const legacy = NodePath.join(fixture.stateDir, "secrets");
+      NodeFS.mkdirSync(legacy, 0o700);
+      const record = NodeCrypto.hash("sha256", "settlement") + ".bin";
+      NodeFS.writeFileSync(NodePath.join(legacy, record), "record", { mode: 0o600 });
+      const { run } = fixtureCli(fixture);
+      if (!upgrade) yield* run("upgrade");
+      const source = upgrade ? legacy : NodePath.join(fixture.stateDir, "secrets-v2");
+      const before = homeFingerprint(source);
+      const token = "11111111-2222-4333-8444-555555555555.tmp";
+      NodeFS.writeFileSync(
+        NodePath.join(source, upgrade ? record + "." + token : ".record." + token),
+        "",
+        { mode: 0o600 },
+      );
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const open = Native.openSkillTreeNative;
+      using _open = vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
+        const library = open(...args);
+        library.native.setModifiedTime = () => {
+          if (!owned) {
+            const { operationId } = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+            NodeFS.writeFileSync(
+              NodePath.join(fixture.stateDir, ".secret-store-transition", operationId, "foreign"),
+              "",
+              { mode: 0o600 },
+            );
+          }
+          throw new Native.SkillTreeNativeError({ call: "futimens", reason: "io", code: "EPERM" });
+        };
+        return library;
+      });
+      const { message } = yield* Effect.flip(run(direction));
+      expect(message).toContain("(unreadable_image)");
+      expect(message).toContain("futimens EPERM");
+      expect(message).toContain("t3 secrets-store status --base-dir " + fixture.baseDir);
+      expect(message).toContain("Owned scratch sweep completed.");
+      expect(homeFingerprint(source)).toBe(before);
+      const retry = "t3 secrets-store " + direction + " --base-dir " + fixture.baseDir;
+      const recover = "t3 secrets-store recover --base-dir " + fixture.baseDir;
+      if (owned) {
+        expect(message).toContain("Prepare aborted");
+        expect(message).toContain("Original " + (upgrade ? "V1" : "V2") + " store is stable");
+        expect(message).toContain("Key retained.");
+        expect(message).toContain(retry);
+        expect(message).not.toContain(recover);
+        expect(JSON.parse(NodeFS.readFileSync(marker, "utf8")).phase).toBe(
+          upgrade ? "legacy" : "v2",
+        );
+      } else {
+        expect(message).toContain("Conversion stopped");
+        expect(message).toContain(recover);
+        expect(message).not.toContain(retry);
+        expect(JSON.parse(NodeFS.readFileSync(marker, "utf8")).phase).toBe(direction + "_prepare");
+      }
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
 const conversionResult = Effect.fn("test.conversionResult")(function* (
   fixture: IsolatedHomeFixture,
   entry: "CLI" | "direct",
   command: "upgrade" | "downgrade",
-  stopped = false,
+  disposition?: "Conversion stopped" | "Prepare aborted",
 ) {
   if (entry === "CLI") {
     const result = yield* Effect.result(fixtureCli(fixture).run(command));
     if (result._tag === "Success") return "converted";
-    if (stopped) expect(result.failure.message).toMatch(/^Conversion stopped /);
+    if (disposition) expect(result.failure.message).toMatch(new RegExp("^" + disposition + " "));
     return /\((\w+)\)/.exec(result.failure.message)?.[1];
   }
   return yield* Effect.promise(async () => {
@@ -549,12 +620,13 @@ it.effect.each([
           return library;
         });
         try {
-          const result = yield* conversionResult(
-            fixture,
-            entry,
-            command,
-            blocker !== "unwritable directory",
-          );
+          const settled = blocker !== "submount" && blocker !== "unwritable directory";
+          const disposition = settled
+            ? "Prepare aborted"
+            : blocker === "submount"
+              ? "Conversion stopped"
+              : undefined;
+          const result = yield* conversionResult(fixture, entry, command, disposition);
           const expected =
             blocker === "submount"
               ? "unsupported_filesystem"
@@ -568,8 +640,9 @@ it.effect.each([
           if (sourceExists) expect.soft(homeFingerprint(source)).toBe(original);
           const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
           if (blocker !== "unwritable directory") {
+            const stable = command === "upgrade" ? "legacy" : "v2";
             expect(JSON.parse(NodeFS.readFileSync(marker, "utf8")).phase).toBe(
-              `${command}_prepare`,
+              settled ? stable : `${command}_prepare`,
             );
             const qualifications = _profile.mock.calls.length;
             yield* run("recover");
@@ -679,11 +752,25 @@ it.effect.each([
         return bundle;
       });
       const changed = slot === "original inode" || slot === "original change time";
-      const reason = yield* conversionResult(fixture, entry, command, !changed);
+      const blockedCursor = slot === "base" || slot === "state";
+      const settled = !changed && !blockedCursor;
+      const disposition = changed ? undefined : settled ? "Prepare aborted" : "Conversion stopped";
+      const reason = yield* conversionResult(fixture, entry, command, disposition);
       expect(prepare).toBeDefined();
       expect(reason).toBe(changed ? "manifest_mismatch" : "unreadable_image");
-      expect(NodeCrypto.hash("sha256", NodeFS.readFileSync(marker))).toBe(prepare);
-      expect.soft(NodeFS.existsSync(marker + ".next")).toBe(false);
+      const bytes = NodeFS.readFileSync(marker);
+      const journal = JSON.parse(bytes.toString("utf8"));
+      if (settled) expect(journal.phase).toBe(command === "upgrade" ? "legacy" : "v2");
+      else expect(NodeCrypto.hash("sha256", bytes)).toBe(prepare);
+      if (blockedCursor) {
+        expect(JSON.parse(NodeFS.readFileSync(marker + ".next", "utf8"))).toMatchObject({
+          ...journal,
+          retirement: { digest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) },
+        });
+        expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+          "discard-marker-temp",
+        );
+      } else expect(NodeFS.existsSync(marker + ".next")).toBe(false);
       expect(homeFingerprint(source)).toBe(original);
     }
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
