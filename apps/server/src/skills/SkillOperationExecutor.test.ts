@@ -606,6 +606,52 @@ describe("SkillOperationExecutor", () => {
       }).pipe(Effect.provide(runLayer)),
   );
 
+  it.effect("replays an exact Apply after a duplicate preparation fails", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      yield* h.executor.classifyOnStart();
+      const review = yield* issueReview(h.reviews);
+      const request = {
+        session: ordinarySession(),
+        environmentId: ENV_ID,
+        reviewId: review.reviewId,
+        requestId: SkillOperationRequestId.make("req-prep-failure"),
+        operationClass: "filesystem",
+        direction: "forward",
+        seal: () => Effect.succeed(makeSimplePlan()),
+      } satisfies Executor.SkillOperationExecuteRequest;
+      const failure = new Executor.SkillOperationExecutorError({ reason: "changed" });
+      const missed = yield* Effect.exit(
+        h.executor.execute({ ...request, prepare: () => Effect.fail(failure) }),
+      );
+      assert.strictEqual(failReason(missed), "changed");
+
+      const interrupted = yield* Effect.exit(
+        h.executor.execute({ ...request, prepare: () => Effect.interrupt }),
+      );
+      assert.isTrue(Exit.isFailure(interrupted) && Cause.hasInterruptsOnly(interrupted.cause));
+
+      const entered = yield* Deferred.make<void>();
+      const release = yield* makeGate();
+      const duplicate = yield* Effect.forkScoped(
+        h.executor.execute({
+          ...request,
+          prepare: () =>
+            Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(Effect.fail(failure)),
+            ),
+        }),
+      );
+      yield* Deferred.await(entered);
+      const original = yield* h.executor.execute(request);
+      yield* Deferred.succeed(release, undefined);
+      const replay = yield* Fiber.join(duplicate);
+      assert.strictEqual(replay.receipt, "existing");
+      assert.strictEqual(replay.operation.opId, original.operation.opId);
+    }).pipe(Effect.provide(runLayer)),
+  );
+
   it.effect(
     "rechecks permit after outside-permit prepare and leaves review unspent when contended",
     () =>
@@ -904,7 +950,7 @@ describe("SkillOperationExecutor", () => {
         assert.strictEqual(reservations, 1);
         assert.strictEqual(steps, 1);
 
-        const unsupported = yield* issueReview(reviews, { action: "install-link" });
+        const unsupported = yield* issueReview(reviews, { action: "park" });
         const otherAction = {
           ...callerReadRequest(unsupported.reviewId, secondKey.requestId),
           seal: () => Effect.succeed(makeSimplePlan({ kind: "install-link" })),

@@ -257,6 +257,16 @@ const placementKinds = new Map<string, SkillOps.SkillOperationKind>([
   ["undo-install-copy", "remove-copy"],
   ["undo-update-copy", "update"],
   ["undo-remove-copy", "install-copy"],
+  ["install-link", "install-link"],
+  ["update-link", "update"],
+  ["unlink", "unlink"],
+  ["relink", "relink"],
+  ["forget", "forget"],
+  ["undo-install-link", "unlink"],
+  ["undo-update-link", "update"],
+  ["undo-unlink", "relink"],
+  ["undo-relink", "unlink"],
+  ["undo-forget", "forget"],
 ]);
 export function matchesPlacement(
   direction: ReplayIdentity["direction"],
@@ -1162,11 +1172,12 @@ const make = Effect.gen(function* () {
       return yield* executorError("review-invalid");
 
     if (request.prepare) {
-      yield* request.prepare(peekResult.success);
+      const prepared = yield* Effect.result(request.prepare(peekResult.success));
       const afterPrepare = yield* resolveExisting(context);
       if (afterPrepare !== null) {
         return afterPrepare;
       }
+      if (Result.isFailure(prepared)) return yield* prepared.failure;
     }
 
     const admitted = yield* admit(context, peekResult.success);

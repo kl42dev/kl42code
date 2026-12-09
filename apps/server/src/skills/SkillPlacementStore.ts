@@ -261,7 +261,7 @@ export interface LinkForgetSnapshot extends Omit<
   readonly createdAt: number;
 }
 
-interface LinkCasDraft {
+export interface LinkCasDraft {
   readonly placementId: SkillPlacementId;
   readonly expectedRowVersion: number;
   readonly lastOperationId: SkillOperationId | null;
@@ -464,6 +464,10 @@ export interface SkillPlacementStoreShape {
     draft: LinkCasDraft,
     transition: LinkTransition,
   ) => Effect.Effect<void, SkillPlacementStoreError | SqlError.SqlError>;
+  readonly checkLinkVacant: (
+    input: Omit<CheckFreshCopySlotInput, "checkoutKey"> & { linkOnly?: true },
+    self?: LinkCasDraft,
+  ) => Effect.Effect<void, SkillPlacementStoreError | SqlError.SqlError>;
   readonly checkFreshCopySlotVacant: (
     input: CheckFreshCopySlotInput,
   ) => Effect.Effect<FreshCopySlotVacancy, SkillPlacementStoreError | SqlError.SqlError>;
@@ -548,25 +552,35 @@ const make = Effect.gen(function* () {
       rootKind: string;
       leafKey: string;
       ownedRootId: string;
+      linkOnly?: true;
     },
     self?: LinkCasDraft,
   ) {
+    const { scopeKind, projectId, leafKey, ownedRootId } = input;
+    if (
+      (scopeKind === "project") !== (projectId !== null) ||
+      !validOwnedRootId(ownedRootId) ||
+      !isPortablePathSegment(leafKey) ||
+      leafKey !== skillLeafKey(leafKey)
+    )
+      return yield* storeError("invalid-input");
     const other =
       self === undefined
         ? sql``
         : sql`
       AND NOT (p.placement_id = ${self.placementId} AND p.row_version = ${self.expectedRowVersion})
     `;
+    const filter = input.linkOnly ? sql`AND p.mode = 'link' ${other}` : other;
     const [conflict] = yield* sql<{ reason: "target-conflict" | "physical-conflict" }>`
       SELECT 'target-conflict' AS reason, 1 AS priority WHERE EXISTS (
         SELECT 1 FROM skill_placements p WHERE p.intent = 'active' AND p.scope_kind = ${input.scopeKind}
           AND p.project_id IS ${input.projectId} AND p.root_kind = ${input.rootKind}
-          AND p.leaf_key = ${input.leafKey} ${other}
+          AND p.leaf_key = ${input.leafKey} ${filter}
       ) UNION ALL
       SELECT 'physical-conflict', 2 WHERE EXISTS (
         SELECT 1 FROM skill_realizations r JOIN skill_placements p USING (placement_id)
         WHERE p.intent = 'active' AND r.owned_root_id = ${input.ownedRootId}
-          AND r.leaf_key = ${input.leafKey} ${other}
+          AND r.leaf_key = ${input.leafKey} ${filter}
       )
       ORDER BY priority LIMIT 1
     `;
@@ -1270,6 +1284,7 @@ const make = Effect.gen(function* () {
     insertLinkPlacement,
     transitionLinkPlacementCas,
     checkFreshCopySlotVacant,
+    checkLinkVacant: probeLinkVacancy,
     validateCopyPlacementDraft,
     insertCopyPlacement,
     validateCopyPlacementUpdateDraft,

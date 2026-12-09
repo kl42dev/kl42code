@@ -907,7 +907,6 @@ const make = Effect.gen(function* () {
     )
       return yield* refuse("protected");
     const requested = path.join(parent.path, requestedLeaf);
-    if (yield* internalPathGuard.isProtectedPath(requested)) return yield* refuse("protected");
     const stat = yield* lstat(requested);
     if (stat?.type === "SymbolicLink") {
       if (!observeLink) return yield* refuse("symlink");
@@ -942,6 +941,7 @@ const make = Effect.gen(function* () {
         parents,
       };
     }
+    if (yield* internalPathGuard.isProtectedPath(requested)) return yield* refuse("protected");
     const actual = stat === null ? requested : yield* realPath(requested);
     if (path.dirname(actual) !== parent.path) return yield* refuse("changed");
     const leaf = path.basename(actual);
