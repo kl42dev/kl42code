@@ -22,9 +22,10 @@ import {
   SkillOperationExecutorError as ExecError,
 } from "./SkillOperationObservation.ts";
 import type { SkillOperationReviewEvidence } from "./SkillOperationReviews.ts";
-import { SkillPlacementId } from "./SkillPlacementStore.ts";
+import { SkillPlacementId, type LinkTransition } from "./SkillPlacementStore.ts";
 import * as Checkout from "./skillCheckoutWitness.ts";
 import * as Copy from "./skillCopy.ts";
+import type { CopyUndoApplyInput, CopyUndoPreviewInput } from "./skillCopyUndo.ts";
 import { makeIsInsideWorkTree, makeIsTrackedSkillName } from "./skillGitIndex.ts";
 import { sameIdentity, type SkillTreeIdentity as TreeId } from "./skillIdentity.ts";
 import { planLinkRules, syncLinkRules } from "./skillLinkRules.ts";
@@ -32,7 +33,15 @@ import * as Claims from "./skillOperationClaims.ts";
 import { copyTarget, image, placementPreview } from "./skillPlacementPreview.ts";
 import { linkImage, type LinkObservation } from "./skillTreeObservation.ts";
 
-const actions = ["install-link", "update-link", "unlink", "relink", "forget"] as const;
+const forward = ["install-link", "update-link", "unlink", "relink", "forget"] as const;
+const undoKinds = {
+  "install-link": "unlink",
+  "update-link": "update",
+  unlink: "relink",
+  relink: "unlink",
+  forget: "forget",
+} as const;
+const actions = [...forward, ...forward.map((action) => `undo-${action}` as const)] as const;
 type LinkKind = "install-link" | "update" | "unlink" | "relink" | "forget";
 type LinkAction = Extract<Ops.SkillPlacementAction, { kind: LinkKind; mode?: "link" }>;
 const { SkillCheckoutWitnessSchema: Witness, SkillSerializedIdentitySchema: Identity } = Checkout;
@@ -82,14 +91,15 @@ const LinkPlan = Struct({
 });
 /** @public Undo and startup settlement read the same persisted Link plan. */
 export const decodeLinkPlan = Schema.decodeUnknownOption(LinkPlan);
-const Review = Struct({ action: Ops.SkillPlacementAction, ref: Ref });
+const undoFields = { opId: optionalKey(Ops.SkillOperationId), sqlOnly: optionalKey(Boolean) };
+const Review = Struct({ action: Ops.SkillPlacementAction, ref: Ref, ...undoFields });
 const decodeReview = Schema.decodeUnknownOption(Review);
 const journalKind = (action: Ops.SkillPlacementAction) =>
   action.kind === "update" ? (`update-${action.mode}` as const) : action.kind;
 
 type Deps = Pick<
   Copy.CopyDependencies,
-  "targets" | "placementStore" | "worker" | "reviews" | "executor" | "sql" | "excludes"
+  "targets" | "placementStore" | "worker" | "reviews" | "executor" | "sql" | "excludes" | "journal"
 > & {
   readonly materializer: Materializer.LibraryMaterializer["Service"];
 };
@@ -115,6 +125,7 @@ const inspect = Effect.fn("skillLink.inspect")(function* (
   deps: Deps,
   session: SkillMutationSession,
   action: LinkAction,
+  sqlOnlyUndo = false,
 ) {
   yield* requireSkillMutationAuthority(session);
   if (action.kind === "relink" && action.checkout) return yield* refuse("link-unavailable");
@@ -142,7 +153,7 @@ const inspect = Effect.fn("skillLink.inspect")(function* (
   if (recorded && !Checkout.sameSkillCheckoutWitness(recorded, witness))
     return yield* refuse("changed");
   if (recorded && proved.leaf !== leaf) return yield* refuse("changed");
-  if (!removing(action.kind)) {
+  if (!sqlOnlyUndo && !removing(action.kind)) {
     const preflight = targets.proveLinkPreflight(proved);
     if (Result.isFailure(preflight)) return yield* refuse(preflight.failure.reason, "Use Copy");
     if (git.kind === "none") {
@@ -184,7 +195,7 @@ const inspect = Effect.fn("skillLink.inspect")(function* (
     if (!matches && !(kind === "unlink" && absent)) return yield* refuse("target-occupied");
   }
   if (vacant) {
-    if (!absent) return yield* refuse("target-occupied");
+    if (!absent && !(install && sqlOnlyUndo)) return yield* refuse("target-occupied");
     if (row?.intent === "active" && entry?.observedState !== "missing")
       return yield* refuse("placement-unavailable");
     const slot = { ...location, leafKey: Claims.skillLeafKey(leaf) };
@@ -200,13 +211,77 @@ const inspect = Effect.fn("skillLink.inspect")(function* (
   return { proved, witness, before, prior, location, ref, version, row };
 });
 
-/** @public Published with the Link facade in Slice F. */
-export const previewLink = Effect.fn("skillLink.preview")(
-  function* (deps: Deps, input: PreviewInput) {
-    const { action, environmentId } = input;
-    const { proved, before, ref, version, row } = yield* inspect(deps, input.session, action);
-    const drop = removing(action.kind);
-    const owned = proved.git.kind === "owned";
+const inspectUndo = Effect.fn("skillLink.inspectUndo")(function* (
+  deps: Deps,
+  session: SkillMutationSession,
+  opId: Ops.SkillOperationId,
+) {
+  yield* requireSkillMutationAuthority(session);
+  const fail = () => refuse("undo-unavailable");
+  const { journal, placementStore: store } = deps;
+  const { operation } = yield* journal.readUndo(opId, "filesystem").pipe(Effect.catch(fail));
+  if (operation.undoOfOpId !== null) return yield* fail();
+  if (operation.undoneByOpId !== null) return yield* refuse("already-undone");
+  const envelope = Option.getOrUndefined(decodeOperationEnvelope(operation.planJson));
+  const original = readPlan(envelope?.plan);
+  if (!original || envelope?.direction !== "forward") return yield* fail();
+  const kind = undoKinds[original.action as keyof typeof undoKinds];
+  if (!kind) return yield* fail();
+  const { placementId, witness, leaf, plannedLiteral, prior, revision } = original;
+  if (kind === "update" ? !prior : kind === "forget" && !original.forgetSnapshot)
+    return yield* fail();
+  if (witness.requested.kind === "checkout") return yield* fail();
+  const action: LinkAction =
+    kind === "forget"
+      ? { kind: "install-link", destination: witness.requested, leaf, source: readRef(revision) }
+      : kind === "update"
+        ? { kind, mode: "link", placementId, source: readRef(prior!.revision) }
+        : { kind, placementId };
+  const sqlOnly = kind === "forget" || (kind === "relink" && original.before.kind !== "link");
+  const live = yield* inspect(deps, session, action, sqlOnly).pipe(Effect.catch(fail));
+  const { row, before, proved } = live;
+  const matchesIdentity = Checkout.matchesSerializedSkillIdentity;
+  if (proved.targetIdentity !== operation.targetIdentity || proved.leaf !== leaf)
+    return yield* fail();
+  if (!Checkout.sameSkillCheckoutWitness(witness, live.witness)) return yield* fail();
+  const undoAction = `undo-${original.action as keyof typeof undoKinds}` as const;
+  const result = { ...live, action, original, originalId: opId, undoAction, kind, sqlOnly };
+  if (kind === "forget") {
+    const found = yield* store.findPlacementById(placementId).pipe(Effect.catch(fail));
+    // Forget's step preimage is the shallow link image of the recorded entry.
+    if (Option.isSome(found) || linkImage(before) !== operation.steps[0]?.preimage)
+      return yield* fail();
+    const recorded = original.before;
+    if ("identity" in before && "identity" in recorded) {
+      if (!matchesIdentity(before.identity, recorded.identity)) return yield* fail();
+    }
+    return result;
+  }
+  if (row?.lastOperationId !== opId || row.rowVersion !== original.expectedRowVersion + 1)
+    return yield* fail();
+  if (!sameRef(readRef(row), revision) || row.materializedTreeDigest !== revision.treeDigest)
+    return yield* fail();
+  if (live.prior?.literal !== plannedLiteral) return yield* fail();
+  if (kind === "relink")
+    return row.intent === "unlinked" && before.kind === "absent" ? result : yield* fail();
+  const receipt = operation.steps[0]?.receipt;
+  if (row.intent !== "active" || before.kind !== "link" || before.target !== plannedLiteral)
+    return yield* fail();
+  if (receipt?.kind !== "link") return yield* fail();
+  if (!matchesIdentity(before.identity, receipt.identity)) return yield* fail();
+  return result;
+});
+
+const preview = Effect.fn("skillLink.preview")(
+  function* (deps: Deps, input: PreviewInput | CopyUndoPreviewInput) {
+    const { environmentId } = input;
+    const undo = "opId" in input ? yield* inspectUndo(deps, input.session, input.opId) : undefined;
+    const action = "action" in input ? input.action : undo!.action;
+    const { proved, before, ref, version, row } =
+      undo ?? (yield* inspect(deps, input.session, action));
+    const kind = undo?.kind ?? action.kind;
+    const drop = removing(kind);
+    const owned = !undo?.sqlOnly && proved.git.kind === "owned";
     let gitEffect: Ops.SkillOperationTargetPreview["gitEffect"] = owned ? "protected-link" : "none";
     if (owned && drop) {
       const repo = { target: proved, environmentId };
@@ -224,21 +299,20 @@ export const previewLink = Effect.fn("skillLink.preview")(
       : fs.readLink(aliasPath).pipe(Effect.orElseSucceed(() => ""));
     const pre = imageOf(before);
     const added = { ...image("link"), revisionId: ref.revisionId };
-    const after = action.kind === "forget" ? pre : drop ? image("absent") : added;
+    const after = undo?.sqlOnly || kind === "forget" ? pre : drop ? image("absent") : added;
     const reason = alias === "../.agents/skills" ? {} : { reason: "claude-alias-missing" as const };
     const targets = [{ ...copyTarget(proved, pre, after), gitEffect, ...reason }];
-    const summary =
-      action.kind === "update"
-        ? ({ kind: "update", mode: "link" } as const)
-        : { kind: action.kind };
-    const preview = placementPreview({ action: summary, direction: "forward", targets });
-    const evidence = { targetIdentity: proved.targetIdentity, version, metadata: { action, ref } };
+    const summary = kind === "update" ? ({ kind, mode: "link" } as const) : { kind };
+    const direction = undo ? "undo" : "forward";
+    const preview = placementPreview({ action: summary, direction, targets });
+    const metadata = { action, ref, ...(undo && { opId: undo.originalId, sqlOnly: undo.sqlOnly }) };
+    const evidence = { targetIdentity: proved.targetIdentity, version, metadata };
     const review = yield* deps.reviews.issue({
       ...input.session,
       environmentId,
       canIssue: input.canIssue,
       preview,
-      action: journalKind(action),
+      action: undo?.undoAction ?? journalKind(action),
       operationClass: "filesystem",
       evidence,
     });
@@ -253,6 +327,11 @@ export const previewLink = Effect.fn("skillLink.preview")(
   ),
 );
 
+/** @public Published with the Link facade in Slice F. */
+export const previewLink = (deps: Deps, input: PreviewInput) => preview(deps, input);
+/** @public Published with the Link facade in Slice F. */
+export const previewLinkUndo = (deps: Deps, input: CopyUndoPreviewInput) => preview(deps, input);
+
 type Plan = typeof LinkPlan.Type;
 type StoreDeps = Pick<Deps, "placementStore" | "targets" | "worker" | "sql" | "excludes">;
 const locationFor = (witness: Plan["witness"], leaf: string) => {
@@ -265,7 +344,14 @@ const locationFor = (witness: Plan["witness"], leaf: string) => {
 };
 type Store = StoreDeps["placementStore"];
 type OpId = Ops.SkillOperationId;
-const writeLink = Effect.fn("Link.write")((store: Store, plan: Plan, id: OpId, entry?: TreeId) => {
+const removesLink = (action: Plan["action"]) =>
+  action === "unlink" || action === "undo-install-link" || action === "undo-relink";
+const writeLink = Effect.fn("skillLink.write")((
+  store: Store,
+  plan: Plan,
+  id: OpId,
+  entry?: TreeId,
+) => {
   const { action, placementId, expectedRowVersion, witness, leaf, plannedLiteral } = plan;
   const { treeDigest: materializedTreeDigest, ...source } = plan.revision;
   const draft = { ...source, materializedTreeDigest, literalTarget: plannedLiteral };
@@ -273,8 +359,17 @@ const writeLink = Effect.fn("Link.write")((store: Store, plan: Plan, id: OpId, e
   const requiresClaudeAlias = witness.projectId !== null;
   const install = { ...draft, ...loc, placementId, requiresClaudeAlias };
   const key = { placementId, expectedRowVersion, lastOperationId: id };
-  const off = { kind: action === "forget" ? "delete" : "off", expectedIntent: "unlinked" } as const;
-  const transition = entry ? { ...draft, kind: "on" as const, entryIdentity: entry } : off;
+  const intent = action === "forget" ? "unlinked" : "active";
+  const transition: LinkTransition =
+    action === "undo-forget"
+      ? { kind: "restore", snapshot: plan.forgetSnapshot! }
+      : action === "forget" || action === "undo-install-link"
+        ? { kind: "delete", expectedIntent: intent }
+        : removesLink(action)
+          ? { kind: "off" }
+          : action === "undo-unlink" && !entry
+            ? { kind: "missing" }
+            : { ...draft, kind: "on", entryIdentity: entry! };
   const insert = action === "install-link";
   const write = insert
     ? store.insertLinkPlacement(install, entry!, id)
@@ -298,11 +393,11 @@ export function makeLinkObserver(deps: LinkObserverDeps): SkillOperationObserver
     const proof = yield* prove(op, plan).pipe(Effect.mapError(changed));
     if (proof.leaf !== leaf) return yield* changed();
     const seen = yield* worker.observeLink(proof).pipe(Effect.mapError(changed));
-    const identity = seen.kind === "link" ? seen.identity : undefined;
-    const commit = writeLink(placementStore, plan, op.opId, identity).pipe(
+    const observedIdentity = seen.kind === "link" ? seen.identity : undefined;
+    const commit = writeLink(placementStore, plan, op.opId, observedIdentity).pipe(
       Effect.mapError((e) => (e._tag === "SqlError" ? e : changed(e))),
     );
-    if (action !== "unlink") {
+    if (!removesLink(action)) {
       const inside = root && literal.startsWith(root) && path.resolve(literal) === literal;
       if (!inside || seen.kind !== "link" || seen.target !== literal) return yield* changed();
       const identity = Checkout.serializeSkillIdentity(seen.identity);
@@ -312,8 +407,9 @@ export function makeLinkObserver(deps: LinkObserverDeps): SkillOperationObserver
     if (seen.kind !== "absent") return yield* changed();
     const drop = { drop: leaf, exclude: { placementId, operationId: op.opId } };
     const kept = !environmentId || (yield* syncLinkRules(deps, proof, environmentId, drop)).kept;
-    const targets = [{ ordinal: 0, status: "applied", reason: "ignore-rule-kept" }] as const;
-    return kept ? { commit, finishDetails: { version: 1 as const, targets } } : { commit };
+    const finishTargets = [{ ordinal: 0, status: "applied", reason: "ignore-rule-kept" }] as const;
+    const finishDetails = { version: 1 as const, targets: finishTargets };
+    return kept ? { commit, finishDetails } : { commit };
   });
   return {
     allowZeroTargets: sqlOnly,
@@ -365,20 +461,31 @@ const seal = Effect.fn("skillLink.seal")(function* (
   action: LinkAction,
   materialized: Materializer.LibraryMaterializedSkill | undefined,
   linkObserver: SkillOperationObserver,
+  undoOfOpId?: OpId,
 ): Effect.fn.Return<Sealed, ExecError, Effect.Services<ReturnType<typeof inspect>>> {
+  const undone = undoOfOpId ? inspectUndo(deps, input.session, undoOfOpId) : Effect.undefined;
+  const undo = yield* undone.pipe(Effect.mapError(changed));
   const inspectResult = inspect(deps, input.session, action).pipe(Effect.mapError(changed));
-  const { proved, witness, before, prior, location, version, row } = yield* inspectResult;
+  const { proved, witness, before, prior, location, version, row } = undo ?? (yield* inspectResult);
+  const original = undo?.original;
   const { targetIdentity, projectId } = proved;
   if (version !== evidence.version || targetIdentity !== evidence.targetIdentity)
     return yield* changed();
   const { leaf } = location;
+  const existingId = original?.placementId ?? row?.placementId;
   const placementId =
-    row?.placementId ?? SkillPlacementId.make(NodeCrypto.randomBytes(16).toString("hex"));
-  const cas = { placementId, expectedRowVersion: row?.rowVersion ?? 0 };
+    existingId ?? SkillPlacementId.make(NodeCrypto.randomBytes(16).toString("hex"));
+  const expectedRowVersion = row?.rowVersion ?? original?.expectedRowVersion ?? 0;
+  const cas = { placementId, expectedRowVersion };
   const revision = materialized
     ? { ...materialized.ref, treeDigest: materialized.treeDigest }
-    : prior!.revision;
-  const literalTarget = materialized?.directory ?? prior!.literal;
+    : (prior?.revision ?? original!.revision);
+  const literalTarget = materialized?.directory ?? prior?.literal ?? original!.plannedLiteral;
+  if (undo && materialized) {
+    const restore = undo.kind === "update" ? original?.prior : prior;
+    if (revision.treeDigest !== restore?.revision.treeDigest) return yield* changed();
+    if (literalTarget !== restore.literal) return yield* changed();
+  }
   const requiresClaudeAlias = row?.requiresClaudeAlias ?? projectId !== null;
   const { treeDigest: materializedTreeDigest, ...source } = revision;
   const draft = {
@@ -397,6 +504,7 @@ const seal = Effect.fn("skillLink.seal")(function* (
       ? yield* Checkout.encodeSkillCheckoutWitnessJson(witness).pipe(Effect.mapError(changed))
       : null;
   const snapshot = json && { ...draft, createdAt: row!.createdAt, checkoutLocatorJson: json };
+  const forgetSnapshot = original?.forgetSnapshot || snapshot;
   const path = { leaf, witness, before: entry, plannedLiteral: literalTarget };
   const plan: typeof LinkPlan.Type = {
     ...cas,
@@ -405,15 +513,15 @@ const seal = Effect.fn("skillLink.seal")(function* (
     version: 1,
     mode: "link",
     environmentId: input.environmentId,
-    action: action.kind === "update" ? "update-link" : action.kind,
+    action: undo?.undoAction ?? (action.kind === "update" ? "update-link" : action.kind),
     ...(prior && { prior }),
-    ...(snapshot && { forgetSnapshot: snapshot }),
+    ...(forgetSnapshot && { forgetSnapshot }),
   };
-  const sqlOnly = !materialized && before.kind !== "link";
+  const metadataOnly = !materialized && before.kind !== "link";
   const preimage = linkImage(before);
   const literalDigest = sha256Digest(literalTarget);
   const after = materialized ? `link:${literalDigest.slice(7)}` : "absent";
-  const postimage = sqlOnly ? metadataImage : after;
+  const postimage = metadataOnly ? metadataImage : after;
   const prove = deps.targets.proveDestinationRecovery(witness, targetIdentity, leaf);
   const { worker, placementStore: store } = deps;
 
@@ -451,6 +559,7 @@ const seal = Effect.fn("skillLink.seal")(function* (
       const receipt = { version: 1, kind: "link", identity, literalDigest } as const;
       return { kind: "done", receipt } as const;
     }
+    if (undo?.sqlOnly) return { kind: "done" } as const;
     if (before.kind === "link") yield* worker.removeLink(proof, before);
     const drop = { drop: leaf, exclude: { placementId, operationId: opId } };
     kept = (yield* syncLinkRules(deps, proof, input.environmentId, drop)).kept;
@@ -467,7 +576,8 @@ const seal = Effect.fn("skillLink.seal")(function* (
   });
   const checkLive = Claims.composeProjectLiveCheck(deps.sql, projectId, witness.workspaceRoot);
   return {
-    kind: action.kind,
+    kind: undo?.kind ?? action.kind,
+    ...(undoOfOpId && { related: { purpose: "undo", opId: undoOfOpId } as const }),
     targetIdentity,
     projectId,
     plan,
@@ -486,17 +596,17 @@ const seal = Effect.fn("skillLink.seal")(function* (
   };
 });
 
-/** @public Published with the Link facade in Slice F. */
-export const applyLink = Effect.fn("skillLink.apply")(function* (
+const apply = Effect.fn("skillLink.apply")(function* (
   deps: Deps,
   input: Copy.CopyInstallApplyInput,
+  direction: "forward" | "undo",
 ) {
   const context = yield* Effect.context<Effect.Services<ReturnType<typeof inspect>>>();
   const { stateDir } = yield* ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const real = yield* fs.realPath(stateDir).pipe(Effect.orElseSucceed(() => null));
   const observer = makeLinkObserver({ ...deps, path: yield* Path.Path, stateDir: real });
-  let action: LinkAction | undefined;
+  let review: (typeof Review.Type & { action: LinkAction }) | undefined;
   const materialize = deps.materializer.materialize;
   let cache: Materializer.LibraryMaterializedSkill | undefined;
   const unavailable = (cause: unknown) => new ExecError({ reason: "revision-unavailable", cause });
@@ -504,19 +614,30 @@ export const applyLink = Effect.fn("skillLink.apply")(function* (
     ...input,
     placementReplay: true,
     operationClass: "filesystem",
-    direction: "forward",
+    direction,
     prepare: Effect.fn("skillLink.prepare")(function* ({ action: kind, evidence }) {
       const metadata = Option.getOrUndefined(decodeReview(evidence.metadata));
-      const expected = metadata && journalKind(metadata.action);
-      if (expected !== kind || !metadata || !actions.some((link) => link === kind))
-        return yield* new ExecError({ reason: "review-invalid" });
-      action = metadata.action as LinkAction;
-      if (!removing(action.kind))
+      const invalid = new ExecError({ reason: "review-invalid" });
+      if (!metadata || !actions.some((link) => link === kind)) return yield* invalid;
+      const valid =
+        direction === "undo"
+          ? metadata.opId !== undefined && kind.startsWith("undo-")
+          : !metadata.opId && journalKind(metadata.action) === kind;
+      if (!valid) return yield* invalid;
+      review = metadata as NonNullable<typeof review>;
+      if (!removing(metadata.action.kind as LinkKind) && !metadata.sqlOnly)
         cache = yield* materialize(metadata.ref).pipe(Effect.mapError(unavailable));
     }),
-    seal: ({ evidence }) =>
-      action
-        ? Effect.provide(seal(deps, input, evidence, action, cache, observer), context)
-        : Effect.fail(changed()),
+    seal: ({ evidence }) => {
+      if (!review) return Effect.fail(changed());
+      const plan = seal(deps, input, evidence, review.action, cache, observer, review.opId);
+      return Effect.provide(plan, context);
+    },
   });
 });
+
+/** @public Published with the Link facade in Slice F. */
+export const applyLink = (deps: Deps, input: Copy.CopyInstallApplyInput) =>
+  apply(deps, input, "forward");
+/** @public Published with the Link facade in Slice F. */
+export const applyLinkUndo = (deps: Deps, input: CopyUndoApplyInput) => apply(deps, input, "undo");
