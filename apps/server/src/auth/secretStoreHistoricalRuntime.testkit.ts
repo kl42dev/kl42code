@@ -67,6 +67,7 @@ export async function buildHistoricalSecretStoreRuntime(fixture: IsolatedHomeFix
   const artifact = NodePath.join(fixture.fixtureRoot, "pinned");
   const archive = NodePath.join(fixture.tmpDir, "pinned-source.tar");
   NodeFS.mkdirSync(artifact, { mode: 0o700 });
+  // oxlint-disable-next-line t3code/no-raw-git-process -- Test fixture archives pinned commits outside the T3 Effect runtime.
   await execute(
     "/usr/bin/git",
     [
