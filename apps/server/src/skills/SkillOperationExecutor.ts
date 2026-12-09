@@ -28,6 +28,7 @@ import {
   logSettlementWarning,
   observeOperationOutcome,
   prepareFinishDetails,
+  runSelfSettle,
   proveOperationUnchanged,
   SkillOperationExecutorError,
   SkillOperationSettlementError,
@@ -746,6 +747,17 @@ const make = Effect.gen(function* () {
       // 3. Classify the persisted pending row (with R-63's zero-marker unsent shortcut) and try one finish.
       const observer = safeObserverForPlan(sealedPlan);
       const doneSteps = persisted.steps.filter((step) => step.state === "done").length;
+      if (doneSteps === 0 && !diagnosis.unsent && observer?.selfSettle !== undefined) {
+        const observed = yield* observeOperationOutcome(worker, persisted, observer);
+        if (observed.kind === "proved" && observed.images[0] === persisted.steps[0]?.postimage) {
+          const selfSettle = observer.selfSettle(persisted, observed.innerPlan);
+          if (selfSettle) {
+            const args = { sql, journal, operation: persisted, selfSettle, notify };
+            yield* Effect.mapError(runSelfSettle(args), toJournalRefusal);
+            return { receipt: "reserved", operation: yield* readBoundReceipt(context, opId) };
+          }
+        }
+      }
       const observedStatus: SkillOps.SkillOperationFinishedStatus =
         doneSteps === 0 && diagnosis.unsent
           ? "conflict"

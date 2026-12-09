@@ -4,7 +4,12 @@ import * as NodeFS from "node:fs";
 import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { AuthSessionId } from "@t3tools/contracts";
+import { AuthSessionId, EnvironmentId } from "@t3tools/contracts";
+import {
+  LibraryComponentId,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
 import {
   SkillOperationId,
   SkillOperationRequestId,
@@ -19,6 +24,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
@@ -29,12 +35,18 @@ import * as Tracer from "effect/Tracer";
 import * as ServerConfig from "../config.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
-import type { ProvedTarget } from "./SkillMutationTarget.ts";
+import { GitSkillExcludes } from "./GitSkillExcludes.ts";
+import { SkillMutationTarget, type ProvedTarget } from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import type { SkillOperationObserver } from "./SkillOperationObservation.ts";
 import * as Startup from "./SkillOperationStartup.ts";
+import { SkillPlacementId, SkillPlacementStore } from "./SkillPlacementStore.ts";
+import { serializeSkillIdentity, type SkillCheckoutWitness } from "./skillCheckoutWitness.ts";
+import { makeLinkObserver, makeLinkOrCopyUpdateObserver } from "./skillLink.ts";
+import { skillPhysicalRootKey } from "./skillOperationClaims.ts";
+import { linkImage, type LinkObservation } from "./skillTreeObservation.ts";
 import { encodeSkillTreeArchive } from "./skillTreeArchive.ts";
 
 const SESSION_1 = AuthSessionId.make("session-exec-1");
@@ -147,6 +159,7 @@ const sqlFailure = (msg = "simulated sql failure") =>
 type FakeWorkerOptions = {
   readonly dispatch?: Worker.SkillMutationWorker["Service"]["dispatch"];
   readonly observe?: Worker.SkillMutationWorker["Service"]["observe"];
+  readonly observeLink?: Worker.SkillMutationWorker["Service"]["observeLink"];
 };
 
 interface StartupHarnessOptions {
@@ -195,7 +208,7 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
       placeLink: unsupported,
       replaceLink: unsupported,
       removeLink: unsupported,
-      observeLink: unsupported,
+      observeLink: options.worker?.observeLink ?? unsupported,
       verifyArchive: (archive) =>
         dispatchFake({ op: "verifyArchive", archive }) as ReturnType<
           Worker.SkillMutationWorker["Service"]["verifyArchive"]
@@ -279,6 +292,7 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
     Layer.provideMerge(
       Layer.mergeAll(
         journalLayer,
+        SkillPlacementStore.layer,
         fakeWorkerLayer,
         Layer.succeed(
           Startup.SkillOperationExecutorConfig,
@@ -297,6 +311,10 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
     root,
     baseDir,
     sql: ctx.mapUnsafe.get(SqlClient.SqlClient.key) as SqlClient.SqlClient,
+    store: ctx.mapUnsafe.get(SkillPlacementStore.key) as SkillPlacementStore["Service"],
+    worker: ctx.mapUnsafe.get(
+      Worker.SkillMutationWorker.key,
+    ) as Worker.SkillMutationWorker["Service"],
     journal: ctx.mapUnsafe.get(
       Journal.SkillOperationJournal.key,
     ) as Journal.SkillOperationJournal["Service"],
@@ -307,6 +325,287 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
 });
 
 const runLayer = Layer.merge(NodeServices.layer, PlatformNodeCrypto.layer);
+
+const linkStartupCases = [
+  { name: "install", action: "install-link", seen: "planned", status: "applied" },
+  { name: "preimage", action: "install-link", seen: "absent", status: "conflict" },
+  {
+    name: "swap before exchange",
+    action: "update-link",
+    seen: "previous",
+    slot: "swap",
+    status: "conflict",
+  },
+  {
+    name: "swap after exchange",
+    action: "update-link",
+    seen: "planned",
+    slot: "swap",
+    status: "applied",
+  },
+  { name: "relink", action: "relink", seen: "planned", status: "applied" },
+  { name: "remove", action: "unlink", seen: "absent", status: "applied" },
+  { name: "legacy remove", action: "unlink", seen: "absent", legacy: true, status: "applied" },
+  { name: "foreign directory", action: "install-link", seen: "directory", status: "conflict" },
+  { name: "wrong literal", action: "install-link", seen: "previous", status: "conflict" },
+  {
+    name: "outside materialized root",
+    action: "install-link",
+    seen: "planned",
+    outside: true,
+    status: "conflict",
+  },
+  { name: "unreadable disk", action: "install-link", seen: "unreadable", status: "conflict" },
+  {
+    name: "non-swap leftover",
+    action: "update-link",
+    seen: "planned",
+    slot: "stage",
+    status: "conflict",
+  },
+  {
+    name: "vacancy failure",
+    action: "install-link",
+    seen: "planned",
+    stale: true,
+    status: "conflict",
+  },
+  { name: "CAS failure", action: "update-link", seen: "planned", stale: true, status: "conflict" },
+  {
+    name: "SQL-only unlink",
+    action: "unlink",
+    seen: "directory",
+    metadata: true,
+    status: "conflict",
+  },
+  {
+    name: "unmarked Copy update",
+    action: "update-link",
+    seen: "planned",
+    copy: true,
+    status: "repair-required",
+  },
+] as const satisfies readonly {
+  name: string;
+  action: "install-link" | "update-link" | "relink" | "unlink";
+  seen: "planned" | "previous" | "absent" | "directory" | "unreadable";
+  slot?: "swap" | "stage";
+  status: "applied" | "conflict" | "repair-required";
+  copy?: true;
+  outside?: boolean;
+  stale?: boolean;
+  metadata?: boolean;
+  legacy?: boolean;
+}[];
+
+describe("Link startup settlement", () => {
+  it.effect.each(linkStartupCases)("$name", (testCase) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const proof = { ...fakeProof(), rootKind: ".agents/skills" as const };
+      const identity = { dev: 1n, ino: 42n };
+      const beforeIdentity = { dev: 1n, ino: 41n };
+      const root = "/t3-state";
+      const previous = path.join(root, "library/materialized/v1/previous");
+      const literal =
+        "outside" in testCase
+          ? "/foreign/materialized/link"
+          : path.join(root, "library/materialized/v1/planned");
+      const witness = {
+        version: 1,
+        requested: { kind: "environment" },
+        scope: "environment",
+        projectId: null,
+        checkoutKey: null,
+        workspaceRoot: null,
+        rootKind: proof.rootKind,
+        boundaryPath: proof.boundary.path,
+        boundaryIdentity: serializeSkillIdentity(proof.boundary.identity),
+        parentIdentities: proof.parents.map(({ identity }) => serializeSkillIdentity(identity)),
+        git: { kind: "none", reason: "environment" },
+      } as const satisfies SkillCheckoutWitness;
+      const images = {
+        absent: { kind: "absent" },
+        directory: { kind: "directory", identity: { dev: 1n, ino: 43n } },
+        planned: { kind: "link", target: literal, identity },
+        previous: { kind: "link", target: previous, identity: beforeIdentity },
+      } as const satisfies Record<string, LinkObservation>;
+      const { action, seen, status } = testCase;
+      const install = action === "install-link";
+      const metadata = "metadata" in testCase;
+      const before = install || action === "relink" || metadata ? images.absent : images.previous;
+      let observedCopy = false;
+      const copy: SkillOperationObserver = {
+        proveTargets: () => Effect.succeed([proof]),
+        observeSteps: () =>
+          Effect.sync(() => {
+            observedCopy = true;
+            return ["post"];
+          }),
+      };
+      const startupInspectors: NonNullable<Startup.SkillOperationStartupInspectors> = {};
+      let opId: SkillOperationId;
+      const h = yield* makeStartupHarness({
+        startupInspectors,
+        worker: {
+          dispatch: () =>
+            Effect.sync(() =>
+              "slot" in testCase ? [{ kind: testCase.slot, operationId: opId }] : [],
+            ),
+          observeLink: () =>
+            seen === "unreadable"
+              ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }))
+              : Effect.succeed(images[seen]),
+        },
+      });
+      const link = yield* Effect.gen(function* () {
+        return makeLinkObserver({
+          sql: h.sql,
+          placementStore: h.store,
+          worker: h.worker,
+          stateDir: root,
+          path,
+          targets: yield* SkillMutationTarget,
+          excludes: yield* GitSkillExcludes,
+        });
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            Layer.mock(SkillMutationTarget)({
+              proveDestinationRecovery: () =>
+                Effect.succeed({ ...proof, checkoutWitness: witness }),
+              proveLinkPreflight: () => assert.fail("Unexpected Link preflight during recovery"),
+              sameParkMove: () => assert.fail("Unexpected park proof during recovery"),
+              sameTarget: () => assert.fail("Unexpected live target comparison during recovery"),
+            }),
+            Layer.mock(GitSkillExcludes)({}),
+          ),
+        ),
+      );
+      const kind = action === "update-link" ? "update" : action;
+      startupInspectors[kind] = kind === "update" ? makeLinkOrCopyUpdateObserver(copy, link) : link;
+      const placementId = SkillPlacementId.make("b".repeat(32));
+      const firstRevision = {
+        packageId: LibraryPackageId.make("test-package"),
+        revisionId: LibraryRevisionId.make(sha256Digest("old")),
+        componentId: LibraryComponentId.make("demo"),
+        treeDigest: sha256Digest("old tree"),
+      };
+      const revision =
+        action === "unlink" || action === "relink"
+          ? firstRevision
+          : { ...firstRevision, revisionId: LibraryRevisionId.make(sha256Digest("new")) };
+      if (!install || "stale" in testCase) {
+        yield* h.store.insertLinkPlacement(
+          {
+            ...firstRevision,
+            materializedTreeDigest: firstRevision.treeDigest,
+            placementId,
+            scopeKind: "environment",
+            projectId: null,
+            rootKind: witness.rootKind,
+            leaf: proof.leaf,
+            ownedRootId: skillPhysicalRootKey({
+              rootFamily: "neutral",
+              boundaryIdentity: proof.boundary.identity,
+            }),
+            realizationCheckoutKey: "environment",
+            checkoutLocator: witness,
+            literalTarget: previous,
+            requiresClaudeAlias: false,
+          },
+          beforeIdentity,
+          null,
+        );
+      }
+      if (action === "relink") {
+        yield* h.store.transitionLinkPlacementCas(
+          { placementId, expectedRowVersion: 1, lastOperationId: null },
+          { kind: "off" },
+        );
+      }
+      const copyPlan = "copy" in testCase;
+      const { operation } = yield* h.journal.reserve(
+        {
+          issuerSessionId: SESSION_1,
+          requestId: SkillOperationRequestId.make("link-startup"),
+          targetIdentity: TARGET_1,
+          kind,
+          preconditionDigest: DIGEST_1,
+          plan: {
+            executorVersion: 1,
+            reviewIdDigest: `sha256:${"a".repeat(64)}`,
+            direction: "forward",
+            operationClass: "filesystem",
+            action: copyPlan ? "update-copy" : action,
+            plan: copyPlan
+              ? { mode: "update-copy" }
+              : {
+                  version: 1,
+                  mode: "link",
+                  action,
+                  placementId,
+                  leaf: proof.leaf,
+                  witness,
+                  ...(!("legacy" in testCase) && {
+                    environmentId: EnvironmentId.make("env-startup"),
+                  }),
+                  expectedRowVersion: install
+                    ? 0
+                    : action === "relink" || "stale" in testCase
+                      ? 2
+                      : 1,
+                  revision,
+                  plannedLiteral: literal,
+                  before:
+                    before.kind === "link"
+                      ? { ...before, identity: serializeSkillIdentity(before.identity) }
+                      : before,
+                },
+          },
+          steps: [
+            {
+              preimage: linkImage(before),
+              postimage: copyPlan
+                ? "post"
+                : metadata
+                  ? "recorded-link-metadata"
+                  : linkImage(action === "unlink" ? images.absent : images.planned),
+              undo: null,
+            },
+          ],
+        },
+        { projectId: null, claims: [defaultClaim()], checkLive: Effect.succeed(true) },
+      );
+      opId = operation.opId;
+      const report = yield* h.startup.classifyOnStart();
+      assert.deepStrictEqual(report.outcomes, [{ opId, status }]);
+      assert.strictEqual(observedCopy, copyPlan);
+      const settled = yield* h.journal.findByRequest(SESSION_1, operation.requestId);
+      assert.strictEqual(settled?.steps[0]?.state, status === "applied" ? "done" : "pending");
+      const claims = yield* h.sql`SELECT op_id FROM skill_operation_claims WHERE op_id = ${opId}`;
+      assert.lengthOf(claims, copyPlan ? 1 : 0);
+      const row = Option.getOrUndefined(yield* h.store.findPlacementById(placementId));
+      if (status === "applied") {
+        assert.strictEqual(row?.placement.lastOperationId, opId);
+        assert.strictEqual(row?.placement.revisionId, revision.revisionId);
+        if (action === "unlink") {
+          assert.strictEqual(row?.placement.intent, "unlinked");
+          assert.strictEqual(row?.realizations[0]?.observedState, "missing");
+          if ("legacy" in testCase)
+            assert.strictEqual(settled?.finishDetails?.targets[0]?.reason, "ignore-rule-kept");
+        } else {
+          assert.strictEqual(row?.placement.intent, "active");
+          assert.strictEqual(row?.realizations[0]?.literalTarget, literal);
+          assert.deepStrictEqual(row?.realizations[0]?.entryIdentity, identity);
+        }
+      } else {
+        assert.strictEqual(row?.placement.lastOperationId ?? null, null);
+        assert.strictEqual(row?.realizations[0]?.literalTarget, row ? previous : undefined);
+      }
+    }).pipe(Effect.provide(runLayer)),
+  );
+});
 
 describe("SkillOperationStartup", () => {
   it.effect(

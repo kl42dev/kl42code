@@ -32,6 +32,7 @@ import * as Materializer from "../library/LibraryMaterializer.ts";
 import * as Library from "../library/PackageLibrary.ts";
 import * as Projects from "../orchestration-v2/ProjectStore.ts";
 import * as Projection from "../orchestration-v2/ProjectionStore.ts";
+import { sha256Digest } from "../library/libraryRevision.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as Vcs from "../vcs/VcsProcess.ts";
 import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
@@ -46,9 +47,11 @@ import {
 } from "./SkillOperationObservation.ts";
 import * as Reviews from "./SkillOperationReviews.ts";
 import * as Startup from "./SkillOperationStartup.ts";
-import { SkillPlacementStore } from "./SkillPlacementStore.ts";
-import { applyLink, decodeLinkPlan, previewLink } from "./skillLink.ts";
+import { SkillPlacementId, SkillPlacementStore } from "./SkillPlacementStore.ts";
+import { applyLink, decodeLinkPlan, makeLinkObserver, previewLink } from "./skillLink.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
+import { buildSkillRootClaims, skillLeafKey } from "./skillOperationClaims.ts";
+import { linkImage } from "./skillTreeObservation.ts";
 
 const projectId = ProjectId.make("project-link");
 const call = {
@@ -83,7 +86,10 @@ const init = (cwd: string) => {
 };
 type Action = Parameters<typeof previewLink>[1]["action"];
 
-const fixture = Effect.fn("skillLink.testFixture")(function* (unsupported = false) {
+const fixture = Effect.fn("skillLink.testFixture")(function* (
+  unsupported = false,
+  liveCut?: "postimage" | "foreign",
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-link-" }));
@@ -162,6 +168,21 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (unsupported = fals
     );
     let materializations = 0;
     let inspections = 0;
+    const journal = yield* Journal.SkillOperationJournal;
+    const { stateDir } = yield* Config.ServerConfig;
+    const cutWorker = {
+      ...worker,
+      placeLink: Effect.fn("skillLink.testPlaceCut")(function* (proof, expected, literal) {
+        const placed = yield* worker.placeLink(proof, expected, literal);
+        if (liveCut === "foreign") {
+          yield* fs.remove(entry).pipe(Effect.orDie);
+          yield* fs.makeDirectory(entry).pipe(Effect.orDie);
+          yield* fs.writeFileString(path.join(entry, "keep"), "foreign data").pipe(Effect.orDie);
+          return placed;
+        }
+        return yield* new Worker.SkillMutationWorkerError({ reason: "io" });
+      }),
+    } satisfies Worker.SkillMutationWorker["Service"];
     const deps = {
       sql: yield* SqlClient.SqlClient,
       targets: yield* Target.SkillMutationTarget,
@@ -171,7 +192,9 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (unsupported = fals
             replaceLink: () =>
               Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
           }
-        : worker,
+        : liveCut
+          ? cutWorker
+          : worker,
       excludes: {
         ...excludes,
         inspect: (input: Parameters<typeof excludes.inspect>[0]) =>
@@ -238,6 +261,9 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (unsupported = fals
     });
     return {
       fs,
+      path,
+      journal,
+      stateDir,
       repo,
       home,
       leaf,
@@ -511,6 +537,122 @@ it.live("closes unsupported atomic replacement as conflict and leaves the origin
           assert.strictEqual(operation.status, "conflict");
           assert.strictEqual(operation.finishDetails?.reason, "unsupported-platform");
           assert.strictEqual(yield* h.fs.readLink(h.entry), before);
+        }),
+      );
+    }),
+  ),
+);
+
+it.live.each(["postimage", "foreign"] as const)(
+  "settles a live Link install with %s at its leaf",
+  (cut) =>
+    live(
+      Effect.gen(function* () {
+        const fx = yield* fixture(false, cut);
+        yield* fx.use(
+          Effect.fn(function* (h) {
+            const op = yield* h.execute(h.install);
+            const envelope = Option.getOrThrow(decodeOperationEnvelope(op.planJson));
+            const plan = Option.getOrThrow(decodeLinkPlan(envelope.plan));
+            const row = yield* h.deps.placementStore.findPlacementById(plan.placementId);
+            if (cut === "postimage") {
+              assert.strictEqual(op.status, "applied");
+              assert.strictEqual(op.steps[0]?.receipt?.kind, "link");
+              assert.strictEqual(yield* h.fs.readLink(h.entry), plan.plannedLiteral);
+              assert.strictEqual(Option.getOrThrow(row).placement.lastOperationId, op.opId);
+            } else {
+              assert.strictEqual(op.status, "conflict");
+              assert.strictEqual(op.finishDetails?.reason, "postimage-mismatch");
+              assert.isTrue(Option.isNone(row));
+              assert.strictEqual(
+                yield* h.fs.readFileString(h.path.join(h.entry, "keep")),
+                "foreign data",
+              );
+            }
+          }),
+        );
+      }),
+    ),
+);
+
+it.live("records a real pending Git Link publication on startup", () =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          const { fs, deps, journal, path } = h;
+          const original = yield* h.execute(h.install);
+          assert.strictEqual(original.status, "applied");
+          const envelope = Option.getOrThrow(decodeOperationEnvelope(original.planJson));
+          const plan = Option.getOrThrow(decodeLinkPlan(envelope.plan));
+          const destination = h.install.destination;
+          const leaf = "after-cut";
+          const proof = yield* deps.targets.proveDestination(call.session, destination, leaf, {
+            observeLink: true,
+          });
+          const witness = proof.checkoutWitness;
+          if (!witness) return assert.fail("Expected checkout witness");
+          const placementId = SkillPlacementId.make("c".repeat(32));
+          const planned = { ...plan, leaf, witness, placementId };
+          const requestId = SkillOperationRequestId.make("startup-install-cut");
+          const { operation } = yield* journal.reserve(
+            {
+              issuerSessionId: call.session.sessionId,
+              requestId,
+              targetIdentity: proof.targetIdentity,
+              kind: "install-link",
+              preconditionDigest: sha256Digest("startup-install-cut").slice(7),
+              plan: { ...envelope, plan: planned },
+              steps: [{ preimage: "absent", postimage: original.steps[0]!.postimage, undo: null }],
+            },
+            {
+              projectId,
+              claims: buildSkillRootClaims({
+                ...witness,
+                boundaryIdentity: proof.boundary.identity,
+                leafKey: skillLeafKey(leaf),
+                rootFamilies: ["neutral"],
+              }),
+              checkLive: Effect.succeed(true),
+            },
+          );
+          const nextEntry = path.join(proof.parent.path, leaf);
+          const exclude = path.join(h.repo, ".git/info/exclude");
+          yield* fs.writeFileString(
+            exclude,
+            (yield* fs.readFileString(exclude)) + "\n/.agents/skills/after-cut\n",
+          );
+          git(h.repo, "check-ignore", nextEntry);
+          yield* deps.worker.placeLink(proof, { kind: "absent" }, planned.plannedLiteral);
+          const startupLayer = Startup.layer.pipe(
+            Layer.fresh,
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(Startup.SkillOperationExecutorConfig, {
+                  startupInspectors: {
+                    "install-link": makeLinkObserver({
+                      ...deps,
+                      path,
+                      stateDir: yield* fs.realPath(h.stateDir),
+                    }),
+                  },
+                }),
+                Layer.succeed(SqlClient.SqlClient, deps.sql),
+                Layer.succeed(Journal.SkillOperationJournal, journal),
+                Layer.succeed(Worker.SkillMutationWorker, deps.worker),
+              ),
+            ),
+          );
+          const report = yield* Startup.SkillOperationStartup.use((startup) =>
+            startup.classifyOnStart(),
+          ).pipe(Effect.provide(startupLayer));
+          assert.deepStrictEqual(report.outcomes, [{ opId: operation.opId, status: "applied" }]);
+          const live = yield* deps.worker.observeLink(proof);
+          assert.strictEqual(linkImage(live), original.steps[0]?.postimage);
+          const row = Option.getOrThrow(yield* deps.placementStore.findPlacementById(placementId));
+          assert.strictEqual(row.placement.lastOperationId, operation.opId);
+          assert.strictEqual(row.realizations[0]?.literalTarget, yield* fs.readLink(nextEntry));
         }),
       );
     }),

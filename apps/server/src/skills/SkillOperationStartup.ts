@@ -18,6 +18,7 @@ import {
   logSettlementWarning,
   observeOperationOutcome,
   prepareFinishDetails,
+  runSelfSettle,
   verifyTreeArchiveOffLoop,
   type SkillJournalOperation,
   type SkillOperationJournalFailure,
@@ -120,6 +121,11 @@ const make = Effect.gen(function* () {
     innerPlan?: Schema.Json,
     inspector?: SkillOperationObserver,
   ) {
+    const single = operation.steps.length === 1 && operation.steps[0]?.state === "pending";
+    if (visibleSteps === 1 && single && innerPlan !== undefined) {
+      const selfSettle = inspector?.selfSettle?.(operation, innerPlan);
+      if (selfSettle) return yield* runSelfSettle({ sql, journal, operation, selfSettle });
+    }
     const status: SkillOps.SkillOperationFinishedStatus =
       visibleSteps === operation.steps.length
         ? operation.repairsOpId !== null
