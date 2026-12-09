@@ -192,6 +192,10 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
       captureTree: unsupported,
       publishArchive: () =>
         Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+      placeLink: unsupported,
+      replaceLink: unsupported,
+      removeLink: unsupported,
+      observeLink: unsupported,
       verifyArchive: (archive) =>
         dispatchFake({ op: "verifyArchive", archive }) as ReturnType<
           Worker.SkillMutationWorker["Service"]["verifyArchive"]

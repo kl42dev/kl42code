@@ -61,6 +61,7 @@ import { SkillPlacementId, SkillPlacementStore } from "./SkillPlacementStore.ts"
 import { SkillPlacements } from "./SkillPlacements.ts";
 import { verifyCopyProvenance, type CopyProvenanceFileInput } from "./skillCopyProvenance.ts";
 import { decodeCopyPersistedPlan, makeCopyStartupObserver } from "./skillCopyRecovery.ts";
+import { syncLinkRules } from "./skillLinkRules.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
 
@@ -530,6 +531,101 @@ const withNode = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 describe("SkillPlacements (C3 Copy install)", () => {
+  it.live("reports Copy Install and Update Git effects for dropped and retained Link rules", () =>
+    withNode(
+      Effect.gen(function* () {
+        if (!(yield* isPosixHost)) return;
+        const fx = yield* createFixture();
+        yield* Effect.gen(function* () {
+          const placements = yield* SkillPlacements;
+          const store = yield* SkillPlacementStore;
+          const library = yield* PackageLibrary.PackageLibrary;
+          const sql = yield* SqlClient.SqlClient;
+          const targets = yield* Target.SkillMutationTarget;
+          const excludes = yield* Excludes.GitSkillExcludes;
+          const worker = yield* Worker.SkillMutationWorker;
+          const executor = yield* Executor.SkillOperationExecutor;
+          yield* executor.classifyOnStart();
+          const ref = yield* fx.importPackage(library, {
+            packageId: "linked-rule",
+            componentId: "review",
+            skillMd: "---\nname: review\ndescription: Version 1\n---\nOne\n",
+          });
+          const newRef = yield* fx.importPackage(library, {
+            packageId: "linked-rule",
+            componentId: "review",
+            skillMd: "---\nname: review\ndescription: Version 2\n---\nTwo\n",
+          });
+          const destination = { kind: "registered", projectId: PROJECT_1 } as const;
+
+          for (const [linkLeaf, copyLeaf, intent, expected] of [
+            ["last", "last", "unlinked", "stageable-copy"],
+            ["shared", "shared", "active", "none"],
+            ["Case-Variant", "case-variant", "active", "none"],
+          ] as const) {
+            const proved = yield* targets.proveDestination(SESSION, destination, linkLeaf);
+            const id = (linkLeaf === "last" ? "a" : linkLeaf === "shared" ? "b" : "c").repeat(32);
+            const linkKey = linkLeaf.toLowerCase();
+            yield* sql`
+              INSERT INTO skill_placements (placement_id, scope_kind, project_id, root_kind, leaf,
+                leaf_key, mode, package_id, revision_id, component_id, intent,
+                materialized_tree_digest, row_version, created_at, updated_at)
+              VALUES (${id}, 'project', ${PROJECT_2}, '.agents/skills', ${linkLeaf}, ${linkKey}, 'link',
+                ${ref.packageId}, ${ref.revisionId}, ${ref.componentId}, ${intent}, ${ref.revisionId}, 1, 0, 0)
+            `;
+            yield* sql`
+              INSERT INTO skill_realizations (placement_id, checkout_key, alias_kind,
+                checkout_locator_json, owned_root_id, leaf, leaf_key, literal_target, revision_id, observed_state)
+              VALUES (${id}, 'other', 'neutral', ${JSON.stringify(proved.checkoutWitness)}, 'other',
+                ${linkLeaf}, ${linkKey}, '/materialized', ${ref.revisionId}, 'missing')
+            `;
+            const initial = yield* excludes.sync({
+              target: proved,
+              environmentId: ENV_ID,
+              rules: { managedLinkLeaves: [linkLeaf], slotsInUse: true },
+              verifyPaths: [],
+            });
+            assert.strictEqual(initial.status, "effective");
+            assert.deepStrictEqual(
+              yield* syncLinkRules({ sql, excludes, worker }, proved, ENV_ID, { drop: linkLeaf }),
+              { kept: intent === "active" },
+            );
+            const install = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination,
+              leaf: copyLeaf,
+              ref,
+            });
+            if (install.status !== "ready") throw new Error(`Install refused: ${install.reason}`);
+            const applied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: install.reviewId,
+              requestId: SkillOperationRequestId.make(`rule-copy-${copyLeaf}`),
+            });
+            assert.strictEqual(applied.operation.status, "applied");
+            const row = Option.getOrThrow(
+              yield* store.findPlacementByLastOperationId(applied.operation.opId),
+            );
+            const update = yield* placements.previewCopyUpdate({
+              session: SESSION,
+              environmentId: ENV_ID,
+              placementId: row.placement.placementId,
+              ref: newRef,
+            });
+            if (update.status !== "ready") throw new Error("Update refused");
+            assert.deepStrictEqual(
+              [install.wirePreview.targets[0]?.gitEffect, update.wirePreview.targets[0]?.gitEffect],
+              [expected, expected],
+              copyLeaf,
+            );
+          }
+        }).pipe(Effect.provide(fx.defaultLayer));
+      }),
+    ),
+  );
+
   it.live(
     "installs verified editable Copies across environment, registered Git, subdirectory git:none, and worktree checkouts with atomic placement storage, FK retention, and real Git clone lineage",
     () =>

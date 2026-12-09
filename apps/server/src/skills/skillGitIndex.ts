@@ -1,3 +1,4 @@
+import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -203,6 +204,49 @@ export const makeReadSkillGitHead = Effect.gen(function* () {
     }
     return chunks.join("");
   });
+});
+
+export const makeIsTrackedSkillName = Effect.gen(function* () {
+  const readIndex = yield* makeReadSkillGitIndex;
+  const readHead = yield* makeReadSkillGitHead;
+  return Effect.fn("skillGitIndex.isTrackedSkillName")(
+    function* (git: SkillGitLocation, relative: string) {
+      return (yield* readIndex(git, relative)) !== "" || (yield* readHead(git, relative)) !== "";
+    },
+    Effect.orElseSucceed(() => true),
+  );
+});
+
+export const makeIsInsideWorkTree = Effect.gen(function* () {
+  const vcs = yield* VcsProcess.resolveOrMake;
+  const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
+  const settings = ["core.fsmonitor=false", `core.hooksPath=${nullDevice}`, "core.pager=cat"];
+  const args = settings.flatMap((setting) => ["-c", setting]);
+  args.push("rev-parse", "--is-inside-work-tree");
+  return Effect.fn("skillGitIndex.isInsideWorkTree")(
+    function* (cwd: string) {
+      const out = yield* vcs.runGit({
+        operation: "skillGitIndex.isInsideWorkTree",
+        executionClass: "automatic",
+        cwd,
+        args,
+        env: {
+          GIT_OPTIONAL_LOCKS: "0",
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_CONFIG: undefined,
+          GIT_CEILING_DIRECTORIES: undefined,
+          LC_ALL: "C",
+        },
+        allowNonZeroExit: true,
+        timeoutMs: SKILL_GIT_READ_TIMEOUT_MS,
+        maxOutputBytes: SKILL_GIT_SLOT_MAX_OUTPUT_BYTES,
+        outputMode: "error",
+      });
+      if (out.exitCode === 0) return out.stdout.trim() !== "false";
+      return out.exitCode !== 128 || !/^fatal: not a git repository(?:[ (:]|$)/im.test(out.stderr);
+    },
+    Effect.catch((error) => Effect.succeed(!isMissingExecutable(error))),
+  );
 });
 
 export const makeReadSkillGitCoreSymlinks = Effect.gen(function* () {

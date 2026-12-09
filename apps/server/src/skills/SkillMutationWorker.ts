@@ -20,6 +20,7 @@ import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import { SkillTreeNativeError } from "./skillTreeNative.ts";
 import {
   SkillTreeObservationError,
+  type LinkObservation,
   type SkillTreeImage,
   type SkillTreeSummary,
 } from "./skillTreeObservation.ts";
@@ -28,7 +29,9 @@ type TreeSvc = SkillMutationTree["Service"];
 type SetupImageResult = Effect.Success<ReturnType<TreeSvc["createSetupParent"]>>;
 type SetupIdentityResult = Effect.Success<ReturnType<TreeSvc["createSetupClaudeParent"]>>;
 type SetupAliasResult = Effect.Success<ReturnType<TreeSvc["createSetupClaudeAlias"]>>;
+type LinkResult = Effect.Success<ReturnType<TreeSvc["placeLink"]>>;
 type SetupAbsentResult = Effect.Success<ReturnType<TreeSvc["removeSetupDirectory"]>>;
+type AbsentResult = Effect.Success<ReturnType<TreeSvc["removeLink"]>>;
 type SetupObservationResult = Effect.Success<ReturnType<TreeSvc["observeSetup"]>>;
 type Job = WorkerMain.SkillMutationWorkerJob;
 type Res = WorkerMain.SkillMutationWorkerResult;
@@ -123,6 +126,12 @@ export class SkillMutationWorker extends Context.Service<
     readonly verifyArchive: (
       archive: WorkerMain.ArchiveFileSource,
     ) => WorkerOp<WorkerMain.VerifyArchiveWorkerResult>;
+    readonly placeLink: (...args: Parameters<TreeSvc["placeLink"]>) => WorkerOp<LinkResult>;
+    readonly replaceLink: (...args: Parameters<TreeSvc["replaceLink"]>) => WorkerOp<LinkResult>;
+    readonly removeLink: (...args: Parameters<TreeSvc["removeLink"]>) => WorkerOp<AbsentResult>;
+    readonly observeLink: (
+      ...args: Parameters<TreeSvc["observeLink"]>
+    ) => WorkerOp<LinkObservation>;
     readonly observe: (
       ...args: Parameters<TreeSvc["observe"]>
     ) => WorkerOp<WorkerMain.ObserveSummaryWorkerResult>;
@@ -423,6 +432,21 @@ const make = Effect.gen(function* () {
         op: "verifyArchive",
         archive,
       }),
+    ),
+    placeLink: Effect.fn("SkillMutationWorker.placeLink")((proof, expected, materialized) =>
+      runJob<LinkResult>({ op: "placeLink", proof, expected, materialized }),
+    ),
+    replaceLink: Effect.fn("SkillMutationWorker.replaceLink")(
+      (proof, expected, materialized, operationId) =>
+        runJob<LinkResult>({ op: "replaceLink", proof, expected, materialized, operationId }),
+    ),
+    removeLink: Effect.fn("SkillMutationWorker.removeLink")((proof, expected) =>
+      runJob<AbsentResult>({ op: "removeLink", proof, expected }),
+    ),
+    observeLink: Effect.fn("SkillMutationWorker.observeLink")((proof, slot) =>
+      runJob<LinkObservation>(
+        slot ? { op: "observeLink", proof, slot } : { op: "observeLink", proof },
+      ),
     ),
     observe: Effect.fn("SkillMutationWorker.observe")((...args: Parameters<TreeSvc["observe"]>) =>
       runJob<WorkerMain.ObserveSummaryWorkerResult>(observeJob("observe", ...args)),

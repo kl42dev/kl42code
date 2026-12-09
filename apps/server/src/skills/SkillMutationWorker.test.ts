@@ -4,7 +4,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import { SkillOperationId, SkillOperationTargetIdentity } from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -43,6 +43,7 @@ import {
   skillTreeArchiveRecordByteLength,
 } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
+import { linkImage } from "./skillTreeObservation.ts";
 import { parkIdentityReader, withoutParkBirthTime } from "./skillParkIdentity.fixture.ts";
 
 const ABSENT = { kind: "absent" } as const;
@@ -877,6 +878,57 @@ describe("SkillMutationWorker", () => {
       ),
   );
 
+  it.live.each(["placeLink", "replaceLink", "removeLink", "observeLink"] as const)(
+    "round-trips %s through the real worker",
+    (op) =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const location = fx.path.join(fx.parent, "demo-skill");
+          const original = fx.path.join(fx.root, "original");
+          const successor = fx.path.join(fx.root, "successor");
+          const worker = yield* Worker.SkillMutationWorker;
+          const expectLink = (target: string) => {
+            const { dev, ino } = NodeFS.lstatSync(location, { bigint: true });
+            assert.strictEqual(NodeFS.readlinkSync(location), target);
+            return { kind: "link", target, identity: { dev, ino } } as const;
+          };
+
+          if (op === "placeLink") {
+            const placed = yield* worker.placeLink(fx.proof(), ABSENT, original);
+            expect(placed).toMatchObject(expectLink(original));
+            assert.strictEqual(
+              linkImage(placed),
+              `link:${sha256Digest(original).slice("sha256:".length)}`,
+            );
+          } else {
+            NodeFS.symlinkSync(original, location);
+            const expected = expectLink(original);
+            if (op === "observeLink") {
+              const observed = yield* worker.observeLink(fx.proof());
+              expect(observed).toMatchObject(expected);
+              const swap = fx.path.join(fx.parent, `.t3-skill-swap-${OP_1}`);
+              NodeFS.mkdirSync(swap);
+              const { dev, ino } = NodeFS.lstatSync(swap, { bigint: true });
+              expect(
+                yield* worker.observeLink(fx.proof(), { kind: "swap", operationId: OP_1 }),
+              ).toMatchObject({ kind: "directory", identity: { dev, ino } });
+            } else if (op === "replaceLink") {
+              const replaced = yield* worker.replaceLink(fx.proof(), expected, successor, OP_1);
+              expect(replaced).toMatchObject(expectLink(successor));
+              assert.deepStrictEqual(NodeFS.readdirSync(fx.parent), ["demo-skill"]);
+            } else {
+              const removed = yield* worker.removeLink(fx.proof(), expected);
+              assert.deepStrictEqual(removed, ABSENT);
+              assert.strictEqual(linkImage(removed), "absent");
+              assert.deepStrictEqual(NodeFS.readdirSync(fx.parent), []);
+            }
+          }
+        }).pipe(Effect.provide(Layer.fresh(Worker.layer))),
+      ),
+  );
+
   it.live("refuses oversized jobs in the parent before spawn and in the real child over IPC", () =>
     withNode(
       Effect.gen(function* () {
@@ -887,6 +939,24 @@ describe("SkillMutationWorker", () => {
         // Parent-side checks refuse before spawning any child.
         yield* Effect.gen(function* () {
           const worker = yield* Worker.SkillMutationWorker;
+          const longLiteral = "/" + "é".repeat(2048);
+          const expected = {
+            kind: "link",
+            target: longLiteral,
+            identity: { dev: 1n, ino: 2n },
+          } as const;
+          for (const rejected of [
+            Effect.flip(worker.placeLink(fx.proof(), ABSENT, longLiteral)),
+            Effect.flip(
+              worker.replaceLink(fx.proof(), { ...expected, target: "/prior" }, longLiteral, OP_1),
+            ),
+            Effect.flip(worker.replaceLink(fx.proof(), expected, "/next", OP_1)),
+            Effect.flip(worker.removeLink(fx.proof(), expected)),
+          ]) {
+            const error = yield* rejected;
+            assert.strictEqual(error.reason, "message-too-large");
+            assert.strictEqual(error.unsent, true);
+          }
           const tooManyFiles = Array.from({ length: LIMITS.maxFiles + 1 }, (_, i) => ({
             path: `f-${i}.txt`,
             bytes: new Uint8Array([1]),

@@ -234,6 +234,10 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
         captureTree: unsupported,
         publishArchive: () =>
           Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+        placeLink: unsupported,
+        replaceLink: unsupported,
+        removeLink: unsupported,
+        observeLink: unsupported,
         verifyArchive: () =>
           Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
         observe: (...args) =>
@@ -272,6 +276,10 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
             case "moveParkTree":
             case "observeParkParent":
             case "observeParkEndpoints":
+            case "placeLink":
+            case "replaceLink":
+            case "removeLink":
+            case "observeLink":
               return unsupported();
             case "prepareCopy":
               return service.prepareCopy(validJob.input);

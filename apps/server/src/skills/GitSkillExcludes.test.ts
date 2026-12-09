@@ -10,14 +10,25 @@ import * as NodeOS from "node:os";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, VcsProcessOutputLimitError } from "@t3tools/contracts";
+import { SkillOperationTargetIdentity } from "@t3tools/contracts/skillOperations";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import * as SqlClient from "effect/sql/SqlClient";
+
+import journalMigration from "../persistence/Migrations/129_SkillOperationJournal.ts";
+import claimsMigration from "../persistence/Migrations/130_SkillOperationClaims.ts";
+import placementsMigration from "../persistence/Migrations/131_SkillPlacements.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as Excludes from "./GitSkillExcludes.ts";
+import type { ProvedTarget } from "./SkillMutationTarget.ts";
+import * as Worker from "./SkillMutationWorker.ts";
+import { makeIsTrackedSkillName } from "./skillGitIndex.ts";
+import { planLinkRules, syncLinkRules } from "./skillLinkRules.ts";
 import {
   SKILL_EXCLUDE_MAX_BYTES,
   SKILL_EXCLUDE_TEMP_PREFIX,
@@ -162,6 +173,161 @@ const baseLayer = Layer.mergeAll(
 );
 
 const serviceLayer = Excludes.layer.pipe(Layer.provideMerge(baseLayer));
+
+const rulesLayer = Layer.mergeAll(
+  serviceLayer,
+  Worker.layer.pipe(Layer.provide(baseLayer)),
+  NodeSqliteClient.layer({ filename: ":memory:" }),
+);
+
+const linkRuleFixture = Effect.fn("GitSkillExcludes.testLinkRuleFixture")(function* () {
+  const fx = yield* repoFixture();
+  const sql = yield* SqlClient.SqlClient;
+  yield* journalMigration;
+  yield* claimsMigration;
+  yield* placementsMigration;
+  const excludes = yield* Excludes.GitSkillExcludes;
+  const worker = yield* Worker.SkillMutationWorker;
+  const agents = fx.path.join(fx.repo, ".agents");
+  const skills = fx.path.join(agents, "skills");
+  yield* fx.fs.makeDirectory(skills, { recursive: true });
+  const proof: ProvedTarget = {
+    ...fx.registeredTarget(),
+    rootKind: ".agents/skills",
+    parents: [dirRecord(agents), dirRecord(skills)],
+    parent: dirRecord(skills),
+    leaf: "Review",
+    entry: { kind: "absent" },
+    sourceDefinition: null,
+    projectId: null,
+    checkoutKey: null,
+    operationClasses: ["filesystem"],
+    projectWideLink: "registered",
+    targetIdentity: SkillOperationTargetIdentity.make("rule-test"),
+    observedAt: "2026-12-01T12:00:00Z",
+  };
+  return { ...fx, sql, proof, deps: { sql, excludes, worker } };
+});
+
+it.live("keeps a pending Link claim without freezing other repo rules", () =>
+  Effect.gen(function* () {
+    if (!(yield* isPosix)) return;
+    const fx = yield* linkRuleFixture();
+    const id = "a".repeat(32);
+    const plan = JSON.stringify({
+      plan: { mode: "link", witness: { git: { commonDirPath: fx.commonDir } } },
+    });
+    yield* fx.sql`
+      INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+        operation_kind, schema_version, status, precondition_digest, plan_json, reserved_bytes, created_at)
+      VALUES (${id}, 'session', 'link', 'target', 'update', 1, 'pending', 'digest', ${plan}, 0, 0)
+    `;
+    yield* fx.sql`
+      INSERT INTO skill_operation_claims (op_id, ordinal, logical_root_key, physical_root_key, leaf_key)
+      VALUES (${id}, 0, 'another-logical-root', 'another-physical-root', 'review')
+    `;
+    const planned = yield* planLinkRules(fx.deps, fx.proof, {
+      inspectedLeaves: ["Review", "unused"],
+    });
+    expect(planned.hasActiveRepoCopyOp).toBe(false);
+    expect([...planned.leaves]).toEqual(["Review"]);
+    expect(yield* syncLinkRules(fx.deps, fx.proof, ENV_A, { add: "another" })).toEqual({
+      kept: false,
+    });
+  }).pipe(Effect.scoped, Effect.provide(rulesLayer)),
+);
+
+it.live(
+  "holds exclude writes for pending and repair-required Copy plans in the same common dir",
+  () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* linkRuleFixture();
+      expect(
+        (yield* syncLinkRules(fx.deps, fx.proof, ENV_A, { add: "Review" })).reason,
+      ).toBeUndefined();
+      const before = sha256File(fx.excludeFile);
+      const id = "b".repeat(32);
+      const plan = JSON.stringify({ plan: { witness: { git: { commonDirPath: fx.commonDir } } } });
+      yield* fx.sql`
+      INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+        operation_kind, schema_version, status, precondition_digest, plan_json, reserved_bytes, created_at)
+      VALUES (${id}, 'session', 'copy', 'target', 'update', 1, 'pending', 'digest', ${plan}, 0, 0)
+    `;
+      for (const status of ["pending", "repair-required"]) {
+        if (status === "repair-required") {
+          yield* fx.sql`UPDATE skill_operations SET status = ${status}, finished_at = 1 WHERE op_id = ${id}`;
+        }
+        expect(yield* syncLinkRules(fx.deps, fx.proof, ENV_A, { add: "new" })).toEqual({
+          kept: false,
+          reason: "git-exclude-busy",
+        });
+        expect(yield* syncLinkRules(fx.deps, fx.proof, ENV_A, { drop: "Review" })).toEqual({
+          kept: true,
+        });
+        expect(sha256File(fx.excludeFile)).toBe(before);
+      }
+    }).pipe(Effect.scoped, Effect.provide(rulesLayer)),
+);
+
+it.live(
+  "keeps shallow symlink observations and unreadable rule state, excluding only the previewed leaf",
+  () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* linkRuleFixture();
+      const inspectedLeaves = ["Review", "other"];
+      for (const leaf of inspectedLeaves) {
+        yield* syncLinkRules(fx.deps, fx.proof, ENV_A, { add: leaf });
+        yield* fx.fs.symlink(fx.materialized, fx.path.join(fx.proof.parent.path, leaf));
+      }
+      const input = {
+        inspectedLeaves,
+        drop: "review",
+        exclude: { operationId: "a".repeat(32) },
+      };
+      const plan = yield* planLinkRules(fx.deps, fx.proof, input);
+      expect([...plan.leaves]).toEqual(["other"]);
+      expect(plan.kept).toBe(false);
+      const { inspectedLeaves: _inspected, ...drop } = input;
+      expect((yield* syncLinkRules(fx.deps, fx.proof, ENV_A, drop)).kept).toBe(true);
+      yield* fx.sql`DROP TABLE skill_placements`;
+      const unreadable = yield* planLinkRules(fx.deps, fx.proof, input);
+      expect([...unreadable.leaves]).toEqual(inspectedLeaves);
+      expect(unreadable.kept).toBe(true);
+      expect(yield* syncLinkRules(fx.deps, fx.proof, ENV_A, drop)).toEqual({
+        kept: true,
+        reason: "git-exclude-unavailable",
+      });
+    }).pipe(Effect.scoped, Effect.provide(rulesLayer)),
+);
+
+it.live(
+  "verifies Link excludes and tracked names in a split index without running local hooks",
+  () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* linkRuleFixture();
+      git(fx.repo, "update-index", "--split-index");
+      const shared = git(fx.repo, "rev-parse", "--shared-index-path").trim();
+      expect(shared).toContain("sharedindex.");
+      const marker = fx.path.join(fx.temp, "hook-ran");
+      const hook = fx.path.join(fx.temp, "post-index-change");
+      yield* fx.fs.writeFileString(hook, `#!/bin/sh\ntouch "${marker}"\n`, { mode: 0o755 });
+      git(fx.repo, "config", "core.hooksPath", fx.temp);
+      git(fx.repo, "config", "core.fsmonitor", hook);
+      const tracked = yield* makeIsTrackedSkillName;
+      const location = { repoRoot: fx.repo, gitDir: fx.commonDir, commonDir: fx.commonDir };
+      expect(yield* tracked(location, "README.md")).toBe(true);
+      expect(yield* syncLinkRules(fx.deps, fx.proof, ENV_A, { add: "Review" })).toEqual({
+        kept: false,
+      });
+      expect(git(fx.repo, "check-ignore", "--no-index", ".agents/skills/Review").trim()).toBe(
+        ".agents/skills/Review",
+      );
+      expect(yield* fx.fs.exists(marker)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(rulesLayer)),
+);
 
 const withVcsSpy = (
   spy: (
