@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as NodePath from "node:path";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import { BUILD_MIGRATION_HEAD, recordedMigrations } from "../persistence/databaseMigrationHead.ts";
 import { skippedV2Migrations } from "../persistence/Migrations.ts";
@@ -18,10 +19,11 @@ import {
 import {
   inspectPinnedServiceExecutable,
   inspectServiceExecutable,
-  launcherGuardPath,
+  readLauncherGuard,
   LAUNCHER_GUARD_ARGS,
   type ServiceArtifactCommand,
   readRuntimeCapabilities,
+  runtimeCanReadSecretStore,
   readServicePreflightResult,
   RUNTIME_CAPABILITIES_ARGS,
   SERVICE_CAPABILITIES_TIMEOUT_MS,
@@ -36,6 +38,7 @@ import {
   findBlockingServiceUpdateFence,
   physicalServiceDatabaseDirectory,
   readServiceLayout,
+  serviceHomePathBlocker,
   serviceLayoutMessage,
 } from "./serviceLayoutAdmission.ts";
 import {
@@ -48,20 +51,43 @@ import { ServiceUpdateFenceReadError } from "./serviceUpdateFence.ts";
 const layoutRefusal = (
   admission: Extract<ReturnType<typeof acquireLiveServiceLayout>, { ok: false }>,
   platform: NodeJS.Platform,
+  baseDir: string,
 ) =>
   serviceLayoutMessage(
     admission.reason,
+    hostShellWord(platform, "launcherBaseDir" in admission ? admission.launcherBaseDir : baseDir),
     "path" in admission ? admission.path : undefined,
-    "launcherBaseDir" in admission ? hostShellWord(platform, admission.launcherBaseDir) : undefined,
   );
+
+export function servicePreflightLayoutBlocker(
+  stateDir: string,
+  allowOwnedCleanup: boolean,
+  baseDir?: string,
+  sealedKeyId?: string,
+) {
+  const { status, reason, keyId } = classifySecretStoreLayout(stateDir, baseDir);
+  if (status === "legacy") {
+    return allowOwnedCleanup || readServiceLayout(stateDir) === "legacy"
+      ? undefined
+      : "layout_unproved";
+  }
+  if (status === "v2") {
+    return sealedKeyId === undefined || keyId === sealedKeyId ? undefined : "layout-changed";
+  }
+  if (allowOwnedCleanup && (status === "legacy_cleanup" || status === "v2_cleanup"))
+    return undefined;
+  return reason ?? status;
+}
 
 export function runServicePreflight(input: {
   readonly databasePath: string;
   readonly stateDir?: string;
+  readonly liveDatabasePath?: string;
   readonly platform: NodeJS.Platform;
   readonly launcherProtocol: number;
   readonly version?: string;
   readonly updateId?: string | undefined;
+  readonly allowOwnedCleanup?: boolean;
 }): ServicePreflightResult {
   const version = input.version ?? packageJson.version;
   const { launcherProtocol, platform } = input;
@@ -81,9 +107,22 @@ export function runServicePreflight(input: {
   }
 
   const stateDir = input.stateDir ?? NodePath.dirname(input.databasePath);
-  const blocked = (reason: string) => ({ status: "blocked", version, reason }) as const;
+  const baseDir = NodePath.dirname(stateDir);
+  const home = hostShellWord(platform, baseDir);
+  let store: ServicePreflightResult["store"] =
+    input.liveDatabasePath === undefined ? undefined : { layout: "unproved" };
+  const blocked = (reason: string) =>
+    ({
+      status: "blocked",
+      version,
+      reason,
+      ...(store === undefined ? {} : { store }),
+    }) as const;
+  const pathBlocker = serviceHomePathBlocker(baseDir, stateDir);
+  if (pathBlocker !== undefined) return blocked(serviceLayoutMessage(pathBlocker, home));
+  let physicalDir: string;
   try {
-    const physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
+    physicalDir = physicalServiceDatabaseDirectory(stateDir, input.databasePath);
     const stateFence = findBlockingServiceUpdateFence(stateDir, input.updateId);
     const physicalFence =
       physicalDir === stateDir
@@ -94,7 +133,6 @@ export function runServicePreflight(input: {
       return blocked(
         serviceLayoutMessage(
           "service_update_pending",
-          undefined,
           hostShellWord(platform, fence.launcherBaseDir),
         ),
       );
@@ -103,20 +141,38 @@ export function runServicePreflight(input: {
     return blocked(
       cause instanceof ServiceUpdateFenceReadError
         ? cause.message
-        : serviceLayoutMessage("database-target-unproved"),
+        : serviceLayoutMessage("database-target-unproved", home),
     );
   }
-  const layout = readServiceLayout(stateDir);
-  if (layout !== "legacy") {
-    return { status: "blocked", version, reason: serviceLayoutMessage(layout) };
+  const checkLayout = (directory: string) =>
+    servicePreflightLayoutBlocker(
+      directory,
+      input.allowOwnedCleanup === true && input.updateId === undefined,
+    );
+  if (store !== undefined) {
+    if (input.liveDatabasePath !== input.databasePath) {
+      return blocked(serviceLayoutMessage("database-target-unproved", home));
+    }
+    const { status, keyId, reason } = classifySecretStoreLayout(stateDir, baseDir);
+    if (status !== "v2" || keyId === undefined) {
+      return blocked(serviceLayoutMessage(reason ?? status, home));
+    }
+    if (physicalDir !== stateDir) {
+      const blocker = servicePreflightLayoutBlocker(physicalDir, false, undefined, keyId);
+      if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, home));
+    }
+    store = { layout: "stable-sealed", keyId };
+  } else if (input.updateId !== undefined) {
+    const blocker = checkLayout(stateDir);
+    if (blocker !== undefined) return blocked(serviceLayoutMessage(blocker, home));
   }
 
   const admission =
-    input.updateId === undefined
-      ? acquireLiveServiceLayout(stateDir, input.databasePath)
+    input.updateId === undefined && store === undefined
+      ? acquireLiveServiceLayout(stateDir, input.databasePath, undefined, checkLayout)
       : undefined;
   if (admission?.ok === false) {
-    return blocked(layoutRefusal(admission, platform));
+    return blocked(layoutRefusal(admission, platform, baseDir));
   }
   let recorded: ReturnType<typeof recordedMigrations>;
   try {
@@ -126,27 +182,21 @@ export function runServicePreflight(input: {
     return blocked(
       cause instanceof ServiceUpdateFenceReadError
         ? cause.message
-        : serviceLayoutMessage("database-target-unproved"),
+        : serviceLayoutMessage("database-target-unproved", home),
     );
   } finally {
     admission?.release();
   }
   if (recorded === null) {
-    return {
-      status: "blocked",
-      version,
-      reason: `Could not read this database to confirm t3@${version} supports it.`,
-    };
+    return blocked(`Could not read this database to confirm t3@${version} supports it.`);
   }
   const newer = recorded
     .filter(({ id }) => id > BUILD_MIGRATION_HEAD)
     .map(({ id, name }) => `${id}_${name}`);
   if (newer.length > 0) {
-    return {
-      status: "blocked",
-      version,
-      reason: `This database has migrations that t3@${version} does not know: ${newer.join(", ")}. A newer build wrote them, and running t3@${version} on this database is not safe. Stay on the newer release, or wait for a release that includes these migrations.`,
-    };
+    return blocked(
+      `This database has migrations that t3@${version} does not know: ${newer.join(", ")}. A newer build wrote them, and running t3@${version} on this database is not safe. Stay on the newer release, or wait for a release that includes these migrations.`,
+    );
   }
 
   // Startup reconciles V2 preview ids before it checks the history, so check what it will see.
@@ -154,14 +204,12 @@ export function runServicePreflight(input: {
   const incompatible =
     reconciled === null ? ["an unexpected V2 preview history"] : skippedV2Migrations(reconciled);
   if (incompatible.length > 0) {
-    return {
-      status: "blocked",
-      version,
-      reason: `This database has incompatible migration history: ${incompatible.join(", ")}. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
-    };
+    return blocked(
+      `This database has incompatible migration history: ${incompatible.join(", ")}. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
+    );
   }
 
-  return { status: "ready", version, launcherProtocol };
+  return { status: "ready", version, launcherProtocol, ...(store === undefined ? {} : { store }) };
 }
 
 /** Asks the direct staged runtime about the live layout and the selected SQLite image. */
@@ -172,26 +220,69 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     readonly targetVersion: string;
     readonly databasePath: string;
     readonly stateDir: string;
+    readonly baseDir?: string;
     readonly launcherProtocol: SupportedLauncherProtocol;
     readonly legacyLauncherProtocol?: SupportedLauncherProtocol;
+    readonly allowOwnedCleanup?: boolean;
+    readonly sealedKeyId?: string;
   }) {
     const step = "running the staged service preflight";
     const platform = yield* HostProcess.Platform;
     const blocked = (reason: string) =>
       new PinnedRuntimePreflightBlockedError({ version: input.targetVersion, reason });
-    const admission = yield* Effect.acquireRelease(
-      Effect.sync(() => acquireLiveServiceLayout(input.stateDir, input.databasePath)),
-      (admission) =>
-        Effect.sync(() => {
-          if (admission.ok) admission.release();
-        }),
-    );
-    if (!admission.ok) return yield* blocked(layoutRefusal(admission, platform));
-    const stateDir = yield* Effect.try({
+    let sealedKeyId = input.sealedKeyId;
+    const checkLayout = (directory: string) =>
+      servicePreflightLayoutBlocker(
+        directory,
+        input.allowOwnedCleanup === true,
+        directory === input.stateDir ? input.baseDir : undefined,
+        sealedKeyId,
+      );
+    const acquire = (use: "launcher" | typeof checkLayout, createIfMissing = true) =>
+      Effect.acquireRelease(
+        Effect.sync(() =>
+          acquireLiveServiceLayout(
+            input.stateDir,
+            input.databasePath,
+            undefined,
+            use,
+            createIfMissing,
+          ),
+        ),
+        (admission) =>
+          Effect.sync(() => {
+            if (admission.ok) admission.release();
+          }),
+      );
+    const baseDir = input.baseDir ?? NodePath.dirname(input.stateDir);
+    const home = hostShellWord(platform, baseDir);
+    const initial = yield* acquire("launcher");
+    if (!initial.ok) return yield* blocked(layoutRefusal(initial, platform, baseDir));
+    if (input.sealedKeyId !== undefined && initial.version !== 2) {
+      return yield* blocked(serviceLayoutMessage("layout-changed", home));
+    }
+    const physical = yield* Effect.try({
       try: () => physicalServiceDatabaseDirectory(input.stateDir, input.databasePath),
-      catch: () => blocked(serviceLayoutMessage("database-target-unproved")),
+      catch: () => blocked(serviceLayoutMessage("database-target-unproved", home)),
     });
+    const proveSealed = initial.version === 2 && input.allowOwnedCleanup !== true;
+    if (initial.version === 2) {
+      const blocker = checkLayout(input.stateDir) ?? checkLayout(physical);
+      if (blocker !== undefined) {
+        return yield* blocked(serviceLayoutMessage(blocker, home));
+      }
+      if (proveSealed) {
+        sealedKeyId ??= classifySecretStoreLayout(input.stateDir, baseDir).keyId;
+        if (sealedKeyId === undefined) {
+          return yield* blocked(serviceLayoutMessage("layout-changed", home));
+        }
+      }
+    }
 
+    const sealedAdmission = proveSealed ? yield* acquire(checkLayout, false) : undefined;
+    if (sealedAdmission?.ok === false) {
+      return yield* blocked(layoutRefusal(sealedAdmission, platform, baseDir));
+    }
     const command = pinnedRuntimeCommand(input.runtime);
     const executable = yield* Effect.tryPromise({
       try: () => inspectPinnedServiceExecutable(input.runtime),
@@ -210,21 +301,29 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     const capabilities = readRuntimeCapabilities(
       yield* run(RUNTIME_CAPABILITIES_ARGS, SERVICE_CAPABILITIES_TIMEOUT_MS),
     );
-    if (
-      capabilities.status === "invalid" ||
-      (capabilities.status === "ready" && !capabilities.versions.includes(1))
-    ) {
+    if (!runtimeCanReadSecretStore(capabilities, initial.version)) {
       return yield* blocked(
-        "The target runtime could not confirm it supports this T3 home's secret-store layout.",
+        initial.version === 2
+          ? "The target runtime could not prove it reads this T3 home's sealed secret store. Choose a runtime that supports the sealed format."
+          : "The target runtime could not confirm it supports this T3 home's secret-store layout.",
       );
     }
+    let guardVersion: number | undefined;
     if (capabilities.status === "ready") {
       const guard = yield* run(LAUNCHER_GUARD_ARGS, SERVICE_CAPABILITIES_TIMEOUT_MS);
-      if (launcherGuardPath(guard) !== executable.path) {
+      const witness = readLauncherGuard(guard);
+      if (witness?.path !== executable.path || (initial.version === 2 && witness.version !== 2)) {
         return yield* blocked(
           "The target runtime did not answer the capability probe from its own executable.",
         );
       }
+      guardVersion = witness.version;
+    }
+    const admission =
+      sealedAdmission ?? (initial.version === 2 ? yield* acquire(checkLayout) : initial);
+    if (!admission.ok) return yield* blocked(layoutRefusal(admission, platform, baseDir));
+    if (admission.version !== initial.version) {
+      return yield* blocked(serviceLayoutMessage("layout-changed", home));
     }
     const launcherProtocol =
       capabilities.status === "missing"
@@ -233,9 +332,11 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
     const result = yield* run(
       servicePreflightArgs({
         ...input,
-        stateDir,
+        stateDir: initial.version === 2 ? input.stateDir : physical,
         launcherProtocol,
         supportsStateDir: capabilities.status === "ready",
+        allowOwnedCleanup: input.allowOwnedCleanup === true && guardVersion === 2,
+        ...(proveSealed ? { liveDatabasePath: input.databasePath } : {}),
       }),
       SERVICE_PREFLIGHT_TIMEOUT_MS,
     );
@@ -247,7 +348,12 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
         stderrLength: result.stderr.length,
       });
     }
-    const preflight = readServicePreflightResult(result, launcherProtocol, input.targetVersion);
+    const preflight = readServicePreflightResult(
+      result,
+      launcherProtocol,
+      input.targetVersion,
+      proveSealed,
+    );
     if (
       preflight === undefined ||
       !(yield* Effect.promise(() => serviceExecutableMatches(input.runtime.entryPath, executable)))
@@ -267,6 +373,15 @@ export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_
             }),
     });
     if (preflight.status === "blocked") return yield* blocked(preflight.reason);
+    if (
+      proveSealed &&
+      (preflight.store?.layout !== "stable-sealed" ||
+        preflight.store.keyId !== sealedKeyId ||
+        checkLayout(input.stateDir) !== undefined ||
+        checkLayout(physical) !== undefined)
+    ) {
+      return yield* blocked(serviceLayoutMessage("layout-changed", home));
+    }
   },
   Effect.scoped,
 );
@@ -293,11 +408,12 @@ export const probeServiceLauncherCapabilities = Effect.fn("cloud.service_preflig
         timeout: SERVICE_CAPABILITIES_TIMEOUT_MS,
       })
       .pipe(Effect.mapError(failed));
+    const guard = readLauncherGuard(result);
     if (
-      launcherGuardPath(result) !== executable.path ||
+      guard?.path !== executable.path ||
       !(yield* Effect.promise(() => serviceExecutableMatches(artifact.entryPath, executable)))
     )
       return yield* failed();
-    return executable;
+    return { ...executable, secretStoreGuard: guard.version };
   },
 );

@@ -12,7 +12,10 @@ import { Command, GlobalFlag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
-import { awaitServiceLauncherStop } from "../cloud/serviceLauncherClient.ts";
+import {
+  awaitServiceLauncherStop,
+  ServiceLauncherHostProcess,
+} from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { awaitLauncherLoss } from "../launcherWatch.ts";
 import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
@@ -164,16 +167,44 @@ const runServerCommand = Effect.fn("server.runServerCommand")(function* (
   const { runServer } = yield* Effect.promise(() => import("../server.ts"));
   const logLevel = yield* GlobalFlag.LogLevel;
   const selectAutomaticPort = yield* provideDefaultProcessRunner(AutomaticPort.make);
-  const config = yield* resolveServerConfig(flags, logLevel, {
-    ...options,
-    selectAutomaticPort,
+  yield* Effect.gen(function* () {
+    const config = yield* resolveServerConfig(flags, logLevel, {
+      ...options,
+      deferSecretStoreCleanup: true,
+      selectAutomaticPort,
+    });
+    yield* runServerLifecycle(config, { runServer });
   }).pipe(
     Effect.catchTags({
       SecretStoreAdmissionError: (error) =>
         Effect.fail(SecretStoreAdmission.toServerMaintenanceError(error)),
     }),
+    Effect.tapErrorTag("ServerSecretStoreMaintenanceError", (error) =>
+      Effect.gen(function* () {
+        const host = yield* ServiceLauncherHostProcess;
+        if (!host.connected) return;
+        yield* Effect.callback<void>((resume) => {
+          const cleanup = () => host.off("disconnect", done);
+          const done = () => {
+            cleanup();
+            resume(Effect.void);
+          };
+          host.on("disconnect", done);
+          try {
+            if (
+              !host.connected ||
+              !host.send({ type: "secret-store-maintenance", reason: error.reason }, done)
+            ) {
+              done();
+            }
+          } catch {
+            done();
+          }
+          return Effect.sync(cleanup);
+        }).pipe(Effect.timeoutOrElse({ duration: "1 second", orElse: () => Effect.void }));
+      }),
+    ),
   );
-  return yield* runServerLifecycle(config, { runServer });
 });
 
 export const runDefaultServerCommand = Effect.fn("server.runDefaultServerCommand")(function* (

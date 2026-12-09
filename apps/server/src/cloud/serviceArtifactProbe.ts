@@ -63,7 +63,16 @@ export function readRuntimeCapabilities(result: ProbeOutput) {
   return { status: "ready", versions: versions as ReadonlyArray<number> } as const;
 }
 
-export type ServicePreflightResult =
+export function runtimeCanReadSecretStore(
+  capabilities: ReturnType<typeof readRuntimeCapabilities>,
+  version: number,
+) {
+  return capabilities.status === "ready"
+    ? capabilities.versions.includes(version)
+    : capabilities.status === "missing" && version === 1;
+}
+
+type DatabasePreflightResult =
   | {
       readonly status: "ready";
       readonly version: string;
@@ -71,19 +80,45 @@ export type ServicePreflightResult =
     }
   | { readonly status: "blocked"; readonly version: string; readonly reason: string };
 
+export type ServicePreflightResult = DatabasePreflightResult & {
+  readonly store?:
+    | { readonly layout: "stable-sealed"; readonly keyId: string }
+    | { readonly layout: "unproved" };
+};
+
+function readSealedStoreProof(value: unknown): ServicePreflightResult["store"] {
+  if (typeof value !== "object" || value === null || !("layout" in value)) return undefined;
+  if (value.layout === "stable-sealed") {
+    return Object.keys(value).length === 2 &&
+      "keyId" in value &&
+      typeof value.keyId === "string" &&
+      /^[0-9a-f-]{36}$/.test(value.keyId)
+      ? { layout: value.layout, keyId: value.keyId }
+      : undefined;
+  }
+  return value.layout === "unproved" && Object.keys(value).length === 1
+    ? { layout: "unproved" }
+    : undefined;
+}
+
 export function readServicePreflightResult(
   result: ProbeOutput,
   launcherProtocol: SupportedLauncherProtocol,
   version: string,
+  requireSealedProof = false,
 ): ServicePreflightResult | undefined {
   if (result.code !== 0) return undefined;
   const record = readProbeObject(result);
-  if (record?.version !== version || Object.keys(record).length !== 3) return undefined;
+  if (record?.version !== version || Object.keys(record).length !== (requireSealedProof ? 4 : 3))
+    return undefined;
+  const store = requireSealedProof ? readSealedStoreProof(record.store) : undefined;
+  if (requireSealedProof && store === undefined) return undefined;
+  const witness = store === undefined ? {} : { store };
   if (record.status === "ready" && record.launcherProtocol === launcherProtocol) {
-    return { status: "ready", version, launcherProtocol };
+    return { status: "ready", version, launcherProtocol, ...witness };
   }
   if (record.status === "blocked" && typeof record.reason === "string") {
-    return { status: "blocked", version, reason: record.reason };
+    return { status: "blocked", version, reason: record.reason, ...witness };
   }
   return undefined;
 }
@@ -93,6 +128,8 @@ export function servicePreflightArgs(input: {
   readonly stateDir: string;
   readonly launcherProtocol: SupportedLauncherProtocol;
   readonly supportsStateDir: boolean;
+  readonly allowOwnedCleanup?: boolean;
+  readonly liveDatabasePath?: string;
 }): ReadonlyArray<string> {
   return [
     "__service-preflight",
@@ -101,6 +138,10 @@ export function servicePreflightArgs(input: {
     "--launcher-protocol",
     String(input.launcherProtocol),
     ...(input.supportsStateDir ? ["--state-dir", input.stateDir] : []),
+    ...(input.allowOwnedCleanup ? ["--allow-owned-cleanup"] : []),
+    ...(input.liveDatabasePath === undefined
+      ? []
+      : ["--live-database-path", input.liveDatabasePath]),
   ];
 }
 
@@ -235,14 +276,14 @@ export async function runServiceArtifactProbe(
   });
 }
 
-export function launcherGuardPath(result: ProbeOutput): string | undefined {
+export function readLauncherGuard(result: ProbeOutput) {
   if (result.code !== 0) return undefined;
   const record = readProbeObject(result);
   return record !== undefined &&
     Object.keys(record).length === 2 &&
-    record.secretStoreGuard === 1 &&
+    (record.secretStoreGuard === 1 || record.secretStoreGuard === 2) &&
     typeof record.executablePath === "string"
-    ? record.executablePath
+    ? { path: record.executablePath, version: record.secretStoreGuard }
     : undefined;
 }
 

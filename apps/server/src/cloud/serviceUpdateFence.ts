@@ -10,6 +10,8 @@ import { readSmallServiceFile, syncDirectory } from "./serviceFiles.ts";
 
 export const serviceUpdateFencePath = (directory: string) =>
   NodePath.join(directory, ".service-update-pending");
+export const describeServiceUpdateFenceRemoval = (path: string) =>
+  `The update fence path is ${path}. Removing it by hand releases the database for use and accepts that the unfinished update cannot safely roll back.`;
 export const SERVICE_PREFLIGHT_UPDATE_ID_ENV = "T3CODE_SERVICE_PREFLIGHT_UPDATE_ID";
 
 export interface ServiceUpdateFence {
@@ -24,7 +26,7 @@ export class ServiceUpdateFenceReadError extends Error {
 
   constructor(path: string, cause: unknown) {
     super(
-      `Could not read the service update fence at ${path} (update-fence-unreadable). Check its permissions and contents.`,
+      `Could not read the service update fence at ${path}. Check its permissions and contents.`,
       { cause },
     );
     this.path = path;
@@ -112,11 +114,11 @@ export function resolveDatabasePath(logicalPath: string): string {
   let current = logicalPath;
   for (let hops = 0; hops < 40; hops++) {
     try {
-      return NodeFS.realpathSync(current);
+      return NodeFS.realpathSync.native(current);
     } catch (cause) {
       if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
     }
-    const parent = NodeFS.realpathSync(NodePath.dirname(current));
+    const parent = NodeFS.realpathSync.native(NodePath.dirname(current));
     try {
       const link = NodeFS.readlinkSync(current);
       current = NodePath.isAbsolute(link) ? link : `${parent}${NodePath.sep}${link}`;
@@ -128,20 +130,32 @@ export function resolveDatabasePath(logicalPath: string): string {
   throw new Error("Could not resolve the database target.");
 }
 
-export function serviceDatabaseDirectories(stateDir: string): ReadonlyArray<string> {
+export function expectedServiceUpdateFencePath(stateDir: string, databasePath: string): string {
   try {
-    const canonical = NodeFS.realpathSync(stateDir);
+    return serviceUpdateFencePath(NodePath.dirname(resolveDatabasePath(databasePath)));
+  } catch {
+    return serviceUpdateFencePath(stateDir);
+  }
+}
+
+export function resolveServiceDatabaseDirectories(stateDir: string) {
+  try {
+    const canonical = NodeFS.realpathSync.native(stateDir);
     const paths = ["statev2.sqlite", "state.sqlite"].map((file) =>
       NodePath.dirname(resolveDatabasePath(NodePath.join(canonical, file))),
     );
-    return [...new Set([canonical, ...paths])].sort();
+    return { canonical, directories: [...new Set([canonical, ...paths])].sort() };
   } catch (cause) {
     if (
       (cause as NodeJS.ErrnoException).code === "ENOENT" &&
       NodeFS.lstatSync(stateDir, { throwIfNoEntry: false }) === undefined
     ) {
-      return [];
+      return { canonical: undefined, directories: [] };
     }
     throw cause;
   }
+}
+
+export function serviceDatabaseDirectories(stateDir: string): ReadonlyArray<string> {
+  return resolveServiceDatabaseDirectories(stateDir).directories;
 }

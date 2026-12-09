@@ -396,10 +396,18 @@ before retrying a restore or starting Desktop.
   clone's new scheduled-task webhook URLs. Review restored schedules and queued
   tasks before putting a clone into service.
 
+This build restores V1 archives into legacy homes. A sealed home produces a
+portable V2 archive, including when its secret store is empty. Verify V2 with
+a compatible T3 Code build on macOS or Linux using the archive and its
+passphrase. Keep a verified V1 archive for any rollback that needs an older
+reader. Use a build that supports portable restore before replacing a sealed
+home or restoring a V2 archive.
+
 The archive holds a committed SQLite snapshot, settings, identity files,
 `service.env`, T3-managed secrets, Library data, and attachments unless you
-pass `--no-attachments`. The database and files are read separately, so avoid
-changing settings, secrets, or uploads during a backup. Keep project directories,
+pass `--no-attachments`. The host's sealing key, coordination files, transition
+journals, parked images and secret-request file deliveries stay on the source
+host. The database and files are read separately. Keep project directories,
 worktrees and Git history separately and restore the expected workspace paths
 before running tasks. Provider sign-ins in provider homes and keychains stay
 where they are. A clone under the same OS account can still use
@@ -411,16 +419,19 @@ service environment overrides before starting the clone.
 Archives have a 64 GiB total limit on decompressed file contents. Individual
 database, Library and attachment files can be up to 32 GiB each. Configuration,
 themes and secrets can be up to 16 MiB per file, and identity files up to 4 KiB
-each. The manifest has a separate 32 MiB limit. Allow disk space for temporary
-compressed and extracted data and any previous state kept during restore.
+each. The manifest has a separate 32 MiB limit. Allow disk space for the private
+encrypted copy and extracted non-store files during verification on macOS and
+Linux. That scratch can contain credentials from settings, the database, or
+`service.env`. Legacy restore also needs space for temporary compressed data
+and any previous state kept as rollback.
 
 ### Schedule environment backups
 
 Set `source_t3_home` to the source home, `environment_backups` to an existing
 private output directory, and `environment_passphrase` to a private passphrase
-file. Run this as a nightly script. `t3 backup create` takes a file path and
-refuses to overwrite it. Give each run a new path, including retries or jobs
-that start in the same second.
+file. Run this as a nightly script while the server is running. SQLite and the
+sealed secret store can continue to accept writes during the backup. Give each
+run a new archive path, including retries or jobs that start in the same second.
 
 ```sh
 backup_stamp=$(date -u +%Y%m%dT%H%M%SZ) || exit 1
@@ -446,10 +457,21 @@ For argument or flag errors, use `t3 backup create --help`,
 | `Enter a non-empty passphrase.`                                                                                                        | The terminal prompt received an empty answer. Rerun and enter the passphrase.                                                                                                                                                                         |
 | `The passphrases did not match.`                                                                                                       | The two creation prompts received different answers. Rerun and enter the same passphrase twice.                                                                                                                                                       |
 | `An archive already exists at that path. Choose a new destination.`                                                                    | The existing archive was kept. Choose an unused filename.                                                                                                                                                                                             |
-| `Could not authenticate the backup. Check the passphrase and archive.`                                                                 | Check the passphrase and retry. If it is correct, retrieve another trusted copy of the archive.                                                                                                                                                       |
+| `Could not authenticate the backup.`                                                                                                   | Check the passphrase and rerun `t3 backup verify`. If it is correct, use another trusted copy.                                                                                                                                                        |
 | `Backup authentication was interrupted.`                                                                                               | Verification or restore was interrupted while authenticating the archive. Retry once the interruption is resolved.                                                                                                                                    |
-| `The backup archive header is invalid or uses an unsupported version.`                                                                 | Check that the file is an intact T3 backup. Use a compatible T3 build or retrieve another trusted copy.                                                                                                                                               |
-| `Could not read the backup archive.`                                                                                                   | Check the input path, read permissions, and storage availability.                                                                                                                                                                                     |
+| `The backup archive header is invalid.`                                                                                                | Run `t3 backup verify` on an intact copy.                                                                                                                                                                                                             |
+| `This build cannot read the backup archive version here.`                                                                              | Run `t3 backup verify` with a compatible T3 Code build.                                                                                                                                                                                               |
+| `This build restores V1 archives only.`                                                                                                | Verify the portable archive or restore it using a compatible build.                                                                                                                                                                                   |
+| `Could not read the backup archive.`                                                                                                   | Check the input path, read permissions and storage availability, then rerun `t3 backup verify`.                                                                                                                                                       |
+| `A sealed backup record failed authentication.`                                                                                        | Run `t3 backup verify` on another trusted copy.                                                                                                                                                                                                       |
+| `Secret-store cleanup is pending.`                                                                                                     | Stop the server and run `t3 secrets-store recover --base-dir <dir>`, then retry create.                                                                                                                                                               |
+| `The secret-store layout is changing or could not be proved stable.`                                                                   | Run `t3 secrets-store status --base-dir <dir>` and retry create once the layout is stable.                                                                                                                                                            |
+| `The secret-store writer is busy.`                                                                                                     | Wait for the writer to finish and rerun `t3 backup create`.                                                                                                                                                                                           |
+| `The sealed secret store exceeds the backup's open-file budget.`                                                                       | Finish other backups, check the process's descriptor limit, and retry create.                                                                                                                                                                         |
+| `This build cannot back up sealed stores with more than 4096 records.`                                                                 | Backing up this store requires a build that supports a larger sealed inventory.                                                                                                                                                                       |
+| `A secret record exceeds the 16 MiB backup limit.`                                                                                     | Inspect the sealed store with `t3 secrets-store status --base-dir <dir>` before retrying.                                                                                                                                                             |
+| `A backup secret record exceeds the 16 MiB limit.`                                                                                     | Check the source before retrying create or verify another trusted archive.                                                                                                                                                                            |
+| `A sealed secret record could not be read or authenticated.`                                                                           | Run `t3 secrets-store status --base-dir <dir>` before retrying.                                                                                                                                                                                       |
 | `Could not write the backup archive. Check permissions and available disk space.`                                                      | Check free space and write permissions in `TMPDIR` and, for create, in the archive directory. Creating an archive also requires a destination that supports hard links.                                                                               |
 | `Could not read the T3 home for backup. Check that the required files exist and that archived paths are regular files or directories.` | Confirm the source home, its `userdata/statev2.sqlite` and `userdata/environment-id`, and the types and permissions of the archived paths.                                                                                                            |
 | `Could not read or prepare the environment identity.`                                                                                  | Check that `userdata/environment-id` is readable, nonempty, and at most 4 KiB. When cloning, check the source `service.env` for credential entries that cannot be parsed and removed safely. Correct the source and create a new archive if possible. |
@@ -515,3 +537,26 @@ the environment drill. Relay archives cover the current database and signing key
 The [first Vault key procedure](#provision-the-first-vault-key) covers escrow backup, verification,
 and keyring restore. The escrow tool was exercised on macOS with real age identities.
 Linux x86_64 filesystem qualification is pending.
+
+## Convert or roll back the local secret store
+
+Use a compatible T3 Code build with the server and its background launcher or Desktop app stopped. Keep them stopped until the command reports a settled layout. Pass the same explicit T3 home to every command.
+
+```sh
+t3 secrets-store status --base-dir /path/to/t3-home
+t3 secrets-store upgrade --base-dir /path/to/t3-home --backup /path/to/legacy.t3backup
+```
+
+Create the archive first with `t3 backup create <archive> --base-dir <dir>`.
+Upgrade requires a verified V1 archive from this home. Downgrade requires a
+verified V2 archive from this home. Both commands prompt for the archive
+passphrase. Pass `--passphrase-file <path>` to read it from a file instead.
+Conversion requires a writable local filesystem that supports atomic exchange.
+
+Complete any pending service update before converting. A boot-service home needs an installed launcher that supports the sealed store. The upgrade verifies the selected runtime and the pinned rollback version. Supply `--previous-build <version>` if you pinned a different installed rollback build. If the upgrade reports an active legacy secret-file delivery, let that delivery expire before retrying.
+
+Do not power off while conversion runs. If interrupted, run `t3 secrets-store recover --base-dir <dir>` with the server stopped. `t3 secrets-store recover --base-dir /path/to/t3-home` discards an unpublished candidate or completes a verified commit. Keep a home stopped if recovery reports a key, identity or manifest mismatch. Restore a verified matching disk and key pair before attempting recovery again.
+
+Downgrade exports the **current** records to the legacy plaintext layout, including changes and deletions made since conversion. For a boot service, use `t3 secrets-store downgrade --base-dir /path/to/t3-home --backup /path/to/sealed.t3backup --previous-build <version>`. On macOS Desktop, use `--desktop-rollback "/absolute/path/to/prior/T3 Code.app"` in place of `--previous-build`. Start the pinned prior runtime only after downgrade and cleanup finish. The prior build cannot retry relocated secret-file deliveries. Already issued paths remain subject to their existing leases.
+
+The sealed store keeps its key under the T3 home's `private-keys` directory. A copy of `userdata` alone cannot open the sealed records. This build can create and verify archives from both layouts. Restore accepts V1 archives.

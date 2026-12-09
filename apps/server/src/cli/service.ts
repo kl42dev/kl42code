@@ -13,14 +13,38 @@ import { FetchHttpClient } from "effect/http";
 import packageJson from "../../package.json" with { type: "json" };
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as BootService from "../cloud/bootService.ts";
-import { upsertServiceEnv } from "../cloud/serviceEnv.ts";
+import { localServiceDefaults, upsertServiceEnv } from "../cloud/serviceEnv.ts";
+import { probeUntouchedSecretStore } from "../auth/secretStoreQuickProbe.ts";
+import {
+  SERVICE_PENDING_LAYOUT_MESSAGE,
+  serviceLayoutMessage,
+} from "../cloud/serviceLayoutAdmission.ts";
 import * as ServiceProtection from "../cloud/serviceProtection.ts";
 import { compareExactServiceVersions, SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
+import { ServiceUpdateFenceReadError } from "../cloud/serviceUpdateFence.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { Launcher } from "../serviceLauncher.ts";
 import { projectLocationFlags, resolveCliAuthConfig, resolveCliLocationConfig } from "./config.ts";
-import { resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
+import { hostShellWord, resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
+
+const reportServiceAdmission = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+  operation.pipe(
+    Effect.catchIf(SecretStoreAdmission.isSecretStoreAdmissionError, (error) =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        return yield* new BootService.BootServiceAdmissionError({
+          reason:
+            error.cause instanceof ServiceUpdateFenceReadError
+              ? error.cause.message
+              : serviceLayoutMessage(
+                  error.reason,
+                  hostShellWord(platform, error.launcherBaseDir ?? error.baseDir),
+                ),
+        });
+      }),
+    ),
+  );
 
 export const layer = (config: ServerConfig.ServerConfig["Service"]) =>
   BootService.layer({
@@ -112,7 +136,7 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
   readonly allowDowngrade?: boolean;
   readonly start?: boolean;
 }) {
-  const { baseDir } = yield* ServerConfig.ServerConfig;
+  const { baseDir, stateDir } = yield* ServerConfig.ServerConfig;
   const service = yield* BootService.BootService;
   const status = yield* service.status;
   // Before the downgrade check, which reads this home's state, not the service's.
@@ -125,13 +149,13 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
   if (status.installed && status.current) {
     return { changed: false, status } satisfies ServiceReconcileResult;
   }
-  if (status.supported && !status.installed) {
+  if (
+    status.supported &&
+    !status.installed &&
+    probeUntouchedSecretStore(stateDir, baseDir) !== undefined
+  ) {
     // A new service listens on this machine only, until `t3 up` opens the local network.
-    yield* updateServiceEnv(baseDir, (entries) =>
-      entries.T3CODE_LAN === undefined && entries.T3CODE_HOST === undefined
-        ? { T3CODE_LAN: "false" }
-        : undefined,
-    );
+    yield* updateServiceEnv(baseDir, localServiceDefaults);
   }
   if (
     status.installedVersion !== undefined &&
@@ -230,9 +254,28 @@ function formatServiceStatus(
 function formatServiceMaintenance(
   status: BootService.BootServiceStatus,
   commands: { readonly restart: string; readonly launcher: string; readonly abandon?: string },
+  baseDirArgument: string,
 ): ReadonlyArray<string> {
   if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
     return [];
+  if (
+    status.maintenanceMessage !== undefined ||
+    status.maintenanceReason === "secret-store-maintenance"
+  ) {
+    return [
+      `  ${status.maintenanceMessage ?? SERVICE_PENDING_LAYOUT_MESSAGE}`,
+      `  Logs: ${status.logPath}`,
+    ];
+  }
+  if (
+    status.maintenanceReason === "restore_journal" ||
+    status.maintenanceReason === "update-fence-unreadable"
+  ) {
+    return [
+      `  ${serviceLayoutMessage(status.maintenanceReason, baseDirArgument, status.maintenancePath)}`,
+      `  Logs: ${status.logPath}`,
+    ];
+  }
   const managed =
     status.maintenanceManaged ?? (status.installed && status.otherBaseDir === undefined);
   const next = managed ? commands.restart : commands.launcher;
@@ -262,10 +305,7 @@ function formatServiceMaintenance(
         return "Stop the other T3 Code server for this database.";
       case "selection-unreadable":
         return "Restore a valid runtime/service-state.json from the service installation or a backup.";
-      case "update-fence-unreadable":
-        return `Stop the launcher and check the permissions and contents of ${status.maintenancePath ?? ".service-update-pending beside the database"}.`;
       case "child-exit-79":
-      case "restore_journal":
       case "layout_recovery":
         return "Read the log and finish the maintenance it names.";
       case "snapshot-unproved":
@@ -305,16 +345,21 @@ export const serviceMaintenanceLines = Effect.fn("cli.service.maintenance_lines"
 ) {
   if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
     return [];
-  const launcherBase = Option.some(status.pendingUpdateBaseDir ?? baseDir);
-  return formatServiceMaintenance(status, {
-    restart: yield* resolveHostCliHint("service restart", launcherBase),
-    launcher: yield* resolveHostCliHint("__service-launcher", launcherBase),
-    ...(status.pendingUpdateBaseDir === undefined
-      ? {}
-      : {
-          abandon: yield* resolveHostCliHint("service abandon-update", launcherBase),
-        }),
-  });
+  const home = status.pendingUpdateBaseDir ?? baseDir;
+  const launcherBase = Option.some(home);
+  return formatServiceMaintenance(
+    status,
+    {
+      restart: yield* resolveHostCliHint("service restart", launcherBase),
+      launcher: yield* resolveHostCliHint("__service-launcher", launcherBase),
+      ...(status.pendingUpdateBaseDir === undefined
+        ? {}
+        : {
+            abandon: yield* resolveHostCliHint("service abandon-update", launcherBase),
+          }),
+    },
+    hostShellWord(yield* HostProcess.Platform, home),
+  );
 });
 
 const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(
@@ -326,7 +371,7 @@ const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(
   const config =
     options?.locationOnly === true
       ? yield* resolveCliLocationConfig(flags, logLevel)
-      : yield* resolveCliAuthConfig(flags, logLevel);
+      : yield* reportServiceAdmission(resolveCliAuthConfig(flags, logLevel));
   return yield* run.pipe(Effect.provide(Layer.merge(layer(config), ServerConfig.layer(config))));
 });
 
@@ -346,7 +391,9 @@ const serviceInstallCommand = Command.make("install", serviceReconcileFlags).pip
     runServiceCommand(
       flags,
       Effect.gen(function* () {
-        const result = yield* reconcileService({ allowDowngrade: flags.allowDowngrade });
+        const result = yield* reportServiceAdmission(
+          reconcileService({ allowDowngrade: flags.allowDowngrade }),
+        );
         if (!result.changed) {
           yield* Console.log(
             `T3 Code service is already installed with t3@${packageJson.version} (${yield* resolveEntryPath}).`,
@@ -359,6 +406,7 @@ const serviceInstallCommand = Command.make("install", serviceReconcileFlags).pip
           yield* Console.log(`Run \`${upCommand}\` to choose how your other devices reach it.`);
         }
       }),
+      { locationOnly: true },
     ),
   ),
 );
@@ -373,7 +421,9 @@ const serviceUpdateCommand = Command.make("update", serviceReconcileFlags).pipe(
         yield* Console.log(
           "`t3 service update` is deprecated: run `t3 update` to move to a newer release, or `t3 service install` to repair the service. Repairing now.",
         );
-        const result = yield* reconcileService({ allowDowngrade: flags.allowDowngrade });
+        const result = yield* reportServiceAdmission(
+          reconcileService({ allowDowngrade: flags.allowDowngrade }),
+        );
         if (!result.changed) {
           yield* Console.log(
             `T3 Code service is already using t3@${packageJson.version} (${yield* resolveEntryPath}).`,
@@ -382,6 +432,7 @@ const serviceUpdateCommand = Command.make("update", serviceReconcileFlags).pipe(
         }
         yield* Console.log(formatServiceChange(result));
       }),
+      { locationOnly: true },
     ),
   ),
 );

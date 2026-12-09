@@ -11,6 +11,10 @@ const KEPT_ENV = new Set([
   "T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH",
   // Opt-in: points the HtmlRender tests at a headless browser, which they skip without.
   "T3CODE_TEST_HEADLESS_SHELL",
+  // Vault qualification switches and the optional historical runtime report.
+  "T3CODE_QUALIFY_CONVERSION_STORAGE",
+  "T3CODE_QUALIFY_HISTORICAL_RUNTIMES",
+  "T3CODE_HISTORICAL_RUNTIME_RESULTS",
 ]);
 
 if (process.env.T3CODE_TEST_KEEP_PROVIDER_ENV !== "1") {

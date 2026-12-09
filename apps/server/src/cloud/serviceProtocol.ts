@@ -151,6 +151,10 @@ export type ServiceLauncherChildMessage =
   | {
       readonly type: "prepared";
       readonly updateId: string;
+    }
+  | {
+      readonly type: "secret-store-maintenance";
+      readonly reason: string;
     };
 
 export type ServiceLauncherParentMessage =
@@ -372,6 +376,13 @@ export function decodeServiceLauncherChildMessage(
   value: unknown,
 ): ServiceLauncherChildMessage | undefined {
   if (!isRecord(value)) return undefined;
+  if (
+    value.type === "secret-store-maintenance" &&
+    typeof value.reason === "string" &&
+    /^[a-z0-9_-]{1,64}$/.test(value.reason)
+  ) {
+    return { type: value.type, reason: value.reason };
+  }
   if (
     value.type === "request-update" &&
     typeof value.targetVersion === "string" &&

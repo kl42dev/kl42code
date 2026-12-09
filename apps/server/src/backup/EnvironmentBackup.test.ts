@@ -1,22 +1,32 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Native SQLite holds a writer open across the backup.
-import type * as NodeFSP from "node:fs/promises";
+// @effect-diagnostics nodeBuiltinImport:off -- Native SQLite and the pinned CLI exercise real archive boundaries.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeUtil from "node:util";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, expect, it, vi } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
+import { Command } from "effect/cli";
+import * as Console from "effect/Console";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Tracer from "effect/Tracer";
+import { vi } from "vite-plus/test";
 
 import {
   acquireLayoutLock,
@@ -24,9 +34,28 @@ import {
   SecretStoreLockError,
   secretStoreLockPath,
 } from "../auth/SecretStoreLock.ts";
-import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
-import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
+import {
+  buildHistoricalSecretStoreRuntime,
+  HISTORICAL_SANDBOX,
+  historicalRuntimeEnvironment,
+  readHistoricalDenials,
+  secretStoreRepository,
+} from "../auth/secretStoreHistoricalRuntime.testkit.ts";
+import {
+  classifySecretStoreLayout,
+  SECRET_STORE_FENCE,
+  SECRET_STORE_TRANSITION_DIR,
+} from "../auth/secretStoreLayout.ts";
+import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
+import {
+  acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
+  seedLayoutKey,
+  type IsolatedHomeFixture,
+} from "../auth/secretStoreIsolation.testkit.ts";
+import { StoreDirectory, StoreFile } from "../auth/secretStoreFiles.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { backupCommand } from "../cli/backup.ts";
 import { hostShellWord } from "../cli/invocation.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { getOrCreateEnvironmentKeyPairFromSecretStore } from "../cloud/environmentKeys.ts";
@@ -48,6 +77,8 @@ import {
   persistServerRuntimeState,
 } from "../serverRuntimeState.ts";
 import * as EnvironmentBackup from "./EnvironmentBackup.ts";
+import * as BackupCrypto from "./backupCrypto.ts";
+import * as BackupDatabase from "./backupDatabase.ts";
 import { writeBackupArchive } from "./backupCrypto.ts";
 import { BACKUP_DATABASE, BACKUP_IDENTITY, isBackupMemberName } from "./backupLayout.ts";
 import { packBackupTar } from "./backupTar.ts";
@@ -82,7 +113,7 @@ const writeFixture = Effect.fn("EnvironmentBackupTest.writeFixture")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const target = path.join(baseDir, relativePath);
-  yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+  yield* fs.makeDirectory(path.dirname(target), { recursive: true, mode: 0o700 });
   yield* fs.writeFileString(target, contents);
 });
 
@@ -145,7 +176,804 @@ const fixtureLayer = EnvironmentBackup.layer.pipe(
   ),
 );
 
+const seedSealedStore = Effect.fn("EnvironmentBackupTest.seedSealedStore")(function* (
+  fixture: IsolatedHomeFixture,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  seedLayoutKey(fixture.baseDir);
+  yield* fs.writeFileString(path.join(fixture.stateDir, "secrets"), SECRET_STORE_FENCE, {
+    mode: 0o600,
+  });
+  yield* fs.makeDirectory(path.join(fixture.stateDir, "secrets-v2"), { mode: 0o700 });
+  yield* fs.writeFileString(
+    path.join(fixture.stateDir, "secret-store-layout.json"),
+    '{"version":1,"phase":"v2","keyId":"01234567-89ab-4cde-8123-456789abcdef"}\n',
+    { mode: 0o600 },
+  );
+  const config = yield* makeIsolatedServerConfig(fixture);
+  return yield* ServerSecretStore.make.pipe(
+    Effect.provide(fixture.hostLayer),
+    Effect.provideService(ServerConfig.ServerConfig, config),
+  );
+});
+
+const useFixtureScratch = (fs: FileSystem.FileSystem, directory: string) =>
+  FileSystem.FileSystem.of({
+    ...fs,
+    makeTempDirectoryScoped: (options) => fs.makeTempDirectoryScoped({ directory, ...options }),
+  });
+
+const fixtureBackupService = Effect.fn("EnvironmentBackupTest.fixtureBackupService")(function* (
+  fixture: IsolatedHomeFixture,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* EnvironmentBackup.EnvironmentBackup.pipe(
+    Effect.provide(Layer.fresh(EnvironmentBackup.layer)),
+    Effect.provideService(FileSystem.FileSystem, useFixtureScratch(fs, fixture.tmpDir)),
+    Effect.provide(fixture.hostLayer),
+  );
+});
+
+const setupArchiveHome = Effect.fn("EnvironmentBackupTest.setupArchiveHome")(function* () {
+  const fixture = yield* acquireIsolatedHomeFixture("t3-backup-portable-", {
+    createStateDir: true,
+  });
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const dbPath = path.join(fixture.baseDir, BACKUP_DATABASE);
+  const db = yield* openDb(dbPath);
+  db.exec(
+    "PRAGMA journal_mode = WAL; CREATE TABLE fixture (id INTEGER); INSERT INTO fixture VALUES (1)",
+  );
+  yield* fs.writeFileString(path.join(fixture.baseDir, BACKUP_IDENTITY), fixtureIdentity + "\n", {
+    mode: 0o600,
+  });
+  yield* fs.writeFileString(path.join(fixture.stateDir, "settings.json"), "{}", { mode: 0o600 });
+  const backup = yield* fixtureBackupService(fixture);
+  const random = yield* SecureRandom.SecureRandom;
+  const archive = {
+    archivePath: path.join(fixture.fixtureRoot, "backup.t3backup"),
+    passphrase: Redacted.make(yield* random.uuidV4()),
+    baseDir: fixture.baseDir,
+    includeAttachments: false,
+  };
+  return { fixture, backup, archive, db };
+});
+
+const nightlyBackup = Effect.fn("EnvironmentBackupTest.nightlyBackup")(function* (
+  fixture: IsolatedHomeFixture,
+  archive: { readonly archivePath: string; readonly passphrase: Redacted.Redacted },
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const passphrase = path.join(fixture.fixtureRoot, "passphrase");
+  yield* fs.writeFileString(passphrase, Redacted.value(archive.passphrase), { mode: 0o600 });
+  const fields = [archive.archivePath, "--passphrase-file", passphrase];
+  const run = Command.runWith(backupCommand, { version: "fixture" });
+  const messages: string[] = [];
+  yield* Effect.gen(function* () {
+    yield* run(["create", ...fields, "--base-dir", fixture.baseDir]);
+    yield* run(["verify", ...fields]);
+  }).pipe(
+    Effect.provide(fixture.hostLayer),
+    Effect.provideService(FileSystem.FileSystem, useFixtureScratch(fs, fixture.tmpDir)),
+    Effect.provideService(Console.Console, {
+      ...globalThis.console,
+      log: (message) => messages.push(String(message)),
+    }),
+  );
+  return { messages, passphrase };
+});
+
+it.live.skipIf(process.env.T3CODE_QUALIFY_HISTORICAL_RUNTIMES !== "1")(
+  "the pinned base CLI reads a nightly V1 archive and refuses empty V2 at the outer header",
+  () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const reader = yield* acquireIsolatedHomeFixture("t3-backup-old-reader-");
+      const pin = "721ccbd2e0";
+      const runtime = yield* Effect.promise(() => buildHistoricalSecretStoreRuntime(reader, pin));
+      const noNativeFfi = path.join(reader.fixtureRoot, "no-native-ffi.mjs");
+      yield* fs.writeFileString(
+        noNativeFfi,
+        `import { registerHooks } from "node:module";
+const deny = () => { throw new Error("Historical backup reader may not call native FFI."); };
+export const open = deny, load = deny, close = deny, DataType = {}, PointerType = {};
+export const createPointer = deny, freePointer = deny, isNullPointer = deny;
+export const funcConstructor = (type) => type;
+export const restorePointer = deny, unwrapPointer = deny, wrapPointer = deny;
+registerHooks({
+  resolve(specifier, context, next) {
+    return specifier === "ffi-rs"
+      ? { url: import.meta.url, shortCircuit: true }
+      : next(specifier, context);
+  },
+});
+`,
+        { mode: 0o600 },
+      );
+      const execute = NodeUtil.promisify(NodeChildProcess.execFile);
+      for (const version of [1, 2] as const) {
+        const { fixture, archive } = yield* setupArchiveHome();
+        if (version === 2) {
+          yield* seedSealedStore(fixture);
+        } else {
+          const directory = path.join(fixture.stateDir, "secrets");
+          yield* fs.makeDirectory(directory, { mode: 0o700 });
+          yield* fs.writeFile(path.join(directory, "fixture.bin"), secretBytes, { mode: 0o600 });
+        }
+        const { passphrase } = yield* nightlyBackup(fixture, archive);
+        const archiveCopy = path.join(reader.fixtureRoot, `nightly-v${version}.t3backup`);
+        const passphraseCopy = path.join(reader.fixtureRoot, `passphrase-v${version}`);
+        yield* fs.copyFile(archive.archivePath, archiveCopy);
+        yield* fs.copyFile(passphrase, passphraseCopy);
+        const result = yield* Effect.promise(async () => {
+          try {
+            const { stdout } = await execute(
+              process.execPath,
+              [
+                "--permission",
+                `--allow-fs-read=${reader.fixtureRoot}`,
+                `--allow-fs-read=${secretStoreRepository}/node_modules`,
+                `--allow-fs-read=${secretStoreRepository}/apps/server/node_modules`,
+                `--allow-fs-read=${secretStoreRepository}/packages`,
+                `--allow-fs-read=${path.dirname(HISTORICAL_SANDBOX)}`,
+                `--allow-fs-write=${reader.fixtureRoot}`,
+                "--import",
+                HISTORICAL_SANDBOX,
+                "--import",
+                noNativeFfi,
+                runtime.entry,
+                "backup",
+                "verify",
+                archiveCopy,
+                "--passphrase-file",
+                passphraseCopy,
+              ],
+              { cwd: reader.fixtureRoot, env: historicalRuntimeEnvironment(reader) },
+            );
+            return { code: 0, output: stdout };
+          } catch (cause) {
+            const error = cause as NodeChildProcess.ExecFileException & {
+              readonly stderr?: string;
+              readonly stdout?: string;
+            };
+            return { code: error.code, output: `${error.stdout ?? ""}\n${error.stderr ?? ""}` };
+          }
+        });
+        const expected =
+          version === 1
+            ? "Verified backup at"
+            : "The backup archive header is invalid or uses an unsupported version.";
+        assert.include(result.output, expected);
+        assert.equal(result.code, version === 1 ? 0 : 1);
+        assert.deepEqual(readHistoricalDenials(reader), []);
+        assert.isFalse(yield* fs.exists(reader.baseDir));
+        assert.deepEqual(yield* fs.readDirectory(reader.tmpDir), ["pinned-source.tar"]);
+        process.stdout.write(`Pinned ${pin}: V${version} exit ${result.code}, ${expected}\n`);
+      }
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
 it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
+  it.effect.each([1, 2] as const)(
+    "the nightly CLI reports archive V%s for create and verify",
+    (version) =>
+      Effect.gen(function* () {
+        const { fixture, archive } = yield* setupArchiveHome();
+        const config = yield* makeIsolatedServerConfig(fixture);
+        yield* ServerOwnership.holdServerOwnershipLock(config.serverRuntimeStatePath);
+        if (version === 2) yield* seedSealedStore(fixture);
+        const { messages } = yield* nightlyBackup(fixture, archive);
+        expect(messages).toEqual([
+          `Created V${version} backup at ${archive.archivePath}.`,
+          `Verified V${version} backup at ${archive.archivePath}.`,
+        ]);
+      }),
+  );
+
+  it.effect("pins one V2 inventory while committed records are replaced, deleted, and added", () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-backup-pin-", { createStateDir: true });
+      const store = yield* seedSealedStore(fixture);
+      yield* store.set("replace", Buffer.from([1, 2]));
+      yield* store.set("remove", Buffer.from([3]));
+      const releasedRecord = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const source = yield* ServerSecretStore.acquireBackupSecretStore(fixture);
+          if (source.version !== 2) throw new Error("Expected sealed backup admission.");
+          const captured = yield* source.capture(16 * 1024 ** 2);
+          yield* store.set("replace", Buffer.from([4]));
+          yield* store.remove("remove");
+          yield* store.set("added", Buffer.alloc(0));
+          assert.deepEqual(captured.records.map(({ basename }) => basename).toSorted(), [
+            "remove.bin",
+            "replace.bin",
+          ]);
+          for (const record of captured.records) {
+            const clear = yield* Effect.promise(async () => {
+              const chunks: Buffer[] = [];
+              await record.authenticate(async (chunk) => {
+                chunks.push(Buffer.from(chunk));
+              });
+              return Buffer.concat(chunks);
+            });
+            assert.isTrue(
+              clear.equals(Buffer.from(record.basename === "replace.bin" ? [1, 2] : [3])),
+            );
+          }
+          yield* Effect.sync(captured.assertUnchanged);
+          return captured.records[0]!;
+        }),
+      );
+      const refused = yield* Effect.tryPromise({
+        try: () => releasedRecord.authenticate(async () => {}),
+        catch: () => "closed" as const,
+      }).pipe(Effect.result);
+      assert.equal(refused._tag, "Failure");
+      assert.isTrue(Option.isNone(yield* store.get("remove")));
+    }),
+  );
+
+  it.effect("backs up an owned V2 home while SQLite and sealed record writes continue", () =>
+    Effect.gen(function* () {
+      const { fixture, backup, archive, db } = yield* setupArchiveHome();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const saved = yield* Deferred.make<void>();
+      const finishSnapshot = yield* Deferred.make<void>();
+      const firstRead = Promise.withResolvers<void>();
+      const finishRead = Promise.withResolvers<void>();
+      const snapshot = BackupDatabase.snapshotBackupDatabase;
+      const source = StoreFile.prototype.source;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const config = yield* makeIsolatedServerConfig(fixture);
+          yield* ServerOwnership.holdServerOwnershipLock(config.serverRuntimeStatePath);
+          const store = yield* seedSealedStore(fixture);
+          yield* store.set("sample", Buffer.alloc(1024 ** 2 + 11, 41));
+          using _snapshot = vi
+            .spyOn(BackupDatabase, "snapshotBackupDatabase")
+            .mockImplementationOnce((...args) =>
+              snapshot(...args).pipe(
+                Effect.tap(() => Deferred.succeed(saved, undefined)),
+                Effect.tap(() => Deferred.await(finishSnapshot)),
+              ),
+            );
+          using _stream = vi.spyOn(StoreFile.prototype, "source").mockImplementation(function (
+            this: StoreFile,
+          ) {
+            const opened = source.call(this);
+            if (this.name !== "sample.bin") return opened;
+            return {
+              ...opened,
+              read: async (bytes, position) => {
+                firstRead.resolve();
+                await finishRead.promise;
+                return opened.read(bytes, position);
+              },
+            };
+          });
+          const creating = yield* backup.create(archive).pipe(Effect.forkScoped);
+          const endedEarly = Fiber.join(creating).pipe(
+            Effect.andThen(Effect.die("Backup ended before the fixture reached its barrier.")),
+          );
+          yield* Effect.raceFirst(Deferred.await(saved), endedEarly);
+          db.exec("INSERT INTO fixture VALUES (2)");
+          yield* store.set("during-snapshot", Buffer.alloc(0));
+          assert.throws(
+            () =>
+              acquireLayoutLock(fixture.stateDir, {
+                mode: "exclusive",
+                busyTimeoutMs: 0,
+              }).release(),
+            SecretStoreLockError,
+          );
+          yield* Deferred.succeed(finishSnapshot, undefined);
+          yield* Effect.raceFirst(
+            Effect.promise(() => firstRead.promise),
+            endedEarly,
+          );
+          yield* Effect.gen(function* () {
+            yield* store.set("after-capture", secretBytes);
+            const scratch = yield* fs.readDirectory(fixture.tmpDir, { recursive: true });
+            assert.deepEqual(
+              scratch.filter((name) => name.includes(path.sep)).toSorted(),
+              scratch
+                .filter(
+                  (name) => name.endsWith("/environment-id") || name.endsWith("/snapshot.sqlite"),
+                )
+                .toSorted(),
+            );
+            assert.equal(scratch.length, 3);
+            assert.isFalse(yield* fs.exists(archive.archivePath));
+            assert.throws(
+              () =>
+                acquireLayoutLock(fixture.stateDir, {
+                  mode: "exclusive",
+                  busyTimeoutMs: 0,
+                }).release(),
+              SecretStoreLockError,
+            );
+          }).pipe(Effect.ensuring(Effect.sync(() => finishRead.resolve())));
+          assert.equal(yield* Fiber.join(creating), 2);
+        }).pipe(Effect.ensuring(Effect.sync(() => finishRead.resolve()))),
+      );
+      yield* fs.rename(
+        path.join(fixture.baseDir, "private-keys"),
+        path.join(fixture.fixtureRoot, "offline-key"),
+      );
+      const readerFixture = yield* acquireIsolatedHomeFixture("t3-backup-reader-");
+      const reader = yield* fixtureBackupService(readerFixture);
+      const inspect = BackupDatabase.inspectBackupDatabase;
+      using _verifySnapshot = vi
+        .spyOn(BackupDatabase, "inspectBackupDatabase")
+        .mockImplementationOnce((dbPath) =>
+          inspect(dbPath).pipe(
+            Effect.tap(() =>
+              Effect.scoped(
+                Effect.gen(function* () {
+                  const verified = yield* openDb(dbPath, true);
+                  assert.equal(
+                    verified.prepare("SELECT count(*) AS count FROM fixture").get()?.count,
+                    1,
+                  );
+                }),
+              ),
+            ),
+          ),
+        );
+      const manifest = yield* reader.verify(archive);
+      assert.equal(manifest.formatVersion, 2);
+      assert.deepEqual(
+        manifest.sha256.map(({ name }) => name),
+        [
+          BACKUP_DATABASE,
+          BACKUP_IDENTITY,
+          "userdata/settings.json",
+          "userdata/secrets-v2/during-snapshot.bin",
+          "userdata/secrets-v2/sample.bin",
+        ],
+      );
+      assert.isFalse(yield* fs.exists(readerFixture.baseDir));
+      assert.deepEqual(yield* fs.readDirectory(readerFixture.tmpDir), []);
+      assert.deepEqual(yield* fs.readDirectory(fixture.tmpDir), []);
+      const refused = yield* reader
+        .restore({
+          ...archive,
+          baseDir: readerFixture.baseDir,
+          replace: true,
+          newIdentity: false,
+        })
+        .pipe(Effect.provide(readerFixture.hostLayer), Effect.flip);
+      assert.propertyVal(refused, "reason", "restore_version");
+      assert.isFalse(yield* fs.exists(readerFixture.baseDir));
+      const unsupported = yield* reader
+        .verify(archive)
+        .pipe(Effect.provideService(HostProcess.Platform, "win32"), Effect.flip);
+      assert.propertyVal(unsupported, "reason", "version");
+    }),
+  );
+
+  it.effect.each(["upgrade", "downgrade"] as const)(
+    "refuses %s cleanup before snapshot while verify remains archive-only",
+    (command) =>
+      Effect.gen(function* () {
+        const { fixture, backup, archive } = yield* setupArchiveHome();
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const legacy = path.join(fixture.stateDir, "secrets");
+        yield* fs.makeDirectory(legacy, { mode: 0o700 });
+        yield* fs.writeFile(path.join(legacy, "fixture.bin"), secretBytes, { mode: 0o600 });
+        yield* backup.create(archive);
+        yield* Effect.promise(async () => {
+          const lease = acquireLayoutLock(fixture.stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+          });
+          const interrupted = new Error("Fixture stopped at the cleanup marker.");
+          try {
+            if (command === "downgrade") {
+              await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+            }
+            await runSecretStoreTransition({
+              ...fixture,
+              command,
+              lease,
+              fault: (phase) => {
+                if (
+                  phase ===
+                  (command === "upgrade"
+                    ? "v2_cleanup:after-rename"
+                    : "legacy_cleanup:after-rename")
+                ) {
+                  throw interrupted;
+                }
+              },
+            });
+            throw new Error("The cleanup marker boundary was not reached.");
+          } catch (cause) {
+            if (cause !== interrupted) throw cause;
+          } finally {
+            lease.release();
+          }
+        });
+        assert.equal(
+          classifySecretStoreLayout(fixture.stateDir, fixture.baseDir).status,
+          command === "upgrade" ? "v2_cleanup" : "legacy_cleanup",
+        );
+        using snapshot = vi.spyOn(BackupDatabase, "snapshotBackupDatabase");
+        const nextArchive = path.join(fixture.fixtureRoot, "blocked.t3backup");
+        const error = yield* backup
+          .create({ ...archive, archivePath: nextArchive })
+          .pipe(Effect.flip);
+        assert.propertyVal(error, "reason", "cleanup_pending");
+        assert.include(error.message, "t3 secrets-store recover");
+        const logical = yield* acquireIsolatedHomeFixture("t3-backup-cleanup-alias-", {
+          createStateDir: true,
+        });
+        yield* fs.symlink(
+          path.join(fixture.baseDir, BACKUP_DATABASE),
+          path.join(logical.baseDir, BACKUP_DATABASE),
+        );
+        const aliasError = yield* backup
+          .create({ ...archive, baseDir: logical.baseDir, archivePath: nextArchive })
+          .pipe(Effect.flip);
+        assert.propertyVal(aliasError, "reason", "cleanup_pending");
+        assert.include(
+          aliasError.message,
+          `t3 secrets-store recover --base-dir ${hostShellWord(yield* HostProcess.Platform, fixture.baseDir)}`,
+        );
+        expect(snapshot).not.toHaveBeenCalled();
+        assert.isFalse(yield* fs.exists(nextArchive));
+        assert.equal((yield* backup.verify(archive)).formatVersion, 1);
+      }),
+  );
+
+  it.effect.each(["snapshot", "sealed record stream", "encrypted output"] as const)(
+    "stops create at the %s boundary and removes all unpublished state",
+    (cut) =>
+      Effect.gen(function* () {
+        const { fixture, backup, archive } = yield* setupArchiveHome();
+        const fs = yield* FileSystem.FileSystem;
+        if (cut !== "snapshot") {
+          yield* Effect.scoped(
+            seedSealedStore(fixture).pipe(
+              Effect.flatMap((store) => store.set("sample", secretBytes)),
+            ),
+          );
+        }
+        const namesBefore = yield* fs.readDirectory(fixture.fixtureRoot);
+        const reached = Promise.withResolvers<void>();
+        const snapshot = BackupDatabase.snapshotBackupDatabase;
+        const write = BackupCrypto.writeBackupArchive;
+        const source = StoreFile.prototype.source;
+        let archiveSignal: AbortSignal | undefined;
+        using _read = vi.spyOn(StoreFile.prototype, "source").mockImplementation(function (
+          this: StoreFile,
+        ) {
+          const record = source.call(this);
+          if (cut !== "sealed record stream") return record;
+          return {
+            ...record,
+            read: () => {
+              const signal = archiveSignal;
+              if (signal === undefined) throw new Error("Missing archive interruption signal.");
+              return new Promise<number>((_resolve, reject) => {
+                const abort = () => reject(new Error("Fixture record read interrupted."));
+                if (signal.aborted) abort();
+                else signal.addEventListener("abort", abort, { once: true });
+                reached.resolve();
+              });
+            },
+          };
+        });
+        using _snapshot = vi
+          .spyOn(BackupDatabase, "snapshotBackupDatabase")
+          .mockImplementationOnce((...args) =>
+            cut === "snapshot"
+              ? snapshot(...args).pipe(
+                  Effect.andThen(Effect.sync(() => reached.resolve())),
+                  Effect.andThen(Effect.never),
+                )
+              : snapshot(...args),
+          );
+        using _write = vi
+          .spyOn(BackupCrypto, "writeBackupArchive")
+          .mockImplementationOnce(async (target, passphrase, tar, signal) => {
+            archiveSignal = signal;
+            await write(target, passphrase, tar, signal);
+            if (cut === "encrypted output") {
+              await new Promise<void>((resolve) => {
+                if (signal?.aborted) resolve();
+                else signal?.addEventListener("abort", () => resolve(), { once: true });
+                reached.resolve();
+              });
+            }
+          });
+        const creating = yield* backup.create(archive).pipe(Effect.forkScoped);
+        yield* Effect.raceFirst(
+          Effect.promise(() => reached.promise),
+          Fiber.join(creating).pipe(
+            Effect.andThen(Effect.die("Backup published before the stop barrier.")),
+          ),
+        );
+        assert.isFalse(yield* fs.exists(archive.archivePath));
+        assert.isNotEmpty(yield* fs.readDirectory(fixture.tmpDir));
+        if (cut !== "snapshot") {
+          assert.isTrue(
+            (yield* fs.readDirectory(fixture.fixtureRoot)).some((name) =>
+              name.startsWith(".t3-backup-"),
+            ),
+          );
+        }
+        yield* Fiber.interrupt(creating);
+        assert.deepEqual(
+          (yield* fs.readDirectory(fixture.fixtureRoot)).toSorted(),
+          namesBefore.toSorted(),
+        );
+        assert.deepEqual(yield* fs.readDirectory(fixture.tmpDir), []);
+        acquireLayoutLock(fixture.stateDir, { mode: "exclusive", busyTimeoutMs: 0 }).release();
+      }),
+  );
+
+  it.effect(
+    "verifies V1 without decrypted gzip or secret scratch and clears SQLite scratch on Stop",
+    () =>
+      Effect.gen(function* () {
+        const { fixture, backup, archive } = yield* setupArchiveHome();
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const legacy = path.join(fixture.stateDir, "secrets");
+        yield* fs.makeDirectory(legacy, { mode: 0o700 });
+        yield* fs.writeFile(path.join(legacy, "fixture.bin"), secretBytes, { mode: 0o600 });
+        yield* backup.create(archive);
+        const reached = yield* Deferred.make<string>();
+        using _inspect = vi
+          .spyOn(BackupDatabase, "inspectBackupDatabase")
+          .mockImplementationOnce((dbPath) =>
+            Deferred.succeed(reached, dbPath).pipe(Effect.andThen(Effect.never)),
+          );
+        const verifying = yield* backup.verify(archive).pipe(Effect.forkScoped);
+        const database = yield* Effect.raceFirst(
+          Deferred.await(reached),
+          Fiber.join(verifying).pipe(
+            Effect.andThen(Effect.die("Verify ended before inspecting SQLite.")),
+          ),
+        );
+        assert.isTrue(yield* fs.exists(database));
+        const scratch = yield* fs.readDirectory(fixture.tmpDir, { recursive: true });
+        assert.isFalse(scratch.some((name) => /secrets|\.gz$/.test(name)));
+        yield* Fiber.interrupt(verifying);
+        assert.deepEqual(yield* fs.readDirectory(fixture.tmpDir), []);
+        assert.isTrue(yield* fs.exists(archive.archivePath));
+      }),
+  );
+
+  it.effect("redacts a V1 record name from inventory errors and traces", () =>
+    Effect.gen(function* () {
+      const { fixture, archive } = yield* setupArchiveHome();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const basename = "synthetic-record.bin";
+      const directory = path.join(fixture.stateDir, "secrets");
+      const record = path.join(directory, basename);
+      yield* fs.makeDirectory(directory, { mode: 0o700 });
+      yield* fs.writeFile(record, Buffer.alloc(1), { mode: 0o600 });
+      const backup = yield* EnvironmentBackup.EnvironmentBackup.pipe(
+        Effect.provide(Layer.fresh(EnvironmentBackup.layer)),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...useFixtureScratch(fs, fixture.tmpDir),
+          lstat: (target) =>
+            target === record
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "lstat",
+                    pathOrDescriptor: target,
+                  }),
+                )
+              : fs.lstat(target),
+        }),
+        Effect.provide(fixture.hostLayer),
+      );
+      const spans: Tracer.NativeSpan[] = [];
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      const error = yield* backup.create(archive).pipe(Effect.withTracer(tracer), Effect.flip);
+      assert.propertyVal(error, "reason", "source");
+      const span = spans.find(({ name }) => name === "EnvironmentBackup.collectEntries");
+      if (span?.status._tag !== "Ended" || span.status.exit._tag !== "Failure") {
+        return assert.fail("Expected the inventory span to record the failure.");
+      }
+      assert.deepEqual(
+        {
+          errorContainsBasename: NodeUtil.inspect(error, { depth: 12 }).includes(basename),
+          traceContainsBasename: Cause.pretty(span.status.exit.cause).includes(basename),
+        },
+        { errorContainsBasename: false, traceContainsBasename: false },
+      );
+    }),
+  );
+
+  it.effect("a corrupt host record leaves no published archive or record scratch", () =>
+    Effect.gen(function* () {
+      const { fixture, backup, archive } = yield* setupArchiveHome();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const store = yield* seedSealedStore(fixture);
+      yield* store.set("fixture", secretBytes);
+      const file = path.join(fixture.stateDir, "secrets-v2", "fixture.bin");
+      const sealed = yield* fs.readFile(file);
+      sealed[sealed.length - 1]! ^= 1;
+      yield* fs.writeFile(file, sealed);
+      const error = yield* backup.create(archive).pipe(Effect.flip);
+      assert.propertyVal(error, "reason", "record_unreadable");
+      assert.notInclude(error.message, "fixture.bin");
+      assert.deepEqual(yield* fs.readDirectory(fixture.tmpDir), []);
+      assert.deepEqual(yield* fs.readFile(file), sealed);
+      assert.isFalse(yield* fs.exists(archive.archivePath));
+      assert.isFalse(
+        (yield* fs.readDirectory(fixture.fixtureRoot)).some((name) =>
+          name.startsWith(".t3-backup-"),
+        ),
+      );
+    }),
+  );
+
+  it.effect("refuses publication when the source key inode changes during rewrapping", () =>
+    Effect.gen(function* () {
+      const { fixture, backup, archive } = yield* setupArchiveHome();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const store = yield* seedSealedStore(fixture);
+      yield* store.set("sample", secretBytes);
+      const keyPath = path.join(fixture.baseDir, "private-keys", "server-secret-store-key.v1");
+      const parkedKey = path.join(fixture.fixtureRoot, "parked-key");
+      const source = StoreFile.prototype.source;
+      using _replace = vi.spyOn(StoreFile.prototype, "source").mockImplementationOnce(function (
+        this: StoreFile,
+      ) {
+        const record = source.call(this);
+        return {
+          ...record,
+          read: async (bytes, position) => {
+            if (position === 0) {
+              await NodeFSP.rename(keyPath, parkedKey);
+              await NodeFSP.copyFile(parkedKey, keyPath);
+            }
+            return record.read(bytes, position);
+          },
+        };
+      });
+      const error = yield* backup.create(archive).pipe(Effect.flip);
+      assert.propertyVal(error, "reason", "layout_changed");
+      assert.isFalse(yield* fs.exists(archive.archivePath));
+      assert.deepEqual(yield* fs.readDirectory(fixture.tmpDir), []);
+    }),
+  );
+
+  it.effect("a competing archive name wins without keeping partial output", () =>
+    Effect.gen(function* () {
+      const { fixture, backup, archive } = yield* setupArchiveHome();
+      const fs = yield* FileSystem.FileSystem;
+      const write = BackupCrypto.writeBackupArchive;
+      using _publishFirst = vi
+        .spyOn(BackupCrypto, "writeBackupArchive")
+        .mockImplementationOnce(async (...args) => {
+          await write(...args);
+          await NodeFSP.writeFile(archive.archivePath, "competing fixture", {
+            flag: "wx",
+            mode: 0o600,
+          });
+        });
+      const error = yield* backup.create(archive).pipe(Effect.flip);
+      assert.propertyVal(error, "reason", "exists");
+      assert.equal(yield* fs.readFileString(archive.archivePath), "competing fixture");
+      assert.isFalse(
+        (yield* fs.readDirectory(fixture.fixtureRoot)).some((name) =>
+          name.startsWith(".t3-backup-"),
+        ),
+      );
+      assert.deepEqual(yield* fs.readDirectory(fixture.tmpDir), []);
+    }),
+  );
+
+  it.effect(
+    "refuses an oversize or unprovable V2 capture and closes all previously pinned descriptors",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-backup-pin-refuse-", {
+          createStateDir: true,
+        });
+        const store = yield* seedSealedStore(fixture);
+        yield* store.set("first", Buffer.from([1]));
+        yield* store.set("second", Buffer.from([2, 3]));
+        const source = yield* ServerSecretStore.acquireBackupSecretStore(fixture);
+        if (source.version !== 2) throw new Error("Expected sealed backup admission.");
+        const maxClearBytes = 16 * 1024 ** 2;
+        const oversized = yield* Effect.scoped(source.capture(1)).pipe(Effect.flip);
+        assert.propertyVal(oversized, "reason", "record_size");
+
+        const pinned: StoreFile[] = [];
+        const closed = new Set<number>();
+        const file = StoreDirectory.prototype.file;
+        const dispose = StoreFile.prototype[Symbol.dispose];
+        {
+          using _exhaust = vi.spyOn(StoreDirectory.prototype, "file").mockImplementation(function (
+            this: StoreDirectory,
+            name,
+            ...args
+          ) {
+            if ("name" in this.location && this.location.name === "secrets-v2") {
+              if (pinned.length > 0)
+                throw Object.assign(new Error("Fixture exhausted its FDs."), { code: "EMFILE" });
+              const descriptor = file.call(this, name, ...args);
+              pinned.push(descriptor);
+              return descriptor;
+            }
+            return file.call(this, name, ...args);
+          });
+          using _dispose = vi
+            .spyOn(StoreFile.prototype, Symbol.dispose)
+            .mockImplementation(function (this: StoreFile) {
+              if (pinned.includes(this)) closed.add(this.fd);
+              dispose.call(this);
+            });
+          const exhausted = yield* Effect.scoped(source.capture(maxClearBytes)).pipe(Effect.flip);
+          assert.propertyVal(exhausted, "reason", "descriptor_budget");
+          assert.deepEqual(
+            [...closed],
+            pinned.map(({ fd }) => fd),
+          );
+        }
+
+        yield* Effect.scoped(source.capture(maxClearBytes));
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sealed = path.join(fixture.stateDir, "secrets-v2");
+        const recordLimit = 4096;
+        yield* Effect.forEach(
+          Array.from({ length: recordLimit - 2 }, (_, index) => index),
+          (index) =>
+            fs.writeFile(path.join(sealed, `budget-${index}.bin`), Buffer.alloc(57), {
+              mode: 0o600,
+            }),
+          { discard: true },
+        );
+        const otherFixture = yield* acquireIsolatedHomeFixture("t3-backup-pin-compete-", {
+          createStateDir: true,
+        });
+        const otherStore = yield* seedSealedStore(otherFixture);
+        yield* otherStore.set("one", Buffer.alloc(1));
+        const otherSource = yield* ServerSecretStore.acquireBackupSecretStore(otherFixture);
+        if (otherSource.version !== 2) throw new Error("Expected sealed backup admission.");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const full = yield* source.capture(maxClearBytes);
+            assert.lengthOf(full.records, recordLimit);
+            const contended = yield* otherSource.capture(maxClearBytes).pipe(Effect.flip);
+            assert.propertyVal(contended, "reason", "descriptor_budget");
+          }),
+        );
+        yield* Effect.scoped(otherSource.capture(maxClearBytes));
+        yield* store.set("one-over", Buffer.alloc(1));
+        const capped = yield* Effect.scoped(source.capture(maxClearBytes)).pipe(Effect.flip);
+        assert.propertyVal(capped, "reason", "record_count");
+        assert.include(capped.message, String(recordLimit));
+        assert.notInclude(capped.message, "retry");
+        yield* store.set("first", Buffer.from([4]));
+      }),
+  );
+
   it.effect(
     "restores committed WAL data, secrets, a Library revision, attachments, and search",
     () =>
@@ -414,7 +1242,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           newIdentity: false,
         }),
       );
-      assert.propertyVal(error, "reason", "format");
+      assert.propertyVal(error, "reason", "restore_version");
       assert.deepEqual(yield* snapshotHome(fixture.target), before);
     }),
   );
@@ -1122,7 +1950,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           })
           .pipe(Effect.flip);
         assert.equal(migrateErr._tag, "SecretStoreAdmissionError");
-        assert.propertyVal(migrateErr, "reason", "layout_recovery");
+        assert.propertyVal(migrateErr, "reason", "unexpected_artifact");
         yield* fs.remove(migratePath);
       }),
   );
@@ -1164,23 +1992,30 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           "keep-me",
         );
 
-        // 2. Settled V2 target refuses --replace with unsupported_layout before replacing target.
+        // 2. Settled V2 target refuses --replace before staging legacy plaintext.
         const v2Target = yield* acquireIsolatedHomeFixture("t3-backup-restore-v2-", {
           createStateDir: true,
         });
+        seedLayoutKey(v2Target.baseDir);
         yield* writeFixture(v2Target.baseDir, "userdata/settings.json", "v2-keep");
-        yield* writeFixture(v2Target.baseDir, "userdata/secrets", "v2-db");
-        yield* fs.makeDirectory(path.join(v2Target.stateDir, "secrets-v2"), { recursive: true });
-        yield* writeFixture(
-          v2Target.baseDir,
-          "userdata/secret-store-layout.json",
-          JSON.stringify({ version: 1, phase: "v2" }),
+        yield* fs.writeFileString(path.join(v2Target.stateDir, "secrets"), SECRET_STORE_FENCE, {
+          mode: 0o600,
+        });
+        yield* fs.makeDirectory(path.join(v2Target.stateDir, "secrets-v2"), { mode: 0o700 });
+        yield* fs.writeFileString(
+          path.join(v2Target.stateDir, "secret-store-layout.json"),
+          '{"version":1,"phase":"v2","keyId":"01234567-89ab-4cde-8123-456789abcdef"}\n',
+          { mode: 0o600 },
         );
+        using stage = vi.spyOn(fs, "makeTempDirectoryScoped");
+        using authenticate = vi.spyOn(BackupCrypto, "authenticateBackupArchive");
         const v2Err = yield* backup
           .restore({ ...archive, baseDir: v2Target.baseDir, replace: true, newIdentity: false })
           .pipe(Effect.provide(v2Target.hostLayer), Effect.flip);
         assert.equal(v2Err._tag, "SecretStoreAdmissionError");
         assert.propertyVal(v2Err, "reason", "unsupported_layout");
+        expect.soft(stage.mock.calls.length).toBe(0);
+        expect.soft(authenticate.mock.calls.length).toBe(0);
         assert.equal(
           yield* fs.readFileString(path.join(v2Target.baseDir, "userdata/settings.json")),
           "v2-keep",

@@ -5,12 +5,10 @@ import {
   type SignalExport,
 } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
-import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
 import { DesktopBackendBootstrap, PortSchema } from "@t3tools/contracts";
 import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as LogLevel from "effect/LogLevel";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -22,6 +20,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { Argument, Flag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
+import { classifySecretStoreLayout } from "../auth/secretStoreLayout.ts";
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import { readBootstrapEnvelope } from "../bootstrap.ts";
 import {
@@ -263,17 +262,6 @@ const EMPTY_OBSERVABILITY_SETTINGS = {
   otlpLogsUrl: undefined,
 } as const;
 
-const loadPersistedObservabilitySettings = Effect.fn(function* (settingsPath: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const exists = yield* fs.exists(settingsPath).pipe(Effect.orElseSucceed(() => false));
-  if (!exists) {
-    return EMPTY_OBSERVABILITY_SETTINGS;
-  }
-
-  const raw = yield* fs.readFileString(settingsPath).pipe(Effect.orElseSucceed(() => ""));
-  return parsePersistedServerObservabilitySettings(raw);
-});
-
 const preloadPersistedObservabilitySettings = Effect.fn(
   "config.preloadPersistedObservabilitySettings",
 )(function* (input: {
@@ -294,7 +282,7 @@ const preloadPersistedObservabilitySettings = Effect.fn(
       createIfMissing: input.createLockIfMissing ?? true,
       onAbsent: Effect.succeed(EMPTY_OBSERVABILITY_SETTINGS),
     },
-    () => loadPersistedObservabilitySettings(input.settingsPath),
+    () => ServerConfig.loadPersistedObservabilitySettings(input.settingsPath),
   ).pipe(
     Effect.catchIf(
       (error) =>
@@ -302,7 +290,7 @@ const preloadPersistedObservabilitySettings = Effect.fn(
         error._tag === "SecretStoreAdmissionError" &&
         error.reason === "lock_missing",
       () =>
-        SecretStoreAdmission.checkLegacyLayoutReadOnly(input.baseDir, input.stateDir).pipe(
+        SecretStoreAdmission.checkStableLayoutReadOnly(input.baseDir, input.stateDir).pipe(
           Effect.as(EMPTY_OBSERVABILITY_SETTINGS),
         ),
     ),
@@ -319,6 +307,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     readonly createLockIfMissing?: boolean;
     readonly skipSettingsOnMissingLock?: boolean;
     readonly skipSettingsPreload?: boolean;
+    readonly deferSecretStoreCleanup?: boolean;
     readonly selectAutomaticPort?: (
       preferred: number,
     ) => Effect.Effect<number, NetService.NetError | CliError.UserError>;
@@ -422,8 +411,13 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
       });
     }
   }
+  const layout =
+    options?.deferSecretStoreCleanup === true
+      ? classifySecretStoreLayout(derivedPaths.stateDir, baseDir).status
+      : undefined;
+  const deferredObservability = layout === "legacy_cleanup" || layout === "v2_cleanup";
   const persistedObservabilitySettings =
-    options?.skipSettingsPreload === true
+    options?.skipSettingsPreload === true || deferredObservability
       ? { otlpTracesUrl: undefined, otlpMetricsUrl: undefined, otlpLogsUrl: undefined }
       : yield* preloadPersistedObservabilitySettings({
           baseDir,
@@ -570,6 +564,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     ...(logs !== undefined ? { otlpLogsSource: logs.source } : {}),
     ...(logs?.variable !== undefined ? { otlpLogsVariable: logs.variable } : {}),
     otelEnvironment: otel,
+    ...(deferredObservability ? { deferredObservability: true } : {}),
     mode,
     port,
     cwd,

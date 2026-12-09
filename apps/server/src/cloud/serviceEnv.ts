@@ -2,6 +2,17 @@ import * as NodeUtil from "node:util";
 
 const SERVICE_ENV_KEY = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/u;
 
+export function localServiceDefaults(entries: Readonly<Record<string, string | undefined>>) {
+  return entries.T3CODE_LAN === undefined && entries.T3CODE_HOST === undefined
+    ? { T3CODE_LAN: "false" }
+    : undefined;
+}
+
+export function defaultNewServiceEnv(contents: string) {
+  const defaults = localServiceDefaults(NodeUtil.parseEnv(contents));
+  return defaults === undefined ? contents : upsertServiceEnv(contents, defaults);
+}
+
 /**
  * Sets or removes (`undefined`) entries in `service.env` text and keeps every
  * other line, including comments, as the user wrote it.

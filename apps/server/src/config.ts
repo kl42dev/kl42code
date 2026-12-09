@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
+import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -88,6 +89,7 @@ export class ServerConfig extends Context.Service<
     readonly otlpTracesExport: SignalExport;
     readonly otlpMetricsExport: SignalExport;
     readonly otlpLogsExport: SignalExport;
+    readonly deferredObservability?: true;
     readonly otlpTracesSource?: OtlpEndpointSource;
     readonly otlpTracesVariable?: string;
     readonly otlpMetricsSource?: OtlpEndpointSource;
@@ -532,3 +534,61 @@ export const resolveStaticDir = Effect.fn(function* () {
   }
   return undefined;
 });
+
+export const loadPersistedObservabilitySettings = Effect.fn(
+  "ServerConfig.loadPersistedObservabilitySettings",
+)(function* (settingsPath: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const raw = yield* fs.readFileString(settingsPath).pipe(Effect.orElseSucceed(() => ""));
+  return parsePersistedServerObservabilitySettings(raw);
+});
+
+export const resolveDeferredObservability = Effect.fn("ServerConfig.resolveDeferredObservability")(
+  function* (config: ServerConfig["Service"]) {
+    if (!config.deferredObservability) return config;
+    const persisted = yield* loadPersistedObservabilitySettings(config.settingsPath);
+    const resolve = (
+      signal: "traces" | "metrics" | "logs",
+      url: string | undefined,
+      options: SignalExport,
+    ) =>
+      OtelEnvironment.resolveSignalEndpoint(
+        config.otelEnvironment,
+        signal,
+        { url: undefined, export: options },
+        { bootstrapUrl: undefined, settingsUrl: url },
+      );
+    const traces =
+      config.otlpTracesUrl === undefined
+        ? resolve("traces", persisted.otlpTracesUrl, config.otlpTracesExport)
+        : undefined;
+    const metrics =
+      config.otlpMetricsUrl === undefined
+        ? resolve("metrics", persisted.otlpMetricsUrl, config.otlpMetricsExport)
+        : undefined;
+    const logs =
+      config.otlpLogsUrl === undefined
+        ? resolve("logs", persisted.otlpLogsUrl, config.otlpLogsExport)
+        : undefined;
+    return {
+      ...config,
+      ...(traces === undefined
+        ? {}
+        : {
+            otlpTracesUrl: traces.url,
+            otlpTracesSource: traces.source,
+            otlpTracesExport: traces.export,
+          }),
+      ...(metrics === undefined
+        ? {}
+        : {
+            otlpMetricsUrl: metrics.url,
+            otlpMetricsSource: metrics.source,
+            otlpMetricsExport: metrics.export,
+          }),
+      ...(logs === undefined
+        ? {}
+        : { otlpLogsUrl: logs.url, otlpLogsSource: logs.source, otlpLogsExport: logs.export }),
+    };
+  },
+);

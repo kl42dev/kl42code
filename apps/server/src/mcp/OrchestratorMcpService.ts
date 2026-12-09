@@ -2579,10 +2579,12 @@ const make = Effect.gen(function* () {
             .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
           return { status: "saved" as const, ...saved };
         }
-        const secretRef = yield* secretRequests.savedRef({
-          threadId,
-          turnItemId: savedTurnItemId,
-        });
+        const secretRef = yield* secretRequests
+          .savedRef({
+            threadId,
+            turnItemId: savedTurnItemId,
+          })
+          .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
         if (Option.isNone(secretRef)) {
           return yield* failure(
             "orchestration_error",

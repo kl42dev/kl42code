@@ -28,17 +28,20 @@ import {
 import {
   classifySecretStoreLayout,
   probeStateDirectoryStatus,
+  SECRET_STORE_FENCE,
   SECRET_STORE_TRANSITION_DIR,
 } from "./secretStoreLayout.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import {
   acquireIsolatedHomeFixture,
+  seedLayoutKey,
   type IsolatedHomeFixture,
 } from "./secretStoreIsolation.testkit.ts";
 
 const lockModuleUrl = new URL("./SecretStoreLock.ts", import.meta.url).href;
 const currentPlatform = HostProcess.Platform.defaultValue();
 const isPosix = currentPlatform === "darwin" || currentPlatform === "linux";
+const sealedMarker = '{"version":1,"phase":"v2","keyId":"01234567-89ab-4cde-8123-456789abcdef"}\n';
 
 it.effect.each(["Effect admission", "service admission"] as const)(
   "takes the first canonical layout lock before publishing the later logical lock in %s",
@@ -106,12 +109,14 @@ it.effect.each(["unsupported_layout", "restore_journal"] as const)(
       NodeFS.writeFileSync(database, "");
       NodeFS.symlinkSync(database, NodePath.join(fixture.stateDir, "statev2.sqlite"));
       if (reason === "unsupported_layout") {
-        NodeFS.writeFileSync(
-          NodePath.join(physical, "secret-store-layout.json"),
-          '{"version":1,"phase":"v2"}',
-        );
-        NodeFS.writeFileSync(NodePath.join(physical, "secrets"), "");
-        NodeFS.mkdirSync(NodePath.join(physical, "secrets-v2"));
+        seedLayoutKey(fixture.fixtureRoot);
+        NodeFS.writeFileSync(NodePath.join(physical, "secret-store-layout.json"), sealedMarker, {
+          mode: 0o600,
+        });
+        NodeFS.writeFileSync(NodePath.join(physical, "secrets"), SECRET_STORE_FENCE, {
+          mode: 0o600,
+        });
+        NodeFS.mkdirSync(NodePath.join(physical, "secrets-v2"), { mode: 0o700 });
       } else {
         NodeFS.writeFileSync(NodePath.join(physical, "environment-restore-journal.json"), "{}");
       }
@@ -619,7 +624,7 @@ it.effect(
 );
 
 it.effect(
-  "classifies legacy, restore journal, layout recovery, V2 unsupported, and unsafe layouts strictly",
+  "classifies legacy, restore journal, layout recovery, sealed, and unsafe layouts strictly",
   () =>
     Effect.gen(function* () {
       const withState = (setup: (stateDir: string, baseDir: string) => void) =>
@@ -652,6 +657,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             '{"version":1,"phase":"legacy"}\n',
+            { mode: 0o600 },
           );
         })).status,
         "legacy",
@@ -664,7 +670,9 @@ it.effect(
             NodePath.join(stateDir, "environment-restore-journal.json"),
             "{not json",
           );
-          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json.next"), "{}");
+          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json.next"), "{}", {
+            mode: 0o600,
+          });
         })).status,
         "restore_journal",
       );
@@ -684,81 +692,58 @@ it.effect(
         "restore_journal",
       );
 
-      // Layout recovery markers and temp/migrate paths.
-      assert.equal(
-        (yield* withState((stateDir) => {
-          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json.next"), "");
-        })).status,
-        "layout_recovery",
+      assert.deepEqual(
+        yield* withState((stateDir) => {
+          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json.next"), "", {
+            mode: 0o600,
+          });
+        }),
+        { status: "unsafe_layout", reason: "unexpected_marker_temp" },
       );
-      assert.equal(
-        (yield* withState((stateDir) => {
+      assert.deepEqual(
+        yield* withState((stateDir) => {
           NodeFS.mkdirSync(NodePath.join(stateDir, SECRET_STORE_TRANSITION_DIR));
-        })).status,
-        "layout_recovery",
-      );
-      for (const phase of [
-        "upgrade_prepare",
-        "upgrade_commit",
-        "downgrade_prepare",
-        "downgrade_commit",
-      ] as const) {
-        assert.equal(
-          (yield* withState((stateDir) => {
-            NodeFS.writeFileSync(
-              NodePath.join(stateDir, "secret-store-layout.json"),
-              JSON.stringify({ version: 1, phase }) + "\n",
-            );
-          })).status,
-          "layout_recovery",
-        );
-      }
-      assert.equal(
-        (yield* withState((stateDir) => {
-          NodeFS.writeFileSync(
-            NodePath.join(stateDir, "secret-store-layout.json"),
-            JSON.stringify({ version: 1, phase: "legacy", cleanupOperationId: "op-1" }) + "\n",
-          );
-        })).status,
-        "layout_recovery",
+        }),
+        { status: "unsafe_layout", reason: "unexpected_artifact" },
       );
       assert.equal(
-        (yield* withState((stateDir) => {
+        (yield* withState((stateDir, baseDir) => {
+          seedLayoutKey(baseDir);
+          NodeFS.mkdirSync(NodePath.join(stateDir, "secrets"), { mode: 0o700 });
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             JSON.stringify({
               version: 1,
-              phase: "v2",
-              keyId: "key-1",
-              cleanupOperationId: "op-2",
+              phase: "upgrade_prepare",
+              operationId: "11111111-2222-4333-8444-555555555555",
+              keyId: "01234567-89ab-4cde-8123-456789abcdef",
             }) + "\n",
+            { mode: 0o600 },
           );
         })).status,
         "layout_recovery",
       );
 
-      // Coherent settled V2 yields unsupported_layout.
       assert.equal(
-        (yield* withState((stateDir) => {
-          NodeFS.writeFileSync(
-            NodePath.join(stateDir, "secret-store-layout.json"),
-            JSON.stringify({ version: 1, phase: "v2", keyId: "key-1" }) + "\n",
-          );
-          NodeFS.writeFileSync(NodePath.join(stateDir, "secrets"), "t3-secret-store-v2\n", {
+        (yield* withState((stateDir, baseDir) => {
+          seedLayoutKey(baseDir);
+          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json"), sealedMarker, {
+            mode: 0o600,
+          });
+          NodeFS.writeFileSync(NodePath.join(stateDir, "secrets"), SECRET_STORE_FENCE, {
             mode: 0o600,
           });
           NodeFS.mkdirSync(NodePath.join(stateDir, "secrets-v2"), { mode: 0o700 });
         })).status,
-        "unsupported_layout",
+        "v2",
       );
 
       // Incoherent V2, extra legacy members, duplicate keys, >4 KiB, invalid UTF-8, trailing data -> unsafe_layout.
       assert.equal(
         (yield* withState((stateDir) => {
-          NodeFS.writeFileSync(
-            NodePath.join(stateDir, "secret-store-layout.json"),
-            JSON.stringify({ version: 1, phase: "v2", keyId: "key-1" }) + "\n",
-          );
+          NodeFS.writeFileSync(NodePath.join(stateDir, "secret-store-layout.json"), sealedMarker, {
+            mode: 0o600,
+          });
           NodeFS.mkdirSync(NodePath.join(stateDir, "secrets"), { mode: 0o700 });
           NodeFS.mkdirSync(NodePath.join(stateDir, "secrets-v2"), { mode: 0o700 });
         })).status,
@@ -769,6 +754,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             JSON.stringify({ version: 1, phase: "legacy", extra: true }) + "\n",
+            { mode: 0o600 },
           );
         })).status,
         "unsafe_layout",
@@ -778,6 +764,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             '{"version":1,"phase":"legacy","phase":"legacy"}\n',
+            { mode: 0o600 },
           );
         })).status,
         "unsafe_layout",
@@ -787,6 +774,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             '{"version":1,"phase":"legacy"} trailing',
+            { mode: 0o600 },
           );
         })).status,
         "unsafe_layout",
@@ -796,6 +784,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             Buffer.from([0x7b, 0xff, 0x7d]),
+            { mode: 0o600 },
           );
         })).status,
         "unsafe_layout",
@@ -805,6 +794,7 @@ it.effect(
           NodeFS.writeFileSync(
             NodePath.join(stateDir, "secret-store-layout.json"),
             '{"version":1,"phase":"legacy"}' + " ".repeat(4097),
+            { mode: 0o600 },
           );
         })).status,
         "unsafe_layout",
@@ -1022,7 +1012,9 @@ it.effect.runIf(isPosix)(
 
       // Symlinked child markers inside the canonical state directory remain unsafe_layout.
       const externalMarker = NodePath.join(fixture.fixtureRoot, "marker.json");
-      NodeFS.writeFileSync(externalMarker, JSON.stringify({ version: 1, phase: "legacy" }));
+      NodeFS.writeFileSync(externalMarker, JSON.stringify({ version: 1, phase: "legacy" }), {
+        mode: 0o600,
+      });
       NodeFS.symlinkSync(
         externalMarker,
         NodePath.join(canonicalTarget, "secret-store-layout.json"),
@@ -1434,63 +1426,21 @@ it.live(
     }).pipe(Effect.scoped),
 );
 
-it.effect(
-  "rejects leading UTF-8 BOM, applies symmetric cleanupOperationId precedence across legacy and V2, and shares the 32-level unambiguous JSON decoder",
-  () =>
-    Effect.gen(function* () {
-      const classifyMarker = (bytes: Buffer | string) =>
-        Effect.scoped(
-          Effect.gen(function* () {
-            const fixture = yield* acquireIsolatedHomeFixture("t3-layout-json-", {
-              createStateDir: true,
-            });
-            NodeFS.writeFileSync(
-              NodePath.join(fixture.stateDir, "secret-store-layout.json"),
-              bytes,
-            );
-            return classifySecretStoreLayout(fixture.stateDir).status;
-          }),
-        );
-
-      // Leading UTF-8 BOM (EF BB BF) is NOT valid RFC 8259 JSON whitespace and must be rejected.
-      const bomMarker = Buffer.concat([
-        Buffer.from([0xef, 0xbb, 0xbf]),
-        Buffer.from('{"version":1,"phase":"legacy"}\n', "utf8"),
-      ]);
-      assert.equal(yield* classifyMarker(bomMarker), "unsafe_layout");
-
-      // Stable legacy and V2 markers carrying cleanupOperationId both take layout_recovery precedence,
-      // even when future transition metadata fields are present.
-      const legacyCleanupWithMeta = JSON.stringify({
-        version: 1,
-        phase: "legacy",
-        cleanupOperationId: "op-legacy-1",
-        updatedAt: "2026-12-01T00:00:00Z",
-      });
-      const v2CleanupWithMeta = JSON.stringify({
-        version: 1,
-        phase: "v2",
-        cleanupOperationId: "op-v2-1",
-        updatedAt: "2026-12-01T00:00:00Z",
-      });
-      assert.equal(yield* classifyMarker(legacyCleanupWithMeta), "layout_recovery");
-      assert.equal(yield* classifyMarker(v2CleanupWithMeta), "layout_recovery");
-
-      // Valid JSON nested beyond 16 levels (up to the shared 32-level cap) within 4 KiB is accepted,
-      // while nesting past 32 levels fails as unsafe_layout.
-      const nested20 = `${"[".repeat(20)}1${"]".repeat(20)}`;
-      const nested35 = `${"[".repeat(35)}1${"]".repeat(35)}`;
-      assert.equal(
-        yield* classifyMarker(
-          `{"version":1,"phase":"v2","cleanupOperationId":"op-deep","meta":${nested20}}`,
-        ),
-        "layout_recovery",
-      );
-      assert.equal(
-        yield* classifyMarker(
-          `{"version":1,"phase":"v2","cleanupOperationId":"op-too-deep","meta":${nested35}}`,
-        ),
-        "unsafe_layout",
-      );
-    }),
+it.effect.each([
+  ["leading BOM", '\ufeff{"version":1,"phase":"legacy"}\n'],
+  ["incomplete prepare", '{"version":1,"phase":"upgrade_prepare"}\n'],
+  ["incomplete commit", '{"version":1,"phase":"downgrade_commit"}\n'],
+  ["incomplete legacy cleanup", '{"version":1,"phase":"legacy","cleanupOperationId":"op-1"}\n'],
+  ["incomplete V2 cleanup", '{"version":1,"phase":"v2","cleanupOperationId":"op-2"}\n'],
+] as const)("classifies a marker with %s as invalid", ([_case, bytes]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-layout-json-", { createStateDir: true });
+    NodeFS.writeFileSync(NodePath.join(fixture.stateDir, "secret-store-layout.json"), bytes, {
+      mode: 0o600,
+    });
+    assert.deepEqual(classifySecretStoreLayout(fixture.stateDir), {
+      status: "unsafe_layout",
+      reason: "invalid_journal",
+    });
+  }),
 );
