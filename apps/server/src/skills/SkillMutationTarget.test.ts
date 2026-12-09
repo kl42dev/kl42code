@@ -96,7 +96,10 @@ function overrideProcessEnv(overrides: Record<string, string>): () => void {
   };
 }
 
-const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessInput) => void) {
+const fixture = Effect.fn(function* (
+  inspectGit?: (input: VcsProcess.VcsProcessInput) => void,
+  terminalGuard?: boolean,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-b2-" }));
@@ -133,8 +136,29 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
     task: null as TaskFolder | null,
   };
   const storeReads = { project: 0, thread: 0 };
+  const guardedFs: FileSystem.FileSystem = {
+    ...fs,
+    realPath: (candidate) => {
+      if (
+        candidate === path.join(repo, ".agents", "skills", "foreign") ||
+        candidate === path.join(repo, ".agents", "skills", "dangling")
+      )
+        return Effect.die("Terminal link was resolved");
+      return fs.realPath(candidate);
+    },
+  };
+  const configLayer = ServerConfig.layerTest(root, baseDir);
+  const proofConfig = terminalGuard
+    ? Layer.effect(
+        ServerConfig.ServerConfig,
+        Effect.map(ServerConfig.ServerConfig, (config) => ({
+          ...config,
+          secretsDir: path.join(repo, ".agents", "skills", "protected-leaf"),
+        })),
+      ).pipe(Layer.provide(configLayer))
+    : configLayer;
   const deps = Layer.mergeAll(
-    ServerConfig.layerTest(root, baseDir),
+    proofConfig,
     Layer.succeed(HostProcess.HomeDirectory, home),
     Layer.succeed(HostProcess.Platform, platform),
     Layer.mock(ProjectStore.ProjectStoreV2)({
@@ -170,7 +194,7 @@ const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessI
             }),
           ),
         ).pipe(Layer.provide(VcsProcess.layer)),
-  );
+  ).pipe(Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, terminalGuard ? guardedFs : fs)));
   const use = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(Effect.provide(Target.layer.pipe(Layer.provideMerge(deps))));
   const neutral = (cwd: string) => path.join(cwd, ".agents", "skills");
@@ -768,7 +792,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
 
   it.effect("refuses unauthorized links into materialized state", () =>
     Effect.gen(function* () {
-      const fx = yield* fixture();
+      const fx = yield* fixture(undefined, true);
       yield* fx.use(
         Effect.gen(function* () {
           const config = yield* ServerConfig.ServerConfig;
@@ -789,6 +813,26 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           yield* expectRefusal(
             proofs.proveDestination(SESSION, REGISTERED, "arbitrary"),
             "symlink",
+          );
+
+          const foreignTarget = fx.path.join(config.baseDir, "private-keys");
+          yield* fx.fs.makeDirectory(foreignTarget);
+          yield* fx.fs.symlink(foreignTarget, fx.path.join(fx.neutral(fx.repo), "foreign"));
+          const observed = yield* proofs.proveDestination(SESSION, REGISTERED, "foreign", {
+            observeLink: true,
+          });
+          assert.include(observed.entry, { type: "SymbolicLink", linkTarget: foreignTarget });
+
+          yield* fx.fs.symlink("missing", fx.path.join(fx.neutral(fx.repo), "dangling"));
+          const dangling = yield* proofs.proveDestination(SESSION, REGISTERED, "dangling", {
+            observeLink: true,
+          });
+          assert.include(dangling.entry, { type: "SymbolicLink", linkTarget: "missing" });
+          yield* expectRefusal(
+            proofs.proveDestination(SESSION, REGISTERED, "protected-leaf", {
+              observeLink: true,
+            }),
+            "protected",
           );
 
           const aboveState = fx.path.join(fx.root, "above-state");

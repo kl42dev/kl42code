@@ -28,6 +28,7 @@ export class SkillOperationExecutorError extends Schema.TaggedError<
     "scope-required",
     "busy",
     "placement-unavailable",
+    "revision-unavailable",
     "preimage-too-large",
     "limit",
     "not-reproducible",

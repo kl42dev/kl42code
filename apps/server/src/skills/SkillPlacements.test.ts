@@ -2094,6 +2094,41 @@ describe("SkillPlacements (C3 Copy install)", () => {
             });
             assert.strictEqual(reusablePreview.status, "ready");
             if (reusablePreview.status !== "ready") return;
+            const worktree = fx.path.join(fx.root, "link-collision-worktree");
+            runGit(fx.repo, "worktree", "add", "--detach", worktree);
+            yield* fx.fs.writeFileString(
+              fx.path.join(runGit(worktree, "rev-parse", "--absolute-git-dir"), T3_WORKTREE_MARKER),
+              "t3\n",
+            );
+            yield* fx.fs.makeDirectory(fx.path.join(worktree, ".agents", "skills"), {
+              recursive: true,
+            });
+            fx.rows.threads.set(THREAD_1, fx.makeThread(worktree));
+            yield* sql`UPDATE skill_placements SET intent = 'active' WHERE placement_id = ${unlinkedId}`;
+            const checkPreview = (
+              destination: Parameters<typeof placements.previewCopyInstall>[0]["destination"],
+            ) =>
+              placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination,
+                leaf: "Reusable",
+                ref,
+              });
+            const physical = yield* checkPreview({ kind: "registered", projectId: PROJECT_2 });
+            const logical = yield* checkPreview({
+              kind: "checkout",
+              projectId: PROJECT_1,
+              threadId: THREAD_1,
+            });
+            assert.deepStrictEqual(
+              [physical, logical],
+              [
+                { status: "refused", reason: "physical-conflict" },
+                { status: "refused", reason: "target-conflict" },
+              ],
+            );
+            yield* sql`UPDATE skill_placements SET intent = 'unlinked' WHERE placement_id = ${unlinkedId}`;
             const reusableApplied = yield* placements.applyCopyInstall({
               session: SESSION,
               environmentId: ENV_ID,

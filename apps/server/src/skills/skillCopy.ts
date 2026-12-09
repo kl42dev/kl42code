@@ -1300,6 +1300,16 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
     return { status: "refused", reason: vacancyResult.success.kind };
   }
 
+  const { rootKind, projectId } = witness;
+  const leafKey = skillLeafKey(normalizedLeaf);
+  const slot = { scopeKind, projectId, rootKind, ownedRootId, leafKey, linkOnly: true } as const;
+  const blocked = yield* deps.placementStore.checkLinkVacant(slot).pipe(Effect.flip, Effect.option);
+  if (Option.isSome(blocked)) {
+    const { reason } = blocked.value;
+    const conflict = reason === "target-conflict" || reason === "physical-conflict";
+    return { status: "refused", reason: conflict ? reason : "storage-error" };
+  }
+
   const realizationCheckoutKey =
     witness.scope === "environment" ? "environment" : (witness.checkoutKey ?? "registered");
   const draftValidation = yield* Effect.result(
