@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import type { ProjectId, ThreadId } from "@t3tools/contracts";
 import type {
@@ -10,18 +11,25 @@ import { SkillOperationId } from "@t3tools/contracts/skillOperations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { runMigrations } from "../persistence/Migrations.ts";
 import { skillLeafKey, skillPhysicalRootKey } from "./skillOperationClaims.ts";
 import {
   SkillPlacementStore,
+  SkillPlacementStoreError,
   formatSkillEntryIdentity,
   parseSkillEntryIdentity,
   type CopyPlacementDraft,
   type CopyPlacementInsertReceipt,
+  type LinkForgetSnapshot,
+  type LinkPlacementDraft,
+  type LinkTransition,
+  type SkillPlacementStoreErrorReason,
   type SkillCheckoutLocator,
 } from "./SkillPlacementStore.ts";
 
@@ -114,8 +122,9 @@ const insertOperation = Effect.fn("SkillPlacementStoreTest.insertOperation")(fun
 
 const withStore = <A, E, R>(
   effect: Effect.Effect<A, E, R | SkillPlacementStore | SqlClient.SqlClient>,
+  filename = ":memory:",
 ) => {
-  const sqlite = NodeSqliteClient.layer({ filename: ":memory:" });
+  const sqlite = NodeSqliteClient.layer({ filename });
   const layer = SkillPlacementStore.layer.pipe(Layer.provideMerge(sqlite));
   return Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -125,7 +134,293 @@ const withStore = <A, E, R>(
   }).pipe(Effect.provide(layer));
 };
 
+const withFileStore = <A, E, R>(
+  effect: Effect.Effect<A, E, R | SkillPlacementStore | SqlClient.SqlClient>,
+) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-link-store-" });
+    return yield* withStore(effect, path.join(directory, "state.sqlite"));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+const makeLinkDraft = (): LinkPlacementDraft => {
+  const { placementCheckoutKey: _checkoutKey, ...draft } = makeCopyDraft();
+  return {
+    ...draft,
+    requiresClaudeAlias: true,
+    materializedTreeDigest: digestB,
+    literalTarget: "/t3/materialized/old",
+  };
+};
+
+const linkIdentity = { dev: 1n, ino: 800n };
+
+const expectStoreError = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  reason: SkillPlacementStoreErrorReason,
+) =>
+  effect.pipe(
+    Effect.flip,
+    Effect.tap((error) =>
+      Effect.sync(() => {
+        assert.instanceOf(error, SkillPlacementStoreError);
+        assert.strictEqual(error.reason, reason);
+      }),
+    ),
+  );
+
 describe("SkillPlacementStore", () => {
+  it.effect("inserts a project Link with an NFC leaf and a bounded absolute literal", () =>
+    withFileStore(
+      Effect.gen(function* () {
+        const store = yield* SkillPlacementStore;
+        const draft = makeLinkDraft();
+        for (const invalid of [
+          { leaf: "Cafe\u0301" },
+          { literalTarget: "relative" },
+          { literalTarget: "/null\0byte" },
+          { literalTarget: `/${"é".repeat(2048)}` },
+        ]) {
+          yield* expectStoreError(
+            store.insertLinkPlacement({ ...draft, ...invalid }, linkIdentity, null),
+            "invalid-input",
+          );
+        }
+
+        const literalTarget = `/${"é".repeat(2047)}a`;
+        const placementId = yield* store.insertLinkPlacement(
+          { ...draft, leaf: "Café", literalTarget },
+          linkIdentity,
+          null,
+        );
+        const stored = Option.getOrThrow(yield* store.findPlacementById(placementId));
+        assert.include(stored.placement, {
+          mode: "link",
+          intent: "active",
+          leaf: "Café",
+          leafKey: "café",
+          checkoutKey: null,
+          materializedTreeDigest: digestB,
+          installedFingerprint: null,
+          requiresClaudeAlias: true,
+          rowVersion: 1,
+        });
+        assert.lengthOf(stored.realizations, 1);
+        assert.include(stored.realizations[0], {
+          checkoutKey: "registered",
+          literalTarget,
+          observedState: "present",
+          treeFingerprint: null,
+        });
+        assert.deepStrictEqual(stored.realizations[0]?.entryIdentity, linkIdentity);
+        assert.deepStrictEqual(stored.realizations[0]?.checkoutLocator, draft.checkoutLocator);
+      }),
+    ),
+  );
+
+  it.effect("updates, unlinks, restores missing intent, and self-relinks a Link via CAS", () =>
+    withFileStore(
+      Effect.gen(function* () {
+        const store = yield* SkillPlacementStore;
+        const draft = makeLinkDraft();
+        const placementId = yield* store.insertLinkPlacement(draft, linkIdentity, null);
+        const cas = { placementId, expectedRowVersion: 1, lastOperationId: null };
+        const on: LinkTransition = {
+          kind: "on",
+          packageId: draft.packageId,
+          revisionId: digestC as LibraryRevisionId,
+          componentId: draft.componentId,
+          materializedTreeDigest: digestC,
+          literalTarget: "/t3/materialized/new",
+          entryIdentity: { dev: 1n, ino: 801n },
+        };
+
+        yield* store.transitionLinkPlacementCas(cas, on);
+        const updated = Option.getOrThrow(yield* store.findPlacementById(placementId));
+        assert.include(updated.placement, {
+          intent: "active",
+          revisionId: on.revisionId,
+          materializedTreeDigest: on.materializedTreeDigest,
+          rowVersion: 2,
+        });
+        assert.include(updated.realizations[0], {
+          literalTarget: on.literalTarget,
+          revisionId: on.revisionId,
+          observedState: "present",
+        });
+        assert.deepStrictEqual(updated.realizations[0]?.entryIdentity, on.entryIdentity);
+        yield* expectStoreError(store.transitionLinkPlacementCas(cas, on), "version-conflict");
+
+        yield* store.transitionLinkPlacementCas({ ...cas, expectedRowVersion: 2 }, { kind: "off" });
+        const unlinked = Option.getOrThrow(yield* store.findPlacementById(placementId));
+        assert.include(unlinked.placement, { intent: "unlinked", rowVersion: 3 });
+        assert.include(unlinked.realizations[0], {
+          observedState: "missing",
+          entryIdentity: null,
+          literalTarget: on.literalTarget,
+        });
+
+        yield* store.transitionLinkPlacementCas(
+          { ...cas, expectedRowVersion: 3 },
+          { kind: "missing" },
+        );
+        const missing = Option.getOrThrow(yield* store.findPlacementById(placementId));
+        assert.include(missing.placement, { intent: "active", rowVersion: 4 });
+        assert.deepStrictEqual(missing.realizations, unlinked.realizations);
+
+        yield* store.transitionLinkPlacementCas({ ...cas, expectedRowVersion: 4 }, on);
+        const relinked = Option.getOrThrow(yield* store.findPlacementById(placementId));
+        assert.include(relinked.placement, { intent: "active", rowVersion: 5 });
+        assert.deepStrictEqual(relinked.realizations, updated.realizations);
+      }),
+    ),
+  );
+
+  it.effect("deletes only the expected Link intent and refuses Copy rows", () =>
+    withFileStore(
+      Effect.gen(function* () {
+        const store = yield* SkillPlacementStore;
+        const sql = yield* SqlClient.SqlClient;
+        const draft = makeLinkDraft();
+        const placementId = yield* store.insertLinkPlacement(draft, linkIdentity, null);
+        const cas = { placementId, expectedRowVersion: 1, lastOperationId: null };
+
+        yield* expectStoreError(
+          store.transitionLinkPlacementCas(cas, { kind: "delete", expectedIntent: "unlinked" }),
+          "version-conflict",
+        );
+        yield* store.transitionLinkPlacementCas(cas, { kind: "delete", expectedIntent: "active" });
+        assert.isTrue(Option.isNone(yield* store.findPlacementById(placementId)));
+        assert.deepStrictEqual(
+          yield* sql`SELECT 1 FROM skill_realizations WHERE placement_id = ${placementId}`,
+          [],
+        );
+
+        const copy = yield* insertCopy(store, undefined, { lastOperationId: null });
+        yield* expectStoreError(
+          store.transitionLinkPlacementCas(
+            { ...cas, placementId: copy.placement.placementId },
+            { kind: "delete", expectedIntent: "active" },
+          ),
+          "version-conflict",
+        );
+        assert.deepStrictEqual(
+          Option.getOrThrow(yield* store.findPlacementById(copy.placement.placementId)),
+          copy,
+        );
+      }),
+    ),
+  );
+
+  it.effect(
+    "restores a forgotten Link snapshot only when its ID and physical leaf are vacant",
+    () =>
+      withFileStore(
+        Effect.gen(function* () {
+          const store = yield* SkillPlacementStore;
+          const sql = yield* SqlClient.SqlClient;
+          const draft = makeLinkDraft();
+          const placementId = yield* store.insertLinkPlacement(draft, linkIdentity, null);
+          const cas = { placementId, expectedRowVersion: 1, lastOperationId: null };
+          yield* store.transitionLinkPlacementCas(cas, { kind: "off" });
+          const forgotten = Option.getOrThrow(yield* store.findPlacementById(placementId));
+          const locatorJson = sql<{ checkout_locator_json: string }>`
+          SELECT checkout_locator_json FROM skill_realizations WHERE placement_id = ${placementId}
+        `;
+          const [locator] = yield* locatorJson;
+          assert.isDefined(locator);
+          const snapshot: LinkForgetSnapshot = {
+            ...draft,
+            checkoutLocatorJson: locator.checkout_locator_json,
+            createdAt: forgotten.placement.createdAt,
+          };
+          const restore: LinkTransition = { kind: "restore", snapshot };
+          const forgetCas = { ...cas, expectedRowVersion: 2 };
+          yield* expectStoreError(
+            store.transitionLinkPlacementCas(forgetCas, restore),
+            "target-conflict",
+          );
+          yield* store.transitionLinkPlacementCas(forgetCas, {
+            kind: "delete",
+            expectedIntent: "unlinked",
+          });
+          assert.isTrue(Option.isNone(yield* store.findPlacementById(placementId)));
+
+          const copy = yield* insertCopy(
+            store,
+            {
+              projectId: projectTwo,
+              checkoutLocator: makeLocator({
+                requested: { kind: "registered", projectId: projectTwo },
+                projectId: projectTwo,
+              }),
+            },
+            { lastOperationId: null },
+          );
+          yield* sql`
+          UPDATE skill_realizations SET observed_state = 'missing', entry_identity = NULL
+          WHERE placement_id = ${copy.placement.placementId}
+        `;
+          yield* expectStoreError(
+            store.transitionLinkPlacementCas(forgetCas, restore),
+            "physical-conflict",
+          );
+          assert.isTrue(Option.isNone(yield* store.findPlacementById(placementId)));
+          yield* sql`DELETE FROM skill_placements WHERE placement_id = ${copy.placement.placementId}`;
+
+          yield* store.transitionLinkPlacementCas(forgetCas, restore);
+          const restored = Option.getOrThrow(yield* store.findPlacementById(placementId));
+          assert.deepStrictEqual(restored.placement, {
+            ...forgotten.placement,
+            rowVersion: 3,
+            updatedAt: restored.placement.updatedAt,
+          });
+          assert.deepStrictEqual(restored.realizations, forgotten.realizations);
+          assert.deepStrictEqual(yield* locatorJson, [locator]);
+          yield* expectStoreError(
+            store.transitionLinkPlacementCas(forgetCas, { kind: "off" }),
+            "version-conflict",
+          );
+        }),
+      ),
+  );
+
+  it.effect(
+    "refuses Link vacancy against an active Copy or Link in the same project across checkout keys",
+    () =>
+      withFileStore(
+        Effect.gen(function* () {
+          const store = yield* SkillPlacementStore;
+          const draft = makeLinkDraft();
+          const firstLink = yield* store.insertLinkPlacement(draft, linkIdentity, null);
+          yield* expectStoreError(
+            store.insertLinkPlacement({ ...draft, ownedRootId: "other-root" }, linkIdentity, null),
+            "target-conflict",
+          );
+          const cas = { placementId: firstLink, expectedRowVersion: 1, lastOperationId: null };
+          yield* store.transitionLinkPlacementCas(cas, { kind: "off" });
+          yield* insertCopy(
+            store,
+            { leaf: "demo-skill", ownedRootId: "different-root" },
+            { lastOperationId: null },
+          );
+
+          yield* expectStoreError(
+            store.insertLinkPlacement(draft, linkIdentity, null),
+            "target-conflict",
+          );
+          yield* expectStoreError(
+            store.transitionLinkPlacementCas(
+              { ...cas, expectedRowVersion: 2 },
+              { kind: "missing" },
+            ),
+            "target-conflict",
+          );
+        }),
+      ),
+  );
+
   it.effect(
     "inserts fresh Copy placements across scopes, decodes locators, and retains rows after operation eviction",
     () =>
