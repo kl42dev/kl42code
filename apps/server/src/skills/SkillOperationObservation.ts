@@ -266,8 +266,8 @@ export function evaluateSafePartialPrefix(
 }
 
 // Untraced helpers below share the enclosing classifyOnStart, execute, or COMMIT-cut span.
-// The whole proof (decoding, observer calls, and result interpretation) runs inside one exit
-// capture so any misbehavior maps to explicit "inconclusive" -> repair-required (R-79).
+// Proof failures and mismatches count as preimage (conflict) for self-settling observers.
+// Other observers can return inconclusive, which leads to repair-required (R-79).
 export const observeOperationOutcome = Effect.fnUntraced(function* (
   worker: Worker.SkillMutationWorker["Service"],
   operation: SkillJournalOperation,

@@ -1,10 +1,12 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Temporary Git fixture.
+import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Real-worker fixture prepares local directories and leftover stage slots.
 import * as NodeFS from "node:fs";
 
 import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { AuthSessionId, EnvironmentId } from "@t3tools/contracts";
+import { AuthSessionId, EnvironmentId, ProjectId } from "@t3tools/contracts";
 import {
   LibraryComponentId,
   LibraryPackageId,
@@ -35,7 +37,8 @@ import * as Tracer from "effect/Tracer";
 import * as ServerConfig from "../config.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
-import { GitSkillExcludes } from "./GitSkillExcludes.ts";
+import * as Vcs from "../vcs/VcsProcess.ts";
+import { GitSkillExcludes, layer as gitExcludesLayer } from "./GitSkillExcludes.ts";
 import { SkillMutationTarget, type ProvedTarget } from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
 import * as WorkerMain from "./skillMutationWorkerMain.ts";
@@ -399,6 +402,225 @@ const linkStartupCases = [
 }[];
 
 describe("Link startup settlement", () => {
+  it.live("keeps a shared Git exclude rule when settling an interrupted Unlink", () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const arch = yield* HostProcess.Architecture;
+      if (!WorkerMain.isSupportedWorkerHost(platform, arch)) return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const observers: NonNullable<Startup.SkillOperationStartupInspectors> = {};
+      const h = yield* makeStartupHarness({
+        startupInspectors: observers,
+        worker: {
+          observeLink: (proof) =>
+            fs.exists(path.join(proof.parent.path, proof.leaf)).pipe(
+              Effect.orDie,
+              Effect.flatMap((exists) =>
+                exists
+                  ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" }))
+                  : Effect.succeed({ kind: "absent" as const }),
+              ),
+            ),
+        },
+      });
+      const repo = path.join(h.root, "repo");
+      const other = path.join(h.root, "worktree");
+      const git = (...args: string[]) =>
+        NodeChildProcess.execFileSync(
+          "git",
+          [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Startup Test",
+            "-c",
+            "user.email=startup@example.test",
+            ...args,
+          ],
+          {
+            cwd: repo,
+            env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+          },
+        );
+      yield* fs.makeDirectory(repo);
+      git("init", "-q");
+      git("commit", "-q", "--allow-empty", "-m", "root");
+      git("worktree", "add", "-qd", other);
+      const dir = (file: string) => {
+        const { dev, ino } = NodeFS.lstatSync(file, { bigint: true });
+        return { path: file, identity: { dev, ino } };
+      };
+      const leaf = "demo";
+      const primary = ProjectId.make("unlink-primary");
+      const secondary = ProjectId.make("unlink-secondary");
+      const commonDir = dir(path.join(repo, ".git"));
+      const gitDir = dir(path.join(commonDir.path, "worktrees", "worktree"));
+      const literal = path.join(h.baseDir, "library/materialized/v1/demo");
+      const environmentId = EnvironmentId.make("env-startup");
+      const revision = {
+        packageId: LibraryPackageId.make("test-package"),
+        revisionId: LibraryRevisionId.make(sha256Digest("revision")),
+        componentId: LibraryComponentId.make("demo"),
+        treeDigest: sha256Digest("tree"),
+      };
+      const seedLink = Effect.fn("SkillOperationStartup.seedSharedLink")(function* (
+        checkout: string,
+        projectId: ProjectId,
+        metadata: typeof gitDir,
+        id: string,
+      ) {
+        yield* h.sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+          VALUES (${projectId}, ${projectId}, ${checkout}, '[]', '2026-01-01', '2026-01-01')`;
+        const agents = path.join(checkout, ".agents");
+        const skills = path.join(agents, "skills");
+        yield* fs.makeDirectory(skills, { recursive: true });
+        const boundary = dir(checkout);
+        const parents = [dir(agents), dir(skills)];
+        const witness = {
+          version: 1,
+          requested: { kind: "registered", projectId },
+          scope: "registered",
+          projectId,
+          checkoutKey: null,
+          workspaceRoot: checkout,
+          rootKind: ".agents/skills",
+          boundaryPath: checkout,
+          boundaryIdentity: serializeSkillIdentity(boundary.identity),
+          parentIdentities: parents.map(({ identity }) => serializeSkillIdentity(identity)),
+          git: {
+            kind: "owned",
+            commonDirPath: commonDir.path,
+            gitDirPath: metadata.path,
+            commonDirIdentity: serializeSkillIdentity(commonDir.identity),
+            gitDirIdentity: serializeSkillIdentity(metadata.identity),
+          },
+        } as const satisfies SkillCheckoutWitness;
+        const entry = path.join(skills, leaf);
+        yield* fs.symlink(literal, entry);
+        const { dev, ino } = NodeFS.lstatSync(entry, { bigint: true });
+        const before = { kind: "link", target: literal, identity: { dev, ino } } as const;
+        const placementId = SkillPlacementId.make(id.repeat(32));
+        yield* h.store.insertLinkPlacement(
+          {
+            ...revision,
+            placementId,
+            scopeKind: "project",
+            projectId,
+            rootKind: witness.rootKind,
+            leaf,
+            ownedRootId: skillPhysicalRootKey({
+              rootFamily: "neutral",
+              boundaryIdentity: boundary.identity,
+            }),
+            realizationCheckoutKey: "environment",
+            checkoutLocator: witness,
+            literalTarget: literal,
+            materializedTreeDigest: revision.treeDigest,
+            requiresClaudeAlias: true,
+          },
+          before.identity,
+          null,
+        );
+        const proof = {
+          ...fakeProof(leaf),
+          boundary,
+          parents,
+          parent: parents[1]!,
+          projectId,
+          checkoutWitness: witness,
+          git: { kind: "owned", gitDir: metadata, commonDir },
+        } as const satisfies ProvedTarget;
+        return { entry, placementId, witness, before, proof };
+      });
+      const first = yield* seedLink(repo, primary, commonDir, "a");
+      const second = yield* seedLink(other, secondary, gitDir, "b");
+      const excludes = yield* GitSkillExcludes.pipe(
+        Effect.provide(gitExcludesLayer.pipe(Layer.provide(Vcs.layer))),
+      );
+      const guard = { target: first.proof, environmentId };
+      const synced = yield* excludes.sync({
+        ...guard,
+        rules: { managedLinkLeaves: [leaf], slotsInUse: true },
+        verifyPaths: [".agents/skills/demo"],
+      });
+      assert.strictEqual(synced.status, "effective");
+      let writtenRuleStatus: string | undefined;
+      const targets = yield* SkillMutationTarget.pipe(
+        Effect.provide(
+          Layer.mock(SkillMutationTarget)({
+            proveDestinationRecovery: () => Effect.succeed(first.proof),
+            proveLinkPreflight: () => assert.fail("Unexpected Link preflight during recovery"),
+            sameParkMove: () => assert.fail("Unexpected park proof during recovery"),
+            sameTarget: () => assert.fail("Unexpected live target comparison during recovery"),
+          }),
+        ),
+      );
+      observers.unlink = makeLinkObserver({
+        ...h,
+        path,
+        stateDir: h.baseDir,
+        targets,
+        excludes: {
+          ...excludes,
+          sync: (input) =>
+            excludes.sync(input).pipe(
+              Effect.tap((result) =>
+                Effect.sync(() => {
+                  writtenRuleStatus = result.status;
+                }),
+              ),
+            ),
+        },
+        placementStore: h.store,
+      });
+      const { operation } = yield* h.journal.reserve(
+        {
+          issuerSessionId: SESSION_1,
+          requestId: SkillOperationRequestId.make("startup-keep-link-rule"),
+          targetIdentity: first.proof.targetIdentity,
+          kind: "unlink",
+          preconditionDigest: DIGEST_1,
+          plan: {
+            executorVersion: 1,
+            reviewIdDigest: sha256Digest("review"),
+            direction: "forward",
+            operationClass: "filesystem",
+            action: "unlink",
+            plan: {
+              version: 1,
+              mode: "link",
+              action: "unlink",
+              environmentId,
+              placementId: first.placementId,
+              expectedRowVersion: 1,
+              leaf,
+              witness: first.witness,
+              revision,
+              plannedLiteral: literal,
+              before: { ...first.before, identity: serializeSkillIdentity(first.before.identity) },
+            },
+          },
+          steps: [{ preimage: linkImage(first.before), postimage: "absent", undo: null }],
+        },
+        { projectId: primary, claims: [defaultClaim()], checkLive: Effect.succeed(true) },
+      );
+      yield* fs.remove(first.entry);
+      const report = yield* h.startup.classifyOnStart();
+      assert.deepStrictEqual(report.outcomes, [{ opId: operation.opId, status: "applied" }]);
+      const settled = yield* h.journal.findByRequest(SESSION_1, operation.requestId);
+      assert.strictEqual(settled?.finishDetails?.targets[0]?.reason, "ignore-rule-kept");
+      assert.strictEqual(writtenRuleStatus, "effective");
+      assert.include(
+        yield* fs.readFileString(path.join(commonDir.path, "info/exclude")),
+        "/.agents/skills/demo",
+      );
+      assert.strictEqual(yield* fs.readLink(second.entry), literal);
+      const placement = Option.getOrThrow(yield* h.store.findPlacementById(first.placementId));
+      assert.strictEqual(placement.placement.intent, "unlinked");
+    }).pipe(Effect.provide(runLayer)),
+  );
+
   it.effect.each(linkStartupCases)("$name", (testCase) =>
     Effect.gen(function* () {
       const path = yield* Path.Path;

@@ -48,7 +48,14 @@ import {
 import * as Reviews from "./SkillOperationReviews.ts";
 import * as Startup from "./SkillOperationStartup.ts";
 import { SkillPlacementId, SkillPlacementStore } from "./SkillPlacementStore.ts";
-import { applyLink, decodeLinkPlan, makeLinkObserver, previewLink } from "./skillLink.ts";
+import {
+  applyLink,
+  applyLinkUndo,
+  decodeLinkPlan,
+  makeLinkObserver,
+  previewLink,
+  previewLinkUndo,
+} from "./skillLink.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import { buildSkillRootClaims, skillLeafKey } from "./skillOperationClaims.ts";
 import { linkImage } from "./skillTreeObservation.ts";
@@ -88,7 +95,7 @@ type Action = Parameters<typeof previewLink>[1]["action"];
 
 const fixture = Effect.fn("skillLink.testFixture")(function* (
   unsupported = false,
-  liveCut?: "postimage" | "foreign",
+  liveCut?: "postimage" | "foreign" | "remove",
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -172,6 +179,12 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
     const { stateDir } = yield* Config.ServerConfig;
     const cutWorker = {
       ...worker,
+      removeLink: Effect.fn("skillLink.testRemoveCut")(function* (proof, expected) {
+        const removed = yield* worker.removeLink(proof, expected);
+        if (liveCut === "remove")
+          return yield* new Worker.SkillMutationWorkerError({ reason: "io" });
+        return removed;
+      }),
       placeLink: Effect.fn("skillLink.testPlaceCut")(function* (proof, expected, literal) {
         const placed = yield* worker.placeLink(proof, expected, literal);
         if (liveCut === "foreign") {
@@ -180,10 +193,13 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
           yield* fs.writeFileString(path.join(entry, "keep"), "foreign data").pipe(Effect.orDie);
           return placed;
         }
-        return yield* new Worker.SkillMutationWorkerError({ reason: "io" });
+        if (liveCut === "postimage")
+          return yield* new Worker.SkillMutationWorkerError({ reason: "io" });
+        return placed;
       }),
     } satisfies Worker.SkillMutationWorker["Service"];
     const deps = {
+      journal,
       sql: yield* SqlClient.SqlClient,
       targets: yield* Target.SkillMutationTarget,
       worker: unsupported
@@ -657,4 +673,207 @@ it.live("records a real pending Git Link publication on startup", () =>
       );
     }),
   ),
+);
+
+it.live.each([
+  "install",
+  "update",
+  "unlink",
+  "absent unlink",
+  "relink",
+  "forget",
+  "occupied forget",
+  "interrupted install",
+] as const)("undoes Link %s with the real worker and Git", (scenario) =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture(false, scenario === "interrupted install" ? "remove" : undefined);
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          const { deps, fs, entry, execute, journal, repo, relative } = h;
+          const installed = yield* execute(h.install);
+          const envelope = Option.getOrThrow(decodeOperationEnvelope(installed.planJson));
+          const { placementId, plannedLiteral } = Option.getOrThrow(decodeLinkPlan(envelope.plan));
+          const unlink = { kind: "unlink", placementId } as const;
+          const installation = scenario === "install" || scenario === "interrupted install";
+          const forget = scenario === "forget" || scenario === "occupied forget";
+          let original = installed;
+          if (scenario === "update") {
+            original = yield* execute({
+              kind: "update",
+              mode: "link",
+              placementId,
+              source: h.second,
+            });
+            assert.notStrictEqual(yield* fs.readLink(entry), plannedLiteral);
+          } else if (!installation) {
+            if (scenario === "absent unlink") yield* fs.remove(entry);
+            original = yield* execute(unlink);
+            if (scenario === "relink") original = yield* execute({ kind: "relink", placementId });
+            if (forget) {
+              if (scenario === "occupied forget") {
+                yield* fs.writeFileString(entry, "foreign");
+                git(repo, "add", "-f", relative);
+              }
+              original = yield* execute({ kind: "forget", placementId });
+            }
+          }
+          assert.strictEqual(original.status, "applied");
+          const materializations = h.materializations();
+          const inspections = h.inspections();
+          const review = yield* previewLinkUndo(deps, { ...call, opId: original.opId });
+          if (review.status !== "ready") return assert.fail(review.reason);
+          const reopensLink = scenario === "update" || scenario === "unlink";
+          const metadataOnly = forget || scenario === "absent unlink";
+          if (metadataOnly) assert.strictEqual(review.wirePreview.targets[0]?.gitEffect, "none");
+          const undo = yield* applyLinkUndo(deps, {
+            ...call,
+            reviewId: review.reviewId,
+            requestId: SkillOperationRequestId.make("undo-link"),
+          });
+          assert.strictEqual(undo.operation.status, "applied");
+          assert.strictEqual(undo.operation.undoOfOpId, original.opId);
+          assert.strictEqual(
+            (yield* journal.findById(original.opId, { includePaths: false }))?.undoneByOpId,
+            undo.operation.opId,
+          );
+          assert.strictEqual(h.materializations(), materializations + Number(reopensLink));
+          if (metadataOnly) assert.strictEqual(h.inspections(), inspections);
+          if (reopensLink) {
+            assert.strictEqual(yield* fs.readLink(entry), plannedLiteral);
+          } else if (scenario === "occupied forget") {
+            assert.strictEqual(yield* fs.readFileString(entry), "foreign");
+          } else {
+            assert.isFalse(yield* fs.exists(entry));
+          }
+          if (installation || scenario === "relink")
+            assert.notInclude(
+              yield* fs.readFileString(h.path.join(repo, ".git/info/exclude")),
+              `/${relative}\n`,
+            );
+          const found = yield* deps.placementStore.findPlacementById(placementId);
+          if (installation) {
+            assert.isTrue(Option.isNone(found));
+          } else {
+            const {
+              placement,
+              realizations: [realization],
+            } = Option.getOrThrow(found);
+            assert.strictEqual(
+              placement.intent,
+              reopensLink || scenario === "absent unlink" ? "active" : "unlinked",
+            );
+            assert.strictEqual(placement.revisionId, h.install.source.revisionId);
+            assert.strictEqual(placement.lastOperationId, undo.operation.opId);
+            assert.strictEqual(realization?.literalTarget, plannedLiteral);
+            assert.strictEqual(realization?.observedState, reopensLink ? "present" : "missing");
+            if (!reopensLink) assert.isNull(realization?.entryIdentity);
+          }
+          assert.include(yield* previewLinkUndo(deps, { ...call, opId: original.opId }), {
+            status: "refused",
+            reason: "already-undone",
+          });
+          assert.include(yield* previewLinkUndo(deps, { ...call, opId: undo.operation.opId }), {
+            status: "refused",
+            reason: "undo-unavailable",
+          });
+        }),
+      );
+    }),
+  ),
+);
+
+it.live.each([
+  "replaced link",
+  "row version",
+  "foreign disk drift",
+  "later Link",
+  "existing placement",
+] as const)("refuses Link Undo after %s", (drift) =>
+  live(
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      yield* fx.use(
+        Effect.fn(function* (h) {
+          const { deps, fs, entry, execute } = h;
+          const installed = yield* execute(h.install);
+          const envelope = Option.getOrThrow(decodeOperationEnvelope(installed.planJson));
+          const { placementId, plannedLiteral } = Option.getOrThrow(decodeLinkPlan(envelope.plan));
+          let original = installed;
+          if (drift === "replaced link") {
+            yield* fs.rename(entry, entry + ".old");
+            yield* fs.symlink(plannedLiteral, entry);
+          } else if (drift === "row version") {
+            yield* deps.sql`UPDATE skill_placements SET row_version = row_version + 1 WHERE placement_id = ${placementId}`;
+          } else {
+            yield* execute({ kind: "unlink", placementId });
+            original = yield* execute({ kind: "forget", placementId });
+            if (drift === "foreign disk drift") yield* fs.writeFileString(entry, "foreign");
+            if (drift === "later Link") {
+              yield* h.installId();
+              yield* fs.remove(entry);
+            }
+            if (drift === "existing placement") {
+              const forgotten = Option.getOrThrow(decodeOperationEnvelope(original.planJson));
+              const { forgetSnapshot, expectedRowVersion } = Option.getOrThrow(
+                decodeLinkPlan(forgotten.plan),
+              );
+              yield* deps.placementStore.transitionLinkPlacementCas(
+                { placementId, expectedRowVersion, lastOperationId: null },
+                { kind: "restore", snapshot: forgetSnapshot! },
+              );
+            }
+          }
+          assert.include(yield* previewLinkUndo(deps, { ...call, opId: original.opId }), {
+            status: "refused",
+            reason: "undo-unavailable",
+          });
+        }),
+      );
+    }),
+  ),
+);
+
+it.live.each(["update", "unlink"] as const)(
+  "rejects an Undo %s materialization with a different tree digest",
+  (kind) =>
+    live(
+      Effect.gen(function* () {
+        const fx = yield* fixture();
+        yield* fx.use(
+          Effect.fn(function* (h) {
+            const placementId = yield* h.installId();
+            const original = yield* h.execute(
+              kind === "update"
+                ? { kind, mode: "link", source: h.second, placementId }
+                : { kind, placementId },
+            );
+            const { deps } = h;
+            const review = yield* previewLinkUndo(deps, { ...call, opId: original.opId });
+            if (review.status !== "ready") return assert.fail(review.reason);
+            const changedCache = {
+              materialize: (ref: SkillPlacementLibraryRef) =>
+                deps.materializer.materialize(ref).pipe(
+                  Effect.map((cached) => ({
+                    ...cached,
+                    treeDigest: sha256Digest("different tree"),
+                  })),
+                ),
+            };
+            const result = yield* Effect.result(
+              applyLinkUndo(
+                { ...deps, materializer: changedCache },
+                {
+                  ...call,
+                  reviewId: review.reviewId,
+                  requestId: SkillOperationRequestId.make("undo-cache-drift"),
+                },
+              ),
+            );
+            assert.isTrue(Result.isFailure(result));
+            if (Result.isFailure(result)) assert.strictEqual(result.failure.reason, "changed");
+          }),
+        );
+      }),
+    ),
 );
