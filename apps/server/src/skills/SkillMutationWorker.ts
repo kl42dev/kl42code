@@ -8,6 +8,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -70,6 +71,7 @@ export const SkillMutationWorkerConfig = Context.Reference<{
   readonly launch?: () => SkillMutationWorkerLaunchSpec;
   readonly killChild?: (child: NodeChildProcess.ChildProcess) => void;
   readonly stopGraceMs?: number;
+  readonly idleTimeoutMs?: number;
   readonly jobTimeoutMs?: number;
   readonly onEvent?: (event: SkillMutationWorkerEvent) => void;
 }>("t3/skills/SkillMutationWorkerConfig", { defaultValue: () => ({}) });
@@ -206,12 +208,15 @@ const make = Effect.gen(function* () {
   const config = yield* SkillMutationWorkerConfig;
   const serviceScope = yield* Effect.scope;
   const { stopGraceMs = 5_000, jobTimeoutMs = 30_000, onEvent: emit } = config;
+  const idleTimeoutMs = config.idleTimeoutMs ?? 5 * 60_000;
   const killChild = config.killChild ?? ((c) => c.kill("SIGKILL"));
   const lock = Semaphore.makeUnsafe(1);
   let activeChild: ChildState | null = null;
   let retiringChild: ChildState | null = null;
   let closed = false;
   let nextId = 0;
+  let idleGeneration = 0;
+  let idleFiber: Fiber.Fiber<void, never> | null = null;
 
   const killIfAlive = (s: ChildState) => {
     if (!s.didExit && s.child.exitCode === null && s.child.signalCode === null)
@@ -294,7 +299,7 @@ const make = Effect.gen(function* () {
     child
       .on("message", (raw) => onMessage(s, raw))
       .on("error", () => (child.pid === undefined ? onExit(s) : loseChild(s)))
-      .once("disconnect", () => (!closed || s.pending !== null) && loseChild(s))
+      .once("disconnect", () => (s.pending || (!closed && activeChild === s)) && loseChild(s))
       .once("exit", (code, signal) =>
         onExit(s, () => emit?.({ type: "exit", pid: s.pid, code, signal })),
       );
@@ -306,6 +311,7 @@ const make = Effect.gen(function* () {
     serviceScope,
     Effect.gen(function* () {
       closed = true;
+      if (idleFiber) yield* Fiber.interrupt(idleFiber);
       const s = activeChild;
       if (s) {
         if (s.pending) yield* waitTimed(Effect.exit(Deferred.await(s.pending.done)), stopGraceMs);
@@ -329,6 +335,8 @@ const make = Effect.gen(function* () {
       Effect.uninterruptible(
         Effect.gen(function* () {
           if (closed) return yield* fail("worker-lost");
+          idleGeneration++;
+          if (idleFiber) yield* Fiber.interrupt(idleFiber);
           if (activeChild && !activeChild.child.connected) loseChild(activeChild);
           if (retiringChild && !(yield* awaitRetirement(retiringChild, jobTimeoutMs)))
             return yield* fail("worker-lost");
@@ -342,7 +350,24 @@ const make = Effect.gen(function* () {
             () => s.child.send(msg, (e) => e !== null && loseChild(s)),
             () => loseChild(s),
           );
-          return (yield* awaitOrLose(s, p.done)) as A;
+          const result = yield* Effect.exit(awaitOrLose(s, p.done));
+          if (!closed && activeChild && activeChild.pending === null && idleTimeoutMs > 0) {
+            const target = activeChild;
+            const generation = ++idleGeneration;
+            // A job holding the permit must be able to cancel a timer waiting for it.
+            const retire = Effect.gen(function* () {
+              if (closed || activeChild !== target || idleGeneration !== generation) return;
+              if (target.pending !== null) return;
+              activeChild = null;
+              if (target.child.connected) tryRun(() => target.child.disconnect());
+              if (Option.isNone(yield* waitTimed(Deferred.await(target.exited), 500)))
+                loseChild(target);
+              yield* awaitRetirement(target, stopGraceMs);
+            }).pipe(Effect.uninterruptible, lock.withPermits(1));
+            const idle = Effect.andThen(Effect.sleep(Duration.millis(idleTimeoutMs)), retire);
+            idleFiber = yield* Effect.forkIn(Effect.interruptible(idle), serviceScope);
+          }
+          return (yield* result) as A;
         }),
       ),
     );

@@ -697,6 +697,88 @@ describe("SkillMutationWorker", () => {
   );
 
   it.effect(
+    "reuses a busy worker, resets its idle deadline, and respawns after a clean idle exit",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const executable = yield* HostProcess.ExecutablePath;
+          const started = yield* Deferred.make<number>();
+          const idleExit = yield* Deferred.make<Worker.SkillMutationWorkerEvent>();
+          const events: Worker.SkillMutationWorkerEvent[] = [];
+          let kills = 0;
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const observe = worker.observe(fx.proof("idle"));
+            const spawns = () => events.filter((event) => event.type === "spawn");
+            assert.deepStrictEqual(yield* observe, ABSENT);
+            assert.deepStrictEqual(yield* observe, ABSENT);
+            assert.lengthOf(spawns(), 1);
+
+            yield* TestClock.adjust(Duration.millis(999));
+            const inFlight = yield* Effect.forkChild(observe, { startImmediately: true });
+            const pid = yield* Deferred.await(started);
+            yield* TestClock.adjust(Duration.millis(1));
+            process.kill(pid, "SIGUSR2");
+            assert.deepStrictEqual(yield* Fiber.join(inFlight), ABSENT);
+
+            yield* TestClock.adjust(Duration.millis(999));
+            assert.deepStrictEqual(yield* observe, ABSENT);
+            assert.lengthOf(spawns(), 1);
+
+            yield* TestClock.adjust(Duration.millis(1_000));
+            assert.deepStrictEqual(yield* Deferred.await(idleExit), {
+              type: "exit",
+              pid,
+              code: 0,
+              signal: null,
+            });
+            assert.strictEqual(kills, 0);
+            assert.deepStrictEqual(yield* observe, ABSENT);
+            assert.lengthOf(spawns(), 2);
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              idleTimeoutMs: 1_000,
+              launch: () => ({
+                command: executable,
+                args: [
+                  "-e",
+                  `
+                    process.send({ type: "ready", copyMaskProbes: 1 });
+                    process.on("message", ({ id }) => {
+                      const reply = () => process.send({
+                        type: "result", id, ok: true, value: { kind: "absent" }, copyMaskProbes: 1,
+                      });
+                      if (id !== 3) return reply();
+                      process.once("SIGUSR2", reply);
+                      process.send({ type: "started", id });
+                    });
+                    process.once("disconnect", () => process.exit(0));
+                  `,
+                ],
+                cwd: "/",
+                env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+              }),
+              onEvent: (event) => {
+                events.push(event);
+                if (event.type === "started" && event.id === 3) {
+                  Deferred.doneUnsafe(started, Exit.succeed(event.pid));
+                }
+                if (event.type === "exit") Deferred.doneUnsafe(idleExit, Exit.succeed(event));
+              },
+              killChild: (child) => {
+                kills += 1;
+                child.kill("SIGKILL");
+              },
+            }),
+          );
+        }),
+      ),
+  );
+
+  it.effect(
     "settles with worker-lost on lost reply or bad correlation id and drives shutdown deadline with the controlled clock",
     () =>
       withNode(
