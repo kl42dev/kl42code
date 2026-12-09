@@ -37,6 +37,7 @@ import { runMigrations } from "../persistence/Migrations.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import { SKILL_TREE_ARCHIVE_MAX_ENTRIES, encodeSkillTreeArchive } from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
+import { linkImage as encodeLinkImage } from "./skillTreeObservation.ts";
 import {
   alterParkStats,
   parkIdentityReader,
@@ -1237,6 +1238,78 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       }),
   );
 
+  it.effect.each(["leaf", "swap"] as const)(
+    "observes a foreign directory at the %s without descent",
+    (name) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        const leaf = name === "leaf" ? fx.leaf : swap;
+        const slot = name === "leaf" ? undefined : ({ kind: "swap", operationId: opId } as const);
+        const location = fx.path.join(fx.parent, leaf);
+        NodeFS.mkdirSync(fx.path.join(location, "deep", "deeper"), { recursive: true });
+        NodeFS.writeFileSync(fx.path.join(location, "deep", "deeper", "private"), "personal");
+        const opened: string[] = [];
+        let listings = 0;
+        const load: typeof openSkillTreeNative = (...args) => {
+          const library = openSkillTreeNative(...args);
+          return {
+            ...library,
+            native: {
+              ...library.native,
+              openDirectory(fd, name) {
+                opened.push(name);
+                return library.native.openDirectory(fd, name);
+              },
+              names(fd, options) {
+                listings++;
+                return library.native.names(fd, options);
+              },
+            },
+          };
+        };
+        const observed = yield* onTree((tree) => tree.observeLink(fx.proof(), slot)).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, load),
+        );
+        expect(opened).not.toContain(leaf);
+        expect(listings).toBe(0);
+        const { dev, ino } = NodeFS.lstatSync(location, { bigint: true });
+        expect(observed).toMatchObject({ kind: "directory", identity: { dev, ino } });
+        expect(encodeLinkImage(observed)).toBe("other:directory");
+      }),
+  );
+
+  it.effect.each(["before", "after"] as const)(
+    "classifies a symlink removed %s readlink as other",
+    (when) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        NodeFS.symlinkSync(fx.materialized, fx.location);
+        const load: typeof openSkillTreeNative = (...args) => {
+          const library = openSkillTreeNative(...args);
+          return {
+            ...library,
+            native: {
+              ...library.native,
+              readlink(fd, name) {
+                if (when === "before") NodeFS.unlinkSync(fx.location);
+                const target = library.native.readlink(fd, name);
+                if (when === "after") NodeFS.unlinkSync(fx.location);
+                return target;
+              },
+            },
+          };
+        };
+        const observed = yield* onTree((tree) => tree.observeLink(fx.proof())).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, load),
+        );
+        expect(observed).toEqual({ kind: "other" });
+      }),
+  );
+
   it.effect("checks a link's reviewed literal even when the identity is unchanged", () =>
     Effect.gen(function* () {
       if (!(yield* isPosix)) return;
@@ -1537,7 +1610,7 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
     }),
   );
 
-  it.effect.each(["ENOENT", "ENOSYS", "EOPNOTSUPP", "ESTALE"] as const)(
+  it.effect.each(["ENOENT", "ENOSYS", "EOPNOTSUPP", "ESTALE", "EINVAL"] as const)(
     "reports %s from a failed exchange and clears the verified staging link",
     (code) =>
       Effect.gen(function* () {
@@ -3442,3 +3515,17 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       }),
   );
 });
+
+it.live("classifies a hard-linked symlink as other", () =>
+  Effect.gen(function* () {
+    if (!(yield* isPosix)) return;
+    const fx = yield* fixture();
+    NodeFS.symlinkSync(fx.materialized, fx.location);
+    NodeChildProcess.execFileSync("/bin/ln", ["-P", fx.location, fx.path.join(fx.temp, "extra")], {
+      stdio: "ignore",
+    });
+    expect(NodeFS.lstatSync(fx.location).nlink).toBe(2);
+    const tree = yield* Tree.SkillMutationTree;
+    expect(yield* tree.observeLink(fx.proof())).toEqual({ kind: "other" });
+  }).pipe(Effect.provide(Tree.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);

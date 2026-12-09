@@ -53,6 +53,7 @@ import {
   observeSkillTree,
   sameStat,
   SkillTreeObservationError,
+  type LinkObservation,
   type SkillTreeCaptureResult,
   type SkillTreeImage,
 } from "./skillTreeObservation.ts";
@@ -74,18 +75,8 @@ const isTargetError = Schema.is(SkillMutationTargetError);
 
 const absent = { kind: "absent" } as const;
 type Absent = typeof absent;
-type Link = {
-  readonly kind: "link";
-  readonly target: string;
-  readonly identity: SkillTreeIdentity;
-};
-type Entry =
-  | Absent
-  | Link
-  | {
-      readonly kind: "file" | "directory" | "special";
-      readonly identity: SkillTreeIdentity;
-    };
+type Link = Extract<LinkObservation, { kind: "link" }>;
+type Entry = Exclude<LinkObservation, { kind: "other" }>;
 export type SetupImage = readonly [SkillTreeIdentity | null, SkillTreeIdentity | null];
 export type ParkParentImage = readonly [SkillTreeIdentity | null, SkillTreeIdentity | null];
 export type SetupDirectoryTarget = "agents" | "agents-skills" | "claude";
@@ -125,6 +116,7 @@ type Slot = {
   readonly operationId: SkillOperationId;
   readonly kind: "stage" | "quarantine" | "swap";
 };
+type SwapSlot = Slot & { readonly kind: "swap" };
 type RootSlot = Slot & { readonly kind: "stage" | "quarantine" };
 type ObserveArgs = [proof: ProvedTarget, slot?: Slot] | [proof: ProvedSetupParents, slot: RootSlot];
 type Mutation<A> = Effect.Effect<A, SkillMutationTreeError>;
@@ -184,6 +176,7 @@ export class SkillMutationTree extends Context.Service<
       operationId: SkillOperationId,
     ) => Mutation<Link>;
     readonly removeLink: (proof: ProvedTarget, expected: Link) => Mutation<Absent>;
+    readonly observeLink: (proof: ProvedTarget, slot?: SwapSlot) => Mutation<LinkObservation>;
     readonly observe: (...args: ObserveArgs) => Mutation<Entry | SkillTreeImage>;
     readonly captureTree: (
       proof: ProvedTarget,
@@ -1415,6 +1408,13 @@ const make = Effect.gen(function* () {
       } catch (error) {
         clearTemporary();
         held.changed = false;
+        if (isSkillTreeNativeError(error) && error.code === "EINVAL") {
+          throw new SkillTreeNativeError({
+            call: error.call,
+            code: error.code,
+            reason: "unsupported",
+          });
+        }
         throw error;
       }
       if (!sameEntry(readEntry(native, parent, leaf), newLink)) conflict();
@@ -1467,6 +1467,29 @@ const make = Effect.gen(function* () {
       native.sync(parent);
       expectAbsent(native, parent, proof.leaf);
       return absent;
+    });
+  });
+
+  const observeLink = Effect.fn("SkillMutationTree.observeLink")(function* (
+    proof: ProvedTarget,
+    slot?: SwapSlot,
+  ) {
+    return yield* atRoot(proof, ({ native }, _root, parent): LinkObservation => {
+      const leaf = slot === undefined ? proof.leaf : slotName("swap", slot.operationId);
+      const stat = native.statAt(parent, leaf);
+      if (stat === null) return absent;
+      const identity = pickSkillTreeIdentity(stat);
+      if (stat.kind !== "link") return { kind: stat.kind, identity };
+      if (stat.nlink !== 1) return { kind: "other" };
+      let target: string;
+      try {
+        target = native.readlink(parent, leaf);
+      } catch (error) {
+        if (!sameStat(stat, native.statAt(parent, leaf))) return { kind: "other" };
+        throw error;
+      }
+      if (!sameStat(stat, native.statAt(parent, leaf))) return { kind: "other" };
+      return { kind: "link", identity, target };
     });
   });
 
@@ -1762,6 +1785,7 @@ const make = Effect.gen(function* () {
     placeLink,
     replaceLink,
     removeLink,
+    observeLink,
     observe,
     captureTree,
     publishCopy,

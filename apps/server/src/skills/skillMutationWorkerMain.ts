@@ -51,6 +51,7 @@ import {
   SkillTreeObservationError,
   SkillTreeObservationLimitKindSchema,
   summarizeSkillTreeImage,
+  type LinkObservation,
   type SkillTreeSummary,
 } from "./skillTreeObservation.ts";
 
@@ -161,6 +162,8 @@ const ParkMoveS = Struct({
 });
 const SetupDirectoryTargetS = Lits(["agents", "agents-skills", "claude"]);
 const LinkS = Struct({ kind: Lit("link"), target: Str, identity: IdS });
+const NonLinkEntryS = Struct({ kind: Lits(["file", "directory", "special"]), identity: IdS });
+const LinkObservationS = Union([AbsentS, LinkS, NonLinkEntryS, Struct({ kind: Lit("other") })]);
 const SetupDirectoryObservationS = Union([
   AbsentS,
   Struct({
@@ -284,6 +287,20 @@ const JobS = Union([
   Struct({
     op: Lit("verifyArchive"),
     archive: ArchiveFileSourceS,
+  }),
+  Struct({ op: Lit("placeLink"), proof: TargetProofS, expected: AbsentS, materialized: Str }),
+  Struct({
+    op: Lit("replaceLink"),
+    proof: TargetProofS,
+    expected: LinkS,
+    materialized: Str,
+    operationId: OpId,
+  }),
+  Struct({ op: Lit("removeLink"), proof: TargetProofS, expected: LinkS }),
+  Struct({
+    op: Lit("observeLink"),
+    proof: TargetProofS,
+    slot: opt(Struct({ kind: Lit("swap"), operationId: OpId })),
   }),
   Struct({ op: Lit("observe"), proof: TargetProofS, slot: opt(SlotS) }),
   Struct({ op: Lit("observe"), proof: SetupProofS, slot: RootSlotS }),
@@ -498,6 +515,7 @@ export type SkillMutationWorkerJob = Job;
 export type SkillMutationWorkerSerializedError = SerErr;
 export type SkillMutationWorkerMessage = typeof WorkerMessageS.Type;
 export type SkillMutationWorkerResult =
+  | LinkObservation
   | ObserveSummaryWorkerResult
   | ParkEndpointsWorkerResult
   | ObserveEntriesWorkerResult
@@ -526,6 +544,10 @@ const RESULT_DECODERS = {
   verifyArchive: dec(VerifyArchiveResultS),
   quarantine: decodeTreeSummary,
   restore: decodeTreeSummary,
+  placeLink: dec(LinkS),
+  replaceLink: dec(LinkS),
+  removeLink: dec(AbsentS),
+  observeLink: dec(LinkObservationS),
   observe: dec(ObserveSummaryResultS),
   observeEntries: dec(ObserveResultS),
   discard: dec(AbsentS),
@@ -840,7 +862,9 @@ export function decodeWorkerJob(
     tooLong(p.boundary.path) ||
     p.parents.some((d) => d !== null && tooLong(d.path)) ||
     (isTarget(p) && (tooLong(p.parent.path) || tooLong(p.leaf))) ||
-    (job.op === "removeSetupClaudeAlias" && tooLong(job.expected.target))
+    ((job.op === "placeLink" || job.op === "replaceLink") && tooLong(job.materialized)) ||
+    ((job.op === "replaceLink" || job.op === "removeLink" || job.op === "removeSetupClaudeAlias") &&
+      tooLong(job.expected.target))
   )
     return TOO_LARGE;
   if (job.op === "captureTree") {
@@ -1412,6 +1436,11 @@ const runJobInChild = (
       toS(j.proof),
       j.includeClaude === undefined ? undefined : { includeClaude: j.includeClaude },
     );
+  if (j.op === "placeLink") return t.placeLink(toT(j.proof), j.expected, j.materialized);
+  if (j.op === "replaceLink")
+    return t.replaceLink(toT(j.proof), j.expected, j.materialized, j.operationId);
+  if (j.op === "removeLink") return t.removeLink(toT(j.proof), j.expected);
+  if (j.op === "observeLink") return t.observeLink(toT(j.proof), j.slot);
   const observed = isTarget(j.proof)
     ? j.slot === undefined
       ? t.observe(toT(j.proof))

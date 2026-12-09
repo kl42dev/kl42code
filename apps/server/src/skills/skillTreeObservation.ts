@@ -26,6 +26,19 @@ import {
 } from "./skillIdentity.ts";
 import type { SkillTreeNative, SkillTreeStat } from "./skillTreeNative.ts";
 
+export type LinkObservation =
+  | { readonly kind: "absent" }
+  | { readonly kind: "other" }
+  | { readonly kind: "link"; readonly target: string; readonly identity: SkillTreeIdentity }
+  | { readonly kind: "file" | "directory" | "special"; readonly identity: SkillTreeIdentity };
+
+export function linkImage(observation: LinkObservation): string {
+  if (observation.kind === "absent") return "absent";
+  if (observation.kind === "link")
+    return `link:${sha256Digest(observation.target).slice("sha256:".length)}`;
+  return `other:${observation.kind}`;
+}
+
 export const SkillTreeObservationLimitKindSchema = Schema.Literals([
   "file-bytes",
   "total-bytes",
