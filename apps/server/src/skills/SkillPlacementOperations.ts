@@ -16,7 +16,6 @@ import { requireSkillMutationAuthority } from "./SkillMutationTarget.ts";
 import * as Executor from "./SkillOperationExecutor.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import { decodeOperationEnvelope } from "./SkillOperationObservation.ts";
-import { decodeLinkPlan } from "./skillLink.ts";
 import {
   decodeSkillHistoryCursor,
   toSkillApplyTargets,
@@ -224,7 +223,10 @@ const make = Effect.gen(function* () {
             return yield* new Ops.SkillOperationError({
               reason: row.status === "repair-required" ? "repair-required" : "undo-unavailable",
             });
-          const isLink = Option.isSome(decodeLinkPlan(envelope.plan));
+          const isLink =
+            kind === "update"
+              ? envelope.action.endsWith("-link")
+              : kind !== "setup" && kind !== "install-copy" && kind !== "remove-copy";
           if (isLink && input.purpose === "repair")
             return yield* new Ops.SkillOperationError({ reason: "undo-unavailable" });
           const action: Action =

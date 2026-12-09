@@ -16,13 +16,17 @@ import {
   ThreadId,
   type OrchestrationV2AppThread,
 } from "@t3tools/contracts";
-import type {
+import {
   LibraryComponentId,
-  LibraryContentDigest,
   LibraryPackageId,
   LibraryRevisionId,
+  type LibraryContentDigest,
 } from "@t3tools/contracts/library";
-import { SkillOperationRequestId, type SkillOperationId } from "@t3tools/contracts/skillOperations";
+import {
+  SkillOperationId,
+  SkillOperationRequestId,
+  SkillOperationReviewId,
+} from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
@@ -654,7 +658,7 @@ describe("SkillPlacements Link facade", () => {
             const repo = { target: proved, environmentId: ENV_ID };
             const stageStaleRule = excludes.sync({
               ...repo,
-              rules: { managedLinkLeaves: ["stale-link"], slotsInUse: true },
+              rules: { managedLinkLeaves: [leaf], slotsInUse: true },
               verifyPaths: [],
             });
             const importVersion = (description: string) =>
@@ -668,7 +672,7 @@ describe("SkillPlacements Link facade", () => {
             const assertRule = Effect.fn("test.assertStaleRule")(function* (present: boolean) {
               const rules = yield* excludes.inspect(repo);
               if (rules.status !== "ok") return assert.fail("Expected an owned exclude file");
-              assert.deepStrictEqual(rules.managedLeaves, present ? ["stale-link"] : []);
+              assert.deepStrictEqual(rules.managedLeaves, present ? [leaf] : []);
             });
             assert.strictEqual((yield* stageStaleRule).status, "effective");
             yield* assertRule(true);
@@ -727,6 +731,52 @@ describe("SkillPlacements Link facade", () => {
           );
         }),
       ),
+  );
+
+  it.live("returns link-unavailable for Link methods when LibraryMaterializer is absent", () =>
+    withNode(
+      Effect.gen(function* () {
+        const fx = yield* createFixture();
+        yield* Effect.gen(function* () {
+          const placements = yield* SkillPlacements;
+          const context = { session: SESSION, environmentId: ENV_ID };
+          const source = {
+            packageId: LibraryPackageId.make("missing-materializer"),
+            revisionId: LibraryRevisionId.make("sha256:" + "a".repeat(64)),
+            componentId: LibraryComponentId.make("demo"),
+          };
+          const reviewId = SkillOperationReviewId.make("0".repeat(32));
+          const opId = SkillOperationId.make("0".repeat(32));
+          const requestId = SkillOperationRequestId.make("missing-materializer");
+
+          assert.deepStrictEqual(
+            yield* placements.previewLink({
+              ...context,
+              action: {
+                kind: "install-link",
+                source,
+                destination: { kind: "environment" },
+                leaf: "demo",
+              },
+            }),
+            { status: "refused", reason: "link-unavailable" },
+          );
+          assert.deepStrictEqual(yield* placements.previewLinkUndo({ ...context, opId }), {
+            status: "refused",
+            reason: "link-unavailable",
+          });
+          assert.strictEqual(
+            (yield* Effect.flip(placements.applyLink({ ...context, reviewId, requestId }))).reason,
+            "link-unavailable",
+          );
+          assert.strictEqual(
+            (yield* Effect.flip(placements.applyLinkUndo({ ...context, reviewId, requestId })))
+              .reason,
+            "link-unavailable",
+          );
+        }).pipe(Effect.provide(fx.buildRuntimeLayer()));
+      }),
+    ),
   );
 });
 

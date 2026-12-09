@@ -425,6 +425,69 @@ it.layer(platformServices)("SkillPlacementOperations", (it) => {
       }),
   );
 
+  it.effect("routes an undecodable Link update row to Link Undo and refuses Link repair", () =>
+    Effect.gen(function* () {
+      const h = yield* makeSetupHarness();
+      const session = yield* bindingFor().pipe(Effect.provide(fixture({ sql: h.sql })));
+      const { operation } = yield* h.journal.reserve({
+        issuerSessionId: session.sessionId,
+        requestId: Ops.SkillOperationRequestId.make("undecodable-update-link"),
+        kind: "update",
+        targetIdentity: wireTarget,
+        preconditionDigest: "a".repeat(64),
+        plan: {
+          executorVersion: 1,
+          reviewIdDigest: "sha256:" + "a".repeat(64),
+          operationClass: "filesystem",
+          direction: "forward",
+          action: "update-link",
+          plan: { version: 99, mode: "link" },
+        },
+        steps: [{ preimage: "before", postimage: "after", undo: null }],
+      });
+      yield* h.journal.markStepDone(operation.opId, 0);
+      yield* h.journal.finish(operation.opId, "applied");
+      yield* Effect.gen(function* () {
+        const operations = yield* Operations.SkillPlacementOperations;
+        const input = { opId: operation.opId, operationClass: "filesystem" } as const;
+        assert.deepStrictEqual(
+          yield* operations.previewUndo(session, { ...input, purpose: "undo" }),
+          {
+            kind: "refused",
+            action: { kind: "update", mode: "link" },
+            direction: "undo",
+            targets: [],
+            reason: linkRefusal.reason,
+            correctiveAction: linkRefusal.correctiveAction,
+          },
+        );
+        const repair = yield* Effect.flip(
+          operations.previewUndo(session, {
+            ...input,
+            purpose: "repair",
+            disposition: "acknowledge",
+          }),
+        );
+        assert.strictEqual(repair.reason, "undo-unavailable");
+      }).pipe(
+        Effect.provide(
+          fixture({
+            sql: h.sql,
+            journal: h.journal,
+            executor: h.executor,
+            placements: {
+              previewLinkUndo: (input) =>
+                Effect.sync(() => {
+                  assert.strictEqual(input.opId, operation.opId);
+                  return linkRefusal;
+                }),
+            },
+          }),
+        ),
+      );
+    }),
+  );
+
   it.effect(
     "checks checkout Relink before admission and maps a Copy Update budget refusal with its action",
     () =>
