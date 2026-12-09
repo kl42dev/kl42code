@@ -38,6 +38,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
 import * as ServerConfig from "../config.ts";
+import * as Materializer from "../library/LibraryMaterializer.ts";
 import * as PackageLibrary from "../library/PackageLibrary.ts";
 import { SKILL_MATERIALIZATION_LIMITS } from "../library/librarySkillMaterializationPlan.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -61,6 +62,7 @@ import { SkillPlacementId, SkillPlacementStore } from "./SkillPlacementStore.ts"
 import { SkillPlacements } from "./SkillPlacements.ts";
 import { verifyCopyProvenance, type CopyProvenanceFileInput } from "./skillCopyProvenance.ts";
 import { decodeCopyPersistedPlan, makeCopyStartupObserver } from "./skillCopyRecovery.ts";
+import { decodeLinkPlan, previewLink } from "./skillLink.ts";
 import { syncLinkRules } from "./skillLinkRules.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
@@ -242,6 +244,10 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
     readonly wrapLibrary?: typeof options extends undefined
       ? never
       : NonNullable<typeof options>["wrapLibrary"];
+    readonly withMaterializer?: boolean;
+    readonly wrapExecutor?: (
+      executor: Executor.SkillOperationExecutor["Service"],
+    ) => Executor.SkillOperationExecutor["Service"];
     readonly baseDirOverride?: string;
     readonly loadNative?: typeof openSkillTreeNative;
     readonly workerConfig?: {
@@ -361,7 +367,17 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
       Layer.provideMerge(core),
     );
 
-    return SkillPlacements.layer.pipe(Layer.provideMerge(runtimeCore));
+    const executor = layerOptions?.wrapExecutor;
+    const runtime = executor
+      ? Layer.effect(
+          Executor.SkillOperationExecutor,
+          Effect.map(Executor.SkillOperationExecutor, executor),
+        ).pipe(Layer.provideMerge(runtimeCore))
+      : runtimeCore;
+    return SkillPlacements.layer.pipe(
+      Layer.provideMerge(layerOptions?.withMaterializer ? Materializer.layer : Layer.empty),
+      Layer.provideMerge(runtime),
+    );
   };
 
   const buildSourceRuntimeLayer = (
@@ -529,6 +545,190 @@ const isPosixHost = Effect.gen(function* () {
 
 const withNode = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+describe("SkillPlacements Link facade", () => {
+  it.live("installs, updates, unlinks, relinks, forgets and undoes Link through the service", () =>
+    withNode(
+      Effect.gen(function* () {
+        if (!(yield* isPosixHost)) return;
+        const fx = yield* createFixture();
+        yield* Effect.gen(function* () {
+          const placements = yield* SkillPlacements;
+          const library = yield* PackageLibrary.PackageLibrary;
+          const store = yield* SkillPlacementStore;
+          yield* (yield* Executor.SkillOperationExecutor).classifyOnStart();
+          const context = { session: SESSION, environmentId: ENV_ID };
+          const destination = { kind: "registered", projectId: PROJECT_1 } as const;
+          const leaf = "demo";
+          const entry = fx.path.join(fx.repo, ".agents", "skills", leaf);
+          const first = yield* fx.importPackage(library, {
+            packageId: "link-facade",
+            componentId: leaf,
+            skillMd: "---\nname: demo\ndescription: First\n---\n",
+          });
+          const second = yield* fx.importPackage(library, {
+            packageId: "link-facade",
+            componentId: leaf,
+            skillMd: "---\nname: demo\ndescription: Second\n---\n",
+          });
+          const literals = new Set<string>();
+          yield* Effect.addFinalizer(() =>
+            Effect.forEach(literals, (literal) => fx.fs.chmod(literal, 0o700), {
+              discard: true,
+            }).pipe(Effect.orDie),
+          );
+          const run = Effect.fn("test.applyLinkPlacement")(function* (
+            action: Parameters<typeof previewLink>[1]["action"],
+            request: string = action.kind,
+          ) {
+            const preview = yield* placements.previewLink({ ...context, action });
+            if (preview.status !== "ready") return assert.fail(preview.reason);
+            const { operation } = yield* placements.applyLink({
+              ...context,
+              reviewId: preview.reviewId,
+              requestId: SkillOperationRequestId.make(request),
+            });
+            assert.strictEqual(operation.status, "applied");
+            return operation;
+          });
+          const installed = yield* run({ kind: "install-link", source: first, destination, leaf });
+          const { placementId, plannedLiteral } = Option.getOrThrow(
+            Option.flatMap(decodeOperationEnvelope(installed.planJson), ({ plan }) =>
+              decodeLinkPlan(plan),
+            ),
+          );
+          literals.add(plannedLiteral);
+          assert.strictEqual(yield* fx.fs.readLink(entry), plannedLiteral);
+          yield* run({ kind: "update", mode: "link", placementId, source: second });
+          const updatedLiteral = yield* fx.fs.readLink(entry);
+          literals.add(updatedLiteral);
+          assert.notStrictEqual(updatedLiteral, plannedLiteral);
+          yield* run({ kind: "unlink", placementId });
+          assert.isFalse(yield* fx.fs.exists(entry));
+          yield* run({ kind: "relink", placementId });
+          assert.strictEqual(yield* fx.fs.readLink(entry), updatedLiteral);
+          const occupied = yield* placements.previewLink({
+            ...context,
+            action: { kind: "forget", placementId },
+          });
+          assert.strictEqual(occupied.status, "refused");
+          yield* run({ kind: "unlink", placementId }, "unlink-again");
+          const forgotten = yield* run({ kind: "forget", placementId });
+          assert.isTrue(Option.isNone(yield* store.findPlacementById(placementId)));
+          const undo = yield* placements.previewLinkUndo({ ...context, opId: forgotten.opId });
+          if (undo.status !== "ready") return assert.fail(undo.reason);
+          const restored = yield* placements.applyLinkUndo({
+            ...context,
+            reviewId: undo.reviewId,
+            requestId: SkillOperationRequestId.make("undo-forget"),
+          });
+          assert.strictEqual(restored.operation.status, "applied");
+          assert.strictEqual(restored.operation.undoOfOpId, forgotten.opId);
+          const row = Option.getOrThrow(yield* store.findPlacementById(placementId));
+          assert.strictEqual(row.placement.intent, "unlinked");
+          assert.strictEqual(row.placement.revisionId, second.revisionId);
+          assert.isFalse(yield* fx.fs.exists(entry));
+        }).pipe(Effect.provide(fx.buildRuntimeLayer({ withMaterializer: true })));
+      }),
+    ),
+  );
+
+  it.live.each(["available", "busy"] as const)(
+    "cleans stale Link rules after Copy Install and Update when %s",
+    (permit) =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const store = yield* SkillPlacementStore;
+            const excludes = yield* Excludes.GitSkillExcludes;
+            const targets = yield* Target.SkillMutationTarget;
+            yield* (yield* Executor.SkillOperationExecutor).classifyOnStart();
+            const context = { session: SESSION, environmentId: ENV_ID };
+            const destination = { kind: "registered", projectId: PROJECT_1 } as const;
+            const leaf = "demo";
+            const proved = yield* targets.proveDestination(SESSION, destination, leaf);
+            const repo = { target: proved, environmentId: ENV_ID };
+            const stageStaleRule = excludes.sync({
+              ...repo,
+              rules: { managedLinkLeaves: ["stale-link"], slotsInUse: true },
+              verifyPaths: [],
+            });
+            const importVersion = (description: string) =>
+              fx.importPackage(library, {
+                packageId: "copy-rule-cleanup",
+                componentId: leaf,
+                skillMd: `---\nname: demo\ndescription: ${description}\n---\n`,
+              });
+            const ref = yield* importVersion("First");
+            const updateRef = yield* importVersion("Second");
+            const assertRule = Effect.fn("test.assertStaleRule")(function* (present: boolean) {
+              const rules = yield* excludes.inspect(repo);
+              if (rules.status !== "ok") return assert.fail("Expected an owned exclude file");
+              assert.deepStrictEqual(rules.managedLeaves, present ? ["stale-link"] : []);
+            });
+            assert.strictEqual((yield* stageStaleRule).status, "effective");
+            yield* assertRule(true);
+            const install = yield* placements.previewCopyInstall({
+              ...context,
+              destination,
+              leaf,
+              ref,
+            });
+            if (install.status !== "ready") return assert.fail(install.reason);
+            const installed = yield* placements.applyCopyInstall({
+              ...context,
+              reviewId: install.reviewId,
+              requestId: SkillOperationRequestId.make("copy-install"),
+            });
+            assert.strictEqual(installed.operation.status, "applied");
+            yield* assertRule(permit === "busy");
+            const { placement } = Option.getOrThrow(
+              yield* store.findPlacementByLastOperationId(installed.operation.opId),
+            );
+            assert.strictEqual((yield* stageStaleRule).status, "effective");
+            yield* assertRule(true);
+            const update = yield* placements.previewCopyUpdate({
+              ...context,
+              placementId: placement.placementId,
+              ref: updateRef,
+            });
+            if (update.status !== "ready") return assert.fail(update.reason);
+            const updated = yield* placements.applyCopyUpdate({
+              ...context,
+              reviewId: update.reviewId,
+              requestId: SkillOperationRequestId.make("copy-update"),
+            });
+            assert.strictEqual(updated.operation.status, "applied");
+            yield* assertRule(permit === "busy");
+          }).pipe(
+            Effect.provide(
+              fx.buildRuntimeLayer(
+                permit === "available"
+                  ? undefined
+                  : {
+                      wrapExecutor: (executor) => ({
+                        ...executor,
+                        withMaintenancePermit: (effect) =>
+                          executor
+                            .withMaintenancePermit(executor.withMaintenancePermit(effect))
+                            .pipe(
+                              Effect.map((outcome) =>
+                                outcome.kind === "acquired" ? outcome.value : outcome,
+                              ),
+                            ),
+                      }),
+                    },
+              ),
+            ),
+          );
+        }),
+      ),
+  );
+});
 
 describe("SkillPlacements (C3 Copy install)", () => {
   it.live("reports Copy Install and Update Git effects for dropped and retained Link rules", () =>

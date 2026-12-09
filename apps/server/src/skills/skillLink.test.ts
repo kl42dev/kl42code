@@ -175,6 +175,7 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
     );
     let materializations = 0;
     let inspections = 0;
+    let syncs = 0;
     const journal = yield* Journal.SkillOperationJournal;
     const { stateDir } = yield* Config.ServerConfig;
     const cutWorker = {
@@ -215,6 +216,8 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
         ...excludes,
         inspect: (input: Parameters<typeof excludes.inspect>[0]) =>
           Effect.sync(() => inspections++).pipe(Effect.andThen(excludes.inspect(input))),
+        sync: (input: Parameters<typeof excludes.sync>[0]) =>
+          Effect.sync(() => syncs++).pipe(Effect.andThen(excludes.sync(input))),
       },
       placementStore: yield* SkillPlacementStore,
       reviews: yield* Reviews.SkillOperationReviews,
@@ -294,6 +297,7 @@ const fixture = Effect.fn("skillLink.testFixture")(function* (
       installId,
       materializations: () => materializations,
       inspections: () => inspections,
+      syncs: () => syncs,
     };
   });
   return {
@@ -721,6 +725,7 @@ it.live.each([
           assert.strictEqual(original.status, "applied");
           const materializations = h.materializations();
           const inspections = h.inspections();
+          const syncs = h.syncs();
           const review = yield* previewLinkUndo(deps, { ...call, opId: original.opId });
           if (review.status !== "ready") return assert.fail(review.reason);
           const reopensLink = scenario === "update" || scenario === "unlink";
@@ -738,7 +743,10 @@ it.live.each([
             undo.operation.opId,
           );
           assert.strictEqual(h.materializations(), materializations + Number(reopensLink));
-          if (metadataOnly) assert.strictEqual(h.inspections(), inspections);
+          if (metadataOnly) {
+            assert.strictEqual(h.inspections(), inspections);
+            assert.strictEqual(h.syncs(), syncs);
+          }
           if (reopensLink) {
             assert.strictEqual(yield* fs.readLink(entry), plannedLiteral);
           } else if (scenario === "occupied forget") {
@@ -787,6 +795,7 @@ it.live.each([
   "replaced link",
   "row version",
   "foreign disk drift",
+  "replaced foreign file",
   "later Link",
   "existing placement",
 ] as const)("refuses Link Undo after %s", (drift) =>
@@ -807,7 +816,12 @@ it.live.each([
             yield* deps.sql`UPDATE skill_placements SET row_version = row_version + 1 WHERE placement_id = ${placementId}`;
           } else {
             yield* execute({ kind: "unlink", placementId });
+            if (drift === "replaced foreign file") yield* fs.writeFileString(entry, "foreign");
             original = yield* execute({ kind: "forget", placementId });
+            if (drift === "replaced foreign file") {
+              yield* fs.rename(entry, entry + ".old");
+              yield* fs.writeFileString(entry, "foreign");
+            }
             if (drift === "foreign disk drift") yield* fs.writeFileString(entry, "foreign");
             if (drift === "later Link") {
               yield* h.installId();

@@ -2067,7 +2067,7 @@ const openPlacementSocket = (origin: string, token: string) =>
         );
       const value = (tag: string, payload: unknown) =>
         Effect.map(call(tag, payload), (exit) => {
-          assert.equal(exit._tag, "Success", JSON.stringify(exit.cause));
+          assert.equal(exit._tag, "Success", `${tag}: ${JSON.stringify(exit.cause)}`);
           return exit.value;
         });
       return { socket, send, call, value };
@@ -2075,7 +2075,7 @@ const openPlacementSocket = (origin: string, token: string) =>
   );
 
 it.live(
-  "mounts real Copy RPCs, replays a durable receipt and transfers only the last socket's held review",
+  "mounts real Copy and Link RPCs, replays a durable receipt and transfers only the last socket's held review",
   () =>
     Effect.gen(function* () {
       if (!(yield* isSupportedPosixHost)) return;
@@ -2222,7 +2222,7 @@ it.live(
         SkillPlacementStore.SkillPlacementStore.layer,
         ProjectStore.layer,
         PackageLibrary.layer,
-        GitSkillExcludes.layer.pipe(Layer.provide(VcsProcess.layer)),
+        GitSkillExcludes.layer.pipe(Layer.provideMerge(VcsProcess.layer)),
       ).pipe(Layer.provideMerge(base));
       const skillContext = yield* Layer.build(
         SkillPlacementOperations.layer.pipe(
@@ -2315,7 +2315,7 @@ Fixture body
         Effect.map(client.value(WS_METHODS.skillsPreviewOperation, { action }), (value) => {
           const result = decodePlacementPreviewResult(value);
           if (result.kind !== "ready")
-            throw new Error(`Expected Copy review, got ${result.reason}`);
+            throw new Error(`Expected placement review, got ${result.reason}`);
           return result;
         });
       const apply = WS_METHODS.skillsApplyOperation;
@@ -2479,6 +2479,32 @@ Fixture body
       assert.isUndefined(reservations.get(freshRequest));
       yield* Deferred.succeed(resumeFreshInvalidation, undefined);
       assert.equal(yield* Queue.take(lastClosed), issuer.sessionId);
+
+      const linkSession = yield* issue();
+      const linkSocket = yield* openPlacementSocket(origin, linkSession.token);
+      const linkPreview = yield* preview(linkSocket, {
+        kind: "install-link",
+        source,
+        destination,
+        leaf: "SocketLink",
+      });
+      assert.deepEqual(linkPreview.action, { kind: "install-link" });
+      const linkRequest = Ops.SkillOperationRequestId.make("socket-link-install");
+      const linkReceipt = yield* linkSocket.value(apply, {
+        reviewId: linkPreview.reviewId,
+        requestId: linkRequest,
+        operationClass: "filesystem",
+      });
+      assert.deepInclude(linkReceipt, { receipt: "reserved", status: "applied" });
+      const linkPath = h.path.join(h.repository, ".agents", "skills", "SocketLink");
+      const literal = yield* h.fs.readLink(linkPath);
+      yield* Effect.addFinalizer(() => h.fs.chmod(literal, 0o700).pipe(Effect.orDie));
+      assert.strictEqual(yield* h.fs.readFileString(h.path.join(linkPath, "SKILL.md")), markdown);
+      const installedLink = yield* h.journal.findByRequest(linkSession.sessionId, linkRequest);
+      assert.isDefined(installedLink);
+      assert.deepNestedInclude(yield* linkSocket.value(list, { opId: installedLink?.opId }), {
+        "operations[0].action.kind": "install-link",
+      });
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 

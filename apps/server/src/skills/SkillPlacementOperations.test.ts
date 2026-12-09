@@ -2,7 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import {
   LibraryComponentId,
   LibraryPackageId,
@@ -36,6 +36,41 @@ import * as Setup from "./skillSetup.ts";
 
 const environmentId = EnvironmentId.make("placement-facade");
 const opId = Ops.SkillOperationId.make("1".repeat(32));
+const linkSource = {
+  packageId: LibraryPackageId.make("package"),
+  revisionId: LibraryRevisionId.make("sha256:" + "a".repeat(64)),
+  componentId: LibraryComponentId.make("component"),
+};
+const linkPlacementId = Ops.SkillPlacementId.make("3".repeat(32));
+const linkCases = [
+  [
+    {
+      kind: "install-link",
+      source: linkSource,
+      leaf: "demo",
+      destination: { kind: "environment" },
+    },
+    "install-link",
+    { kind: "unlink" },
+  ],
+  [
+    { kind: "update", mode: "link", placementId: linkPlacementId, source: linkSource },
+    "update-link",
+    { kind: "update", mode: "link" },
+  ],
+  [{ kind: "unlink", placementId: linkPlacementId }, "unlink", { kind: "relink" }],
+  [{ kind: "relink", placementId: linkPlacementId }, "relink", { kind: "unlink" }],
+  [{ kind: "forget", placementId: linkPlacementId }, "forget", { kind: "forget" }],
+] as const satisfies readonly (readonly [
+  Ops.SkillPlacementAction,
+  string,
+  Ops.SkillOperationPreviewResult["action"],
+])[];
+const linkRefusal = {
+  status: "refused",
+  reason: "target-conflict",
+  correctiveAction: "Unlink first",
+} as const;
 const scopes = ["filesystem:read", "orchestration:read", "filesystem:write"] as const;
 const env = Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
   getEnvironmentId: Effect.succeed(environmentId),
@@ -104,6 +139,23 @@ const fixture = (options: {
         : Layer.succeed(SqlClient.SqlClient, options.sql),
     ),
   );
+
+const linkProbe = (
+  input: Parameters<Executor.SkillOperationExecutor["Service"]["probeApply"]>[0],
+  action: string,
+) =>
+  Effect.succeed({
+    ...input.session,
+    environmentId: input.environmentId,
+    operationClass: "filesystem" as const,
+    action,
+    evidence: { version: "link", targetIdentity: wireTarget },
+    reviewId: input.reviewId,
+    issuedAt: 0,
+    expiresAt: 1,
+    sourceGenerationId: null,
+    claimedByRequestId: null,
+  });
 
 const platformServices = Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer);
 
@@ -253,8 +305,128 @@ it.layer(platformServices)("SkillPlacementOperations", (it) => {
       }),
   );
 
+  it.effect.each(linkCases)(
+    "routes Link preview for %j and preserves corrective action",
+    ([action]) =>
+      Effect.gen(function* () {
+        const operations = yield* Operations.SkillPlacementOperations;
+        const preview = yield* operations.previewOperation(yield* bindingFor(), { action });
+        assert.deepStrictEqual(preview, {
+          kind: "refused",
+          action:
+            action.kind === "update" ? { kind: "update", mode: "link" } : { kind: action.kind },
+          direction: "forward",
+          targets: [],
+          reason: linkRefusal.reason,
+          correctiveAction: linkRefusal.correctiveAction,
+        });
+      }).pipe(
+        Effect.provide(
+          fixture({
+            executor: { isAdmissionOpen: () => true },
+            placements: {
+              previewLink: (input) =>
+                Effect.sync(() => {
+                  assert.deepStrictEqual(input.action, action);
+                  return linkRefusal;
+                }),
+            },
+          }),
+        ),
+      ),
+  );
+
+  it.effect.each(linkCases)(
+    "routes Undo preview for %j and refuses Link repair",
+    ([action, owner, inverse]) =>
+      Effect.gen(function* () {
+        const h = yield* makeSetupHarness();
+        const session = yield* bindingFor().pipe(Effect.provide(fixture({ sql: h.sql })));
+        const identity = { dev: "1", ino: "2" };
+        const { operation } = yield* h.journal.reserve({
+          issuerSessionId: session.sessionId,
+          requestId: Ops.SkillOperationRequestId.make(owner),
+          kind: action.kind,
+          targetIdentity: wireTarget,
+          preconditionDigest: "a".repeat(64),
+          plan: {
+            executorVersion: 1,
+            reviewIdDigest: "sha256:" + "a".repeat(64),
+            operationClass: "filesystem",
+            direction: "forward",
+            action: owner,
+            plan: {
+              version: 1,
+              mode: "link",
+              action: owner,
+              placementId: linkPlacementId,
+              expectedRowVersion: 1,
+              leaf: "demo",
+              witness: {
+                version: 1,
+                requested: { kind: "environment" },
+                scope: "environment",
+                projectId: null,
+                checkoutKey: null,
+                workspaceRoot: null,
+                rootKind: ".agents/skills",
+                boundaryPath: "/environment",
+                boundaryIdentity: identity,
+                parentIdentities: [identity, identity],
+                git: { kind: "none", reason: "environment" },
+              },
+              before: { kind: "absent" },
+              plannedLiteral: "/materialized/demo",
+              revision: { ...linkSource, treeDigest: linkSource.revisionId },
+            },
+          },
+          steps: [{ preimage: "before", postimage: "after", undo: null }],
+        });
+        yield* h.journal.markStepDone(operation.opId, 0);
+        yield* h.journal.finish(operation.opId, "applied");
+        yield* Effect.gen(function* () {
+          const operations = yield* Operations.SkillPlacementOperations;
+          const input = { opId: operation.opId, operationClass: "filesystem" } as const;
+          assert.deepStrictEqual(
+            yield* operations.previewUndo(session, { ...input, purpose: "undo" }),
+            {
+              kind: "refused",
+              action: inverse,
+              direction: "undo",
+              targets: [],
+              reason: linkRefusal.reason,
+              correctiveAction: linkRefusal.correctiveAction,
+            },
+          );
+          const repair = yield* Effect.flip(
+            operations.previewUndo(session, {
+              ...input,
+              purpose: "repair",
+              disposition: "acknowledge",
+            }),
+          );
+          assert.strictEqual(repair.reason, "undo-unavailable");
+        }).pipe(
+          Effect.provide(
+            fixture({
+              sql: h.sql,
+              journal: h.journal,
+              executor: h.executor,
+              placements: {
+                previewLinkUndo: (input) =>
+                  Effect.sync(() => {
+                    assert.strictEqual(input.opId, operation.opId);
+                    return linkRefusal;
+                  }),
+              },
+            }),
+          ),
+        );
+      }),
+  );
+
   it.effect(
-    "checks Link before admission and maps a Copy Update budget refusal with its action",
+    "checks checkout Relink before admission and maps a Copy Update budget refusal with its action",
     () =>
       Effect.gen(function* () {
         let open = false;
@@ -269,11 +441,19 @@ it.layer(platformServices)("SkillPlacementOperations", (it) => {
           const binding = yield* bindingFor();
           assert.deepStrictEqual(
             yield* operations.previewOperation(binding, {
-              action: { kind: "unlink", placementId },
+              action: {
+                kind: "relink",
+                placementId,
+                checkout: {
+                  kind: "checkout",
+                  projectId: PRIMARY_PROJECT_ID,
+                  threadId: ThreadId.make("checkout"),
+                },
+              },
             }),
             {
               kind: "refused",
-              action: { kind: "unlink" },
+              action: { kind: "relink" },
               direction: "forward",
               targets: [],
               reason: "link-unavailable",
@@ -409,6 +589,145 @@ const freshInput = Effect.fn("test.freshPlacementInput")(function* (
 });
 
 it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
+  it.effect.each(linkCases)("dispatches forward and inverse apply for %j", ([, owner]) =>
+    Effect.gen(function* () {
+      const operations = yield* Operations.SkillPlacementOperations;
+      const binding = yield* bindingFor();
+      const input = {
+        operationClass: "filesystem",
+        reviewId: Ops.SkillOperationReviewId.make("4".repeat(32)),
+        requestId: Ops.SkillOperationRequestId.make(owner),
+      } as const;
+      const forward = yield* Effect.flip(operations.applyOperation(binding, input));
+      assert.strictEqual(forward.reason, "target-conflict");
+      const undo = yield* Effect.flip(operations.applyUndo(binding, input));
+      assert.strictEqual(undo.reason, "undo-unavailable");
+    }).pipe(
+      Effect.provide(
+        fixture({
+          executor: {
+            probeApply: (input) =>
+              linkProbe(input, input.direction === "forward" ? owner : `undo-${owner}`),
+          },
+          placements: {
+            applyLink: () =>
+              Effect.fail(new Executor.SkillOperationExecutorError({ reason: "target-conflict" })),
+            applyLinkUndo: () =>
+              Effect.fail(new Executor.SkillOperationExecutorError({ reason: "undo-unavailable" })),
+          },
+        }),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    { route: "team", reason: "team-host" },
+    { route: "mcp", reason: "route-forbidden" },
+    { route: "peer", reason: "route-forbidden" },
+    { route: "read-only", reason: "scope-required" },
+  ] as const)(
+    "checks Link preview and apply permissions on the $route route",
+    ({ route, reason }) =>
+      Effect.gen(function* () {
+        const operations = yield* Operations.SkillPlacementOperations;
+        const binding = yield* bindingFor();
+        const input = {
+          operationClass: "filesystem",
+          reviewId: Ops.SkillOperationReviewId.make("4".repeat(32)),
+          requestId: Ops.SkillOperationRequestId.make("denied-link"),
+        } as const;
+        const preview = operations.previewOperation(binding, { action: linkCases[0][0] });
+        if (route === "read-only") {
+          assert.include(yield* preview, { kind: "refused", reason: linkRefusal.reason });
+        } else {
+          assert.strictEqual((yield* Effect.flip(preview)).reason, reason);
+        }
+        assert.strictEqual(
+          (yield* Effect.flip(operations.applyOperation(binding, input))).reason,
+          reason,
+        );
+        assert.strictEqual(
+          (yield* Effect.flip(operations.applyUndo(binding, input))).reason,
+          reason,
+        );
+      }).pipe(
+        Effect.provide(
+          fixture({
+            wrapProof: (check) => (binding) =>
+              check(binding).pipe(
+                Effect.map((proof) => ({
+                  ...proof,
+                  subject: route === "mcp" ? "mcp-client" : proof.subject,
+                  // Exercise the runtime guard if peer authority ever reaches this facade.
+                  authority:
+                    route === "team"
+                      ? "viewer"
+                      : route === "peer"
+                        ? ("peer-link" as typeof proof.authority)
+                        : proof.authority,
+                  scopes: route === "read-only" ? scopes.slice(0, 2) : proof.scopes,
+                })),
+              ),
+            executor: {
+              isAdmissionOpen: () => true,
+              probeApply: () => assert.fail("Denied Link Apply reached owner selection"),
+            },
+            placements: {
+              previewLink: () =>
+                route === "read-only"
+                  ? Effect.succeed(linkRefusal)
+                  : assert.fail("Denied Link Preview reached its owner"),
+            },
+          }),
+        ),
+      ),
+  );
+
+  it.effect.each(["typed", "defect", "mixed", "interrupt"] as const)(
+    "sanitizes the %s exit from a Link Apply owner",
+    (mode) =>
+      Effect.gen(function* () {
+        const typed = new Executor.SkillOperationExecutorError({
+          reason: "target-conflict",
+          opId,
+          guidance: "é".repeat(4096),
+        });
+        const defect = "private Link owner sentinel";
+        const outcome =
+          mode === "typed"
+            ? Effect.fail(typed)
+            : mode === "defect"
+              ? Effect.die(defect)
+              : mode === "mixed"
+                ? Effect.failCause(Cause.combine(Cause.fail(typed), Cause.die(defect)))
+                : Effect.failCause(Cause.interrupt(123));
+        yield* Effect.gen(function* () {
+          const operations = yield* Operations.SkillPlacementOperations;
+          const binding = yield* bindingFor();
+          const error = yield* Effect.flip(
+            operations.applyOperation(binding, {
+              operationClass: "filesystem",
+              reviewId: Ops.SkillOperationReviewId.make("4".repeat(32)),
+              requestId: Ops.SkillOperationRequestId.make("sanitize-link"),
+            }),
+          );
+          assert.strictEqual(error.reason, mode === "typed" ? "target-conflict" : "storage-error");
+          assert.strictEqual(error.opId, mode === "typed" ? opId : undefined);
+          assert.isUndefined(error.correctiveAction);
+          assert.notInclude(JSON.stringify(error), defect);
+        }).pipe(
+          Effect.provide(
+            fixture({
+              executor: {
+                probeApply: (input) => linkProbe(input, "install-link"),
+              },
+              placements: { applyLink: () => outcome },
+            }),
+          ),
+        );
+      }),
+  );
+
   it.effect.each(["live", "revoked"] as const)(
     "delivers a typed bound receipt ID only after final proof (%s)",
     (state) =>

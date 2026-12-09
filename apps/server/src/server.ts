@@ -4,6 +4,7 @@ import * as LibraryHttp from "./library/http.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibraryCheckoutSelection from "./library/LibraryCheckoutSelection.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
+import * as LibraryMaterializer from "./library/LibraryMaterializer.ts";
 import * as PackageLibrary from "./library/PackageLibrary.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
@@ -30,6 +31,8 @@ import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -254,6 +257,8 @@ import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
 import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
 import * as SkillPlacementOperations from "./skills/SkillPlacementOperations.ts";
+import { SkillPlacementStore } from "./skills/SkillPlacementStore.ts";
+import { makeLinkObserver, makeLinkOrCopyUpdateObserver } from "./skills/skillLink.ts";
 import * as SkillPlacements from "./skills/SkillPlacements.ts";
 import * as SkillOperationRepair from "./skills/skillOperationRepair.ts";
 import * as SkillSetup from "./skills/skillSetup.ts";
@@ -479,12 +484,28 @@ const layerLowerSkillsConfig = Layer.effect(
     const existing = yield* SkillOperationStartup.SkillOperationExecutorConfig;
     const setupObserver = yield* SkillSetupRecovery.makeSetupStartupObserver;
     const copyObserver = yield* SkillOperationRepair.makeCombinedCopyStartupObserver;
+    const realStateDir = yield* (yield* FileSystem.FileSystem)
+      .realPath((yield* ServerConfig.ServerConfig).stateDir)
+      .pipe(Effect.orElseSucceed(() => null));
+    const linkObserver = makeLinkObserver({
+      placementStore: yield* SkillPlacementStore,
+      targets: yield* SkillMutationTarget.SkillMutationTarget,
+      worker: yield* SkillMutationWorker.SkillMutationWorker,
+      sql: yield* SqlClient.SqlClient,
+      excludes: yield* GitSkillExcludes.GitSkillExcludes,
+      path: yield* Path.Path,
+      stateDir: realStateDir,
+    });
     return {
       ...existing,
       startupInspectors: {
         setup: setupObserver,
         "install-copy": copyObserver,
-        update: copyObserver,
+        update: makeLinkOrCopyUpdateObserver(copyObserver, linkObserver),
+        "install-link": linkObserver,
+        unlink: linkObserver,
+        relink: linkObserver,
+        forget: linkObserver,
         "remove-copy": copyObserver,
         ...existing.startupInspectors,
       },
@@ -1009,6 +1030,7 @@ const layerSkillInventory = SkillInventory.layer.pipe(
 
 /** Upper Skills layer built above orchestration and the environment, sharing one inventory. */
 export const layerUpperSkills = SkillPlacements.SkillPlacements.layer.pipe(
+  Layer.provideMerge(LibraryMaterializer.layer),
   Layer.provideMerge(SkillMutationSource.layer),
   Layer.provideMerge(layerSkillInventory),
 );

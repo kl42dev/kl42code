@@ -16,6 +16,7 @@ import { requireSkillMutationAuthority } from "./SkillMutationTarget.ts";
 import * as Executor from "./SkillOperationExecutor.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import { decodeOperationEnvelope } from "./SkillOperationObservation.ts";
+import { decodeLinkPlan } from "./skillLink.ts";
 import {
   decodeSkillHistoryCursor,
   toSkillApplyTargets,
@@ -28,6 +29,13 @@ import * as Setup from "./skillSetup.ts";
 type Preview = Ops.SkillOperationPreviewResult;
 type Action = Preview["action"];
 type Direction = Preview["direction"];
+const inverseKinds: Partial<Record<Action["kind"], Exclude<Action["kind"], "update">>> = {
+  "install-copy": "remove-copy",
+  "remove-copy": "install-copy",
+  "install-link": "unlink",
+  unlink: "relink",
+  relink: "unlink",
+};
 const isPlacementKind = Schema.is(Ops.SkillPlacementActionKind);
 const isReason = Schema.is(Ops.SkillOperationReason);
 const isGuidance = Schema.is(
@@ -62,6 +70,7 @@ function projectPreview(
         status: "already-satisfied" | "unchanged" | "refused";
         reason?: string;
         guidance?: string;
+        correctiveAction?: string | undefined;
         wirePreview?: Extract<Preview, { kind: "unchanged" | "refused" }>;
         offeredDispositions?: readonly ("restore" | "restore-saved" | "acknowledge")[];
       },
@@ -82,7 +91,9 @@ function projectPreview(
   } as const;
   const candidate = {
     ...(result.wirePreview ?? basic),
-    ...(result.wirePreview?.correctiveAction === undefined ? guidance(result.guidance) : {}),
+    ...(result.wirePreview?.correctiveAction === undefined
+      ? guidance(result.guidance ?? result.correctiveAction)
+      : {}),
     ...(result.offeredDispositions ? { offeredDispositions: result.offeredDispositions } : {}),
   };
   return isValidPlacementPreview(candidate) ? candidate : (result.wirePreview ?? basic);
@@ -159,12 +170,7 @@ const make = Effect.gen(function* () {
             action.kind === "update"
               ? { kind: "update", mode: action.mode }
               : { kind: action.kind };
-          if (
-            action.kind !== "setup" &&
-            action.kind !== "install-copy" &&
-            action.kind !== "remove-copy" &&
-            !(action.kind === "update" && action.mode === "copy")
-          )
+          if (action.kind === "relink" && action.checkout)
             return projectPreview(summary, "forward", {
               status: "refused",
               reason: "link-unavailable",
@@ -179,9 +185,11 @@ const make = Effect.gen(function* () {
               })
             : action.kind === "install-copy"
               ? copy.previewCopyInstall({ ...context, ...action, ref: action.source })
-              : action.kind === "update"
+              : action.kind === "update" && action.mode === "copy"
                 ? copy.previewCopyUpdate({ ...context, ...action, ref: action.source })
-                : copy.previewCopyRemove({ ...context, ...action });
+                : action.kind === "remove-copy"
+                  ? copy.previewCopyRemove({ ...context, ...action })
+                  : copy.previewLink({ ...context, action });
           return projectPreview(summary, "forward", result);
         }),
       ),
@@ -216,31 +224,27 @@ const make = Effect.gen(function* () {
             return yield* new Ops.SkillOperationError({
               reason: row.status === "repair-required" ? "repair-required" : "undo-unavailable",
             });
+          const isLink = Option.isSome(decodeLinkPlan(envelope.plan));
+          if (isLink && input.purpose === "repair")
+            return yield* new Ops.SkillOperationError({ reason: "undo-unavailable" });
           const action: Action =
             kind === "update"
-              ? { kind, mode: "copy" }
-              : {
-                  kind:
-                    input.purpose !== "undo"
-                      ? kind
-                      : kind === "remove-copy"
-                        ? "install-copy"
-                        : kind === "install-copy"
-                          ? "remove-copy"
-                          : kind,
-                };
+              ? { kind, mode: isLink ? "link" : "copy" }
+              : { kind: input.purpose === "undo" ? (inverseKinds[kind] ?? kind) : kind };
           const args = { ...context, opId: input.opId };
           const result = yield* input.purpose === "repair"
             ? copy.previewCopyRepair({ ...args, disposition: input.disposition })
             : kind === "setup"
               ? setup.previewUndoSetup(args)
-              : copy.previewCopyUndo(args);
+              : isLink
+                ? copy.previewLinkUndo(args)
+                : copy.previewCopyUndo(args);
           return projectPreview(action, input.purpose, result);
         }),
       ),
   );
 
-  const owners: Partial<Record<string, typeof setup.applySetup>> = {
+  const owners: Partial<Record<string, typeof copy.applyLink>> = {
     setup: setup.applySetup,
     "install-copy": copy.applyCopyInstall,
     "update-copy": copy.applyCopyUpdate,
@@ -250,6 +254,16 @@ const make = Effect.gen(function* () {
     "undo-update-copy": copy.applyCopyUndo,
     "undo-remove-copy": copy.applyCopyUndo,
     "repair-copy": copy.applyCopyRepair,
+    "install-link": copy.applyLink,
+    "update-link": copy.applyLink,
+    unlink: copy.applyLink,
+    relink: copy.applyLink,
+    forget: copy.applyLink,
+    "undo-install-link": copy.applyLinkUndo,
+    "undo-update-link": copy.applyLinkUndo,
+    "undo-unlink": copy.applyLinkUndo,
+    "undo-relink": copy.applyLinkUndo,
+    "undo-forget": copy.applyLinkUndo,
   };
   const apply = Effect.fn("SkillPlacementOperations.apply")(
     (
