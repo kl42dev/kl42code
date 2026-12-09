@@ -53,7 +53,14 @@ function homeFingerprint(root: string) {
   return digest.digest("hex");
 }
 
-it.effect.each(["absent userdata", "empty legacy store", "restore journal"] as const)(
+const productionRefusalImages = [
+  "absent userdata",
+  "empty legacy store",
+  "populated conversion source",
+  "restore journal",
+] as const;
+
+it.effect.each(productionRefusalImages)(
   "refuses production conversion read-only with %s on both entry points",
   (image) =>
     Effect.gen(function* () {
@@ -62,8 +69,16 @@ it.effect.each(["absent userdata", "empty legacy store", "restore journal"] as c
           createBaseDir: true,
           createStateDir: image !== "absent userdata",
         });
-        if (image === "empty legacy store")
-          NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), 0o700);
+        const legacy = NodePath.join(fixture.stateDir, "secrets");
+        if (image === "empty legacy store" || image === "populated conversion source")
+          NodeFS.mkdirSync(legacy, 0o700);
+        if (image === "populated conversion source") {
+          NodeFS.writeFileSync(NodePath.join(legacy, "fixture.bin"), "fixture", { mode: 0o600 });
+          if (command === "downgrade") {
+            using _profile = admitFixtureConversion(fixture.baseDir);
+            yield* fixtureCli(fixture).run("upgrade");
+          }
+        }
         if (image === "restore journal")
           NodeFS.writeFileSync(
             NodePath.join(fixture.stateDir, "environment-restore-journal.json"),

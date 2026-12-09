@@ -14,8 +14,8 @@ const partial = { kind: "directory", identity: "verified" } as const;
 
 const legacy = { legacy: directory };
 const sealed = { legacy: fence, sealed: directory, key };
-const committedUpgrade = { ...legacy, key, v2Next: directory, operation: true };
-const publishedUpgrade = { ...legacy, key, sealed: directory, operation: true };
+const committedUpgrade = { ...legacy, key, fenceStage: fence, v2Next: directory, operation: true };
+const publishedUpgrade = { ...legacy, key, fenceStage: fence, sealed: directory, operation: true };
 const parkedUpgrade = { sealed: directory, key, v1Previous: directory, operation: true };
 const fencedUpgrade = { ...parkedUpgrade, legacy: fence };
 
@@ -42,7 +42,14 @@ const parkedDowngrade = {
   operation: true,
 } as const;
 
-const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]> = [
+type RecoveryRow = [
+  name: string,
+  phase: RecoveryPhase,
+  disk: RecoveryDisk,
+  deep: RecoveryAction,
+  layout?: RecoveryAction,
+];
+const rows: ReadonlyArray<RecoveryRow> = [
   ["U0 uninitialized", "absent", {}, "legacy"],
   ["U0 stopped before admission", "absent", legacy, "legacy"],
   ["U1 clean source with unused key", "legacy", { ...legacy, key }, "legacy"],
@@ -79,7 +86,31 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
     "discard-marker-temp",
   ],
   ["U3 candidate synced and intent published", "upgrade_commit", committedUpgrade, "publish-v2"],
-  ["U4 verified V2 published", "upgrade_commit", publishedUpgrade, "park-v1"],
+  ["U4 verified V2 published", "upgrade_commit", publishedUpgrade, "exchange-upgrade"],
+  [
+    "U5 real V1 at private fence",
+    "upgrade_commit",
+    { ...sealed, operation: true, fenceStage: directory },
+    "park-source",
+  ],
+  [
+    "U2 partial fence before commit",
+    "upgrade_prepare",
+    { ...committedUpgrade, fenceStage: { kind: "file", identity: "verified" } },
+    "abort-upgrade",
+  ],
+  [
+    "Old U3 missing prepared fence",
+    "upgrade_commit",
+    { ...committedUpgrade, fenceStage: { kind: "absent" } },
+    { refuse: "missing_image" },
+  ],
+  [
+    "Old U4 missing prepared fence",
+    "upgrade_commit",
+    { ...publishedUpgrade, fenceStage: { kind: "absent" } },
+    { refuse: "missing_image" },
+  ],
   [
     "U4 lost operation directory",
     "upgrade_commit",
@@ -92,18 +123,18 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
     { ...parkedFence, operation: false },
     { refuse: "missing_image" },
   ],
-  ["U5 parked source and no fence", "upgrade_commit", parkedUpgrade, "stage-fence"],
+  ["U5 parked source and no fence", "upgrade_commit", parkedUpgrade, { refuse: "missing_image" }],
   [
     "U6 empty or partial owned fence stage",
     "upgrade_commit",
     { ...parkedUpgrade, fenceStage: { kind: "file", identity: "verified" } },
-    "complete-fence",
+    { refuse: "unexpected_layout" },
   ],
   [
     "U6 exact staged fence",
     "upgrade_commit",
     { ...parkedUpgrade, fenceStage: fence },
-    "publish-fence",
+    { refuse: "unexpected_layout" },
   ],
   ["U6 exact published fence", "upgrade_commit", fencedUpgrade, "commit-v2"],
   ["U7 stable with original pending", "v2_cleanup", fencedUpgrade, "retire-v1"],
@@ -222,6 +253,7 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
     "upgrade_commit",
     { ...committedUpgrade, v2Next: partial },
     { refuse: "proof_missing" },
+    "publish-v2",
   ],
   ["Down 0 stable V2 before downgrade", "v2", sealed, "v2"],
   ["Down 1 before clear staging", "downgrade_prepare", sealed, "abort-downgrade"],
@@ -237,8 +269,14 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
     committedDowngrade,
     "abort-downgrade",
   ],
-  ["Down 2 commit before fence park", "downgrade_commit", committedDowngrade, "park-fence"],
-  ["Down 3 fence parked", "downgrade_commit", parkedFence, "publish-v1"],
+  ["Down 2 commit before fence park", "downgrade_commit", committedDowngrade, "stage-clear"],
+  ["Old Down 3 fence parked", "downgrade_commit", parkedFence, { refuse: "unexpected_layout" }],
+  [
+    "Down 2 clear candidate at private fence",
+    "downgrade_commit",
+    { ...sealed, fenceStage: directory, operation: true },
+    "exchange-downgrade",
+  ],
   ["Down 4 current V1 published", "downgrade_commit", publishedDowngrade, "park-v2"],
   ["Down 5 sealed source parked", "downgrade_commit", parkedDowngrade, "commit-legacy"],
   ["Down 6 stable legacy with sealed park", "legacy_cleanup", parkedDowngrade, "retire-v2"],
@@ -349,7 +387,32 @@ const rows: ReadonlyArray<[string, RecoveryPhase, RecoveryDisk, RecoveryAction]>
 ];
 
 describe("the local conversion interruption table", () => {
-  it.each(rows)("%s", (_cut, phase, disk, action) => {
+  it.each(rows)("%s", (_cut, phase, disk, action, layoutAction = action) => {
     expect(decideSecretStoreRecovery(phase, disk)).toEqual(action);
+    if (phase.endsWith("_commit")) {
+      const slots = [
+        "legacy",
+        "sealed",
+        "v2Next",
+        "v1Next",
+        "v1Previous",
+        "v2Previous",
+        "fenceStage",
+      ] as const;
+      const layout = Object.fromEntries(
+        slots.map((slot) => {
+          const entry = disk[slot];
+          return [
+            slot,
+            entry?.kind === "directory" && entry.digest === "verified"
+              ? { kind: entry.kind, identity: entry.identity }
+              : (entry ?? { kind: "absent" }),
+          ];
+        }),
+      );
+      expect(decideSecretStoreRecovery(phase, { ...disk, ...layout, depth: "layout" })).toEqual(
+        layoutAction,
+      );
+    }
   });
 });

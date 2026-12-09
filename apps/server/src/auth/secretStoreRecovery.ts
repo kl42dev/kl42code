@@ -34,16 +34,14 @@ export type RecoveryAction =
   | "discard-marker-temp"
   | "abort-upgrade"
   | "publish-v2"
-  | "park-v1"
-  | "stage-fence"
-  | "complete-fence"
-  | "publish-fence"
+  | "exchange-upgrade"
+  | "park-source"
   | "commit-v2"
   | "retire-v1"
   | "finish-v2-cleanup"
   | "abort-downgrade"
-  | "park-fence"
-  | "publish-v1"
+  | "stage-clear"
+  | "exchange-downgrade"
   | "park-v2"
   | "commit-legacy"
   | "retire-v2"
@@ -116,13 +114,13 @@ const table: Record<RecoveryPhase, ReadonlyArray<Row>> = {
   upgrade_prepare: [
     [legacy, "abort-upgrade"],
     [{ ...legacy, v2Next: "directory" }, "abort-upgrade"],
+    [{ ...legacy, v2Next: "directory", fenceStage: "file" }, "abort-upgrade"],
+    [{ ...legacy, v2Next: "directory", fenceStage: "fence" }, "abort-upgrade"],
   ],
   upgrade_commit: [
-    [{ ...legacy, v2Next: "directory" }, "publish-v2"],
-    [{ ...legacy, sealed: "directory" }, "park-v1"],
-    [{ sealed: "directory", v1Previous: "directory" }, "stage-fence"],
-    [{ sealed: "directory", v1Previous: "directory", fenceStage: "file" }, "complete-fence"],
-    [{ sealed: "directory", v1Previous: "directory", fenceStage: "fence" }, "publish-fence"],
+    [{ ...legacy, v2Next: "directory", fenceStage: "fence" }, "publish-v2"],
+    [{ ...legacy, sealed: "directory", fenceStage: "fence" }, "exchange-upgrade"],
+    [{ ...sealed, fenceStage: "directory" }, "park-source"],
     [{ ...sealed, v1Previous: "directory" }, "commit-v2"],
   ],
   v2_cleanup: [
@@ -134,8 +132,8 @@ const table: Record<RecoveryPhase, ReadonlyArray<Row>> = {
     [{ ...sealed, v1Next: "directory" }, "abort-downgrade"],
   ],
   downgrade_commit: [
-    [{ ...sealed, v1Next: "directory" }, "park-fence"],
-    [{ sealed: "directory", v1Next: "directory", fenceStage: "fence" }, "publish-v1"],
+    [{ ...sealed, v1Next: "directory" }, "stage-clear"],
+    [{ ...sealed, fenceStage: "directory" }, "exchange-downgrade"],
     [{ ...legacy, sealed: "directory", fenceStage: "fence" }, "park-v2"],
     [{ ...legacy, v2Previous: "directory", fenceStage: "fence" }, "commit-legacy"],
   ],
@@ -189,7 +187,9 @@ export function decideSecretStoreRecovery(
   if (
     (present("sealed") && (present("v2Next") || present("v2Previous"))) ||
     (entryKind("legacy") === "directory" && (present("v1Next") || present("v1Previous"))) ||
-    (entryKind("legacy") === "fence" && present("fenceStage"))
+    (entryKind("legacy") === "fence" &&
+      present("fenceStage") &&
+      entryKind("fenceStage") !== "directory")
   ) {
     return { refuse: "conflicting_paths" };
   }

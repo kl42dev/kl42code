@@ -219,6 +219,7 @@ function maintenanceFailure(
   cause: unknown,
   stage: string,
   outcome: SecretStoreTransitionError["outcome"],
+  exchange = false,
 ) {
   const operation = isSkillTreeNativeError(cause)
     ? cause.call
@@ -235,7 +236,9 @@ function maintenanceFailure(
   const errno = errnoCodeOf(cause);
   const code = errno && Object.hasOwn(NodeOS.constants.errno, errno) ? errno : undefined;
   return new SecretStoreTransitionError(
-    diskReason(cause),
+    exchange && outcome === "before" && call === "renameat2" && code === "EINVAL"
+      ? "unsupported_filesystem"
+      : diskReason(cause),
     [stage, call, code].filter(Boolean).join(" "),
     outcome,
   );
@@ -300,22 +303,34 @@ async function relocate(
   target: string,
   boundary: string,
   fault: StoreBoundary,
-  journal?: { bytes: Buffer; prior: StoreFile | undefined },
+  change?: { bytes: Buffer; prior: StoreFile | undefined } | { peer: Entry; marker: StoreFile },
 ) {
+  const swap = change && "peer" in change ? change : undefined;
+  const journal = change && "bytes" in change ? change : undefined;
   if (!journal) fault(`${boundary}:before-rename`);
   const mount = from.native.storeMount(from.fd).id;
-  const left: Slot = [from, source, entry, journal?.bytes];
-  const right: Slot = [to, target, journal?.prior, journal && fault.control?.bytes];
+  const prior = swap?.peer ?? journal?.prior;
+  const fenceBytes = (operand: Entry) => ("readBounded" in operand ? FENCE_BYTES : undefined);
+  const left: Slot = [from, source, entry, swap ? fenceBytes(entry) : journal?.bytes];
+  const right: Slot = [
+    to,
+    target,
+    prior,
+    swap ? fenceBytes(swap.peer) : journal && fault.control?.bytes,
+  ];
+  const read = () =>
+    swap && !NodeUtil.isDeepStrictEqual(fault.control, markerProof(swap.marker))
+      ? "indeterminate"
+      : readMoveResult(left, right, mount, !!swap);
   try {
-    if (readMoveResult(left, right, mount) !== "before")
-      throw new SecretStoreTransitionError("identity_mismatch");
-    for (const operand of [entry, to, journal?.prior])
-      if (operand) checkOperand(from, mount, operand);
-    from.native.rename(from.fd, source, to.fd, target, journal?.prior ? "plain" : "exclusive");
+    if (read() !== "before") throw new SecretStoreTransitionError("identity_mismatch");
+    for (const operand of [entry, to, prior]) if (operand) checkOperand(from, mount, operand);
+    const mode = swap ? "exchange" : prior ? "plain" : "exclusive";
+    from.native.rename(from.fd, source, to.fd, target, mode);
     fault(`${boundary}:after-rename`);
     to.sync(journal ? `${boundary}-marker-parent` : `${boundary}-destination`, fault);
     if (from !== to) from.sync(`${boundary}-source`, fault);
-    if (readMoveResult(left, right, mount) !== "moved")
+    if (read() !== (swap ? "swapped" : "moved"))
       throw new SecretStoreTransitionError("identity_mismatch");
   } catch (cause) {
     if (fault.cut || from.signal?.aborted) throw cause;
@@ -327,12 +342,12 @@ async function relocate(
         [from, to].every((dir) => sameEntry(dir, fault.state) || sameEntry(dir, fresh.operation)) &&
         (journal || NodeUtil.isDeepStrictEqual(fault.control, markerProof(fresh.marker)))
       ) {
-        outcome = readMoveResult(left, right, mount);
+        outcome = read();
         if (journal && outcome === "moved")
           fault.control = { identity: entry.identity, bytes: journal.bytes };
       }
     } catch {} // An unreadable attachment cannot prove either outcome.
-    throw maintenanceFailure(cause, fault.stage ?? boundary, outcome);
+    throw maintenanceFailure(cause, fault.stage ?? boundary, outcome, !!swap);
   }
 }
 
@@ -671,6 +686,12 @@ async function beginTransition(
   }
   candidate.sync(`${direction}-stage-directory`, fault);
   operation.sync(`${direction}-stage-parent`, fault);
+  using written = upgrading ? operation.createFile(FENCE_STAGE) : undefined;
+  if (written) {
+    written.writeTemporaryBytes(FENCE_BYTES, "upgrade-fence", fault);
+    written.sync("upgrade-fence", fault);
+    operation.sync("upgrade-fence-parent", fault);
+  }
   const manifest = manifestDigest(sourceRecords);
   const commit = formCommit(
     noteOperation,
@@ -690,7 +711,13 @@ async function beginTransition(
       !NodeUtil.isDeepStrictEqual(sourceRecords, original)
     )
       throw new SecretStoreTransitionError("manifest_mismatch");
-    for (const entry of [source, candidate, key.file, observed.fence]) if (entry) qualify(entry);
+    using staged = written
+      ? operation.file(FENCE_STAGE, operation.native.stat(written.fd))
+      : undefined;
+    const fence = staged ?? observed.fence!;
+    if (!fence.readBounded(FENCE_BYTES.length).equals(FENCE_BYTES))
+      throw new SecretStoreTransitionError("identity_mismatch");
+    for (const entry of [source, candidate, key.file, fence]) qualify(entry);
   });
 }
 
@@ -734,6 +761,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
     observed.v2Next,
     observed.v1Previous,
     observed.v2Previous,
+    observed.clearStage,
     operation,
     observed.root,
     state,
@@ -753,6 +781,8 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
       );
       survivor.sync("abort-survivor-directory", fault);
       key?.assertUnchanged();
+      if (upgrade && observed.fenceStage)
+        return unlink(observed.fenceStage, "prepare-fence", fault);
       const directory = upgrade ? observed.v2Next : observed.v1Next;
       if (directory !== undefined) {
         const prepare = journal as PrepareSecretStoreJournal;
@@ -797,32 +827,27 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
         action,
         fault,
       );
-    case "park-v1":
+    case "exchange-upgrade":
+    case "exchange-downgrade": {
+      const up = action === "exchange-upgrade";
       return relocate(
-        observed.legacy!,
-        state,
-        LEGACY_SECRETS_DIRNAME,
-        operation!,
-        V1_PREVIOUS,
-        action,
-        fault,
-      );
-    case "stage-fence": {
-      using fence = operation!.createFile(FENCE_STAGE);
-      fence.writeTemporaryBytes(FENCE_BYTES, "upgrade-fence", fault);
-      fence.sync("upgrade-fence", fault);
-      operation!.sync("upgrade-fence-parent", fault);
-      return;
-    }
-    case "complete-fence":
-      return unlink(observed.fenceStage!, "partial-fence", fault);
-    case "publish-fence":
-      return relocate(
-        observed.fenceStage!,
+        up ? observed.fenceStage! : observed.clearStage!,
         operation!,
         FENCE_STAGE,
         state,
         LEGACY_SECRETS_DIRNAME,
+        action,
+        fault,
+        { peer: up ? observed.legacy! : observed.fence!, marker: marker! },
+      );
+    }
+    case "park-source":
+      return relocate(
+        observed.clearStage!,
+        operation!,
+        FENCE_STAGE,
+        operation!,
+        V1_PREVIOUS,
         action,
         fault,
       );
@@ -838,23 +863,13 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
       );
       return;
     }
-    case "park-fence":
-      return relocate(
-        observed.fence!,
-        state,
-        LEGACY_SECRETS_DIRNAME,
-        operation!,
-        FENCE_STAGE,
-        action,
-        fault,
-      );
-    case "publish-v1":
+    case "stage-clear":
       return relocate(
         observed.v1Next!,
         operation!,
         V1_NEXT,
-        state,
-        LEGACY_SECRETS_DIRNAME,
+        operation!,
+        FENCE_STAGE,
         action,
         fault,
       );

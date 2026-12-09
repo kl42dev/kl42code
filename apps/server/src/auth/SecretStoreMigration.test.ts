@@ -745,7 +745,7 @@ it.effect.each([
     };
     const operation = NodePath.join(fixture.stateDir, ".secret-store-transition", operationId);
     if (kind === "missing operation") {
-      NodeFS.rmdirSync(operation);
+      NodeFS.renameSync(operation, NodePath.join(fixture.fixtureRoot, "detached-operation"));
     } else {
       if (kind === "altered retirement remainder") {
         NodeFS.unlinkSync(`${marker}.next`);
@@ -837,13 +837,15 @@ it.effect.each([
   ["downgrade", "downgrade_commit", "edit prior", "indeterminate"],
   ["upgrade", "retirement", "edit cursor", "indeterminate"],
   ["upgrade", "publish-v2", "before", "before"],
-  ["upgrade", "park-v1", "after", "moved"],
-  ["downgrade", "publish-v1", "after", "moved"],
+  ["upgrade", "exchange-upgrade", "after", "swapped"],
+  ["upgrade", "exchange-upgrade", "unsupported flag", "before"],
+  ["downgrade", "exchange-downgrade", "unsupported", "before"],
+  ["downgrade", "exchange-downgrade", "after", "swapped"],
   ["upgrade", "publish-v2", "change mount", "indeterminate"],
-  ["upgrade", "park-v1", "edit prior", "indeterminate"],
+  ["upgrade", "exchange-upgrade", "edit prior", "indeterminate"],
   ["upgrade", "publish-v2", "flush", "moved"],
-  ["upgrade", "park-v1", "source flush", "moved"],
-  ["upgrade", "park-v1", "ambiguous flush", "indeterminate"],
+  ["upgrade", "exchange-upgrade", "source flush", "swapped"],
+  ["upgrade", "exchange-upgrade", "ambiguous flush", "indeterminate"],
   ["upgrade", "upgrade_commit", "marker flush", "moved"],
 ] as const)("reads back %s %s after %s as %s", ([direction, operation, kind, outcome]) =>
   Effect.gen(function* () {
@@ -855,11 +857,35 @@ it.effect.each([
       injected = false,
       bound: bigint | undefined;
     const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
-    const syscall = kind.includes("flush") ? "fsync" : "renameat";
-    const code = kind === "before" ? "EINVAL" : "EIO";
+    const unsupported = kind.startsWith("unsupported");
+    const syscall = unsupported ? "renameat2" : kind.includes("flush") ? "fsync" : "renameat";
+    const code =
+      kind === "unsupported" ? "EOPNOTSUPP" : kind === "before" || unsupported ? "EINVAL" : "EIO";
+    const pair = () => {
+      const bytes = NodeFS.readFileSync(marker);
+      const journal = JSON.parse(bytes.toString());
+      const stage = NodePath.join(
+        fixture.stateDir,
+        ".secret-store-transition",
+        journal.operationId,
+        "v2.fence",
+      );
+      return {
+        bytes,
+        inodes: [marker, stage, NodePath.join(fixture.stateDir, "secrets")].map(
+          (p) => NodeFS.lstatSync(p, { bigint: true }).ino,
+        ),
+      };
+    };
+    let beforeExchange: ReturnType<typeof pair> | undefined;
+    let attempts = 0;
     const fail = () => {
       injected = true;
-      throw new SkillTreeNative.SkillTreeNativeError({ call: syscall, code, reason: "io" });
+      throw new SkillTreeNative.SkillTreeNativeError({
+        call: syscall,
+        code,
+        reason: kind === "unsupported" ? "unsupported" : "io",
+      });
     };
     const open = SkillTreeNative.openSkillTreeNative;
     using _native = vi
@@ -869,6 +895,11 @@ it.effect.each([
         const n = library.native;
         const { rename, strongSync, storeMount } = n;
         n.rename = (...args) => {
+          if (unsupported && (args[1] === "secrets" || args[3] === "secrets")) {
+            attempts++;
+            expect(args[4]).toBe("exchange");
+            beforeExchange = pair();
+          }
           if (injected || stage !== operation + ":before-rename" || kind.includes("flush"))
             return rename(...args);
           if (kind === "edit cursor" && !JSON.parse(NodeFS.readFileSync(marker, "utf8")).retirement)
@@ -922,12 +953,16 @@ it.effect.each([
       stage = step;
     });
     expect(injected).toBe(true);
+    if (unsupported) {
+      expect(attempts).toBe(1);
+      expect(pair()).toEqual(beforeExchange);
+    }
     if (kind.startsWith("edit") || kind === "ambiguous flush")
       expect(typeof (yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
         "string",
       );
     expect(result).toMatchObject({
-      reason: "disk_io",
+      reason: unsupported ? "unsupported_filesystem" : "disk_io",
       outcome,
       detail: expect.stringContaining(syscall + " " + code),
     });
@@ -1862,6 +1897,66 @@ it.effect.each(["prepare", "cleanup"] as const)(
     }),
 );
 
+it.effect.each([
+  ["upgrade", "before", "exchange-upgrade"],
+  ["upgrade", "after", "park-source"],
+  ["downgrade", "before", "exchange-downgrade"],
+  ["downgrade", "after", "park-v2"],
+] as const)("keeps both names at the %s exchange %s the syscall", ([direction, side, action]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-cut-", { createStateDir: true });
+    const value = seed(fixture);
+    const upgrade = direction === "upgrade";
+    if (!upgrade) expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    const live = NodePath.join(fixture.stateDir, "secrets");
+    const original = NodeFS.lstatSync(live, { bigint: true }).ino;
+    const open = SkillTreeNative.openSkillTreeNative;
+    let calls = 0;
+    using _open = vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation((...args) => {
+      const library = open(...args);
+      const n = library.native;
+      const rename = n.rename;
+      n.rename = (from, source, to, target, mode) => {
+        if (source !== "secrets" && target !== "secrets")
+          return rename(from, source, to, target, mode);
+        expect([source, target, mode]).toEqual(["v2.fence", "secrets", "exchange"]);
+        const staged = n.statAt(from, source)!.ino;
+        expect(n.statAt(to, target)!.ino).toBe(original);
+        rename(from, source, to, target, mode);
+        expect(n.statAt(from, source)!.ino).toBe(original);
+        expect(n.statAt(to, target)!.ino).toBe(staged);
+        calls++;
+      };
+      return library;
+    });
+    const cut = `exchange-${direction}:${side}-rename`;
+    expect(yield* run(fixture, direction, cut)).toBe(interruption);
+    const before = side === "before";
+    expect(calls).toBe(before ? 0 : 1);
+    const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+    const journal = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+    expect(journal.phase).toBe(direction + "_commit");
+    const stage = NodePath.join(
+      fixture.stateDir,
+      ".secret-store-transition",
+      journal.operationId,
+      "v2.fence",
+    );
+    expect(NodeFS.lstatSync(before ? live : stage, { bigint: true }).ino).toBe(original);
+    const liveIsClear = upgrade === before;
+    const clear = liveIsClear ? live : stage;
+    const fence = liveIsClear ? stage : live;
+    expect(NodeFS.readFileSync(NodePath.join(clear, record)).equals(value)).toBe(true);
+    expect(NodeFS.readFileSync(fence, "utf8")).toBe("t3-secret-store-v2\n");
+    expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(action);
+    expect(yield* run(fixture, "recover")).toMatchObject({ action: upgrade ? "v2" : "legacy" });
+    expect(calls).toBe(1);
+    expect(NodeFS.existsSync(NodePath.join(fixture.stateDir, ".secret-store-transition"))).toBe(
+      false,
+    );
+  }),
+);
+
 const upgradeCuts = [
   ["U1", "key-file:after-create", "legacy"],
   ["U1", "key-file:after-partial-write", "legacy"],
@@ -1877,11 +1972,12 @@ const upgradeCuts = [
   ["U3 old marker", "upgrade_commit-marker:after-partial-write", "legacy"],
   ["U3 new marker", "upgrade_commit:after-rename", "v2"],
   ["U4", "publish-v2:after-rename", "v2"],
-  ["U5", "park-v1:after-rename", "v2"],
-  ["U6", "upgrade-fence:before-sync", "v2"],
-  ["U6", "upgrade-fence:after-create", "v2"],
-  ["U6", "upgrade-fence:after-partial-write", "v2"],
-  ["U6", "publish-fence:after-rename", "v2"],
+  ["UC5 destination", "exchange-upgrade-destination:after-sync", "v2"],
+  ["UC5 source", "exchange-upgrade-source:after-sync", "v2"],
+  ["UC6", "park-source:after-rename", "v2"],
+  ["P9W", "upgrade-fence:before-sync", "legacy"],
+  ["P9W", "upgrade-fence:after-create", "legacy"],
+  ["P9W", "upgrade-fence:after-partial-write", "legacy"],
   ["U7 old marker", "v2_cleanup:before-rename", "v2"],
   ["U7 new marker", "v2_cleanup:after-rename", "v2"],
   ["U7 during retirement", "retirement-record:after-unlink", "v2"],
@@ -1921,8 +2017,9 @@ const downgradeCuts = [
   ["Down 1 staged", "downgrade-stage-record:before-sync", "v2"],
   ["Down 2 old marker", "downgrade_commit:before-rename", "v2"],
   ["Down 2 new marker", "downgrade_commit:after-rename", "legacy"],
-  ["Down 3", "park-fence:after-rename", "legacy"],
-  ["Down 4", "publish-v1:after-rename", "legacy"],
+  ["DC2", "stage-clear:after-rename", "legacy"],
+  ["DC3 destination", "exchange-downgrade-destination:after-sync", "legacy"],
+  ["DC3 source", "exchange-downgrade-source:after-sync", "legacy"],
   ["Down 5", "park-v2:after-rename", "legacy"],
   ["Down 6", "legacy_cleanup:after-rename", "legacy"],
   ["Down 6 during retirement", "retirement-record:after-unlink", "legacy"],
@@ -2022,13 +2119,12 @@ it.effect.each(["after-create", "after-partial-write"] as const)(
 
 it.effect.each([
   ["publish-v2", "upgrade", "upgrade_commit:after-rename"],
-  ["park-v1", "upgrade", "publish-v2:after-rename"],
-  ["stage-fence", "upgrade", "park-v1:after-rename"],
-  ["complete-fence", "upgrade", "upgrade-fence:after-create"],
-  ["publish-fence", "upgrade", "upgrade-fence:after-sync"],
-  ["park-fence", "downgrade", "downgrade_commit:after-rename"],
-  ["publish-v1", "downgrade", "park-fence:after-rename"],
-  ["park-v2", "downgrade", "publish-v1:after-rename"],
+  ["exchange-upgrade", "upgrade", "publish-v2:after-rename"],
+  ["park-source", "upgrade", "exchange-upgrade:after-rename"],
+  ["abort-upgrade", "upgrade", "upgrade-fence:after-create"],
+  ["stage-clear", "downgrade", "downgrade_commit:after-rename"],
+  ["exchange-downgrade", "downgrade", "stage-clear:after-rename"],
+  ["park-v2", "downgrade", "exchange-downgrade:after-rename"],
   ["remove-parked-fence", "downgrade", "retirement-park:after-rmdir"],
 ] as const)(
   "preserves an empty marker temp when the next action is %s",
@@ -2246,7 +2342,7 @@ it.effect.each([
   ["corrupt-target", "record_corrupt"],
   ["remove-target-record", "manifest_mismatch"],
   ["change-target-mtime", "manifest_mismatch"],
-  ["old-writer", "conflicting_paths"],
+  ["competing-directory", "conflicting_paths"],
   ["replace-park", "identity_mismatch"],
   ["remove-park-before-retirement", "missing_image"],
 ])("keeps the original and the published marker when %s", ([damage, reason]) =>
@@ -2255,7 +2351,8 @@ it.effect.each([
       createStateDir: true,
     });
     seed(fixture);
-    const cut = damage === "old-writer" ? "park-v1:after-rename" : "v2_cleanup:after-rename";
+    const cut =
+      damage === "competing-directory" ? "park-source:after-rename" : "v2_cleanup:after-rename";
     expect(yield* run(fixture, "upgrade", cut)).toBe(interruption);
     const markerPath = NodePath.join(fixture.stateDir, "secret-store-layout.json");
     const marker = NodeFS.readFileSync(markerPath, "utf8");
@@ -2274,8 +2371,11 @@ it.effect.each([
     if (damage === "corrupt-target") NodeFS.writeFileSync(live, Buffer.alloc(60));
     if (damage === "remove-target-record") NodeFS.unlinkSync(live);
     if (damage === "change-target-mtime") NodeFS.utimesSync(live, mtime + 60, mtime + 60);
-    if (damage === "old-writer")
-      NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), { mode: 0o700 });
+    if (damage === "competing-directory") {
+      const live = NodePath.join(fixture.stateDir, "secrets");
+      NodeFS.renameSync(live, NodePath.join(fixture.stateDir, "competing-fence"));
+      NodeFS.mkdirSync(live, { mode: 0o700 });
+    }
     if (damage === "replace-park") {
       NodeFS.renameSync(park, NodePath.join(fixture.stateDir, "other-park"));
       NodeFS.mkdirSync(park, { mode: 0o700 });

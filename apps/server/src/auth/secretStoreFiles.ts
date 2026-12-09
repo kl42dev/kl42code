@@ -67,6 +67,7 @@ type AttachedEntry = { readonly parent: StoreDirectory; readonly name: string };
 type RootEntry = { readonly absolutePath: string; readonly signal?: AbortSignal | undefined };
 type PrivateMode = "private" | "trusted";
 type DirectoryMode = PrivateMode | "home";
+type FileMode = PrivateMode | "live-fence";
 
 export class StoreDirectory implements Disposable {
   readonly stat: NodeFS.BigIntStats;
@@ -178,7 +179,7 @@ export class StoreDirectory implements Disposable {
     return new StoreDirectory(this.native, fd, location, created, "private");
   }
 
-  file(name: string, expected: SkillTreeStat, mode: PrivateMode = "private", links: number = 1) {
+  file(name: string, expected: SkillTreeStat, mode: FileMode = "private", links: number = 1) {
     if (expected.kind !== "file" || expected.dev !== this.stat.dev) {
       throw new SecretStoreDiskError({ reason: "unsafe_image" });
     }
@@ -222,7 +223,7 @@ export class StoreFile implements Disposable {
     name: string,
     fd: number,
     expected: SkillTreeStat | undefined,
-    mode: PrivateMode,
+    mode: FileMode,
     links: number,
   ) {
     this.parent = parent;
@@ -236,9 +237,10 @@ export class StoreFile implements Disposable {
         this.stat.dev !== parent.stat.dev ||
         (expected !== undefined && !sameInode(this.stat, expected)) ||
         this.stat.nlink > links ||
-        (mode === "private"
-          ? (this.stat.mode & 0o7777n) !== 0o600n
-          : (this.stat.mode & 0o022n) !== 0n)
+        (mode === "trusted"
+          ? (this.stat.mode & 0o022n) !== 0n
+          : (this.stat.mode & 0o7777n) !== 0o600n &&
+            !(mode === "live-fence" && (this.stat.mode & 0o7777n) === 0o700n))
       ) {
         throw new SecretStoreDiskError({ reason: "unsafe_image" });
       }

@@ -65,12 +65,14 @@ export function isPrivateFile(
   facts: EntryFacts,
   uid: bigint | undefined,
   links = 1n,
+  liveFence = false,
 ): facts is PresentEntry & { kind: "file" } {
   return (
     facts.kind === "file" &&
     facts.exactName &&
     facts.stat.uid === uid &&
-    (facts.stat.mode & 0o7777n) === 0o600n &&
+    ((facts.stat.mode & 0o7777n) === 0o600n ||
+      (liveFence && (facts.stat.mode & 0o7777n) === 0o700n)) &&
     facts.stat.nlink === links
   );
 }
@@ -81,9 +83,14 @@ export function fenceMeaning(
   uid: bigint | undefined,
   writer: Buffer,
   allowPrefix: boolean,
+  liveFence = false,
 ): ObservedEntry {
   if (facts.kind === "absent" || facts.kind === "unreadable") return { kind: facts.kind };
-  if (!isPrivateFile(facts, uid) || bytes === null || !matchesStoreWrite(bytes, writer))
+  if (
+    !isPrivateFile(facts, uid, 1n, liveFence) ||
+    bytes === null ||
+    !matchesStoreWrite(bytes, writer)
+  )
     return otherEntry;
   if (bytes.length === writer.length)
     return { kind: "fence", identity: "verified", digest: "verified" };
@@ -258,6 +265,7 @@ export function formCleanup(
 type DigestProof = "retirement" | "manifest";
 type MarkerCandidate = { readonly journal: SecretStoreJournal; readonly proof?: DigestProof };
 type MarkerFacts = {
+  readonly completeStage?: boolean;
   readonly journal: SecretStoreJournal | undefined;
   readonly action: RecoveryAction;
   readonly keyId: string | undefined;
@@ -360,13 +368,15 @@ function markerCandidates(facts: MarkerFacts): ReadonlyArray<MarkerCandidate> {
   if (candidate === undefined) return [];
   if (prepare.candidateDir === undefined)
     return [{ journal: { ...prepare, candidateDir: candidate } }];
+  if (upgrading && fenceStage && !facts.completeStage) return [];
   const retiring =
-    retireeHasRecords || prepare.retirement === undefined
+    (!upgrading || !fenceStage) && (retireeHasRecords || prepare.retirement === undefined)
       ? retirementCandidates(prepare, candidate, retirement)
       : [];
   const source = upgrading ? facts.legacy : facts.sealed;
   if (
     prepare.retirement !== undefined ||
+    (upgrading && !fenceStage) ||
     manifest === null ||
     source === undefined ||
     keyFile === undefined ||
