@@ -1212,9 +1212,12 @@ const ignoredByLinkRule = Effect.fn("skillCopy.ignoredByLinkRule")(function* (
   proved: ProvedTarget,
   git: CopyInstallGitPlan,
 ) {
-  if (git.kind !== "owned" || !git.managedLinkLeaves.includes(proved.leaf)) return false;
-  const planned = yield* planLinkRules(deps, proved, { inspectedLeaves: git.managedLinkLeaves });
-  return planned.leaves.has(proved.leaf);
+  if (git.kind !== "owned") return false;
+  const key = skillLeafKey(proved.leaf);
+  const matching = git.managedLinkLeaves.filter((leaf) => skillLeafKey(leaf) === key);
+  if (matching.length === 0) return false;
+  const planned = yield* planLinkRules(deps, proved, { inspectedLeaves: matching });
+  return [...planned.leaves].some((leaf) => skillLeafKey(leaf) === key);
 });
 
 export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(function* (

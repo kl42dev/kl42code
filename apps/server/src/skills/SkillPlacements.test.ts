@@ -558,41 +558,43 @@ describe("SkillPlacements (C3 Copy install)", () => {
           });
           const destination = { kind: "registered", projectId: PROJECT_1 } as const;
 
-          for (const [leaf, intent, expected] of [
-            ["last", "unlinked", "stageable-copy"],
-            ["shared", "active", "none"],
+          for (const [linkLeaf, copyLeaf, intent, expected] of [
+            ["last", "last", "unlinked", "stageable-copy"],
+            ["shared", "shared", "active", "none"],
+            ["Case-Variant", "case-variant", "active", "none"],
           ] as const) {
-            const proved = yield* targets.proveDestination(SESSION, destination, leaf);
-            const id = (leaf === "last" ? "a" : "b").repeat(32);
+            const proved = yield* targets.proveDestination(SESSION, destination, linkLeaf);
+            const id = (linkLeaf === "last" ? "a" : linkLeaf === "shared" ? "b" : "c").repeat(32);
+            const linkKey = linkLeaf.toLowerCase();
             yield* sql`
               INSERT INTO skill_placements (placement_id, scope_kind, project_id, root_kind, leaf,
                 leaf_key, mode, package_id, revision_id, component_id, intent,
                 materialized_tree_digest, row_version, created_at, updated_at)
-              VALUES (${id}, 'project', ${PROJECT_2}, '.agents/skills', ${leaf}, ${leaf}, 'link',
+              VALUES (${id}, 'project', ${PROJECT_2}, '.agents/skills', ${linkLeaf}, ${linkKey}, 'link',
                 ${ref.packageId}, ${ref.revisionId}, ${ref.componentId}, ${intent}, ${ref.revisionId}, 1, 0, 0)
             `;
             yield* sql`
               INSERT INTO skill_realizations (placement_id, checkout_key, alias_kind,
                 checkout_locator_json, owned_root_id, leaf, leaf_key, literal_target, revision_id, observed_state)
               VALUES (${id}, 'other', 'neutral', ${JSON.stringify(proved.checkoutWitness)}, 'other',
-                ${leaf}, ${leaf}, '/materialized', ${ref.revisionId}, 'missing')
+                ${linkLeaf}, ${linkKey}, '/materialized', ${ref.revisionId}, 'missing')
             `;
             const initial = yield* excludes.sync({
               target: proved,
               environmentId: ENV_ID,
-              rules: { managedLinkLeaves: [leaf], slotsInUse: true },
+              rules: { managedLinkLeaves: [linkLeaf], slotsInUse: true },
               verifyPaths: [],
             });
             assert.strictEqual(initial.status, "effective");
             assert.deepStrictEqual(
-              yield* syncLinkRules({ sql, excludes, worker }, proved, ENV_ID, { drop: leaf }),
+              yield* syncLinkRules({ sql, excludes, worker }, proved, ENV_ID, { drop: linkLeaf }),
               { kept: intent === "active" },
             );
             const install = yield* placements.previewCopyInstall({
               session: SESSION,
               environmentId: ENV_ID,
               destination,
-              leaf,
+              leaf: copyLeaf,
               ref,
             });
             if (install.status !== "ready") throw new Error(`Install refused: ${install.reason}`);
@@ -600,7 +602,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
               session: SESSION,
               environmentId: ENV_ID,
               reviewId: install.reviewId,
-              requestId: SkillOperationRequestId.make(`rule-copy-${leaf}`),
+              requestId: SkillOperationRequestId.make(`rule-copy-${copyLeaf}`),
             });
             assert.strictEqual(applied.operation.status, "applied");
             const row = Option.getOrThrow(
@@ -616,7 +618,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
             assert.deepStrictEqual(
               [install.wirePreview.targets[0]?.gitEffect, update.wirePreview.targets[0]?.gitEffect],
               [expected, expected],
-              leaf,
+              copyLeaf,
             );
           }
         }).pipe(Effect.provide(fx.defaultLayer));

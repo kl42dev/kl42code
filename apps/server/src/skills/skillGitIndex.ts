@@ -234,6 +234,7 @@ export const makeIsInsideWorkTree = Effect.gen(function* () {
           GIT_OPTIONAL_LOCKS: "0",
           GIT_NO_LAZY_FETCH: "1",
           GIT_CONFIG: undefined,
+          GIT_CEILING_DIRECTORIES: undefined,
           LC_ALL: "C",
         },
         allowNonZeroExit: true,
