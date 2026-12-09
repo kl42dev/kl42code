@@ -99,6 +99,7 @@ import {
   type CopyStepPublishSource,
 } from "./skillCopySteps.ts";
 import { preferKnownIdentity, sameIdentity } from "./skillIdentity.ts";
+import { planLinkRules } from "./skillLinkRules.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import * as Preview from "./skillPlacementPreview.ts";
 import {
@@ -1206,6 +1207,16 @@ export const sealOwnedCopyQuarantinePlan = Effect.fn("skillCopy.sealOwnedCopyQua
   },
 );
 
+const ignoredByLinkRule = Effect.fn("skillCopy.ignoredByLinkRule")(function* (
+  deps: CopyDependencies,
+  proved: ProvedTarget,
+  git: CopyInstallGitPlan,
+) {
+  if (git.kind !== "owned" || !git.managedLinkLeaves.includes(proved.leaf)) return false;
+  const planned = yield* planLinkRules(deps, proved, { inspectedLeaves: git.managedLinkLeaves });
+  return planned.leaves.has(proved.leaf);
+});
+
 export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(function* (
   deps: CopyDependencies,
   input: CopyInstallPreviewInput,
@@ -1360,7 +1371,8 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
     preconditionDigest,
   };
 
-  const preview = Preview.copyPreview(metadata.mode, proved, packet);
+  const ignored = yield* ignoredByLinkRule(deps, proved, gitPlan);
+  const preview = Preview.copyPreview(metadata.mode, proved, packet, ignored);
   const issuedResult = yield* Effect.result(
     deps.reviews.issue({
       canIssue: input.canIssue,
@@ -1778,7 +1790,8 @@ export const previewCopyUpdate = Effect.fn("skillCopy.previewCopyUpdate")(functi
     preconditionDigest,
   };
 
-  const preview = Preview.copyPreview(metadata.mode, snapshot, packet);
+  const ignored = yield* ignoredByLinkRule(deps, snapshot.proved, gitPlan);
+  const preview = Preview.copyPreview(metadata.mode, snapshot, packet, ignored);
   const issuedResult = yield* Effect.result(
     deps.reviews.issue({
       canIssue: input.canIssue,

@@ -34,6 +34,7 @@ import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import * as Target from "./SkillMutationTarget.ts";
 import * as Worker from "./SkillMutationWorker.ts";
+import { makeIsInsideWorkTree, makeIsTrackedSkillName } from "./skillGitIndex.ts";
 import { isSupportedWorkerHost } from "./skillMutationWorkerMain.ts";
 import {
   alterParkStats,
@@ -363,6 +364,40 @@ it.live("seals Park to the real source, literal inverse, checkout and session", 
         yield* expectRefusal(proofs.proveParkEndpointsRecovery(move), "changed");
       }).pipe(Effect.provide(Worker.layer)),
     );
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.live("detects tracked Link names and enclosing or unreadable personal Git worktrees", () =>
+  Effect.gen(function* () {
+    const fx = yield* fixture();
+    const isInsideWorkTree = yield* makeIsInsideWorkTree;
+    const isTrackedSkillName = yield* makeIsTrackedSkillName;
+    assert.isFalse(yield* isInsideWorkTree(fx.neutral(fx.home)));
+    yield* fx.init(fx.root);
+    assert.isTrue(yield* isInsideWorkTree(fx.neutral(fx.home)));
+    yield* fx.fs.writeFileString(fx.path.join(fx.root, ".git", "config"), "[broken");
+    assert.isTrue(yield* isInsideWorkTree(fx.neutral(fx.home)));
+
+    yield* fx.init(fx.repo);
+    const gitDir = fx.path.join(fx.repo, ".git");
+    const location = { repoRoot: fx.repo, gitDir, commonDir: gitDir };
+    const relative = ".agents/skills/review";
+    const slot = fx.path.join(fx.repo, relative);
+    assert.isFalse(yield* isTrackedSkillName(location, relative));
+
+    yield* fx.fs.writeFileString(slot, "tracked");
+    git(fx.repo, "add", "--", relative);
+    yield* fx.fs.remove(slot);
+    assert.isTrue(yield* isTrackedSkillName(location, relative), "index only");
+
+    git(fx.repo, "commit", "-qm", "Track leaf");
+    git(fx.repo, "rm", "--cached", "--", relative);
+    assert.isTrue(yield* isTrackedSkillName(location, relative), "HEAD only");
+
+    git(fx.repo, "commit", "-qm", "Remove tracked leaf");
+    yield* fx.skill(fx.repo, "review");
+    git(fx.repo, "add", "--", relative);
+    assert.isTrue(yield* isTrackedSkillName(location, relative), "descendant");
   }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
 );
 

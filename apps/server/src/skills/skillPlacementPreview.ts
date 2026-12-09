@@ -65,11 +65,18 @@ export const copyAction = (mode: CopyPersistedPlan["mode"]): Action => {
   return { kind: "remove-copy" };
 };
 
-export function copyTarget(proof: ProvedTarget, before: Image, after: Image, repair?: Disposition) {
+export function copyTarget(
+  proof: ProvedTarget,
+  before: Image,
+  after: Image,
+  repair?: Disposition,
+  ignoredByLinkRule = false,
+) {
+  const stageable = proof.git.kind === "owned" && repair !== "acknowledge" && !ignoredByLinkRule;
   return targetAt(proof.targetIdentity, NodePath.join(proof.parent.path, proof.leaf), {
     before,
     after,
-    gitEffect: proof.git.kind === "owned" && repair !== "acknowledge" ? "stageable-copy" : "none",
+    gitEffect: stageable ? "stageable-copy" : "none",
     inverse: repair === undefined ? canUndo : cannotUndo,
   });
 }
@@ -83,6 +90,7 @@ export function copyPreview(
   mode: CopyPersistedPlan["mode"],
   current: ProvedTarget | OwnedCopy,
   publication?: PreparedCopyPacket | Fingerprint,
+  ignoredByLinkRule = false,
 ) {
   let before = absent;
   const proved = "beforeTree" in current ? current.proved : current;
@@ -101,7 +109,7 @@ export function copyPreview(
       inverse = { available: false, reason: "preimage-too-large" };
   }
   const direction = mode.startsWith("undo-") ? "undo" : "forward";
-  const targets = [{ ...copyTarget(proved, before, after), inverse }];
+  const targets = [{ ...copyTarget(proved, before, after, undefined, ignoredByLinkRule), inverse }];
   return placementPreview({ action: copyAction(mode), direction, targets });
 }
 
