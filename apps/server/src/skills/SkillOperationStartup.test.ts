@@ -382,6 +382,13 @@ const linkStartupCases = [
     status: "conflict",
   },
   {
+    name: "pending Undo Forget",
+    action: "undo-forget",
+    seen: "absent",
+    metadata: true,
+    status: "conflict",
+  },
+  {
     name: "unmarked Copy update",
     action: "update-link",
     seen: "planned",
@@ -390,7 +397,7 @@ const linkStartupCases = [
   },
 ] as const satisfies readonly {
   name: string;
-  action: "install-link" | "update-link" | "relink" | "unlink";
+  action: "install-link" | "update-link" | "relink" | "unlink" | "undo-forget";
   seen: "planned" | "previous" | "absent" | "directory" | "unreadable";
   slot?: "swap" | "stage";
   status: "applied" | "conflict" | "repair-required";
@@ -704,7 +711,8 @@ describe("Link startup settlement", () => {
           ),
         ),
       );
-      const kind = action === "update-link" ? "update" : action;
+      const kind =
+        action === "update-link" ? "update" : action === "undo-forget" ? "forget" : action;
       startupInspectors[kind] = kind === "update" ? makeLinkOrCopyUpdateObserver(copy, link) : link;
       const placementId = SkillPlacementId.make("b".repeat(32));
       const firstRevision = {
@@ -717,7 +725,7 @@ describe("Link startup settlement", () => {
         action === "unlink" || action === "relink"
           ? firstRevision
           : { ...firstRevision, revisionId: LibraryRevisionId.make(sha256Digest("new")) };
-      if (!install || "stale" in testCase) {
+      if (action !== "undo-forget" && (!install || "stale" in testCase)) {
         yield* h.store.insertLinkPlacement(
           {
             ...firstRevision,
@@ -757,7 +765,7 @@ describe("Link startup settlement", () => {
           plan: {
             executorVersion: 1,
             reviewIdDigest: `sha256:${"a".repeat(64)}`,
-            direction: "forward",
+            direction: action === "undo-forget" ? "undo" : "forward",
             operationClass: "filesystem",
             action: copyPlan ? "update-copy" : action,
             plan: copyPlan

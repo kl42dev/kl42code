@@ -304,19 +304,19 @@ const preview = Effect.fn("skillLink.preview")(
     const targets = [{ ...copyTarget(proved, pre, after), gitEffect, ...reason }];
     const summary = kind === "update" ? ({ kind, mode: "link" } as const) : { kind };
     const direction = undo ? "undo" : "forward";
-    const preview = placementPreview({ action: summary, direction, targets });
+    const toWire = placementPreview({ action: summary, direction, targets });
     const metadata = { action, ref, ...(undo && { opId: undo.originalId, sqlOnly: undo.sqlOnly }) };
     const evidence = { targetIdentity: proved.targetIdentity, version, metadata };
     const review = yield* deps.reviews.issue({
       ...input.session,
       environmentId,
       canIssue: input.canIssue,
-      preview,
+      preview: toWire,
       action: undo?.undoAction ?? journalKind(action),
       operationClass: "filesystem",
       evidence,
     });
-    return { status: "ready" as const, reviewId: review.reviewId, wirePreview: preview(review) };
+    return { status: "ready" as const, reviewId: review.reviewId, wirePreview: toWire(review) };
   },
   Effect.catch((error) =>
     Effect.succeed({

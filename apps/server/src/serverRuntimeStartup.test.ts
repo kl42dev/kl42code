@@ -123,6 +123,7 @@ import {
   skillPhysicalRootKey,
 } from "./skills/skillOperationClaims.ts";
 import * as WorkerMain from "./skills/skillMutationWorkerMain.ts";
+import { linkImage } from "./skills/skillTreeObservation.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
@@ -918,7 +919,7 @@ it.live(
 );
 
 it.live(
-  "registers install-copy startup inspector in layerLowerSkills without the upper graph",
+  "registers Copy and Link Install startup inspectors in layerLowerSkills without the upper graph",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -936,6 +937,11 @@ it.live(
         const dbPath = path.join(root, "statev2.sqlite");
         yield* fs.makeDirectory(path.join(home, ".agents", "skills"), { recursive: true });
         yield* fs.makeDirectory(baseDir, { recursive: true });
+
+        const stateDir = path.join(baseDir, "canonical-state");
+        const plannedLiteral = path.join(stateDir, "library", "materialized", "v1", "demo");
+        yield* fs.makeDirectory(plannedLiteral, { recursive: true });
+        yield* fs.symlink(stateDir, path.join(baseDir, "userdata"));
 
         const sqlLayer = Layer.effectDiscard(runMigrations()).pipe(
           Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })),
@@ -966,7 +972,7 @@ it.live(
           SkillOperationJournal.layer,
           SkillMutationTarget.layer,
         ).pipe(Layer.provide(Layer.mergeAll(seedStores, deps)), Layer.provideMerge(deps));
-        const { cleanOpId, markedDoneOpId } = yield* Effect.gen(function* () {
+        const { cleanOpId, markedDoneOpId, linkOpId } = yield* Effect.gen(function* () {
           const targets = yield* SkillMutationTarget.SkillMutationTarget;
           const journal = yield* SkillOperationJournal.SkillOperationJournal;
 
@@ -1054,7 +1060,68 @@ it.live(
             "req-copy-boot-done",
             true,
           );
-          return { cleanOpId, markedDoneOpId };
+          const leaf = "Boot-Link";
+          const link = yield* targets.proveDestination(session, { kind: "environment" }, leaf, {
+            observeLink: true,
+          });
+          const witness = link.checkoutWitness;
+          if (!witness) return assert.fail("Expected checkout witness");
+          const { operation } = yield* journal.reserve(
+            {
+              issuerSessionId: session.sessionId,
+              requestId: SkillOperationRequestId.make("req-link-boot"),
+              targetIdentity: link.targetIdentity,
+              kind: "install-link",
+              preconditionDigest: "4".repeat(64),
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"5".repeat(64)}`,
+                direction: "forward",
+                operationClass: "filesystem",
+                action: "install-link",
+                plan: {
+                  version: 1,
+                  mode: "link",
+                  action: "install-link",
+                  placementId: "7".repeat(32),
+                  expectedRowVersion: 0,
+                  leaf,
+                  witness,
+                  before: { kind: "absent" },
+                  plannedLiteral,
+                  revision: {
+                    packageId: "boot-pkg",
+                    revisionId: `sha256:${"1".repeat(64)}`,
+                    componentId: "boot-skill",
+                    treeDigest: `sha256:${"3".repeat(64)}`,
+                  },
+                },
+              },
+              steps: [
+                {
+                  preimage: "absent",
+                  postimage: linkImage({
+                    kind: "link",
+                    target: plannedLiteral,
+                    identity: link.boundary.identity,
+                  }),
+                  undo: null,
+                },
+              ],
+            },
+            {
+              projectId: null,
+              claims: buildSkillRootClaims({
+                ...witness,
+                boundaryIdentity: link.boundary.identity,
+                rootFamilies: ["neutral"],
+                leafKey: skillLeafKey(leaf),
+              }),
+              checkLive: Effect.succeed(true),
+            },
+          );
+          yield* fs.symlink(plannedLiteral, path.join(link.parent.path, leaf));
+          return { cleanOpId, markedDoneOpId, linkOpId: operation.opId };
         }).pipe(Effect.provide(seedLayer));
 
         // Boot layerLowerSkills ALONE (no upper graph, no PackageLibrary, no SkillInventory).
@@ -1068,6 +1135,13 @@ it.live(
           const markedDone = yield* journal.findById(markedDoneOpId, { includePaths: true });
           assert.strictEqual(clean?.status, "conflict");
           assert.strictEqual(markedDone?.status, "repair-required");
+          const settledLink = yield* journal.findById(linkOpId, { includePaths: true });
+          assert.strictEqual(settledLink?.status, "applied");
+          const placements = yield* SkillPlacementStore.SkillPlacementStore;
+          const linked = Option.getOrThrow(
+            yield* placements.findPlacementByLastOperationId(linkOpId),
+          );
+          assert.strictEqual(linked.realizations[0]?.literalTarget, plannedLiteral);
           const cleanClaims = yield* sql<{ readonly count: number }>`
             SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${cleanOpId}
           `;
