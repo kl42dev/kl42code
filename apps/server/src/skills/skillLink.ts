@@ -1,24 +1,32 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Allocate the placement ID before reserving its journal operation.
 import * as NodeCrypto from "node:crypto";
 
+import { EnvironmentId } from "@t3tools/contracts";
 import * as Lib from "@t3tools/contracts/library";
 import * as Ops from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import { ServerConfig } from "../config.ts";
 import type * as Materializer from "../library/LibraryMaterializer.ts";
 import { sha256Digest } from "../library/libraryRevision.ts";
 import { requireSkillMutationAuthority, type SkillMutationSession } from "./SkillMutationTarget.ts";
 import type { SkillOperationSealedPlan as Sealed } from "./SkillOperationExecutor.ts";
-import { SkillOperationExecutorError as ExecError } from "./SkillOperationObservation.ts";
+import {
+  decodeOperationEnvelope,
+  type SkillJournalOperation as JournalOp,
+  type SkillOperationObserver,
+  SkillOperationExecutorError as ExecError,
+} from "./SkillOperationObservation.ts";
 import type { SkillOperationReviewEvidence } from "./SkillOperationReviews.ts";
 import { SkillPlacementId } from "./SkillPlacementStore.ts";
 import * as Checkout from "./skillCheckoutWitness.ts";
 import * as Copy from "./skillCopy.ts";
 import { makeIsInsideWorkTree, makeIsTrackedSkillName } from "./skillGitIndex.ts";
-import { sameIdentity } from "./skillIdentity.ts";
+import { sameIdentity, type SkillTreeIdentity as TreeId } from "./skillIdentity.ts";
 import { planLinkRules, syncLinkRules } from "./skillLinkRules.ts";
 import * as Claims from "./skillOperationClaims.ts";
 import { copyTarget, image, placementPreview } from "./skillPlacementPreview.ts";
@@ -42,6 +50,7 @@ const LinkPlan = Struct({
   version: Literal(1),
   mode: Literal("link"),
   action: Literals(actions),
+  environmentId: optionalKey(EnvironmentId),
   placementId: SkillPlacementId,
   expectedRowVersion: Int,
   leaf: Leaf,
@@ -154,15 +163,7 @@ const inspect = Effect.fn("skillLink.inspect")(function* (
   }
   const before = yield* worker.observeLink(proved).pipe(Effect.catch(() => refuse("unreadable")));
   const expectedRowVersion = row?.rowVersion ?? 0;
-  const root = { rootFamily: "neutral" as const, boundaryIdentity: proved.boundary.identity };
-  const location = {
-    scopeKind: witness.scope === "environment" ? ("environment" as const) : ("project" as const),
-    projectId: witness.projectId,
-    rootKind: witness.rootKind,
-    leaf,
-    ownedRootId: Claims.skillPhysicalRootKey(root),
-    realizationCheckoutKey: witness.checkoutKey ?? "environment",
-  };
+  const location = locationFor(witness, leaf);
   const { kind } = action;
   const absent = before.kind === "absent";
   const current = proved.entry;
@@ -252,12 +253,118 @@ export const previewLink = Effect.fn("skillLink.preview")(
   ),
 );
 
+type Plan = typeof LinkPlan.Type;
+type StoreDeps = Pick<Deps, "placementStore" | "targets" | "worker" | "sql" | "excludes">;
+const locationFor = (witness: Plan["witness"], leaf: string) => {
+  const { projectId, rootKind, checkoutKey } = witness;
+  const boundaryIdentity = Checkout.parseSkillIdentity(witness.boundaryIdentity);
+  const scopeKind = witness.scope === "environment" ? "environment" : "project";
+  const ownedRootId = Claims.skillPhysicalRootKey({ rootFamily: "neutral", boundaryIdentity });
+  const realizationCheckoutKey = checkoutKey ?? "environment";
+  return { scopeKind, projectId, rootKind, leaf, ownedRootId, realizationCheckoutKey } as const;
+};
+type Store = StoreDeps["placementStore"];
+type OpId = Ops.SkillOperationId;
+const writeLink = Effect.fn("Link.write")((store: Store, plan: Plan, id: OpId, entry?: TreeId) => {
+  const { action, placementId, expectedRowVersion, witness, leaf, plannedLiteral } = plan;
+  const { treeDigest: materializedTreeDigest, ...source } = plan.revision;
+  const draft = { ...source, materializedTreeDigest, literalTarget: plannedLiteral };
+  const loc = { ...locationFor(witness, leaf), checkoutLocator: witness };
+  const requiresClaudeAlias = witness.projectId !== null;
+  const install = { ...draft, ...loc, placementId, requiresClaudeAlias };
+  const key = { placementId, expectedRowVersion, lastOperationId: id };
+  const off = { kind: action === "forget" ? "delete" : "off", expectedIntent: "unlinked" } as const;
+  const transition = entry ? { ...draft, kind: "on" as const, entryIdentity: entry } : off;
+  const insert = action === "install-link";
+  const write = insert
+    ? store.insertLinkPlacement(install, entry!, id)
+    : store.transitionLinkPlacementCas(key, transition);
+  return write.pipe(Effect.mapError(settlementFailure), Effect.asVoid);
+});
+const readPlan = (json: unknown) => Option.getOrUndefined(decodeLinkPlan(json));
+const metadataImage = "recorded-link-metadata";
+const sqlOnly = (op: JournalOp) => op.steps[0]?.postimage === metadataImage;
+type LinkObserverDeps = StoreDeps & { readonly stateDir: string | null; readonly path: Path.Path };
+
+/** @public Registered by Slice F for startup and shared with live settlement. */
+export function makeLinkObserver(deps: LinkObserverDeps): SkillOperationObserver {
+  const { worker, targets, path, stateDir, placementStore } = deps;
+  const root = stateDir && path.join(stateDir, "library", "materialized", "v1") + path.sep;
+  const prove = ({ targetIdentity }: JournalOp, { witness, leaf }: Plan) =>
+    targets.proveDestinationRecovery(witness, targetIdentity, leaf);
+  const settle = Effect.fn("skillLink.selfSettle")(function* (op: JournalOp, plan: Plan) {
+    const { environmentId, action, leaf, plannedLiteral: literal, placementId } = plan;
+    if (sqlOnly(op)) return yield* changed();
+    const proof = yield* prove(op, plan).pipe(Effect.mapError(changed));
+    if (proof.leaf !== leaf) return yield* changed();
+    const seen = yield* worker.observeLink(proof).pipe(Effect.mapError(changed));
+    const identity = seen.kind === "link" ? seen.identity : undefined;
+    const commit = writeLink(placementStore, plan, op.opId, identity).pipe(
+      Effect.mapError((e) => (e._tag === "SqlError" ? e : changed(e))),
+    );
+    if (action !== "unlink") {
+      const inside = root && literal.startsWith(root) && path.resolve(literal) === literal;
+      if (!inside || seen.kind !== "link" || seen.target !== literal) return yield* changed();
+      const identity = Checkout.serializeSkillIdentity(seen.identity);
+      const literalDigest = sha256Digest(literal);
+      return { receipt: { version: 1, kind: "link", identity, literalDigest } as const, commit };
+    }
+    if (seen.kind !== "absent") return yield* changed();
+    const drop = { drop: leaf, exclude: { placementId, operationId: op.opId } };
+    const kept = !environmentId || (yield* syncLinkRules(deps, proof, environmentId, drop)).kept;
+    const targets = [{ ordinal: 0, status: "applied", reason: "ignore-rule-kept" }] as const;
+    return kept ? { commit, finishDetails: { version: 1 as const, targets } } : { commit };
+  });
+  return {
+    allowZeroTargets: sqlOnly,
+    proveTargets: (op, json) => {
+      const plan = readPlan(json);
+      if (!plan || sqlOnly(op)) return Effect.succeed(plan ? [] : null);
+      return Effect.map(prove(op, plan), (proof) => [proof]);
+    },
+    observeSteps: Effect.fn("skillLink.observe")(function* (op, [first], json) {
+      const plan = readPlan(json);
+      if (!plan) return null;
+      const step = op.steps[0]!;
+      if (sqlOnly(op) && step.state === "pending") return [step.preimage];
+      const proof = first && "leaf" in first ? first : yield* prove(op, plan);
+      const seen = linkImage(yield* worker.observeLink(proof));
+      return [sqlOnly(op) && seen === step.preimage ? metadataImage : seen];
+    }),
+    selfSettle: (_op, json) => {
+      const plan = readPlan(json);
+      return plan && { settle: (op) => settle(op, plan) };
+    },
+  };
+}
+
+/** @public Shared startup inspector for the two Update modes. */
+export function makeLinkOrCopyUpdateObserver(
+  copy: SkillOperationObserver,
+  link: SkillOperationObserver,
+): SkillOperationObserver {
+  const select = (plan: Schema.Json) => (readPlan(plan) ? link : copy);
+  return {
+    proveTargets: (op, plan) => select(plan).proveTargets(op, plan),
+    expectedLiveSlots: (op, p) => select(p).expectedLiveSlots?.(op, p) ?? [],
+    allowZeroTargets: (op, p) => select(p).allowZeroTargets?.(op, p) ?? false,
+    observeSteps: (op, targets, p) => select(p).observeSteps(op, targets, p),
+    isSafePartialPrefix: (op, done, p) => select(p).isSafePartialPrefix?.(op, done, p) ?? false,
+    buildFinishDetails: (op, ...args) => {
+      const plan = Option.getOrUndefined(decodeOperationEnvelope(op.planJson))?.plan ?? null;
+      return select(plan).buildFinishDetails?.(op, ...args);
+    },
+    selfSettle: (op, p) => select(p).selfSettle?.(op, p),
+  };
+}
+
 const seal = Effect.fn("skillLink.seal")(function* (
   deps: Deps,
   input: Copy.CopyInstallApplyInput,
   evidence: SkillOperationReviewEvidence,
   action: LinkAction,
   materialized: Materializer.LibraryMaterializedSkill | undefined,
+  linkObserver: SkillOperationObserver,
 ): Effect.fn.Return<Sealed, ExecError, Effect.Services<ReturnType<typeof inspect>>> {
   const inspectResult = inspect(deps, input.session, action).pipe(Effect.mapError(changed));
   const { proved, witness, before, prior, location, version, row } = yield* inspectResult;
@@ -297,6 +404,7 @@ const seal = Effect.fn("skillLink.seal")(function* (
     revision,
     version: 1,
     mode: "link",
+    environmentId: input.environmentId,
     action: action.kind === "update" ? "update-link" : action.kind,
     ...(prior && { prior }),
     ...(snapshot && { forgetSnapshot: snapshot }),
@@ -305,19 +413,13 @@ const seal = Effect.fn("skillLink.seal")(function* (
   const preimage = linkImage(before);
   const literalDigest = sha256Digest(literalTarget);
   const after = materialized ? `link:${literalDigest.slice(7)}` : "absent";
-  const postimage = sqlOnly ? "recorded-link-metadata" : after;
+  const postimage = sqlOnly ? metadataImage : after;
   const prove = deps.targets.proveDestinationRecovery(witness, targetIdentity, leaf);
   const { worker, placementStore: store } = deps;
+
   let kept = false;
   const observer: NonNullable<Sealed["observer"]> = {
-    allowZeroTargets: () => sqlOnly,
-    proveTargets: () => (sqlOnly ? Effect.succeed([]) : Effect.map(prove, (p) => [p])),
-    observeSteps: Effect.fn("skillLink.observe")(function* (op, targets) {
-      const first = targets[0];
-      const proof = first && "leaf" in first ? first : yield* prove;
-      const seen = linkImage(yield* worker.observeLink(proof));
-      return [sqlOnly && seen === preimage && op.steps[0]?.state === "done" ? postimage : seen];
-    }),
+    ...linkObserver,
     buildFinishDetails: (_op, status, _done, reason) => ({
       version: 1,
       ...(reason ? { reason } : {}),
@@ -379,15 +481,7 @@ const seal = Effect.fn("skillLink.seal")(function* (
       const receipt = operation.steps[0]?.receipt;
       const entryIdentity =
         receipt?.kind === "link" ? Checkout.parseSkillIdentity(receipt.identity) : undefined;
-      const key = { ...cas, lastOperationId };
-      const install = { ...draft, placementId, checkoutLocator: witness };
-      const forget = { kind: "delete", expectedIntent: "unlinked" } as const;
-      const off = action.kind === "forget" ? forget : { kind: "off" as const };
-      const transition = entryIdentity ? { ...draft, kind: "on" as const, entryIdentity } : off;
-      const write = row
-        ? store.transitionLinkPlacementCas(key, transition)
-        : store.insertLinkPlacement(install, entryIdentity!, lastOperationId);
-      return write.pipe(Effect.mapError(settlementFailure), Effect.asVoid);
+      return writeLink(store, plan, lastOperationId, entryIdentity);
     }),
   };
 });
@@ -398,6 +492,10 @@ export const applyLink = Effect.fn("skillLink.apply")(function* (
   input: Copy.CopyInstallApplyInput,
 ) {
   const context = yield* Effect.context<Effect.Services<ReturnType<typeof inspect>>>();
+  const { stateDir } = yield* ServerConfig;
+  const fs = yield* FileSystem.FileSystem;
+  const real = yield* fs.realPath(stateDir).pipe(Effect.orElseSucceed(() => null));
+  const observer = makeLinkObserver({ ...deps, path: yield* Path.Path, stateDir: real });
   let action: LinkAction | undefined;
   const materialize = deps.materializer.materialize;
   let cache: Materializer.LibraryMaterializedSkill | undefined;
@@ -418,7 +516,7 @@ export const applyLink = Effect.fn("skillLink.apply")(function* (
     }),
     seal: ({ evidence }) =>
       action
-        ? Effect.provide(seal(deps, input, evidence, action, cache), context)
+        ? Effect.provide(seal(deps, input, evidence, action, cache, observer), context)
         : Effect.fail(changed()),
   });
 });

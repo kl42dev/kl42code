@@ -1,4 +1,5 @@
 import * as SkillOps from "@t3tools/contracts/skillOperations";
+import * as NodeSqlite from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -77,7 +78,18 @@ export type SkillJournalOperation = Effect.Success<
 
 export type SkillOperationLiveSlotKind = "stage" | "quarantine" | "swap";
 
+type SelfSettlement = {
+  readonly receipt?: Journal.SkillStepReceipt;
+  readonly finishDetails?: Journal.SkillFinishDetails;
+  readonly commit: Effect.Effect<void, SqlError.SqlError | SkillOperationExecutorError>;
+};
+type SettleEffect = Effect.Effect<SelfSettlement, SkillOperationExecutorError>;
+export type SkillOperationSelfSettle = {
+  readonly settle: (op: SkillJournalOperation) => SettleEffect;
+};
+type MaybeSettle = SkillOperationSelfSettle | undefined;
 export type SkillOperationObserver = {
+  readonly selfSettle?: (op: SkillJournalOperation, plan: Schema.Json) => MaybeSettle;
   readonly proveTargets: (
     operation: SkillJournalOperation,
     plan: Schema.Json,
@@ -137,6 +149,37 @@ export type SkillOperationObservationResult =
       readonly innerPlan: Schema.Json;
     }
   | { readonly kind: "inconclusive" };
+
+type SelfSettleInput = {
+  readonly sql: Parameters<typeof NodeSqlite.withDurableTransaction>[0];
+  readonly journal: Journal.SkillOperationJournal["Service"];
+  readonly operation: SkillJournalOperation;
+  readonly selfSettle: SkillOperationSelfSettle;
+  readonly notify?: Effect.Effect<void> | undefined;
+};
+export const runSelfSettle = Effect.fn("SkillOperation.runSelfSettle")(
+  function* ({ sql, journal, operation, selfSettle, notify }: SelfSettleInput) {
+    const { opId, undoOfOpId } = operation;
+    const { receipt, finishDetails, commit } = yield* selfSettle.settle(operation);
+    const step = receipt && (yield* journal.prepareStepReceipt(receipt));
+    const details = finishDetails && (yield* journal.prepareFinishDetails(finishDetails));
+    const writes = Effect.gen(function* () {
+      yield* journal.markStepDone(opId, 0, step);
+      yield* commit;
+      yield* journal.finish(opId, "applied", details);
+      if (undoOfOpId !== null) yield* journal.recordUndo(undoOfOpId, opId);
+      if (notify !== undefined) yield* sql.afterCommit(notify);
+      return "applied" as const;
+    });
+    return yield* NodeSqlite.withDurableTransaction(sql)(writes);
+  },
+  (effect, { journal, operation }) =>
+    Effect.catchIf(
+      effect,
+      (err) => !isSqlError(err),
+      () => Effect.as(journal.finish(operation.opId, "conflict"), "conflict" as const),
+    ),
+);
 
 export function prepareFinishDetails(
   journal: Journal.SkillOperationJournal["Service"],
@@ -232,6 +275,7 @@ export const observeOperationOutcome = Effect.fnUntraced(function* (
   decodedPlans?: Map<SkillOps.SkillOperationId, Schema.Json>,
   options?: { readonly allowExpectedLiveSlots?: boolean },
 ): Effect.fn.Return<SkillOperationObservationResult, never> {
+  let fallback: SkillOperationObservationResult = { kind: "inconclusive" };
   const exit = yield* Effect.exit(
     Effect.gen(function* () {
       if (!observer) {
@@ -244,22 +288,26 @@ export const observeOperationOutcome = Effect.fnUntraced(function* (
       const innerPlan = envelope.value.plan;
       decodedPlans?.set(operation.opId, innerPlan);
 
+      const step = operation.steps.length === 1 ? operation.steps[0] : undefined;
+      const settling = step?.state === "pending" && observer.selfSettle?.(operation, innerPlan);
+      if (settling) fallback = { kind: "proved", images: [step.preimage], innerPlan };
       const targets = yield* Effect.suspend(() => observer.proveTargets(operation, innerPlan));
       if (targets === null) {
-        return { kind: "inconclusive" as const };
+        return fallback;
       }
       if (targets.length === 0) {
         const allowZero =
           observer.allowZeroTargets !== undefined &&
           observer.allowZeroTargets(operation, innerPlan) === true;
         if (!allowZero) {
-          return { kind: "inconclusive" as const };
+          return fallback;
         }
       }
-      const allowedLiveSlots: ReadonlySet<SkillOperationLiveSlotKind> =
+      const allowedLiveSlots =
         options?.allowExpectedLiveSlots === true && observer.expectedLiveSlots !== undefined
           ? new Set(observer.expectedLiveSlots(operation, innerPlan))
-          : new Set();
+          : new Set<SkillOperationLiveSlotKind>();
+      if (settling) allowedLiveSlots.add("swap");
       for (const proof of targets) {
         const listed = yield* Effect.suspend(() => worker.dispatch({ op: "listLeftovers", proof }));
         if (
@@ -268,21 +316,22 @@ export const observeOperationOutcome = Effect.fnUntraced(function* (
             (slot) => slot.operationId === operation.opId && !allowedLiveSlots.has(slot.kind),
           )
         ) {
-          return { kind: "inconclusive" as const };
+          return fallback;
         }
       }
 
       const observedImages = yield* Effect.suspend(() =>
         observer.observeSteps(operation, targets, innerPlan),
       );
-      const verified = verifyObservedSteps(operation, observedImages);
+      if (settling && observedImages?.[0] !== step.postimage) return fallback;
+      const verified = settling ? [step.postimage] : verifyObservedSteps(operation, observedImages);
       if (verified === null) {
         return { kind: "inconclusive" as const };
       }
       return { kind: "proved" as const, images: verified, innerPlan };
     }),
   );
-  return Exit.isSuccess(exit) ? exit.value : { kind: "inconclusive" };
+  return Exit.isSuccess(exit) ? exit.value : fallback;
 });
 
 export function proveOperationUnchanged(
