@@ -287,6 +287,13 @@ it.live("applies every forward Link action and keeps a rule referenced by anothe
             "applied",
           );
           assert.notStrictEqual(yield* fs.readLink(entry), firstLink);
+          assert.include(
+            yield* preview({ kind: "update", mode: "link", placementId, source: h.second }),
+            {
+              status: "refused",
+              reason: "already-current",
+            },
+          );
           const forget = { kind: "forget", placementId } as const;
           const unlink = { kind: "unlink", placementId } as const;
           const relink = { kind: "relink", placementId } as const;
@@ -330,6 +337,9 @@ it.live("applies every forward Link action and keeps a rule referenced by anothe
         BEGIN SELECT RAISE(ABORT, 'missing kept-rule finish detail or placement transition'); END
       `).unprepared;
           const beforeRemoval = h.materializations();
+          const keptPreview = yield* preview(unlink);
+          if (keptPreview.status !== "ready") return assert.fail(keptPreview.reason);
+          assert.strictEqual(keptPreview.wirePreview.targets[0]?.gitEffect, "protected-link");
           const removed = yield* execute(unlink);
           assert.strictEqual(removed.status, "applied");
           assert.strictEqual(removed.finishDetails?.targets[0]?.reason, "ignore-rule-kept");
@@ -337,24 +347,72 @@ it.live("applies every forward Link action and keeps a rule referenced by anothe
           yield* deps.sql`DELETE FROM skill_placements WHERE placement_id = ${id}`;
           git(repo, "rm", "--cached", relative);
           assert.strictEqual(h.materializations(), beforeRemoval);
+
+          const driftedReview = yield* preview(relink);
+          if (driftedReview.status !== "ready") return assert.fail(driftedReview.reason);
+          yield* deps.sql`UPDATE skill_placements SET row_version = row_version + 1 WHERE placement_id = ${placementId}`;
+          const drifted = yield* Effect.result(
+            applyLink(deps, {
+              ...call,
+              reviewId: driftedReview.reviewId,
+              requestId: SkillOperationRequestId.make("link-drift"),
+            }),
+          );
+          assert.isTrue(Result.isFailure(drifted));
+          if (Result.isFailure(drifted)) {
+            assert.instanceOf(drifted.failure, SkillOperationExecutorError);
+            assert.strictEqual(drifted.failure.reason, "changed");
+          }
+          yield* deps.sql`UPDATE skill_placements SET row_version = row_version - 1 WHERE placement_id = ${placementId}`;
+
           assert.strictEqual((yield* execute(relink)).status, "applied");
           yield* fs.remove(entry);
           yield* deps.sql`UPDATE skill_realizations SET observed_state='missing' WHERE placement_id=${placementId}`;
           assert.strictEqual((yield* execute(relink)).status, "applied");
           yield* fs.remove(entry);
           const beforeAbsent = h.materializations();
+          const droppedPreview = yield* preview(unlink);
+          if (droppedPreview.status !== "ready") return assert.fail(droppedPreview.reason);
+          assert.strictEqual(droppedPreview.wirePreview.targets[0]?.gitEffect, "leaf-rule-removal");
           assert.strictEqual((yield* execute(unlink)).status, "applied");
           assert.strictEqual(h.materializations(), beforeAbsent);
+
+          yield* fs.symlink(firstLink, entry);
+          assert.include(yield* preview(forget), {
+            status: "refused",
+            reason: "target-occupied",
+            correctiveAction: "Remove .agents/skills/demo",
+          });
+          yield* fs.remove(entry);
 
           yield* fs.writeFileString(entry, "foreign entry");
           git(repo, "add", "-f", relative);
           const forgotten = yield* execute(forget);
           assert.strictEqual(forgotten.status, "applied");
           const envelope = Option.getOrThrow(decodeOperationEnvelope(forgotten.planJson));
-          assert.exists(Option.getOrThrow(decodeLinkPlan(envelope.plan)).forgetSnapshot);
+          const forgotPlan = Option.getOrThrow(decodeLinkPlan(envelope.plan));
+          assert.exists(forgotPlan.forgetSnapshot);
           assert.strictEqual(h.materializations(), beforeAbsent);
           assert.strictEqual(yield* fs.readFileString(entry), "foreign entry");
           assert.isTrue(Option.isNone(yield* deps.placementStore.findPlacementById(placementId)));
+
+          git(repo, "rm", "--cached", relative);
+          yield* fs.remove(entry);
+          if (forgotPlan.witness.git.kind === "owned") {
+            const copyOpId = "c".repeat(32);
+            const busyPlan = JSON.stringify({
+              plan: { witness: { git: { commonDirPath: forgotPlan.witness.git.commonDirPath } } },
+            });
+            yield* deps.sql`
+              INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+                operation_kind, schema_version, status, precondition_digest, plan_json, reserved_bytes, created_at, finished_at)
+              VALUES (${copyOpId}, 'session', 'copy-busy', 'target', 'update', 1, 'repair-required', 'digest', ${busyPlan}, 0, 0, 1)
+            `;
+            const busyOp = yield* execute(h.install);
+            assert.strictEqual(busyOp.status, "conflict");
+            assert.strictEqual(busyOp.finishDetails?.reason, "git-exclude-busy");
+            yield* deps.sql`DELETE FROM skill_operations WHERE op_id = ${copyOpId}`;
+          }
         }),
       );
     }),

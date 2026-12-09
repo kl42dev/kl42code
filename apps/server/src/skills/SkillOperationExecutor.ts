@@ -1173,7 +1173,12 @@ const make = Effect.gen(function* () {
 
     if (request.prepare) {
       const prepared = yield* Effect.result(request.prepare(peekResult.success));
-      const afterPrepare = yield* resolveExisting(context);
+      const afterPrepare = yield* resolveExisting(context).pipe(
+        Effect.catchIf(
+          (error) => Result.isFailure(prepared) && error.reason === "busy",
+          () => Effect.succeed(null),
+        ),
+      );
       if (afterPrepare !== null) {
         return afterPrepare;
       }

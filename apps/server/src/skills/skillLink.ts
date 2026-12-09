@@ -174,7 +174,10 @@ const inspect = Effect.fn("skillLink.inspect")(function* (
     (!id || sameIdentity(id, before.identity));
   const vacant = install || kind === "relink";
   if (kind === "forget" && (row?.intent !== "unlinked" || symlink || before.kind === "link"))
-    return yield* refuse("target-occupied", "Unlink first");
+    return yield* refuse(
+      "target-occupied",
+      row?.intent === "unlinked" ? `Remove .agents/skills/${leaf}` : "Unlink first",
+    );
   if (kind === "update" || kind === "unlink") {
     if (row?.intent !== "active") return yield* refuse("placement-unavailable");
     if (!matches && !(kind === "unlink" && absent)) return yield* refuse("target-occupied");
@@ -318,7 +321,13 @@ const seal = Effect.fn("skillLink.seal")(function* (
     buildFinishDetails: (_op, status, _done, reason) => ({
       version: 1,
       ...(reason ? { reason } : {}),
-      targets: [{ ordinal: 0, status, ...(kept ? { reason: "ignore-rule-kept" } : {}) }],
+      targets: [
+        {
+          ordinal: 0,
+          status,
+          ...(status === "applied" && kept ? { reason: "ignore-rule-kept" } : {}),
+        },
+      ],
     }),
   };
   const run = Effect.fn("skillLink.run")(function* (opId: Ops.SkillOperationId) {

@@ -649,6 +649,66 @@ describe("SkillOperationExecutor", () => {
       const replay = yield* Fiber.join(duplicate);
       assert.strictEqual(replay.receipt, "existing");
       assert.strictEqual(replay.operation.opId, original.operation.opId);
+
+      // P3-1: a placementReplay prepare failure during an occupied slot preserves its own error.
+      const busyRev = yield* issueReview(h.reviews, { action: "install-link" });
+      const holderRev = yield* issueReview(h.reviews);
+      const busyEntered = yield* Deferred.make<void>();
+      const releaseBusy = yield* makeGate();
+      const holderEntered = yield* Deferred.make<void>();
+      const releaseHolder = yield* makeGate();
+      const occupiedFail = yield* Effect.forkScoped(
+        Effect.exit(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: busyRev.reviewId,
+            requestId: SkillOperationRequestId.make("req-prep-failure-busy"),
+            operationClass: "filesystem",
+            direction: "forward",
+            placementReplay: true,
+            prepare: () =>
+              Deferred.succeed(busyEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseBusy)),
+                Effect.andThen(Effect.fail(failure)),
+              ),
+            seal: () => Effect.succeed(makeSimplePlan({ kind: "install-link" })),
+          }),
+        ),
+      );
+      yield* Deferred.await(busyEntered);
+      const holder = yield* Effect.forkScoped(
+        h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: holderRev.reviewId,
+          requestId: SkillOperationRequestId.make("req-prep-slot-holder"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Deferred.succeed(holderEntered, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseHolder)),
+                        Effect.as({ kind: "done" as const, receipt: absentReceipt }),
+                      ),
+                  },
+                ],
+              }),
+            ),
+        }),
+      );
+      yield* Deferred.await(holderEntered);
+      yield* Deferred.succeed(releaseBusy, undefined);
+      assert.strictEqual(failReason(yield* Fiber.join(occupiedFail)), "changed");
+      yield* Deferred.succeed(releaseHolder, undefined);
+      yield* Fiber.join(holder);
     }).pipe(Effect.provide(runLayer)),
   );
 
