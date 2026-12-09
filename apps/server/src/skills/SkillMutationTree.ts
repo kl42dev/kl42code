@@ -1485,7 +1485,12 @@ const make = Effect.gen(function* () {
       try {
         target = native.readlink(parent, leaf);
       } catch (error) {
-        if (!sameStat(stat, native.statAt(parent, leaf))) return { kind: "other" };
+        if (
+          (isSkillTreeNativeError(error) && error.reason === "invalid-name") ||
+          !sameStat(stat, native.statAt(parent, leaf))
+        ) {
+          return { kind: "other" };
+        }
         throw error;
       }
       if (!sameStat(stat, native.statAt(parent, leaf))) return { kind: "other" };

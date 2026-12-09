@@ -36,7 +36,7 @@ import { SKILL_MATERIALIZATION_LIMITS as limits } from "../library/librarySkillM
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as Journal from "./SkillOperationJournal.ts";
 import { SKILL_TREE_ARCHIVE_MAX_ENTRIES, encodeSkillTreeArchive } from "./skillTreeArchive.ts";
-import { openSkillTreeNative } from "./skillTreeNative.ts";
+import { openSkillTreeNative, SkillTreeNativeError } from "./skillTreeNative.ts";
 import { linkImage as encodeLinkImage } from "./skillTreeObservation.ts";
 import {
   alterParkStats,
@@ -1280,8 +1280,8 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       }),
   );
 
-  it.effect.each(["before", "after"] as const)(
-    "classifies a symlink removed %s readlink as other",
+  it.effect.each(["before", "after", "invalid-name"] as const)(
+    "classifies a symlink removed or invalid (%s) during readlink as other",
     (when) =>
       Effect.gen(function* () {
         if (!(yield* isPosix)) return;
@@ -1294,6 +1294,9 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
             native: {
               ...library.native,
               readlink(fd, name) {
+                if (when === "invalid-name") {
+                  throw new SkillTreeNativeError({ call: "readlink", reason: "invalid-name" });
+                }
                 if (when === "before") NodeFS.unlinkSync(fx.location);
                 const target = library.native.readlink(fd, name);
                 if (when === "after") NodeFS.unlinkSync(fx.location);
