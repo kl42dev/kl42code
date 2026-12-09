@@ -177,6 +177,7 @@ describe("SkillPlacementStore", () => {
         const store = yield* SkillPlacementStore;
         const draft = makeLinkDraft();
         for (const invalid of [
+          { scopeKind: "environment" as const, projectId: null },
           { leaf: "Cafe\u0301" },
           { literalTarget: "relative" },
           { literalTarget: "/null\0byte" },
@@ -215,6 +216,36 @@ describe("SkillPlacementStore", () => {
         });
         assert.deepStrictEqual(stored.realizations[0]?.entryIdentity, linkIdentity);
         assert.deepStrictEqual(stored.realizations[0]?.checkoutLocator, draft.checkoutLocator);
+
+        const envLocator = makeLocator({
+          requested: { kind: "environment" },
+          scope: "environment",
+          projectId: null,
+          checkoutKey: null,
+          workspaceRoot: null,
+          git: { kind: "none", reason: "environment" },
+        });
+        const envId = yield* store.insertLinkPlacement(
+          {
+            ...draft,
+            scopeKind: "environment",
+            projectId: null,
+            realizationCheckoutKey: "environment",
+            requiresClaudeAlias: false,
+            leaf: "env-skill",
+            ownedRootId: "env-root",
+            checkoutLocator: envLocator,
+          },
+          linkIdentity,
+          null,
+        );
+        const envStored = Option.getOrThrow(yield* store.findPlacementById(envId));
+        assert.include(envStored.placement, {
+          scopeKind: "environment",
+          projectId: null,
+          checkoutKey: null,
+          requiresClaudeAlias: false,
+        });
       }),
     ),
   );
@@ -260,18 +291,37 @@ describe("SkillPlacementStore", () => {
           entryIdentity: null,
           literalTarget: on.literalTarget,
         });
+        for (const wrong of [
+          { kind: "off" },
+          { kind: "delete", expectedIntent: "active" },
+        ] as const) {
+          yield* expectStoreError(
+            store.transitionLinkPlacementCas({ ...cas, expectedRowVersion: 3 }, wrong),
+            "version-conflict",
+          );
+        }
 
+        yield* store.transitionLinkPlacementCas({ ...cas, expectedRowVersion: 3 }, on);
+        const relinkedFromOff = Option.getOrThrow(yield* store.findPlacementById(placementId));
+        assert.include(relinkedFromOff.placement, { intent: "active", rowVersion: 4 });
+        assert.deepStrictEqual(relinkedFromOff.realizations, updated.realizations);
+        yield* expectStoreError(
+          store.transitionLinkPlacementCas({ ...cas, expectedRowVersion: 4 }, { kind: "missing" }),
+          "version-conflict",
+        );
+
+        yield* store.transitionLinkPlacementCas({ ...cas, expectedRowVersion: 4 }, { kind: "off" });
         yield* store.transitionLinkPlacementCas(
-          { ...cas, expectedRowVersion: 3 },
+          { ...cas, expectedRowVersion: 5 },
           { kind: "missing" },
         );
         const missing = Option.getOrThrow(yield* store.findPlacementById(placementId));
-        assert.include(missing.placement, { intent: "active", rowVersion: 4 });
+        assert.include(missing.placement, { intent: "active", rowVersion: 6 });
         assert.deepStrictEqual(missing.realizations, unlinked.realizations);
 
-        yield* store.transitionLinkPlacementCas({ ...cas, expectedRowVersion: 4 }, on);
+        yield* store.transitionLinkPlacementCas({ ...cas, expectedRowVersion: 6 }, on);
         const relinked = Option.getOrThrow(yield* store.findPlacementById(placementId));
-        assert.include(relinked.placement, { intent: "active", rowVersion: 5 });
+        assert.include(relinked.placement, { intent: "active", rowVersion: 7 });
         assert.deepStrictEqual(relinked.realizations, updated.realizations);
       }),
     ),
@@ -368,6 +418,18 @@ describe("SkillPlacementStore", () => {
           );
           assert.isTrue(Option.isNone(yield* store.findPlacementById(placementId)));
           yield* sql`DELETE FROM skill_placements WHERE placement_id = ${copy.placement.placementId}`;
+          for (const badSnapshot of [
+            { ...snapshot, checkoutLocatorJson: "{}" },
+            { ...snapshot, createdAt: -1 },
+          ]) {
+            yield* expectStoreError(
+              store.transitionLinkPlacementCas(forgetCas, {
+                kind: "restore",
+                snapshot: badSnapshot,
+              }),
+              "invalid-input",
+            );
+          }
 
           yield* store.transitionLinkPlacementCas(forgetCas, restore);
           const restored = Option.getOrThrow(yield* store.findPlacementById(placementId));
@@ -394,6 +456,10 @@ describe("SkillPlacementStore", () => {
           const store = yield* SkillPlacementStore;
           const draft = makeLinkDraft();
           const firstLink = yield* store.insertLinkPlacement(draft, linkIdentity, null);
+          yield* expectStoreError(
+            store.insertLinkPlacement(draft, linkIdentity, null),
+            "target-conflict",
+          );
           yield* expectStoreError(
             store.insertLinkPlacement({ ...draft, ownedRootId: "other-root" }, linkIdentity, null),
             "target-conflict",
