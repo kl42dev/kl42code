@@ -25,6 +25,7 @@ import {
   decodeSkillCheckoutWitnessJson,
   encodeSkillCheckoutWitnessJson,
   type SkillCheckoutWitness,
+  type SkillCheckoutWitnessCodecError,
 } from "./skillCheckoutWitness.ts";
 import { pickSkillTreeIdentity, sameIdentity, type SkillTreeIdentity } from "./skillIdentity.ts";
 import { skillLeafKey } from "./skillOperationClaims.ts";
@@ -239,6 +240,39 @@ export interface ValidatedCopyPlacementDeleteDraft {
   readonly expectedEntryIdentity: SkillTreeIdentity;
 }
 
+interface LinkRevision extends Pick<
+  CopyPlacementDraft,
+  "packageId" | "revisionId" | "componentId"
+> {
+  readonly materializedTreeDigest: LibraryContentDigest;
+  readonly literalTarget: string;
+}
+
+export interface LinkPlacementDraft
+  extends Omit<CopyPlacementDraft, "initialRowVersion" | "placementCheckoutKey">, LinkRevision {
+  readonly requiresClaudeAlias: boolean;
+}
+
+export interface LinkForgetSnapshot extends Omit<
+  LinkPlacementDraft,
+  "placementId" | "checkoutLocator"
+> {
+  readonly checkoutLocatorJson: string;
+  readonly createdAt: number;
+}
+
+interface LinkCasDraft {
+  readonly placementId: SkillPlacementId;
+  readonly expectedRowVersion: number;
+  readonly lastOperationId: SkillOperationId | null;
+}
+
+export type LinkTransition =
+  | (LinkRevision & { readonly kind: "on"; readonly entryIdentity: SkillTreeIdentity })
+  | { readonly kind: "off" | "missing" }
+  | { readonly kind: "delete"; readonly expectedIntent: SkillPlacementRecord["intent"] }
+  | { readonly kind: "restore"; readonly snapshot: LinkForgetSnapshot };
+
 interface PlacementRow {
   readonly placement_id: string;
   readonly scope_kind: string;
@@ -390,7 +424,46 @@ const decodeRealizationRow = Effect.fn("SkillPlacementStore.decodeRealizationRow
   } satisfies SkillRealizationRecord;
 });
 
+const validLinkRevision = (revision: LinkRevision): boolean =>
+  isPackageId(revision.packageId) &&
+  isRevisionId(revision.revisionId) &&
+  isComponentId(revision.componentId) &&
+  isDigest(revision.materializedTreeDigest) &&
+  revision.literalTarget.startsWith("/") &&
+  !revision.literalTarget.includes("\0") &&
+  Buffer.byteLength(revision.literalTarget, "utf8") <= 4096;
+
+const withWitnessError = Effect.mapError((cause: SkillCheckoutWitnessCodecError) =>
+  storeError(cause.reason === "limit" ? "limit" : "invalid-input", undefined, cause),
+);
+
+const validateLinkDraft = Effect.fn("SkillPlacementStore.validateLinkDraft")(function* (
+  draft: Omit<LinkPlacementDraft, "checkoutLocator">,
+) {
+  if (
+    (draft.scopeKind === "project") !== (draft.projectId !== null) ||
+    (draft.projectId !== null && !isProjectId(draft.projectId)) ||
+    (draft.requiresClaudeAlias && draft.scopeKind !== "project") ||
+    draft.rootKind !== ".agents/skills" ||
+    !isPortablePathSegment(draft.leaf) ||
+    !validOwnedRootId(draft.ownedRootId) ||
+    !validCheckoutKey(draft.realizationCheckoutKey) ||
+    !validLinkRevision(draft)
+  ) {
+    return yield* storeError("invalid-input", "Invalid Link placement draft.");
+  }
+});
+
 export interface SkillPlacementStoreShape {
+  readonly insertLinkPlacement: (
+    draft: LinkPlacementDraft,
+    entryIdentity: SkillTreeIdentity,
+    lastOperationId: SkillOperationId | null,
+  ) => Effect.Effect<SkillPlacementId, SkillPlacementStoreError | SqlError.SqlError>;
+  readonly transitionLinkPlacementCas: (
+    draft: LinkCasDraft,
+    transition: LinkTransition,
+  ) => Effect.Effect<void, SkillPlacementStoreError | SqlError.SqlError>;
   readonly checkFreshCopySlotVacant: (
     input: CheckFreshCopySlotInput,
   ) => Effect.Effect<FreshCopySlotVacancy, SkillPlacementStoreError | SqlError.SqlError>;
@@ -467,6 +540,190 @@ const make = Effect.gen(function* () {
     leaf, leaf_key, entry_identity, literal_target, tree_fingerprint, revision_id,
     observed_state
   `;
+
+  const probeLinkVacancy = Effect.fn("SkillPlacementStore.probeLinkVacancy")(function* (
+    input: {
+      scopeKind: string;
+      projectId: string | null;
+      rootKind: string;
+      leafKey: string;
+      ownedRootId: string;
+    },
+    self?: LinkCasDraft,
+  ) {
+    const other =
+      self === undefined
+        ? sql``
+        : sql`
+      AND NOT (p.placement_id = ${self.placementId} AND p.row_version = ${self.expectedRowVersion})
+    `;
+    const [conflict] = yield* sql<{ reason: "target-conflict" | "physical-conflict" }>`
+      SELECT 'target-conflict' AS reason, 1 AS priority WHERE EXISTS (
+        SELECT 1 FROM skill_placements p WHERE p.intent = 'active' AND p.scope_kind = ${input.scopeKind}
+          AND p.project_id IS ${input.projectId} AND p.root_kind = ${input.rootKind}
+          AND p.leaf_key = ${input.leafKey} ${other}
+      ) UNION ALL
+      SELECT 'physical-conflict', 2 WHERE EXISTS (
+        SELECT 1 FROM skill_realizations r JOIN skill_placements p USING (placement_id)
+        WHERE p.intent = 'active' AND r.owned_root_id = ${input.ownedRootId}
+          AND r.leaf_key = ${input.leafKey} ${other}
+      )
+      ORDER BY priority LIMIT 1
+    `;
+    if (conflict !== undefined) return yield* storeError(conflict.reason);
+  });
+
+  // Insert and restore share the same two-row write within their enclosing transaction.
+  const insertLinkRows = Effect.fnUntraced(function* (
+    draft: LinkForgetSnapshot,
+    { placementId, expectedRowVersion, lastOperationId }: LinkCasDraft,
+    entryIdentity: string | null,
+    now: number,
+  ) {
+    const leafKey = skillLeafKey(draft.leaf);
+    const [existing] = yield* sql`
+      SELECT 1 FROM skill_placements WHERE placement_id = ${placementId}
+    `;
+    if (existing !== undefined) return yield* storeError("target-conflict");
+    yield* probeLinkVacancy({ ...draft, leafKey });
+    yield* sql`
+      INSERT INTO skill_placements (${placementColumns}) VALUES (
+        ${placementId}, ${draft.scopeKind}, ${draft.projectId}, NULL,
+        ${draft.rootKind}, ${draft.leaf}, ${leafKey}, 'link', ${draft.packageId},
+        ${draft.revisionId}, ${draft.componentId}, ${entryIdentity === null ? "unlinked" : "active"}, NULL,
+        ${draft.materializedTreeDigest}, ${Number(draft.requiresClaudeAlias)}, ${expectedRowVersion + 1},
+        ${draft.createdAt}, ${Math.max(draft.createdAt, now)}, ${lastOperationId}
+      )
+    `;
+    yield* sql`
+      INSERT INTO skill_realizations (${realizationColumns}) VALUES (
+        ${placementId}, ${draft.realizationCheckoutKey}, 'neutral', ${draft.checkoutLocatorJson},
+        ${draft.ownedRootId}, ${draft.leaf}, ${leafKey}, ${entryIdentity}, ${draft.literalTarget}, NULL,
+        ${draft.revisionId}, ${entryIdentity === null ? "missing" : "present"}
+      )
+    `;
+  });
+
+  const insertLinkPlacement: SkillPlacementStoreShape["insertLinkPlacement"] = Effect.fn(
+    "SkillPlacementStore.insertLinkPlacement",
+  )(function* (draft, identity, lastOperationId) {
+    yield* validateLinkDraft(draft);
+    const placementId =
+      draft.placementId ?? SkillPlacementId.make(NodeCrypto.randomBytes(16).toString("hex"));
+    const entryIdentity = formatSkillEntryIdentity(identity);
+    if (
+      !isPlacementId(placementId) ||
+      parseSkillEntryIdentity(entryIdentity) === null ||
+      (lastOperationId !== null && !isOperationId(lastOperationId))
+    ) {
+      return yield* storeError("invalid-input", "Invalid Link placement receipt.");
+    }
+    const checkoutLocatorJson = yield* encodeSkillCheckoutWitnessJson(draft.checkoutLocator).pipe(
+      withWitnessError,
+    );
+    const now = yield* Clock.currentTimeMillis;
+    const cas = { placementId, expectedRowVersion: 0, lastOperationId };
+    yield* durable(
+      insertLinkRows({ ...draft, checkoutLocatorJson, createdAt: now }, cas, entryIdentity, now),
+    );
+    return placementId;
+  });
+
+  const transitionLinkPlacementCas: SkillPlacementStoreShape["transitionLinkPlacementCas"] =
+    Effect.fn("SkillPlacementStore.transitionLinkPlacementCas")(function* (draft, transition) {
+      const { placementId, expectedRowVersion, lastOperationId } = draft;
+      const nextVersion = expectedRowVersion + 1;
+      if (
+        !isPlacementId(placementId) ||
+        !Number.isSafeInteger(nextVersion) ||
+        expectedRowVersion < 1 ||
+        (lastOperationId !== null && !isOperationId(lastOperationId))
+      ) {
+        return yield* storeError("invalid-input", "Invalid Link compare-and-set draft.");
+      }
+      const now = yield* Clock.currentTimeMillis;
+      yield* durable(
+        Effect.gen(function* () {
+          if (transition.kind === "restore") {
+            const snapshot = transition.snapshot;
+            yield* validateLinkDraft(snapshot);
+            if (!Number.isSafeInteger(snapshot.createdAt) || snapshot.createdAt < 0) {
+              return yield* storeError("invalid-input", "Invalid Link snapshot creation time.");
+            }
+            yield* decodeSkillCheckoutWitnessJson(snapshot.checkoutLocatorJson).pipe(
+              withWitnessError,
+            );
+            return yield* insertLinkRows(snapshot, draft, null, now);
+          }
+
+          const key = sql`placement_id = ${placementId} AND mode = 'link' AND row_version = ${expectedRowVersion}`;
+          const expectedIntent =
+            transition.kind === "delete"
+              ? transition.expectedIntent
+              : { off: "active", missing: "unlinked", on: null }[transition.kind];
+          const [row] =
+            yield* sql<PlacementRow>`SELECT ${placementColumns} FROM skill_placements WHERE ${key}`;
+          const entries = yield* sql<RealizationRow>`
+        SELECT ${realizationColumns} FROM skill_realizations WHERE placement_id = ${placementId} LIMIT 2
+      `;
+          const [entry] = entries;
+          if (
+            row === undefined ||
+            (expectedIntent !== null && row.intent !== expectedIntent) ||
+            entry === undefined ||
+            entries.length !== 1 ||
+            entry.leaf_key !== row.leaf_key
+          ) {
+            return yield* storeError("version-conflict");
+          }
+          if (transition.kind === "delete") {
+            const deleted =
+              yield* sql`DELETE FROM skill_placements WHERE ${key} RETURNING placement_id`;
+            if (deleted.length !== 1) return yield* storeError("version-conflict");
+            return;
+          }
+
+          const next = transition.kind === "on" ? transition : null;
+          const entryIdentity = next === null ? null : formatSkillEntryIdentity(next.entryIdentity);
+          if (
+            next !== null &&
+            (!validLinkRevision(next) || parseSkillEntryIdentity(entryIdentity!) === null)
+          ) {
+            return yield* storeError("invalid-input", "Invalid Link transition receipt.");
+          }
+          if (transition.kind !== "off") {
+            yield* probeLinkVacancy(
+              {
+                scopeKind: row.scope_kind,
+                projectId: row.project_id,
+                rootKind: row.root_kind,
+                leafKey: row.leaf_key,
+                ownedRootId: entry.owned_root_id,
+              },
+              draft,
+            );
+          }
+          const updated = yield* sql`
+        UPDATE skill_placements SET intent = ${transition.kind === "off" ? "unlinked" : "active"},
+          package_id = ${next?.packageId ?? row.package_id},
+          revision_id = ${next?.revisionId ?? row.revision_id},
+          component_id = ${next?.componentId ?? row.component_id},
+          materialized_tree_digest = ${next?.materializedTreeDigest ?? row.materialized_tree_digest},
+          row_version = ${nextVersion}, updated_at = MAX(updated_at, ${now}), last_operation_id = ${lastOperationId}
+        WHERE ${key} RETURNING placement_id
+      `;
+          const realized = yield* sql`
+        UPDATE skill_realizations SET observed_state = ${next === null ? "missing" : "present"},
+          entry_identity = ${entryIdentity}, literal_target = ${next?.literalTarget ?? entry.literal_target},
+          revision_id = ${next?.revisionId ?? entry.revision_id}
+        WHERE placement_id = ${placementId} AND checkout_key = ${entry.checkout_key} AND alias_kind = 'neutral'
+        RETURNING placement_id
+      `;
+          if (updated.length !== 1 || realized.length !== 1)
+            return yield* storeError("version-conflict");
+        }),
+      );
+    });
 
   const probeSlotVacancy = Effect.fn("SkillPlacementStore.probeSlotVacancy")(function* (
     input: CheckFreshCopySlotInput,
@@ -1010,6 +1267,8 @@ const make = Effect.gen(function* () {
     );
 
   return {
+    insertLinkPlacement,
+    transitionLinkPlacementCas,
     checkFreshCopySlotVacant,
     validateCopyPlacementDraft,
     insertCopyPlacement,
