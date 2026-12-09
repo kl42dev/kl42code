@@ -186,6 +186,16 @@ it.effect("preserves legacy scratch if the CLI exchange probe is refused", () =>
     const scratch = NodePath.join(legacy, "fixture.bin.0e12fc08-6df3-4ccc-a4c1-10cd40322a2f.tmp");
     NodeFS.mkdirSync(legacy, 0o700);
     NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+    const v2Fixture = yield* acquireIsolatedHomeFixture("t3-cli-exchange-probe-v2-", {
+      createStateDir: true,
+    });
+    NodeFS.mkdirSync(NodePath.join(v2Fixture.stateDir, "secrets"), 0o700);
+    {
+      using _admit = admitFixtureConversion(v2Fixture.baseDir);
+      yield* fixtureCli(v2Fixture).run("upgrade");
+    }
+    const beforeV2 = homeFingerprint(v2Fixture.baseDir);
+
     const open = Native.openSkillTreeNative;
     using _open = vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
       const library = open(...args);
@@ -201,11 +211,35 @@ it.effect("preserves legacy scratch if the CLI exchange probe is refused", () =>
       };
       return library;
     });
-    const failure = yield* Effect.flip(fixtureCli(fixture).run("upgrade"));
-    expect(failure.message).toContain("unsupported_filesystem");
-    expect(failure.message).toContain("writable local filesystem supporting atomic exchange");
+    const runCaptured = (target: IsolatedHomeFixture, command: "upgrade" | "downgrade") => {
+      const output: string[] = [];
+      const { run } = fixtureCli(target);
+      return Effect.gen(function* () {
+        const failure = yield* Effect.flip(
+          run(command).pipe(
+            Effect.provideService(Console.Console, {
+              ...globalThis.console,
+              log: (message) => output.push(String(message)),
+            }),
+          ),
+        );
+        return { failure, output };
+      });
+    };
+    const upgradeRefused = yield* runCaptured(fixture, "upgrade");
+    expect(upgradeRefused.output.filter((line) => line.startsWith("Warning"))).toEqual([]);
+    expect(upgradeRefused.failure.message).toBe(
+      `Conversion refused (unsupported_filesystem). Conversion requires a writable local filesystem supporting atomic exchange. Leave the home as it is. Run \`t3 secrets-store status --base-dir ${fixture.baseDir}\`.`,
+    );
     expect(NodeFS.existsSync(scratch)).toBe(true);
     expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe("legacy");
+
+    const downgradeRefused = yield* runCaptured(v2Fixture, "downgrade");
+    expect(downgradeRefused.output.filter((line) => line.startsWith("Warning"))).toEqual([]);
+    expect(downgradeRefused.failure.message).toBe(
+      `Conversion refused (unsupported_filesystem). Conversion requires a writable local filesystem supporting atomic exchange. Leave the home as it is. Run \`t3 secrets-store status --base-dir ${v2Fixture.baseDir}\`.`,
+    );
+    expect(homeFingerprint(v2Fixture.baseDir)).toBe(beforeV2);
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 

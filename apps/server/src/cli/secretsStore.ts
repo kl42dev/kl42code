@@ -274,12 +274,14 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     const current = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
     if (current.action === "legacy") return current;
   }
-  if (operation !== "recover")
-    yield* Console.log(
-      `Warning: Do not power off while conversion runs; if interrupted, run \`${recoverCommand}\`.`,
-    );
   let swept = false;
+  let prepared = false;
   const beforePrepare = Effect.gen(function* () {
+    if (operation !== "recover")
+      yield* Console.log(
+        `Warning: Do not power off while conversion runs; if interrupted, run \`${recoverCommand}\`.`,
+      );
+    prepared = true;
     if (operation !== "upgrade") return;
     const current = yield* Effect.promise(() => observeSecretStoreStatus(pathsOnHost, lease));
     if (current.upgradeRefusal !== undefined)
@@ -331,6 +333,7 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
         return userError(
           `${operation === "recover" ? "Maintenance" : "Conversion"} stopped (${reason}). ${cause.detail} Outcome ${cause.outcome}. Keep the server stopped and preserve this home and key. Correct the cause, then run \`${recoverCommand}\`. Check \`${statusCommand}\`.`,
         );
+      if (!prepared && reason === "unsupported_filesystem") return explainHomeError(cause);
       const stoppedReasons = ["unsupported_filesystem", "identity_mismatch", "unreadable_image"];
       if (storage && stoppedReasons.includes(reason)) return stoppedConversion(reason);
       return fail(

@@ -16,11 +16,7 @@ const hostMetadata = {
 const atOrBelow = (path: string, root: string) =>
   path === root || path.startsWith(root === "/" ? root : root + "/");
 
-function linuxMountAllows(
-  mount: { id: string; device: string },
-  home: string,
-  read: typeof hostMetadata.read,
-) {
+function linuxMountAllows(mount: { id: string }, home: string, read: typeof hostMetadata.read) {
   let table: string;
   try {
     table = read("/proc/self/mountinfo");
@@ -41,13 +37,20 @@ function linuxMountAllows(
   return (
     entry !== undefined &&
     duplicate === undefined &&
-    entry[2] === mount.device &&
     atOrBelow(home, point(entry)) &&
     entry[5]?.split(",").includes("rw") &&
     entry[entry.indexOf("-") + 3]?.split(",").includes("rw") &&
     !entries.some((other) => other !== entry && atOrBelow(point(other), home))
   );
 }
+
+const resolvePoint = (resolve: typeof hostMetadata.resolve, point: string) => {
+  try {
+    return resolve(point);
+  } catch {
+    return point;
+  }
+};
 
 export function qualifyConversionVolume(
   native: SkillTreeNative,
@@ -62,7 +65,10 @@ export function qualifyConversionVolume(
     const home = metadata.resolve(base);
     if (
       mount.driver !== undefined
-        ? native.darwinMountPoints().some((point) => atOrBelow(metadata.resolve(point), home))
+        ? native.darwinMountPoints().some((point) => {
+            const resolved = resolvePoint(metadata.resolve, point);
+            return resolved !== home && atOrBelow(resolved, home);
+          })
         : !linuxMountAllows(mount, home, metadata.read)
     )
       return refuse();

@@ -259,7 +259,12 @@ it.effect("admits writable local macOS volumes and refuses unsafe mount changes"
     const root = native.openRoot(fixture.baseDir);
     try {
       const mount = { id: "local", device: "/dev/disk1s2", driver: "apfs", writableLocal: true };
-      const qualify = (held = mount, points = [fixture.fixtureRoot], current = held) =>
+      const qualify = (
+        held = mount,
+        points = [fixture.fixtureRoot],
+        current = held,
+        resolve: (point: string) => string = (point) => NodeFS.realpathSync.native(point),
+      ) =>
         qualifyConversionVolume(
           {
             ...native,
@@ -268,13 +273,28 @@ it.effect("admits writable local macOS volumes and refuses unsafe mount changes"
           },
           root,
           fixture.baseDir,
+          { read: () => "", resolve },
         );
       expect(qualify()).toBe(mount.id);
       expect(qualify({ ...mount, device: "/dev/disk9s1" })).toBe(mount.id);
       expect(qualify({ ...mount, driver: "hfs" })).toBe(mount.id);
+      expect(
+        qualify(
+          mount,
+          [NodeFS.realpathSync.native(fixture.baseDir), "/Volumes/missing", "/private/var/denied"],
+          mount,
+          (point) => {
+            if (point === "/Volumes/missing") throw Object.assign(new Error(), { code: "ENOENT" });
+            if (point === "/private/var/denied")
+              throw Object.assign(new Error(), { code: "EACCES" });
+            return NodeFS.realpathSync.native(point);
+          },
+        ),
+      ).toBe(mount.id);
       for (const driver of ["nfs", "smbfs", "apfs"])
         expect(() => qualify({ ...mount, driver, writableLocal: false })).toThrow(unsupported);
-      expect(() => qualify({ ...mount, driver: "macfuse" })).toThrow(unsupported);
+      for (const driver of ["macfuse", "macFUSE"])
+        expect(() => qualify({ ...mount, driver })).toThrow(unsupported);
       expect(() => qualify(mount, [fixture.stateDir])).toThrow(unsupported);
       const alias = NodePath.join(fixture.fixtureRoot, "nested-alias");
       NodeFS.symlinkSync(fixture.stateDir, alias, "dir");
@@ -298,37 +318,51 @@ it.effect("admits writable local Linux filesystems using held mount identity", (
     const root = native.openRoot(fixture.baseDir);
     try {
       const mount = { id: "17", device: "253:5", magic: 0xef53 };
-      const table = (driver: string, device: string) =>
-        `17 2 253:5 / / rw - ${driver} ${device} rw`;
+      const table = (driver: string, device: string, tableDevice = "253:5") =>
+        `17 2 ${tableDevice} / / rw - ${driver} ${device} rw`;
       const qualify = (
         magic: number,
         read = () => table("ext4", "/dev/vda"),
         current = mount.id,
         checkStoreOperand = native.checkStoreOperand,
+        heldDevice = mount.device,
       ) =>
         qualifyConversionVolume(
           {
             ...native,
-            storeMount: (fd) => ({ ...mount, magic, id: fd === root ? mount.id : current }),
+            storeMount: (fd) => ({
+              ...mount,
+              device: heldDevice,
+              magic,
+              id: fd === root ? mount.id : current,
+            }),
             checkStoreOperand,
           },
           root,
           fixture.baseDir,
           { read, resolve: NodeFS.realpathSync.native },
         );
-      for (const [magic, driver, device] of [
-        [0xef53, "ext4", "/dev/vda"],
-        [0x58465342, "xfs", "/dev/mapper/vg-vault"],
-        [0x9123683e, "btrfs", "/dev/mapper/luks-vault"],
-        [0x2fc12fc1, "zfs", "pool/vault"],
-        [0xf2f52010, "f2fs", "/dev/sdb1"],
-        [0xca451a4e, "bcachefs", "/dev/sdb1"],
-        [0x3153464a, "jfs", "/dev/sdb1"],
-        [0x52654973, "reiserfs", "/dev/sdb1"],
-        [0x01021994, "tmpfs", "tmpfs"],
-        [0x794c7630, "overlay", "overlay"],
+      for (const [magic, driver, device, tableDevice, heldDevice] of [
+        [0xef53, "ext4", "/dev/vda", "253:5", "253:5"],
+        [0x58465342, "xfs", "/dev/mapper/vg-vault", "253:5", "253:5"],
+        [0x9123683e, "btrfs", "/dev/mapper/luks-vault", "0:38", "0:41"],
+        [0x2fc12fc1, "zfs", "pool/vault", "253:5", "253:5"],
+        [0xf2f52010, "f2fs", "/dev/sdb1", "253:5", "253:5"],
+        [0xca451a4e, "bcachefs", "/dev/sdb1", "253:5", "253:5"],
+        [0x3153464a, "jfs", "/dev/sdb1", "253:5", "253:5"],
+        [0x52654973, "reiserfs", "/dev/sdb1", "253:5", "253:5"],
+        [0x01021994, "tmpfs", "tmpfs", "253:5", "253:5"],
+        [0x794c7630, "overlay", "overlay", "253:5", "253:5"],
       ] as const) {
-        expect(qualify(magic, () => table(driver, device))).toBe(mount.id);
+        expect(
+          qualify(
+            magic,
+            () => table(driver, device, tableDevice),
+            mount.id,
+            native.checkStoreOperand,
+            heldDevice,
+          ),
+        ).toBe(mount.id);
       }
       for (const magic of [0x6969, 0xff534d42, 0xfe534d42, 0x65735546, 0x01021997])
         expect(() => qualify(magic)).toThrow(unsupported);

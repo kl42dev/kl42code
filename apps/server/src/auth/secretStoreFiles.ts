@@ -22,7 +22,7 @@ const linuxLocalStoreMagics = new Set([
 
 export const isWritableLocalStoreMount = (mount: ReturnType<SkillTreeNative["storeMount"]>) =>
   mount.driver !== undefined
-    ? mount.writableLocal === true && !mount.driver.includes("fuse")
+    ? mount.writableLocal === true && !mount.driver.toLowerCase().includes("fuse")
     : linuxLocalStoreMagics.has(mount.magic);
 
 const isLocalStoreVolume = (native: SkillTreeNative, fd: number) =>
