@@ -48,7 +48,7 @@ import {
   type PrepareSecretStoreJournal,
   type SecretStoreJournal,
 } from "./secretStoreJournal.ts";
-import { qualifyConversionVolume } from "./secretStoreConversionStorage.ts";
+import { probeAtomicExchange, qualifyConversionVolume } from "./secretStoreConversionStorage.ts";
 import { localKeyRefusal } from "./secretStoreRecovery.ts";
 import { sweepSealedRecordTemps } from "./secretStoreRecords.ts";
 import {
@@ -516,7 +516,7 @@ export function holdConversionStorage(
   if (!home) throw new SecretStoreTransitionError("unsafe_home");
   const { base, state } = home;
   const { native, fd } = base;
-  const mount = qualifyConversionVolume(native, fd, paths.baseDir, undefined, "initiation");
+  const mount = qualifyConversionVolume(native, fd, paths.baseDir);
   const { action, legacy, sealed, fence, marker, next, key } = observe(home, scope, "layout");
   if (typeof action !== "string") throw new SecretStoreTransitionError(action.refuse);
   if (action !== "legacy" && action !== "v2")
@@ -537,6 +537,21 @@ export function holdConversionStorage(
   native.checkStoreBirth(key?.directory?.fd ?? fd, !key?.directory);
   const lifetime = scope.move();
   return { proof, home: { ...home, state }, qualify, [Symbol.dispose]: () => lifetime.dispose() };
+}
+
+function holdProbedStorage(input: TransitionInput) {
+  if (input.command !== "upgrade" && input.command !== "downgrade") return undefined;
+  if (input.lease.mode !== "exclusive") throw new SecretStoreTransitionError("layout_recovery");
+  input.lease.assertHeld(input.stateDir);
+  const storage = holdConversionStorage(input, input.command, input.storage);
+  try {
+    storage.home.state.assertAttached();
+    probeAtomicExchange(storage.home.state.fd, storage.home.state.native);
+    return storage;
+  } catch (cause) {
+    storage[Symbol.dispose]();
+    throw cause;
+  }
 }
 
 async function scanDurableRecords(
@@ -927,14 +942,19 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
   }
 }
 
-export async function runSecretStoreTransition(
-  input: MigrationPaths & {
-    readonly command: Transition | "recover" | "startup-cleanup";
-    readonly lease: { readonly mode: "exclusive" | "shared"; assertHeld(stateDir: string): void };
-    readonly previousBuild?: string;
-    readonly storage?: StorageProof;
-    readonly fault?: DiskBoundary;
-  },
+type TransitionInput = MigrationPaths & {
+  readonly command: Transition | "recover" | "startup-cleanup";
+  readonly lease: { readonly mode: "exclusive" | "shared"; assertHeld(stateDir: string): void };
+  readonly previousBuild?: string;
+  readonly storage?: StorageProof;
+  readonly fault?: DiskBoundary;
+};
+
+export const runSecretStoreTransition = (input: TransitionInput) => runTransition(input);
+
+async function runTransition(
+  input: TransitionInput,
+  admittedStorage?: ReturnType<typeof holdConversionStorage>,
 ) {
   if (input.lease.mode !== "exclusive") throw new SecretStoreTransitionError("layout_recovery");
   input.lease.assertHeld(input.stateDir);
@@ -949,7 +969,7 @@ export async function runSecretStoreTransition(
   const direction =
     input.command === "upgrade" || input.command === "downgrade" ? input.command : undefined;
   using lifetime = new DisposableStack();
-  const storage = direction && lifetime.use(holdConversionStorage(input, direction, input.storage));
+  const storage = admittedStorage ?? lifetime.use(holdProbedStorage(input));
   const home = storage?.home ?? lifetime.use(withHome(input));
   fault.state = home.state;
   fault.inspect = async (scope) => {
@@ -1056,10 +1076,10 @@ export async function runSecretStoreTransition(
 
 const withMaintenanceTask = Effect.fn("SecretStoreMigration.withMaintenanceTask")(function* <A>(
   run: (signal: AbortSignal) => Promise<A>,
+  abort = new AbortController(),
 ) {
   return yield* Effect.acquireUseRelease(
     Effect.sync(() => {
-      const abort = new AbortController();
       const result = run(abort.signal).then(
         (value) => ({ value }) as const,
         (cause: unknown) =>
@@ -1088,13 +1108,24 @@ const withMaintenanceTask = Effect.fn("SecretStoreMigration.withMaintenanceTask"
 
 export const runAdmittedSecretStoreTransition = Effect.fn(
   "SecretStoreMigration.runAdmittedTransition",
-)(function* (
-  input: Parameters<typeof runSecretStoreTransition>[0] & {
+)(function* <E = never>(
+  input: TransitionInput & {
     readonly lease: SecretStoreAdmission.SecretStoreLayoutLeaseWitness;
+    readonly beforePrepare?: Effect.Effect<void, E>;
   },
 ) {
-  return yield* withMaintenanceTask((signal) => runSecretStoreTransition({ ...input, signal }));
-});
+  const abort = yield* Effect.sync(() => new AbortController());
+  const storage = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => holdProbedStorage({ ...input, signal: abort.signal }),
+      catch: (cause) => new SecretStoreTransitionError(diskReason(cause)),
+    }),
+    (held) => Effect.sync(() => held?.[Symbol.dispose]()),
+  );
+  if (input.beforePrepare) yield* input.beforePrepare;
+  const run = (signal: AbortSignal) => runTransition({ ...input, signal }, storage);
+  return yield* withMaintenanceTask(run, abort);
+}, Effect.scoped);
 
 export const finishOwnedSecretStoreCleanup = Effect.fn("SecretStoreMigration.finishOwnedCleanup")(
   function* (paths: MigrationPaths) {

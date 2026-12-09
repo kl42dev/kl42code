@@ -23,7 +23,7 @@ const archiveOptions = {
 const cliError = (message: string) =>
   new CliError.UserError({ cause: message, userMessage: message });
 
-const readPassphrase = Effect.fn("cli.backup.readPassphrase")(function* (
+export const readPassphrase = Effect.fn("cli.backup.readPassphrase")(function* (
   passphraseFile: Option.Option<string>,
   confirm: boolean,
 ) {

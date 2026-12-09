@@ -7,8 +7,8 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodePath from "node:path";
 
 import { openSkillTreeNative } from "../skills/skillTreeNative.ts";
-import { qualifyConversionVolume } from "./secretStoreConversionStorage.ts";
-import { isSecretStoreDiskError, openSecretStoreHome } from "./secretStoreFiles.ts";
+import { probeAtomicExchange, qualifyConversionVolume } from "./secretStoreConversionStorage.ts";
+import { openSecretStoreHome } from "./secretStoreFiles.ts";
 import { acquireIsolatedHomeFixture } from "./secretStoreIsolation.testkit.ts";
 
 const qualificationRequested = process.env.T3CODE_QUALIFY_CONVERSION_STORAGE === "1";
@@ -42,68 +42,11 @@ it.effect("checks a held mount and flushes both parents of a mixed exchange", ()
     const parent = n.openDirectory(root, "userdata");
     try {
       expect(n.storeMount(parent)).toEqual(n.storeMount(root));
-      const metadata = { resolve: vi.fn((path: string) => path), read: vi.fn(() => "") };
-      for (const mount of [
-        { id: "1", device: "0:1", magic: 0xef53 },
-        { id: "2", device: "/dev/disk-fixture", driver: "apfs", writableLocal: true },
-      ]) {
-        expect(() =>
-          qualifyConversionVolume(
-            { ...n, storeMount: () => mount },
-            root,
-            fixture.baseDir,
-            metadata,
-            "initiation",
-          ),
-        ).toThrow(expect.objectContaining({ reason: "unsupported_filesystem" }));
-      }
-      expect(metadata.resolve).not.toHaveBeenCalled();
-      expect(metadata.read).not.toHaveBeenCalled();
-      expect(() =>
-        qualifyConversionVolume(
-          {
-            ...n,
-            storeMount: () => ({ id: "1", device: "0:1", driver: "tmpfs", writableLocal: true }),
-          },
-          root,
-          fixture.baseDir,
-        ),
-      ).toThrow(expect.objectContaining({ reason: "unsupported_filesystem" }));
-      const profile = yield* Effect.result(
-        Effect.try({
-          try: () => qualifyConversionVolume(n, root, fixture.baseDir),
-          catch: (cause) => {
-            if (isSecretStoreDiskError(cause)) return cause;
-            throw cause;
-          },
-        }),
+      expect(qualifyConversionVolume(n, root, fixture.baseDir, undefined, "initiation")).toBe(
+        n.storeMount(root).id,
       );
-      if (profile._tag === "Failure") {
-        expect(profile.failure).toMatchObject({ reason: "unsupported_filesystem" });
-        expect(qualificationRequested).toBe(false);
-        return;
-      }
-      expect(profile.success).toBe(n.storeMount(root).id);
-      if (platform === "linux") expect(n.storeMount(root)).toMatchObject({ magic: 0xef53 });
-      if (platform === "darwin") {
-        const mounts = (points: string[]) =>
-          qualifyConversionVolume({ ...n, darwinMountPoints: () => points }, root, fixture.baseDir);
-        const alias = NodePath.join(fixture.fixtureRoot, "BASE");
-        if (!NodeFS.existsSync(alias)) NodeFS.symlinkSync(fixture.baseDir, alias, "dir");
-        const nestedAlias = NodePath.join(fixture.fixtureRoot, "nested-alias");
-        NodeFS.symlinkSync(fixture.stateDir, nestedAlias, "dir");
-        expect(mounts([fixture.homeDir])).toBe(profile.success);
-        for (const point of [
-          fixture.baseDir,
-          alias,
-          NodePath.join(alias, "userdata"),
-          nestedAlias,
-        ]) {
-          expect
-            .soft(() => mounts([point]))
-            .toThrow(expect.objectContaining({ reason: "unsupported_filesystem" }));
-        }
-      }
+      probeAtomicExchange(parent, n);
+      expect([...n.names(parent)]).toEqual([]);
       n.checkStoreOperand(parent, true);
       n.mkdir(root, "original");
       const directory = n.openDirectory(root, "original");
@@ -302,116 +245,141 @@ it.effect("selects the native file and directory flush on each scoped descriptor
   }),
 );
 
-it.effect(
-  "requires a mounted writable ext4 with an active internal journal on simple storage",
-  () =>
+const unsupported = expect.objectContaining({ reason: "unsupported_filesystem" });
+
+it.effect("admits writable local macOS volumes and refuses unsafe mount changes", () =>
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    if (!supportsStorageQualification(platform)) return;
+    const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-darwin-", {
+      createStateDir: true,
+    });
+    using library = openSkillTreeNative(platform, yield* HostProcess.Architecture);
+    const native = library.native;
+    const root = native.openRoot(fixture.baseDir);
+    try {
+      const mount = { id: "local", device: "/dev/disk1s2", driver: "apfs", writableLocal: true };
+      const qualify = (held = mount, points = [fixture.fixtureRoot], current = held) =>
+        qualifyConversionVolume(
+          {
+            ...native,
+            storeMount: (fd) => (fd === root ? held : current),
+            darwinMountPoints: () => points,
+          },
+          root,
+          fixture.baseDir,
+        );
+      expect(qualify()).toBe(mount.id);
+      expect(qualify({ ...mount, device: "/dev/disk9s1" })).toBe(mount.id);
+      expect(qualify({ ...mount, driver: "hfs" })).toBe(mount.id);
+      for (const driver of ["nfs", "smbfs", "apfs"])
+        expect(() => qualify({ ...mount, driver, writableLocal: false })).toThrow(unsupported);
+      expect(() => qualify({ ...mount, driver: "macfuse" })).toThrow(unsupported);
+      expect(() => qualify(mount, [fixture.stateDir])).toThrow(unsupported);
+      const alias = NodePath.join(fixture.fixtureRoot, "nested-alias");
+      NodeFS.symlinkSync(fixture.stateDir, alias, "dir");
+      expect(() => qualify(mount, [alias])).toThrow(unsupported);
+      expect(() => qualify(mount, [], { ...mount, id: "replaced" })).toThrow(unsupported);
+    } finally {
+      native.close(root);
+    }
+  }),
+);
+
+it.effect("admits writable local Linux filesystems using held mount identity", () =>
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    if (!supportsStorageQualification(platform)) return;
+    const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-linux-", {
+      createStateDir: true,
+    });
+    using library = openSkillTreeNative(platform, yield* HostProcess.Architecture);
+    const native = library.native;
+    const root = native.openRoot(fixture.baseDir);
+    try {
+      const mount = { id: "17", device: "253:5", magic: 0xef53 };
+      const table = (driver: string, device: string) =>
+        `17 2 253:5 / / rw - ${driver} ${device} rw`;
+      const qualify = (
+        magic: number,
+        read = () => table("ext4", "/dev/vda"),
+        current = mount.id,
+        checkStoreOperand = native.checkStoreOperand,
+      ) =>
+        qualifyConversionVolume(
+          {
+            ...native,
+            storeMount: (fd) => ({ ...mount, magic, id: fd === root ? mount.id : current }),
+            checkStoreOperand,
+          },
+          root,
+          fixture.baseDir,
+          { read, resolve: NodeFS.realpathSync.native },
+        );
+      for (const [magic, driver, device] of [
+        [0xef53, "ext4", "/dev/vda"],
+        [0x58465342, "xfs", "/dev/mapper/vg-vault"],
+        [0x9123683e, "btrfs", "/dev/mapper/luks-vault"],
+        [0x2fc12fc1, "zfs", "pool/vault"],
+        [0xf2f52010, "f2fs", "/dev/sdb1"],
+        [0xca451a4e, "bcachefs", "/dev/sdb1"],
+        [0x3153464a, "jfs", "/dev/sdb1"],
+        [0x52654973, "reiserfs", "/dev/sdb1"],
+        [0x01021994, "tmpfs", "tmpfs"],
+        [0x794c7630, "overlay", "overlay"],
+      ] as const) {
+        expect(qualify(magic, () => table(driver, device))).toBe(mount.id);
+      }
+      for (const magic of [0x6969, 0xff534d42, 0xfe534d42, 0x65735546, 0x01021997])
+        expect(() => qualify(magic)).toThrow(unsupported);
+      const local = table("ext4", "/dev/vda");
+      expect(() => qualify(mount.magic, () => local.replace("/ rw", "/ ro"))).toThrow(unsupported);
+      expect(() => qualify(mount.magic, () => local.replace(/rw$/, "ro"))).toThrow(unsupported);
+      expect(() =>
+        qualify(
+          mount.magic,
+          () =>
+            local +
+            `
+18 17 0:7 / ${fixture.stateDir} rw - tmpfs tmpfs rw`,
+        ),
+      ).toThrow(unsupported);
+      expect(() => qualify(mount.magic, () => local, "replaced")).toThrow(unsupported);
+      const unreadable = () => {
+        throw Object.assign(new Error(), { code: "EACCES" });
+      };
+      expect(qualify(mount.magic, unreadable)).toBe(mount.id);
+      expect(() => qualify(mount.magic, unreadable, mount.id, unreadable)).toThrow(unsupported);
+    } finally {
+      native.close(root);
+    }
+  }),
+);
+
+it.effect.each(["EINVAL", "EOPNOTSUPP", "ENOSYS", "ENOTSUP", "EROFS", "no swap"])(
+  "removes both probe files when exchange returns %s",
+  (failure) =>
     Effect.gen(function* () {
       const platform = yield* HostProcess.Platform;
       if (!supportsStorageQualification(platform)) return;
-      const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-profile-", {
-        createBaseDir: true,
+      const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-probe-", {
+        createStateDir: true,
       });
       using library = openSkillTreeNative(platform, yield* HostProcess.Architecture);
       const native = library.native;
-      const mount = { id: "17", device: "259:5", magic: 0xef53 };
-      const root = native.openRoot(fixture.baseDir);
+      const root = native.openRoot(fixture.stateDir);
       try {
-        const mountinfo = "17 2 259:5 / / rw - ext4 /dev/nvme0n1p5 rw";
-        const physical = "/sys/devices/pci0000:00/0000:00:01.0/nvme/nvme0/nvme0n1/nvme0n1p5";
-        const options = "rw\nbarrier\ndata=ordered";
-        const journal = "/proc/fs/jbd2/nvme0n1p5-8/info";
-        const files = {
-          "/proc/self/mountinfo": mountinfo,
-          "/run/udev/data/b259:5": "E:ID_FS_TYPE=ext4",
-          [physical + "/dev"]: mount.device,
-          "/proc/fs/ext4/nvme0n1p5/options": options,
-          [journal]: "0 transactions",
-        };
-        const reads: string[] = [];
-        const qualify = (
-          changes: Record<string, string> = {},
-          backing = physical,
-          held = mount,
-          {
-            base = fixture.baseDir,
-            canonical = base,
-            visible = held,
-          }: {
-            base?: string;
-            canonical?: string;
-            visible?: typeof mount;
-          } = {},
-        ) => {
-          const responses: Record<string, string> = { ...files, ...changes };
-          return qualifyConversionVolume(
-            { ...native, storeMount: (fd) => (fd === root ? held : visible) },
-            root,
-            base,
-            {
-              read: (path) => {
-                reads.push(path);
-                return responses[path] ?? "";
-              },
-              resolve: (path) => (path === base ? canonical : backing),
+        expect(() =>
+          probeAtomicExchange(root, {
+            ...native,
+            rename: (from, source, to, target) => {
+              expect(native.statAt(from, source)!.mode & 0o777).toBe(0o600);
+              expect(native.statAt(to, target)!.mode & 0o777).toBe(0o600);
+              if (failure !== "no swap") throw Object.assign(new Error(), { code: failure });
             },
-          );
-        };
-        const refused = expect.objectContaining({ reason: "unsupported_filesystem" });
-        expect(qualify()).toBe("17");
-        expect.soft(reads).not.toContain("/run/udev/data/b259:5");
-        expect.soft(() => qualify({ "/run/udev/data/b259:5": "E:ID_FS_TYPE=ext3" })).not.toThrow();
-        expect.soft(() => qualify({}, physical, { ...mount, magic: 0x794c7630 })).toThrow(refused);
-        expect.soft(() => qualify({}, physical, { ...mount, id: "19" })).toThrow(refused);
-        expect
-          .soft(() =>
-            qualify(
-              {
-                "/proc/self/mountinfo": mountinfo.replace("259:5", "0:77"),
-                "/run/udev/data/b0:77": "E:ID_FS_TYPE=ext4",
-                [physical + "/dev"]: "0:77",
-              },
-              physical,
-              { ...mount, device: "0:77" },
-            ),
-          )
-          .toThrow(refused);
-        for (const inventory of [
-          { base: fixture.homeDir },
-          { visible: { ...mount, id: "18" } },
-          { canonical: "/" },
-        ]) {
-          expect.soft(() => qualify({}, physical, mount, inventory)).toThrow(refused);
-        }
-        for (const changes of [
-          { "/proc/self/mountinfo": mountinfo.replace("- ext4", "- overlay") },
-          { "/proc/self/mountinfo": mountinfo.replace(" / / ", " /subtree / ") },
-          { "/proc/self/mountinfo": mountinfo.replace(" / / ", " / /elsewhere ") },
-          { "/proc/self/mountinfo": mountinfo.replace(" / / ", ` / ${fixture.baseDir} `) },
-          {
-            "/proc/self/mountinfo":
-              mountinfo + `\n18 17 259:5 /subtree ${fixture.baseDir} rw - ext4 /dev/nvme0n1p5 rw`,
-          },
-          {
-            "/proc/self/mountinfo":
-              mountinfo +
-              "\n18 17 259:5 /subtree " +
-              fixture.baseDir +
-              "/sub rw - ext4 /dev/nvme0n1p5 rw",
-          },
-          { "/proc/self/mountinfo": mountinfo.replace("/ rw", "/ ro") },
-          { "/proc/self/mountinfo": mountinfo + "\n17 2 0:77 / /unrelated rw - tmpfs tmpfs rw" },
-          { "/proc/self/mountinfo": mountinfo + ",nobarrier" },
-          { [physical + "/dev"]: "259:6" },
-          { [physical + "/dev"]: "" },
-          { "/proc/fs/ext4/nvme0n1p5/options": "nobarrier\ndata=ordered" },
-          { "/proc/fs/ext4/nvme0n1p5/options": "barrier\ndata=writeback" },
-          { [journal]: "" },
-        ]) {
-          expect.soft(() => qualify(changes)).toThrow(refused);
-        }
-        expect(() => qualify({}, "/sys/devices/virtual/block/loop0")).toThrow(
-          expect.objectContaining({ reason: "unsupported_filesystem" }),
-        );
+          }),
+        ).toThrow(unsupported);
+        expect([...native.names(root)]).toEqual([]);
       } finally {
         native.close(root);
       }

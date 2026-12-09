@@ -15,6 +15,19 @@ import { ensureProtectedDirectoryAt, isProtectedDirectoryError } from "./protect
 import type { RecordSource } from "./SecretStoreFormat.ts";
 import { directoryModeMatches } from "./secretStoreEntries.ts";
 
+const linuxLocalStoreMagics = new Set([
+  0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0xf2f52010, 0xca451a4e, 0x3153464a, 0x52654973,
+  0x01021994, 0x794c7630,
+]);
+
+export const isWritableLocalStoreMount = (mount: ReturnType<SkillTreeNative["storeMount"]>) =>
+  mount.driver !== undefined
+    ? mount.writableLocal === true && !mount.driver.includes("fuse")
+    : linuxLocalStoreMagics.has(mount.magic);
+
+const isLocalStoreVolume = (native: SkillTreeNative, fd: number) =>
+  native.isLocalStoreVolume(fd) || isWritableLocalStoreMount(native.storeMount(fd));
+
 export const SecretStoreFileIdentity = Schema.Struct({
   device: Schema.String,
   inode: Schema.String,
@@ -407,7 +420,7 @@ function openStoreBase(
         "home",
       ),
     );
-    if (!native.isLocalStoreVolume(base.fd)) {
+    if (!isLocalStoreVolume(native, base.fd)) {
       throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
     }
     const lifetime = scope.move();
@@ -451,7 +464,7 @@ export function openSecretStoreForObservation(
   if (home === undefined) return undefined;
   const { base } = home;
   const state = scope.use(base.directory("userdata", "home", createStateIfMissing));
-  if (state !== undefined && !base.native.isLocalStoreVolume(state.fd)) {
+  if (state !== undefined && !isLocalStoreVolume(base.native, state.fd)) {
     throw new SecretStoreDiskError({ reason: "unsupported_filesystem" });
   }
   if (createStateIfMissing) base.sync("state-parent", () => {});

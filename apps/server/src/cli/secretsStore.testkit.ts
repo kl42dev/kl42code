@@ -1,11 +1,14 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import type { IsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
+import { EnvironmentBackup } from "../backup/EnvironmentBackup.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { runSecretsStore } from "./secretsStore.ts";
 
@@ -19,7 +22,7 @@ export const linuxUnitPathArgs = [
   "UnitPath",
 ] as const;
 
-export function fixtureCli(fixture: IsolatedHomeFixture) {
+export function fixtureCli(fixture: IsolatedHomeFixture, { realBackup = false } = {}) {
   const managerUnitDir = `${fixture.xdgConfigHome}/manager/systemd/user`;
   const commands: Array<ReadonlyArray<string>> = [];
   const runner = ProcessRunner.ProcessRunner.of({
@@ -53,10 +56,55 @@ export function fixtureCli(fixture: IsolatedHomeFixture) {
     command: Parameters<typeof runSecretsStore>[0],
     flags: Partial<Parameters<typeof runSecretsStore>[1]> = {},
   ) =>
-    runSecretsStore(command, { baseDir: Option.some(fixture.baseDir), ...flags }).pipe(
+    Effect.gen(function* () {
+      const base = { baseDir: Option.some(fixture.baseDir) };
+      if (realBackup || command === "status" || command === "recover")
+        return yield* runSecretsStore(command, { ...base, ...flags });
+
+      // Layout fault tests use a verified manifest fixture. Backup tests use real archives.
+      const fs = yield* FileSystem.FileSystem;
+      const passphraseFile = fixture.fixtureRoot + "/fixture-passphrase";
+      yield* fs.writeFileString(passphraseFile, "fixture", { mode: 0o600 });
+      const unexpected = () => Effect.die("Unexpected fixture backup operation");
+      const manifest = {
+        environmentId: "fixture-environment",
+        serverVersion: "fixture",
+        maxMigrationId: 0,
+        migrations: [],
+        sha256: [],
+      };
+      return yield* runSecretsStore(command, {
+        ...base,
+        backup: Option.some(fixture.fixtureRoot + "/fixture.t3backup"),
+        passphraseFile: Option.some(passphraseFile),
+        ...flags,
+      }).pipe(
+        Effect.provideService(
+          EnvironmentBackup,
+          EnvironmentBackup.of({
+            create: unexpected,
+            restore: unexpected,
+            verify: () =>
+              Effect.succeed(
+                command === "upgrade"
+                  ? { ...manifest, formatVersion: 1 }
+                  : { ...manifest, formatVersion: 2, secretStoreFormat: 2 },
+              ),
+          }),
+        ),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: (path, encoding) =>
+            path.endsWith("/userdata/environment-id")
+              ? Effect.succeed(manifest.environmentId)
+              : fs.readFileString(path, encoding),
+        }),
+      );
+    }).pipe(
       Effect.provide(
         Layer.mergeAll(
           fixture.hostLayer,
+          NodeCrypto.layer,
           ConfigProvider.layer(
             ConfigProvider.fromEnv({
               env: {

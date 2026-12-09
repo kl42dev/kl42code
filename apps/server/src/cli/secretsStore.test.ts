@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -14,6 +15,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
+import { Command } from "effect/cli";
 
 import * as Native from "../skills/skillTreeNative.ts";
 import * as Storage from "../auth/secretStoreConversionStorage.ts";
@@ -35,8 +38,10 @@ import {
   BOOT_SERVICE_UNIT_FILE,
   resolveInstalledBootServiceUnitPath,
 } from "../cloud/bootService.ts";
+import * as Backup from "../backup/EnvironmentBackup.ts";
+import { BACKUP_DATABASE, BACKUP_IDENTITY } from "../backup/backupLayout.ts";
 import { holdServerOwnershipLock, ownershipLockPath } from "../serverOwnership.ts";
-import { runSecretsStore } from "./secretsStore.ts";
+import { runSecretsStore, secretsStoreCommand } from "./secretsStore.ts";
 import { fixtureCli, linuxUnitPathArgs } from "./secretsStore.testkit.ts";
 
 function homeFingerprint(root: string) {
@@ -53,6 +58,157 @@ function homeFingerprint(root: string) {
   return digest.digest("hex");
 }
 
+it.effect.each(["upgrade", "downgrade"] as const)("requires a backup before %s", (command) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-conversion-backup-", {
+      createStateDir: true,
+    });
+    const before = homeFingerprint(fixture.baseDir);
+    const { run, commands } = fixtureCli(fixture, { realBackup: true });
+    const error = yield* Effect.flip(run(command));
+    expect(error.message).toContain("t3 backup create <archive>");
+    expect(commands).toEqual([]);
+    expect(homeFingerprint(fixture.baseDir)).toBe(before);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each(["status", "recover"] as const)(
+  "rejects the conversion-only flags for %s",
+  (command) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-conversion-flags-", {
+        createStateDir: true,
+      });
+      const run = Command.runWith(secretsStoreCommand, { version: "test" });
+      for (const flag of ["--backup", "--passphrase-file"]) {
+        const error = yield* Effect.flip(
+          run([command, "--base-dir", fixture.baseDir, flag, "unused"]),
+        );
+        expect(
+          error._tag === "ShowHelp" && error.errors.map((cause) => cause.message).join("\n"),
+        ).toContain(flag);
+      }
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect("verifies the matching archive before each CLI conversion", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-conversion-archive-", {
+      createStateDir: true,
+    });
+    const fs = yield* FileSystem.FileSystem;
+    const identity = NodePath.join(fixture.baseDir, BACKUP_IDENTITY);
+    const legacy = NodePath.join(fixture.stateDir, "secrets");
+    const passphrase = NodeCrypto.randomUUID();
+    const passphraseFile = NodePath.join(fixture.fixtureRoot, "passphrase");
+    const wrongPassphraseFile = NodePath.join(fixture.fixtureRoot, "wrong-passphrase");
+    yield* fs.writeFileString(passphraseFile, passphrase, { mode: 0o600 });
+    yield* fs.writeFileString(wrongPassphraseFile, NodeCrypto.randomUUID(), { mode: 0o600 });
+    yield* fs.writeFileString(identity, "fixture-environment\n", { mode: 0o600 });
+    yield* fs.makeDirectory(legacy, { mode: 0o700 });
+    yield* fs.writeFileString(NodePath.join(legacy, "fixture.bin"), "fixture", { mode: 0o600 });
+    {
+      using db = new NodeSqlite.DatabaseSync(NodePath.join(fixture.baseDir, BACKUP_DATABASE));
+      db.exec("CREATE TABLE fixture (id INTEGER)");
+    }
+    const backup = yield* Backup.EnvironmentBackup.pipe(
+      Effect.provide(Layer.provide(Backup.layer, fixture.hostLayer)),
+    );
+    const makeBackup = (archivePath: string) =>
+      backup.create({
+        archivePath,
+        baseDir: fixture.baseDir,
+        includeAttachments: false,
+        passphrase: Redacted.make(passphrase),
+      });
+    const v1 = NodePath.join(fixture.fixtureRoot, "legacy.t3backup");
+    const v2 = NodePath.join(fixture.fixtureRoot, "sealed.t3backup");
+    const corrupt = NodePath.join(fixture.fixtureRoot, "corrupt.t3backup");
+    yield* fs.writeFileString(corrupt, "bad archive", { mode: 0o600 });
+    expect(yield* makeBackup(v1)).toBe(1);
+
+    const { run, commands } = fixtureCli(fixture, { realBackup: true });
+    const output: string[] = [];
+    const convert = (
+      command: "upgrade" | "downgrade",
+      archive: string,
+      password = passphraseFile,
+    ) =>
+      run(command, { backup: Option.some(archive), passphraseFile: Option.some(password) }).pipe(
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          log: (message) => output.push(String(message)),
+        }),
+      );
+    const refuse = Effect.fn("test.refuseInvalidBackup")(function* (
+      command: "upgrade" | "downgrade",
+      archive: string,
+      message: string,
+      password?: string,
+    ) {
+      const before = homeFingerprint(fixture.baseDir);
+      const managerCalls = commands.length;
+      const messages = output.length;
+      const result = yield* Effect.result(convert(command, archive, password));
+      expect.soft(result._tag === "Failure" && result.failure.message).toContain(message);
+      expect.soft(commands.length).toBe(managerCalls);
+      expect.soft(output.length).toBe(messages);
+      expect(homeFingerprint(fixture.baseDir)).toBe(before);
+    });
+
+    yield* refuse("upgrade", corrupt, "Could not verify the backup");
+    yield* refuse("upgrade", v1, "Could not verify the backup", wrongPassphraseFile);
+    yield* fs.writeFileString(identity, "another-environment\n");
+    yield* refuse("upgrade", v1, "different T3 environment");
+    yield* fs.writeFileString(identity, "fixture-environment\n");
+    yield* refuse("downgrade", v1, "A V2 backup is required");
+    yield* convert("upgrade", v1);
+    expect(classifySecretStoreLayout(fixture.stateDir, fixture.baseDir).status).toBe("v2");
+    expect(yield* makeBackup(v2)).toBe(2);
+
+    yield* refuse("downgrade", v1, "A V2 backup is required");
+    yield* convert("downgrade", v2);
+    expect(classifySecretStoreLayout(fixture.stateDir, fixture.baseDir).status).toBe("legacy");
+    yield* refuse("upgrade", v2, "A V1 backup is required");
+    const warning = `Warning: Do not power off while conversion runs; if interrupted, run \`t3 secrets-store recover --base-dir ${fixture.baseDir}\`.`;
+    expect(output.filter((message) => message.startsWith("Warning"))).toEqual([warning, warning]);
+    expect(yield* fs.readFileString(NodePath.join(legacy, "fixture.bin"))).toBe("fixture");
+    yield* run("recover");
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect("preserves legacy scratch if the CLI exchange probe is refused", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-cli-exchange-probe-", {
+      createStateDir: true,
+    });
+    const legacy = NodePath.join(fixture.stateDir, "secrets");
+    const scratch = NodePath.join(legacy, "fixture.bin.0e12fc08-6df3-4ccc-a4c1-10cd40322a2f.tmp");
+    NodeFS.mkdirSync(legacy, 0o700);
+    NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+    const open = Native.openSkillTreeNative;
+    using _open = vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
+      const library = open(...args);
+      const rename = library.native.rename;
+      library.native.rename = (...args) => {
+        if (args[4] === "exchange")
+          throw new Native.SkillTreeNativeError({
+            call: "renameat2",
+            code: "EINVAL",
+            reason: "io",
+          });
+        rename(...args);
+      };
+      return library;
+    });
+    const failure = yield* Effect.flip(fixtureCli(fixture).run("upgrade"));
+    expect(failure.message).toContain("unsupported_filesystem");
+    expect(failure.message).toContain("writable local filesystem supporting atomic exchange");
+    expect(NodeFS.existsSync(scratch)).toBe(true);
+    expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe("legacy");
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
 const productionRefusalImages = [
   "absent userdata",
   "empty legacy store",
@@ -61,7 +217,7 @@ const productionRefusalImages = [
 ] as const;
 
 it.effect.each(productionRefusalImages)(
-  "refuses production conversion read-only with %s on both entry points",
+  "refuses conversion on unsupported storage with %s on both entry points",
   (image) =>
     Effect.gen(function* () {
       for (const command of ["upgrade", "downgrade"] as const) {
@@ -85,6 +241,17 @@ it.effect.each(productionRefusalImages)(
             "{}",
             { mode: 0o600 },
           );
+        const open = Native.openSkillTreeNative;
+        using _mount = vi.spyOn(Native, "openSkillTreeNative").mockImplementation((...args) => {
+          const library = open(...args);
+          library.native.storeMount = () => ({
+            id: "remote",
+            device: "remote",
+            driver: "nfs",
+            writableLocal: false,
+          });
+          return library;
+        });
         const before = homeFingerprint(fixture.baseDir);
         const reason = image === "restore journal" ? "restore_journal" : "unsupported_filesystem";
         const { run, commands } = fixtureCli(fixture);
@@ -92,7 +259,7 @@ it.effect.each(productionRefusalImages)(
         const message =
           image === "restore journal"
             ? `Secret-store ${command} refused (restore_journal). Keep the server stopped. Run \`t3 backup recover --base-dir ${fixture.baseDir}\`.`
-            : `Conversion refused (unsupported_filesystem). Qualified storage is macOS APFS or Linux ext4. Leave the home as it is. Run \`t3 secrets-store status --base-dir ${fixture.baseDir}\`.`;
+            : `Conversion refused (unsupported_filesystem). Conversion requires a writable local filesystem supporting atomic exchange. Leave the home as it is. Run \`t3 secrets-store status --base-dir ${fixture.baseDir}\`.`;
         expect.soft(cli._tag === "Failure" && cli.failure.message).toBe(message);
         expect.soft(commands.length).toBe(0);
         expect.soft(homeFingerprint(fixture.baseDir)).toBe(before);
@@ -126,7 +293,7 @@ it.effect.each(["CLI", "direct"] as const)(
           expect
             .soft(result._tag === "Failure" && result.failure.message)
             .toBe(
-              `Upgrade refused (legacy_store_uninitialized). Start the released V1 runtime once, stop it, then retry \`t3 secrets-store upgrade --base-dir ${fixture.baseDir}\`.`,
+              `Upgrade refused (legacy_store_uninitialized). Start the released V1 runtime once, stop it, then retry \`t3 secrets-store upgrade --base-dir ${fixture.baseDir} --backup <archive>\`.`,
             );
           expect.soft(commands.length).toBe(0);
         } else {
@@ -994,7 +1161,7 @@ it.effect.each(["status", "upgrade", "recover", "downgrade"] as const)(
         const error = yield* Effect.flip(runSecretsStore(command, { baseDir }));
         expect(error.message).toContain("--base-dir");
       }
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
 );
 
 it.effect.each(["previousBuild", "desktopRollback"] as const)(

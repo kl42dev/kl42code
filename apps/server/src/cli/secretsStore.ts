@@ -1,6 +1,7 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Console from "effect/Console";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { Command, Flag } from "effect/cli";
@@ -15,6 +16,7 @@ import {
   holdConversionStorage,
   runAdmittedSecretStoreTransition,
   statusSecretStore,
+  SecretStoreTransitionError,
 } from "../auth/SecretStoreMigration.ts";
 import {
   openSecretStoreForObservation,
@@ -27,9 +29,10 @@ import * as BootService from "../cloud/bootService.ts";
 import { proveSecretStoreRollback } from "../cloud/secretStoreRollback.ts";
 import { isExactServiceVersion } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
-import { resolveBaseDir } from "../os-jank.ts";
+import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import { readPassphrase } from "./backup.ts";
 import { baseDirFlag } from "./config.ts";
 import { hostShellWord } from "./invocation.ts";
 
@@ -38,6 +41,8 @@ const userError = (message: string) =>
 
 const maintenanceFlags = {
   baseDir: baseDirFlag,
+  backup: Flag.String("backup").pipe(Flag.optional),
+  passphraseFile: Flag.String("passphrase-file").pipe(Flag.optional),
   previousBuild: Flag.String("previous-build").pipe(Flag.optional),
   desktopRollback: Flag.String("desktop-rollback").pipe(Flag.optional),
 };
@@ -94,14 +99,18 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
   const argument = hostShellWord(platform, paths.baseDir);
   const statusCommand = `t3 secrets-store status --base-dir ${argument}`;
   const recoverCommand = `t3 secrets-store recover --base-dir ${argument}`;
-  const retryCommand = `t3 secrets-store ${operation} --base-dir ${argument}`;
+  const retryCommand = `t3 secrets-store ${operation} --base-dir ${argument}${operation === "recover" ? "" : " --backup <archive>"}`;
   const fail = (reason: string, next: string) =>
     userError(
       `Secret-store ${operation} refused (${reason}). Keep the server stopped. Run \`${next}\`.`,
     );
   const pathsOnHost = { ...paths, platform, architecture };
+  const storageRequirement =
+    "Conversion requires a writable local filesystem supporting atomic exchange.";
   const stoppedConversion = (reason: string) =>
-    userError(`Conversion stopped (${reason}). Keep the server stopped. Run \`${statusCommand}\`.`);
+    userError(
+      `Conversion stopped (${reason}). ${reason === "unsupported_filesystem" ? storageRequirement + " " : ""}Keep the server stopped. Run \`${statusCommand}\`.`,
+    );
   const explainHomeError = (cause: unknown, underLease = false) => {
     const reason = homeFailureReason(cause);
     if (reason === "restore_journal")
@@ -109,7 +118,7 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     if (underLease) return stoppedConversion(reason);
     if (operation !== "recover" && reason === "unsupported_filesystem")
       return userError(
-        `Conversion refused (${reason}). Qualified storage is macOS APFS or Linux ext4. Leave the home as it is. Run \`${statusCommand}\`.`,
+        `Conversion refused (${reason}). ${storageRequirement} Leave the home as it is. Run \`${statusCommand}\`.`,
       );
     if (reason === "legacy_store_uninitialized")
       return userError(
@@ -265,8 +274,13 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
     const current = yield* Effect.promise(() => statusSecretStore(pathsOnHost));
     if (current.action === "legacy") return current;
   }
+  if (operation !== "recover")
+    yield* Console.log(
+      `Warning: Do not power off while conversion runs; if interrupted, run \`${recoverCommand}\`.`,
+    );
   let swept = false;
-  if (operation === "upgrade") {
+  const beforePrepare = Effect.gen(function* () {
+    if (operation !== "upgrade") return;
     const current = yield* Effect.promise(() => observeSecretStoreStatus(pathsOnHost, lease));
     if (current.upgradeRefusal !== undefined)
       return yield* fail(current.upgradeRefusal, statusCommand);
@@ -296,15 +310,17 @@ const runMaintenance = Effect.fn("cli.secretsStore.runMaintenance")(function* (
           (files) => files.length > 0,
         );
     }
-  }
+  });
   return yield* runAdmittedSecretStoreTransition({
     ...pathsOnHost,
     lease,
     command: operation,
+    beforePrepare,
     ...(storage && { storage: storage.proof }),
     ...(previousBuild === undefined ? {} : { previousBuild }),
   }).pipe(
     Effect.mapError((cause) => {
+      if (!(cause instanceof SecretStoreTransitionError)) return cause;
       const { reason } = cause;
       if (reason === "restore_journal") return explainHomeError(cause);
       if (cause.outcome === "aborted")
@@ -334,6 +350,8 @@ export const runSecretsStore = Effect.fn("cli.secretsStore.run")(function* (
   operation: StoreCommand,
   flags: {
     readonly baseDir: Option.Option<string>;
+    readonly backup?: Option.Option<string>;
+    readonly passphraseFile?: Option.Option<string>;
     readonly previousBuild?: Option.Option<string>;
     readonly desktopRollback?: Option.Option<string>;
   },
@@ -366,6 +384,35 @@ export const runSecretsStore = Effect.fn("cli.secretsStore.run")(function* (
       yield* Effect.promise(() => statusSecretStore({ ...paths, platform, architecture })),
       baseDir,
     );
+  }
+  if (operation !== "recover") {
+    const backup = Option.getOrUndefined(flags.backup ?? Option.none());
+    const argument = hostShellWord(yield* HostProcess.Platform, baseDir);
+    const createBackup = `Create a backup with \`t3 backup create <archive> --base-dir ${argument}\` and pass \`--backup <archive>\`.`;
+    if (!backup?.trim()) return yield* userError(createBackup);
+    const Backup = yield* Effect.promise(() => import("../backup/EnvironmentBackup.ts"));
+    const archivePath = yield* expandHomePath(backup);
+    const passphrase = yield* readPassphrase(flags.passphraseFile ?? Option.none(), false);
+    const existing = yield* Effect.serviceOption(Backup.EnvironmentBackup);
+    const service = Option.isSome(existing)
+      ? existing.value
+      : yield* Backup.EnvironmentBackup.pipe(Effect.provide(Backup.layer));
+    const verifyError =
+      "Could not verify the backup. Check the archive and passphrase, or create a fresh backup.";
+    const manifest = yield* service
+      .verify({ archivePath, passphrase })
+      .pipe(Effect.mapError(() => userError(verifyError)));
+    const fs = yield* FileSystem.FileSystem;
+    const identityError =
+      "Could not read the T3 home's environment-id. Check --base-dir and verify the home before retrying.";
+    const id = yield* fs
+      .readFileString(paths.environmentIdPath)
+      .pipe(Effect.mapError(() => userError(identityError)));
+    if (manifest.environmentId !== id.trim())
+      return yield* userError(`The backup belongs to a different T3 environment. ${createBackup}`);
+    const version = operation === "upgrade" ? 1 : 2;
+    if (manifest.formatVersion !== version)
+      return yield* userError(`A V${version} backup is required for ${operation}. ${createBackup}`);
   }
   const existingRunner = yield* Effect.serviceOption(ProcessRunner.ProcessRunner);
   const result = yield* runMaintenance(operation, paths, {

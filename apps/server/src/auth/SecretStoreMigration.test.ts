@@ -1968,6 +1968,61 @@ it.effect.each([
   }),
 );
 
+it.effect.each([
+  ["upgrade", "EINVAL", "legacy"],
+  ["upgrade", "EOPNOTSUPP", "legacy"],
+  ["downgrade", "EINVAL", "v2"],
+  ["downgrade", "EOPNOTSUPP", "v2"],
+] as const)("refuses %s before prepare if exchange returns %s", ([command, code, phase]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-admission-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    if (command === "downgrade")
+      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    yield* SecretStoreAdmission.acquireLayoutAdmission({
+      ...fixture,
+      mode: "exclusive",
+      busyTimeoutMs: 0,
+      createIfMissing: true,
+      purpose: "maintenance",
+    }).pipe(Effect.scoped);
+    const before = NodeFS.readdirSync(fixture.baseDir, { recursive: true }).sort();
+    const open = SkillTreeNative.openSkillTreeNative;
+    using _open = vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation((...args) => {
+      const library = open(...args);
+      const rename = library.native.rename;
+      library.native.rename = (...args) => {
+        if (args[4] === "exchange")
+          throw new SkillTreeNative.SkillTreeNativeError({ call: "renameat2", code, reason: "io" });
+        rename(...args);
+      };
+      return library;
+    });
+    using _profile = admitFixtureConversion(fixture.baseDir);
+    const result = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+          ...fixture,
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: false,
+          purpose: "maintenance",
+        });
+        return yield* Effect.result(
+          Migration.runAdmittedSecretStoreTransition({ ...fixture, command, lease }),
+        );
+      }),
+    );
+    expect
+      .soft(result)
+      .toMatchObject({ _tag: "Failure", failure: { reason: "unsupported_filesystem" } });
+    expect.soft(NodeFS.readdirSync(fixture.baseDir, { recursive: true }).sort()).toEqual(before);
+    expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(phase);
+  }),
+);
+
 const upgradeCuts = [
   ["U1", "key-file:after-create", "legacy"],
   ["U1", "key-file:after-partial-write", "legacy"],
