@@ -36,7 +36,8 @@ import { Launcher, writeServiceState } from "../serviceLauncher.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 
 import { acquireLayoutLock } from "./SecretStoreLock.ts";
-import { runSecretStoreTransition } from "./SecretStoreMigration.ts";
+import { runFixtureTransition } from "./secretStoreConversion.testkit.ts";
+import { statusSecretStore } from "./SecretStoreMigration.ts";
 import {
   buildHistoricalSecretStoreRuntime,
   historicalRuntimeEnvironment,
@@ -61,7 +62,7 @@ const qualificationRequested = process.env.T3CODE_QUALIFY_HISTORICAL_RUNTIMES ==
 
 type Phase = readonly [
   label: string,
-  legacyPath: "directory" | "missing" | "fence",
+  legacyPath: "directory" | "fence",
   operation?: "upgrade" | "downgrade",
   cut?: string,
 ];
@@ -72,11 +73,11 @@ const phaseGroups: ReadonlyArray<ReadonlyArray<Phase>> = [
     ["U2 prepare", "directory", "upgrade", "upgrade-stage-record:before-sync"],
     ["U3 commit", "directory", "upgrade", "upgrade_commit:after-rename"],
     ["U4 V2 published", "directory", "upgrade", "publish-v2:after-rename"],
-    ["U5 legacy parked", "missing", "upgrade", "park-v1:after-rename"],
+    ["UC5 live exchange", "fence", "upgrade", "exchange-upgrade:after-rename"],
   ],
   [
-    ["U6 private fence", "missing", "upgrade", "upgrade-fence:after-sync"],
-    ["U6 live fence", "fence", "upgrade", "publish-fence:after-rename"],
+    ["P9W prepared fence", "directory", "upgrade", "upgrade-fence:after-sync"],
+    ["UC6 privately parked", "fence", "upgrade", "park-source:after-rename"],
     ["U7 V2 cleanup", "fence", "upgrade", "v2_cleanup:after-rename"],
     ["U8 park retired", "fence", "upgrade", "operation-retired:after-sync"],
     ["Down 0 sealed", "fence", "upgrade"],
@@ -84,8 +85,13 @@ const phaseGroups: ReadonlyArray<ReadonlyArray<Phase>> = [
   [
     ["Down 1 prepare", "fence", "downgrade", "downgrade-stage-record:after-sync"],
     ["Down 2 commit", "fence", "downgrade", "downgrade_commit:after-rename"],
-    ["Down 3 fence parked", "missing", "downgrade", "park-fence:after-rename"],
-    ["Down 4 V1 published", "directory", "downgrade", "publish-v1:after-rename"],
+    ["DC2 clear candidate staged", "fence", "downgrade", "stage-clear:after-rename"],
+    [
+      "DC3 restored directory published",
+      "directory",
+      "downgrade",
+      "exchange-downgrade:after-rename",
+    ],
     ["Down 5 V2 parked", "directory", "downgrade", "park-v2:after-rename"],
     ["Down 6 legacy cleanup", "directory", "downgrade", "legacy_cleanup:after-rename"],
     ["Down 6 legacy settled", "directory", "downgrade"],
@@ -104,8 +110,8 @@ async function prepareHome(fixture: IsolatedHomeFixture, [, , operation, cut]: P
   });
   try {
     if (operation === "downgrade")
-      await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
-    await runSecretStoreTransition({
+      await runFixtureTransition({ ...fixture, command: "upgrade", lease });
+    await runFixtureTransition({
       ...fixture,
       command: operation,
       lease,
@@ -438,7 +444,7 @@ const continuity = Effect.fn("test.historicalStoreContinuity")(function* (
         createIfMissing: true,
       });
       try {
-        return await runSecretStoreTransition({ ...fixture, command, lease });
+        return await runFixtureTransition({ ...fixture, command, lease });
       } finally {
         lease.release();
       }
@@ -661,6 +667,90 @@ for (const pin of [L3_SECRET_STORE_BASE, INSTALLED_SECRET_STORE_BASE]) {
           yield* qualifyHistoricalRestart(runtime, pin, "downgraded");
         }),
     );
+    if (pin === INSTALLED_SECRET_STORE_BASE) {
+      for (const at of ["UC5", "settled"]) {
+        it.effect.skipIf(!qualificationRequested)(`resumes released V1 chmod at ${at}`, () =>
+          Effect.gen(function* () {
+            const runtime = yield* HistoricalRuntime;
+            const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-old-auth-", {
+              createStateDir: true,
+            });
+            yield* Effect.promise(async () => {
+              await prepareHome(fixture, ["Initialized", "directory"]);
+              const args = ["auth", "pairing", "create", "--base-dir", fixture.baseDir];
+              expect((await executeHistorical(runtime.entry, args, fixture)).code).toBe(0);
+              const child = NodeChildProcess.fork(runtime.entry, args, {
+                cwd: fixture.fixtureRoot,
+                env: {
+                  ...historicalRuntimeEnvironment(fixture),
+                  T3CODE_HISTORICAL_MKDIR_BARRIER: "1",
+                },
+                execArgv: ["--import", HISTORICAL_SANDBOX],
+                stdio: ["ignore", "ignore", "ignore", "ipc"],
+              });
+              const closed = new Promise<number | null>((resolve, reject) => {
+                child.once("error", reject);
+                child.once("exit", resolve);
+              });
+              try {
+                const opened = new Promise<unknown>((resolve) => child.once("message", resolve));
+                expect(await Promise.race([opened, closed])).toBe("live-directory-open");
+                const lease = acquireLayoutLock(fixture.stateDir, {
+                  mode: "exclusive",
+                  busyTimeoutMs: 0,
+                  createIfMissing: true,
+                });
+                try {
+                  const call = (command: "upgrade" | "downgrade" | "recover") =>
+                    runFixtureTransition({
+                      ...fixture,
+                      command,
+                      lease,
+                      fault: (boundary) => {
+                        if (
+                          command === "upgrade" &&
+                          at === "UC5" &&
+                          boundary === "exchange-upgrade:after-rename"
+                        )
+                          throw fixtureCut;
+                      },
+                    });
+                  if (at === "UC5") await expect(call("upgrade")).rejects.toBe(fixtureCut);
+                  else expect((await call("upgrade")).action).toBe("v2");
+                  const live = NodePath.join(fixture.stateDir, "secrets");
+                  const published = NodeFS.statSync(live, { bigint: true });
+                  expect(published.isFile()).toBe(true);
+                  child.send("resume");
+                  expect(await closed).toBe(1);
+                  const changed = NodeFS.statSync(live, { bigint: true });
+                  expect([changed.dev, changed.ino, changed.mode & 0o7777n]).toEqual([
+                    published.dev,
+                    published.ino,
+                    0o700n,
+                  ]);
+                  expect(
+                    NodeFS.readFileSync(live).equals(Buffer.from("t3-secret-store-v2\n")),
+                  ).toBe(true);
+                  expect((await statusSecretStore(fixture)).action).toBe(
+                    at === "UC5" ? "park-source" : "v2",
+                  );
+                  expect((await call("recover")).action).toBe("v2");
+                  expect((await call("downgrade")).action).toBe("legacy");
+                  expect(
+                    NodeFS.readFileSync(NodePath.join(live, legacyRecord), "utf8") === "fixture",
+                  ).toBe(true);
+                } finally {
+                  lease.release();
+                }
+              } finally {
+                if (child.exitCode === null && child.signalCode === null) child.kill();
+                await closed;
+              }
+            });
+          }),
+        );
+      }
+    }
     for (const [index, phases] of phaseGroups.entries()) {
       it.effect.skipIf(!qualificationRequested)(`checks conversion fixtures ${index + 1}`, () =>
         Effect.gen(function* () {
@@ -708,7 +798,7 @@ for (const pin of [L3_SECRET_STORE_BASE, INSTALLED_SECRET_STORE_BASE]) {
               exit: fenced ? 1 : serve ? 91 : 0,
               listenerAttempt: serve,
               ready: serve && !fenced,
-              createdLegacyStore: legacyPath === "missing",
+              createdLegacyStore: false,
             });
             if (fenced) {
               expect(row.signals, label).toContain("EEXIST");

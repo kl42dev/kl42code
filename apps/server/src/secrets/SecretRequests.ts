@@ -742,8 +742,9 @@ export const cleanLegacySecretsDirectory = Effect.fn("SecretRequests.cleanLegacy
           input.stateDir,
           platform,
         );
-        using source = home.state.directory("secrets", "trusted");
         const fault = input.fault ?? (() => {});
+        if (input.owner === "secrets-store-upgrade") home.state.maintenance = fault;
+        using source = home.state.directory("secrets", "trusted");
         if (source !== undefined) {
           using files = source.directory("files");
           const removeFile = (directory: StoreDirectory, candidate: LegacyFileCandidate) => {

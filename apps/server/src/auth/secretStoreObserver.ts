@@ -76,11 +76,17 @@ export type MigrationReason =
   | RecoveryRefusal
   | "unsafe_home"
   | "unsupported_filesystem"
+  | "legacy_store_uninitialized"
   | "already_sealed"
   | "already_legacy"
   | "layout_recovery"
   | "disk_io"
   | "disk_full";
+
+export const conversionOnlyReason = (reason: MigrationReason) =>
+  reason === "already_sealed" ||
+  reason === "already_legacy" ||
+  reason === "legacy_store_uninitialized";
 
 // @effect-diagnostics-next-line extendsNativeError:off -- The raw filesystem protocol also runs without an Effect runtime.
 export class SecretStoreTransitionError extends Error {
@@ -88,9 +94,25 @@ export class SecretStoreTransitionError extends Error {
 
   readonly reason: MigrationReason;
 
-  constructor(reason: MigrationReason) {
+  readonly detail: string | undefined;
+  readonly outcome:
+    | "before"
+    | "moved"
+    | "swapped"
+    | "indeterminate"
+    | "interrupted"
+    | "aborted"
+    | undefined;
+
+  constructor(
+    reason: MigrationReason,
+    detail?: string,
+    outcome?: SecretStoreTransitionError["outcome"],
+  ) {
     super(`Secret-store maintenance refused (${reason}).`);
     this.reason = reason;
+    this.detail = detail;
+    this.outcome = outcome;
   }
 }
 
@@ -103,7 +125,8 @@ export function diskReason(cause: unknown): MigrationReason {
     return cause.reason;
   }
   if (typeof cause === "object" && cause !== null && "code" in cause) {
-    if (cause.code === "EACCES" || cause.code === "EPERM") return "unreadable_image";
+    if (cause.code === "EACCES" || cause.code === "EPERM" || cause.code === "EROFS")
+      return "unreadable_image";
     if (cause.code === "ENOSPC" || cause.code === "EDQUOT") return "disk_full";
   }
   if (isSkillTreeNativeError(cause)) {
@@ -126,7 +149,7 @@ export function homeFailureReason(cause: unknown): MigrationReason {
   return reason;
 }
 
-function openObservedHome(paths: MigrationPaths) {
+export function openObservedHome(paths: MigrationPaths) {
   try {
     return openSecretStoreForObservation(
       paths.baseDir,
@@ -187,6 +210,7 @@ export async function scanRecords(
   directory: StoreDirectory,
   key?: LocalKey,
   names = directory.names(),
+  verifyFile?: (file: StoreFile) => void,
 ): Promise<ReadonlyArray<RecordProof>> {
   const records = [];
   for (const name of names.toSorted()) {
@@ -195,6 +219,7 @@ export async function scanRecords(
       key === undefined
         ? await fingerprintClearRecord(name, file.source())
         : await authenticateRecord(key, name, file.source());
+    verifyFile?.(file);
     file.assertUnchanged();
     records.push({
       ...fingerprint,
@@ -248,12 +273,13 @@ function observeFence(
   name: string,
   scope: DisposableStack,
   allowPrefix: boolean,
+  liveFence = false,
 ) {
   const stat = parent.statAt(name);
   if (stat === null || stat.kind === "directory") return undefined;
   const observed = observeStoreEntry(() => {
     parent.requireExactName(name);
-    const file = scope.use(parent.file(name, stat));
+    const file = scope.use(parent.file(name, stat, liveFence ? "live-fence" : "private"));
     const bytes =
       file.stat.size <= BigInt(FENCE_BYTES.length) ? file.readBounded(FENCE_BYTES.length) : null;
     return {
@@ -264,6 +290,7 @@ function observeFence(
         parent.stat.uid,
         FENCE_BYTES,
         allowPrefix,
+        liveFence,
       ),
     };
   });
@@ -425,6 +452,7 @@ export type Observed = {
   readonly operation?: StoreDirectory | undefined;
   readonly fence?: StoreFile | undefined;
   readonly fenceStage?: StoreFile | undefined;
+  readonly clearStage?: StoreDirectory | undefined;
   readonly legacy?: StoreDirectory | undefined;
   readonly sealed?: StoreDirectory | undefined;
   readonly v1Next?: StoreDirectory | undefined;
@@ -496,17 +524,33 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
     rootNames: root?.names() ?? [],
     operationNames,
   });
-  const fence = observeFence(state, LEGACY_SECRETS_DIRNAME, scope, false);
+  const fence = observeFence(state, LEGACY_SECRETS_DIRNAME, scope, false, true);
   const legacy = observeDirectory(state, LEGACY_SECRETS_DIRNAME, scope, true);
   const sealed = observeDirectory(state, V2_SECRETS_DIRNAME, scope);
   const v2Next = observeDirectory(operation, V2_NEXT, scope);
   const v1Next = observeDirectory(operation, V1_NEXT, scope);
   const v1Previous = observeDirectory(operation, V1_PREVIOUS, scope, true);
   const v2Previous = observeDirectory(operation, V2_PREVIOUS, scope);
+  const boundPrepare =
+    journal?.phase === "upgrade_prepare" &&
+    !!journal.operationDir &&
+    !!journal.candidateDir &&
+    !journal.retirement;
+  const parkedFence =
+    (phase === "downgrade_commit" || phase === "legacy_cleanup") &&
+    !!journal &&
+    "fenceFile" in journal;
   const fenceStage =
-    operation === undefined
-      ? undefined
-      : observeFence(operation, FENCE_STAGE, scope, phase === "upgrade_commit");
+    operation && observeFence(operation, FENCE_STAGE, scope, boundPrepare, parkedFence);
+  const clearStage =
+    (phase === "upgrade_commit" || phase === "downgrade_commit") &&
+    fence?.entry.kind === "fence" &&
+    sealed.directory &&
+    operationNames.length === 1 &&
+    operationNames[0] === FENCE_STAGE &&
+    !fenceStage
+      ? observeDirectory(operation, FENCE_STAGE, scope, phase === "upgrade_commit")
+      : undefined;
   const retirement =
     journal !== undefined && "retirement" in journal ? journal.retirement : undefined;
   const retirementKind = retirementState(journal);
@@ -520,7 +564,7 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
   const clearIdentity = upgrade ? published?.sourceDir : published?.candidateDir;
   const sealedIdentity = upgrade ? published?.candidateDir : published?.sourceDir;
   const images = {
-    legacy: bindImage(legacy, clearIdentity),
+    legacy: bindImage(clearStage ?? legacy, clearIdentity),
     sealed: bindImage(sealed, sealedIdentity),
     v1Previous: bindImage(v1Previous, clearIdentity),
     v2Previous: bindImage(v2Previous, sealedIdentity),
@@ -566,7 +610,11 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
     ...(nextInvalid ? { markerTemp: "foreign" as const } : {}),
     ...(key.temp === undefined ? {} : { keyTemp: key.temp }),
     ...(records?.recordTemp === undefined ? {} : { recordTemp: records.recordTemp }),
-    fenceStage: stagedFence ?? (operationNames.includes(FENCE_STAGE) ? otherEntry : absentEntry),
+    fenceStage: clearStage
+      ? images.legacy.entry
+      : phase === "upgrade_prepare" && fenceStage && !boundPrepare
+        ? otherEntry
+        : (stagedFence ?? (operationNames.includes(FENCE_STAGE) ? otherEntry : absentEntry)),
   };
   const finish = (action: RecoveryAction): Observed => ({
     phase,
@@ -581,6 +629,7 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
     operation,
     fence: fence?.file,
     fenceStage: fenceStage?.file,
+    clearStage: clearStage?.directory,
     legacy: legacy.directory,
     sealed: sealed.directory,
     v1Next: v1Next.directory,
@@ -612,6 +661,7 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
         v2Next: v2Next.directory?.identity,
         fence: fence?.file?.identity,
         fenceStage: fenceStage?.file?.identity,
+        completeStage: stagedFence?.kind === "fence",
         retiree: retiree?.identity,
         retireeHasRecords: retiree !== undefined && retiree.names().length !== 0,
       },
@@ -647,7 +697,7 @@ export function observe(home: ObservationHome, scope: DisposableStack, depth?: "
         v2Previous: checkedV2Previous.entry,
         v1Next: checkedV1Next.entry,
         v2Next: checkedV2Next.entry,
-        ...(stagedFence === undefined ? {} : { fenceStage: stagedFence }),
+        ...(clearStage ? { fenceStage: checkedLegacy.entry } : {}),
         ...(clear !== undefined &&
         encrypted !== undefined &&
         !sameTimes(clear, encrypted) &&
@@ -748,7 +798,7 @@ export function observeSecretStoreLayout(paths: MigrationPaths): SecretStoreLayo
     if (isSkillTreeNativeError(cause) && cause.call === "load")
       return { status: "unsupported_layout" };
     const reason = diskReason(cause);
-    if (reason === "already_sealed" || reason === "already_legacy" || reason === "layout_recovery")
+    if (conversionOnlyReason(reason) || reason === "layout_recovery")
       return { status: "unsafe_layout" };
     return { status: "unsafe_layout", reason };
   }

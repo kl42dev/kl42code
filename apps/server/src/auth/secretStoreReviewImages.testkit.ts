@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { acquireLayoutLock, SECRET_STORE_LOCK_FILENAME } from "./SecretStoreLock.ts";
-import { runSecretStoreTransition } from "./SecretStoreMigration.ts";
+import { runFixtureTransition } from "./secretStoreConversion.testkit.ts";
 import { type IsolatedHomeFixture } from "./secretStoreIsolation.testkit.ts";
 import { decodeSecretStoreJournal } from "./secretStoreJournal.ts";
 
@@ -46,7 +46,7 @@ async function runRaw(fixture: FixturePaths, command: "upgrade" | "downgrade", c
     createIfMissing: true,
   });
   try {
-    await runSecretStoreTransition({
+    await runFixtureTransition({
       ...fixture,
       command,
       lease,
@@ -698,9 +698,9 @@ export const reviewImages = [
     );
   }),
 
-  image("T9: upgrade_commit (U6) + 0644 v2.fence stage", async (f) => {
+  image("T9: upgrade_commit (UC1) + 0644 v2.fence stage", async (f) => {
     seed(f);
-    await runRaw(f, "upgrade", "upgrade-fence:after-sync");
+    await runRaw(f, "upgrade", "upgrade_commit:after-rename");
     NodeFS.chmodSync(
       NodePath.join(f.stateDir, ".secret-store-transition", opIdOf(f.stateDir), "v2.fence"),
       0o644,
@@ -729,7 +729,7 @@ export const reviewImages = [
     "T12: downgrade_commit + truncated v2.fence (partial prefix not allowed in downgrade_commit)",
     async (f) => {
       await sealed(f);
-      await runRaw(f, "downgrade", "park-fence:after-rename");
+      await runRaw(f, "downgrade", "exchange-downgrade:after-rename");
       NodeFS.writeFileSync(
         NodePath.join(f.stateDir, ".secret-store-transition", opIdOf(f.stateDir), "v2.fence"),
         "t3-",
@@ -808,9 +808,9 @@ export const reviewImages = [
     NodeFS.writeFileSync(NodePath.join(tr, opIdOf(f.stateDir)), "not-a-dir", { mode: 0o600 });
   }),
 
-  image("D9: v2.fence is a directory (upgrade_commit U5)", async (f) => {
+  image("D9: stray directory at v2.fence after the exclusive park", async (f) => {
     seed(f);
-    await runRaw(f, "upgrade", "park-v1:after-rename");
+    await runRaw(f, "upgrade", "park-source:after-rename");
     NodeFS.mkdirSync(
       NodePath.join(f.stateDir, ".secret-store-transition", opIdOf(f.stateDir), "v2.fence"),
       { mode: 0o700 },

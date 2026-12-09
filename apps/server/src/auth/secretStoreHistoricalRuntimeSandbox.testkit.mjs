@@ -213,6 +213,20 @@ NodeNet.Server.prototype.listen = function (...args) {
   return this;
 };
 
+if (process.env.T3CODE_HISTORICAL_MKDIR_BARRIER === "1") {
+  const live = NodePath.join(process.env.T3CODE_HOME, "userdata", "secrets");
+  const mkdir = NodeFS.default.mkdir;
+  NodeFS.default.mkdir = (path, options, callback) => {
+    if (path !== live || options?.recursive !== true || options.mode !== 0o700)
+      return mkdir(path, options, callback);
+    mkdir(path, options, (error, created) => {
+      if (error) return callback(error);
+      process.once("message", () => callback(null, created));
+      process.send("live-directory-open");
+    });
+  };
+}
+
 const state = NodePath.join(process.env.T3CODE_HOME, "userdata", "server-runtime.json");
 const rename = NodeFS.default.rename;
 NodeFS.default.rename = (from, to, callback) => {

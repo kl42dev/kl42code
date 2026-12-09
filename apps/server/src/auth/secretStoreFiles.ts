@@ -67,10 +67,12 @@ type AttachedEntry = { readonly parent: StoreDirectory; readonly name: string };
 type RootEntry = { readonly absolutePath: string; readonly signal?: AbortSignal | undefined };
 type PrivateMode = "private" | "trusted";
 type DirectoryMode = PrivateMode | "home";
+type FileMode = PrivateMode | "live-fence";
 
 export class StoreDirectory implements Disposable {
   readonly stat: NodeFS.BigIntStats;
   readonly native: SkillTreeNative;
+  maintenance?: StoreBoundary | undefined;
   readonly fd: number;
   readonly location: AttachedEntry | RootEntry;
   readonly signal: AbortSignal | undefined;
@@ -84,6 +86,7 @@ export class StoreDirectory implements Disposable {
   ) {
     this.native = native;
     this.fd = fd;
+    this.maintenance = "parent" in location ? location.parent.maintenance : undefined;
     this.location = location;
     this.signal = "parent" in location ? location.parent.signal : location.signal;
     try {
@@ -165,7 +168,8 @@ export class StoreDirectory implements Disposable {
     }
     let fd: number;
     try {
-      fd = ensureProtectedDirectoryAt(this.native, this.fd, name);
+      if (this.maintenance) this.native.checkStoreBirth(this.fd, true);
+      fd = ensureProtectedDirectoryAt(this.native, this.fd, name, this.maintenance);
     } catch (cause) {
       if (isProtectedDirectoryError(cause))
         throw new SecretStoreDiskError({ reason: "unsafe_image" });
@@ -175,7 +179,7 @@ export class StoreDirectory implements Disposable {
     return new StoreDirectory(this.native, fd, location, created, "private");
   }
 
-  file(name: string, expected: SkillTreeStat, mode: PrivateMode = "private", links: number = 1) {
+  file(name: string, expected: SkillTreeStat, mode: FileMode = "private", links: number = 1) {
     if (expected.kind !== "file" || expected.dev !== this.stat.dev) {
       throw new SecretStoreDiskError({ reason: "unsafe_image" });
     }
@@ -184,9 +188,11 @@ export class StoreDirectory implements Disposable {
 
   createFile(name: string) {
     this.assertAttached();
+    if (this.maintenance) this.native.checkStoreBirth(this.fd, false);
     const fd = this.native.create(this.fd, name, 0o600);
     let created: SkillTreeStat;
     try {
+      this.maintenance?.("file:raw-create");
       this.native.chmod(fd, 0o600);
       created = this.native.stat(fd);
     } catch (error) {
@@ -198,7 +204,7 @@ export class StoreDirectory implements Disposable {
 
   sync(boundary: string, fault: StoreBoundary) {
     this.assertAttached();
-    syncStoreDescriptor(this.native, this.fd, boundary, fault);
+    syncStoreDescriptor(this, this.fd, boundary, fault);
   }
 
   [Symbol.dispose]() {
@@ -217,7 +223,7 @@ export class StoreFile implements Disposable {
     name: string,
     fd: number,
     expected: SkillTreeStat | undefined,
-    mode: PrivateMode,
+    mode: FileMode,
     links: number,
   ) {
     this.parent = parent;
@@ -231,9 +237,10 @@ export class StoreFile implements Disposable {
         this.stat.dev !== parent.stat.dev ||
         (expected !== undefined && !sameInode(this.stat, expected)) ||
         this.stat.nlink > links ||
-        (mode === "private"
-          ? (this.stat.mode & 0o7777n) !== 0o600n
-          : (this.stat.mode & 0o022n) !== 0n)
+        (mode === "trusted"
+          ? (this.stat.mode & 0o022n) !== 0n
+          : (this.stat.mode & 0o7777n) !== 0o600n &&
+            !(mode === "live-fence" && (this.stat.mode & 0o7777n) === 0o700n))
       ) {
         throw new SecretStoreDiskError({ reason: "unsafe_image" });
       }
@@ -352,7 +359,7 @@ export class StoreFile implements Disposable {
 
   sync(boundary: string, fault: StoreBoundary) {
     this.assertAttached();
-    syncStoreDescriptor(this.parent.native, this.fd, boundary, fault);
+    syncStoreDescriptor(this.parent, this.fd, boundary, fault);
   }
 
   [Symbol.dispose]() {
@@ -361,13 +368,14 @@ export class StoreFile implements Disposable {
 }
 
 function syncStoreDescriptor(
-  native: SkillTreeNative,
+  directory: StoreDirectory,
   fd: number,
   boundary: string,
   fault: StoreBoundary,
 ) {
   fault(`${boundary}:before-sync`);
-  native.sync(fd);
+  if (directory.maintenance) directory.native.strongSync(fd);
+  else directory.native.sync(fd);
   fault(`${boundary}:after-sync`);
 }
 

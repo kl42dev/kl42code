@@ -31,6 +31,14 @@ it.effect("publishes the exact private key frame and reopens the same key", () =
       expect(observed.key?.identity).toEqual(created.identity);
       expect(frame.subarray(21).equals(created.bytes)).toBe(true);
       expect(() => createLocalKey(home, () => {})).toThrow();
+      const temp = NodePath.join(directory, tempName);
+      NodeFS.writeFileSync(temp, "", { flag: "wx", mode: 0o600 });
+      const barriers: string[] = [];
+      expect(() => observed.key!.syncForPrepare((edge) => barriers.push(edge))).toThrow(
+        expect.objectContaining({ reason: "unexpected_artifact" }),
+      );
+      expect(barriers).toEqual([]);
+      expect(NodeFS.existsSync(temp)).toBe(true);
     } finally {
       frame.fill(0);
     }

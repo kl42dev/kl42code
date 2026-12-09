@@ -20,7 +20,8 @@ import * as SkillTreeNative from "../skills/skillTreeNative.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SecretStoreLock from "./SecretStoreLock.ts";
 import { acquireLayoutLocks } from "./SecretStoreLock.ts";
-import { runSecretStoreTransition, statusSecretStore } from "./SecretStoreMigration.ts";
+import { statusSecretStore } from "./SecretStoreMigration.ts";
+import { runFixtureTransition } from "./secretStoreConversion.testkit.ts";
 import { StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
 import {
   acquireIsolatedHomeFixture,
@@ -306,6 +307,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("sealed ServerSec
     use: (base: { readonly stateDir: string }) => Effect.Effect<A, E, R>,
   ) {
     const fixture = yield* acquireIsolatedHomeFixture("t3-vault-store-", { createStateDir: true });
+    NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), 0o700);
     yield* Effect.promise(async () => {
       const locks = acquireLayoutLocks(fixture.stateDir, [], {
         mode: "exclusive",
@@ -313,7 +315,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("sealed ServerSec
         createIfMissing: true,
       });
       try {
-        await runSecretStoreTransition({ ...fixture, command: "upgrade", lease: locks });
+        await runFixtureTransition({ ...fixture, command: "upgrade", lease: locks });
       } finally {
         locks.release();
       }

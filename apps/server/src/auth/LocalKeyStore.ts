@@ -23,15 +23,25 @@ import {
 export interface LocalKey extends HostRecordKey, Disposable {
   readonly bytes: Buffer;
   readonly identity: SecretStoreFileIdentity;
+  readonly file: StoreFile;
   assertUnchanged(): void;
+  syncForPrepare(fault: StoreBoundary): void;
 }
 
 function attachedKey(file: StoreFile, frame: Buffer, id: string): LocalKey {
   return {
     id,
+    file,
     bytes: frame.subarray(21),
     identity: file.identity,
     assertUnchanged: () => file.assertUnchanged(),
+    syncForPrepare(fault) {
+      file.assertUnchanged();
+      if (file.parent.statAt(NEXT_NAME) !== null)
+        throw new SecretStoreDiskError({ reason: "unexpected_artifact" });
+      file.sync("prepare-key", fault);
+      file.parent.sync("prepare-key-parent", fault);
+    },
     [Symbol.dispose]: () => frame.fill(0),
   };
 }
@@ -95,6 +105,8 @@ export function observeLocalKey(
   const lifetime = scope.move();
   return {
     key,
+    directory,
+    file: live.file,
     entry: meaning.entry,
     temp: meaning.temp,
     next: next.file,

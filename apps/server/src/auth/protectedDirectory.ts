@@ -42,7 +42,7 @@ export interface EnsureProtectedDirectoryOptions {
   readonly syncParentOnCreate?: boolean | undefined;
 }
 
-const errnoCodeOf = (cause: unknown): string | undefined =>
+export const errnoCodeOf = (cause: unknown): string | undefined =>
   cause instanceof Error && "code" in cause && typeof cause.code === "string"
     ? cause.code
     : undefined;
@@ -52,10 +52,18 @@ const currentPosixUid = (platform: NodeJS.Platform): bigint | undefined =>
     ? undefined
     : BigInt(process.getuid());
 
-export function ensureProtectedDirectoryAt(native: SkillTreeNative, parent: number, name: string) {
+export function ensureProtectedDirectoryAt(
+  native: SkillTreeNative,
+  parent: number,
+  name: string,
+  fault?: (label: string) => void,
+) {
   const uid = process.geteuid?.();
   const created = native.statAt(parent, name) === null;
-  if (created) native.mkdir(parent, name, 0o700);
+  if (created) {
+    native.mkdir(parent, name, 0o700);
+    fault?.("directory:raw-create");
+  }
   if (![...native.names(parent, { asciiOnly: true })].includes(name)) {
     throw new ProtectedDirectoryError({
       directoryPath: name,

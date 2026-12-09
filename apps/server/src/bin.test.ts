@@ -30,7 +30,7 @@ import {
 } from "../../../scripts/lib/cli-external-packages.ts";
 import { cliUndiciPlugin } from "../../../scripts/lib/cli-undici-plugin.ts";
 import { acquireLayoutLocks, secretStoreLockPath } from "./auth/SecretStoreLock.ts";
-import { runSecretStoreTransition } from "./auth/SecretStoreMigration.ts";
+import { runFixtureTransition } from "./auth/secretStoreConversion.testkit.ts";
 import {
   acquireIsolatedHomeFixture,
   buildSanitizedChildEnv,
@@ -330,6 +330,7 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
       });
       const { baseDir, stateDir, fixtureRoot } = fixture;
       yield* requireSeaBuild(context, fixtureRoot, fixture.childEnv());
+      yield* fs.makeDirectory(path.join(stateDir, "secrets"), { mode: 0o700 });
       yield* Effect.promise(async () => {
         const lease = acquireLayoutLocks(stateDir, [], {
           mode: "exclusive",
@@ -337,7 +338,7 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
           createIfMissing: true,
         });
         try {
-          await runSecretStoreTransition({ baseDir, stateDir, command: "upgrade", lease });
+          await runFixtureTransition({ baseDir, stateDir, command: "upgrade", lease });
         } finally {
           lease.release();
         }
@@ -608,7 +609,7 @@ it.live.runIf(HostProcess.Platform.defaultValue() === "darwin")(
                 createIfMissing: true,
               });
               try {
-                await runSecretStoreTransition({ baseDir, stateDir, command: "upgrade", lease });
+                await runFixtureTransition({ baseDir, stateDir, command: "upgrade", lease });
               } finally {
                 lease.release();
               }

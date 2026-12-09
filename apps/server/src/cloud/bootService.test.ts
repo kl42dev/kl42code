@@ -36,7 +36,7 @@ import { serviceLauncherLockPath, writeServiceState } from "../serviceLauncher.t
 import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
-import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
+import { runFixtureTransition } from "../auth/secretStoreConversion.testkit.ts";
 import { serviceLauncherPaths } from "./wsServiceLauncher.ts";
 import {
   decodeServiceUnit,
@@ -548,6 +548,7 @@ it.live.each(["home", "physical database"] as const)(
       const stateDir = path.join(baseDir, "userdata");
       const databasePath = path.join(stateDir, "statev2.sqlite");
       yield* fs.makeDirectory(stateDir);
+      yield* fs.makeDirectory(path.join(stateDir, "secrets"), { mode: 0o700 });
       yield* Effect.promise(async () => {
         const lease = acquireLayoutLock(stateDir, {
           mode: "exclusive",
@@ -555,7 +556,7 @@ it.live.each(["home", "physical database"] as const)(
           createIfMissing: true,
         });
         try {
-          await runSecretStoreTransition({ baseDir, stateDir, command: "upgrade", lease });
+          await runFixtureTransition({ baseDir, stateDir, command: "upgrade", lease });
         } finally {
           lease.release();
         }
@@ -859,6 +860,7 @@ process.exit(child.status ?? 1);
           Effect.gen(function* () {
             const directory = path.join(root, "userdata");
             yield* fs.makeDirectory(directory, { recursive: true });
+            yield* fs.makeDirectory(path.join(directory, "secrets"), { mode: 0o700 });
             yield* Effect.promise(async () => {
               const lease = acquireLayoutLock(directory, {
                 mode: "exclusive",
@@ -866,7 +868,7 @@ process.exit(child.status ?? 1);
                 createIfMissing: true,
               });
               try {
-                await runSecretStoreTransition({
+                await runFixtureTransition({
                   baseDir: root,
                   stateDir: directory,
                   command: "upgrade",
@@ -2031,6 +2033,7 @@ process.disconnect();
         const selectionPath = path.join(owner, "runtime", "service-state.json");
         const fence = path.join(stateDir, ".service-update-pending");
         yield* fs.makeDirectory(stateDir, { mode: 0o700 });
+        yield* fs.makeDirectory(path.join(stateDir, "secrets"), { mode: 0o700 });
         yield* Effect.promise(async () => {
           const lease = acquireLayoutLock(stateDir, {
             mode: "exclusive",
@@ -2038,7 +2041,7 @@ process.disconnect();
             createIfMissing: true,
           });
           try {
-            await runSecretStoreTransition({ baseDir: owner, stateDir, command: "upgrade", lease });
+            await runFixtureTransition({ baseDir: owner, stateDir, command: "upgrade", lease });
           } finally {
             lease.release();
           }

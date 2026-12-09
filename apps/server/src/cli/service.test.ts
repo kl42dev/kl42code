@@ -15,7 +15,7 @@ import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
-import { runSecretStoreTransition } from "../auth/SecretStoreMigration.ts";
+import { runFixtureTransition } from "../auth/secretStoreConversion.testkit.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
 import * as ServiceProtection from "../cloud/serviceProtection.ts";
@@ -82,6 +82,7 @@ const sealedUpdateFixture = Effect.fn(function* (
   const selection = `${fixture.baseDir}/runtime/service-state.json`;
   const fence = serviceUpdateFencePath(fixture.stateDir);
   yield* fs.writeFileString(database, "live database fixture");
+  yield* fs.makeDirectory(`${fixture.stateDir}/secrets`, { mode: 0o700 });
   yield* Effect.promise(async () => {
     const lease = acquireLayoutLock(fixture.stateDir, {
       mode: "exclusive",
@@ -89,7 +90,7 @@ const sealedUpdateFixture = Effect.fn(function* (
       createIfMissing: true,
     });
     try {
-      await runSecretStoreTransition({ ...fixture, command: "upgrade", lease });
+      await runFixtureTransition({ ...fixture, command: "upgrade", lease });
     } finally {
       lease.release();
     }

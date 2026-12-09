@@ -1,10 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off - Offline maintenance owns the durable protocol and directory descriptors.
 import * as NodeCrypto from "node:crypto";
+import * as NodeOS from "node:os";
+import * as NodeUtil from "node:util";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 
+import { resolveServiceDatabaseDirectories } from "../cloud/serviceUpdateFence.ts";
+import { isSkillTreeNativeError } from "../skills/skillTreeNative.ts";
+import { errnoCodeOf } from "./protectedDirectory.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import { acquireLayoutLock, reserveStoreWriter, SecretStoreLockError } from "./SecretStoreLock.ts";
 import { withStoreWriter } from "./SecretStoreWriter.ts";
@@ -25,7 +30,7 @@ import {
   openSecretStoreBase,
   sameIdentity,
   type OpenSecretStoreHome,
-  type StoreBoundary,
+  type StoreBoundary as DiskBoundary,
   type StoreDirectory,
   type StoreFile,
 } from "./secretStoreFiles.ts";
@@ -43,6 +48,7 @@ import {
   type PrepareSecretStoreJournal,
   type SecretStoreJournal,
 } from "./secretStoreJournal.ts";
+import { qualifyConversionVolume } from "./secretStoreConversionStorage.ts";
 import { localKeyRefusal } from "./secretStoreRecovery.ts";
 import { sweepSealedRecordTemps } from "./secretStoreRecords.ts";
 import {
@@ -67,11 +73,14 @@ import {
   sameTimes,
   scanRecords,
   observeSecretStoreStatus,
+  openObservedHome,
+  conversionOnlyReason,
   homeFailureReason,
   SecretStoreTransitionError,
   type MigrationPaths,
   type MigrationReason,
   type Observed,
+  type RecordProof,
 } from "./secretStoreObserver.ts";
 
 export { diskReason, SecretStoreTransitionError };
@@ -154,35 +163,139 @@ function withHome(paths: MigrationPaths) {
   }
 }
 
-function publishJournal(
+type Slot = readonly [
+  parent: StoreDirectory,
+  name: string,
+  entry?: Entry | undefined,
+  bytes?: Buffer | undefined,
+];
+type StoreBoundary = DiskBoundary & {
+  inspect?: (scope: DisposableStack) => Promise<Observed>;
+  settlePrepare?: (first: Observed) => Promise<boolean>;
+  verifyAbort?: () => Promise<void>;
+  key?: LocalKey | undefined;
+  control?: ReturnType<typeof markerProof>;
+  state?: StoreDirectory;
+  stage?: string;
+  cut?: boolean;
+};
+
+const markerProof = (file?: StoreFile) =>
+  file && { identity: file.identity, bytes: file.readBounded(MAX_LAYOUT_MARKER_BYTES) };
+const sameEntry = (a?: Pick<Entry, "identity">, b?: Pick<Entry, "identity">) =>
+  a && b ? sameIdentity(a.identity, b.identity) : a === b;
+
+export function readMoveResult(left: Slot, right: Slot, mount: string, exchange = false) {
+  using scope = new DisposableStack();
+  const open = ([parent, name]: Slot) => {
+    checkOperand(parent, mount, parent, false);
+    const stat = parent.statAt(name);
+    if (!stat) return undefined;
+    const entry = scope.use(
+      stat.kind === "directory"
+        ? parent.directory(name, "trusted")
+        : parent.file(name, stat, "trusted"),
+    );
+    if (!entry) throw new SecretStoreTransitionError("identity_mismatch");
+    checkOperand(parent, mount, entry, false);
+    return entry;
+  };
+  const matches = (entry: Entry | undefined, expected: Slot) =>
+    sameEntry(entry, expected[2]) &&
+    (!expected[3] ||
+      (entry &&
+        "readBounded" in entry &&
+        entry.readBounded(MAX_LAYOUT_MARKER_BYTES).equals(expected[3])));
+  const a = open(left),
+    b = open(right);
+  if (!left[2] || sameEntry(left[2], right[2])) return "indeterminate";
+  if (matches(a, left) && matches(b, right)) return "before";
+  if (matches(b, left) && (exchange ? matches(a, right) : !a))
+    return exchange ? "swapped" : "moved";
+  return "indeterminate";
+}
+
+function maintenanceFailure(
+  cause: unknown,
+  stage: string,
+  outcome: SecretStoreTransitionError["outcome"],
+  exchange = false,
+) {
+  const operation = isSkillTreeNativeError(cause)
+    ? cause.call
+    : cause instanceof Error && "syscall" in cause
+      ? cause.syscall
+      : undefined;
+  const call =
+    typeof operation === "string" &&
+    /^(?:renameat(?:2|x_np)?|unlinkat|mkdirat|openat|linkat|f?chmod|f?sync|fcntl|faccessat|ioctl|flistxattr|fgetattrlist|futimens|fstatfs(?:\$INODE64)?|write|read|statx|flags-or-acl|acl|inode-flags|project|creation-mode)$/.test(
+      operation,
+    )
+      ? operation
+      : undefined;
+  const errno = errnoCodeOf(cause);
+  const code = errno && Object.hasOwn(NodeOS.constants.errno, errno) ? errno : undefined;
+  return new SecretStoreTransitionError(
+    exchange && outcome === "before" && call === "renameat2" && code === "EINVAL"
+      ? "unsupported_filesystem"
+      : diskReason(cause),
+    [stage, call, code].filter(Boolean).join(" "),
+    outcome,
+  );
+}
+
+type SurvivorCheck = (name?: string) => Promise<void>;
+
+async function publishJournal(
   state: StoreDirectory,
   prior: StoreFile | undefined,
   journal: SecretStoreJournal,
   fault: StoreBoundary,
   boundary: string = recoveryPhase(journal),
+  verify?: SurvivorCheck,
 ) {
   const bytes = serializeStoreJournal(journal);
   if (decodeSecretStoreJournal(bytes) === null || bytes.length > MAX_LAYOUT_MARKER_BYTES) {
     throw new SecretStoreTransitionError("invalid_journal");
   }
+  if (!NodeUtil.isDeepStrictEqual(markerProof(prior), fault.control))
+    throw new SecretStoreTransitionError("identity_mismatch", boundary, "indeterminate");
   using next = state.createFile(SECRET_STORE_LAYOUT_NEXT_FILENAME);
   next.writeTemporaryBytes(bytes, `${boundary}-marker`, fault);
   next.sync(`${boundary}-marker`, fault);
   fault(`${boundary}:before-rename`);
-  next.assertAttached();
-  prior?.assertUnchanged();
-  state.native.rename(
-    state.fd,
+  try {
+    if (verify) await verify();
+    if (fault.verifyAbort) await fault.verifyAbort();
+  } catch (reason) {
+    if (fault.cut || state.signal?.aborted) throw reason;
+    const failedAt = fault.stage ?? boundary;
+    try {
+      next.assertAttached();
+      state.native.unlink(state.fd, next.name, "file");
+      state.sync("marker-temp-parent", fault);
+    } catch {} // Preserve the verification reason if cleanup also fails.
+    fault.stage = failedAt;
+    throw reason;
+  }
+  using scope = new DisposableStack();
+  const staged = readJournal(state, next.name, scope);
+  if (!staged || !sameEntry(next, staged.file) || !bytes.equals(staged.bytes))
+    throw new SecretStoreTransitionError("identity_mismatch", boundary, "indeterminate");
+  await relocate(
+    staged.file,
+    state,
     next.name,
-    state.fd,
+    state,
     SECRET_STORE_LAYOUT_FILENAME,
-    prior === undefined ? "exclusive" : "plain",
+    boundary,
+    fault,
+    { bytes, prior },
   );
-  fault(`${boundary}:after-rename`);
-  state.sync(`${boundary}-marker-parent`, fault);
+  fault.control = { identity: next.identity, bytes };
 }
 
-function relocate(
+async function relocate(
   entry: StoreDirectory | StoreFile,
   from: StoreDirectory,
   source: string,
@@ -190,25 +303,70 @@ function relocate(
   target: string,
   boundary: string,
   fault: StoreBoundary,
+  change?: { bytes: Buffer; prior: StoreFile | undefined } | { peer: Entry; marker: StoreFile },
 ) {
-  fault(`${boundary}:before-rename`);
-  entry.assertAttached();
-  to.assertAttached();
-  from.native.rename(from.fd, source, to.fd, target, "exclusive");
-  fault(`${boundary}:after-rename`);
-  to.sync(`${boundary}-destination`, fault);
-  from.sync(`${boundary}-source`, fault);
+  const swap = change && "peer" in change ? change : undefined;
+  const journal = change && "bytes" in change ? change : undefined;
+  if (!journal) fault(`${boundary}:before-rename`);
+  const mount = from.native.storeMount(from.fd).id;
+  const prior = swap?.peer ?? journal?.prior;
+  const fenceBytes = (operand: Entry) => ("readBounded" in operand ? FENCE_BYTES : undefined);
+  const left: Slot = [from, source, entry, swap ? fenceBytes(entry) : journal?.bytes];
+  const right: Slot = [
+    to,
+    target,
+    prior,
+    swap ? fenceBytes(swap.peer) : journal && fault.control?.bytes,
+  ];
+  const read = () =>
+    swap && !NodeUtil.isDeepStrictEqual(fault.control, markerProof(swap.marker))
+      ? "indeterminate"
+      : readMoveResult(left, right, mount, !!swap);
+  try {
+    if (read() !== "before") throw new SecretStoreTransitionError("identity_mismatch");
+    for (const operand of [entry, to, prior]) if (operand) checkOperand(from, mount, operand);
+    const mode = swap ? "exchange" : prior ? "plain" : "exclusive";
+    from.native.rename(from.fd, source, to.fd, target, mode);
+    fault(`${boundary}:after-rename`);
+    to.sync(journal ? `${boundary}-marker-parent` : `${boundary}-destination`, fault);
+    if (from !== to) from.sync(`${boundary}-source`, fault);
+    if (read() !== (swap ? "swapped" : "moved"))
+      throw new SecretStoreTransitionError("identity_mismatch");
+  } catch (cause) {
+    if (fault.cut || from.signal?.aborted) throw cause;
+    let outcome: ReturnType<typeof readMoveResult> = "indeterminate";
+    try {
+      using scope = new DisposableStack();
+      const fresh = await fault.inspect!(scope);
+      if (
+        [from, to].every((dir) => sameEntry(dir, fault.state) || sameEntry(dir, fresh.operation)) &&
+        (journal || NodeUtil.isDeepStrictEqual(fault.control, markerProof(fresh.marker)))
+      ) {
+        outcome = read();
+        if (journal && outcome === "moved")
+          fault.control = { identity: entry.identity, bytes: journal.bytes };
+      }
+    } catch {} // An unreadable attachment cannot prove either outcome.
+    throw maintenanceFailure(cause, fault.stage ?? boundary, outcome, !!swap);
+  }
 }
 
-function unlink(file: StoreFile, boundary: string, fault: StoreBoundary) {
+async function unlink(
+  file: StoreFile,
+  boundary: string,
+  fault: StoreBoundary,
+  verify?: SurvivorCheck,
+) {
   fault(`${boundary}:before-unlink`);
+  if (verify) await verify(file.name);
+  if (fault.verifyAbort) await fault.verifyAbort();
   file.assertUnchanged();
   file.parent.native.unlink(file.parent.fd, file.name, "file");
   fault(`${boundary}:after-unlink`);
   file.parent.sync(`${boundary}-parent`, fault);
 }
 
-function removeEmpty(
+async function removeEmpty(
   directory: StoreDirectory,
   name: string,
   parent: StoreDirectory,
@@ -216,6 +374,7 @@ function removeEmpty(
   fault: StoreBoundary,
 ) {
   fault(`${boundary}:before-rmdir`);
+  if (fault.verifyAbort) await fault.verifyAbort();
   directory.assertAttached();
   parent.native.unlink(parent.fd, name, "directory");
   fault(`${boundary}:after-rmdir`);
@@ -229,9 +388,16 @@ async function retireDirectory(
   operation: StoreDirectory,
   journal: PrepareSecretStoreJournal | Extract<SecretStoreJournal, { cleanupOperationId: string }>,
   fault: StoreBoundary,
+  verify: SurvivorCheck,
   sealedKey?: LocalKey,
 ) {
-  const records = await scanRecords(directory);
+  const preparing = !("cleanupOperationId" in journal);
+  const records = preparing
+    ? await scanDurableRecords(directory, undefined, (file) =>
+        file.sync("abort-candidate-record", fault),
+      )
+    : await scanRecords(directory);
+  if (preparing) directory.sync("abort-candidate-directory", fault);
   const digests = retirementDigests(records);
   if ("cleanupOperationId" in journal && journal.retirement === undefined) {
     const committed = sealedKey === undefined ? records : await scanRecords(directory, sealedKey);
@@ -264,7 +430,7 @@ async function retireDirectory(
     }
     const proof = formRetirement(directory, digests, index);
     const next = { ...journal, retirement: proof };
-    publishJournal(state, marker!.file, next, fault, "retirement");
+    await publishJournal(state, marker!.file, next, fault, "retirement", verify);
     expected = next;
     using file = recordFile(directory, record.basename, false);
     const current = await fingerprintClearRecord(record.basename, file.source());
@@ -276,7 +442,7 @@ async function retireDirectory(
     ) {
       throw new SecretStoreTransitionError("identity_mismatch");
     }
-    unlink(file, "retirement-record", fault);
+    await unlink(file, "retirement-record", fault, verify);
     index += 1;
   }
   if (records.length === 0 && retirement === undefined) {
@@ -285,7 +451,7 @@ async function retireDirectory(
     if (JSON.stringify(marker?.journal) !== JSON.stringify(expected)) {
       throw new SecretStoreTransitionError("identity_mismatch");
     }
-    publishJournal(
+    await publishJournal(
       state,
       marker!.file,
       {
@@ -294,16 +460,124 @@ async function retireDirectory(
       },
       fault,
       "retirement",
+      verify,
     );
   }
   directory.sync("retirement-directory", fault);
-  removeEmpty(directory, name, operation, "retirement-park", fault);
+  return removeEmpty(directory, name, operation, "retirement-park", fault);
 }
 
 type Transition = "upgrade" | "downgrade";
 
+type Entry = StoreDirectory | StoreFile;
+type StorageProof = { mount: string; endpoints: ReadonlyArray<Entry["identity"] | undefined> };
+
+function checkOperand(parent: StoreDirectory, mount: string, entry: Entry, rights = true) {
+  const { native } = parent;
+  if ("parent" in entry) entry.assertUnchanged();
+  else entry.assertAttached();
+  for (;;) {
+    if (rights) native.checkStoreOperand(entry.fd, entry.stat.isDirectory());
+    const slot = "location" in entry ? entry.location : entry;
+    if ("parent" in slot) slot.parent.requireExactName(slot.name);
+    const fresh = !("parent" in slot)
+      ? native.openRoot(slot.absolutePath)
+      : entry.stat.isDirectory()
+        ? native.openDirectory(slot.parent.fd, slot.name)
+        : native.openFile(slot.parent.fd, slot.name);
+    try {
+      if (native.storeMount(fresh).id !== mount || native.storeMount(entry.fd).id !== mount)
+        throw new SecretStoreTransitionError("unsupported_filesystem");
+      const stat = native.stat(fresh);
+      if (stat.dev !== entry.stat.dev || stat.ino !== entry.stat.ino)
+        throw new SecretStoreTransitionError("identity_mismatch");
+    } finally {
+      native.close(fresh);
+    }
+    if (!("parent" in slot)) return;
+    entry = slot.parent;
+  }
+}
+
+export function checkCoordinationBirth(stateDir: string) {
+  const { directories } = resolveServiceDatabaseDirectories(stateDir);
+  if (directories.length > 1) throw new SecretStoreTransitionError("unsafe_home");
+}
+
+export function holdConversionStorage(
+  paths: MigrationPaths,
+  direction: Transition,
+  prior?: StorageProof,
+) {
+  if (probeUntouchedSecretStore(paths.stateDir, paths.baseDir) === "restore_journal")
+    throw new SecretStoreTransitionError("restore_journal");
+  using scope = new DisposableStack();
+  const home = scope.use(openObservedHome(paths));
+  if (!home) throw new SecretStoreTransitionError("unsafe_home");
+  const { base, state } = home;
+  const { native, fd } = base;
+  const mount = qualifyConversionVolume(native, fd, paths.baseDir, undefined, "initiation");
+  const { action, legacy, sealed, fence, marker, next, key } = observe(home, scope, "layout");
+  if (typeof action !== "string") throw new SecretStoreTransitionError(action.refuse);
+  if (action !== "legacy" && action !== "v2")
+    throw new SecretStoreTransitionError("layout_recovery");
+  const refusal = localKeyRefusal(key?.entry, action === "v2");
+  if (refusal) throw new SecretStoreTransitionError(refusal);
+  if (direction === "upgrade" && action === "legacy" && !legacy)
+    throw new SecretStoreTransitionError("legacy_store_uninitialized");
+  if (!state) throw new SecretStoreTransitionError("already_legacy");
+  const entries = [base, state, legacy, sealed, fence, marker, next];
+  entries.push(key?.directory, key?.file, key?.next);
+  const proof = { mount, endpoints: entries.map((entry) => entry?.identity) };
+  if (prior && !NodeUtil.isDeepStrictEqual(proof, prior))
+    throw new SecretStoreTransitionError("identity_mismatch");
+  const qualify = (entry: Entry) => checkOperand(base, mount, entry);
+  for (const entry of entries) if (entry) qualify(entry);
+  native.checkStoreBirth(state.fd, true);
+  native.checkStoreBirth(key?.directory?.fd ?? fd, !key?.directory);
+  const lifetime = scope.move();
+  return { proof, home: { ...home, state }, qualify, [Symbol.dispose]: () => lifetime.dispose() };
+}
+
+async function scanDurableRecords(
+  directory: StoreDirectory,
+  key: LocalKey | undefined,
+  sync: (file: StoreFile) => void,
+) {
+  const records = [];
+  for (const name of directory.names().toSorted()) {
+    // Pin the inode across the observer's fingerprint and the durability barrier.
+    using file = recordFile(directory, name, key !== undefined);
+    const [record] = await scanRecords(directory, key, [name]);
+    if (!record || !sameIdentity(record.identity, file.identity))
+      throw new SecretStoreTransitionError("identity_mismatch");
+    sync(file);
+    file.assertUnchanged();
+    records.push(record);
+  }
+  directory.assertAttached();
+  return records;
+}
+
+function survivorCheck(
+  directory: StoreDirectory,
+  key: LocalKey | undefined,
+  records: readonly RecordProof[],
+): SurvivorCheck {
+  const digest = retirementDigests(records)[0];
+  const members = new Map(
+    records.map((record) => [record.basename, retirementDigests([record])[0]]),
+  );
+  return async (name) => {
+    const current = await scanRecords(directory, key, name === undefined ? undefined : [name]);
+    if (retirementDigests(current)[0] !== (name === undefined ? digest : members.get(name)))
+      throw new SecretStoreTransitionError("manifest_mismatch");
+    key?.assertUnchanged();
+  };
+}
+
 async function beginTransition(
-  home: OpenSecretStoreHome,
+  { home, qualify, proof }: ReturnType<typeof holdConversionStorage>,
   observed: Observed,
   direction: Transition,
   previousBuild: string | undefined,
@@ -316,11 +590,15 @@ async function beginTransition(
     const reason = localKeyRefusal(observed.key?.entry, false);
     if (reason !== undefined) throw new SecretStoreTransitionError(reason);
   }
+  const source = upgrading ? observed.legacy : observed.sealed;
+  if (!source) throw new SecretStoreTransitionError("legacy_store_uninitialized");
   const key = observed.key?.key ?? scope.use(createLocalKey(home, fault));
-  const source = upgrading
-    ? (observed.legacy ?? scope.use(state.directory(LEGACY_SECRETS_DIRNAME, "trusted", true))!)
-    : observed.sealed!;
-  const sourceRecords = await scanRecords(source, upgrading ? undefined : key);
+  fault.key = key;
+  key.syncForPrepare(fault);
+  home.base.sync("prepare-key-directory", fault);
+  const sourceRecords = await scanDurableRecords(source, upgrading ? undefined : key, (file) =>
+    file.sync("prepare-original-record", fault),
+  );
   source.sync(`${direction}-original`, fault);
   state.sync(`${direction}-original-parent`, fault);
   const operationId = NodeCrypto.randomUUID();
@@ -331,7 +609,47 @@ async function beginTransition(
     keyId: key.id,
     ...(previousBuild === undefined ? {} : { previousBuild }),
   };
-  publishJournal(state, observed.marker, prepare, fault);
+  fault.settlePrepare = async (first) => {
+    const owned = (fresh: Observed) =>
+      fresh.phase === prepare.phase &&
+      operationIdOf(fresh.journal) === operationId &&
+      (fresh.action === "discard-marker-temp" || fresh.action === `abort-${direction}`);
+    if (!owned(first)) return false;
+    const stable = upgrading ? "legacy" : "v2";
+    const verify = async (fresh: Observed, settled = false) => {
+      if (!owned(fresh) && !(settled && fresh.phase === stable && fresh.action === stable))
+        throw new SecretStoreTransitionError("identity_mismatch");
+      const current = upgrading ? fresh.legacy : fresh.sealed;
+      if (!current || !sameEntry(current, source) || !sameEntry(observed.fence, fresh.fence))
+        throw new SecretStoreTransitionError("identity_mismatch");
+      const attached = (entry: Entry) => checkOperand(home.base, proof.mount, entry, false);
+      const records = await scanRecords(
+        current,
+        upgrading ? undefined : fresh.key?.key,
+        undefined,
+        attached,
+      );
+      if (!NodeUtil.isDeepStrictEqual(records, sourceRecords))
+        throw new SecretStoreTransitionError("manifest_mismatch");
+      for (const entry of [current, fresh.fence, fresh.key?.file]) if (entry) attached(entry);
+      if (!NodeUtil.isDeepStrictEqual(fault.control, markerProof(fresh.marker)))
+        throw new SecretStoreTransitionError("identity_mismatch");
+    };
+    fault.verifyAbort = async () => {
+      using check = new DisposableStack();
+      await verify(await fault.inspect!(check));
+    };
+    let acted = false;
+    for (;;) {
+      using row = new DisposableStack();
+      const fresh = acted ? await fault.inspect!(row) : first;
+      await verify(fresh, acted);
+      if (fresh.action === stable) return true;
+      await execute(home, fresh, fault);
+      acted = true;
+    }
+  };
+  await publishJournal(state, observed.marker, prepare, fault);
 
   const root = scope.use(state.directory(SECRET_STORE_PLAN_TRANSITION_DIR, "private", true))!;
   state.sync("transition-root-parent", fault);
@@ -339,10 +657,10 @@ async function beginTransition(
   root.sync("operation-directory", fault);
   const noteOperation = { ...prepare, operationDir: operation.identity };
   const prepared = () => readJournal(state, SECRET_STORE_LAYOUT_FILENAME, scope)!.file;
-  publishJournal(state, prepared(), noteOperation, fault, "prepare-operation");
+  await publishJournal(state, prepared(), noteOperation, fault, "prepare-operation");
   const candidate = scope.use(operation.directory(upgrading ? V2_NEXT : V1_NEXT, "private", true))!;
   operation.sync("candidate-parent", fault);
-  publishJournal(
+  await publishJournal(
     state,
     prepared(),
     { ...noteOperation, candidateDir: candidate.identity },
@@ -368,18 +686,13 @@ async function beginTransition(
   }
   candidate.sync(`${direction}-stage-directory`, fault);
   operation.sync(`${direction}-stage-parent`, fault);
-  const manifest = manifestDigest(sourceRecords);
-  const verified = await scanRecords(candidate, upgrading ? key : undefined);
-  const original = await scanRecords(source, upgrading ? undefined : key);
-  if (
-    manifest !== manifestDigest(verified) ||
-    manifest !== manifestDigest(original) ||
-    !sameTimes(sourceRecords, verified) ||
-    !sameTimes(sourceRecords, original)
-  ) {
-    throw new SecretStoreTransitionError("manifest_mismatch");
+  using written = upgrading ? operation.createFile(FENCE_STAGE) : undefined;
+  if (written) {
+    written.writeTemporaryBytes(FENCE_BYTES, "upgrade-fence", fault);
+    written.sync("upgrade-fence", fault);
+    operation.sync("upgrade-fence-parent", fault);
   }
-  key.assertUnchanged();
+  const manifest = manifestDigest(sourceRecords);
   const commit = formCommit(
     noteOperation,
     source.identity,
@@ -389,12 +702,28 @@ async function beginTransition(
     manifest,
     observed.fence?.identity,
   );
-  publishJournal(state, prepared(), commit, fault);
+  await publishJournal(state, prepared(), commit, fault, commit.phase, async () => {
+    const verified = await scanRecords(candidate, upgrading ? key : undefined);
+    const original = await scanRecords(source, upgrading ? undefined : key, undefined, qualify);
+    if (
+      manifest !== manifestDigest(verified) ||
+      !sameTimes(sourceRecords, verified) ||
+      !NodeUtil.isDeepStrictEqual(sourceRecords, original)
+    )
+      throw new SecretStoreTransitionError("manifest_mismatch");
+    using staged = written
+      ? operation.file(FENCE_STAGE, operation.native.stat(written.fd))
+      : undefined;
+    const fence = staged ?? observed.fence!;
+    if (!fence.readBounded(FENCE_BYTES.length).equals(FENCE_BYTES))
+      throw new SecretStoreTransitionError("identity_mismatch");
+    for (const entry of [source, candidate, key.file, fence]) qualify(entry);
+  });
 }
 
-function finishOperation(state: StoreDirectory, observed: Observed, fault: StoreBoundary) {
+async function finishOperation(state: StoreDirectory, observed: Observed, fault: StoreBoundary) {
   if (observed.operation !== undefined) {
-    removeEmpty(
+    await removeEmpty(
       observed.operation,
       operationIdOf(observed.journal)!,
       observed.root!,
@@ -403,7 +732,7 @@ function finishOperation(state: StoreDirectory, observed: Observed, fault: Store
     );
   }
   if (observed.root !== undefined) {
-    removeEmpty(
+    await removeEmpty(
       observed.root,
       SECRET_STORE_PLAN_TRANSITION_DIR,
       state,
@@ -432,6 +761,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
     observed.v2Next,
     observed.v1Previous,
     observed.v2Previous,
+    observed.clearStage,
     operation,
     observed.root,
     state,
@@ -445,12 +775,20 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
     case "abort-upgrade":
     case "abort-downgrade": {
       const upgrade = action === "abort-upgrade";
+      const survivor = upgrade ? observed.legacy! : observed.sealed!;
+      const verified = await scanDurableRecords(survivor, upgrade ? undefined : key, (file) =>
+        file.sync("retirement-survivor", fault),
+      );
+      survivor.sync("abort-survivor-directory", fault);
+      key?.assertUnchanged();
+      if (upgrade && observed.fenceStage)
+        return unlink(observed.fenceStage, "prepare-fence", fault);
       const directory = upgrade ? observed.v2Next : observed.v1Next;
       if (directory !== undefined) {
         const prepare = journal as PrepareSecretStoreJournal;
         if (prepare.candidateDir === undefined) {
           if (directory.names().length !== 0) throw new SecretStoreTransitionError("proof_missing");
-          publishJournal(
+          await publishJournal(
             state,
             marker,
             { ...prepare, candidateDir: directory.identity },
@@ -466,11 +804,12 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
           operation!,
           journal as PrepareSecretStoreJournal,
           fault,
+          survivorCheck(survivor, upgrade ? undefined : key, verified),
         );
         return;
       }
-      finishOperation(state, observed, fault);
-      publishJournal(
+      await finishOperation(state, observed, fault);
+      await publishJournal(
         state,
         marker,
         upgrade ? { version: 1, phase: "legacy" } : { version: 1, phase: "v2", keyId: key!.id },
@@ -488,32 +827,27 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
         action,
         fault,
       );
-    case "park-v1":
+    case "exchange-upgrade":
+    case "exchange-downgrade": {
+      const up = action === "exchange-upgrade";
       return relocate(
-        observed.legacy!,
-        state,
-        LEGACY_SECRETS_DIRNAME,
-        operation!,
-        V1_PREVIOUS,
-        action,
-        fault,
-      );
-    case "stage-fence": {
-      using fence = operation!.createFile(FENCE_STAGE);
-      fence.writeTemporaryBytes(FENCE_BYTES, "upgrade-fence", fault);
-      fence.sync("upgrade-fence", fault);
-      operation!.sync("upgrade-fence-parent", fault);
-      return;
-    }
-    case "complete-fence":
-      return unlink(observed.fenceStage!, "partial-fence", fault);
-    case "publish-fence":
-      return relocate(
-        observed.fenceStage!,
+        up ? observed.fenceStage! : observed.clearStage!,
         operation!,
         FENCE_STAGE,
         state,
         LEGACY_SECRETS_DIRNAME,
+        action,
+        fault,
+        { peer: up ? observed.legacy! : observed.fence!, marker: marker! },
+      );
+    }
+    case "park-source":
+      return relocate(
+        observed.clearStage!,
+        operation!,
+        FENCE_STAGE,
+        operation!,
+        V1_PREVIOUS,
         action,
         fault,
       );
@@ -521,7 +855,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
     case "commit-legacy": {
       const commit = journal as CommitSecretStoreJournal;
       const isV2 = action === "commit-v2";
-      publishJournal(
+      await publishJournal(
         state,
         marker,
         formCleanup(commit, isV2, (isV2 ? observed.fence : observed.fenceStage)!.identity),
@@ -529,23 +863,13 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
       );
       return;
     }
-    case "park-fence":
-      return relocate(
-        observed.fence!,
-        state,
-        LEGACY_SECRETS_DIRNAME,
-        operation!,
-        FENCE_STAGE,
-        action,
-        fault,
-      );
-    case "publish-v1":
+    case "stage-clear":
       return relocate(
         observed.v1Next!,
         operation!,
         V1_NEXT,
-        state,
-        LEGACY_SECRETS_DIRNAME,
+        operation!,
+        FENCE_STAGE,
         action,
         fault,
       );
@@ -562,6 +886,16 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
     case "retire-v1":
     case "retire-v2": {
       const isV1 = action === "retire-v1";
+      const survivor = isV1 ? observed.sealed! : observed.legacy!;
+      const verified = await scanDurableRecords(survivor, isV1 ? key : undefined, (file) =>
+        file.sync("retirement-survivor", fault),
+      );
+      if (
+        !journal ||
+        !("cleanupManifestDigest" in journal) ||
+        manifestDigest(verified) !== journal.cleanupManifestDigest
+      )
+        throw new SecretStoreTransitionError("manifest_mismatch");
       return retireDirectory(
         state,
         (isV1 ? observed.v1Previous : observed.v2Previous)!,
@@ -569,6 +903,7 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
         operation!,
         journal as Extract<SecretStoreJournal, { cleanupOperationId: string }>,
         fault,
+        survivorCheck(survivor, isV1 ? key : undefined, verified),
         isV1 ? undefined : key,
       );
     }
@@ -576,8 +911,8 @@ async function execute(home: OpenSecretStoreHome, observed: Observed, fault: Sto
       return unlink(observed.fenceStage!, "retirement-fence", fault);
     case "finish-v2-cleanup":
     case "finish-legacy-cleanup":
-      finishOperation(state, observed, fault);
-      publishJournal(
+      await finishOperation(state, observed, fault);
+      await publishJournal(
         state,
         marker,
         action === "finish-v2-cleanup"
@@ -597,19 +932,49 @@ export async function runSecretStoreTransition(
     readonly command: Transition | "recover" | "startup-cleanup";
     readonly lease: { readonly mode: "exclusive" | "shared"; assertHeld(stateDir: string): void };
     readonly previousBuild?: string;
-    readonly fault?: StoreBoundary;
+    readonly storage?: StorageProof;
+    readonly fault?: DiskBoundary;
   },
 ) {
   if (input.lease.mode !== "exclusive") throw new SecretStoreTransitionError("layout_recovery");
   input.lease.assertHeld(input.stateDir);
-  using home = withHome(input);
   const fault: StoreBoundary = (boundary) => {
+    fault.stage = boundary;
+    fault.cut = true;
     input.signal?.throwIfAborted();
     input.fault?.(boundary);
+    input.signal?.throwIfAborted();
+    fault.cut = false;
   };
   const direction =
     input.command === "upgrade" || input.command === "downgrade" ? input.command : undefined;
+  using lifetime = new DisposableStack();
+  const storage = direction && lifetime.use(holdConversionStorage(input, direction, input.storage));
+  const home = storage?.home ?? lifetime.use(withHome(input));
+  fault.state = home.state;
+  fault.inspect = async (scope) => {
+    input.signal?.throwIfAborted();
+    input.lease.assertHeld(input.stateDir);
+    const reopened = scope.use(withHome(input));
+    if (!sameEntry(home.base, reopened.base) || !sameEntry(home.state, reopened.state))
+      throw new SecretStoreTransitionError("identity_mismatch");
+    reopened.base.maintenance = reopened.state.maintenance = fault;
+    const fresh = await observe(reopened, scope);
+    if (
+      typeof fresh.action !== "string" ||
+      !sameEntry(fault.key, fresh.key?.key) ||
+      fault.key?.id !== fresh.key?.key?.id ||
+      fault.key?.file.stat.ctimeNs !== fresh.key?.file?.stat.ctimeNs
+    )
+      throw new SecretStoreTransitionError("identity_mismatch");
+    const mount = home.base.native.storeMount(home.base.fd).id;
+    for (const item of [reopened.state, fresh.key?.file, fresh.marker, fresh.next])
+      if (item) checkOperand(reopened.base, mount, item, false);
+    return fresh;
+  };
+  home.base.maintenance = home.state.maintenance = fault;
   let entered = false;
+  let swept = false;
   for (;;) {
     using scope = new DisposableStack();
     input.lease.assertHeld(input.stateDir);
@@ -619,6 +984,8 @@ export async function runSecretStoreTransition(
     } catch (cause) {
       throw new SecretStoreTransitionError(diskReason(cause));
     }
+    fault.control = markerProof(observed.marker);
+    fault.key = observed.key?.key;
     const { phase, action, keyId, recordTemp } = observed;
     if (typeof action !== "string") throw new SecretStoreTransitionError(action.refuse);
     if (
@@ -627,6 +994,34 @@ export async function runSecretStoreTransition(
     ) {
       throw new SecretStoreTransitionError("layout_recovery");
     }
+    fault.stage = action;
+    const failed = async (cause: unknown): Promise<never> => {
+      if (fault.cut || input.signal?.aborted) throw cause;
+      const describe = (cause: unknown) =>
+        cause instanceof SecretStoreTransitionError && cause.outcome
+          ? cause
+          : maintenanceFailure(cause, fault.stage ?? action, "interrupted");
+      const error = describe(cause);
+      let outcome = error.outcome;
+      let detail = `${phase} ${action} ${error.detail}.`;
+      try {
+        const fresh = await fault.inspect!(scope);
+        if (
+          outcome !== "indeterminate" &&
+          (error.reason === "unreadable_image" || error.reason === "unsupported_filesystem") &&
+          (await fault.settlePrepare?.(fresh))
+        )
+          outcome = "aborted";
+        if (fresh.key?.key) detail += " Key retained.";
+      } catch (secondary) {
+        if (fault.verifyAbort) {
+          outcome = "interrupted";
+          detail += ` Abort stopped at ${fault.cut || input.signal?.aborted ? fault.stage : describe(secondary).detail}.`;
+        }
+      }
+      if (swept) detail += " Owned scratch sweep completed.";
+      throw new SecretStoreTransitionError(error.reason, detail, outcome);
+    };
     if (action === "legacy" || action === "v2") {
       if (
         direction !== undefined &&
@@ -638,15 +1033,23 @@ export async function runSecretStoreTransition(
         );
       }
       if (action === "v2" && recordTemp === "owned") {
-        sweepSealedRecordTemps(observed.sealed!, keyId!);
+        try {
+          sweepSealedRecordTemps(observed.sealed!, keyId!);
+          swept = true;
+        } catch (cause) {
+          return await failed(cause);
+        }
       }
       if (direction === undefined || entered) return { phase, action, keyId };
-      await beginTransition(home, observed, direction, input.previousBuild, fault);
+      await beginTransition(storage!, observed, direction, input.previousBuild, fault).catch(
+        failed,
+      );
+      delete fault.settlePrepare;
       entered = true;
     } else {
       if (direction !== undefined && !entered)
         throw new SecretStoreTransitionError("layout_recovery");
-      await execute(home, observed, fault);
+      await execute(home, observed, fault).catch(failed);
     }
   }
 }
@@ -660,7 +1063,12 @@ const withMaintenanceTask = Effect.fn("SecretStoreMigration.withMaintenanceTask"
       const result = run(abort.signal).then(
         (value) => ({ value }) as const,
         (cause: unknown) =>
-          ({ failure: new SecretStoreTransitionError(diskReason(cause)) }) as const,
+          ({
+            failure:
+              cause instanceof SecretStoreTransitionError
+                ? cause
+                : new SecretStoreTransitionError(diskReason(cause)),
+          }) as const,
       );
       return { abort, result };
     }),
@@ -693,6 +1101,14 @@ export const finishOwnedSecretStoreCleanup = Effect.fn("SecretStoreMigration.fin
     const { status } = classifySecretStoreLayout(paths.stateDir, paths.baseDir);
     if (status !== "legacy_cleanup" && status !== "v2_cleanup") return;
     const platform = yield* HostProcess.Platform;
+    yield* Effect.try({
+      try: () => checkCoordinationBirth(paths.stateDir),
+      catch: (cause) =>
+        new SecretStoreAdmission.SecretStoreAdmissionError({
+          ...paths,
+          reason: startupReason(diskReason(cause)),
+        }),
+    });
     const lease = yield* SecretStoreAdmission.acquireLayoutAdmission({
       ...paths,
       mode: "exclusive",
@@ -761,5 +1177,5 @@ export const verifyAdmittedSecretStoreAtStartup = Effect.fn(
 });
 
 function startupReason(reason: MigrationReason): SecretStoreAdmission.SecretStoreAdmissionReason {
-  return reason === "already_sealed" || reason === "already_legacy" ? "layout_recovery" : reason;
+  return conversionOnlyReason(reason) ? "layout_recovery" : reason;
 }

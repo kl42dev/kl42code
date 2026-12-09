@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fault fixtures inspect disposable filesystem images directly.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -11,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
+import { cleanLegacySecretsDirectory } from "../secrets/SecretRequests.ts";
 import { fixtureCli } from "../cli/secretsStore.testkit.ts";
 import {
   readRuntimeCapabilities,
@@ -24,7 +26,12 @@ import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { acquireLayoutLocks, reserveStoreWriter } from "./SecretStoreLock.ts";
 import { classifySecretStoreLayout } from "./secretStoreLayout.ts";
-import { SecretStoreDiskError, StoreDirectory, StoreFile } from "./secretStoreFiles.ts";
+import {
+  openSecretStoreHome,
+  SecretStoreDiskError,
+  StoreDirectory,
+  StoreFile,
+} from "./secretStoreFiles.ts";
 import {
   fourthReviewImages,
   fourthReviewPaths,
@@ -32,10 +39,11 @@ import {
 } from "./secretStoreReviewImages.testkit.ts";
 import {
   finishOwnedSecretStoreCleanup,
-  runSecretStoreTransition,
   statusSecretStore,
   verifyAdmittedSecretStoreAtStartup,
 } from "./SecretStoreMigration.ts";
+import * as Migration from "./SecretStoreMigration.ts";
+import { admitFixtureConversion, runFixtureTransition } from "./secretStoreConversion.testkit.ts";
 import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
@@ -678,6 +686,7 @@ it.effect("read-only admission falls back on a sealed home without a lock", () =
     const fixture = yield* acquireIsolatedHomeFixture("t3-no-sealed-lock-", {
       createStateDir: true,
     });
+    NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), 0o700);
     expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
     const lock = NodePath.join(fixture.stateDir, "secret-store.lock");
     NodeFS.unlinkSync(lock);
@@ -736,7 +745,7 @@ it.effect.each([
     };
     const operation = NodePath.join(fixture.stateDir, ".secret-store-transition", operationId);
     if (kind === "missing operation") {
-      NodeFS.rmdirSync(operation);
+      NodeFS.renameSync(operation, NodePath.join(fixture.fixtureRoot, "detached-operation"));
     } else {
       if (kind === "altered retirement remainder") {
         NodeFS.unlinkSync(`${marker}.next`);
@@ -787,8 +796,9 @@ function seed(fixture: IsolatedHomeFixture) {
 function run(
   fixture: IsolatedHomeFixture,
   command: "upgrade" | "downgrade" | "recover",
-  cut?: string | number,
+  cut?: string | number | ((boundary: string) => void),
   trace?: string[],
+  signal?: AbortSignal,
 ) {
   return Effect.promise(async () => {
     const lease = acquireLayoutLocks(fixture.stateDir, [], {
@@ -798,12 +808,14 @@ function run(
     });
     try {
       let boundaryIndex = 0;
-      return await runSecretStoreTransition({
+      return await runFixtureTransition({
         ...fixture,
         command,
         lease,
+        ...(signal && { signal }),
         fault: (boundary) => {
           trace?.push(boundary);
+          if (typeof cut === "function") cut(boundary);
           const index = boundaryIndex++;
           if (boundary === cut || index === cut) throw interruption;
         },
@@ -815,6 +827,1135 @@ function run(
     }
   });
 }
+
+it.effect.each([
+  ["upgrade", "upgrade_prepare", "before", "before"],
+  ["upgrade", "prepare-operation", "edit prior", "indeterminate"],
+  ["upgrade", "upgrade_prepare", "edit key", "indeterminate"],
+  ["upgrade", "prepare-candidate", "before", "before"],
+  ["upgrade", "upgrade_commit", "after", "moved"],
+  ["downgrade", "downgrade_commit", "edit prior", "indeterminate"],
+  ["upgrade", "retirement", "edit cursor", "indeterminate"],
+  ["upgrade", "publish-v2", "before", "before"],
+  ["upgrade", "exchange-upgrade", "after", "swapped"],
+  ["upgrade", "exchange-upgrade", "unsupported flag", "before"],
+  ["downgrade", "exchange-downgrade", "unsupported", "before"],
+  ["downgrade", "exchange-downgrade", "after", "swapped"],
+  ["upgrade", "publish-v2", "change mount", "indeterminate"],
+  ["upgrade", "exchange-upgrade", "edit prior", "indeterminate"],
+  ["upgrade", "publish-v2", "flush", "moved"],
+  ["upgrade", "exchange-upgrade", "source flush", "swapped"],
+  ["upgrade", "exchange-upgrade", "ambiguous flush", "indeterminate"],
+  ["upgrade", "upgrade_commit", "marker flush", "moved"],
+] as const)("reads back %s %s after %s as %s", ([direction, operation, kind, outcome]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-move-result-", { createStateDir: true });
+    seed(fixture);
+    if (direction === "downgrade")
+      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    let stage = "",
+      injected = false,
+      bound: bigint | undefined;
+    const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+    const unsupported = kind.startsWith("unsupported");
+    const syscall = unsupported ? "renameat2" : kind.includes("flush") ? "fsync" : "renameat";
+    const code =
+      kind === "unsupported" ? "EOPNOTSUPP" : kind === "before" || unsupported ? "EINVAL" : "EIO";
+    const pair = () => {
+      const bytes = NodeFS.readFileSync(marker);
+      const journal = JSON.parse(bytes.toString());
+      const stage = NodePath.join(
+        fixture.stateDir,
+        ".secret-store-transition",
+        journal.operationId,
+        "v2.fence",
+      );
+      return {
+        bytes,
+        inodes: [marker, stage, NodePath.join(fixture.stateDir, "secrets")].map(
+          (p) => NodeFS.lstatSync(p, { bigint: true }).ino,
+        ),
+      };
+    };
+    let beforeExchange: ReturnType<typeof pair> | undefined;
+    let attempts = 0;
+    const fail = () => {
+      injected = true;
+      throw new SkillTreeNative.SkillTreeNativeError({
+        call: syscall,
+        code,
+        reason: kind === "unsupported" ? "unsupported" : "io",
+      });
+    };
+    const open = SkillTreeNative.openSkillTreeNative;
+    using _native = vi
+      .spyOn(SkillTreeNative, "openSkillTreeNative")
+      .mockImplementation((...args) => {
+        const library = open(...args);
+        const n = library.native;
+        const { rename, strongSync, storeMount } = n;
+        n.rename = (...args) => {
+          if (unsupported && (args[1] === "secrets" || args[3] === "secrets")) {
+            attempts++;
+            expect(args[4]).toBe("exchange");
+            beforeExchange = pair();
+          }
+          if (injected || stage !== operation + ":before-rename" || kind.includes("flush"))
+            return rename(...args);
+          if (kind === "edit cursor" && !JSON.parse(NodeFS.readFileSync(marker, "utf8")).retirement)
+            return rename(...args);
+          if (kind === "edit prior" || kind === "edit cursor") NodeFS.appendFileSync(marker, " \n");
+          if (kind === "edit key") {
+            const path = NodePath.join(
+              fixture.baseDir,
+              "private-keys",
+              "server-secret-store-key.v1",
+            );
+            const bytes = NodeFS.readFileSync(path);
+            try {
+              bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
+              NodeFS.writeFileSync(path, bytes);
+            } finally {
+              bytes.fill(0);
+            }
+          }
+          if (kind === "change mount") bound = n.statAt(args[0], args[1])!.ino;
+          if (kind === "after") rename(...args);
+          fail();
+        };
+        n.storeMount = (fd) => {
+          const facts = storeMount(fd);
+          return injected && n.stat(fd).ino === bound
+            ? { ...facts, id: facts.id + "-changed" }
+            : facts;
+        };
+        n.strongSync = (fd) => {
+          const suffix =
+            kind === "marker flush"
+              ? "-marker-parent"
+              : kind === "source flush"
+                ? "-source"
+                : "-destination";
+          if (
+            !injected &&
+            kind.includes("flush") &&
+            stage === operation + suffix + ":before-sync"
+          ) {
+            if (kind === "ambiguous flush") NodeFS.appendFileSync(marker, " \n");
+            else strongSync(fd);
+            fail();
+          }
+          strongSync(fd);
+        };
+        return library;
+      });
+    const result = yield* run(fixture, direction, (step) => {
+      stage = step;
+    });
+    expect(injected).toBe(true);
+    if (unsupported) {
+      expect(attempts).toBe(1);
+      expect(pair()).toEqual(beforeExchange);
+    }
+    if (kind.startsWith("edit") || kind === "ambiguous flush")
+      expect(typeof (yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+        "string",
+      );
+    expect(result).toMatchObject({
+      reason: unsupported ? "unsupported_filesystem" : "disk_io",
+      outcome,
+      detail: expect.stringContaining(syscall + " " + code),
+    });
+  }),
+);
+
+it.effect("proves abstract exchange results against two held entries", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-proof-", {
+      createStateDir: true,
+    });
+    using home = openSecretStoreHome(fixture.baseDir, fixture.stateDir);
+    const dir = home.state;
+    using left = dir.directory("left", "private", true)!;
+    using right = dir.createFile("right");
+    const mount = dir.native.storeMount(dir.fd).id;
+    const read = () =>
+      Migration.readMoveResult([dir, "left", left], [dir, "right", right], mount, true);
+    expect(read()).toBe("before");
+    dir.native.rename(dir.fd, "left", dir.fd, "parked", "exclusive");
+    expect(read()).toBe("indeterminate");
+    dir.native.rename(dir.fd, "right", dir.fd, "left", "exclusive");
+    dir.native.rename(dir.fd, "parked", dir.fd, "right", "exclusive");
+    expect(read()).toBe("swapped");
+  }),
+);
+
+it.effect("preserves the base crash image when V1 writes after the commit temp sync", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-crash-readback-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    expect(yield* run(fixture, "upgrade", "upgrade_commit-marker:after-sync")).toBe(interruption);
+    const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+    const prepare = NodeFS.readFileSync(marker),
+      commit = NodeFS.readFileSync(marker + ".next");
+    expect(JSON.parse(prepare.toString()).phase).toBe("upgrade_prepare");
+    expect(JSON.parse(commit.toString()).phase).toBe("upgrade_commit");
+    const path = NodePath.join(fixture.stateDir, "secrets", record);
+    const tmp = path + "." + NodeCrypto.randomUUID() + ".tmp";
+    const updated = NodeCrypto.randomBytes(17);
+    NodeFS.writeFileSync(tmp, updated, { mode: 0o600 });
+    NodeFS.chmodSync(tmp, 0o600);
+    NodeFS.renameSync(tmp, path);
+    NodeFS.chmodSync(path, 0o600);
+    expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toEqual({
+      refuse: "unexpected_marker_temp",
+    });
+    expect((yield* Effect.flip(fixtureCli(fixture).run("recover"))).message).toContain(
+      "(unexpected_marker_temp)",
+    );
+    expect(NodeFS.readFileSync(marker).equals(prepare)).toBe(true);
+    expect(NodeFS.readFileSync(marker + ".next").equals(commit)).toBe(true);
+    expect(NodeFS.readFileSync(path).equals(updated)).toBe(true);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each(["upgrade", "downgrade"] as const)(
+  "reports a late %s retirement failure with the unchanged cursor and same-home recovery",
+  (direction) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-retirement-result-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      if (direction === "downgrade")
+        expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      const upgrade = direction === "upgrade";
+      const phase = upgrade ? "v2_cleanup" : "legacy_cleanup";
+      expect(yield* run(fixture, direction, phase + ":after-rename")).toBe(interruption);
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const journal = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+      const parked = NodePath.join(
+        fixture.stateDir,
+        ".secret-store-transition",
+        journal.cleanupOperationId,
+        upgrade ? "v1.previous" : "v2.previous",
+      );
+      const before = NodeFS.readdirSync(parked).toSorted();
+      let cursor: Buffer | undefined;
+      const open = SkillTreeNative.openSkillTreeNative;
+      using _open = vi
+        .spyOn(SkillTreeNative, "openSkillTreeNative")
+        .mockImplementation((...args) => {
+          const library = open(...args);
+          const unlink = library.native.unlink;
+          library.native.unlink = (...args) => {
+            if (cursor === undefined && before.includes(args[1])) {
+              cursor = NodeFS.readFileSync(marker);
+              throw Object.assign(new Error("/unrelated/location"), {
+                code: "EIO",
+                syscall: "unlinkat",
+              });
+            }
+            unlink(...args);
+          };
+          return library;
+        });
+      const error = yield* Effect.flip(fixtureCli(fixture).run("recover"));
+      expect(cursor).toBeDefined();
+      expect(JSON.parse(cursor!.toString("utf8"))).toHaveProperty("retirement.digest");
+      expect(NodeFS.readFileSync(marker).equals(cursor!)).toBe(true);
+      expect(NodeFS.readdirSync(parked).toSorted().join() === before.join()).toBe(true);
+      expect(error.message).toContain(upgrade ? "retire-v1" : "retire-v2");
+      expect(error.message).toContain("retirement-record:before-unlink unlinkat EIO");
+      expect(error.message).toContain("t3 secrets-store recover --base-dir " + fixture.baseDir);
+      expect(error.message).toContain("t3 secrets-store status --base-dir " + fixture.baseDir);
+      expect(error.message).not.toContain("/unrelated/location");
+      expect(error.message.includes(record) || error.message.includes(alternate)).toBe(false);
+      yield* fixtureCli(fixture).run("recover");
+      expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+        upgrade ? "v2" : "legacy",
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each(["upgrade", "downgrade"] as const)(
+  "reports the retained key and completed owned %s sweep after a staging error",
+  (direction) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-sweep-result-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const upgrade = direction === "upgrade";
+      if (!upgrade) expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      using _admission = admitFixtureConversion(fixture.baseDir);
+      const token = "11111111-2222-4333-8444-555555555555.tmp";
+      const source = NodePath.join(fixture.stateDir, upgrade ? "secrets" : "secrets-v2");
+      const scratch = NodePath.join(source, upgrade ? record + "." + token : ".record." + token);
+      NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+      let stage = "",
+        injected = false;
+      const sync = StoreFile.prototype.sync;
+      using _sync = vi.spyOn(StoreFile.prototype, "sync").mockImplementation(function (
+        this: StoreFile,
+        label,
+        fault,
+      ) {
+        stage = label;
+        try {
+          sync.call(this, label, fault);
+        } finally {
+          stage = "";
+        }
+      });
+      const open = SkillTreeNative.openSkillTreeNative;
+      using _open = vi
+        .spyOn(SkillTreeNative, "openSkillTreeNative")
+        .mockImplementation((...args) => {
+          const library = open(...args);
+          const sync = library.native.strongSync;
+          library.native.strongSync = (fd) => {
+            if (!injected && stage === direction + "-stage-record") {
+              injected = true;
+              throw new SkillTreeNative.SkillTreeNativeError({
+                call: "fsync",
+                reason: "io",
+                code: "EIO",
+              });
+            }
+            sync(fd);
+          };
+          return library;
+        });
+      const error = yield* Effect.flip(fixtureCli(fixture).run(direction));
+      expect(injected).toBe(true);
+      expect(NodeFS.existsSync(scratch)).toBe(false);
+      expect(error.message).toContain("fsync EIO");
+      expect(error.message).toContain("Key retained.");
+      expect(error.message).toContain("Owned scratch sweep completed.");
+      expect(error.message).toContain("t3 secrets-store recover --base-dir " + fixture.baseDir);
+      yield* fixtureCli(fixture).run("recover");
+      expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+        upgrade ? "legacy" : "v2",
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each([
+  ["upgrade", "settled"],
+  ["downgrade", "settled"],
+  ["upgrade", "stop"],
+  ["upgrade", "signal before unlink"],
+  ["downgrade", "signal after settlement"],
+  ["upgrade", "original before cursor"],
+  ["upgrade", "original before unlink"],
+  ["upgrade", "control before unlink"],
+  ["upgrade", "control before park removal"],
+  ["downgrade", "control before operation removal"],
+  ["upgrade", "control before root removal"],
+  ["upgrade", "original at settlement"],
+  ["downgrade", "unlink refusal"],
+  ["upgrade", "foreign operation"],
+  ["upgrade", "changed source"],
+  ["upgrade", "different owner"],
+] as const)("proves the %s prepare disposition after a native refusal (%s)", ([direction, event]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-prepare-disposition-", {
+      createStateDir: true,
+    });
+    seed(fixture);
+    const upgrade = direction === "upgrade";
+    if (!upgrade) expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    const source = NodePath.join(fixture.stateDir, upgrade ? "secrets" : "secrets-v2");
+    const scratch = NodePath.join(source, ".record.11111111-2222-4333-8444-555555555555.tmp");
+    if (!upgrade) NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+    const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+    const open = SkillTreeNative.openSkillTreeNative;
+    let stage = "",
+      blocked = false,
+      interrupted = false,
+      opensAfterStop = 0,
+      unlinks = 0,
+      candidateFlushes = 0;
+    // @effect-diagnostics-next-line abortControllerInEffect:off -- The native boundary cancels while the test fiber observes the result.
+    const controller = new AbortController();
+    const stable = upgrade ? "legacy" : "v2";
+    const stableCut = stable + "-marker-parent:after-sync";
+    let injectedAt: string | undefined;
+    let markerAtCut: Buffer | undefined;
+    let directoryAtCut: string | undefined;
+    let unlinksAtCut = 0;
+    using _open = vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation((...args) => {
+      const library = open(...args);
+      const n = library.native;
+      const { strongSync, unlink, openRoot } = n;
+      n.openRoot = (...args) => {
+        if (controller.signal.aborted || (event === "stop" && interrupted)) opensAfterStop++;
+        return openRoot(...args);
+      };
+      n.strongSync = (fd) => {
+        if (!blocked && stage === direction + "-stage-record:before-sync") {
+          blocked = true;
+          if (event === "foreign operation") {
+            const { operationId } = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+            NodeFS.writeFileSync(
+              NodePath.join(fixture.stateDir, ".secret-store-transition", operationId, "foreign"),
+              "",
+              { mode: 0o600 },
+            );
+          }
+          if (event === "different owner") {
+            const journal = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+            const root = NodePath.join(fixture.stateDir, ".secret-store-transition");
+            const replacement = NodeCrypto.randomUUID();
+            NodeFS.renameSync(
+              NodePath.join(root, journal.operationId),
+              NodePath.join(root, replacement),
+            );
+            NodeFS.writeFileSync(
+              marker,
+              JSON.stringify({ ...journal, operationId: replacement }) + "\n",
+            );
+          }
+          if (event === "changed source")
+            NodeFS.appendFileSync(NodePath.join(source, record), "new");
+          throw new SkillTreeNative.SkillTreeNativeError({
+            call: "fsync",
+            reason: "io",
+            code: "EPERM",
+          });
+        }
+        strongSync(fd);
+        if (stage === "abort-candidate-record:before-sync") candidateFlushes++;
+      };
+      n.unlink = (...args) => {
+        if (event === "unlink refusal" && stage === "retirement-record:before-unlink") {
+          interrupted = true;
+          throw new SkillTreeNative.SkillTreeNativeError({
+            call: "unlinkat",
+            reason: "io",
+            code: "EROFS",
+          });
+        }
+        if (stage === "retirement-record:before-unlink") unlinks++;
+        unlink(...args);
+      };
+      return library;
+    });
+    const boundary = {
+      stop: "retirement:before-rename",
+      "signal before unlink": "retirement-record:before-unlink",
+      "signal after settlement": stableCut,
+      "original before cursor": "retirement:before-rename",
+      "original before unlink": "retirement-record:before-unlink",
+      "control before unlink": "retirement-record:before-unlink",
+      "control before park removal": "retirement-park:before-rmdir",
+      "control before operation removal": "operation-retired:before-rmdir",
+      "control before root removal": "transition-retired:before-rmdir",
+      "original at settlement": stableCut,
+    };
+    const trace: string[] = [];
+    const result = yield* run(
+      fixture,
+      direction,
+      (step) => {
+        stage = step;
+        if (!blocked || !(event in boundary) || step !== boundary[event as keyof typeof boundary])
+          return;
+        injectedAt = step;
+        unlinksAtCut = unlinks;
+        if (event.startsWith("control")) NodeFS.appendFileSync(marker, " \n");
+        if (step.endsWith(":before-rmdir")) {
+          const root = NodePath.join(fixture.stateDir, ".secret-store-transition");
+          const { operationId } = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+          const op = NodePath.join(root, operationId);
+          directoryAtCut = step.startsWith("retirement-park")
+            ? NodePath.join(op, upgrade ? "v2.next" : "v1.next")
+            : step.startsWith("operation-retired")
+              ? op
+              : root;
+        }
+        markerAtCut = NodeFS.readFileSync(marker);
+        if (event === "stop") {
+          interrupted = true;
+          throw interruption;
+        }
+        if (event.startsWith("signal")) controller.abort(interruption);
+        else if (!event.startsWith("control")) {
+          const original = NodePath.join(source, record);
+          NodeFS.chmodSync(original, 0o400);
+          NodeFS.chmodSync(original, 0o600);
+        }
+      },
+      trace,
+      controller.signal,
+    );
+    expect(blocked).toBe(true);
+    expect(result).toMatchObject({
+      reason: "unreadable_image",
+      outcome: event === "settled" ? "aborted" : "interrupted",
+      detail: expect.stringContaining(direction + "-stage-record:before-sync fsync EPERM"),
+    });
+    expect(interrupted).toBe(event === "stop" || event === "unlink refusal");
+    if (event in boundary) {
+      expect(injectedAt).toBe(boundary[event as keyof typeof boundary]);
+      expect(NodeFS.readFileSync(marker).equals(markerAtCut!)).toBe(true);
+      expect(unlinks).toBe(unlinksAtCut);
+      if (directoryAtCut) {
+        expect(trace).not.toContain(injectedAt!.replace("before-rmdir", "after-rmdir"));
+        expect(NodeFS.statSync(directoryAtCut, { throwIfNoEntry: false })?.isDirectory()).toBe(
+          true,
+        );
+      } else if (injectedAt !== stableCut) expect(unlinks).toBe(0);
+    }
+    if (event.startsWith("signal") || event === "stop") {
+      expect(trace.at(-1)).toBe(injectedAt);
+      expect(opensAfterStop).toBe(0);
+    }
+    const detail = (result as Error & { detail: string }).detail;
+    if (event === "unlink refusal")
+      expect(detail).toContain("retirement-record:before-unlink unlinkat EROFS");
+    if (event === "settled") {
+      expect(candidateFlushes).toBe(1);
+      expect(detail).toContain("Key retained.");
+      if (!upgrade) expect(detail).toContain("Owned scratch sweep completed.");
+      expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+        upgrade ? "legacy" : "v2",
+      );
+      expect(NodeFS.existsSync(NodePath.join(fixture.stateDir, ".secret-store-transition"))).toBe(
+        false,
+      );
+    } else {
+      expect(JSON.parse(NodeFS.readFileSync(marker, "utf8")).phase).toBe(
+        injectedAt === stableCut ? stable : direction + "_prepare",
+      );
+    }
+    if (event === "different owner")
+      expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(
+        "abort-upgrade",
+      );
+    expect(NodeFS.existsSync(NodePath.join(source, record))).toBe(true);
+    if (!upgrade) expect(NodeFS.existsSync(scratch)).toBe(false);
+  }),
+);
+
+it.effect.each([
+  ["upgrade_prepare", "before", "before"],
+  ["prepare-candidate", "before", "aborted"],
+  ["prepare-operation", "moved", "aborted"],
+  ["prepare-candidate", "unreadable", "indeterminate"],
+  ["upgrade_commit", "moved", "moved"],
+] as const)(
+  "uses the %s marker proof after %s EPERM for disposition %s",
+  ([marker, cut, outcome]) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-prepare-move-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const open = SkillTreeNative.openSkillTreeNative;
+      let stage = "",
+        injected = false,
+        unreadable = false;
+      using _open = vi
+        .spyOn(SkillTreeNative, "openSkillTreeNative")
+        .mockImplementation((...args) => {
+          const library = open(...args);
+          const n = library.native;
+          const { rename, openRoot } = n;
+          n.rename = (...args) => {
+            if (injected || stage !== marker + ":before-rename") return rename(...args);
+            injected = true;
+            if (cut === "moved") rename(...args);
+            unreadable = cut === "unreadable";
+            throw new SkillTreeNative.SkillTreeNativeError({
+              call: "renameat",
+              code: "EPERM",
+              reason: "io",
+            });
+          };
+          n.openRoot = (...args) => {
+            if (unreadable) {
+              unreadable = false;
+              throw new SkillTreeNative.SkillTreeNativeError({
+                call: "openat",
+                code: "EIO",
+                reason: "io",
+              });
+            }
+            return openRoot(...args);
+          };
+          return library;
+        });
+      const trace: string[] = [];
+      const result = yield* run(
+        fixture,
+        "upgrade",
+        (step) => {
+          stage = step;
+        },
+        trace,
+      );
+      expect(injected).toBe(true);
+      expect(result).toMatchObject({
+        reason: "unreadable_image",
+        outcome,
+        detail: expect.stringContaining("renameat EPERM"),
+      });
+      expect(trace.includes("marker-temp:before-unlink")).toBe(
+        outcome === "aborted" && cut === "before",
+      );
+      const fresh = yield* Effect.promise(() => statusSecretStore(fixture));
+      if (outcome === "aborted") expect(fresh).toMatchObject({ phase: "legacy", action: "legacy" });
+      else if (outcome === "moved") expect(fresh.phase).toBe("upgrade_commit");
+      else expect(fresh.action).toBe("discard-marker-temp");
+    }),
+);
+
+function observeStrongSync(trace: string[], names: ReadonlyArray<readonly [string, string]>) {
+  const identities = new Map(
+    names.map(([label, path]) => [NodeFS.statSync(path, { bigint: true }).ino, label]),
+  );
+  const open = SkillTreeNative.openSkillTreeNative;
+  return vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation((...args) => {
+    const library = open(...args);
+    const strongSync = library.native.strongSync;
+    library.native.strongSync = (fd) => {
+      strongSync(fd);
+      const label = identities.get(library.native.stat(fd).ino);
+      if (label) trace.push(`flushed:${label}`);
+    };
+    return library;
+  });
+}
+
+it.effect.each(["upgrade", "downgrade"] as const)(
+  "flushes the recovered key and every proved source before the first %s prepare marker",
+  (direction) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-prepare-order-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      expect(yield* run(fixture, "upgrade", "key-temp:after-unlink")).toBe(interruption);
+      const parent = NodePath.join(fixture.baseDir, "private-keys");
+      const published = NodePath.join(parent, "server-secret-store-key.v1");
+      const key = NodeFS.statSync(published, { bigint: true });
+      expect(key.nlink).toBe(1n);
+      expect(NodeFS.existsSync(NodePath.join(parent, ".server-secret-store-key.v1.next"))).toBe(
+        false,
+      );
+      if (direction === "downgrade")
+        expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      const source = NodePath.join(
+        fixture.stateDir,
+        direction === "upgrade" ? "secrets" : "secrets-v2",
+      );
+      const trace: string[] = [];
+      const [first, second] = [record, alternate].toSorted();
+      using _observer = observeStrongSync(trace, [
+        ["key", published],
+        ["key-parent", parent],
+        ["base", fixture.baseDir],
+        ["first", NodePath.join(source, first!)],
+        ["second", NodePath.join(source, second!)],
+        ["source", source],
+        ["state", fixture.stateDir],
+      ]);
+      const cut = `${direction}_prepare:before-rename`;
+      expect(yield* run(fixture, direction, cut, trace)).toBe(interruption);
+      expect(trace.filter((s) => s.startsWith("flushed:") || s === cut)).toEqual([
+        "flushed:key",
+        "flushed:key-parent",
+        "flushed:base",
+        "flushed:first",
+        "flushed:second",
+        "flushed:source",
+        "flushed:state",
+        cut,
+      ]);
+      expect(NodeFS.statSync(published, { bigint: true }).ino).toBe(key.ino);
+    }),
+);
+
+it.effect.each(["normal", "unlink fails", "temp replaced"] as const)(
+  "preserves a released V1 write when commit verification refuses (%s)",
+  (cleanup) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-verify-marker-temp-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const source = NodePath.join(fixture.stateDir, "secrets", record);
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const next = marker + ".next";
+      const renewed = NodeCrypto.randomBytes(23);
+      let prepare: Buffer | undefined;
+      let syncedCommit: Buffer | undefined;
+      let replacementInode: bigint | undefined;
+      let flushedAfterRemoval = false;
+      let refusedUnlinks = 0;
+      const state = NodeFS.statSync(fixture.stateDir, { bigint: true });
+      const open = SkillTreeNative.openSkillTreeNative;
+      using _native = vi
+        .spyOn(SkillTreeNative, "openSkillTreeNative")
+        .mockImplementation((...args) => {
+          const bundle = open(...args);
+          const native = bundle.native;
+          const { strongSync, unlink } = native;
+          native.strongSync = (fd) => {
+            strongSync(fd);
+            if (
+              syncedCommit !== undefined &&
+              native.stat(fd).ino === state.ino &&
+              !NodeFS.existsSync(next)
+            )
+              flushedAfterRemoval = true;
+          };
+          native.unlink = (fd, name, kind) => {
+            if (
+              cleanup === "unlink fails" &&
+              syncedCommit !== undefined &&
+              name === NodePath.basename(next) &&
+              native.stat(fd).ino === state.ino
+            ) {
+              refusedUnlinks++;
+              throw new SkillTreeNative.SkillTreeNativeError({
+                call: "unlink",
+                code: "EIO",
+                reason: "io",
+              });
+            }
+            return unlink(fd, name, kind);
+          };
+          return bundle;
+        });
+      const result = yield* run(fixture, "upgrade", (step) => {
+        if (step === "upgrade-stage-parent:after-sync") {
+          prepare = NodeFS.readFileSync(marker);
+          const temp = `${source}.${NodeCrypto.randomUUID()}.tmp`;
+          NodeFS.writeFileSync(temp, renewed, { mode: 0o600 });
+          NodeFS.chmodSync(temp, 0o600);
+          NodeFS.renameSync(temp, source);
+          NodeFS.chmodSync(source, 0o600);
+        }
+        if (step === "upgrade_commit-marker:after-sync") {
+          syncedCommit = NodeFS.readFileSync(next);
+          if (cleanup === "temp replaced") {
+            NodeFS.renameSync(next, NodePath.join(fixture.fixtureRoot, "displaced"));
+            NodeFS.writeFileSync(next, "foreign", { flag: "wx", mode: 0o600 });
+            replacementInode = NodeFS.statSync(next, { bigint: true }).ino;
+          }
+        }
+      });
+      expect(result).toMatchObject({ reason: "manifest_mismatch" });
+      expect(
+        syncedCommit !== undefined &&
+          prepare !== undefined &&
+          NodeFS.readFileSync(marker).equals(prepare),
+      ).toBe(true);
+      expect(NodeFS.readFileSync(source).equals(renewed)).toBe(true);
+      expect(refusedUnlinks).toBe(cleanup === "unlink fails" ? 1 : 0);
+      if (cleanup === "normal") {
+        expect(NodeFS.existsSync(next)).toBe(false);
+        expect(flushedAfterRemoval).toBe(true);
+        expect(yield* Effect.promise(() => statusSecretStore(fixture))).toMatchObject({
+          phase: "upgrade_prepare",
+          action: "abort-upgrade",
+        });
+        yield* fixtureCli(fixture).run("recover");
+        expect(classifySecretStoreLayout(fixture.stateDir).status).toBe("legacy");
+        expect(NodeFS.readFileSync(source).equals(renewed)).toBe(true);
+      } else {
+        expect(NodeFS.existsSync(next)).toBe(true);
+        if (cleanup === "temp replaced") {
+          expect(NodeFS.statSync(next, { bigint: true }).ino).toBe(replacementInode);
+          expect(NodeFS.readFileSync(next).equals(Buffer.from("foreign"))).toBe(true);
+        } else {
+          expect(syncedCommit !== undefined && NodeFS.readFileSync(next).equals(syncedCommit)).toBe(
+            true,
+          );
+        }
+        expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toEqual({
+          refuse: "unexpected_marker_temp",
+        });
+      }
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer))),
+);
+
+it.effect.each(["upgrade", "downgrade"] as const)(
+  "flushes the actual %s abort cursor inputs on first recovery and re-entry",
+  (direction) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-abort-cursor-order-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const up = direction === "upgrade";
+      if (!up) expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      let stages = 0;
+      expect(
+        yield* run(fixture, direction, (edge) => {
+          if (edge === `${direction}-stage-record:before-sync` && ++stages === 2)
+            throw interruption;
+        }),
+      ).toBe(interruption);
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const prepare = JSON.parse(NodeFS.readFileSync(marker, "utf8")) as {
+        operationId: string;
+        retirement?: unknown;
+      };
+      expect(prepare.retirement).toBeUndefined();
+      const candidate = NodePath.join(
+        fixture.stateDir,
+        ".secret-store-transition",
+        prepare.operationId,
+        up ? "v2.next" : "v1.next",
+      );
+      const original = NodePath.join(fixture.stateDir, up ? "secrets" : "secrets-v2");
+      const [first, second] = [record, alternate].toSorted();
+      // A torn sealed staging write is still raw input to the abort cursor.
+      if (up) NodeFS.truncateSync(NodePath.join(candidate, second!), 1);
+      const trace: string[] = [];
+      using _observer = observeStrongSync(trace, [
+        ["staged-first", NodePath.join(candidate, first!)],
+        ["staged-second", NodePath.join(candidate, second!)],
+        ["candidate", candidate],
+        ["original-first", NodePath.join(original, first!)],
+        ["original-second", NodePath.join(original, second!)],
+        ["original", original],
+        ["state", fixture.stateDir],
+      ]);
+      let nextDigest: string | undefined;
+      for (const removedFirst of [false, true]) {
+        trace.length = 0;
+        expect(yield* run(fixture, "recover", "retirement-marker-parent:after-sync", trace)).toBe(
+          interruption,
+        );
+        const rename = trace.indexOf("retirement:before-rename");
+        const before = trace.slice(0, rename);
+        expect(before).toContain("flushed:original");
+        expect(before).toContain("flushed:candidate");
+        expect
+          .soft(before.slice(0, before.lastIndexOf("flushed:original")))
+          .toEqual(expect.arrayContaining(["flushed:original-first", "flushed:original-second"]));
+        const staged = removedFirst
+          ? ["flushed:staged-second"]
+          : ["flushed:staged-first", "flushed:staged-second"];
+        expect
+          .soft(before.slice(0, before.lastIndexOf("flushed:candidate")))
+          .toEqual(expect.arrayContaining(staged));
+        expect(rename).toBeGreaterThan(0);
+        expect(trace.slice(trace.indexOf("retirement:after-rename"), -1)).toContain(
+          "flushed:state",
+        );
+        const { retirement } = JSON.parse(NodeFS.readFileSync(marker, "utf8")) as {
+          retirement: { digest: string; nextDigest: string };
+        };
+        expect(retirement.nextDigest).toBeDefined();
+        if (removedFirst) expect(retirement.digest === nextDigest).toBe(true);
+        nextDigest = retirement.nextDigest;
+        expect(NodeFS.existsSync(NodePath.join(candidate, first!))).toBe(!removedFirst);
+        expect(NodeFS.existsSync(NodePath.join(candidate, second!))).toBe(true);
+        if (!removedFirst)
+          expect(yield* run(fixture, "recover", "retirement-record:after-unlink")).toBe(
+            interruption,
+          );
+      }
+      for (let replay = 0; replay < 2; replay++)
+        expect(yield* run(fixture, "recover")).toMatchObject({ action: up ? "legacy" : "v2" });
+    }),
+);
+
+it.effect.each(["upgrade", "downgrade"] as const)(
+  "flushes the verified %s survivor before its retirement cursor even when recovery is interrupted",
+  (direction) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-survivor-order-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const up = direction === "upgrade";
+      if (!up) expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      expect(
+        yield* run(
+          fixture,
+          direction,
+          up ? "v2_cleanup:after-rename" : "legacy_cleanup:after-rename",
+        ),
+      ).toBe(interruption);
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const prepared = NodeFS.readFileSync(marker);
+      expect(yield* run(fixture, "recover", "retirement-survivor:after-sync")).toBe(interruption);
+      expect(NodeFS.readFileSync(marker).equals(prepared)).toBe(true);
+      const survivor = NodePath.join(fixture.stateDir, up ? "secrets-v2" : "secrets");
+      const trace: string[] = [];
+      using _observer = observeStrongSync(trace, [
+        ["leaf", NodePath.join(survivor, record)],
+        ["empty", NodePath.join(survivor, alternate)],
+      ]);
+      expect(yield* run(fixture, "recover", "retirement-record:after-unlink", trace)).toBe(
+        interruption,
+      );
+      const cursor = trace.indexOf("retirement:before-rename");
+      expect(cursor).toBeGreaterThan(0);
+      expect(trace.slice(0, cursor)).toEqual(
+        expect.arrayContaining(["flushed:leaf", "flushed:empty"]),
+      );
+      const durableCursor = trace.indexOf("retirement-marker-parent:after-sync");
+      expect(durableCursor).toBeGreaterThan(cursor);
+      expect(durableCursor).toBeLessThan(trace.indexOf("retirement-record:before-unlink"));
+      expect(yield* run(fixture, "recover")).toMatchObject({ action: up ? "v2" : "legacy" });
+    }),
+);
+
+it.effect.each([
+  ["cleanup", "retirement:before-rename", 1, "released replacement"],
+  ["cleanup", "retirement:before-rename", 1, "identical later member"],
+  ["cleanup", "retirement-record:before-unlink", 1, "in-place rewrite"],
+  ["cleanup", "retirement-record:before-unlink", 2, "released replacement"],
+  ["cleanup", "retirement:before-rename", 1, "new member of an empty store"],
+  ["abort", "retirement:before-rename", 1, "released replacement"],
+] as const)(
+  "preserves the retiree in %s at %s #%i after a %s",
+  ([phase, cut, occurrence, change]) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-retirement-interleave-", {
+        createStateDir: true,
+      });
+      const legacy = NodePath.join(fixture.stateDir, "secrets");
+      NodeFS.mkdirSync(legacy, 0o700);
+      const names = [record, alternate].toSorted();
+      const empty = change === "new member of an empty store";
+      if (!empty) {
+        for (const name of names) {
+          const path = NodePath.join(legacy, name);
+          NodeFS.writeFileSync(path, "first", { mode: 0o600 });
+          NodeFS.utimesSync(path, mtime, mtime);
+        }
+      }
+      if (phase === "cleanup") {
+        expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+        expect(yield* run(fixture, "downgrade", "legacy_cleanup:after-rename")).toBe(interruption);
+      } else {
+        expect(yield* run(fixture, "upgrade", "upgrade-stage-record:before-sync")).toBe(
+          interruption,
+        );
+      }
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const prior = NodeFS.readFileSync(marker);
+      const journal = JSON.parse(prior.toString("utf8")) as {
+        cleanupOperationId?: string;
+        operationId?: string;
+      };
+      const park = NodePath.join(
+        fixture.stateDir,
+        ".secret-store-transition",
+        (journal.cleanupOperationId ?? journal.operationId)!,
+        phase === "cleanup" ? "v2.previous" : "v2.next",
+      );
+      const parked = NodeFS.statSync(park, { bigint: true });
+      const leaf = NodePath.join(park, names[occurrence - 1]!);
+      const sealed = empty ? undefined : NodeFS.readFileSync(leaf);
+      const live = NodePath.join(
+        legacy,
+        names[change === "identical later member" ? 1 : occurrence - 1]!,
+      );
+      const trace: string[] = [];
+      let visits = 0;
+      const result = yield* run(
+        fixture,
+        "recover",
+        (edge) => {
+          if (edge !== cut || ++visits !== occurrence) return;
+          if (change === "in-place rewrite") {
+            NodeFS.writeFileSync(live, "later");
+            NodeFS.utimesSync(live, mtime, mtime);
+            return;
+          }
+          const temp = live + ".cb49ad0a-3255-4db4-b855-a9552ca93b09.tmp";
+          NodeFS.writeFileSync(temp, change === "identical later member" ? "first" : "later", {
+            flag: "wx",
+            mode: 0o600,
+          });
+          NodeFS.chmodSync(temp, 0o600);
+          if (change === "identical later member") NodeFS.utimesSync(temp, mtime, mtime);
+          NodeFS.renameSync(temp, live);
+          NodeFS.chmodSync(live, 0o600);
+        },
+        trace,
+      );
+      expect(visits).toBeGreaterThanOrEqual(occurrence);
+      expect
+        .soft(result)
+        .toMatchObject({ reason: expect.stringMatching(/^(identity|manifest)_mismatch$/) });
+      expect
+        .soft(trace.filter((edge) => edge === "retirement-record:after-unlink"))
+        .toHaveLength(occurrence - 1);
+      expect
+        .soft(NodeFS.statSync(park, { bigint: true, throwIfNoEntry: false })?.ino)
+        .toBe(parked.ino);
+      if (sealed)
+        expect.soft(NodeFS.existsSync(leaf) && NodeFS.readFileSync(leaf).equals(sealed)).toBe(true);
+      const after = NodeFS.readFileSync(marker);
+      if (cut === "retirement:before-rename") expect.soft(after.equals(prior)).toBe(true);
+      else expect(JSON.parse(after.toString("utf8"))).toHaveProperty("retirement.digest");
+    }),
+);
+
+it.effect.each(["record-temp:after-unlink", "record-temp-parent:after-sync"])(
+  "retries a sealed scratch sweep interrupted at %s before publishing prepare",
+  (cut) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-record-sweep-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+      const directory = NodePath.join(fixture.stateDir, "secrets-v2");
+      const scratch = NodePath.join(directory, ".record.11111111-2222-4333-8444-555555555555.tmp");
+      NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+      const trace: string[] = [];
+      using _observer = observeStrongSync(trace, [["source", directory]]);
+      expect(yield* run(fixture, "downgrade", cut, trace)).toBe(interruption);
+      expect(NodeFS.existsSync(scratch)).toBe(false);
+      expect(trace.includes("flushed:source")).toBe(cut === "record-temp-parent:after-sync");
+      trace.length = 0;
+      expect(yield* run(fixture, "downgrade", "downgrade_prepare:before-rename", trace)).toBe(
+        interruption,
+      );
+      expect(trace).toContain("flushed:source");
+      expect(trace).not.toContain("record-temp:before-unlink");
+      expect(yield* run(fixture, "recover")).toMatchObject({ action: "v2" });
+    }),
+);
+
+it.effect("only the conversion owner strongly flushes the legacy scratch directory", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-legacy-sweep-", { createStateDir: true });
+    seed(fixture);
+    const source = NodePath.join(fixture.stateDir, "secrets");
+    const scratch = NodePath.join(source, record + ".123e4567-e89b-42d3-a456-426614174000.tmp");
+    const lease = acquireLayoutLocks(fixture.stateDir, [], {
+      mode: "exclusive",
+      busyTimeoutMs: 0,
+      createIfMissing: true,
+    });
+    try {
+      const trace: string[] = [];
+      using _observer = observeStrongSync(trace, [["source", source]]);
+      for (const owner of ["other-maintenance", "secrets-store-upgrade"]) {
+        NodeFS.writeFileSync(scratch, "", { mode: 0o600 });
+        const cleaned = yield* cleanLegacySecretsDirectory({
+          stateDir: fixture.stateDir,
+          secretsDir: source,
+          layoutLease: lease,
+          owner,
+          fault: (event) => trace.push(event),
+        });
+        expect(cleaned.status).toBe("ready");
+        expect(NodeFS.existsSync(scratch)).toBe(false);
+        const barriers = trace.slice(
+          trace.indexOf("legacy-artifact-parent:before-sync") + 1,
+          trace.indexOf("legacy-artifact-parent:after-sync"),
+        );
+        expect(barriers).toEqual(owner === "secrets-store-upgrade" ? ["flushed:source"] : []);
+        trace.length = 0;
+      }
+    } finally {
+      lease.release();
+    }
+  }),
+);
+
+it.effect.each(["prepare", "cleanup"] as const)(
+  "keeps the controlling marker when a verified leaf changes during its %s flush",
+  (phase) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-flush-proof-", {
+        createStateDir: true,
+      });
+      seed(fixture);
+      const preparing = phase === "prepare";
+      if (!preparing)
+        expect(yield* run(fixture, "upgrade", "v2_cleanup:after-rename")).toBe(interruption);
+      const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+      const previous = preparing ? undefined : NodeFS.readFileSync(marker);
+      const source = NodePath.join(fixture.stateDir, preparing ? "secrets" : "secrets-v2");
+      const first = [record, alternate].toSorted()[0]!;
+      const afterFlush = preparing
+        ? "prepare-original-record:after-sync"
+        : "retirement-survivor:after-sync";
+      const result = yield* run(fixture, preparing ? "upgrade" : "recover", (edge) => {
+        if (edge === afterFlush) NodeFS.appendFileSync(NodePath.join(source, first), "changed");
+      });
+      expect(result).toMatchObject({ reason: "identity_mismatch" });
+      if (previous) expect(NodeFS.readFileSync(marker).equals(previous)).toBe(true);
+      else expect(NodeFS.existsSync(marker)).toBe(false);
+    }),
+);
+
+it.effect.each([
+  ["upgrade", "before", "exchange-upgrade"],
+  ["upgrade", "after", "park-source"],
+  ["downgrade", "before", "exchange-downgrade"],
+  ["downgrade", "after", "park-v2"],
+] as const)("keeps both names at the %s exchange %s the syscall", ([direction, side, action]) =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-exchange-cut-", { createStateDir: true });
+    const value = seed(fixture);
+    const upgrade = direction === "upgrade";
+    if (!upgrade) expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
+    const live = NodePath.join(fixture.stateDir, "secrets");
+    const original = NodeFS.lstatSync(live, { bigint: true }).ino;
+    const open = SkillTreeNative.openSkillTreeNative;
+    let calls = 0;
+    using _open = vi.spyOn(SkillTreeNative, "openSkillTreeNative").mockImplementation((...args) => {
+      const library = open(...args);
+      const n = library.native;
+      const rename = n.rename;
+      n.rename = (from, source, to, target, mode) => {
+        if (source !== "secrets" && target !== "secrets")
+          return rename(from, source, to, target, mode);
+        expect([source, target, mode]).toEqual(["v2.fence", "secrets", "exchange"]);
+        const staged = n.statAt(from, source)!.ino;
+        expect(n.statAt(to, target)!.ino).toBe(original);
+        rename(from, source, to, target, mode);
+        expect(n.statAt(from, source)!.ino).toBe(original);
+        expect(n.statAt(to, target)!.ino).toBe(staged);
+        calls++;
+      };
+      return library;
+    });
+    const cut = `exchange-${direction}:${side}-rename`;
+    expect(yield* run(fixture, direction, cut)).toBe(interruption);
+    const before = side === "before";
+    expect(calls).toBe(before ? 0 : 1);
+    const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
+    const journal = JSON.parse(NodeFS.readFileSync(marker, "utf8"));
+    expect(journal.phase).toBe(direction + "_commit");
+    const stage = NodePath.join(
+      fixture.stateDir,
+      ".secret-store-transition",
+      journal.operationId,
+      "v2.fence",
+    );
+    expect(NodeFS.lstatSync(before ? live : stage, { bigint: true }).ino).toBe(original);
+    const liveIsClear = upgrade === before;
+    const clear = liveIsClear ? live : stage;
+    const fence = liveIsClear ? stage : live;
+    expect(NodeFS.readFileSync(NodePath.join(clear, record)).equals(value)).toBe(true);
+    expect(NodeFS.readFileSync(fence, "utf8")).toBe("t3-secret-store-v2\n");
+    expect((yield* Effect.promise(() => statusSecretStore(fixture))).action).toBe(action);
+    expect(yield* run(fixture, "recover")).toMatchObject({ action: upgrade ? "v2" : "legacy" });
+    expect(calls).toBe(1);
+    expect(NodeFS.existsSync(NodePath.join(fixture.stateDir, ".secret-store-transition"))).toBe(
+      false,
+    );
+  }),
+);
 
 const upgradeCuts = [
   ["U1", "key-file:after-create", "legacy"],
@@ -831,11 +1972,12 @@ const upgradeCuts = [
   ["U3 old marker", "upgrade_commit-marker:after-partial-write", "legacy"],
   ["U3 new marker", "upgrade_commit:after-rename", "v2"],
   ["U4", "publish-v2:after-rename", "v2"],
-  ["U5", "park-v1:after-rename", "v2"],
-  ["U6", "upgrade-fence:before-sync", "v2"],
-  ["U6", "upgrade-fence:after-create", "v2"],
-  ["U6", "upgrade-fence:after-partial-write", "v2"],
-  ["U6", "publish-fence:after-rename", "v2"],
+  ["UC5 destination", "exchange-upgrade-destination:after-sync", "v2"],
+  ["UC5 source", "exchange-upgrade-source:after-sync", "v2"],
+  ["UC6", "park-source:after-rename", "v2"],
+  ["P9W", "upgrade-fence:before-sync", "legacy"],
+  ["P9W", "upgrade-fence:after-create", "legacy"],
+  ["P9W", "upgrade-fence:after-partial-write", "legacy"],
   ["U7 old marker", "v2_cleanup:before-rename", "v2"],
   ["U7 new marker", "v2_cleanup:after-rename", "v2"],
   ["U7 during retirement", "retirement-record:after-unlink", "v2"],
@@ -875,8 +2017,9 @@ const downgradeCuts = [
   ["Down 1 staged", "downgrade-stage-record:before-sync", "v2"],
   ["Down 2 old marker", "downgrade_commit:before-rename", "v2"],
   ["Down 2 new marker", "downgrade_commit:after-rename", "legacy"],
-  ["Down 3", "park-fence:after-rename", "legacy"],
-  ["Down 4", "publish-v1:after-rename", "legacy"],
+  ["DC2", "stage-clear:after-rename", "legacy"],
+  ["DC3 destination", "exchange-downgrade-destination:after-sync", "legacy"],
+  ["DC3 source", "exchange-downgrade-source:after-sync", "legacy"],
   ["Down 5", "park-v2:after-rename", "legacy"],
   ["Down 6", "legacy_cleanup:after-rename", "legacy"],
   ["Down 6 during retirement", "retirement-record:after-unlink", "legacy"],
@@ -976,13 +2119,12 @@ it.effect.each(["after-create", "after-partial-write"] as const)(
 
 it.effect.each([
   ["publish-v2", "upgrade", "upgrade_commit:after-rename"],
-  ["park-v1", "upgrade", "publish-v2:after-rename"],
-  ["stage-fence", "upgrade", "park-v1:after-rename"],
-  ["complete-fence", "upgrade", "upgrade-fence:after-create"],
-  ["publish-fence", "upgrade", "upgrade-fence:after-sync"],
-  ["park-fence", "downgrade", "downgrade_commit:after-rename"],
-  ["publish-v1", "downgrade", "park-fence:after-rename"],
-  ["park-v2", "downgrade", "publish-v1:after-rename"],
+  ["exchange-upgrade", "upgrade", "publish-v2:after-rename"],
+  ["park-source", "upgrade", "exchange-upgrade:after-rename"],
+  ["abort-upgrade", "upgrade", "upgrade-fence:after-create"],
+  ["stage-clear", "downgrade", "downgrade_commit:after-rename"],
+  ["exchange-downgrade", "downgrade", "stage-clear:after-rename"],
+  ["park-v2", "downgrade", "exchange-downgrade:after-rename"],
   ["remove-parked-fence", "downgrade", "retirement-park:after-rmdir"],
 ] as const)(
   "preserves an empty marker temp when the next action is %s",
@@ -1200,7 +2342,7 @@ it.effect.each([
   ["corrupt-target", "record_corrupt"],
   ["remove-target-record", "manifest_mismatch"],
   ["change-target-mtime", "manifest_mismatch"],
-  ["old-writer", "conflicting_paths"],
+  ["competing-directory", "conflicting_paths"],
   ["replace-park", "identity_mismatch"],
   ["remove-park-before-retirement", "missing_image"],
 ])("keeps the original and the published marker when %s", ([damage, reason]) =>
@@ -1209,7 +2351,8 @@ it.effect.each([
       createStateDir: true,
     });
     seed(fixture);
-    const cut = damage === "old-writer" ? "park-v1:after-rename" : "v2_cleanup:after-rename";
+    const cut =
+      damage === "competing-directory" ? "park-source:after-rename" : "v2_cleanup:after-rename";
     expect(yield* run(fixture, "upgrade", cut)).toBe(interruption);
     const markerPath = NodePath.join(fixture.stateDir, "secret-store-layout.json");
     const marker = NodeFS.readFileSync(markerPath, "utf8");
@@ -1228,8 +2371,11 @@ it.effect.each([
     if (damage === "corrupt-target") NodeFS.writeFileSync(live, Buffer.alloc(60));
     if (damage === "remove-target-record") NodeFS.unlinkSync(live);
     if (damage === "change-target-mtime") NodeFS.utimesSync(live, mtime + 60, mtime + 60);
-    if (damage === "old-writer")
-      NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), { mode: 0o700 });
+    if (damage === "competing-directory") {
+      const live = NodePath.join(fixture.stateDir, "secrets");
+      NodeFS.renameSync(live, NodePath.join(fixture.stateDir, "competing-fence"));
+      NodeFS.mkdirSync(live, { mode: 0o700 });
+    }
     if (damage === "replace-park") {
       NodeFS.renameSync(park, NodePath.join(fixture.stateDir, "other-park"));
       NodeFS.mkdirSync(park, { mode: 0o700 });
@@ -1258,6 +2404,8 @@ it.effect("status uses no lock and empty conversion creates an authenticated emp
       action: "legacy",
     });
     expect(NodeFS.readdirSync(fixture.stateDir)).toEqual([]);
+    expect(yield* run(fixture, "upgrade")).toMatchObject({ reason: "legacy_store_uninitialized" });
+    NodeFS.mkdirSync(NodePath.join(fixture.stateDir, "secrets"), 0o700);
     expect(yield* run(fixture, "upgrade")).toMatchObject({ action: "v2" });
     expect(NodeFS.readdirSync(NodePath.join(fixture.stateDir, "secrets-v2"))).toEqual([]);
     expect(yield* run(fixture, "downgrade")).toMatchObject({ action: "legacy" });
@@ -1322,9 +2470,14 @@ it.effect("retains a syntactically valid marker temp with a foreign commit ident
   }),
 );
 
-it.effect.each(["upgrade", "downgrade"] as const)(
-  "recovers every observed %s sync and namespace boundary",
-  (direction) =>
+// Split the real flushes across cases so each complete cut runs within the test deadline.
+const boundaryBatches = 8;
+const boundaryCases = (["upgrade", "downgrade"] as const).flatMap((direction) =>
+  Array.from({ length: boundaryBatches }, (_, batch) => [direction, batch] as const),
+);
+it.effect.each(boundaryCases)(
+  "recovers every observed %s sync and namespace boundary (batch %i)",
+  ([direction, batch]) =>
     Effect.gen(function* () {
       const trace: string[] = [];
       const initial = direction === "upgrade" ? "legacy" : "v2";
@@ -1346,7 +2499,9 @@ it.effect.each(["upgrade", "downgrade"] as const)(
       );
       const published = trace.indexOf(`${direction}_commit:after-rename`);
       expect(published).toBeGreaterThan(0);
-      for (const [index, boundary] of trace.entries()) {
+      const cuts = [...trace.entries()].filter(([index]) => index % boundaryBatches === batch);
+      expect(cuts.length).toBeGreaterThan(0);
+      for (const [index, boundary] of cuts) {
         yield* Effect.scoped(
           Effect.gen(function* () {
             const fixture = yield* create;
@@ -1361,7 +2516,7 @@ it.effect.each(["upgrade", "downgrade"] as const)(
           }),
         );
       }
-      yield* Console.log(`${direction}: recovered ${trace.length} observed boundary cuts.`);
+      yield* Console.log(`${direction}: recovered ${cuts.length} observed boundary cuts.`);
     }),
 );
 
@@ -1457,7 +2612,7 @@ it.effect("a disk-full interruption leaves the original intact and permits an ex
         createIfMissing: true,
       });
       try {
-        return await runSecretStoreTransition({
+        return await runFixtureTransition({
           ...fixture,
           command: "upgrade",
           lease,
@@ -1495,7 +2650,7 @@ it.effect("an abort during staging stops at the journal boundary and permits rec
         createIfMissing: true,
       });
       try {
-        return await runSecretStoreTransition({
+        return await runFixtureTransition({
           ...fixture,
           command: "upgrade",
           lease,
