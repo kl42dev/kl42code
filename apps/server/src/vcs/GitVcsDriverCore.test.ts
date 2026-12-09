@@ -766,6 +766,53 @@ it.effect("reads a branch whose name starts with a parenthesis as attached", () 
   ).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  { configured: ["/path/to/hook", " TrUe "], expected: "true" },
+  { configured: ["true", "/path/to/hook"], expected: "false" },
+  { configured: ["false"], expected: "false" },
+  { configured: [], expected: "false" },
+])("sets status fsmonitor to $expected for $configured", ({ configured, expected }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      for (const value of configured) {
+        yield* git(cwd, ["config", "--add", "core.fsmonitor", value]);
+      }
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const commands: string[] = [];
+      let fsmonitor: unknown;
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (ChildProcess.isStandardCommand(command)) {
+          commands.push(
+            command.args[0] === "--git-dir" ? String(command.args[2]) : String(command.args[0]),
+          );
+          if (command.args[0] === "status") {
+            const env = command.options.env ?? {};
+            for (let index = 0; index < Number(env.GIT_CONFIG_COUNT); index += 1) {
+              if (env[`GIT_CONFIG_KEY_${index}`] === "core.fsmonitor") {
+                fsmonitor = env[`GIT_CONFIG_VALUE_${index}`];
+              }
+            }
+            // Inspect the status environment without starting an fsmonitor daemon.
+            return Effect.succeed(makeSuccessfulHandle(`# branch.head ${initialBranch}\0`));
+          }
+        }
+        return delegate.spawn(command);
+      });
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      assert.equal(
+        (yield* driver.statusDetailsLocal(cwd, { includeDivergence: false })).branch,
+        initialBranch,
+      );
+      assert.sameMembers(commands, ["config", "rev-parse", "status", "diff-index", "remote"]);
+      assert.equal(fsmonitor, expected);
+    }),
+  ).pipe(Effect.provide(layerTest)),
+);
+
 it.effect.each(["an existing", "a new"] as const)(
   "follows a checkout of %s branch made outside the driver after refs were cached",
   (branch) =>
@@ -5493,7 +5540,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             if (
               ChildProcess.isStandardCommand(command) &&
               command.args[0] === "config" &&
-              !command.args.includes("status.showUntrackedFiles")
+              command.args.includes("branch.t3/temporary.t3-merge-base-ref")
             ) {
               if (!(yield* Ref.getAndSet(renameClaimed, true))) {
                 yield* git(cwd, ["branch", "-m", "t3/temporary", "feature/named"]).pipe(

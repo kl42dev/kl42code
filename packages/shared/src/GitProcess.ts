@@ -16,6 +16,7 @@ export type GitExecutionClass = "automatic" | "explicit";
 export interface GitProcessSpawnInput {
   readonly operation: string;
   readonly executionClass: GitExecutionClass;
+  readonly fsmonitor?: "off" | "builtin" | "read-config" | undefined;
   readonly checkout: string | undefined;
   readonly args: ReadonlyArray<string>;
   readonly cwd?: string | undefined;
@@ -180,11 +181,13 @@ export const make = Effect.gen(function* () {
     // An invalid inherited count leaves the overlay empty so Git can diagnose it.
     // Git before 2.31 ignores these entries; Git 2.54 still runs hooks defined in config.
     if (input.executionClass === "automatic" && Object.keys(config).length > 0) {
+      const readConfig = input.fsmonitor === "read-config" && resolvedArgs[0] === "config";
       for (const [key, value] of [
         ["core.hooksPath", hostPlatform === "win32" ? "NUL" : "/dev/null"],
-        ["core.fsmonitor", "false"],
+        ["core.fsmonitor", input.fsmonitor === "builtin" ? "true" : "false"],
         ["log.showSignature", "false"],
       ] as const) {
+        if (key === "core.fsmonitor" && readConfig) continue;
         Object.assign(config, gitConfigEnv(config, key, value, hostPlatform));
       }
     }

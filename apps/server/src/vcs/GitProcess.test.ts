@@ -118,11 +118,19 @@ describe("GitProcess", () => {
           GIT_CONFIG_VALUE_0: "Fixture",
           GIT_SSH: "user-supplied-ssh",
         };
-        for (const executionClass of ["explicit", "automatic"] as const) {
+        const cases: ReadonlyArray<
+          Pick<GitProcess.GitProcessSpawnInput, "executionClass" | "fsmonitor" | "args">
+        > = [
+          { executionClass: "explicit", args: ["status"] },
+          { executionClass: "automatic", args: ["status"] },
+          { executionClass: "automatic", fsmonitor: "builtin", args: ["status"] },
+          { executionClass: "automatic", fsmonitor: "read-config", args: ["config", "--list"] },
+          { executionClass: "automatic", fsmonitor: "read-config", args: ["status"] },
+        ];
+        for (const options of cases) {
           yield* owner.spawn({
-            executionClass,
+            ...options,
             operation: "test.env",
-            args: ["status"],
             checkout: undefined,
             env: base,
             extendEnv: false,
@@ -138,19 +146,31 @@ describe("GitProcess", () => {
           GIT_CONFIG_KEY_2: "gc.auto",
           GIT_CONFIG_VALUE_2: "0",
         };
+        const automatic = {
+          ...explicit,
+          GIT_CONFIG_COUNT: "6",
+          ...(platform === "win32" ? { git_config_count: "6" } : {}),
+          GIT_CONFIG_KEY_3: "core.hooksPath",
+          GIT_CONFIG_VALUE_3: platform === "win32" ? "NUL" : "/dev/null",
+          GIT_CONFIG_KEY_4: "core.fsmonitor",
+          GIT_CONFIG_VALUE_4: "false",
+          GIT_CONFIG_KEY_5: "log.showSignature",
+          GIT_CONFIG_VALUE_5: "false",
+        };
         expect(environments).toEqual([
           explicit,
+          automatic,
+          { ...automatic, GIT_CONFIG_VALUE_4: "true" },
           {
             ...explicit,
-            GIT_CONFIG_COUNT: "6",
-            ...(platform === "win32" ? { git_config_count: "6" } : {}),
+            GIT_CONFIG_COUNT: "5",
+            ...(platform === "win32" ? { git_config_count: "5" } : {}),
             GIT_CONFIG_KEY_3: "core.hooksPath",
             GIT_CONFIG_VALUE_3: platform === "win32" ? "NUL" : "/dev/null",
-            GIT_CONFIG_KEY_4: "core.fsmonitor",
+            GIT_CONFIG_KEY_4: "log.showSignature",
             GIT_CONFIG_VALUE_4: "false",
-            GIT_CONFIG_KEY_5: "log.showSignature",
-            GIT_CONFIG_VALUE_5: "false",
           },
+          automatic,
         ]);
       }).pipe(Effect.scoped),
   );

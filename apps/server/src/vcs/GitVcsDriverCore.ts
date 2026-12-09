@@ -244,6 +244,7 @@ interface ExecuteGitOptions {
   progress?: GitVcsDriver.ExecuteGitProgress | undefined;
   writesSharedConfig?: boolean | undefined;
   executionClass?: GitProcess.GitExecutionClass | undefined;
+  fsmonitor?: GitProcess.GitProcessSpawnInput["fsmonitor"];
 }
 
 function parseBranchAb(value: string): { ahead: number; behind: number } {
@@ -1101,6 +1102,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const executeRaw = Effect.fnUntraced(function* (
     input: GitVcsDriver.ExecuteGitInput,
     executionClass: GitProcess.GitExecutionClass = "automatic",
+    fsmonitor?: ExecuteGitOptions["fsmonitor"],
   ): Effect.fn.Return<GitVcsDriver.ExecuteGitResult, GitCommandError> {
     const commandInput = {
       ...input,
@@ -1143,6 +1145,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const prepared = yield* gitProcess.prepare({
         operation: commandInput.operation,
         executionClass,
+        fsmonitor,
         checkout: commandInput.cwd,
         args: commandInput.args,
         cwd: commandInput.cwd,
@@ -1262,8 +1265,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const executeWithClass = (
     input: GitVcsDriver.ExecuteGitInput,
     executionClass: GitProcess.GitExecutionClass,
+    fsmonitor?: ExecuteGitOptions["fsmonitor"],
   ): Effect.Effect<GitVcsDriver.ExecuteGitResult, GitCommandError> =>
-    executeRaw(input, executionClass).pipe(
+    executeRaw(input, executionClass, fsmonitor).pipe(
       withMetrics({
         counter: gitCommandsTotal,
         timer: gitCommandDuration,
@@ -1330,6 +1334,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
       },
       options.executionClass ?? "automatic",
+      options.fsmonitor,
     ).pipe(
       Effect.flatMap((result) => {
         if (options.allowNonZeroExit || result.exitCode === 0) {
@@ -2739,11 +2744,22 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     options?: GitVcsDriver.GitLocalStatusOptions,
   ) {
     const includeDivergence = options?.includeDivergence !== false;
+    const configResult = yield* executeGitWithStableDiagnostics(
+      "GitVcsDriver.statusDetails.config",
+      cwd,
+      ["config", "--null", "--get-regexp", "^(status\\.showuntrackedfiles|core\\.fsmonitor)$"],
+      { fsmonitor: "read-config", allowNonZeroExit: true },
+    ).pipe(Effect.orElseSucceed(() => null));
+    const config = new Map<string, string>();
+    if (configResult?.exitCode === 0 && !configResult.stdoutTruncated) {
+      for (const record of configResult.stdout.split("\0")) {
+        const [key, ...value] = record.split("\n");
+        if (key) config.set(key.toLowerCase(), value.join("\n").trim());
+      }
+    }
     // Hidden untracked files could not be committed; `all` stays as configured.
     const untrackedFilesHidden = untrackedFilesHiddenByConfig(
-      yield* readConfigValue(cwd, "status.showUntrackedFiles").pipe(
-        Effect.orElseSucceed(() => null),
-      ),
+      config.get("status.showuntrackedfiles") || null,
     );
     const statusArgs = [
       "status",
@@ -2826,6 +2842,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       cwd,
       statusArgs,
       {
+        ...(config.get("core.fsmonitor")?.toLowerCase() === "true" ? { fsmonitor: "builtin" } : {}),
         allowNonZeroExit: true,
         maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
       },
