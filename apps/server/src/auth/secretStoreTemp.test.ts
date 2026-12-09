@@ -51,3 +51,12 @@ it.each([
     }).kind,
   ).toBe(expected);
 });
+
+it("accepts 0700 only when liveFence is enabled", () => {
+  const mode = (bits: bigint) => ({ ...file, stat: { ...stat, mode: 0o100000n | bits } });
+  expect(isPrivateFile(mode(0o600n), 501n)).toBe(true);
+  expect(isPrivateFile(mode(0o700n), 501n)).toBe(false);
+  expect(isPrivateFile(mode(0o700n), 501n, 1n, true)).toBe(true);
+  expect(isPrivateFile(mode(0o644n), 501n, 1n, true)).toBe(false);
+  expect(isPrivateFile(mode(0o750n), 501n, 1n, true)).toBe(false);
+});

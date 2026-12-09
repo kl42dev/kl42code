@@ -847,6 +847,8 @@ it.effect.each([
   ["upgrade", "exchange-upgrade", "source flush", "swapped"],
   ["upgrade", "exchange-upgrade", "ambiguous flush", "indeterminate"],
   ["upgrade", "upgrade_commit", "marker flush", "moved"],
+  ["upgrade", "publish-v2", "exclusive einval", "before"],
+  ["upgrade", "exchange-upgrade", "after einval", "swapped"],
 ] as const)("reads back %s %s after %s as %s", ([direction, operation, kind, outcome]) =>
   Effect.gen(function* () {
     const fixture = yield* acquireIsolatedHomeFixture("t3-move-result-", { createStateDir: true });
@@ -858,9 +860,18 @@ it.effect.each([
       bound: bigint | undefined;
     const marker = NodePath.join(fixture.stateDir, "secret-store-layout.json");
     const unsupported = kind.startsWith("unsupported");
-    const syscall = unsupported ? "renameat2" : kind.includes("flush") ? "fsync" : "renameat";
+    const syscall =
+      unsupported || kind.includes("einval")
+        ? "renameat2"
+        : kind.includes("flush")
+          ? "fsync"
+          : "renameat";
     const code =
-      kind === "unsupported" ? "EOPNOTSUPP" : kind === "before" || unsupported ? "EINVAL" : "EIO";
+      kind === "unsupported"
+        ? "EOPNOTSUPP"
+        : kind === "before" || unsupported || kind.includes("einval")
+          ? "EINVAL"
+          : "EIO";
     const pair = () => {
       const bytes = NodeFS.readFileSync(marker);
       const journal = JSON.parse(bytes.toString());
@@ -920,7 +931,7 @@ it.effect.each([
             }
           }
           if (kind === "change mount") bound = n.statAt(args[0], args[1])!.ino;
-          if (kind === "after") rename(...args);
+          if (kind === "after" || kind === "after einval") rename(...args);
           fail();
         };
         n.storeMount = (fd) => {
