@@ -544,7 +544,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const fixture = yield* acquireIsolatedHomeFixture("t3-service-reconcile-admit-", {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-service reconcile &-", {
           createStateDir: true,
         });
         const serviceEnv = `${fixture.baseDir}/service.env`;
@@ -598,6 +598,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
         );
         expect(failure._tag).toBe("BootServiceAdmissionError");
         expect(failure.message).toContain("compatible maintenance build");
+        expect(failure.message).toContain(`t3 backup recover --base-dir '${fixture.baseDir}'`);
         expect(installCalled).toBe(false);
         expect(yield* fs.exists(serviceEnv)).toBe(false);
 

@@ -81,7 +81,7 @@ function formatSecretStoreAdmissionMessage(
     case "busy":
       return `The T3 home at ${baseDir} is busy with maintenance or another exclusive secret-store operation. Wait for it to finish, then retry.`;
     case "restore_journal":
-      return `The T3 home at ${baseDir} has an unfinished backup restore. Run \`t3 backup recover --base-dir ${baseDir}\` with a compatible maintenance build before accessing it.`;
+      return `The T3 home at ${baseDir} has an unfinished backup restore. Run \`t3 backup recover --base-dir ${hostShellWord(HostProcess.Platform.defaultValue(), baseDir)}\` with a compatible maintenance build while T3 Code is stopped. Do not start an older build against this home during restore or recovery.`;
     case "layout_recovery":
       return `The T3 home at ${baseDir} has an unfinished secret-store transition. Run \`t3 secrets-store recover --base-dir ${baseDir}\` with a compatible maintenance build before accessing it.`;
     case "unsupported_layout":

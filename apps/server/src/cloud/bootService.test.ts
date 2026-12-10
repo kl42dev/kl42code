@@ -955,7 +955,7 @@ process.exit(child.status ?? 1);
           if (restore) {
             expect.soft(restart.failure.message).toContain(baseDir);
             expect.soft(restart.failure.message).toContain("compatible maintenance build");
-            expect.soft(restart.failure.message).not.toContain("t3 backup recover");
+            expect.soft(restart.failure.message).toContain("t3 backup recover");
           } else {
             expect.soft(restart.failure.message).toContain(`--base-dir ${baseDir}`);
           }
