@@ -1,3 +1,4 @@
+import type { createSkillsOperations } from "./skillsOperations.ts";
 import type { createSkillsOperationOffers } from "./skillsOperationOffers.ts";
 import { activePromptSkillKey, type ProviderDriverKind } from "@t3tools/contracts";
 import { createSkillsFileActions } from "./skillsFileActions.ts";
@@ -85,6 +86,7 @@ export function createSkillsActions(
   selectedDriver: () => ProviderDriverKind | undefined,
   targetId: () => SkillsTargetId,
   operationOffers: ReturnType<typeof createSkillsOperationOffers>["detailOffers"],
+  operations: ReturnType<typeof createSkillsOperations>,
   publishReceipt: (receipt: SkillsFileReceipt) => void,
 ) {
   let panel: ActionPanel | null = null;
@@ -103,11 +105,13 @@ export function createSkillsActions(
       changed();
     },
   );
-  const run = runs.run;
+  const run: typeof runs.run = (...args) =>
+    operations.busy() ? Promise.resolve({ ok: false, error: "busy" }) : runs.run(...args);
   function close() {
     runs.cancelStandalone();
     const p = panel;
     if (!p) return;
+    operations.closeIfBoundTo(p);
     panel = null;
     transitionSkillsPanel(p, { kind: "close" });
     const active = runs.detail();
@@ -164,7 +168,7 @@ export function createSkillsActions(
   }
   const edited = pins.current;
   const surfaceReason = () => (read().suspended ? "suspended" : read().visible ? null : "hidden");
-  const taskBlocked = () => surfaceReason() ?? (runs.detail() ? "busy" : null);
+  const taskBlocked = () => surfaceReason() ?? (runs.detail() || operations.busy() ? "busy" : null);
   const blocked = () =>
     taskBlocked() ?? (panel?.state.kind === "checking" ? "checking" : !canAct() ? "stale" : null);
   const pinBlocked = () => blocked() ?? (runs.pendingPin() ? "busy" : null);
@@ -177,7 +181,8 @@ export function createSkillsActions(
   };
   const rowOpenReason = (ref: SkillsRowView["ref"]) =>
     openingReason() ?? sources.openRowReason(ref);
-  const createBlocked = () => surfaceReason() ?? (runs.creating() ? "busy" : null);
+  const createBlocked = () =>
+    surfaceReason() ?? (runs.creating() || operations.busy() ? "busy" : null);
 
   const setPins = (p: SkillsPinsView, names: readonly string[] | null, scope?: ActionScope) => {
     const target = pinTarget(read().launch);
