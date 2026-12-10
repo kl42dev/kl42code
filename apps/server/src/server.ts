@@ -253,6 +253,7 @@ import * as GitSkillExcludes from "./skills/GitSkillExcludes.ts";
 import * as SkillMutationSource from "./skills/SkillMutationSource.ts";
 import * as SkillMutationTarget from "./skills/SkillMutationTarget.ts";
 import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
+import { SkillWorktreeLinks } from "./skills/SkillWorktreeLinks.ts";
 import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
 import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
@@ -468,6 +469,7 @@ const layerPlatformServices = DocumentText.layer.pipe(
 const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.layerConfig));
 
 const layerLowerSkillsCore = Layer.mergeAll(
+  SkillWorktreeLinks.layer,
   RuntimeLayer.layerSkillRetirementStores,
   SkillOperationExecutor.layerPlacementChanges,
   SkillOperationReviews.layer,

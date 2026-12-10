@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import * as Ops from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -49,6 +50,7 @@ import {
   type CopyUndoPreviewResult,
 } from "./skillCopyUndo.ts";
 import * as Link from "./skillLink.ts";
+import * as Realize from "./skillLinkRealize.ts";
 import { syncLinkRules } from "./skillLinkRules.ts";
 import {
   applyCopyRepair,
@@ -88,6 +90,11 @@ type LinkApply = (
 >;
 
 export interface SkillPlacementsShape {
+  readonly realizeNewCheckout: (input: {
+    readonly environmentId: EnvironmentId;
+    readonly sourceCwd: string;
+    readonly worktreePath: string;
+  }) => Effect.Effect<void>;
   readonly previewLink: LinkPreview<typeof Link.previewLink>;
   readonly previewLinkUndo: LinkPreview<typeof Link.previewLinkUndo>;
   readonly applyLink: LinkApply;
@@ -183,6 +190,14 @@ const make = Effect.gen(function* () {
   });
 
   return {
+    realizeNewCheckout: Effect.fn("SkillPlacements.realizeNewCheckout")(
+      (input: Parameters<SkillPlacementsShape["realizeNewCheckout"]>[0]) =>
+        Realize.realizeNewCheckout(deps, input.environmentId, input),
+      Effect.provideService(FileSystem.FileSystem, repairDeps.fs),
+      Effect.provideService(Path.Path, repairDeps.path),
+      (effect) => Effect.provide(effect, linkContext),
+      Effect.catchCause(() => Effect.logWarning("Could not realize worktree Links")),
+    ),
     previewLink: Effect.fn("SkillPlacements.previewLink")(runLink(Link.previewLink, noPreview)),
     previewLinkUndo: Effect.fn("SkillPlacements.previewLinkUndo")(
       runLink(Link.previewLinkUndo, noPreview),
