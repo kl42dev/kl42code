@@ -28,6 +28,12 @@ import * as Copy from "./skillCopy.ts";
 import type { CopyUndoApplyInput, CopyUndoPreviewInput } from "./skillCopyUndo.ts";
 import { makeIsInsideWorkTree, makeIsTrackedSkillName } from "./skillGitIndex.ts";
 import { sameIdentity, type SkillTreeIdentity as TreeId } from "./skillIdentity.ts";
+import {
+  canRemoveCheckoutLink,
+  matchesRecordedLink,
+  observeCheckoutLink,
+  realizeCheckoutLinks,
+} from "./skillLinkRealize.ts";
 import { planLinkRules, syncLinkRules } from "./skillLinkRules.ts";
 import * as Claims from "./skillOperationClaims.ts";
 import { copyTarget, image, placementPreview } from "./skillPlacementPreview.ts";
@@ -137,10 +143,12 @@ const inspect = Effect.fn("skillLink.inspect")(function* (
     : yield* lookup(action.placementId).pipe(Effect.catch(() => refuse("storage-error")));
   const existing = Option.getOrUndefined(found);
   const row = existing?.placement;
-  const entry = existing?.realizations[0];
+  const entry = existing?.realizations.find(
+    ({ checkoutLocator }) => checkoutLocator.scope !== "worktree",
+  );
   const literal = entry?.literalTarget;
   const treeDigest = row?.materializedTreeDigest;
-  const managed = row?.mode === "link" && existing?.realizations.length === 1;
+  const managed = row?.mode === "link";
   if (!install && (!managed || !literal || !treeDigest))
     return yield* refuse("placement-unavailable");
   const oldRef = row && readRef(row);
@@ -185,6 +193,14 @@ const inspect = Effect.fn("skillLink.inspect")(function* (
     before.target === literal &&
     (!id || sameIdentity(id, before.identity));
   const vacant = install || kind === "relink";
+  const realizations =
+    existing?.realizations.filter(({ checkoutLocator }) => checkoutLocator.scope === "worktree") ??
+    [];
+  if (
+    kind === "forget" &&
+    existing?.realizations.some(({ observedState }) => observedState === "present")
+  )
+    return yield* refuse("target-occupied", "Unlink first");
   if (kind === "forget" && (row?.intent !== "unlinked" || symlink || before.kind === "link"))
     return yield* refuse(
       "target-occupied",
@@ -205,10 +221,46 @@ const inspect = Effect.fn("skillLink.inspect")(function* (
   }
   const ref = install || kind === "update" ? action.source : oldRef!;
   if (kind === "update" && sameRef(ref, oldRef!)) return yield* refuse("already-current");
-  const evidence = [witness, leaf, expectedRowVersion, linkImage(before), ref] as const;
+  const checkouts = [];
+  if (!sqlOnlyUndo && kind !== "forget" && proved.projectId !== null && git.kind === "owned") {
+    const listed = yield* targets.listProjectWorktrees(proved.projectId);
+    if (listed === "exhausted") return yield* refuse("limit");
+    const paths = new Set([
+      ...listed,
+      ...realizations.map(({ checkoutLocator }) => checkoutLocator.boundaryPath),
+    ]);
+    paths.delete(proved.boundary.path);
+    if (paths.size > 63) return yield* refuse("limit");
+    for (const checkoutPath of paths) {
+      const observed = yield* observeCheckoutLink(
+        deps,
+        proved.projectId,
+        checkoutPath,
+        leaf,
+        realizations,
+      ).pipe(Effect.catch(() => refuse("unreadable")));
+      checkouts.push({ ...observed, checkoutPath });
+    }
+    checkouts.sort((a, b) => a.checkoutKey.localeCompare(b.checkoutKey));
+  }
+  const checkoutEvidence = checkouts.map(({ checkoutKey, before, reason, witness }) => [
+    checkoutKey,
+    before ? linkImage(before) : null,
+    before && "identity" in before ? Checkout.serializeSkillIdentity(before.identity) : null,
+    reason ?? null,
+    witness ?? null,
+  ]);
+  const evidence = [
+    witness,
+    leaf,
+    expectedRowVersion,
+    linkImage(before),
+    ref,
+    checkoutEvidence,
+  ] as const;
   const version = sha256Digest(encodeJson(evidence)).slice(7);
   const prior = oldRef && { revision: { ...oldRef, treeDigest: treeDigest! }, literal: literal! };
-  return { proved, witness, before, prior, location, ref, version, row };
+  return { proved, witness, before, prior, location, ref, version, row, checkouts, realizations };
 });
 
 const inspectUndo = Effect.fn("skillLink.inspectUndo")(function* (
@@ -272,13 +324,54 @@ const inspectUndo = Effect.fn("skillLink.inspectUndo")(function* (
   return result;
 });
 
+const previewKeepsRule = Effect.fn("skillLink.previewKeepsRule")(function* (
+  deps: Deps,
+  live: Effect.Success<ReturnType<typeof inspect>>,
+  args: Parameters<typeof planLinkRules>[2],
+) {
+  const { proved, realizations, checkouts, row, prior } = live;
+  const rules = yield* planLinkRules(deps, proved, args);
+  if (!rules.kept || !rules.readable || rules.hasActiveRepoCopyOp || proved.git.kind !== "owned")
+    return rules.kept;
+  const present = realizations.filter(({ observedState }) => observedState === "present");
+  if (
+    present.length === 0 ||
+    !present.every(({ checkoutKey }) =>
+      checkouts.some(
+        (seen) =>
+          seen.checkoutKey === checkoutKey &&
+          !seen.reason &&
+          seen.before &&
+          canRemoveCheckoutLink(seen.before, seen.recorded, prior?.literal),
+      ),
+    )
+  )
+    return true;
+  // The shared rule planner sees today's rows. Check the remaining users after these rows become missing.
+  const key = Claims.skillLeafKey(proved.leaf);
+  const others = yield* deps.sql`
+    SELECT 1 FROM skill_realizations r JOIN skill_placements p USING (placement_id)
+    WHERE p.mode = 'link' AND p.placement_id != ${row!.placementId} AND r.leaf_key = ${key}
+      AND (p.intent = 'active' OR r.observed_state = 'present')
+      AND json_extract(r.checkout_locator_json, '$.git.commonDirPath') = ${proved.git.commonDir.path}
+    UNION ALL
+    SELECT 1 FROM skill_operation_claims c JOIN skill_operations o USING (op_id)
+    WHERE c.leaf_key = ${key} AND o.status IN ('pending', 'repair-required')
+      AND o.operation_kind <> 'setup'
+      AND (o.operation_kind IN ('install-link', 'unlink', 'relink', 'forget')
+        OR json_extract(o.plan_json, '$.plan.mode') = 'link')
+    LIMIT 1
+  `.pipe(Effect.orElseSucceed(() => [null]));
+  return others.length > 0;
+});
+
 const preview = Effect.fn("skillLink.preview")(
   function* (deps: Deps, input: PreviewInput | CopyUndoPreviewInput) {
     const { environmentId } = input;
     const undo = "opId" in input ? yield* inspectUndo(deps, input.session, input.opId) : undefined;
     const action = "action" in input ? input.action : undo!.action;
-    const { proved, before, ref, version, row } =
-      undo ?? (yield* inspect(deps, input.session, action));
+    const live = undo ?? (yield* inspect(deps, input.session, action));
+    const { proved, before, ref, version, row, checkouts, prior } = live;
     const kind = undo?.kind ?? action.kind;
     const drop = removing(kind);
     const owned = !undo?.sqlOnly && proved.git.kind === "owned";
@@ -289,7 +382,7 @@ const preview = Effect.fn("skillLink.preview")(
       const exclude = { placementId: row!.placementId };
       if (seen?.status === "ok") {
         const args = { inspectedLeaves: seen.managedLeaves, drop: proved.leaf, exclude };
-        if (!(yield* planLinkRules(deps, proved, args)).kept) gitEffect = "leaf-rule-removal";
+        if (!(yield* previewKeepsRule(deps, live, args))) gitEffect = "leaf-rule-removal";
       }
     }
     const fs = yield* FileSystem.FileSystem;
@@ -302,6 +395,20 @@ const preview = Effect.fn("skillLink.preview")(
     const after = undo?.sqlOnly || kind === "forget" ? pre : drop ? image("absent") : added;
     const reason = alias === "../.agents/skills" ? {} : { reason: "claude-alias-missing" as const };
     const targets = [{ ...copyTarget(proved, pre, after), gitEffect, ...reason }];
+    for (const checkout of checkouts) {
+      const { target, before, recorded } = checkout;
+      if (!target || !before) continue;
+      const applicable =
+        !checkout.reason &&
+        (drop
+          ? canRemoveCheckoutLink(before, recorded, prior?.literal)
+          : before.kind === "absent" ||
+            (kind === "update" && matchesRecordedLink(before, recorded, prior?.literal)));
+      targets.push({
+        ...copyTarget(target, imageOf(before), applicable ? after : imageOf(before)),
+        gitEffect,
+      });
+    }
     const summary = kind === "update" ? ({ kind, mode: "link" } as const) : { kind };
     const direction = undo ? "undo" : "forward";
     const toWire = placementPreview({ action: summary, direction, targets });
@@ -466,7 +573,8 @@ const seal = Effect.fn("skillLink.seal")(function* (
   const undone = undoOfOpId ? inspectUndo(deps, input.session, undoOfOpId) : Effect.undefined;
   const undo = yield* undone.pipe(Effect.mapError(changed));
   const inspectResult = inspect(deps, input.session, action).pipe(Effect.mapError(changed));
-  const { proved, witness, before, prior, location, version, row } = undo ?? (yield* inspectResult);
+  const { proved, witness, before, prior, location, version, row, checkouts, realizations } =
+    undo ?? (yield* inspectResult);
   const original = undo?.original;
   const { targetIdentity, projectId } = proved;
   if (version !== evidence.version || targetIdentity !== evidence.targetIdentity)
@@ -525,6 +633,38 @@ const seal = Effect.fn("skillLink.seal")(function* (
   const prove = deps.targets.proveDestinationRecovery(witness, targetIdentity, leaf);
   const { worker, placementStore: store } = deps;
 
+  const rows: Effect.Success<ReturnType<typeof realizeCheckoutLinks>>["rows"] = [];
+  const context = yield* Effect.context<Effect.Services<ReturnType<typeof realizeCheckoutLinks>>>();
+  const realize = Effect.fn("skillLink.realizeWorktrees")(
+    function* (operationId: OpId, mode: "ensure" | "update" | "remove") {
+      if (projectId === null) return;
+      let skipped = 0;
+      for (const { checkoutPath } of checkouts) {
+        const result = yield* Effect.result(
+          realizeCheckoutLinks(deps, {
+            environmentId: input.environmentId,
+            projectId,
+            checkoutPath,
+            operationId,
+            mode,
+            links: [{ ...draft, realizations, priorLiteral: prior?.literal }],
+          }),
+        );
+        if (Result.isFailure(result)) {
+          rows.push(...result.failure.rows);
+          yield* Effect.annotateCurrentSpan(
+            "skillLink.worktreeFailure",
+            result.failure.cause.reason,
+          );
+          return "io" as const;
+        }
+        rows.push(...result.success.rows);
+        skipped += result.success.skipped.length;
+      }
+      yield* Effect.annotateCurrentSpan("skillLink.skippedWorktrees", skipped);
+    },
+    (effect) => Effect.provide(effect, context),
+  );
   let kept = false;
   const observer: NonNullable<Sealed["observer"]> = {
     ...linkObserver,
@@ -555,11 +695,20 @@ const seal = Effect.fn("skillLink.seal")(function* (
         return placed.failure.reason === "unsupported"
           ? ({ kind: "conflict", reason: "unsupported-platform" } as const)
           : yield* placed.failure;
+      yield* realize(opId, action.kind === "update" ? "update" : "ensure");
       const identity = Checkout.serializeSkillIdentity(placed.success.identity);
       const receipt = { version: 1, kind: "link", identity, literalDigest } as const;
       return { kind: "done", receipt } as const;
     }
     if (undo?.sqlOnly) return { kind: "done" } as const;
+    if (removesLink(plan.action)) {
+      const reason = yield* realize(opId, "remove");
+      if (reason) return { kind: "conflict", reason } as const;
+      if (rows.length > 0) {
+        const saved = yield* Effect.result(store.writeLinkRealizations(placementId, draft, rows));
+        if (Result.isFailure(saved)) return { kind: "conflict", reason: "storage-error" } as const;
+      }
+    }
     if (before.kind === "link") yield* worker.removeLink(proof, before);
     const drop = { drop: leaf, exclude: { placementId, operationId: opId } };
     kept = (yield* syncLinkRules(deps, proof, input.environmentId, drop)).kept;
@@ -587,11 +736,15 @@ const seal = Effect.fn("skillLink.seal")(function* (
     operationClasses: ["filesystem"],
     preconditionDigest: version,
     steps: [{ preimage, postimage, undo: null, run }],
-    commitApplied: Effect.fn("skillLink.commit")((lastOperationId, operation) => {
+    commitApplied: Effect.fn("skillLink.commit")(function* (lastOperationId, operation) {
       const receipt = operation.steps[0]?.receipt;
       const entryIdentity =
         receipt?.kind === "link" ? Checkout.parseSkillIdentity(receipt.identity) : undefined;
-      return writeLink(store, plan, lastOperationId, entryIdentity);
+      yield* writeLink(store, plan, lastOperationId, entryIdentity);
+      if (materialized && rows.length > 0)
+        yield* store
+          .writeLinkRealizations(placementId, draft, rows)
+          .pipe(Effect.mapError(settlementFailure));
     }),
   };
 });
