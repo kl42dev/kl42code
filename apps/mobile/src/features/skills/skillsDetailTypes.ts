@@ -82,6 +82,8 @@ export function detailIdentityKey(
   toolsTarget: SkillsPackageTarget | null,
   snapshot: SkillsManagerSnapshot,
 ): string | null {
+  if (snapshot.operation !== null) return "operation";
+  if (snapshot.operationHistory !== null) return "operation-history";
   if (detail === null) return toolsParentKey(toolsTarget, snapshot);
   switch (detail.kind) {
     case "inventory":

@@ -1091,6 +1091,7 @@ function ThreadRouteContent({
                     selectedThreadProject !== null &&
                     isScratchProject(selectedThreadProject, serverConfig?.scratchWorkspaceRoot),
                   requestedTab: "thread",
+                  fileViewer: "thread",
                 }}
                 projectRef={{
                   environmentId: selectedThread.environmentId,

@@ -2,6 +2,12 @@ import type {
   SkillsCreationPathPrecision,
   SkillsFailure,
   SkillsUnavailable,
+  SkillsOperationReasonGroup,
+  SkillsOperationUnavailable,
+  SkillsOperationView,
+  SkillsOperationTitle,
+  SkillsOperationTargetView,
+  SkillsRepairDisposition,
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { useGT } from "gt-react-native";
 
@@ -168,4 +174,136 @@ export function creationPathPrecisionLabel(
     case "server-relative":
       return gt("Estimated path relative to the server's working directory");
   }
+}
+
+export function operationUnavailableLabel(reason: SkillsOperationUnavailable, gt: GtFn): string {
+  switch (reason) {
+    case "invalid-name":
+      return gt("This skill name cannot be used for installation.");
+    case "link-needs-registered":
+      return gt("Link requires a registered checkout.");
+    case "no-placement":
+      return gt("This placement is no longer available.");
+    default:
+      return unavailableReasonLabel(reason, gt);
+  }
+}
+
+export function operationReasonLabel(reason: SkillsOperationReasonGroup, gt: GtFn): string {
+  return {
+    permission: gt("You do not have permission for this action."),
+    "unavailable-here": gt("This action is unavailable here."),
+    "link-unavailable": gt("Link is unavailable for this skill."),
+    "needs-owned-git": gt("This action requires an owned Git checkout."),
+    "git-tracked": gt("Git already tracks this path."),
+    "git-ignore": gt("The Git ignore rules could not be updated."),
+    "claude-alias": gt("The Claude alias needs attention."),
+    occupied: gt("Another entry occupies this path."),
+    "edited-copy": gt("This copy has local edits."),
+    changed: gt("The checkout changed after the review."),
+    "invalid-skill": gt("The skill is invalid."),
+    "revision-unavailable": gt("The skill revision is unavailable."),
+    storage: gt("The operation could not access its files."),
+    capacity: gt("This operation exceeds the storage or review limit."),
+    busy: gt("Another skill change is running."),
+    "review-expired": gt("The review expired. Preview again."),
+    "review-used": gt("That review is no longer valid."),
+    "already-current": gt("The skill is already up to date."),
+    "already-configured": gt("This checkout is already configured."),
+    "undo-unavailable": gt("The previous state cannot be restored."),
+    "repair-required": gt("This operation requires repair."),
+    "checkout-gone": gt("The original checkout is unavailable."),
+    "unsupported-platform": gt("This platform does not support the change."),
+    worker: gt("The operation worker could not finish."),
+    restored: gt("The previous state was restored."),
+    other: gt("The skill change could not be completed."),
+  }[reason];
+}
+
+export function operationStatusLabel(
+  status: Extract<SkillsOperationView, { state: "settled" }>["status"] | "not-attempted",
+  gt: GtFn,
+) {
+  return {
+    pending: gt("Pending"),
+    applied: gt("Applied"),
+    conflict: gt("Conflict"),
+    partial: gt("Partially applied"),
+    "repair-required": gt("Repair required"),
+    retired: gt("Retired"),
+    "not-attempted": gt("Not attempted"),
+  }[status];
+}
+
+export function operationInterruptionLabel(
+  kind: Extract<SkillsOperationView, { state: "interrupted" }>["kind"],
+  gt: GtFn,
+) {
+  return {
+    expired: gt("The review expired. Preview again."),
+    "nothing-changed": gt("Nothing was changed. Preview again."),
+    unknown: gt("The outcome is unknown. Check Operation History."),
+  }[kind];
+}
+
+export function operationDispositionLabel(disposition: SkillsRepairDisposition, gt: GtFn) {
+  return {
+    restore: gt("Restore"),
+    "restore-saved": gt("Restore saved copy"),
+    acknowledge: gt("Acknowledge"),
+  }[disposition];
+}
+
+export function operationIntentLabel(intent: SkillsOperationTitle["intent"], gt: GtFn) {
+  return {
+    setup: gt("Set up skill placement"),
+    install: gt("Install"),
+    update: gt("Update"),
+    "remove-copy": gt("Remove copy"),
+    unlink: gt("Unlink", { $context: "Remove a skill link" }),
+    relink: gt("Relink"),
+    forget: gt("Forget placement"),
+  }[intent];
+}
+
+export function operationTitleLabel(title: SkillsOperationTitle, gt: GtFn) {
+  const intent = operationIntentLabel(title.intent, gt);
+  const action = title.mode
+    ? gt("{action} · {mode}", {
+        action: intent,
+        mode:
+          title.mode === "copy"
+            ? gt("Copy", { $context: "Skill placement mode: a copy" })
+            : gt("Link"),
+      })
+    : intent;
+  if (title.direction === "undo") return gt("Undo · {action}", { action });
+  if (title.direction === "forward") return action;
+  return title.disposition === null
+    ? gt("Repair · {action}", { action })
+    : gt("Repair · {action} · {disposition}", {
+        action,
+        disposition: operationDispositionLabel(title.disposition, gt),
+      });
+}
+
+export function operationGitLabel(target: SkillsOperationTargetView, removing: boolean, gt: GtFn) {
+  const path = `\u2068.agents/skills/${target.leaf}\u2069`;
+  return {
+    none: null,
+    "stageable-copy": gt("Git can stage this copy."),
+    "stageable-alias": gt("Git can stage the Claude alias."),
+    "protected-link": removing
+      ? gt("Git keeps ignoring {path} because another link or operation still uses it.", { path })
+      : gt("Git will ignore {path}.", { path }),
+    "leaf-rule-removal": gt("Git will stop ignoring {path}.", { path }),
+  }[target.gitEffect];
+}
+
+export function formatPlacementError(reason: SkillsFailure | SkillsOperationUnavailable, gt: GtFn) {
+  return reason === "invalid-name" ||
+    reason === "link-needs-registered" ||
+    reason === "no-placement"
+    ? operationUnavailableLabel(reason, gt)
+    : formatSkillsError(reason, gt);
 }

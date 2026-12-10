@@ -402,6 +402,7 @@ export function CommandPalette(props: {
               draftProjectId: null,
               isScratch: scratch,
               requestedTab: "thread",
+              fileViewer: "thread",
             });
             return;
           }
@@ -418,6 +419,7 @@ export function CommandPalette(props: {
               draftProjectId: draftIsScratch ? null : draftProject.id,
               isScratch: draftIsScratch,
               requestedTab: draftIsScratch ? "environment" : "project",
+              fileViewer: "thread-and-draft",
               ...(draftDriver !== undefined ? { requestedDriver: draftDriver } : {}),
               ...(draftInstanceId !== undefined ? { draftInstanceId } : {}),
             });

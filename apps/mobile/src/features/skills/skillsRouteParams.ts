@@ -11,6 +11,7 @@ import type { LibraryPackageId } from "@t3tools/contracts/library";
 
 export type SkillsRouteParams = {
   readonly environmentId?: EnvironmentId | undefined;
+  readonly fileViewer?: "thread" | "thread-and-draft";
   readonly savedThreadId?: ThreadId | null | undefined;
   readonly draftProjectId?: ProjectId | null | undefined;
   readonly isScratch?: boolean | undefined;

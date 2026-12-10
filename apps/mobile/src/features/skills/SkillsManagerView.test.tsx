@@ -4,12 +4,17 @@ import {
   createSkillsShellAdapter,
   type SkillsFailure,
   type SkillsManagerAdapter,
+  type SkillsManagerParityAdapter,
   type SkillsManagerSnapshot,
+  type SkillsOperationConfirmToken,
   type SkillsUnavailable,
 } from "@t3tools/client-runtime/state/skillsManager";
 import {
   skillsManagerFixture,
   skillsManagerFixtureResults,
+  skillsManagerParityFixture,
+  skillsOperationFixture,
+  skillsOperationHistoryFixture,
 } from "@t3tools/client-runtime/state/skillsManager.fixture";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -42,6 +47,8 @@ const { mocks } = vi.hoisted(() => {
       hasCloudPublicConfig: true,
       backListeners,
       alert: vi.fn(),
+      navigate: vi.fn(),
+      reachHistoryEnd: null as (() => void) | null,
       announceForAccessibility: vi.fn(),
       settingsMenu: null as AppBarMenu | null,
       renderedSettingsMenus: [] as readonly AppBarMenu[],
@@ -71,6 +78,8 @@ const { mocks } = vi.hoisted(() => {
     },
   };
 });
+
+vi.mock("expo-crypto", () => ({ getRandomBytes: (length: number) => new Uint8Array(length) }));
 
 vi.mock("gt-react-native", () => ({
   useGT: () => (text: string, vars?: Record<string, unknown>) =>
@@ -107,6 +116,7 @@ vi.mock("react-native", () => ({
       };
     },
   },
+  KeyboardAvoidingView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   ScrollView: ({ children, horizontal }: { children?: ReactNode; horizontal?: boolean }) => {
     if (horizontal) mocks.horizontalScrollUsed = true;
     return <div data-scroll="vertical">{children}</div>;
@@ -175,17 +185,24 @@ vi.mock("@legendapp/list/react-native", () => ({
     }>;
     readonly ListHeaderComponent?: ReactNode;
     readonly ListEmptyComponent?: ReactNode;
+    readonly ListFooterComponent?: ReactNode;
+    readonly onEndReached?: (() => void) | undefined;
     readonly horizontal?: boolean;
   }) => {
-    mocks.lastLegendListData = props.data;
-    mocks.lastLegendListKeyExtractor = props.keyExtractor as (
-      item: unknown,
-      index: number,
-    ) => string;
-    mocks.lastLegendListScrollComponent = props.renderScrollComponent ?? null;
+    if (props.onEndReached) {
+      mocks.reachHistoryEnd = props.onEndReached;
+    } else {
+      mocks.lastLegendListData = props.data;
+      mocks.lastLegendListKeyExtractor = props.keyExtractor as (
+        item: unknown,
+        index: number,
+      ) => string;
+      mocks.lastLegendListScrollComponent = props.renderScrollComponent ?? null;
+    }
     const windowed = props.data.slice(0, mocks.legendListWindowSize);
     const body = (
       <div
+        data-history-list={props.onEndReached ? "true" : undefined}
         data-testid="legend-list"
         data-total={String(props.data.length)}
         data-mounted={String(windowed.length)}
@@ -198,6 +215,7 @@ vi.mock("@legendapp/list/react-native", () => ({
                 {props.renderItem({ item, index })}
               </div>
             ))}
+        {props.ListFooterComponent}
       </div>
     );
     const ScrollComponent = props.renderScrollComponent;
@@ -214,7 +232,7 @@ vi.mock("react-native-safe-area-context", () => ({
 }));
 vi.mock("@react-navigation/native", () => ({
   useIsFocused: () => mocks.focused,
-  useNavigation: () => ({ dispatch: vi.fn(), goBack: vi.fn() }),
+  useNavigation: () => ({ dispatch: vi.fn(), goBack: vi.fn(), navigate: mocks.navigate }),
 }));
 vi.mock("../settings/components/SettingsEnvironmentFilterHeader", () => ({
   useSettingsEnvironmentMenu: () => mocks.settingsMenu,
@@ -332,6 +350,11 @@ vi.mock("../../components/ui/SheetHeader", () => ({
     </div>
   ),
 }));
+vi.mock("../../native/NativeScrollViewMarker", () => ({
+  NativeScrollView: ({ children }: { children?: ReactNode }) => (
+    <div data-native-scroll="true">{children}</div>
+  ),
+}));
 vi.mock("../../components/ui/ScreenScrollView", () => ({
   ScreenScrollView: ({ children, horizontal }: { children?: ReactNode; horizontal?: boolean }) => {
     mocks.screenScrollViewUsed = true;
@@ -427,8 +450,19 @@ vi.mock("../../state/environments", () => ({
 vi.mock("../../state/library", () => ({ library: {} }));
 vi.mock("../../state/projects", () => ({ environmentProjects: { projectsAtom: {} } }));
 vi.mock("../../state/server", () => ({ serverEnvironment: { configValueAtom: () => ({}) } }));
+vi.mock("../../state/session", () => ({
+  useEnvironmentScope: () => false,
+  readEnvironmentScope: () => false,
+}));
+vi.mock("../../state/remoteComposerStop", () => ({
+  useMobileComposerStopBinding: () => ({ snapshot: { handlesPress: false } }),
+}));
+vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+vi.mock("../threads/ThreadComposerStopFeedback", () => ({
+  ThreadComposerStopFeedback: () => null,
+}));
 vi.mock("../../state/threads", () => ({
-  environmentThreadShells: { threadShellAtom: () => ({}) },
+  environmentThreadShells: { threadShellAtom: () => Atom.make(null) },
   threadEnvironment: { setActivePrompts: {} },
 }));
 vi.mock("../settings/components/ConnectRegistrySettings", () => ({
@@ -503,8 +537,30 @@ import {
   useSkillsManager,
 } from "./useSkillsManager";
 
+function withOperationDefaults(snapshot: SkillsManagerSnapshot): SkillsManagerSnapshot {
+  const { detail, controls } = snapshot;
+  return {
+    ...snapshot,
+    operation: snapshot.operation ?? null,
+    operationHistory: snapshot.operationHistory ?? null,
+    scopeOperations: snapshot.scopeOperations ?? [],
+    unlistedPlacements: snapshot.unlistedPlacements ?? [],
+    controls: {
+      ...controls,
+      openOperationHistory: controls.openOperationHistory ?? {
+        enabled: false,
+        reason: "unsupported",
+      },
+    },
+    detail:
+      detail?.kind === "local" || detail?.kind === "inventory"
+        ? { ...detail, operations: detail.operations ?? [] }
+        : detail,
+  };
+}
+
 function makeStubAdapter(initial: SkillsManagerSnapshot) {
-  let current = initial;
+  let current = withOperationDefaults(initial);
   const listeners = new Set<() => void>();
   const ok = Promise.resolve({ ok: true as const, value: undefined });
   const adapter = {
@@ -585,11 +641,30 @@ function makeStubAdapter(initial: SkillsManagerSnapshot) {
     retryTeams: vi.fn(),
     canUsePackageTools: vi.fn(() => true),
     dispose: vi.fn(),
-  } satisfies SkillsManagerAdapter;
+    openOperation: vi.fn<SkillsManagerParityAdapter["openOperation"]>(() => ok),
+    setOperationChoice: vi.fn<SkillsManagerParityAdapter["setOperationChoice"]>(() => ok),
+    switchOperationToCopy: vi.fn<SkillsManagerParityAdapter["switchOperationToCopy"]>(() => ok),
+    confirmOperation: vi.fn<SkillsManagerParityAdapter["confirmOperation"]>(() => ok),
+    retryOperation: vi.fn<SkillsManagerParityAdapter["retryOperation"]>(() => ok),
+    previewOperationAgain: vi.fn<SkillsManagerParityAdapter["previewOperationAgain"]>(() => ok),
+    refreshOperation: vi.fn<SkillsManagerParityAdapter["refreshOperation"]>(() => ok),
+    previewOperationUndo: vi.fn<SkillsManagerParityAdapter["previewOperationUndo"]>(() => ok),
+    closeOperation: vi.fn(),
+    openOperationHistory: vi.fn<SkillsManagerParityAdapter["openOperationHistory"]>(() => ok),
+    loadMoreOperationHistory: vi.fn<SkillsManagerParityAdapter["loadMoreOperationHistory"]>(
+      () => ok,
+    ),
+    closeOperationHistory: vi.fn(),
+    reopenLocalTools: vi.fn(() => ({ ok: true as const, value: undefined })),
+    openInventoryFile: vi.fn<SkillsManagerParityAdapter["openInventoryFile"]>(() => ({
+      ok: false,
+      error: "not-applicable",
+    })),
+  } satisfies SkillsManagerParityAdapter;
   return {
     adapter,
     publish(next: SkillsManagerSnapshot) {
-      current = next;
+      current = withOperationDefaults(next);
       for (const listener of listeners) listener();
     },
   };
@@ -598,7 +673,7 @@ function makeStubAdapter(initial: SkillsManagerSnapshot) {
 function mountView(
   snapshot: SkillsManagerSnapshot,
   onOpenLabs?: () => void,
-  customAdapter?: SkillsManagerAdapter,
+  customAdapter?: SkillsManagerParityAdapter,
 ) {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   mocks.focused = true;
@@ -610,6 +685,7 @@ function mountView(
   mocks.renderedSettingsMenus = [];
   mocks.horizontalScrollUsed = false;
   mocks.screenScrollViewUsed = false;
+  mocks.reachHistoryEnd = null;
   mocks.lastLegendListData = null;
   mocks.lastLegendListKeyExtractor = null;
   mocks.lastLegendListScrollComponent = null;
@@ -1541,6 +1617,7 @@ function makeRealAdapter(
     name: string,
     request: { environmentId: EnvironmentId; input: unknown },
   ) => Effect.Effect<unknown, { readonly reason: string }> | undefined,
+  placement?: Pick<Parameters<typeof createSkillsShellAdapter>[0], "randomBytes">,
 ) {
   type Inputs = Parameters<typeof createSkillsShellAdapter>[0];
   type Command = keyof Inputs["commands"];
@@ -1570,6 +1647,7 @@ function makeRealAdapter(
               },
             },
             libraryManagement: 1,
+            ...(placement ? { skillPlacementOps: 1 } : {}),
             providers: [
               {
                 instanceId: rcInstance,
@@ -1659,6 +1737,7 @@ function makeRealAdapter(
     commands,
     hasCloudPublicConfig: false,
     connect: () => store,
+    ...placement,
   });
   return {
     registry,
@@ -3735,4 +3814,404 @@ describe("SkillsManagerView Round C & D regressions", () => {
       }
     }
   });
+});
+
+it.each([skillsOperationFixture.readyLink, null])(
+  "uses one Sheet for placement reviews and History (%j)",
+  (operation) => {
+    const snapshot = { ...skillsManagerFixture.draft, detail: null };
+    using screen = mountView(snapshot);
+    act(() =>
+      screen.publish({
+        ...snapshot,
+        operation,
+        operationHistory: skillsOperationHistoryFixture.view,
+      }),
+    );
+    expect(screen.container.querySelectorAll("[data-sheet]")).toHaveLength(1);
+  },
+);
+
+it("supplies native random bytes to the Skills controller", async () => {
+  const stub = makeStubAdapter(skillsManagerFixture.draft);
+  mocks.createSkillsManager.mockReset().mockReturnValue(stub.adapter);
+  using registry = {
+    value: AtomRegistry.make(),
+    [Symbol.dispose]() {
+      this.value.dispose();
+    },
+  };
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  function Probe({ fileViewer }: { fileViewer?: "thread" | "thread-and-draft" }) {
+    useSkillsManager({ context: { ...rcContext(), ...(fileViewer && { fileViewer }) } });
+    return null;
+  }
+  act(() =>
+    root.render(
+      <RegistryContext.Provider value={registry.value}>
+        <Probe />
+      </RegistryContext.Provider>,
+    ),
+  );
+  act(() =>
+    root.render(
+      <RegistryContext.Provider value={registry.value}>
+        <Probe fileViewer="thread-and-draft" />
+      </RegistryContext.Provider>,
+    ),
+  );
+  expect(stub.adapter.setContext).toHaveBeenLastCalledWith(
+    expect.objectContaining({ fileViewer: "thread-and-draft" }),
+  );
+  act(() => root.unmount());
+  const [{ randomBytes }] = mocks.createSkillsManager.mock.calls[0]!;
+  expect(randomBytes).toEqual(expect.any(Function));
+  const context = { ...rcContext(), requestedTab: "environment" as const };
+  using real = makeRealAdapter(
+    context,
+    (name) =>
+      name === "previewSkillOperation"
+        ? Effect.succeed({
+            kind: "ready",
+            action: { kind: "setup" },
+            direction: "forward",
+            reviewId: "a".repeat(32),
+            expiresAt: 1,
+            operationClass: "filesystem",
+            undo: { available: false },
+            readiness: [],
+            targets: [],
+          })
+        : undefined,
+    { randomBytes },
+  );
+  real.adapter.setVisible(true);
+  const [offer] = real.adapter.getSnapshot().scopeOperations;
+  if (!offer) throw new Error("Missing Setup offer");
+  await real.adapter.openOperation(offer.id);
+  expect(real.adapter.getSnapshot().operation).toMatchObject({
+    state: "ready",
+    confirm: { enabled: true },
+  });
+});
+
+it("replaces Create with the review, puts Confirm outside the scroller, and sends the rendered token", async () => {
+  const snapshot = { ...skillsManagerFixture.creationOptions, detail: null };
+  using screen = mountView(snapshot);
+  await screen.press("New skill");
+  expect(screen.container.querySelectorAll("[data-sheet]")).toHaveLength(1);
+  act(() => screen.publish({ ...snapshot, operation: skillsOperationFixture.ready }));
+  expect(screen.container.querySelectorAll("[data-sheet]")).toHaveLength(1);
+  expect(screen.button("Copy")?.getAttribute("aria-checked")).toBe("true");
+  await screen.press("Link");
+  expect(screen.adapter.setOperationChoice).toHaveBeenLastCalledWith({ mode: "link" });
+  const link = {
+    ...skillsOperationFixture.readyLink,
+    confirmToken: "fixture-link-confirm" as SkillsOperationConfirmToken,
+  };
+  act(() => screen.publish({ ...snapshot, operation: link }));
+  expect(screen.container.textContent).toContain(
+    "Some providers may skip links outside the checkout.",
+  );
+  expect(screen.container.textContent).toContain("Claude needs a skill directory alias");
+  expect(screen.button("Confirm")?.closest("[data-scroll]")).toBeNull();
+  await screen.press("Confirm");
+  expect(screen.adapter.confirmOperation).toHaveBeenCalledWith(link.confirmToken);
+});
+
+it("describes a Git rule kept by Forget even if the existing link stays on disk", () => {
+  const operation = {
+    ...skillsOperationFixture.readyLink,
+    title: { ...skillsOperationFixture.readyLink.title, intent: "forget" as const },
+    targets: skillsOperationFixture.readyLink.targets.map((target) => ({
+      ...target,
+      before: "link" as const,
+    })),
+  };
+  using screen = mountView({ ...skillsManagerFixture.draft, operation });
+  expect(screen.container.textContent).toContain(
+    "because another link or operation still uses it.",
+  );
+});
+
+it("renders interruption and repair actions from the snapshot", async () => {
+  const snapshot = {
+    ...skillsManagerFixture.draft,
+    detail: null,
+    controls: {
+      ...skillsManagerFixture.draft.controls,
+      openOperationHistory: { enabled: true, reason: null },
+    } as const,
+    operation: { ...skillsOperationFixture.interrupted, tryAgain: null },
+  };
+  using screen = mountView(snapshot);
+  expect(screen.container.textContent).toContain("The outcome is unknown.");
+  expect(screen.button("Try again")).toBeUndefined();
+  expect(screen.button("Confirm")).toBeUndefined();
+  await screen.press("Operation History");
+  expect(screen.adapter.openOperationHistory).toHaveBeenCalledOnce();
+
+  const correctiveCommand = "git rm --cached .agents/skills/review";
+  act(() =>
+    screen.publish({
+      ...snapshot,
+      operation: { ...skillsOperationFixture.refusedOverwrite, correctiveCommand },
+    }),
+  );
+  expect(
+    [...screen.container.querySelectorAll("[data-selectable]")].some(
+      (node) => node.textContent === correctiveCommand,
+    ),
+  ).toBe(true);
+  await screen.press("Overwrite local edits");
+  expect(screen.adapter.setOperationChoice).toHaveBeenLastCalledWith({ overwriteEdited: true });
+
+  act(() => screen.publish({ ...snapshot, operation: skillsOperationFixture.readyRepair }));
+  expect(screen.container.textContent).toContain("The original checkout is no longer registered.");
+  await screen.press("Acknowledge");
+  expect(screen.adapter.setOperationChoice).toHaveBeenLastCalledWith({
+    disposition: "acknowledge",
+  });
+
+  act(() =>
+    screen.publish({
+      ...snapshot,
+      operation: {
+        ...skillsOperationFixture.ready,
+        setupKeepsDirectories: true,
+        choices: {
+          ...skillsOperationFixture.ready.choices,
+          claudeAlias: { value: false, capability: { enabled: true, reason: null } },
+        },
+      },
+    }),
+  );
+  expect(screen.container.textContent).toContain(
+    "Undo keeps the directories created during setup.",
+  );
+  await screen.press("Set up Claude alias");
+  expect(screen.adapter.setOperationChoice).toHaveBeenLastCalledWith({ claudeAlias: true });
+});
+
+it("keeps History outside the scroll view and retries both page and initial failures", async () => {
+  const snapshot = {
+    ...skillsManagerFixture.draft,
+    detail: null,
+    operationHistory: skillsOperationHistoryFixture.view,
+  };
+  using screen = mountView(snapshot);
+  expect(
+    screen.container.querySelector("[data-history-list]")?.closest("[data-scroll]"),
+  ).toBeNull();
+  const page =
+    Promise.withResolvers<
+      Awaited<ReturnType<SkillsManagerParityAdapter["loadMoreOperationHistory"]>>
+    >();
+  screen.adapter.loadMoreOperationHistory.mockReturnValueOnce(page.promise);
+  act(() => {
+    mocks.reachHistoryEnd?.();
+    mocks.reachHistoryEnd?.();
+  });
+  expect(screen.adapter.loadMoreOperationHistory).toHaveBeenCalledOnce();
+  await act(async () => page.resolve({ ok: false, error: "offline" }));
+  await screen.press("Retry loading more");
+  expect(screen.adapter.loadMoreOperationHistory).toHaveBeenCalledTimes(2);
+  act(() =>
+    screen.publish({
+      ...snapshot,
+      operationHistory: { status: "error", error: "offline", items: [], more: null },
+    }),
+  );
+  const retry = [
+    ...screen.container.querySelectorAll<HTMLButtonElement>("[data-history-list] button"),
+  ].find((button) => button.textContent === "Retry");
+  expect(retry).toBeDefined();
+  await act(async () => retry!.click());
+  expect(screen.adapter.openOperationHistory).toHaveBeenCalledOnce();
+});
+
+it("shows placement parity and uses the model's clear and reopen commands", async () => {
+  using counts = mountView(skillsManagerParityFixture.tabCounts);
+  expect(
+    [...counts.container.querySelectorAll('[role="tab"]')].some((tab) =>
+      /\(\d+\+?\)/u.test(tab.textContent ?? ""),
+    ),
+  ).toBe(true);
+  using delivery = mountView(skillsManagerParityFixture.deliveredInventory);
+  expect(delivery.container.textContent).toContain("Delivered by T3");
+  const reopenSnapshot = skillsManagerParityFixture.localToolsReopen;
+  using reopen = mountView({
+    ...reopenSnapshot,
+    unlistedPlacements: [
+      {
+        id: "p",
+        name: { kind: "package", displayName: "Unlisted package" },
+        mode: "link",
+        intent: "unlinked",
+        observation: "missing",
+        operations: [],
+      },
+    ],
+  });
+  expect(reopen.container.textContent).toContain("Unlisted package");
+  await reopen.press("Reopen Package tools");
+  expect(reopen.adapter.reopenLocalTools).toHaveBeenCalledOnce();
+  using clear = mountView(skillsManagerParityFixture.clearSelection);
+  await clear.press("Clear all");
+  expect(clear.adapter.previewSelectionIntent).toHaveBeenCalledWith("clear");
+});
+
+it("opens the model-validated draft file in NewTaskFile after closing the sheet", async () => {
+  const snapshot = skillsManagerParityFixture.draftOpenFile;
+  using screen = mountView(snapshot);
+  const target = {
+    kind: "draft",
+    environmentId: snapshot.target.environmentId,
+    projectId: rcProject,
+    cwd: "/checkout",
+    path: "/repo/.agents/skills/review/SKILL.md",
+  } as const;
+  screen.adapter.openInventoryFile.mockReturnValue({ ok: true, value: target });
+  mocks.navigate.mockClear();
+  await screen.press("Open file");
+  expect(screen.adapter.closeDetail).toHaveBeenCalledOnce();
+  expect(mocks.navigate).toHaveBeenCalledWith("NewTaskFile", {
+    environmentId: target.environmentId,
+    cwd: target.cwd,
+    path: ["", "repo", ".agents", "skills", "review", "SKILL.md"],
+  });
+});
+
+it("routes sheet close back to History, intercepts submitting dismiss, and clears Q8 file draft", async () => {
+  const snapshot = { ...skillsManagerFixture.draft, detail: null };
+  using screen = mountView(snapshot);
+  act(() =>
+    screen.publish({
+      ...snapshot,
+      operation: skillsOperationFixture.readyLink,
+      operationHistory: skillsOperationHistoryFixture.view,
+    }),
+  );
+  const sheet = screen.container.querySelector("[data-sheet]");
+  expect(sheet?.getAttribute("data-prevent-native-dismiss")).toBe("true");
+  await screen.press("Native dismiss Install · Link");
+  expect(screen.adapter.closeOperation).toHaveBeenCalledOnce();
+  expect(screen.adapter.closeOperationHistory).not.toHaveBeenCalled();
+
+  act(() =>
+    screen.publish({
+      ...snapshot,
+      operation: { state: "submitting", title: skillsOperationFixture.ready.title },
+    }),
+  );
+  const submittingSheet = screen.container.querySelector("[data-sheet]");
+  expect(submittingSheet?.getAttribute("data-prevent-native-dismiss")).toBe("true");
+  await screen.press("Native dismiss Install · Copy");
+  expect(screen.adapter.closeOperation).toHaveBeenCalledTimes(2);
+
+  const inventory = skillsManagerFixture.inventory;
+  if (inventory.detail?.kind !== "inventory") throw new Error("Missing file fixture");
+  const detail = { ...inventory.detail, operations: [], content: "unchanged" };
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const onDraftTargetChange = vi.fn();
+  const launch = { context: rcContext() };
+  const stub = makeStubAdapter({ ...withOperationDefaults(inventory), detail });
+  try {
+    await act(async () =>
+      root.render(
+        <SkillsManagerView
+          adapter={stub.adapter}
+          activeLaunch={launch}
+          onDraftTargetChange={onDraftTargetChange}
+        />,
+      ),
+    );
+    const editBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Edit",
+    );
+    await act(async () => editBtn!.click());
+    const textarea = container.querySelector(
+      'input[aria-label="Skill file content"]',
+    ) as HTMLInputElement;
+    typeValue(textarea, "edited");
+    expect(onDraftTargetChange).toHaveBeenCalledWith("file", launch);
+    act(() =>
+      stub.publish({
+        ...withOperationDefaults(inventory),
+        detail,
+        operation: skillsOperationFixture.ready,
+      }),
+    );
+    expect(container.querySelector('input[aria-label="Skill file content"]')).toBeNull();
+    expect(onDraftTargetChange).toHaveBeenLastCalledWith("file", null);
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
+it("shows inline feedback only when a failed placement call leaves the snapshot unchanged", async () => {
+  const snapshot = {
+    ...skillsManagerFixture.draft,
+    detail: null,
+    controls: {
+      ...skillsManagerFixture.draft.controls,
+      openOperationHistory: { enabled: true, reason: null },
+    } as const,
+    operationHistory: skillsOperationHistoryFixture.view,
+  };
+  using screen = mountView(snapshot);
+  const refresh =
+    Promise.withResolvers<Awaited<ReturnType<SkillsManagerParityAdapter["refreshOperation"]>>>();
+  screen.adapter.refreshOperation.mockReturnValueOnce(refresh.promise);
+  const historyRefresh = [
+    ...screen.container.querySelectorAll<HTMLButtonElement>("[data-history-list] button"),
+  ].find((node) => node.textContent === "Refresh");
+  expect(historyRefresh).toBeDefined();
+  await act(async () => historyRefresh!.click());
+  await act(async () => refresh.resolve({ ok: false, error: "offline" }));
+  expect(screen.container.querySelector('[role="alert"]')?.textContent).toContain(
+    "Offline. Check your connection and try again.",
+  );
+  await screen.press("Close Operation History");
+  expect(screen.container.querySelector('[role="alert"]')).toBeNull();
+
+  act(() =>
+    screen.publish({
+      ...snapshot,
+      operationHistory: null,
+      operation: skillsOperationFixture.ready,
+    }),
+  );
+  screen.adapter.confirmOperation.mockImplementationOnce(async () => {
+    screen.publish({
+      ...snapshot,
+      operationHistory: null,
+      operation: skillsOperationFixture.interrupted,
+    });
+    return { ok: false, error: "operation-failed" };
+  });
+  await screen.press("Confirm");
+  expect(screen.container.textContent).toContain("The outcome is unknown.");
+  expect(
+    [...screen.container.querySelectorAll('[role="alert"]')].some((node) =>
+      node.textContent?.includes("Offline"),
+    ),
+  ).toBe(false);
+
+  const pending = Promise.withResolvers<{ ok: false; error: "target-changed" }>();
+  act(() => screen.publish({ ...snapshot, operationHistory: null, operation: null }));
+  screen.adapter.openOperationHistory.mockImplementationOnce(() => {
+    screen.publish({
+      ...snapshot,
+      operationHistory: null,
+      operation: { state: "preparing", title: skillsOperationFixture.ready.title },
+    });
+    return pending.promise;
+  });
+  await screen.press("Operation History");
+  act(() => screen.publish({ ...snapshot, operationHistory: null, operation: null }));
+  await act(async () => pending.resolve({ ok: false, error: "target-changed" }));
+  expect(screen.container.querySelector('[role="alert"]')).toBeNull();
 });

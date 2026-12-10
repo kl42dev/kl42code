@@ -1,7 +1,7 @@
+import { useNavigation } from "@react-navigation/native";
 import type {
-  SkillsDetail,
   SkillsDraftTarget,
-  SkillsManagerAdapter,
+  SkillsManagerParityAdapter,
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
@@ -27,6 +27,7 @@ import {
   fileReadStatusLabel,
   observationResolutionLabel,
 } from "./skillsLabels";
+import { SkillsOperationOffers, usePlacementOperation } from "./SkillsOperationDetail";
 import { formatSkillsError } from "./skillsReasonLabels";
 
 interface FileEditState {
@@ -38,9 +39,9 @@ interface FileEditState {
 }
 
 export function SkillsInventoryDetail(props: {
-  readonly adapter: SkillsManagerAdapter;
+  readonly adapter: SkillsManagerParityAdapter;
   readonly snapshot: SkillsManagerSnapshot;
-  readonly detail: Extract<SkillsDetail, { readonly kind: "inventory" }>;
+  readonly detail: Extract<SkillsManagerSnapshot["detail"], { readonly kind: "inventory" }>;
   readonly activeLaunch?: SkillsLatchedLaunch | undefined;
   readonly onLeaveGuardChange: (guard: SkillsDetailLeaveGuard | null) => void;
   readonly onRequestCancelEdit: () => void;
@@ -56,6 +57,8 @@ export function SkillsInventoryDetail(props: {
     onDraftTargetChange,
   } = props;
   const gt = useGT();
+  const { run } = usePlacementOperation();
+  const navigation = useNavigation();
   const editorRef = useRef<TextInputInstance>(null);
   const [openedLaunch] = useState<SkillsLatchedLaunch | null>(() => activeLaunch ?? null);
   const [edit, setEdit] = useState<FileEditState | null>(null);
@@ -154,8 +157,32 @@ export function SkillsInventoryDetail(props: {
     onRequestCancelEdit();
   };
 
+  const openFile = detail.openFile;
   return (
     <View className="gap-3">
+      <SkillsOperationOffers
+        offers={detail.operations}
+        onOpen={(id) => run(() => adapter.openOperation(id))}
+      />
+      {openFile ? (
+        <SkillsActionButton
+          capability={openFile.capability}
+          label={gt("Open file")}
+          onPress={() => {
+            const result = adapter.openInventoryFile(openFile.id);
+            if (!result.ok) {
+              setError(formatSkillsError(result.error, gt));
+              return;
+            }
+            const target = result.value;
+            const params = { environmentId: target.environmentId, path: target.path.split("/") };
+            adapter.closeDetail();
+            if (target.kind === "thread")
+              navigation.navigate("ThreadFile", { ...params, threadId: target.threadId });
+            else navigation.navigate("NewTaskFile", { ...params, cwd: target.cwd });
+          }}
+        />
+      ) : null}
       <View className="gap-1">
         <Text className="text-xs font-t3-medium text-foreground-muted">
           {copyIdentitySummary(detail.copyIdentity, gt)}

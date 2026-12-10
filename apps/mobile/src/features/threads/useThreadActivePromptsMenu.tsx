@@ -26,6 +26,7 @@ export function useThreadActivePromptsControl(input: {
           draftProjectId: null,
           isScratch: false,
           requestedTab: "thread",
+          fileViewer: "thread",
         }
       : null;
 
