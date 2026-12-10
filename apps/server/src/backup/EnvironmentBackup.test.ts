@@ -2191,6 +2191,50 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
       const error = yield* Effect.flip(restore);
       assert.propertyVal(error, "reason", "live");
       assert.deepEqual(yield* snapshotHome(fixture.target), before);
+
+      const blankError = yield* Effect.flip(
+        backup.restore({
+          ...archive,
+          baseDir: "   ",
+          replace: false,
+          newIdentity: false,
+        }),
+      );
+      assert.equal(blankError._tag, "EnvironmentBackupError");
+      if (blankError._tag === "EnvironmentBackupError") {
+        assert.equal(blankError.reason, "target");
+      }
+
+      const insideError = yield* Effect.flip(
+        backup.restore({
+          archivePath: path.join(fixture.target, "userdata", "attachments", "in.t3backup"),
+          passphrase: fixture.passphrase,
+          baseDir: fixture.target,
+          replace: true,
+          newIdentity: false,
+        }),
+      );
+      assert.equal(insideError._tag, "EnvironmentBackupError");
+      if (insideError._tag === "EnvironmentBackupError") {
+        assert.equal(insideError.reason, "archive_inside_home");
+      }
+      assert.deepEqual(yield* snapshotHome(fixture.target), before);
+
+      const readError = yield* Effect.flip(
+        backup.restore({
+          archivePath: path.join(fixture.archivePath, "in.t3backup"),
+          passphrase: fixture.passphrase,
+          baseDir: fixture.target,
+          replace: true,
+          newIdentity: false,
+        }),
+      );
+      assert.equal(readError._tag, "BackupCryptoError");
+      if (readError._tag === "BackupCryptoError") {
+        assert.equal(readError.reason, "read");
+      }
+      assert.notInclude(readError.message, "ENOTDIR");
+      assert.deepEqual(yield* snapshotHome(fixture.target), before);
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   );
 

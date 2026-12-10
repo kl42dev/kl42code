@@ -100,7 +100,7 @@ it.effect.each(["empty", "recover original", "recover clone"] as const)(
       ]).pipe(Effect.provide(cliFixtureLayer(fixture, runner)));
       const managerChecks = () =>
         commands.filter(([command]) => command === "launchctl" || command === "systemctl");
-      assert.lengthOf(managerChecks(), 2);
+      assert.lengthOf(managerChecks(), 3);
 
       assert.equal(
         yield* fs.readFileString(path.join(target, "userdata", "environment-id")),
@@ -222,6 +222,26 @@ it.effect.each(["none", "aborted"] as const)("reports %s for backup recover", (s
       pending ? "Aborted the unfinished backup restore." : "No pending backup restore found.",
     );
     assert.isFalse(yield* fs.exists(journal));
+    if (!pending) {
+      const winOutput = yield* Command.runWith(backupCommand, { version: "test" })([
+        "recover",
+        "--base-dir",
+        fixture.baseDir,
+      ]).pipe(
+        Effect.andThen(TestConsole.logLines),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provide(
+          Layer.mergeAll(
+            cliFixtureLayer(fixture, {
+              run: (input) =>
+                Effect.die(new Error(`Unexpected command on win32: ${input.command}`)),
+            }),
+            Layer.fresh(TestConsole.layer),
+          ),
+        ),
+      );
+      assert.include(winOutput, "No pending backup restore found.");
+    }
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
@@ -266,7 +286,7 @@ it.effect("rejects an archive inside the target before reading the passphrase", 
 
 it.effect.each(["running", "old launcher"] as const)("refuses restore for %s", (condition) =>
   Effect.gen(function* () {
-    const { fixture, archive, passphraseFile } = yield* setupCliArchive();
+    const { fixture, archive } = yield* setupCliArchive();
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const runtime = pinnedRuntimePaths(path, fixture.baseDir, "1.0.0", yield* HostProcess.Platform);
@@ -298,7 +318,7 @@ it.effect.each(["running", "old launcher"] as const)("refuses restore for %s", (
       "--base-dir",
       fixture.baseDir,
       "--passphrase-file",
-      passphraseFile,
+      path.join(fixture.fixtureRoot, "missing-passphrase"),
     ]).pipe(
       Effect.provide(
         cliFixtureLayer(fixture, {

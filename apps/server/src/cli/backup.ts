@@ -225,6 +225,8 @@ const restoreCommand = Command.make("restore", {
           "Move the backup archive outside the restore target before restoring.",
         );
       const assertStopped = yield* stoppedCheck(baseDir, paths, "restore");
+      if (assertStopped)
+        yield* assertStopped().pipe(Effect.mapError((error) => cliError(error.message)));
       const passphrase = yield* readPassphrase(flags.passphraseFile, false);
       const recover = `t3 backup recover --base-dir ${hostShellWord(yield* HostProcess.Platform, baseDir)}`;
       const Backup = yield* Effect.promise(() => import("../backup/EnvironmentBackup.ts"));
@@ -259,10 +261,13 @@ const recoverCommand = Command.make("recover", { baseDir: baseDirFlag }).pipe(
       if (Option.isNone(flags.baseDir) || !flags.baseDir.value.trim()) {
         return yield* cliError("Pass an explicit --base-dir <dir> to t3 backup recover.");
       }
+      const platform = yield* HostProcess.Platform;
+      if (!supportsPortableBackup(platform))
+        return yield* Console.log("No pending backup restore found.");
       const baseDir = yield* resolveBaseDir(flags.baseDir.value);
       const paths = yield* deriveServerPaths(baseDir, undefined);
       const assertStopped = yield* stoppedCheck(baseDir, paths, "recover");
-      const recover = `t3 backup recover --base-dir ${hostShellWord(yield* HostProcess.Platform, baseDir)}`;
+      const recover = `t3 backup recover --base-dir ${hostShellWord(platform, baseDir)}`;
       const Backup = yield* Effect.promise(() => import("../backup/EnvironmentBackup.ts"));
       const result = yield* Backup.EnvironmentBackup.use((backup) =>
         backup.recover({ baseDir, ...(assertStopped === undefined ? {} : { assertStopped }) }),
