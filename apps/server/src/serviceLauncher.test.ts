@@ -4393,9 +4393,12 @@ if (process.argv.includes("--live-database-path")) {
     "parks a pending update on %s before probing a runtime",
     ([label, direction, boundary, updateStage]) =>
       Effect.gen(function* () {
-        const fixture = yield* acquireIsolatedHomeFixture("t3-launcher-pending-store-", {
-          createStateDir: true,
-        });
+        const fixture = yield* acquireIsolatedHomeFixture(
+          updateStage === "restore" ? "t3-launcher pending &-" : "t3-launcher-pending-store-",
+          {
+            createStateDir: true,
+          },
+        );
         const { baseDir, stateDir } = fixture;
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -4541,7 +4544,7 @@ process.exit(79);`;
           if (updateStage === "restore") {
             expect.soft(text).toContain("compatible maintenance build");
             expect.soft(text).toContain(baseDir);
-            expect.soft(text).not.toContain("t3 backup recover");
+            expect.soft(text).toContain(`t3 backup recover --base-dir '${baseDir}'`);
           }
           if (updateStage === "foreign")
             expect.soft(text).toContain(path.join(fixture.fixtureRoot, "owner"));

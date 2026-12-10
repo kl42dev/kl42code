@@ -2305,7 +2305,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
       "no callback",
     ] as const)("preserves exit 79 when the maintenance IPC channel is %s", (scenario) =>
       Effect.gen(function* () {
-        const fixture = yield* acquireIsolatedHomeFixture("t3-maintenance-ipc-", {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-maintenance ipc &-", {
           createStateDir: true,
         });
         const fs = yield* FileSystem.FileSystem;
@@ -2357,6 +2357,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         if (refusal._tag === "ServerSecretStoreMaintenanceError") {
           assert.equal(refusal[Runtime.errorExitCode], SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE);
         }
+        assert.include(refusal.message, `t3 backup recover --base-dir '${fixture.baseDir}'`);
         assert.equal(onDisconnect.size, 0);
       }),
     );

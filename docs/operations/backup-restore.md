@@ -396,12 +396,46 @@ before retrying a restore or starting Desktop.
   clone's new scheduled-task webhook URLs. Review restored schedules and queued
   tasks before putting a clone into service.
 
-This build restores V1 archives into legacy homes. A sealed home produces a
-portable V2 archive, including when its secret store is empty. Verify V2 with
-a compatible T3 Code build on macOS or Linux using the archive and its
-passphrase. Keep a verified V1 archive for any rollback that needs an older
-reader. Use a build that supports portable restore before replacing a sealed
-home or restoring a V2 archive.
+On macOS and Linux, restore accepts V1 and portable V2 archives and seals the
+restored secrets with the destination home's key. Restore into an empty home
+or use `--replace` for a settled sealed home. Upgrade a populated legacy
+destination first or choose an empty home. Windows restores V1 into a legacy
+home. Keep a verified V1 archive for rollback to a reader that only supports V1.
+
+Keep the archive outside the destination home, including paths that reach it
+through symlinks. Use a writable local filesystem for sealed restore and
+recovery. APFS, local external volumes, and supported Linux filesystems such
+as ext4, XFS and Btrfs qualify, including encrypted disks and volume roots.
+Network filesystems, FUSE, read-only mounts and nested mounts inside the
+destination are refused.
+
+Sealed restore and recovery on macOS and Linux also require `launchd` or a
+reachable `systemd --user` manager to confirm no T3 Code service owns the home
+(matching `t3 secrets-store`). Hosts without a reachable user service manager,
+such as containers or WSL without systemd, must restore on a host that has one.
+`t3 backup recover` applies to macOS and Linux; on Windows, sealed restore does
+not run and `t3 backup recover` reports no pending restore.
+
+`--replace` keeps the previous managed members in a private rollback folder.
+Create and verify a separate backup before replacement if you need a complete
+copy of the previous environment. Keep the matching key for any sealed data.
+
+### Recover an interrupted restore
+
+Stop the service and quit Desktop for this home. With a compatible maintenance
+build, run `t3 backup recover --base-dir <dir>` using the destination directory
+from the interrupted restore. Recovery needs neither the archive nor its
+passphrase. It discards unfinished staging or completes a committed restore
+and prints any retained rollback path. If recovery reports a conflict, keep the
+home stopped and preserve the journal, staging directory and rollback folder.
+
+Do not run an older build against this home during restore or recovery. Older
+builds can ignore the restore journal and change files such as `service.env`,
+reclaim markers and expired upload data. Restore cannot detect every such
+change, including in-place edits that preserve the checked file metadata.
+Recovery after reboot uses the files' identities on the currently mounted
+volume. Keep the home, staged files and rollback files together on that same
+filesystem even if the OS assigns it a different device number after reboot.
 
 The archive holds a committed SQLite snapshot, settings, identity files,
 `service.env`, T3-managed secrets, Library data, and attachments unless you
@@ -446,7 +480,7 @@ keep its passphrase in a separate store.
 ### Refusals and failures
 
 For argument or flag errors, use `t3 backup create --help`,
-`t3 backup verify --help`, or `t3 backup restore --help`.
+`t3 backup verify --help`, `t3 backup restore --help`, or `t3 backup recover --help`.
 
 | Message                                                                                                                                | What it means and what to do                                                                                                                                                                                                                          |
 | -------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -486,6 +520,14 @@ For argument or flag errors, use `t3 backup create --help`,
 | `Could not migrate or rebuild search in the backup database.`                                                                          | The extracted database could not be prepared for restore. Check scratch space and retry with a compatible build or use another verified archive.                                                                                                      |
 | `Could not prepare the restore target. Check its permissions, disk space, and directory layout.`                                       | Check that the destination and its `userdata` layout are valid, writable, and have room for staging. Fix the target or choose another home.                                                                                                           |
 | `A T3 Code server owns this home or its recorded process is still alive. Stop the server before restoring.`                            | Stop the service or desktop backend that owns the home and wait for its process to exit before retrying.                                                                                                                                              |
+| `Could not verify the service manager has no running T3 Code service.`                                                                 | Run `t3 service status --base-dir <dir>` and verify `systemd --user` or `launchd` can confirm T3 Code is stopped. Hosts without a reachable user service manager cannot run sealed restore or recovery.                                               |
+| `Could not verify the service manager is stopped for this T3 home.`                                                                    | Run `t3 service status --base-dir <dir>`, stop any running service, and ensure `launchd` or `systemd --user` can confirm it exited.                                                                                                                   |
+| `The installed launcher cannot start a sealed secret store. Install a compatible launcher while the home is legacy.`                   | Install a compatible T3 Code launcher (`t3 service status --base-dir <dir>`) before restoring into a managed home.                                                                                                                                    |
+| `Move the backup archive outside the restore target before restoring.`                                                                 | Move the archive outside the destination home and any symlinks resolving into it before retrying.                                                                                                                                                     |
+| `Restore requires a supported local filesystem. Choose a different base directory.`                                                    | Choose a writable local filesystem (APFS, ext4, XFS, Btrfs, or a supported local disk) instead of network, FUSE, read-only, or nested-mount destinations.                                                                                             |
+| `Restore into an empty base directory or upgrade the target secret store to V2.`                                                       | Choose an empty `--base-dir` or upgrade the destination's secret store to V2 first. Sealed restore does not overwrite populated legacy homes.                                                                                                         |
+| `The T3 home at <dir> has an unfinished backup restore. Run \`t3 backup recover --base-dir <dir>\` ...`                                | Keep T3 Code and Desktop stopped, avoid older builds on this home, and run `t3 backup recover --base-dir <dir>` with a compatible maintenance build before starting T3 Code again.                                                                    |
+| `Could not recover the restore safely. Keep the server stopped and preserve the journal and staged state.`                             | Keep the server stopped and preserve the restore journal, staging directory, and rollback folder, then run `t3 backup recover --base-dir <dir>` (keep `--new-identity` if retrying a clone restore).                                                  |
 | `This T3 home already contains state. Use --replace to move it into a rollback folder before restoring.`                               | Choose an empty home, or pass `--replace` if you intend to replace the managed state and keep the previous state for rollback.                                                                                                                        |
 | `Could not publish the restored state. The previous state was kept.`                                                                   | Restore undid the moves it made. Check the destination's permissions and free space, correct the problem, and retry.                                                                                                                                  |
 | `Could not undo all restore changes. Keep the server stopped and inspect the rollback folder at <path>.`                               | Keep T3 stopped. Preserve the printed rollback folder and use it to reconcile the previous state with the partially restored target.                                                                                                                  |
@@ -512,9 +554,11 @@ For argument or flag errors, use `t3 backup create --help`,
    t3 backup restore "$environment_archive" --base-dir "$target_t3_home" --passphrase-file "$environment_passphrase" --new-identity
    ```
 
-   Add `--replace` only to replace an occupied home. T3 moves its previous managed
-   state to a private `backup-rollback-*` folder and prints the path. Keep that
-   folder protected and available until validation is complete.
+   For a replacement drill on macOS or Linux, use a settled sealed destination
+   and verify a separate backup of it before adding `--replace`. Keep the printed
+   `backup-rollback-*` directory protected until validation is complete. If the
+   restore was interrupted, run `t3 backup recover --base-dir "$target_t3_home"`
+   with the service stopped and Desktop fully quit before validating the result.
 
 3. **Compare the environment.** Check a known thread and search result, a Library
    revision and selection, settings and an attachment if one was included.

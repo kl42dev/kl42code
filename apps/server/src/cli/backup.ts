@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -6,9 +7,17 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { Argument, Command, Flag, Prompt } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
+import { FetchHttpClient } from "effect/http";
+
+import packageJson from "../../package.json" with { type: "json" };
+import { isPathInsideHome, supportsPortableBackup } from "../backup/backupLayout.ts";
+import * as BootService from "../cloud/bootService.ts";
+import { deriveServerPaths } from "../config.ts";
 
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import { baseDirFlag } from "./config.ts";
+import { hostShellWord } from "./invocation.ts";
 
 const archiveOptions = {
   archive: Argument.String("archive").pipe(
@@ -125,11 +134,67 @@ const verifyCommand = Command.make("verify", { ...archiveOptions, baseDir: baseD
   ),
 );
 
+const stoppedCheck = Effect.fn("cli.backup.stoppedCheck")(function* (
+  baseDir: string,
+  paths: Effect.Success<ReturnType<typeof deriveServerPaths>>,
+  operation: "restore" | "recover",
+) {
+  const platform = yield* HostProcess.Platform;
+  if (operation === "restore" && !supportsPortableBackup(platform)) return undefined;
+  const Backup = yield* Effect.promise(() => import("../backup/EnvironmentBackup.ts"));
+  const runner = yield* Effect.serviceOption(ProcessRunner.ProcessRunner);
+  const service = yield* BootService.make({
+    ...paths,
+    baseDir,
+    cliVersion: packageJson.version,
+  }).pipe(
+    Effect.provide(FetchHttpClient.layer),
+    Option.isSome(runner)
+      ? Effect.provideService(ProcessRunner.ProcessRunner, runner.value)
+      : Effect.provide(ProcessRunner.layer),
+  );
+  const status = `Run \`t3 service status --base-dir ${hostShellWord(platform, baseDir)}\`.`;
+  const refusal = (message: string) =>
+    new Backup.EnvironmentBackupError({
+      reason: "live",
+      maintenanceMessage: `${message} ${status}`,
+    });
+  return () =>
+    (operation === "recover"
+      ? service.assertStoppedForRecovery
+      : service.assertStoppedForMaintenance
+    ).pipe(
+      Effect.mapError((cause) => refusal(cause.message)),
+      Effect.flatMap((stopped) =>
+        operation === "restore" && stopped.kind === "managed" && stopped.secretStoreGuard !== 2
+          ? refusal(
+              "The installed launcher cannot start a sealed secret store. Install a compatible launcher while the home is legacy.",
+            )
+          : Effect.void,
+      ),
+    );
+});
+
+const backupMaintenanceError = (
+  error: { message: string; _tag: string },
+  recover: string,
+  clone: boolean,
+) =>
+  cliError(
+    error._tag === "EnvironmentBackupError" &&
+      "reason" in error &&
+      error.reason === "restore_conflict"
+      ? `Could not recover the restore safely. Keep the server stopped and preserve the journal and staged state. Run \`${recover}\` with a compatible maintenance build.${clone ? " Keep --new-identity if you need to retry the clone restore." : ""}`
+      : error.message,
+  );
+
 const restoreCommand = Command.make("restore", {
   ...archiveOptions,
   baseDir: baseDirFlag,
   replace: Flag.Boolean("replace").pipe(
-    Flag.withDescription("Move existing state into a private rollback folder before restoring."),
+    Flag.withDescription(
+      "Move managed state into a private rollback folder. Create and verify a separate backup first if you need a complete copy of the previous home.",
+    ),
     Flag.withDefault(false),
   ),
   newIdentity: Flag.Boolean("new-identity").pipe(
@@ -149,18 +214,34 @@ const restoreCommand = Command.make("restore", {
         );
       }
       const baseDir = yield* resolveBaseDir(explicitBaseDir.value);
-      const input = yield* archiveInput(flags);
+      const paths = yield* deriveServerPaths(baseDir, undefined);
+      const archivePath = yield* expandHomePath(flags.archive);
+      const inside = yield* Effect.try({
+        try: () => isPathInsideHome(archivePath, baseDir, paths.stateDir),
+        catch: () => cliError("Could not read the backup archive."),
+      });
+      if (inside)
+        return yield* cliError(
+          "Move the backup archive outside the restore target before restoring.",
+        );
+      const assertStopped = yield* stoppedCheck(baseDir, paths, "restore");
+      if (assertStopped)
+        yield* assertStopped().pipe(Effect.mapError((error) => cliError(error.message)));
+      const passphrase = yield* readPassphrase(flags.passphraseFile, false);
+      const recover = `t3 backup recover --base-dir ${hostShellWord(yield* HostProcess.Platform, baseDir)}`;
       const Backup = yield* Effect.promise(() => import("../backup/EnvironmentBackup.ts"));
       const restored = yield* Backup.EnvironmentBackup.use((backup) =>
         backup.restore({
-          ...input,
+          archivePath,
+          passphrase,
+          ...(assertStopped === undefined ? {} : { assertStopped }),
           baseDir,
           replace: flags.replace,
           newIdentity: flags.newIdentity,
         }),
       ).pipe(
         Effect.provide(Backup.layer),
-        Effect.mapError((error) => cliError(error.message)),
+        Effect.mapError((error) => backupMaintenanceError(error, recover, flags.newIdentity)),
       );
       yield* Console.log(`Restored backup to ${baseDir}.`);
       if (restored.rollbackPath !== undefined) {
@@ -173,9 +254,48 @@ const restoreCommand = Command.make("restore", {
   ),
 );
 
+const recoverCommand = Command.make("recover", { baseDir: baseDirFlag }).pipe(
+  Command.withDescription("Recover an interrupted backup restore while T3 Code is stopped."),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      if (Option.isNone(flags.baseDir) || !flags.baseDir.value.trim()) {
+        return yield* cliError("Pass an explicit --base-dir <dir> to t3 backup recover.");
+      }
+      const platform = yield* HostProcess.Platform;
+      if (!supportsPortableBackup(platform))
+        return yield* Console.log("No pending backup restore found.");
+      const baseDir = yield* resolveBaseDir(flags.baseDir.value);
+      const paths = yield* deriveServerPaths(baseDir, undefined);
+      const assertStopped = yield* stoppedCheck(baseDir, paths, "recover");
+      const recover = `t3 backup recover --base-dir ${hostShellWord(platform, baseDir)}`;
+      const Backup = yield* Effect.promise(() => import("../backup/EnvironmentBackup.ts"));
+      const result = yield* Backup.EnvironmentBackup.use((backup) =>
+        backup.recover({ baseDir, ...(assertStopped === undefined ? {} : { assertStopped }) }),
+      ).pipe(
+        Effect.provide(Backup.layer),
+        Effect.mapError((error) =>
+          backupMaintenanceError(
+            error,
+            recover,
+            "newIdentity" in error && error.newIdentity === true,
+          ),
+        ),
+      );
+      if (result.status === "none") return yield* Console.log("No pending backup restore found.");
+      yield* Console.log(
+        result.status === "aborted"
+          ? "Aborted the unfinished backup restore."
+          : "Recovered the backup restore.",
+      );
+      if (result.rollbackPath !== undefined)
+        yield* Console.log(`Previous state moved to ${result.rollbackPath}.`);
+    }),
+  ),
+);
+
 export const backupCommand = Command.make("backup").pipe(
   Command.withDescription(
-    "Create, verify, or restore encrypted backups of the T3 Code environment.",
+    "Create, verify, restore, or recover encrypted backups of the T3 Code environment.",
   ),
-  Command.withSubcommands([createCommand, verifyCommand, restoreCommand]),
+  Command.withSubcommands([createCommand, verifyCommand, restoreCommand, recoverCommand]),
 );

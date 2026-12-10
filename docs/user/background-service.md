@@ -57,15 +57,19 @@ Both commands prompt for the passphrase without echoing it. For scripts, pass
 restore the archive. Pass `--no-attachments` at creation to omit uploads.
 
 Stop the background service or quit the desktop app before restoring to a home
-it uses. Add `--base-dir <path>` when the source or destination uses a custom
-T3 home.
+it uses. Pass `--base-dir <path>` to specify the destination T3 home.
 
 ```sh
-t3 backup restore environment.t3backup
+t3 backup restore environment.t3backup --base-dir <path>
 ```
 
-Use `--replace` for a destination that already has state. T3 Code prints the
-path to the private rollback folder containing the previous state. Use
+On macOS and Linux, restore into an empty home or pass `--replace` for a
+settled sealed home (upgrade a populated legacy home first, or choose an empty
+home). Create and verify a separate backup first if you need a complete copy of
+the previous environment; `--replace` moves the previous managed state to a
+private rollback folder and prints its path. If a restore is interrupted on
+macOS or Linux, keep T3 Code stopped and run
+`t3 backup recover --base-dir <path>` (no archive or passphrase needed). Use
 `--new-identity` if the original environment will stay in use. Pair clients
 again, set up T3 Connect and Team Host access for the clone, and reconnect
 any peer environments. Use the clone's new webhook URLs for scheduled tasks.

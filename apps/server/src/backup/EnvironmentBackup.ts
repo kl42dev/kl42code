@@ -60,9 +60,14 @@ import {
   MAX_BACKUP_RECORD_BYTES,
   PORTABLE_BACKUP_RECORD_OVERHEAD,
   REPLACED_BACKUP_PATHS,
+  isPathInsideHome,
   supportsPortableBackup,
 } from "./backupLayout.ts";
-import { recoverRestoredHome, type RecoverInput } from "./backupRestoreEngine.ts";
+import {
+  recoverRestoredHome,
+  restoreSealedHome,
+  type RecoverInput,
+} from "./backupRestoreEngine.ts";
 import {
   BackupTarError,
   extractBackupTar,
@@ -92,6 +97,7 @@ export class EnvironmentBackupError extends Schema.TaggedError<
     "legacy_target",
     "restore_conflict",
   ]),
+  maintenanceMessage: Schema.optional(Schema.String),
   serviceUpdateMessage: Schema.optional(Schema.String),
   newIdentity: Schema.optional(Schema.Boolean),
   migrationId: Schema.optional(Schema.Int),
@@ -109,7 +115,10 @@ export class EnvironmentBackupError extends Schema.TaggedError<
       case "target":
         return "Could not prepare the restore target. Check its permissions, disk space, and directory layout.";
       case "live":
-        return "A T3 Code server owns this home or its recorded process is still alive. Stop the server before restoring.";
+        return (
+          this.maintenanceMessage ??
+          "A T3 Code server owns this home or its recorded process is still alive. Stop the server before restoring."
+        );
       case "service_update_pending":
         return (
           this.serviceUpdateMessage ??
@@ -210,6 +219,7 @@ interface RestoreInput extends ArchiveInput {
   readonly baseDir: string;
   readonly replace: boolean;
   readonly newIdentity: boolean;
+  readonly assertStopped?: () => Effect.Effect<void, EnvironmentBackupError>;
 }
 
 export class EnvironmentBackup extends Context.Service<
@@ -785,13 +795,20 @@ const make = Effect.gen(function* () {
     return { rollbackPath };
   }, Effect.uninterruptible);
 
-  const restore: EnvironmentBackup["Service"]["restore"] = Effect.fn("EnvironmentBackup.restore")(
-    function* (input) {
+  const restoreLegacy = Effect.fn("EnvironmentBackup.restoreLegacy")(
+    function* (input: RestoreInput) {
+      if (!input.baseDir.trim()) return yield* new EnvironmentBackupError({ reason: "target" });
       const baseDir = path.resolve(input.baseDir);
       const { stateDir, serverRuntimeStatePath } = yield* deriveServerPaths(
         baseDir,
         undefined,
       ).pipe(Effect.provideContext(dependencies));
+      const inside = yield* Effect.try({
+        try: () => isPathInsideHome(path.resolve(input.archivePath), baseDir, stateDir),
+        catch: (cause) => new BackupCryptoError({ reason: "read", cause }),
+      });
+      if (inside) return yield* new EnvironmentBackupError({ reason: "archive_inside_home" });
+      yield* input.assertStopped?.() ?? Effect.void;
       yield* SecretStoreAdmission.checkServiceUpdateAdmission(baseDir, stateDir);
       // Fail fast on coordination files only if a live server already owns the target.
       if (yield* checkTarget(stateDir, serverRuntimeStatePath)) {
@@ -845,6 +862,7 @@ const make = Effect.gen(function* () {
         busyTimeoutMs: 250,
         createIfMissing: true,
       });
+      yield* input.assertStopped?.() ?? Effect.void;
       const existing = yield* existingState(baseDir, input.replace);
       const staged = yield* stageOnTargetVolume(stage, baseDir);
       return yield* Effect.gen(function* () {
@@ -891,6 +909,18 @@ const make = Effect.gen(function* () {
           : Effect.fail(cause),
     }),
   );
+
+  const restore = Effect.fn("EnvironmentBackup.restore")(function* (input: RestoreInput) {
+    return yield* supportsPortableBackup(yield* HostProcess.Platform)
+      ? restoreSealedHome(input).pipe(
+          provideDefaultProcessRunner,
+          Effect.provideContext(dependencies),
+          Effect.catchTags({
+            PlatformError: (cause) => new EnvironmentBackupError({ reason: "target", cause }),
+          }),
+        )
+      : restoreLegacy(input);
+  });
 
   const recover = Effect.fn("EnvironmentBackup.recover")((input: RecoverInput) =>
     recoverRestoredHome(input).pipe(
