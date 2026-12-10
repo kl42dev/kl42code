@@ -27,7 +27,7 @@ import {
   fileReadStatusLabel,
   observationResolutionLabel,
 } from "./skillsLabels";
-import { SkillsOperationOffers } from "./SkillsOperationDetail";
+import { SkillsOperationOffers, usePlacementOperation } from "./SkillsOperationDetail";
 import { formatSkillsError } from "./skillsReasonLabels";
 
 interface FileEditState {
@@ -57,6 +57,7 @@ export function SkillsInventoryDetail(props: {
     onDraftTargetChange,
   } = props;
   const gt = useGT();
+  const { run } = usePlacementOperation();
   const navigation = useNavigation();
   const editorRef = useRef<TextInputInstance>(null);
   const [openedLaunch] = useState<SkillsLatchedLaunch | null>(() => activeLaunch ?? null);
@@ -161,7 +162,7 @@ export function SkillsInventoryDetail(props: {
     <View className="gap-3">
       <SkillsOperationOffers
         offers={detail.operations}
-        onOpen={(id) => void adapter.openOperation(id)}
+        onOpen={(id) => run(() => adapter.openOperation(id))}
       />
       {openFile ? (
         <SkillsActionButton
@@ -175,6 +176,7 @@ export function SkillsInventoryDetail(props: {
             }
             const target = result.value;
             const params = { environmentId: target.environmentId, path: target.path.split("/") };
+            adapter.closeDetail();
             if (target.kind === "thread")
               navigation.navigate("ThreadFile", { ...params, threadId: target.threadId });
             else navigation.navigate("NewTaskFile", { ...params, cwd: target.cwd });

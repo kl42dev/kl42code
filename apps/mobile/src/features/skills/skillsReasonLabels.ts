@@ -260,7 +260,7 @@ export function operationIntentLabel(intent: SkillsOperationTitle["intent"], gt:
     install: gt("Install"),
     update: gt("Update"),
     "remove-copy": gt("Remove copy"),
-    unlink: gt("Unlink"),
+    unlink: gt("Unlink", { $context: "Remove a skill link" }),
     relink: gt("Relink"),
     forget: gt("Forget placement"),
   }[intent];
@@ -271,7 +271,10 @@ export function operationTitleLabel(title: SkillsOperationTitle, gt: GtFn) {
   const action = title.mode
     ? gt("{action} · {mode}", {
         action: intent,
-        mode: title.mode === "copy" ? gt("Copy") : gt("Link"),
+        mode:
+          title.mode === "copy"
+            ? gt("Copy", { $context: "Skill placement mode: a copy" })
+            : gt("Link"),
       })
     : intent;
   if (title.direction === "undo") return gt("Undo · {action}", { action });

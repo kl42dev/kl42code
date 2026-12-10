@@ -1,15 +1,20 @@
+import { LegendList } from "@legendapp/list/react-native";
 import type {
   SkillsManagerParityAdapter,
   SkillsOperationHistoryView,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
 import { useRef, useState } from "react";
-// oxlint-disable-next-line eslint/no-restricted-imports -- History is a native Sheet child with its own scroll surface.
-import { FlatList, View } from "react-native";
+import { View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
-import { SkillsOperationActions, SkillsOperationButton } from "./SkillsOperationDetail";
+import { NativeScrollView } from "../../native/NativeScrollViewMarker";
+import {
+  SkillsOperationActions,
+  SkillsOperationButton,
+  usePlacementOperation,
+} from "./SkillsOperationDetail";
 import { runWithFinally } from "./skillsDetailTypes";
 import {
   formatPlacementError,
@@ -29,6 +34,7 @@ export function SkillsOperationHistory({
   readonly bottom: number;
 }) {
   const gt = useGT();
+  const { run } = usePlacementOperation();
   const paging = useRef(false);
   const [pageError, setPageError] = useState<string | null>(null);
   const loadMore = async () => {
@@ -50,7 +56,8 @@ export function SkillsOperationHistory({
 
   const error = history.error ? formatSkillsError(history.error, gt) : pageError;
   return (
-    <FlatList
+    <LegendList
+      renderScrollComponent={NativeScrollView}
       className="flex-1"
       contentInsetAdjustmentBehavior="automatic"
       contentContainerStyle={{
@@ -60,6 +67,8 @@ export function SkillsOperationHistory({
         gap: 12,
       }}
       data={history.items}
+      estimatedItemSize={120}
+      extraData={{ gt, adapter, run }}
       keyExtractor={(item) => item.opId}
       onEndReached={() => {
         if (!pageError && !history.error) void loadMore();
@@ -87,7 +96,9 @@ export function SkillsOperationHistory({
             <SkillsOperationButton
               capability={history.more ?? { enabled: true, reason: null }}
               label={history.more ? gt("Retry loading more") : gt("Retry")}
-              onPress={() => void (history.more ? loadMore() : adapter.openOperationHistory())}
+              onPress={() =>
+                history.more ? void loadMore() : run(() => adapter.openOperationHistory())
+              }
             />
           </View>
         ) : undefined

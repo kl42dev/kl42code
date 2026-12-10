@@ -4,11 +4,13 @@ import type {
   SkillsOperationHistoryItem,
   SkillsOperationOffer,
   SkillsOperationOfferId,
+  SkillsOperationResult,
   SkillsOperationTargetView,
   SkillsOperationView,
   SkillsRepairDisposition,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
+import { createContext, use, useState } from "react";
 import { View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -17,6 +19,8 @@ import { Button, type ButtonProps } from "../../components/ui/Button";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { SkillsActionButton, SkillsRadioPill } from "./SkillsControlPrimitives";
 import {
+  formatPlacementError,
+  formatSkillsError,
   operationDispositionLabel,
   operationGitLabel,
   operationInterruptionLabel,
@@ -25,6 +29,45 @@ import {
   operationIntentLabel,
   operationUnavailableLabel,
 } from "./skillsReasonLabels";
+
+export type RunPlacementOperation = (call: () => Promise<SkillsOperationResult>) => void;
+export interface PlacementOperationControl {
+  readonly run: RunPlacementOperation;
+  readonly clear: () => void;
+}
+export const PlacementOperationContext = createContext<PlacementOperationControl>({
+  run: (call) => void call(),
+  clear: () => {},
+});
+export const usePlacementOperation = () => use(PlacementOperationContext);
+
+export function useRunPlacementOperation(adapter: SkillsManagerParityAdapter) {
+  const gt = useGT();
+  const [error, setError] = useState<string | null>(null);
+  const run: RunPlacementOperation = (call) => {
+    setError(null);
+    const before = adapter.getSnapshot();
+    const pending = call();
+    const afterCall = adapter.getSnapshot().operation;
+    const preparing =
+      afterCall !== before.operation && afterCall?.state === "preparing" ? afterCall : null;
+    void pending.then(
+      (result) => {
+        if (result.ok) return;
+        const after = adapter.getSnapshot();
+        if (result.error === "target-changed" && preparing && after.operation !== preparing) return;
+        if (
+          after.operation === before.operation &&
+          after.operationHistory === before.operationHistory
+        ) {
+          setError(formatPlacementError(result.error, gt));
+        }
+      },
+      () => setError(formatSkillsError("operation-failed", gt)),
+    );
+  };
+  return { error, run, clear: () => setError(null) };
+}
 
 export function SkillsOperationButton(props: {
   readonly label: string;
@@ -88,6 +131,7 @@ function RepairChoices(props: {
   readonly selected: SkillsRepairDisposition | null;
 }) {
   const gt = useGT();
+  const { run } = usePlacementOperation();
   return props.choices.length ? (
     <View accessibilityRole="radiogroup" className="flex-row flex-wrap gap-2">
       {props.choices.map(({ value, capability }) => (
@@ -96,7 +140,7 @@ function RepairChoices(props: {
           label={operationDispositionLabel(value, gt)}
           {...choiceProps(capability, gt)}
           selected={value === props.selected}
-          onPress={() => void props.adapter.setOperationChoice({ disposition: value })}
+          onPress={() => run(() => props.adapter.setOperationChoice({ disposition: value }))}
         />
       ))}
     </View>
@@ -109,6 +153,7 @@ function OperationTarget(props: {
 }) {
   const gt = useGT();
   const { target } = props;
+  const git = operationGitLabel(target, props.removing, gt);
   const entry = {
     absent: gt("Absent"),
     directory: gt("Directory"),
@@ -126,7 +171,7 @@ function OperationTarget(props: {
         {gt("{before} → {after}", { before: entry[target.before], after: entry[target.after] })}
       </Text>
       {target.revisionChange ? <Text>{gt("The skill revision changes.")}</Text> : null}
-      <Text>{operationGitLabel(target, props.removing, gt)}</Text>
+      {git ? <Text>{git}</Text> : null}
       {!target.undoAvailable ? <Text>{gt("Undo is unavailable for this target.")}</Text> : null}
       {target.notice && target.notice !== "claude-alias" ? (
         <Text>{operationReasonLabel(target.notice, gt)}</Text>
@@ -145,6 +190,7 @@ export function SkillsOperationDetail({
   readonly historyCapability: SkillsOperationCapability;
 }) {
   const gt = useGT();
+  const { run } = usePlacementOperation();
   if (view.state === "preparing" || view.state === "submitting")
     return (
       <View className="items-center gap-2 py-6">
@@ -158,14 +204,14 @@ export function SkillsOperationDetail({
     <SkillsOperationButton
       label={gt("Switch to Copy")}
       capability={capability}
-      onPress={() => void adapter.switchOperationToCopy()}
+      onPress={() => run(() => adapter.switchOperationToCopy())}
     />
   );
   const history = (capability: SkillsOperationCapability) => (
     <SkillsOperationButton
       label={gt("Operation History")}
       capability={historyCapability.enabled ? capability : historyCapability}
-      onPress={() => void adapter.openOperationHistory()}
+      onPress={() => run(() => adapter.openOperationHistory())}
     />
   );
   if (view.state === "ready") {
@@ -177,10 +223,14 @@ export function SkillsOperationDetail({
             {choices.modes.map(({ mode, capability }) => (
               <SkillsRadioPill
                 key={mode}
-                label={mode === "copy" ? gt("Copy") : gt("Link")}
+                label={
+                  mode === "copy"
+                    ? gt("Copy", { $context: "Skill placement mode: a copy" })
+                    : gt("Link")
+                }
                 {...choiceProps(capability, gt)}
                 selected={mode === choices.selectedMode}
-                onPress={() => void adapter.setOperationChoice({ mode })}
+                onPress={() => run(() => adapter.setOperationChoice({ mode }))}
               />
             ))}
           </View>
@@ -192,7 +242,9 @@ export function SkillsOperationDetail({
               accessibilityLabel={gt("Set up Claude alias")}
               value={choices.claudeAlias.value}
               disabled={!choices.claudeAlias.capability.enabled}
-              onValueChange={(claudeAlias) => void adapter.setOperationChoice({ claudeAlias })}
+              onValueChange={(claudeAlias) =>
+                run(() => adapter.setOperationChoice({ claudeAlias }))
+              }
             />
           </View>
         ) : null}
@@ -268,7 +320,7 @@ export function SkillsOperationDetail({
           <SkillsOperationButton
             label={gt("Try again")}
             capability={view.tryAgain}
-            onPress={() => void adapter.retryOperation()}
+            onPress={() => run(() => adapter.retryOperation())}
           />
           {history(view.openHistory)}
         </>
@@ -283,7 +335,7 @@ export function SkillsOperationDetail({
           <SkillsOperationButton
             label={gt("Overwrite local edits")}
             capability={view.overwriteEdited}
-            onPress={() => void adapter.setOperationChoice({ overwriteEdited: true })}
+            onPress={() => run(() => adapter.setOperationChoice({ overwriteEdited: true }))}
           />
           <RepairChoices
             adapter={adapter}
@@ -295,7 +347,7 @@ export function SkillsOperationDetail({
       <SkillsOperationButton
         label={gt("Preview again")}
         capability={view.previewAgain}
-        onPress={() => void adapter.previewOperationAgain()}
+        onPress={() => run(() => adapter.previewOperationAgain())}
       />
     </View>
   );
@@ -311,6 +363,7 @@ export function SkillsOperationActions({
   };
 }) {
   const gt = useGT();
+  const { run } = usePlacementOperation();
   const { opId, refresh, undo, repair } = operation;
   const action = (
     label: string,
@@ -319,9 +372,9 @@ export function SkillsOperationActions({
   ) => <SkillsOperationButton label={label} capability={capability} onPress={onPress} />;
   return (
     <View className="flex-row flex-wrap gap-2">
-      {action(gt("Refresh"), refresh, () => void adapter.refreshOperation(opId))}
-      {action(gt("Undo"), undo, () => void adapter.previewOperationUndo(opId, "undo"))}
-      {action(gt("Repair"), repair, () => void adapter.previewOperationUndo(opId, "repair"))}
+      {action(gt("Refresh"), refresh, () => run(() => adapter.refreshOperation(opId)))}
+      {action(gt("Undo"), undo, () => run(() => adapter.previewOperationUndo(opId, "undo")))}
+      {action(gt("Repair"), repair, () => run(() => adapter.previewOperationUndo(opId, "repair")))}
     </View>
   );
 }
@@ -336,6 +389,7 @@ export function SkillsOperationFooter({
   readonly view: Extract<SkillsOperationView, { state: "ready" }>;
 }) {
   const gt = useGT();
+  const { run, clear } = usePlacementOperation();
   return (
     <View
       className="flex-row flex-wrap gap-2 border-t border-border bg-sheet px-5 pt-3"
@@ -345,13 +399,16 @@ export function SkillsOperationFooter({
         size="compact"
         tone="secondary"
         label={gt("Cancel")}
-        onPress={adapter.closeOperation}
+        onPress={() => {
+          clear();
+          adapter.closeOperation();
+        }}
       />
       <SkillsOperationButton
         tone="primary"
         label={gt("Confirm")}
         capability={view.confirm}
-        onPress={() => void adapter.confirmOperation(view.confirmToken)}
+        onPress={() => run(() => adapter.confirmOperation(view.confirmToken))}
       />
     </View>
   );

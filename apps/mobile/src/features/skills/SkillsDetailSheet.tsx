@@ -21,7 +21,11 @@ import { SkillsInstructionsDetail } from "./SkillsInstructionsDetail";
 import { SkillsInventoryDetail } from "./SkillsInventoryDetail";
 import { SkillsLocalDetail } from "./SkillsLocalDetail";
 import { SkillsLocalPackageTools } from "./SkillsLocalPackageTools";
-import { SkillsOperationDetail, SkillsOperationFooter } from "./SkillsOperationDetail";
+import {
+  SkillsOperationDetail,
+  SkillsOperationFooter,
+  usePlacementOperation,
+} from "./SkillsOperationDetail";
 import { SkillsOperationHistory } from "./SkillsOperationHistory";
 import { SkillsPinsDetail } from "./SkillsPinsDetail";
 import { SkillsPublishReviewDetail, SkillsPullReviewDetail } from "./SkillsReviewDetail";
@@ -73,8 +77,11 @@ export function SkillsDetailSheet(props: {
   readonly activeLaunch?: SkillsLatchedLaunch | undefined;
   readonly onOpenLabs?: (() => void) | undefined;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
+  readonly operationError?: string | null | undefined;
 }) {
-  const { adapter, snapshot, activeLaunch, onOpenLabs, onDraftTargetChange } = props;
+  const { adapter, snapshot, activeLaunch, onOpenLabs, onDraftTargetChange, operationError } =
+    props;
+  const { clear } = usePlacementOperation();
   const { detail, operation, operationHistory } = snapshot;
   const resolvedToolsTarget = detail?.kind === "package" ? detail.target : snapshot.toolsTarget;
   const open =
@@ -103,6 +110,7 @@ export function SkillsDetailSheet(props: {
   const childGuard = slotChanged ? null : guardEntry;
 
   const close = () => {
+    clear();
     if (operation !== null) return adapter.closeOperation();
     if (operationHistory !== null) return adapter.closeOperationHistory();
     return detail === null || detail.kind === "package"
@@ -341,6 +349,11 @@ export function SkillsDetailSheet(props: {
       onRequestClose={interceptClose ? requestClose : undefined}
       onClose={close}
     >
+      {operationError ? (
+        <Text accessibilityRole="alert" className="px-5 pt-3 text-xs text-danger-foreground">
+          {operationError}
+        </Text>
+      ) : null}
       {operation ? (
         <Fragment key={instanceKey}>
           <ScrollView

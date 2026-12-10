@@ -19,7 +19,7 @@ import {
   selectedComponentsLabel,
   selectionChangeLabel,
 } from "./skillsLibraryLabels";
-import { SkillsOperationOffers } from "./SkillsOperationDetail";
+import { SkillsOperationOffers, usePlacementOperation } from "./SkillsOperationDetail";
 import { formatSkillsError } from "./skillsReasonLabels";
 
 export function SkillsLocalDetail(props: {
@@ -29,6 +29,7 @@ export function SkillsLocalDetail(props: {
 }) {
   const { adapter, snapshot, detail } = props;
   const gt = useGT();
+  const { run } = usePlacementOperation();
   const [feedback, setFeedback] = useState<string | null>(null);
   const [reviewTargetId, setReviewTargetId] = useState<SkillsTargetId | null>(null);
   const { summary } = detail.revision;
@@ -84,7 +85,7 @@ export function SkillsLocalDetail(props: {
       ) : null}
       <SkillsOperationOffers
         offers={detail.operations}
-        onOpen={(id) => void adapter.openOperation(id)}
+        onOpen={(id) => run(() => adapter.openOperation(id))}
       />
       <View className="gap-2 rounded-xl border border-border bg-card p-3">
         <Text className="text-xs font-t3-semibold text-foreground">{gt("Project selection")}</Text>

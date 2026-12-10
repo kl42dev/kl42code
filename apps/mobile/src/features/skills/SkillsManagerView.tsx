@@ -22,7 +22,11 @@ import { SkillsConnectLaunchBanner, SkillsFileReceiptBanner } from "./SkillsBann
 import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { SkillsCreateSheet } from "./SkillsCreateSheet";
 import { SkillsDetailSheet } from "./SkillsDetailSheet";
-import { SkillsOperationOffers } from "./SkillsOperationDetail";
+import {
+  PlacementOperationContext,
+  SkillsOperationOffers,
+  useRunPlacementOperation,
+} from "./SkillsOperationDetail";
 import { SkillsRowItem, SkillsSourceStrip } from "./SkillsResultsList";
 import type { SkillsDraftTargetChange, SkillsLatchedLaunch } from "./skillsDetailTypes";
 import { emptyReasonLabel, tabLabel } from "./skillsLabels";
@@ -50,13 +54,19 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
   const [createOpen, setCreateOpen] = useState(false);
   const showingOperation = snapshot.operation !== null || snapshot.operationHistory !== null;
   if (createOpen && showingOperation) setCreateOpen(false);
+  const opFeedback = useRunPlacementOperation(adapter);
+  const sheetOpen =
+    !createOpen && (showingOperation || snapshot.detail !== null || snapshot.toolsTarget !== null);
   const openHistory = snapshot.controls.openOperationHistory;
   const openPlacement = (id: SkillsOperationOfferId) => {
     setCreateOpen(false);
-    void adapter.openOperation(id);
+    opFeedback.run(() => adapter.openOperation(id));
   };
   const reopen = snapshot.reopenLocalTools;
-  const placementMode = { copy: gt("Copy"), link: gt("Link") };
+  const placementMode = {
+    copy: gt("Copy", { $context: "Skill placement mode: a copy" }),
+    link: gt("Link"),
+  };
   const placementObservation = {
     present: gt("Present"),
     missing: gt("Missing"),
@@ -278,7 +288,10 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
       <SkillsActionsBar
         adapter={adapter}
         snapshot={snapshot}
-        onOpenCreate={() => setCreateOpen(true)}
+        onOpenCreate={() => {
+          opFeedback.clear();
+          setCreateOpen(true);
+        }}
       />
       {openHistory.reason !== "unsupported" && openHistory.reason !== "not-applicable" ? (
         <SkillsActionButton
@@ -286,11 +299,16 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
           label={gt("Operation History")}
           onPress={() => {
             setCreateOpen(false);
-            void adapter.openOperationHistory();
+            opFeedback.run(() => adapter.openOperationHistory());
           }}
         />
       ) : null}
       <SkillsOperationOffers offers={snapshot.scopeOperations} onOpen={openPlacement} />
+      {opFeedback.error && !sheetOpen ? (
+        <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+          {opFeedback.error}
+        </Text>
+      ) : null}
       {reopen ? (
         <View className="gap-1">
           <Text style={{ writingDirection: "auto" }}>{reopen.displayName}</Text>
@@ -353,41 +371,44 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
   ) : null;
 
   return (
-    <View className="flex-1">
-      <LegendList
-        renderScrollComponent={ScreenScrollView}
-        className="flex-1"
-        contentInsetAdjustmentBehavior="automatic"
-        keyboardDismissMode="on-drag"
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) + 24 }}
-        data={snapshot.rows}
-        estimatedItemSize={116}
-        keyExtractor={rowKey}
-        ListHeaderComponent={listHeader}
-        ListEmptyComponent={emptyComponent}
-        renderItem={renderItem}
-      />
+    <PlacementOperationContext value={opFeedback}>
+      <View className="flex-1">
+        <LegendList
+          renderScrollComponent={ScreenScrollView}
+          className="flex-1"
+          contentInsetAdjustmentBehavior="automatic"
+          keyboardDismissMode="on-drag"
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) + 24 }}
+          data={snapshot.rows}
+          estimatedItemSize={116}
+          keyExtractor={rowKey}
+          ListHeaderComponent={listHeader}
+          ListEmptyComponent={emptyComponent}
+          renderItem={renderItem}
+        />
 
-      {!createOpen ? (
-        <SkillsDetailSheet
-          adapter={adapter}
-          snapshot={snapshot}
-          activeLaunch={activeLaunch}
-          onOpenLabs={onOpenLabs}
-          onDraftTargetChange={onDraftTargetChange}
-        />
-      ) : null}
-      {createOpen && !showingOperation ? (
-        <SkillsCreateSheet
-          adapter={adapter}
-          snapshot={snapshot}
-          activeLaunch={activeLaunch}
-          onClose={() => setCreateOpen(false)}
-          onDraftTargetChange={onDraftTargetChange}
-        />
-      ) : null}
-    </View>
+        {!createOpen ? (
+          <SkillsDetailSheet
+            adapter={adapter}
+            snapshot={snapshot}
+            activeLaunch={activeLaunch}
+            onOpenLabs={onOpenLabs}
+            onDraftTargetChange={onDraftTargetChange}
+            operationError={opFeedback.error}
+          />
+        ) : null}
+        {createOpen && !showingOperation ? (
+          <SkillsCreateSheet
+            adapter={adapter}
+            snapshot={snapshot}
+            activeLaunch={activeLaunch}
+            onClose={() => setCreateOpen(false)}
+            onDraftTargetChange={onDraftTargetChange}
+          />
+        ) : null}
+      </View>
+    </PlacementOperationContext>
   );
 }

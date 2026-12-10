@@ -117,29 +117,6 @@ vi.mock("react-native", () => ({
     },
   },
   KeyboardAvoidingView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  FlatList: <T,>({
-    data,
-    renderItem,
-    keyExtractor,
-    onEndReached,
-    ListFooterComponent,
-  }: {
-    data: readonly T[];
-    renderItem: (input: { item: T }) => ReactNode;
-    keyExtractor: (item: T) => string;
-    onEndReached: () => void;
-    ListFooterComponent: ReactNode;
-  }) => {
-    mocks.reachHistoryEnd = onEndReached;
-    return (
-      <div data-history-list>
-        {data.map((item) => (
-          <div key={keyExtractor(item)}>{renderItem({ item })}</div>
-        ))}
-        {ListFooterComponent}
-      </div>
-    );
-  },
   ScrollView: ({ children, horizontal }: { children?: ReactNode; horizontal?: boolean }) => {
     if (horizontal) mocks.horizontalScrollUsed = true;
     return <div data-scroll="vertical">{children}</div>;
@@ -208,17 +185,24 @@ vi.mock("@legendapp/list/react-native", () => ({
     }>;
     readonly ListHeaderComponent?: ReactNode;
     readonly ListEmptyComponent?: ReactNode;
+    readonly ListFooterComponent?: ReactNode;
+    readonly onEndReached?: (() => void) | undefined;
     readonly horizontal?: boolean;
   }) => {
-    mocks.lastLegendListData = props.data;
-    mocks.lastLegendListKeyExtractor = props.keyExtractor as (
-      item: unknown,
-      index: number,
-    ) => string;
-    mocks.lastLegendListScrollComponent = props.renderScrollComponent ?? null;
+    if (props.onEndReached) {
+      mocks.reachHistoryEnd = props.onEndReached;
+    } else {
+      mocks.lastLegendListData = props.data;
+      mocks.lastLegendListKeyExtractor = props.keyExtractor as (
+        item: unknown,
+        index: number,
+      ) => string;
+      mocks.lastLegendListScrollComponent = props.renderScrollComponent ?? null;
+    }
     const windowed = props.data.slice(0, mocks.legendListWindowSize);
     const body = (
       <div
+        data-history-list={props.onEndReached ? "true" : undefined}
         data-testid="legend-list"
         data-total={String(props.data.length)}
         data-mounted={String(windowed.length)}
@@ -231,6 +215,7 @@ vi.mock("@legendapp/list/react-native", () => ({
                 {props.renderItem({ item, index })}
               </div>
             ))}
+        {props.ListFooterComponent}
       </div>
     );
     const ScrollComponent = props.renderScrollComponent;
@@ -363,6 +348,11 @@ vi.mock("../../components/ui/SheetHeader", () => ({
       <span>{title}</span>
       <button onClick={onClose}>Close root sheet</button>
     </div>
+  ),
+}));
+vi.mock("../../native/NativeScrollViewMarker", () => ({
+  NativeScrollView: ({ children }: { children?: ReactNode }) => (
+    <div data-native-scroll="true">{children}</div>
   ),
 }));
 vi.mock("../../components/ui/ScreenScrollView", () => ({
@@ -651,16 +641,16 @@ function makeStubAdapter(initial: SkillsManagerSnapshot) {
     retryTeams: vi.fn(),
     canUsePackageTools: vi.fn(() => true),
     dispose: vi.fn(),
-    openOperation: vi.fn(() => ok),
-    setOperationChoice: vi.fn(() => ok),
-    switchOperationToCopy: vi.fn(() => ok),
-    confirmOperation: vi.fn(() => ok),
-    retryOperation: vi.fn(() => ok),
-    previewOperationAgain: vi.fn(() => ok),
-    refreshOperation: vi.fn(() => ok),
-    previewOperationUndo: vi.fn(() => ok),
+    openOperation: vi.fn<SkillsManagerParityAdapter["openOperation"]>(() => ok),
+    setOperationChoice: vi.fn<SkillsManagerParityAdapter["setOperationChoice"]>(() => ok),
+    switchOperationToCopy: vi.fn<SkillsManagerParityAdapter["switchOperationToCopy"]>(() => ok),
+    confirmOperation: vi.fn<SkillsManagerParityAdapter["confirmOperation"]>(() => ok),
+    retryOperation: vi.fn<SkillsManagerParityAdapter["retryOperation"]>(() => ok),
+    previewOperationAgain: vi.fn<SkillsManagerParityAdapter["previewOperationAgain"]>(() => ok),
+    refreshOperation: vi.fn<SkillsManagerParityAdapter["refreshOperation"]>(() => ok),
+    previewOperationUndo: vi.fn<SkillsManagerParityAdapter["previewOperationUndo"]>(() => ok),
     closeOperation: vi.fn(),
-    openOperationHistory: vi.fn(() => ok),
+    openOperationHistory: vi.fn<SkillsManagerParityAdapter["openOperationHistory"]>(() => ok),
     loadMoreOperationHistory: vi.fn<SkillsManagerParityAdapter["loadMoreOperationHistory"]>(
       () => ok,
     ),
@@ -695,6 +685,7 @@ function mountView(
   mocks.renderedSettingsMenus = [];
   mocks.horizontalScrollUsed = false;
   mocks.screenScrollViewUsed = false;
+  mocks.reachHistoryEnd = null;
   mocks.lastLegendListData = null;
   mocks.lastLegendListKeyExtractor = null;
   mocks.lastLegendListScrollComponent = null;
@@ -4071,7 +4062,7 @@ it("shows placement parity and uses the model's clear and reopen commands", asyn
   expect(clear.adapter.previewSelectionIntent).toHaveBeenCalledWith("clear");
 });
 
-it("opens the model-validated draft file in NewTaskFile", async () => {
+it("opens the model-validated draft file in NewTaskFile after closing the sheet", async () => {
   const snapshot = skillsManagerParityFixture.draftOpenFile;
   using screen = mountView(snapshot);
   const target = {
@@ -4079,14 +4070,148 @@ it("opens the model-validated draft file in NewTaskFile", async () => {
     environmentId: snapshot.target.environmentId,
     projectId: rcProject,
     cwd: "/checkout",
-    path: ".agents/skills/review/SKILL.md",
+    path: "/repo/.agents/skills/review/SKILL.md",
   } as const;
   screen.adapter.openInventoryFile.mockReturnValue({ ok: true, value: target });
   mocks.navigate.mockClear();
   await screen.press("Open file");
+  expect(screen.adapter.closeDetail).toHaveBeenCalledOnce();
   expect(mocks.navigate).toHaveBeenCalledWith("NewTaskFile", {
     environmentId: target.environmentId,
     cwd: target.cwd,
-    path: [".agents", "skills", "review", "SKILL.md"],
+    path: ["", "repo", ".agents", "skills", "review", "SKILL.md"],
   });
+});
+
+it("routes sheet close back to History, intercepts submitting dismiss, and clears Q8 file draft", async () => {
+  const snapshot = { ...skillsManagerFixture.draft, detail: null };
+  using screen = mountView(snapshot);
+  act(() =>
+    screen.publish({
+      ...snapshot,
+      operation: skillsOperationFixture.readyLink,
+      operationHistory: skillsOperationHistoryFixture.view,
+    }),
+  );
+  const sheet = screen.container.querySelector("[data-sheet]");
+  expect(sheet?.getAttribute("data-prevent-native-dismiss")).toBe("true");
+  await screen.press("Native dismiss Install · Link");
+  expect(screen.adapter.closeOperation).toHaveBeenCalledOnce();
+  expect(screen.adapter.closeOperationHistory).not.toHaveBeenCalled();
+
+  act(() =>
+    screen.publish({
+      ...snapshot,
+      operation: { state: "submitting", title: skillsOperationFixture.ready.title },
+    }),
+  );
+  const submittingSheet = screen.container.querySelector("[data-sheet]");
+  expect(submittingSheet?.getAttribute("data-prevent-native-dismiss")).toBe("true");
+  await screen.press("Native dismiss Install · Copy");
+  expect(screen.adapter.closeOperation).toHaveBeenCalledTimes(2);
+
+  const inventory = skillsManagerFixture.inventory;
+  if (inventory.detail?.kind !== "inventory") throw new Error("Missing file fixture");
+  const detail = { ...inventory.detail, operations: [], content: "unchanged" };
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const onDraftTargetChange = vi.fn();
+  const launch = { context: rcContext() };
+  const stub = makeStubAdapter({ ...withOperationDefaults(inventory), detail });
+  try {
+    await act(async () =>
+      root.render(
+        <SkillsManagerView
+          adapter={stub.adapter}
+          activeLaunch={launch}
+          onDraftTargetChange={onDraftTargetChange}
+        />,
+      ),
+    );
+    const editBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Edit",
+    );
+    await act(async () => editBtn!.click());
+    const textarea = container.querySelector(
+      'input[aria-label="Skill file content"]',
+    ) as HTMLInputElement;
+    typeValue(textarea, "edited");
+    expect(onDraftTargetChange).toHaveBeenCalledWith("file", launch);
+    act(() =>
+      stub.publish({
+        ...withOperationDefaults(inventory),
+        detail,
+        operation: skillsOperationFixture.ready,
+      }),
+    );
+    expect(container.querySelector('input[aria-label="Skill file content"]')).toBeNull();
+    expect(onDraftTargetChange).toHaveBeenLastCalledWith("file", null);
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
+it("shows inline feedback only when a failed placement call leaves the snapshot unchanged", async () => {
+  const snapshot = {
+    ...skillsManagerFixture.draft,
+    detail: null,
+    controls: {
+      ...skillsManagerFixture.draft.controls,
+      openOperationHistory: { enabled: true, reason: null },
+    } as const,
+    operationHistory: skillsOperationHistoryFixture.view,
+  };
+  using screen = mountView(snapshot);
+  const refresh =
+    Promise.withResolvers<Awaited<ReturnType<SkillsManagerParityAdapter["refreshOperation"]>>>();
+  screen.adapter.refreshOperation.mockReturnValueOnce(refresh.promise);
+  const historyRefresh = [
+    ...screen.container.querySelectorAll<HTMLButtonElement>("[data-history-list] button"),
+  ].find((node) => node.textContent === "Refresh");
+  expect(historyRefresh).toBeDefined();
+  await act(async () => historyRefresh!.click());
+  await act(async () => refresh.resolve({ ok: false, error: "offline" }));
+  expect(screen.container.querySelector('[role="alert"]')?.textContent).toContain(
+    "Offline. Check your connection and try again.",
+  );
+  await screen.press("Close Operation History");
+  expect(screen.container.querySelector('[role="alert"]')).toBeNull();
+
+  act(() =>
+    screen.publish({
+      ...snapshot,
+      operationHistory: null,
+      operation: skillsOperationFixture.ready,
+    }),
+  );
+  screen.adapter.confirmOperation.mockImplementationOnce(async () => {
+    screen.publish({
+      ...snapshot,
+      operationHistory: null,
+      operation: skillsOperationFixture.interrupted,
+    });
+    return { ok: false, error: "operation-failed" };
+  });
+  await screen.press("Confirm");
+  expect(screen.container.textContent).toContain("The outcome is unknown.");
+  expect(
+    [...screen.container.querySelectorAll('[role="alert"]')].some((node) =>
+      node.textContent?.includes("Offline"),
+    ),
+  ).toBe(false);
+
+  const pending = Promise.withResolvers<{ ok: false; error: "target-changed" }>();
+  act(() => screen.publish({ ...snapshot, operationHistory: null, operation: null }));
+  screen.adapter.openOperationHistory.mockImplementationOnce(() => {
+    screen.publish({
+      ...snapshot,
+      operationHistory: null,
+      operation: { state: "preparing", title: skillsOperationFixture.ready.title },
+    });
+    return pending.promise;
+  });
+  await screen.press("Operation History");
+  act(() => screen.publish({ ...snapshot, operationHistory: null, operation: null }));
+  await act(async () => pending.resolve({ ok: false, error: "target-changed" }));
+  expect(screen.container.querySelector('[role="alert"]')).toBeNull();
 });
