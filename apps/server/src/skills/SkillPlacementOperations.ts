@@ -169,11 +169,6 @@ const make = Effect.gen(function* () {
             action.kind === "update"
               ? { kind: "update", mode: action.mode }
               : { kind: action.kind };
-          if (action.kind === "relink" && action.checkout)
-            return projectPreview(summary, "forward", {
-              status: "refused",
-              reason: "link-unavailable",
-            });
           if (!canIssue())
             return yield* new Ops.SkillOperationError({ reason: "placement-unavailable" });
           const result = yield* action.kind === "setup"

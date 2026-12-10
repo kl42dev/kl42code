@@ -33,6 +33,7 @@ import * as Placements from "./SkillPlacements.ts";
 import { toSkillHistoryResult } from "./skillOperationHistory.ts";
 import { makeSetupHarness, PRIMARY_PROJECT_ID, type SetupHarness } from "./skillSetup.fixture.ts";
 import * as Setup from "./skillSetup.ts";
+import { placementPreview } from "./skillPlacementPreview.ts";
 
 const environmentId = EnvironmentId.make("placement-facade");
 const opId = Ops.SkillOperationId.make("1".repeat(32));
@@ -42,6 +43,15 @@ const linkSource = {
   componentId: LibraryComponentId.make("component"),
 };
 const linkPlacementId = Ops.SkillPlacementId.make("3".repeat(32));
+const checkoutRelink = {
+  kind: "relink",
+  placementId: linkPlacementId,
+  checkout: {
+    kind: "checkout",
+    projectId: PRIMARY_PROJECT_ID,
+    threadId: ThreadId.make("checkout"),
+  },
+} as const;
 const linkCases = [
   [
     {
@@ -488,74 +498,74 @@ it.layer(platformServices)("SkillPlacementOperations", (it) => {
     }),
   );
 
-  it.effect(
-    "checks checkout Relink before admission and maps a Copy Update budget refusal with its action",
-    () =>
-      Effect.gen(function* () {
-        let open = false;
-        const ref = {
-          packageId: LibraryPackageId.make("package"),
-          revisionId: LibraryRevisionId.make("sha256:" + "a".repeat(64)),
-          componentId: LibraryComponentId.make("component"),
-        };
-        const placementId = Ops.SkillPlacementId.make("3".repeat(32));
-        yield* Effect.gen(function* () {
-          const operations = yield* Operations.SkillPlacementOperations;
-          const binding = yield* bindingFor();
-          assert.deepStrictEqual(
-            yield* operations.previewOperation(binding, {
-              action: {
-                kind: "relink",
-                placementId,
-                checkout: {
-                  kind: "checkout",
-                  projectId: PRIMARY_PROJECT_ID,
-                  threadId: ThreadId.make("checkout"),
-                },
-              },
-            }),
-            {
-              kind: "refused",
-              action: { kind: "relink" },
-              direction: "forward",
-              targets: [],
-              reason: "link-unavailable",
-            },
-          );
-          open = true;
-          assert.deepStrictEqual(
-            yield* operations.previewOperation(binding, {
-              action: {
-                kind: "update",
-                mode: "copy",
-                placementId,
-                source: ref,
-                overwriteEdited: false,
-              },
-            }),
-            {
-              kind: "refused",
-              action: { kind: "update", mode: "copy" },
-              direction: "forward",
-              targets: [],
-              reason: "preview-too-large",
-            },
-          );
-        }).pipe(
-          Effect.provide(
-            fixture({
-              executor: { isAdmissionOpen: () => open },
-              placements: {
-                previewCopyUpdate: (input) =>
-                  Effect.sync(() => {
-                    assert.deepStrictEqual(input.ref, ref);
-                    return { status: "refused", reason: "preview-too-large" } as const;
-                  }),
-              },
-            }),
-          ),
+  it.effect("previews checkout Relink and maps a Copy Update budget refusal with its action", () =>
+    Effect.gen(function* () {
+      const wirePreview = placementPreview({
+        action: { kind: "relink" },
+        direction: "forward",
+        targets: [
+          {
+            targetIdentity: wireTarget,
+            label: "demo",
+            path: "/checkout/.agents/skills/demo",
+            before: { entryKind: "absent", treeFingerprint: null },
+            after: { entryKind: "link", treeFingerprint: null, revisionId: linkSource.revisionId },
+            gitEffect: "protected-link",
+            inverse: { available: true },
+          },
+        ],
+      })({ reviewId: Ops.SkillOperationReviewId.make("4".repeat(32)), expiresAt: 1 });
+      const ref = {
+        packageId: LibraryPackageId.make("package"),
+        revisionId: LibraryRevisionId.make("sha256:" + "a".repeat(64)),
+        componentId: LibraryComponentId.make("component"),
+      };
+      const placementId = Ops.SkillPlacementId.make("3".repeat(32));
+      yield* Effect.gen(function* () {
+        const operations = yield* Operations.SkillPlacementOperations;
+        const binding = yield* bindingFor();
+        assert.deepStrictEqual(
+          yield* operations.previewOperation(binding, { action: checkoutRelink }),
+          wirePreview,
         );
-      }),
+        assert.deepStrictEqual(
+          yield* operations.previewOperation(binding, {
+            action: {
+              kind: "update",
+              mode: "copy",
+              placementId,
+              source: ref,
+              overwriteEdited: false,
+            },
+          }),
+          {
+            kind: "refused",
+            action: { kind: "update", mode: "copy" },
+            direction: "forward",
+            targets: [],
+            reason: "preview-too-large",
+          },
+        );
+      }).pipe(
+        Effect.provide(
+          fixture({
+            executor: { isAdmissionOpen: () => true },
+            placements: {
+              previewLink: (input) =>
+                Effect.sync(() => {
+                  assert.deepStrictEqual(input.action, checkoutRelink);
+                  return { status: "ready", reviewId: wirePreview.reviewId, wirePreview } as const;
+                }),
+              previewCopyUpdate: (input) =>
+                Effect.sync(() => {
+                  assert.deepStrictEqual(input.ref, ref);
+                  return { status: "refused", reason: "preview-too-large" } as const;
+                }),
+            },
+          }),
+        ),
+      );
+    }),
   );
 
   it.effect("refuses a usable Setup Preview when Stop closes admission before insertion", () =>
@@ -699,7 +709,7 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
           reviewId: Ops.SkillOperationReviewId.make("4".repeat(32)),
           requestId: Ops.SkillOperationRequestId.make("denied-link"),
         } as const;
-        const preview = operations.previewOperation(binding, { action: linkCases[0][0] });
+        const preview = operations.previewOperation(binding, { action: checkoutRelink });
         if (route === "read-only") {
           assert.include(yield* preview, { kind: "refused", reason: linkRefusal.reason });
         } else {
@@ -747,7 +757,7 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
   );
 
   it.effect.each(["typed", "defect", "mixed", "interrupt"] as const)(
-    "sanitizes the %s exit from a Link Apply owner",
+    "sanitizes the %s exit from checkout Relink Apply and Undo",
     (mode) =>
       Effect.gen(function* () {
         const typed = new Executor.SkillOperationExecutorError({
@@ -767,24 +777,29 @@ it.layer(platformServices)("SkillPlacementOperations writes", (it) => {
         yield* Effect.gen(function* () {
           const operations = yield* Operations.SkillPlacementOperations;
           const binding = yield* bindingFor();
-          const error = yield* Effect.flip(
-            operations.applyOperation(binding, {
-              operationClass: "filesystem",
-              reviewId: Ops.SkillOperationReviewId.make("4".repeat(32)),
-              requestId: Ops.SkillOperationRequestId.make("sanitize-link"),
-            }),
-          );
-          assert.strictEqual(error.reason, mode === "typed" ? "target-conflict" : "storage-error");
-          assert.strictEqual(error.opId, mode === "typed" ? opId : undefined);
-          assert.isUndefined(error.correctiveAction);
-          assert.notInclude(JSON.stringify(error), defect);
+          const input = {
+            operationClass: "filesystem",
+            reviewId: Ops.SkillOperationReviewId.make("4".repeat(32)),
+            requestId: Ops.SkillOperationRequestId.make("sanitize-link"),
+          } as const;
+          for (const apply of [operations.applyOperation, operations.applyUndo]) {
+            const error = yield* Effect.flip(apply(binding, input));
+            assert.strictEqual(
+              error.reason,
+              mode === "typed" ? "target-conflict" : "storage-error",
+            );
+            assert.strictEqual(error.opId, mode === "typed" ? opId : undefined);
+            assert.isUndefined(error.correctiveAction);
+            assert.notInclude(JSON.stringify(error), defect);
+          }
         }).pipe(
           Effect.provide(
             fixture({
               executor: {
-                probeApply: (input) => linkProbe(input, "install-link"),
+                probeApply: (input) =>
+                  linkProbe(input, input.direction === "forward" ? "relink" : "undo-relink"),
               },
-              placements: { applyLink: () => outcome },
+              placements: { applyLink: () => outcome, applyLinkUndo: () => outcome },
             }),
           ),
         );
