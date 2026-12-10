@@ -84,6 +84,7 @@ export function fixtureCli(fixture: IsolatedHomeFixture, { realBackup = false } 
           EnvironmentBackup.of({
             create: unexpected,
             restore: unexpected,
+            recover: unexpected,
             verify: () =>
               Effect.succeed(
                 command === "upgrade"
