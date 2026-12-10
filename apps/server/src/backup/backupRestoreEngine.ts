@@ -6,7 +6,8 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
-import { createLocalKey } from "../auth/LocalKeyStore.ts";
+import { createLocalKey, observeLocalKey, type LocalKey } from "../auth/LocalKeyStore.ts";
+import { publishRestoredV2LayoutMarker } from "../auth/SecretStoreMigration.ts";
 import { errnoCodeOf } from "../auth/protectedDirectory.ts";
 import * as Admission from "../auth/SecretStoreAdmission.ts";
 import { qualifyConversionVolume } from "../auth/secretStoreConversionStorage.ts";
@@ -16,6 +17,10 @@ import { SECRET_STORE_LOCK_FILENAME } from "../auth/SecretStoreLock.ts";
 import { FENCE_BYTES, observe, readJournal } from "../auth/secretStoreObserver.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import { deriveServerPaths } from "../config.ts";
+import {
+  readDatabaseImageIdentity,
+  writeDatabaseImageIdentity,
+} from "../cloud/databaseImageIdentity.ts";
 import * as Ownership from "../serverOwnership.ts";
 import { openSkillTreeNative } from "../skills/skillTreeNative.ts";
 import * as Crypto from "./backupCrypto.ts";
@@ -30,9 +35,14 @@ export interface RecoverInput {
   readonly assertStopped?: () => Effect.Effect<void, Backup.EnvironmentBackupError>;
 }
 type PrepareInput = RecoverInput & Parameters<Backup.EnvironmentBackup["Service"]["restore"]>[0];
-type PrepareJournal = Extract<Journal.EnvironmentRestoreJournalV1, { phase: "prepare" }>;
+type Home = Store.OpenSecretStoreHome;
+type RestoreJournal = Journal.EnvironmentRestoreJournalV1;
+type PrepareJournal = Extract<RestoreJournal, { phase: "prepare" }>;
 const { RESTORE_JOURNAL_FILENAME: current, RESTORE_JOURNAL_NEXT_FILENAME: next } = StoreJournal;
+type CommitJournal = Extract<RestoreJournal, { phase: "commit" }>;
+type Lease = Effect.Success<ReturnType<typeof lockTarget>>;
 const restoreRoot = ".backup-restore";
+const imageId = "statev2.sqlite.image-id";
 const noFault = () => {};
 const conflict = (newIdentity?: boolean, cause?: unknown) =>
   new Backup.EnvironmentBackupError({ reason: "restore_conflict", newIdentity, cause });
@@ -68,7 +78,7 @@ function visitStage(dir: Store.StoreDirectory, remove: boolean) {
   }
   if (!remove) sync(dir);
 }
-function abortPrepare({ base, state }: Store.OpenSecretStoreHome, operationId: string) {
+function abortPrepare({ base, state }: Home, operationId: string) {
   using root = state.directory(restoreRoot);
   if (root) {
     using operation = root.directory(operationId);
@@ -79,10 +89,14 @@ function abortPrepare({ base, state }: Store.OpenSecretStoreHome, operationId: s
   }
   const name = Journal.restoreRollbackDirectory(operationId);
   using rollback = base.directory(name);
-  if (rollback?.names().length === 0) {
-    unlink(base, name, "directory");
-    sync(base);
+  if (rollback) {
+    {
+      using userdata = rollback.directory("userdata");
+      if (userdata) removeEmpty(userdata, "library", true);
+    }
+    removeEmpty(rollback, "userdata", true);
   }
+  removeEmpty(base, name, true);
   sync(state);
   clearJournal(state);
 }
@@ -269,13 +283,14 @@ export const prepareSealedRestore = Effect.fn("Backup.prepare")(function* (input
     }
     yield* disk(() => visitStage(stageDir, false));
     yield* disk(() => parents.forEach(sync));
-    return { home, journal, stage, preparedDb, secretStore, environmentId };
+    return { home, journal, stage, preparedDb, secretStore, environmentId, key };
   });
   const cleanup = () => disk(rollback).pipe(Effect.ignore);
-  return yield* stageRestore.pipe(Effect.onExitIf(Exit.isFailure, cleanup));
+  const prepared = yield* stageRestore.pipe(Effect.onExitIf(Exit.isFailure, cleanup));
+  return { ...prepared, lease, stateDir, baseDir };
 });
 
-function liveMatches(home: Store.OpenSecretStoreHome, journal: PrepareJournal, baseDir: string) {
+function liveMatches(home: Home, journal: RestoreJournal, baseDir: string) {
   const { state } = home;
   const pending = [
     StoreJournal.SECRET_STORE_LAYOUT_NEXT_FILENAME,
@@ -290,11 +305,238 @@ function liveMatches(home: Store.OpenSecretStoreHome, journal: PrepareJournal, b
     return marker === undefined && !legacy && !state.statAt("secrets-v2") && emptySlots(baseDir);
   if (marker?.phase !== "v2" || marker.keyId !== journal.keyId || "cleanupOperationId" in marker)
     return false;
+  return sealedFence(state);
+}
+function sealedFence(state: Store.StoreDirectory) {
+  const legacy = state.statAt("secrets");
   using sealed = state.directory("secrets-v2");
   if (!sealed || legacy?.kind !== "file") return false;
   using fence = state.file("secrets", legacy, "live-fence");
   return fence.readBounded(FENCE_BYTES.length + 1).equals(FENCE_BYTES);
 }
+function removeEmpty(parent: Store.StoreDirectory, name: string, keepNonempty = false) {
+  using dir = parent.directory(name);
+  if (!dir || (keepNonempty && dir.names().length)) return;
+  dir.assertAttached();
+  parent.native.unlink(parent.fd, name, "directory");
+  sync(parent);
+}
+function identityAt(parent: Store.StoreDirectory | undefined, name: string) {
+  const entry = parent?.statAt(name);
+  if (!entry || !parent) return null;
+  parent.requireExactName(name);
+  return { device: String(entry.dev), inode: String(entry.ino), kind: entry.kind };
+}
+function openDirectoryPath(
+  root: Store.StoreDirectory | undefined,
+  path: string,
+  scope: DisposableStack,
+  create = false,
+  mode: "private" | "trusted" | "home" = "private",
+) {
+  if (path === ".") return root;
+  for (const name of path.split("/")) {
+    if (!root) break;
+    const existed = root.statAt(name);
+    const child = scope.use(root.directory(name, mode, create));
+    if (child && !existed) sync(root);
+    root = child;
+    if (mode === "home") mode = "private";
+  }
+  return root;
+}
+function liveParent(home: Home, member: string, scope: DisposableStack, create = false) {
+  const parent = NodePath.dirname(member);
+  if (parent === "userdata") return home.state;
+  return parent.startsWith("userdata/")
+    ? openDirectoryPath(home.state, parent.slice(9), scope, create, "trusted")
+    : home.base;
+}
+const openStage = (base: Store.StoreDirectory, id: string, scope: DisposableStack) =>
+  openDirectoryPath(base, Journal.restoreStageDirectory(id), scope, false, "home");
+
+function planMoves(home: Home, journal: PrepareJournal) {
+  using scope = new DisposableStack();
+  const stage = openStage(home.base, journal.operationId, scope);
+  const entries = (members: string[], staged: boolean) => {
+    const found = new Map<string, Store.SecretStoreFileIdentity>();
+    for (const member of members) {
+      using parents = new DisposableStack();
+      const parent = staged
+        ? openDirectoryPath(stage, NodePath.dirname(member), parents)
+        : liveParent(home, member, parents);
+      const identity = identityAt(parent, NodePath.basename(member));
+      if (identity) found.set(member, identity);
+    }
+    return found;
+  };
+  const { originalLayout, replace } = journal;
+  const live = entries(replace ? Layout.restoreParkOrder() : [], false);
+  const staged = entries(Layout.restoreInstallOrder(originalLayout), true);
+  if (live.size) {
+    const name = Journal.restoreRollbackDirectory(journal.operationId);
+    home.base.native.mkdir(home.base.fd, name);
+    using rollback = home.base.directory(name)!;
+    openDirectoryPath(rollback, "userdata/library", scope, true);
+    sync(home.base);
+  }
+  return Journal.buildRestoreMovePlan(originalLayout, replace, live, staged);
+}
+
+const executeCommitAndFinalize = Effect.fn("BackupRestore.executeCommit")(
+  function* (
+    home: Home,
+    journal: CommitJournal,
+    key: LocalKey,
+    { lease, baseDir, stateDir }: { lease: Lease; baseDir: string; stateDir: string },
+  ) {
+    const { state, base } = home;
+    const { operationId, originalLayout, replace, moves } = journal;
+    const homeDevice = base.identity.device;
+    const rollbackName = Journal.restoreRollbackDirectory(operationId);
+    const db = NodePath.join(stateDir, NodePath.basename(Layout.BACKUP_DATABASE));
+    const guard = () => {
+      lease.assertHeld(stateDir);
+      key.assertUnchanged();
+    };
+    yield* disk(() => {
+      const dbMove = moves.at(-1);
+      if (
+        dbMove?.kind !== "install" ||
+        dbMove.member !== Layout.BACKUP_DATABASE ||
+        !Store.sameIdentity(dbMove, journal.preparedDb) ||
+        replace !== (originalLayout === "v2")
+      )
+        throw conflict(journal.newIdentity);
+      guard();
+      sync(state);
+      using scope = new DisposableStack();
+      const stage = openStage(base, operationId, scope);
+      const rollback = scope.use(base.directory(rollbackName));
+      for (const move of moves) {
+        guard();
+        using scope = new DisposableStack();
+        const { member, kind } = move;
+        const live = liveParent(home, member, scope);
+        const park = kind === "park";
+        const offline = openDirectoryPath(park ? rollback : stage, NodePath.dirname(member), scope);
+        const source = park ? live : offline;
+        const dest = park ? offline : live;
+        const name = NodePath.basename(member);
+        const existing = identityAt(dest, name);
+        const allowed = !replace && Layout.RESTORE_DIRECTORY_MEMBERS.includes(member);
+        using empty =
+          allowed && existing?.kind === "directory" ? dest?.directory(name, "trusted") : undefined;
+        const classify = (destination: typeof existing, emptyDirectory = false) =>
+          Journal.classifyMoveSlot(move, {
+            homeDevice,
+            replace,
+            source: identityAt(source, name),
+            destination: destination && { ...destination, emptyDirectory },
+          });
+        const removable =
+          empty !== undefined &&
+          existing !== null &&
+          Store.sameIdentity(empty.identity, existing) &&
+          empty.names().length === 0;
+        const observed = classify(existing, removable);
+        if (observed.status === "conflict") throw new Error(observed.discrepancy);
+        const to = dest ?? (park ? undefined : liveParent(home, member, scope, true));
+        if (!to) throw conflict(journal.newIdentity);
+        if (observed.status === "pending") {
+          const from = source!;
+          if (empty && removable) {
+            empty.assertAttached();
+            to.native.unlink(to.fd, name, "directory");
+          }
+          from.assertAttached();
+          to.assertAttached();
+          from.native.rename(from.fd, name, to.fd, name, "exclusive");
+          if (classify(identityAt(to, name)).status !== "done") throw conflict(journal.newIdentity);
+        }
+        sync(to);
+        if (source) sync(source);
+      }
+    });
+    yield* Database.verifyInstalledBackupDatabase(db, journal.preparedDb, homeDevice);
+    yield* Effect.tryPromise({
+      try: async () => {
+        guard();
+        if (readDatabaseImageIdentity(db) !== operationId)
+          await writeDatabaseImageIdentity(db, operationId);
+      },
+      catch: diskError,
+    });
+    yield* disk(() => {
+      guard();
+      if (originalLayout === "empty") {
+        if (!sealedFence(state)) throw conflict(journal.newIdentity);
+        publishRestoredV2LayoutMarker(state, key.id);
+      } else if (!liveMatches(home, journal, baseDir)) throw conflict(journal.newIdentity);
+      using root = state.directory(restoreRoot);
+      using operation = root?.directory(operationId);
+      using stage = operation?.directory("stage");
+      using userdata = stage?.directory("userdata");
+      if (userdata) {
+        removeEmpty(userdata, "library");
+        unlink(userdata, imageId);
+        removeEmpty(stage!, "userdata");
+      }
+      if (operation) removeEmpty(operation, "stage");
+      if (root) removeEmpty(root, operationId);
+      removeEmpty(state, restoreRoot, true);
+      sync(state);
+      clearJournal(state);
+    });
+    return moves.some(({ kind }) => kind === "park")
+      ? { rollbackPath: NodePath.join(baseDir, rollbackName) }
+      : {};
+  },
+  (effect, _home, journal) =>
+    effect.pipe(Effect.mapError((cause) => conflict(journal.newIdentity, cause))),
+);
+
+export const restoreSealedHome = Effect.fn("Backup.restoreSealed")(function* (input: PrepareInput) {
+  return yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const prepared = yield* restore(prepareSealedRestore(input));
+      const { home, journal, stage, preparedDb, environmentId, key, lease, stateDir } = prepared;
+      const { state } = home;
+      const operationId = journal.operationId;
+      let published = false;
+      const db = NodePath.join(stage, Layout.BACKUP_DATABASE);
+      const publish = () =>
+        disk(() => {
+          lease.assertHeld(stateDir);
+          const moves = planMoves(home, journal);
+          const header = { ...journal, environmentId, preparedDb };
+          const commit: CommitJournal = { ...header, phase: "commit", moves };
+          using intent = state.createFile(next);
+          intent.writeSmall(Journal.encodeEnvironmentRestoreJournal(commit));
+          intent.sync("restore-commit-next", noFault);
+          intent.assertAttached();
+          state.native.rename(state.fd, next, state.fd, current, "plain");
+          published = true;
+          sync(state);
+          return commit;
+        });
+      const commit = yield* Effect.tryPromise({
+        try: () => {
+          lease.assertHeld(stateDir);
+          return writeDatabaseImageIdentity(db, operationId);
+        },
+        catch: diskError,
+      }).pipe(
+        Effect.flatMap(publish),
+        Effect.onExitIf(Exit.isFailure, () =>
+          published ? Effect.void : disk(() => abortPrepare(home, operationId)).pipe(Effect.ignore),
+        ),
+      );
+      return yield* restore(executeCommitAndFinalize(home, commit, key, prepared));
+    }),
+  );
+}, Effect.scoped);
+
 export const recoverRestoredHome = Effect.fn("Backup.recover")(function* (input: RecoverInput) {
   const paths = yield* pathsFor(input);
   const { baseDir, stateDir } = paths;
@@ -305,9 +547,11 @@ export const recoverRestoredHome = Effect.fn("Backup.recover")(function* (input:
   if (!(yield* disk(hasState))) return { status: "none" } as const;
   const lease = yield* lockTarget(paths, "restore_recover");
   yield* input.assertStopped?.() ?? Effect.void;
+  const access = yield* Effect.acquireDisposable(Effect.sync(() => new DisposableStack()));
+  let newIdentity: boolean | undefined;
   const recoverJournal = () => {
     lease.assertHeld(stateDir);
-    using home = Store.openSecretStoreHome(baseDir, stateDir);
+    const home = access.use(Store.openSecretStoreHome(baseDir, stateDir));
     const { state } = home;
     const entry = state.statAt(current);
     if (!entry && !state.statAt(next)) return { status: "none" } as const;
@@ -317,13 +561,22 @@ export const recoverRestoredHome = Effect.fn("Backup.recover")(function* (input:
       using file = state.file(current, entry);
       const bytes = file.readBounded(Journal.MAX_RESTORE_JOURNAL_BYTES + 1);
       const journal = Journal.decodeEnvironmentRestoreJournal(bytes);
-      if (!journal || journal.phase === "commit" || !liveMatches(home, journal, baseDir))
-        throw conflict(journal?.newIdentity);
+      if (journal?.phase === "commit") {
+        newIdentity = journal.newIdentity;
+        const { key, next } = access.use(observeLocalKey(home, journal.keyId));
+        if (key?.id !== journal.keyId || next) throw conflict(newIdentity);
+        return { status: "commit", home, journal, key } as const;
+      }
+      if (!journal || !liveMatches(home, journal, baseDir)) throw conflict(journal?.newIdentity);
       abortPrepare(home, journal.operationId);
     } else clearJournal(state);
     return { status: "aborted" } as const;
   };
   const onError = (c: unknown) =>
-    isBackupError(c) || unsupported(c) ? diskError(c) : conflict(undefined, c);
-  return yield* Effect.try({ try: recoverJournal, catch: onError });
+    isBackupError(c) || unsupported(c) ? diskError(c) : conflict(newIdentity, c);
+  const pending = yield* Effect.try({ try: recoverJournal, catch: onError });
+  if (pending.status !== "commit") return pending;
+  const { home, journal, key } = pending;
+  const result = yield* executeCommitAndFinalize(home, journal, key, { lease, baseDir, stateDir });
+  return { status: "recovered", ...result } as const;
 }, Effect.scoped);
